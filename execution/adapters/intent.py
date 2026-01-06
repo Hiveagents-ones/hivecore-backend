@@ -82,37 +82,35 @@ class IntentRequestAdapter:
         from agentscope.ones.intent import IntentRequest
         from agentscope.aa import Requirement
 
-        # 构建 requirements 字典
+        # 构建 requirements 字典 (用于 Agent 选择)
+        # HiveCore 的 Requirement 是 Agent 能力需求，不是用户需求描述
         requirements: dict[str, Requirement] = {}
 
-        # 从 project.requirements 构建 HiveCore Requirement (如果字段存在)
-        project_reqs = getattr(project, 'requirements', None)
-        if project_reqs:
-            for idx, req_data in enumerate(project_reqs):
-                req_id = req_data.get("id", f"REQ-{idx + 1:03d}")
-                req_type = req_data.get("type", "backend")
-                req_title = req_data.get("title", f"Requirement {idx + 1}")
-                req_description = req_data.get("description", "")
-                req_category = req_data.get("category", "")
+        # 创建一个默认的需求节��
+        # 根据 user requirement 推断所需的技能
+        skills = set()
+        tools = set()
+        domains = set()
 
-                # 构造 HiveCore Requirement
-                # 来源: agentscope/src/agentscope/aa/__init__.py 中的 Requirement 定义
-                requirements[req_id] = Requirement(
-                    type=req_type,
-                    title=req_title,
-                    description=req_description,
-                    category=req_category,
-                    notes=req_data.get("notes", ""),
-                )
-        else:
-            # 如果没有结构化需求，创建一个默认需求
-            requirements["REQ-001"] = Requirement(
-                type="backend",
-                title="Main Requirement",
-                description=requirement,
-                category="implementation",
-                notes="",
-            )
+        requirement_lower = requirement.lower()
+        if any(kw in requirement_lower for kw in ['前端', 'frontend', '页面', 'ui', 'react', 'vue', 'html']):
+            skills.add('frontend')
+            tools.update(['html', 'css', 'javascript'])
+        if any(kw in requirement_lower for kw in ['后端', 'backend', 'api', '服务器', '数据库']):
+            skills.add('backend')
+        if any(kw in requirement_lower for kw in ['计算器', '功能', '逻辑']):
+            domains.add('web')
+            skills.add('programming')
+
+        # 创建 Requirement 对象
+        # 来源: agentscope/src/agentscope/aa/_types.py:297-311
+        requirements["REQ-001"] = Requirement(
+            skills=skills,
+            tools=tools,
+            domains=domains,
+            languages={'zh-CN'},
+            notes=requirement,
+        )
 
         # 构建 IntentRequest
         return IntentRequest(
