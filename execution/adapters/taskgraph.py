@@ -47,16 +47,17 @@ class TaskGraphAdapter:
                     edges.append((from_node, to_node))
                     logger.debug(f"[TaskGraphAdapter] Dependency: {from_node} -> {to_node}")
 
-        # 从 project.requirements 中提取依赖
-        if project.requirements:
+        # 从 project.requirements 中提取依赖 (如果字段存在)
+        project_reqs = getattr(project, 'requirements', None)
+        if project_reqs:
             requirement_ids = []
-            for req in project.requirements:
+            for req in project_reqs:
                 req_id = req.get("id")
                 if req_id:
                     requirement_ids.append(req_id)
 
             # 如果 requirement 指定了 depends_on
-            for req in project.requirements:
+            for req in project_reqs:
                 req_id = req.get("id")
                 depends_on = req.get("depends_on", [])
 

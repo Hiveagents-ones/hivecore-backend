@@ -125,9 +125,10 @@ class AcceptanceAgentAdapter:
         """
         criteria = []
 
-        # 从 requirements 中提取
-        if project.requirements:
-            for req in project.requirements:
+        # 从 requirements 中提取 (如果字段存在)
+        project_reqs = getattr(project, 'requirements', None)
+        if project_reqs:
+            for req in project_reqs:
                 req_acceptance = req.get("acceptance_criteria")
                 if req_acceptance:
                     criteria.append(req_acceptance)

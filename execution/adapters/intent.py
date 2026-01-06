@@ -28,17 +28,19 @@ class AcceptanceCriteriaAdapter:
         # 收集所有决策的验收标准
         metrics: dict[str, float] = {"quality": 0.9}  # 默认质量要求 90%
 
-        # 从 Project decisions 中提取验收标准
-        if project.decisions:
-            for decision in project.decisions:
+        # 从 Project decisions 中提取验收标准 (如果字段存在)
+        project_decisions = getattr(project, 'decisions', None)
+        if project_decisions:
+            for decision in project_decisions:
                 # 决策中可能包含验收标准的阈值
                 if decision.get("acceptance_threshold"):
                     metrics["quality"] = float(decision.get("acceptance_threshold", 0.9))
 
         # 生成描述
         criteria_descriptions = []
-        if project.requirements:
-            for req in project.requirements:
+        project_reqs = getattr(project, 'requirements', None)
+        if project_reqs:
+            for req in project_reqs:
                 if req.get("acceptance_criteria"):
                     criteria_descriptions.append(req.get("acceptance_criteria"))
                 else:
@@ -83,9 +85,10 @@ class IntentRequestAdapter:
         # 构建 requirements 字典
         requirements: dict[str, Requirement] = {}
 
-        # 从 project.requirements 构建 HiveCore Requirement
-        if project.requirements:
-            for idx, req_data in enumerate(project.requirements):
+        # 从 project.requirements 构建 HiveCore Requirement (如果字段存在)
+        project_reqs = getattr(project, 'requirements', None)
+        if project_reqs:
+            for idx, req_data in enumerate(project_reqs):
                 req_id = req_data.get("id", f"REQ-{idx + 1:03d}")
                 req_type = req_data.get("type", "backend")
                 req_title = req_data.get("title", f"Requirement {idx + 1}")

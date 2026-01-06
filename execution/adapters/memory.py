@@ -58,9 +58,10 @@ class ProjectMemoryAdapter:
                         round_index=0,
                     )
 
-        # 同步 decisions 中的决策
-        if project.decisions:
-            for decision in project.decisions:
+        # 同步 decisions 中的决策 (如果字段存在)
+        project_decisions = getattr(project, 'decisions', None)
+        if project_decisions:
+            for decision in project_decisions:
                 decision_type = decision.get("type", "architecture")
                 decision_key = decision.get("key", "")
                 decision_value = decision.get("value", "")
@@ -88,9 +89,10 @@ class ProjectMemoryAdapter:
                     round_index=0,
                 )
 
-        # 同步 conversations 中包含的决策
-        if project.conversations:
-            for conv in project.conversations:
+        # 同步 conversations 中包含的决策 (如果字段存在)
+        project_conversations = getattr(project, 'conversations', None)
+        if project_conversations:
+            for conv in project_conversations:
                 # 从对话历史中提取决策记录
                 if conv.get("role") == "assistant":
                     content = conv.get("content", "")
@@ -127,11 +129,12 @@ class ProjectMemoryAdapter:
                 "round_index": decision.round_index,
             })
 
-        # 更新 project.decisions
-        if project.decisions is None:
-            project.decisions = []
-        project.decisions.extend(all_decisions)
-        project.save(update_fields=["decisions"])
+        # 更新 project.decisions (如果字段存在)
+        if hasattr(project, 'decisions'):
+            if project.decisions is None:
+                project.decisions = []
+            project.decisions.extend(all_decisions)
+            project.save(update_fields=["decisions"])
 
     @staticmethod
     def get_context_for_prompt(project: "Project", workspace_dir: str) -> str:
