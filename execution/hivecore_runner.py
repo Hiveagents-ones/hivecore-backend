@@ -366,17 +366,44 @@ class HiveCoreRunner:
             # 6. 转换结果
             self._update_progress("finalizing", "", "Processing results", 90)
 
-            # 获取 ExecutionRound 实例
-            execution_round = ExecutionRound.objects.get(id=self.execution_round_id)
+            # 获取 ExecutionRound 实例 - 使用 sync_to_async 包装
+            from asgiref.sync import sync_to_async
+            get_round = sync_to_async(ExecutionRound.objects.get, thread_sensitive=True)
+            execution_round = await get_round(id=self.execution_round_id)
 
             # 转换为 Backend 格式
             result = ExecutionReportAdapter.to_dict(report, execution_round)
 
             # 更新 ExecutionRound
-            ExecutionReportAdapter.update_execution_round(report, execution_round)
+            # ExecutionReportAdapter.update_execution_round 使用了 ORM，也需要包装
+            from execution.models import ExecutionRound as ER
+            save_round = sync_to_async(lambda r: r.save(), thread_sensitive=True)
 
-            # 同步 memory 回 project
-            ProjectMemoryAdapter.sync_to_project(project_memory, self.project)
+            # 更新统计信息
+            if hasattr(report.kpi, "token_cost_snapshot"):
+                snapshot = report.kpi.token_cost_snapshot
+                execution_round.total_tokens = getattr(snapshot, "total_tokens", 0)
+                from decimal import Decimal
+                execution_round.total_cost_usd = Decimal(str(getattr(snapshot, "total_cost_usd", 0.0)))
+
+            if hasattr(report.kpi, "total_llm_calls"):
+                execution_round.total_llm_calls = report.kpi.total_llm_calls
+
+            # 更新状态
+            if report.accepted:
+                execution_round.complete(summary="Execution completed successfully")
+            else:
+                execution_round.fail(error_message="Execution failed acceptance criteria")
+
+            # 更新 summary
+            if report.acceptance_result:
+                execution_round.summary = report.acceptance_result.summary or execution_round.summary
+
+            await save_round(execution_round)
+
+            # 同步 memory 回 project - 使用 sync_to_async 包装
+            sync_memory = sync_to_async(ProjectMemoryAdapter.sync_to_project, thread_sensitive=True)
+            await sync_memory(project_memory, self.project)
 
             self._update_progress("completed", "", "", 100)
 
@@ -416,7 +443,7 @@ async def run_hivecore_for_api(
         Backend 兼容的结果字典
     """
     from django.conf import settings
-    from api.models import Project
+    from asgiref.sync import sync_to_async
     from pathlib import Path
 
     # 确定工作目录
@@ -424,23 +451,36 @@ async def run_hivecore_for_api(
         workspace_base = Path(getattr(settings, 'EXECUTION_WORKSPACE_DIR', '/tmp/hivecore_workspaces'))
         workspace_dir = str(workspace_base / project_id)
 
-    # 获取 Project
-    project = Project.objects.get(id=project_id)
+    # 获取 Project - 使用 sync_to_async 包装 Django ORM 调用
+    from api.models import Project
+    get_project = sync_to_async(Project.objects.get, thread_sensitive=True)
+    project = await get_project(id=project_id)
 
-    # 定义进度更新函数
-    def update_progress(phase: str, agent: str = '', task: str = '', percent: int = 0):
+    # 定义进度更新函数 - 使用 sync_to_async 包装 Django ORM 调用
+    async def update_progress(phase: str, agent: str = '', task: str = '', percent: int = 0):
         """更新执行进度。"""
         try:
             from execution.models import ExecutionProgress, ExecutionRound
             from observability.pubsub import publish_execution_progress
+            from asgiref.sync import sync_to_async
 
-            progress = ExecutionProgress.objects.get(execution_round_id=execution_round_id)
+            # 使用 sync_to_async 包装 ORM 调用
+            get_progress = sync_to_async(ExecutionProgress.objects.get, thread_sensitive=True)
+            progress = await get_progress(execution_round_id=execution_round_id)
             progress.update_phase(phase, agent, task)
             if percent > 0:
                 progress.update_progress(percent)
 
+            # 保存 progress
+            save_progress = sync_to_async(progress.save, thread_sensitive=True)
+            await save_progress()
+
             # 推送 SSE 事件
-            execution_round = ExecutionRound.objects.select_related('tenant').get(id=execution_round_id)
+            get_round = sync_to_async(
+                lambda: ExecutionRound.objects.select_related('tenant').get(id=execution_round_id),
+                thread_sensitive=True
+            )
+            execution_round = await get_round()
             if execution_round.tenant:
                 publish_execution_progress(
                     execution_round_id=execution_round_id,
