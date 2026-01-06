@@ -69,10 +69,6 @@ class ExecutionRound(TenantModelMixin):
     passed_requirements = models.IntegerField(default=0, help_text='Number of passed requirements')
     failed_requirements = models.IntegerField(default=0, help_text='Number of failed requirements')
 
-    # 任务分片模式标志
-    use_task_sharding = models.BooleanField(default=False, help_text='Whether to use task sharding mode')
-    # ============ 任务分片新增字段结束 ============
-
     # Metadata
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -129,55 +125,16 @@ class ExecutionRound(TenantModelMixin):
         end = self.completed_at or timezone.now()
         return (end - self.started_at).total_seconds()
 
-    # ============ 任务分片辅助方法 ============
-    def get_pending_requirements(self, inner_round: int):
-        """Get pending requirements for a specific inner round."""
-        return list(self.requirement_executions.filter(
-            inner_round_number=inner_round,
-            status='pending'
-        ).values_list('requirement_id', flat=True))
 
-    def get_failed_requirements(self, inner_round: int):
-        """Get failed requirements for a specific inner round (need retry)."""
-        return list(self.requirement_executions.filter(
-            inner_round_number=inner_round,
-            status='completed',
-            is_passed=False
-        ).values_list('requirement_id', flat=True))
-
-    def update_requirement_stats(self):
-        """Update requirement statistics from RequirementExecution records."""
-        from django.db.models import Max
-
-        # Get the latest inner round for each requirement
-        latest_rounds = self.requirement_executions.values('requirement_id').annotate(
-            max_round=Max('inner_round_number')
-        )
-
-        passed = 0
-        failed = 0
-        for item in latest_rounds:
-            req = self.requirement_executions.filter(
-                requirement_id=item['requirement_id'],
-                inner_round_number=item['max_round']
-            ).first()
-            if req:
-                if req.is_passed:
-                    passed += 1
-                else:
-                    failed += 1
-
-        self.passed_requirements = passed
-        self.failed_requirements = failed
-        self.save(update_fields=['passed_requirements', 'failed_requirements', 'updated_at'])
-    # ============ 任务分片辅助方法结束 ============
-
+# ============ Task Sharding 模型 (保留以兼容现有数据库) ============
+# 注意: RequirementExecution 模型已废弃，仅保留以避免数据库迁移问题
+# HiveCore 模式不使用这些模型
 
 class RequirementExecution(TenantModelMixin):
-    """Execution state for a single requirement.
+    """Execution state for a single requirement (已废弃).
 
-    Each requirement may have multiple records across inner rounds.
-    Supports fine-grained tracking of requirement progress.
+    注意: 此模型已废弃，仅保留以避免数据库迁移问题。
+    HiveCore 模式不使用此模型。
     """
 
     STATUS_CHOICES = [

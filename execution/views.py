@@ -422,9 +422,6 @@ class ProjectExecuteView(APIView):
         last_round = ExecutionRound.objects.filter(project=project).order_by('-round_number').first()
         next_round_number = (last_round.round_number + 1) if last_round else 1
 
-        # Check if task sharding is enabled
-        use_task_sharding = data.get('use_task_sharding', False)
-
         # Create execution round
         execution_round = ExecutionRound.objects.create(
             tenant=tenant,
@@ -439,7 +436,6 @@ class ProjectExecuteView(APIView):
                 'edit_mode': data['edit_mode'],
             },
             status='pending',
-            use_task_sharding=use_task_sharding,
         )
 
         # Create progress tracker
@@ -466,19 +462,13 @@ class ProjectExecuteView(APIView):
             r.ping()  # Test connection
 
             # Redis is available, use Celery
-            if use_task_sharding:
-                # Use task sharding for fine-grained execution
-                from .tasks import start_sharded_execution
-                task_id = start_sharded_execution(str(execution_round.id))
-            else:
-                # Use traditional monolithic execution
-                from .tasks import execute_project_task
-                task = execute_project_task.delay(
-                    execution_round_id=str(execution_round.id),
-                )
-                task_id = task.id
-                execution_round.celery_task_id = task_id
-                execution_round.save(update_fields=['celery_task_id'])
+            from .tasks import execute_project_task
+            task = execute_project_task.delay(
+                execution_round_id=str(execution_round.id),
+            )
+            task_id = task.id
+            execution_round.celery_task_id = task_id
+            execution_round.save(update_fields=['celery_task_id'])
         except Exception as e:
             # Celery/Redis not available, use thread-based execution
             import logging

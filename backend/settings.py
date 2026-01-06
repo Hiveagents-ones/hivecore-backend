@@ -354,6 +354,10 @@ if REDIS_URL and REDIS_URL.startswith('rediss://'):
 EXECUTION_WORKSPACE_DIR = os.environ.get('EXECUTION_WORKSPACE_DIR', '/tmp/hivecore_workspaces')
 INTERNAL_API_URL = os.environ.get('INTERNAL_API_URL', 'http://localhost:8000')
 
+# AWS ECS 环境检测
+AWS_EXECUTION_ENV = os.environ.get('AWS_EXECUTION_ENV', '')
+ENVIRONMENT = os.environ.get('ENVIRONMENT', 'local')
+
 # drf-spectacular settings
 SPECTACULAR_SETTINGS = {
     'TITLE': 'HiveCore API',
