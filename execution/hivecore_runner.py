@@ -344,22 +344,18 @@ class HiveCoreRunner:
                 requirement=self.requirement,
                 project=self.project,
                 user_id=f"tenant-{self.tenant_id}" if self.tenant_id else f"user-{self.project.id}",
-                artifact_type=getattr(self.project, 'artifact_type', None) or "web",
             )
 
             acceptance = IntentRequestAdapter.build_acceptance_criteria(self.project)
 
             logger.info(
-                f"[HiveCoreRunner] Intent created: {len(intent.requirements)} requirements, "
-                f"artifact_type={intent.artifact_type}"
+                f"[HiveCoreRunner] Intent created: user={intent.user_id}, "
+                f"project={intent.project_id}"
             )
 
             # 4. 同步 ProjectMemory
             self._update_progress("syncing_memory", "", "Syncing project memory", 30)
-            project_memory = ProjectMemoryAdapter.from_project(
-                project=self.project,
-                workspace_dir=str(self.workspace_dir),
-            )
+            project_memory = ProjectMemoryAdapter.from_project(self.project)
             # 设置到 execution loop
             self._execution_loop._project_memories[str(self.project.id)] = project_memory
 
@@ -419,9 +415,9 @@ class HiveCoreRunner:
 
             await save_round(execution_round)
 
-            # 同步 memory 回 project - 使用 sync_to_async 包装
-            sync_memory = sync_to_async(ProjectMemoryAdapter.sync_to_project, thread_sensitive=True)
-            await sync_memory(project_memory, self.project)
+            # 同步 memory 回 project - 暂时跳过 (sync_to_project 是 pass 函数)
+            # sync_memory = sync_to_async(ProjectMemoryAdapter.sync_to_project, thread_sensitive=True)
+            # await sync_memory(project_memory, self.project)
 
             self._update_progress("completed", "", "", 100)
 
