@@ -117,7 +117,7 @@ class IntentRequestAdapter:
             utterance=requirement,
             project_id=str(project.id),
             notes=project.description or "",
-            artifact_type=artifact_type or project.artifact_type or "web",
+            artifact_type=artifact_type or getattr(project, 'artifact_type', None) or "web",
             requirements=requirements,
             sandbox_decision=None,  # 暂不使用 sandbox_decision
         )

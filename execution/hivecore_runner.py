@@ -344,7 +344,7 @@ class HiveCoreRunner:
                 requirement=self.requirement,
                 project=self.project,
                 user_id=f"tenant-{self.tenant_id}" if self.tenant_id else f"user-{self.project.id}",
-                artifact_type=self.project.artifact_type or "web",
+                artifact_type=getattr(self.project, 'artifact_type', None) or "web",
             )
 
             acceptance = IntentRequestAdapter.build_acceptance_criteria(self.project)
