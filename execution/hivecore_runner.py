@@ -346,7 +346,7 @@ class HiveCoreRunner:
                 user_id=f"tenant-{self.tenant_id}" if self.tenant_id else f"user-{self.project.id}",
             )
 
-            acceptance = IntentRequestAdapter.build_acceptance_criteria(self.project)
+            acceptance = AcceptanceCriteriaAdapter.build_from_project(self.project)
 
             logger.info(
                 f"[HiveCoreRunner] Intent created: user={intent.user_id}, "
