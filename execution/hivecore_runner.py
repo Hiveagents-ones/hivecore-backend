@@ -117,8 +117,8 @@ class HiveCoreRunner:
         self._kpi_tracker: Any = None
         self._system_registry: Any = None
 
-        # P1 增强: Agent 同步和选择
-        self._agent_sync_enabled: bool = True
+        # P1 增强: Agent 同步和选择（暂时禁用以避免 async/sync 混合问题）
+        self._agent_sync_enabled: bool = False
 
         # 进度更新回调
         self._progress_callback: Optional[Callable[[str, str, str, int], None]] = None
@@ -151,7 +151,25 @@ class HiveCoreRunner:
         """
         if self._progress_callback:
             try:
-                self._progress_callback(phase, agent, task, percent)
+                import inspect
+                result = self._progress_callback(phase, agent, task, percent)
+                # 如果回调是 async 函数，需要 await
+                if inspect.iscoroutine(result):
+                    # 在 async 上下文中，使用 create_task 或 asyncio.ensure_future
+                    # 但这里在同步上下文中，所以用 asyncio.run 会创建新的事件循环
+                    # 简单的解决方案是忽略进度更新，或者在真正需要时重构
+                    import asyncio
+                    try:
+                        loop = asyncio.get_event_loop()
+                        if loop.is_running():
+                            # 事件循环正在运行，创建任务
+                            asyncio.create_task(result)
+                        else:
+                            # 事件循环未运行，运行它
+                            asyncio.run(result)
+                    except RuntimeError:
+                        # 没有事件循环，忽略
+                        pass
             except Exception as e:
                 logger.warning(f"Progress callback failed: {e}")
 
