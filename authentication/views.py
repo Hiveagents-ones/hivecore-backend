@@ -679,16 +679,23 @@ class PhoneLoginView(APIView):
 
         Args:
             phone: Phone number (required)
-            code: Verification code (required)
+            verificationCode: Verification code (required)
+            invitationCode: Invitation code (optional)
 
         Returns:
             JWT tokens and user info on success.
         """
         phone = request.data.get('phone', '').strip()
-        code = request.data.get('code', '').strip()
+        # 支持前端发送的 verificationCode 参数
+        verification_code = request.data.get('verificationCode', '').strip()
+        # 兼容旧的 code 参数名
+        if not verification_code:
+            verification_code = request.data.get('code', '').strip()
+        # 邀请码（可选）
+        invitation_code = request.data.get('invitationCode', '').strip()
 
         # Validate input
-        if not phone or not code:
+        if not phone or not verification_code:
             return Response(
                 {'error': '请填写手机号和验证码'},
                 status=status.HTTP_400_BAD_REQUEST
@@ -704,7 +711,7 @@ class PhoneLoginView(APIView):
 
         # 测试阶段：138开头手机号 + 验证码202601 直接通过
         # TODO: 正式环境需要对接短信验证码服务
-        if phone.startswith('138') and code == '202601':
+        if phone.startswith('138') and verification_code == '202601':
             # Get or create user by phone
             username = f'phone_{phone}'
             user, is_new = User.objects.get_or_create(
