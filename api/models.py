@@ -96,6 +96,23 @@ class Project(models.Model):
         max_digits=10, decimal_places=2, default=0, verbose_name="Total cost ($)"
     )
     progress = models.IntegerField(default=0, verbose_name="Progress percentage (0-100)")
+
+    # ============ 执行数据快照 ============
+    # 存储最后一次执行完成时的数据，用于交付页面展示
+    latest_execution_round_id = models.CharField(
+        max_length=100,
+        blank=True,
+        null=True,
+        verbose_name="Latest execution round ID",
+        help_text="最后一次执行的轮次ID (execution.ExecutionRound.id)"
+    )
+    execution_snapshot = models.JSONField(
+        default=dict,
+        blank=True,
+        verbose_name="Execution data snapshot",
+        help_text="执行完成时的数据快照，包含进度、agent事件、工件等"
+    )
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

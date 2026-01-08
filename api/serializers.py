@@ -226,6 +226,8 @@ class ProjectSerializer(serializers.ModelSerializer):
             "credits_usage",
             "total_cost",
             "progress",
+            "latest_execution_round_id",
+            "execution_snapshot",
             "team_members",
             "created_at",
             "updated_at",

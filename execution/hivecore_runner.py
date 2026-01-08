@@ -47,6 +47,110 @@ IS_AWS_ECS = (
 )
 
 
+async def save_execution_snapshot_to_project(execution_round: ExecutionRound, report) -> None:
+    """保存执行数据快照到项目。
+
+    在执行完成时，将执行相关的数据（进度、agent事件、工件等）
+    保存到 Project 模型的 execution_snapshot 字段中，方便交付页面展示。
+
+    Args:
+        execution_round: 执行轮次实例
+        report: 执行报告 (ExecutionReportAdapter 实例)
+    """
+    from asgiref.sync import sync_to_async
+    from observability.models import ExecutionRecord, TimelineEvent
+
+    try:
+        project = execution_round.project
+        agentscope_project_id = str(execution_round.id)
+
+        # 获取执行记录和时间线事件
+        execution_records = await sync_to_async(
+            lambda: list(ExecutionRecord.objects.filter(
+                agentscope_project_id=agentscope_project_id
+            ).values('agent_name', 'status', 'start_time', 'end_time',
+                     'duration_ms', 'llm_calls', 'total_tokens', 'total_cost_usd',
+                     'content', 'error_message').order_by('start_time'))
+        )()
+
+        timeline_events = await sync_to_async(
+            lambda: list(TimelineEvent.objects.filter(
+                agentscope_project_id=agentscope_project_id
+            ).values('id', 'timestamp', 'event_type', 'agentscope_agent_id',
+                     'node_id', 'message', 'metadata').order_by('timestamp')[:200])
+        )()
+
+        # 获取执行进度
+        progress = await sync_to_async(
+            lambda: getattr(execution_round, 'progress', None)
+        )()
+
+        progress_data = None
+        if progress:
+            progress_data = {
+                'current_phase': progress.current_phase,
+                'current_agent': progress.current_agent,
+                'current_task': progress.current_task,
+                'progress_percent': progress.progress_percent,
+                'completed_tasks': progress.completed_tasks,
+                'total_tasks': progress.total_tasks,
+                'completed_requirements': progress.completed_requirements,
+                'total_requirements': progress.total_requirements,
+            }
+
+        # 获取工件列表
+        artifacts = await sync_to_async(
+            lambda: list(execution_round.artifacts.values(
+                'id', 'artifact_type', 'file_path', 'file_name', 'language',
+                'size_bytes', 'created_at'
+            ).order_by('created_at'))
+        )()
+
+        # 获取 agent 选择决策
+        agent_selections = await sync_to_async(
+            lambda: list(execution_round.agent_selections.filter(
+                is_selected=True
+            ).values('agent__name', 'agent__agent_no', 'agent__avatar',
+                     'agent__duty', 'total_score', 'role_assigned'))
+        )()
+
+        # 构建快照数据
+        snapshot = {
+            'execution_round_id': str(execution_round.id),
+            'round_number': execution_round.round_number,
+            'status': execution_round.status,
+            'started_at': execution_round.started_at.isoformat() if execution_round.started_at else None,
+            'completed_at': execution_round.completed_at.isoformat() if execution_round.completed_at else None,
+            'duration_seconds': execution_round.duration_seconds,
+            'summary': execution_round.summary,
+            'total_tokens': execution_round.total_tokens,
+            'total_cost_usd': str(execution_round.total_cost_usd),
+            'total_llm_calls': execution_round.total_llm_calls,
+            'progress': progress_data,
+            'execution_records': list(execution_records),
+            'timeline_events': list(timeline_events),
+            'artifacts': list(artifacts),
+            'agent_selections': list(agent_selections),
+            'captured_at': execution_round.completed_at.isoformat() if execution_round.completed_at else None,
+        }
+
+        # 保存到项目
+        await sync_to_async(lambda: Project.objects.filter(
+            id=project.id
+        ).update(
+            latest_execution_round_id=str(execution_round.id),
+            execution_snapshot=snapshot
+        ))()
+
+        logger.info(f"[ExecutionSnapshot] Saved snapshot to project {project.id}, "
+                   f"round {execution_round.round_number}, "
+                   f"{len(execution_records)} records, {len(timeline_events)} events, "
+                   f"{len(artifacts)} artifacts")
+
+    except Exception as e:
+        logger.exception(f"[ExecutionSnapshot] Failed to save snapshot: {e}")
+
+
 class HiveCoreRunner:
     """HiveCore 执行器的 Backend 集成版本。
 
@@ -76,6 +180,7 @@ class HiveCoreRunner:
         workspace_dir: str,
         execution_round_id: str,
         tenant_id: str | None = None,
+        api_key: str | None = None,
         llm_model: Any = None,
         max_rounds: int = 3,
         use_parallel: bool = False,
@@ -89,6 +194,7 @@ class HiveCoreRunner:
             workspace_dir: 工作目录路径
             execution_round_id: 执行轮次 ID (用于进度追踪)
             tenant_id: 租户 ID
+            api_key: 租户 API Key (用于 WebhookExporter，避免在 async 上下文中访问 ORM)
             llm_model: LLM 模型实例 (如果不提供，会自动初始化)
             max_rounds: 最大执行轮次
             use_parallel: 是否使用并行执行
@@ -99,9 +205,18 @@ class HiveCoreRunner:
         self.workspace_dir = Path(workspace_dir)
         self.execution_round_id = execution_round_id
         self.tenant_id = tenant_id
+        self.api_key = api_key
         self.llm_model = llm_model
         self.max_rounds = max_rounds
         self.use_parallel = use_parallel
+
+        # Set global default workspace for claude_code_edit
+        try:
+            from agentscope.scripts._claude_code import set_default_workspace
+            set_default_workspace(str(self.workspace_dir))
+            logger.info(f"[HiveCoreRunner] Set default workspace: {self.workspace_dir}")
+        except ImportError:
+            pass
         self.enable_acceptance = enable_acceptance
 
         # 确保工作目录存在
@@ -117,11 +232,16 @@ class HiveCoreRunner:
         self._kpi_tracker: Any = None
         self._system_registry: Any = None
 
-        # P1 增强: Agent 同步和选择（暂时禁用以避免 async/sync 混合问题）
-        self._agent_sync_enabled: bool = False
+        # P1 增强: Agent 同步和选择（启用以支持前端配置的团队成员）
+        self._agent_sync_enabled: bool = True
 
         # 进度更新回调
         self._progress_callback: Optional[Callable[[str, str, str, int], None]] = None
+
+        # 容器隔离支持 - 强制使用 ECS Fargate 容器
+        self._runtime_workspace: Any = None
+        # ECS 必需模式，禁用本地文件系统操作
+        self._use_container: bool = True  # 强制启用，不可配置
 
     def set_progress_callback(
         self,
@@ -133,6 +253,92 @@ class HiveCoreRunner:
             callback: 回调函数，签名为 (phase, agent, task, percent)
         """
         self._progress_callback = callback
+
+    async def _start_container_workspace(self) -> None:
+        """启动容器隔离的工作区。
+
+        使用 AWSRuntimeWorkspace 启动独立的 ECS Fargate 任务，
+        确保文件操作在 ECS 容器内进行，而不是在宿主机上。
+
+        注意：此方法强制使用 ECS 容器，如果启动失败将抛出异常。
+        """
+        try:
+            from agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+            from agentscope.scripts._claude_code import set_ecs_context
+
+            self._update_progress("starting_ecs", "", "Starting AWS ECS workspace", 5)
+
+            # 创建 AWSRuntimeWorkspace（ECS Fargate 任务）
+            self._runtime_workspace = AWSRuntimeWorkspace(
+                execution_id=f"exec-{self.execution_round_id[:8]}",
+                tenant_id=self.tenant_id or f"tenant-{self.project.id}",
+                project_id=str(self.project.id),
+                cluster_name="hivecore-cluster",
+                task_definition="hivecore-sandbox",
+                region="ap-northeast-1",
+                timeout=1800,  # 30分钟超时
+            )
+
+            # 启动 ECS 任务
+            success = await self._runtime_workspace.start()
+            if not success:
+                raise RuntimeError("Failed to start AWS ECS task")
+
+            logger.info(
+                f"[HiveCoreRunner] ECS task started: {self._runtime_workspace.task_arn}"
+            )
+
+            # 设置 ECS 上下文，让 claude_code_edit 在 ECS 容器内执行
+            set_ecs_context(
+                task_arn=self._runtime_workspace.task_arn,
+                cluster="hivecore-cluster",
+                region="ap-northeast-1",
+                container_name="sandbox",
+                workspace="/workspace",
+            )
+
+            # 更新 workspace_dir 为容器内路径
+            self.workspace_dir = "/workspace"
+
+            logger.info("[HiveCoreRunner] ECS context set for claude_code_edit")
+
+        except Exception as e:
+            logger.error(f"[HiveCoreRunner] Failed to start ECS workspace: {e}")
+            # 不再 fallback 到本地模式，直接抛出异常
+            raise RuntimeError(
+                f"ECS container isolation is required but failed to start: {e}. "
+                f"Please ensure ECS cluster 'hivecore-cluster' and task definition "
+                f"'hivecore-sandbox' are configured correctly."
+            ) from e
+
+    async def _stop_container_workspace(self) -> None:
+        """停止容器工作区并清理资源。"""
+        if self._runtime_workspace:
+            try:
+                from agentscope.scripts._claude_code import clear_container_context, set_default_workspace
+
+                # 清除容器上下文
+                clear_container_context()
+
+                # 清除全局默认 workspace
+                set_default_workspace(None)
+
+                # 停止 ECS 任务
+                await self._runtime_workspace.stop()
+
+                logger.info("[HiveCoreRunner] ECS task stopped")
+
+            except Exception as e:
+                logger.warning(f"[HiveCoreRunner] Error stopping ECS workspace: {e}")
+            finally:
+                self._runtime_workspace = None
+        else:
+            # 即使没有使用容器，也清除全局默认 workspace
+            try:
+                from agentscope.scripts._claude_code import set_default_workspace
+                set_default_workspace(None)
+            except ImportError:
+                pass
 
     def _update_progress(
         self,
@@ -151,27 +357,21 @@ class HiveCoreRunner:
         """
         if self._progress_callback:
             try:
-                import inspect
-                result = self._progress_callback(phase, agent, task, percent)
-                # 如果回调是 async 函数，需要 await
-                if inspect.iscoroutine(result):
-                    # 在 async 上下文中，使用 create_task 或 asyncio.ensure_future
-                    # 但这里在同步上下文中，所以用 asyncio.run 会创建新的事件循环
-                    # 简单的解决方案是忽略进度更新，或者在真正需要时重构
-                    import asyncio
-                    try:
-                        loop = asyncio.get_event_loop()
-                        if loop.is_running():
-                            # 事件循环正在运行，创建任务
-                            asyncio.create_task(result)
-                        else:
-                            # 事件循环未运行，运行它
-                            asyncio.run(result)
-                    except RuntimeError:
-                        # 没有事件循环，忽略
-                        pass
+                import asyncio
+                try:
+                    loop = asyncio.get_running_loop()
+                    # 在运行的 async 上下文中，创建后台任务
+                    asyncio.ensure_future(self._progress_callback(phase, agent, task, percent))
+                except RuntimeError:
+                    # 没有运行的事件循环，直接调用
+                    result = self._progress_callback(phase, agent, task, percent)
+                    # 如果返回协程，需要处理
+                    import inspect
+                    if inspect.iscoroutine(result):
+                        asyncio.run(result)
             except Exception as e:
-                logger.warning(f"Progress callback failed: {e}")
+                # 进度更新失败不影响执行流程，只记录日志
+                logger.debug(f"Progress callback failed: {e}")
 
     def _initialize_llm(self) -> Any:
         """初始化 LLM 模型。
@@ -202,6 +402,7 @@ class HiveCoreRunner:
             llm: LLM 模型实例
 
         初始化的组件:
+        - ObservabilityHub + WebhookExporter: 可观测性数据推送
         - SystemRegistry: 用户和 AA 绑定管理
         - ProjectPool: 项目上下文管理
         - MemoryPool: 内存池
@@ -212,6 +413,8 @@ class HiveCoreRunner:
         - ExecutionLoop: 执行循环
 
         来源:
+        - ObservabilityHub: agentscope/src/agentscope/observability/_hub.py:18-44
+        - WebhookExporter: agentscope/src/agentscope/observability/_webhook.py:16-58
         - SystemRegistry: agentscope/src/agentscope/ones/_system.py:45-63
         - ProjectPool: agentscope/src/agentscope/ones/memory.py:591-608
         - MemoryPool: agentscope/src/agentscope/ones/memory.py:621-633
@@ -235,6 +438,73 @@ class HiveCoreRunner:
 
         self._update_progress("initializing_components", "", "Initializing HiveCore components", 20)
 
+        # DEBUG: Print to verify code execution
+        print(f"[HiveCoreRunner] _initialize_hivecore_components called for project {self.project.id}")
+
+        # 0. 启用 AgentScope tracing（用于收集 token 使用情况）
+        try:
+            from agentscope import _config
+            _config.trace_enabled = True
+            _config.current_project_id = str(self.project.id)
+            logger.info(
+                f"[HiveCoreRunner] Tracing enabled: trace_enabled=True, "
+                f"project_id={_config.current_project_id}"
+            )
+            print(f"[HiveCoreRunner] Tracing enabled: project_id={_config.current_project_id}")
+        except Exception as e:
+            logger.warning(f"[HiveCoreRunner] Failed to enable tracing: {e}")
+            print(f"[HiveCoreRunner] Failed to enable tracing: {e}")
+
+        # 1. 初始化 ObservabilityHub + WebhookExporter
+        # 将 HiveCore 的可观测性数据推送到 Django Backend
+        try:
+            from agentscope.observability import ObservabilityHub, WebhookExporter
+
+            backend_url = getattr(settings, 'INTERNAL_API_URL', 'http://localhost:8000')
+            observability_api_url = f"{backend_url}/api/v1/observability"
+
+            # 使用传入的 api_key (避免在 async 上下文中访问 Django ORM)
+            api_key = self.api_key
+
+            print(f"[HiveCoreRunner] Initializing WebhookExporter: url={observability_api_url}, has_key={bool(api_key)}")
+
+            exporter = WebhookExporter(
+                api_url=observability_api_url,
+                api_key=api_key,
+                timeout=10.0,
+                async_mode=True,  # 异步推送，不阻塞执行
+            )
+
+            hub = ObservabilityHub()
+            hub.set_webhook(exporter)
+            logger.info(
+                f"[HiveCoreRunner] WebhookExporter configured: "
+                f"api_url={observability_api_url}, "
+                f"has_api_key={bool(api_key)}"
+            )
+            print(f"[HiveCoreRunner] WebhookExporter configured successfully!")
+        except Exception as e:
+            import traceback
+            logger.warning(
+                f"[HiveCoreRunner] Failed to configure WebhookExporter: {e}\n"
+                f"Traceback: {traceback.format_exc()}"
+            )
+            print(f"[HiveCoreRunner] WebhookExporter FAILED: {e}")
+            print(f"Traceback: {traceback.format_exc()}")
+
+        # 0. 初始化 Agent 注册表 (在使用 AssistantOrchestrator 之前)
+        from execution.services.agent_registry import AgentRegistryService
+        init_result = AgentRegistryService.initialize_registry()
+        logger.info(
+            f"[HiveCoreRunner] Registry initialized: "
+            f"path={init_result['registry_path']}, "
+            f"domains={init_result['core_domains_registered']}, "
+            f"agents={init_result['builtin_agents_registered']}"
+        )
+
+        # 获取注册表路径供后续使用
+        registry_path = AgentRegistryService.get_registry_for_orchestrator()
+
         # 1. SystemRegistry
         self._system_registry = SystemRegistry()
 
@@ -255,9 +525,13 @@ class HiveCoreRunner:
             model_config_name=getattr(settings, 'HIVECORE_MODEL_CONFIG', None),
         )
 
-        # 从 registry 加载已注册的 agents
-        loaded_count = self._orchestrator.load_from_registry()
+        # 从 registry 加载已注册的 agents (传递正确的路径)
+        loaded_count = self._orchestrator.load_from_registry(registry_path=registry_path)
         logger.info(f"[HiveCoreRunner] Loaded {loaded_count} agents from registry")
+
+        # 设置 workspace_dir 到 orchestrator，用于动态生成的 agent
+        self._orchestrator.workspace_dir = str(self.workspace_dir)
+        logger.info(f"[HiveCoreRunner] Set orchestrator.workspace_dir = {self.workspace_dir}")
 
         # P1 增强: 同步 Backend Agent 到 HiveCore
         if self._agent_sync_enabled:
@@ -284,10 +558,7 @@ class HiveCoreRunner:
                 acceptance_agent = AcceptanceAgentAdapter.initialize_agent(
                     model=llm,
                     project_id=str(self.project.id),
-                    runtime_workspace=None,  # 暂不支持 RuntimeWorkspace
-                    playwright_mcp=None,  # 暂不支持 Playwright
-                    http_port=None,
-                    default_timeout=120,
+                    runtime_workspace=self._runtime_workspace,  # 传递 ECS runtime_workspace
                 )
                 logger.info("[HiveCoreRunner] AcceptanceAgent initialized (P1 enhanced)")
             except Exception as e:
@@ -320,7 +591,7 @@ class HiveCoreRunner:
 
         Returns:
             Backend 兼容的结果字典，包含:
-            - status: 'completed' 或 'failed'
+            - status: 'completed' �� 'failed'
             - summary: 执行摘要
             - total_tokens: 总 token 数
             - total_cost: 总成本
@@ -328,7 +599,18 @@ class HiveCoreRunner:
             - deliverables: 交付物字典
             - rounds: 轮次结果列表
         """
+        # DEBUG: Verify code is loaded
+        import sys
+        import os
+        print(f"[HiveCoreRunner.run] ENTRY POINT - project={self.project.id}, python_version={sys.version_info.major}.{sys.version_info.minor}")
+        print(f"[HiveCoreRunner.run] File location: {__file__}")
+        print(f"[HiveCoreRunner.run] PWD: {os.getcwd()}")
+        logger.info(f"[HiveCoreRunner.run] Starting execution for project {self.project.id}")
+
         self._update_progress("starting", "", "Starting HiveCore execution", 10)
+
+        # 启动容器工作区（用于隔离文件操作）
+        await self._start_container_workspace()
 
         try:
             # 1. 初始化 LLM
@@ -362,8 +644,8 @@ class HiveCoreRunner:
             # 5. 执行任务
             self._update_progress("executing", "", "Running agents", 40)
 
-            # 使用 sync 版本的 run_cycle (避免 async 兼容性问题)
-            report = self._execution_loop.run_cycle(
+            # 使用 async 版本避免事件循环冲突
+            report = await self._execution_loop.run_cycle_async(
                 intent=intent,
                 acceptance=acceptance,
                 baseline_cost=1.0,  # 归一化 baseline
@@ -389,9 +671,8 @@ class HiveCoreRunner:
             result = ExecutionReportAdapter.to_dict(report, execution_round)
 
             # 更新 ExecutionRound
-            # ExecutionReportAdapter.update_execution_round 使用了 ORM，也需要包装
+            # 使用 sync_to_async 包装 ORM 操作
             from execution.models import ExecutionRound as ER
-            save_round = sync_to_async(lambda r: r.save(), thread_sensitive=True)
 
             # 更新统计信息
             if hasattr(report.kpi, "token_cost_snapshot"):
@@ -403,17 +684,31 @@ class HiveCoreRunner:
             if hasattr(report.kpi, "total_llm_calls"):
                 execution_round.total_llm_calls = report.kpi.total_llm_calls
 
-            # 更新状态
+            # 更新状态 - 使用 sync_to_async 包装
             if report.accepted:
-                execution_round.complete(summary="Execution completed successfully")
+                execution_round.status = "completed"
+                execution_round.summary = "Execution completed successfully"
             else:
-                execution_round.fail(error_message="Execution failed acceptance criteria")
+                execution_round.status = "failed"
+                execution_round.error_message = "Execution failed acceptance criteria"
 
             # 更新 summary
             if report.acceptance_result:
                 execution_round.summary = report.acceptance_result.summary or execution_round.summary
 
+            # 设置完成时间
+            from django.utils import timezone
+            execution_round.completed_at = timezone.now()
+
+            # 保存到数据库
+            save_round = sync_to_async(lambda r: r.save(), thread_sensitive=True)
             await save_round(execution_round)
+
+            # ============ 保存执行数据快照到项目 ============
+            # 在执行完成时，将执行数据保存到项目的 execution_snapshot 字段
+            # 这样交付页面可以直接从项目数据中获取执行信息
+            if report.accepted:
+                await save_execution_snapshot_to_project(execution_round, report)
 
             # 同步 memory 回 project - 暂时跳过 (sync_to_project 是 pass 函数)
             # sync_memory = sync_to_async(ProjectMemoryAdapter.sync_to_project, thread_sensitive=True)
@@ -427,6 +722,9 @@ class HiveCoreRunner:
             logger.exception(f"[HiveCoreRunner] Execution failed: {e}")
             self._update_progress("failed", "", str(e), 0)
             raise
+        finally:
+            # 确保容器被停止（无论成功或失败）
+            await self._stop_container_workspace()
 
 
 async def run_hivecore_for_api(
@@ -434,6 +732,7 @@ async def run_hivecore_for_api(
     project_id: str,
     requirement: str,
     tenant_id: str | None = None,
+    api_key: str | None = None,
     llm_model: Any = None,
     workspace_dir: str | None = None,
     max_rounds: int = 3,
@@ -448,6 +747,7 @@ async def run_hivecore_for_api(
         project_id: 项目 ID
         requirement: 用户需求文本
         tenant_id: 租户 ID
+        api_key: 租户 API Key (用于 WebhookExporter)
         llm_model: LLM 模型实例
         workspace_dir: 工作目录路径
         max_rounds: 最大执行轮次
@@ -518,6 +818,7 @@ async def run_hivecore_for_api(
         workspace_dir=workspace_dir,
         execution_round_id=execution_round_id,
         tenant_id=tenant_id,
+        api_key=api_key,
         llm_model=llm_model,
         max_rounds=max_rounds,
         use_parallel=use_parallel,
