@@ -374,6 +374,71 @@ class HiveCoreRunner:
                 # 进度更新失败不影响执行流程，只记录日志
                 logger.debug(f"Progress callback failed: {e}")
 
+    def _update_team_member_status(
+        self,
+        agent_id: str,
+        agent_name: str,
+        event_type: str,
+    ) -> None:
+        """更新 TeamMember 状态。
+
+        根据 agent 事件类型更新对应 TeamMember 的状态到数据库。
+
+        Args:
+            agent_id: Agent ID（如 metaso_xxx）
+            agent_name: Agent 名称
+            event_type: 事件类型 (agent_started, agent_completed, agent_error)
+        """
+        try:
+            from api.models import TeamMember, Agent
+
+            # 映射事件类型到 TeamMember 状态
+            status_map = {
+                'agent_started': 'Working',
+                'agent_completed': 'Complete',
+                'agent_error': 'Error',
+            }
+
+            new_status = status_map.get(event_type)
+            if not new_status:
+                return
+
+            # 尝试通过 agent_no 匹配（agent_id 通常是 metaso_xxx 格式）
+            # 或通过 agent name 匹配
+            team_members = TeamMember.objects.filter(
+                project_id=self.project.id
+            ).select_related('agent')
+
+            updated = False
+            for tm in team_members:
+                # 匹配方式1: agent_no 包含 agent_id
+                # 匹配方式2: agent name 匹配
+                # 匹配方式3: role 匹配 agent_name
+                if (tm.agent and (
+                    tm.agent.agent_no == agent_id or
+                    agent_id in (tm.agent.agent_no or '') or
+                    tm.agent.name == agent_name or
+                    tm.role == agent_name
+                )):
+                    tm.status = new_status
+                    tm.save(update_fields=['status'])
+                    updated = True
+                    logger.info(
+                        f"[TeamMember] Updated status: project={self.project.id}, "
+                        f"agent={tm.agent.name if tm.agent else 'N/A'}, "
+                        f"status={new_status}"
+                    )
+                    break
+
+            if not updated:
+                logger.debug(
+                    f"[TeamMember] No matching member found for agent_id={agent_id}, "
+                    f"agent_name={agent_name}"
+                )
+
+        except Exception as e:
+            logger.warning(f"[TeamMember] Failed to update status: {e}")
+
     def _initialize_llm(self) -> Any:
         """初始化 LLM 模型。
 
@@ -565,15 +630,16 @@ class HiveCoreRunner:
             except Exception as e:
                 logger.warning(f"[HiveCoreRunner] Failed to initialize AcceptanceAgent: {e}")
 
-        # 9. 创建 agent 执行事件回调（用于 SSE 进度更新）
+        # 9. 创建 agent 执行事件回调（用于 SSE 进度更新 + TeamMember 状态更新）
         def _create_agent_event_callback():
             """创建 agent 执行事件回调函数。
 
             这个回调会在每个 agent 执行前后被调用，
-            用于发布 agent_started/agent_completed/agent_error 事件到 Redis SSE。
+            用于发布 agent_started/agent_completed/agent_error 事件到 Redis SSE，
+            并同步更新 TeamMember 的状态到数据库。
             """
             def callback(agent_id: str, event_type: str, node_id: str, message: str):
-                """发布 agent 执行事件到 Redis。
+                """发布 agent 执行事件到 Redis 并更新 TeamMember 状态。
 
                 Args:
                     agent_id: Agent ID
@@ -594,7 +660,7 @@ class HiveCoreRunner:
                         except Exception:
                             pass
 
-                    # 发布事件
+                    # 发布事件到 Redis SSE
                     publish_agent_event(
                         execution_round_id=self.execution_round_id,
                         tenant_id=self.tenant_id or "",
@@ -604,6 +670,10 @@ class HiveCoreRunner:
                         output=message if event_type == "agent_completed" else "",
                         error=message if event_type == "agent_error" else "",
                     )
+
+                    # 同步更新 TeamMember 状态到数据库
+                    self._update_team_member_status(agent_id, agent_name, event_type)
+
                 except Exception as e:
                     logger.debug(f"[AgentCallback] Failed to publish event: {e}")
 
