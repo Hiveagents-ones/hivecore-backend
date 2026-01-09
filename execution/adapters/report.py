@@ -107,10 +107,10 @@ class ExecutionReportAdapter:
             "kpi": {
                 "baseline_cost": report.kpi.baseline_cost,
                 "observed_cost": report.kpi.observed_cost,
-                "cost_ratio": report.kpi.cost_ratio,
+                "cost_reduction": report.kpi.cost_reduction,
                 "baseline_time": report.kpi.baseline_time,
                 "observed_time": report.kpi.observed_time,
-                "time_ratio": report.kpi.time_ratio,
+                "time_reduction": report.kpi.time_reduction,
             } if hasattr(report.kpi, "baseline_cost") else {},
             # 验收结果 (如果有)
             "acceptance_result": report.acceptance_result.to_dict() if report.acceptance_result else None,
