@@ -25,13 +25,12 @@ class ProjectMemoryAdapter:
 
         来源: agentscope/src/agentscope/ones/memory.py:591-608
         """
-        from agentscope.ones.memory_pool import ProjectMemory
+        from agentscope.ones import ProjectMemory
 
         # 创建基础 ProjectMemory
         # 注意: 不添加假数据，只使用实际字段
         memory = ProjectMemory(
             project_id=str(project.id),
-            project_name=project.name,
         )
 
         # TODO: 从实际数据源同步决策记录
