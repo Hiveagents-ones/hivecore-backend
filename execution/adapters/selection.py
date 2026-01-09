@@ -165,7 +165,7 @@ class AgentSelectionAdapter:
 
         来源: agentscope/src/agentscope/aa/__init__.py 中的 AgentProfile 定义
         """
-        from agentscope.aa import AgentProfile, Capability
+        from agentscope.aa import AgentProfile
 
         synced_count = 0
 
@@ -430,7 +430,7 @@ class AgentSelectionAdapter:
 
         来源: agentscope/src/agentscope/aa/__init__.py:AgentProfile
         """
-        from agentscope.aa import AgentProfile, Capability
+        from agentscope.aa import AgentProfile
 
         capabilities = AgentSelectionAdapter._parse_agent_capabilities(backend_agent)
 
