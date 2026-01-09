@@ -22,6 +22,7 @@ import logging
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from asgiref.sync import sync_to_async
 from django.conf import settings
 
 from api.models import Project
@@ -395,7 +396,7 @@ class HiveCoreRunner:
             logger.error(f"[HiveCoreRunner] Failed to initialize LLM: {e}")
             raise
 
-    def _initialize_hivecore_components(self, llm: Any) -> None:
+    async def _initialize_hivecore_components(self, llm: Any) -> None:
         """初始化 HiveCore 核心组件。
 
         Args:
@@ -536,7 +537,7 @@ class HiveCoreRunner:
         # P1 增强: 同步 Backend Agent 到 HiveCore
         if self._agent_sync_enabled:
             self._update_progress("syncing_agents", "", "Syncing Backend agents to HiveCore", 22)
-            sync_result = AgentSyncService.sync_all_agents(self._orchestrator)
+            sync_result = await sync_to_async(AgentSyncService.sync_all_agents)(self._orchestrator)
             logger.info(
                 f"[HiveCoreRunner] Synced {sync_result['synced_count']}/{sync_result['total_count']} "
                 f"Backend agents to HiveCore"
@@ -564,7 +565,51 @@ class HiveCoreRunner:
             except Exception as e:
                 logger.warning(f"[HiveCoreRunner] Failed to initialize AcceptanceAgent: {e}")
 
-        # 9. ExecutionLoop
+        # 9. 创建 agent 执行事件回调（用于 SSE 进度更新）
+        def _create_agent_event_callback():
+            """创建 agent 执行事件回调函数。
+
+            这个回调会在每个 agent 执行前后被调用，
+            用于发布 agent_started/agent_completed/agent_error 事件到 Redis SSE。
+            """
+            def callback(agent_id: str, event_type: str, node_id: str, message: str):
+                """发布 agent 执行事件到 Redis。
+
+                Args:
+                    agent_id: Agent ID
+                    event_type: 事件类型 (agent_started, agent_completed, agent_error)
+                    node_id: 任务节点 ID
+                    message: 任务描述或输出内容
+                """
+                try:
+                    from observability.pubsub import publish_agent_event
+
+                    # 获取 agent 名称
+                    agent_name = agent_id
+                    if self._system_registry:
+                        try:
+                            agent_info = self._system_registry.get(agent_id)
+                            if agent_info:
+                                agent_name = getattr(agent_info, 'name', agent_id)
+                        except Exception:
+                            pass
+
+                    # 发布事件
+                    publish_agent_event(
+                        execution_round_id=self.execution_round_id,
+                        tenant_id=self.tenant_id or "",
+                        event_type=event_type,  # type: ignore
+                        agent_name=agent_name,
+                        task=message[:200],  # 限制长度
+                        output=message if event_type == "agent_completed" else "",
+                        error=message if event_type == "agent_error" else "",
+                    )
+                except Exception as e:
+                    logger.debug(f"[AgentCallback] Failed to publish event: {e}")
+
+            return callback
+
+        # 10. ExecutionLoop
         self._execution_loop = ExecutionLoop(
             project_pool=self._project_pool,
             memory_pool=self._memory_pool,
@@ -579,6 +624,7 @@ class HiveCoreRunner:
             enable_parallel_execution=self.use_parallel,
             enable_agent_msghub=True,  # 启用 MsgHub 进行 Agent 通信
             enable_task_validation=False,  # 暂不启用任务级验证
+            on_agent_execute=_create_agent_event_callback(),  # 添加 agent 执行事件回调
         )
 
         # 设置 LLM 到 orchestrator 的 team_selector
@@ -617,7 +663,7 @@ class HiveCoreRunner:
             llm = self._initialize_llm()
 
             # 2. 初始化 HiveCore 组件
-            self._initialize_hivecore_components(llm)
+            await self._initialize_hivecore_components(llm)
 
             # 3. 构建 IntentRequest 和 AcceptanceCriteria
             self._update_progress("building_intent", "", "Analyzing requirements", 25)
