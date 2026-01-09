@@ -709,9 +709,13 @@ class HiveCoreRunner:
             self._update_progress("finalizing", "", "Processing results", 90)
 
             # 获取 ExecutionRound 实例 - 使用 sync_to_async 包装
+            # 使用 select_related 预加载 project，避免后续懒加载触发同步 ORM 错误
             from asgiref.sync import sync_to_async
-            get_round = sync_to_async(ExecutionRound.objects.get, thread_sensitive=True)
-            execution_round = await get_round(id=self.execution_round_id)
+            get_round = sync_to_async(
+                lambda: ExecutionRound.objects.select_related('project').get(id=self.execution_round_id),
+                thread_sensitive=True
+            )
+            execution_round = await get_round()
 
             # 转换为 Backend 格式
             result = ExecutionReportAdapter.to_dict(report, execution_round)
@@ -827,13 +831,14 @@ async def run_hivecore_for_api(
             # 使用 sync_to_async 包装 ORM 调用
             get_progress = sync_to_async(ExecutionProgress.objects.get, thread_sensitive=True)
             progress = await get_progress(execution_round_id=execution_round_id)
-            progress.update_phase(phase, agent, task)
-            if percent > 0:
-                progress.update_progress(percent)
 
-            # 保存 progress
-            save_progress = sync_to_async(progress.save, thread_sensitive=True)
-            await save_progress()
+            # 使用 sync_to_async 包装模型方法调用（这些方法内部有 .save()）
+            update_phase_async = sync_to_async(progress.update_phase, thread_sensitive=True)
+            await update_phase_async(phase, agent, task)
+
+            if percent > 0:
+                update_progress_async = sync_to_async(progress.update_progress, thread_sensitive=True)
+                await update_progress_async(percent)
 
             # 推送 SSE 事件
             get_round = sync_to_async(
