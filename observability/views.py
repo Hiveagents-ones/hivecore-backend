@@ -9,6 +9,7 @@ Provides:
 
 import json
 import logging
+from decimal import Decimal, ROUND_HALF_UP
 
 from django.conf import settings
 
@@ -106,6 +107,14 @@ class IngestUsageView(APIView):
                 pass
 
         # Create usage record
+        # Convert cost_usd to Decimal with proper rounding for DecimalField
+        cost_usd_decimal = Decimal(str(data['cost_usd'])).quantize(
+            Decimal('0.000001'), rounding=ROUND_HALF_UP
+        )
+        # Clamp to max value (max_digits=10, decimal_places=6 => max 9999.999999)
+        if cost_usd_decimal > Decimal('9999.999999'):
+            cost_usd_decimal = Decimal('9999.999999')
+
         usage = UsageRecord.objects.create(
             tenant=tenant,
             project=django_project,  # Link to Django Project if found
@@ -117,7 +126,7 @@ class IngestUsageView(APIView):
             input_tokens=data['input_tokens'],
             output_tokens=data['output_tokens'],
             total_tokens=data['total_tokens'],
-            cost_usd=data['cost_usd'],
+            cost_usd=cost_usd_decimal,
             duration_ms=data['duration_ms'],
             span_id=data.get('span_id', ''),
         )
@@ -184,6 +193,13 @@ class IngestExecutionView(APIView):
                 pass
 
         # Update or create execution record
+        # Convert total_cost_usd to Decimal with proper rounding for DecimalField
+        total_cost_decimal = Decimal(str(data.get('total_cost_usd', 0))).quantize(
+            Decimal('0.000001'), rounding=ROUND_HALF_UP
+        )
+        if total_cost_decimal > Decimal('9999.999999'):
+            total_cost_decimal = Decimal('9999.999999')
+
         execution, created = ExecutionRecord.objects.update_or_create(
             execution_id=execution_id,
             defaults={
@@ -202,7 +218,7 @@ class IngestExecutionView(APIView):
                 'error_message': data.get('error_message', ''),
                 'llm_calls': data.get('llm_calls', 0),
                 'total_tokens': data.get('total_tokens', 0),
-                'total_cost_usd': data.get('total_cost_usd', 0),
+                'total_cost_usd': total_cost_decimal,
             }
         )
 

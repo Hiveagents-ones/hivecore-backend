@@ -32,9 +32,19 @@ class UsageRecordIngestSerializer(serializers.Serializer):
     input_tokens = serializers.IntegerField(default=0)
     output_tokens = serializers.IntegerField(default=0)
     total_tokens = serializers.IntegerField(default=0)
-    cost_usd = serializers.DecimalField(max_digits=10, decimal_places=6, default=0)
+    cost_usd = serializers.FloatField(default=0)  # Changed to FloatField to accept any precision
     duration_ms = serializers.FloatField(default=0)
     span_id = serializers.CharField(max_length=100, allow_blank=True, default='')
+
+    def validate_cost_usd(self, value):
+        """Round cost_usd to 6 decimal places to match model constraints."""
+        # Round to 6 decimal places and also ensure max_digits=10 constraint
+        # max_digits=10, decimal_places=6 means: 9999.999999 is the max value
+        rounded = round(float(value), 6)
+        # Ensure we don't exceed 9999.999999
+        if rounded > 9999.999999:
+            rounded = 9999.999999
+        return rounded
 
 
 class ExecutionRecordSerializer(serializers.ModelSerializer):
@@ -73,9 +83,14 @@ class ExecutionRecordIngestSerializer(serializers.Serializer):
     error_message = serializers.CharField(allow_blank=True, default='')
     llm_calls = serializers.IntegerField(default=0)
     total_tokens = serializers.IntegerField(default=0)
-    total_cost_usd = serializers.DecimalField(
-        max_digits=10, decimal_places=6, default=0
-    )
+    total_cost_usd = serializers.FloatField(default=0)  # Changed to FloatField to accept any precision
+
+    def validate_total_cost_usd(self, value):
+        """Round total_cost_usd to 6 decimal places to match model constraints."""
+        rounded = round(float(value), 6)
+        if rounded > 9999.999999:
+            rounded = 9999.999999
+        return rounded
 
 
 class TimelineEventSerializer(serializers.ModelSerializer):
