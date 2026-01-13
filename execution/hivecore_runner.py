@@ -268,7 +268,7 @@ class HiveCoreRunner:
             from agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
             from agentscope.scripts._claude_code import set_ecs_context
 
-            self._update_progress("starting_ecs", "", "Starting AWS ECS workspace", 5)
+            await self._update_progress_async("starting_ecs", "", "Starting AWS ECS workspace", 5)
 
             # 创建 AWSRuntimeWorkspace（ECS Fargate 任务）
             self._runtime_workspace = AWSRuntimeWorkspace(
@@ -360,7 +360,7 @@ class HiveCoreRunner:
             return
 
         try:
-            self._update_progress("syncing_files", "", "Syncing generated files", 92)
+            await self._update_progress_async("syncing_files", "", "Syncing generated files", 92)
 
             # 1. 列出工作区中的所有文件
             files = await self._runtime_workspace.list_files_async(max_files=50)
@@ -448,11 +448,35 @@ class HiveCoreRunner:
                 except Exception as e:
                     logger.warning(f"[HiveCoreRunner] Failed to save artifact {file_path}: {e}")
 
-            self._update_progress("syncing_files", "", "Files synced successfully", 95)
+            await self._update_progress_async("syncing_files", "", "Files synced successfully", 95)
             logger.info(f"[HiveCoreRunner] Synced {len(file_contents)} artifacts to database")
 
         except Exception as e:
             logger.exception(f"[HiveCoreRunner] Error syncing workspace files: {e}")
+
+    async def _update_progress_async(
+        self,
+        phase: str,
+        agent: str = "",
+        task: str = "",
+        percent: int = 0,
+    ) -> None:
+        """更新执行进度 (异步版本)。
+
+        Args:
+            phase: 执行阶段
+            agent: 当前 Agent
+            task: 当前任务
+            percent: 进度百分比
+        """
+        if self._progress_callback:
+            try:
+                await self._progress_callback(phase, agent, task, percent)
+                logger.info(f"[Progress] Updated: phase={phase}, agent={agent}, task={task}, percent={percent}")
+            except Exception as e:
+                logger.warning(f"Progress callback failed: {e}")
+                import traceback
+                logger.warning(f"Progress callback traceback: {traceback.format_exc()}")
 
     def _update_progress(
         self,
@@ -461,7 +485,7 @@ class HiveCoreRunner:
         task: str = "",
         percent: int = 0,
     ) -> None:
-        """更新执行进度。
+        """更新执行进度 (同步包装版本，用于非 async 上下文)。
 
         Args:
             phase: 执行阶段
@@ -472,20 +496,30 @@ class HiveCoreRunner:
         if self._progress_callback:
             try:
                 import asyncio
+                from asgiref.sync import async_to_sync
                 try:
                     loop = asyncio.get_running_loop()
-                    # 在运行的 async 上下文中，创建后台任务
-                    asyncio.ensure_future(self._progress_callback(phase, agent, task, percent))
+                    # 在运行的 async 上下文中，创建任务并尝试在后台执行
+                    # 注意: 这里需要确保任务被执行，而不仅仅是创建
+                    task_obj = asyncio.ensure_future(self._progress_callback(phase, agent, task, percent))
+                    # 添加错误处理回调
+                    def _on_done(fut):
+                        if fut.exception():
+                            logger.warning(f"Progress callback async error: {fut.exception()}")
+                        else:
+                            logger.info(f"[Progress] Updated (async): phase={phase}, agent={agent}, task={task[:50]}..., percent={percent}")
+                    task_obj.add_done_callback(_on_done)
                 except RuntimeError:
-                    # 没有运行的事件循环，直接调用
-                    result = self._progress_callback(phase, agent, task, percent)
-                    # 如果返回协程，需要处理
-                    import inspect
-                    if inspect.iscoroutine(result):
-                        asyncio.run(result)
+                    # 没有运行的事件循环，使用 async_to_sync 包装
+                    async def _run_callback():
+                        await self._progress_callback(phase, agent, task, percent)
+                    async_to_sync(_run_callback)()
+                    logger.info(f"[Progress] Updated (sync): phase={phase}, agent={agent}, task={task[:50]}..., percent={percent}")
             except Exception as e:
                 # 进度更新失败不影响执行流程，只记录日志
-                logger.debug(f"Progress callback failed: {e}")
+                logger.warning(f"Progress callback failed: {e}")
+                import traceback
+                logger.warning(f"Progress callback traceback: {traceback.format_exc()}")
 
     def _update_team_member_status(
         self,
@@ -631,7 +665,7 @@ class HiveCoreRunner:
         from agentscope.ones import spawn_modular_agent
         from functools import partial
 
-        self._update_progress("initializing_components", "", "Initializing HiveCore components", 20)
+        await self._update_progress_async("initializing_components", "", "Initializing HiveCore components", 20)
 
         # DEBUG: Print to verify code execution
         print(f"[HiveCoreRunner] _initialize_hivecore_components called for project {self.project.id}")
@@ -739,7 +773,7 @@ class HiveCoreRunner:
 
         # P1 增强: 同步 Backend Agent 到 HiveCore
         if self._agent_sync_enabled:
-            self._update_progress("syncing_agents", "", "Syncing Backend agents to HiveCore", 22)
+            await self._update_progress_async("syncing_agents", "", "Syncing Backend agents to HiveCore", 22)
             sync_result = await sync_to_async(AgentSyncService.sync_all_agents)(self._orchestrator)
             logger.info(
                 f"[HiveCoreRunner] Synced {sync_result['synced_count']}/{sync_result['total_count']} "
@@ -861,7 +895,7 @@ class HiveCoreRunner:
         print(f"[HiveCoreRunner.run] PWD: {os.getcwd()}")
         logger.info(f"[HiveCoreRunner.run] Starting execution for project {self.project.id}")
 
-        self._update_progress("starting", "", "Starting HiveCore execution", 10)
+        await self._update_progress_async("starting", "", "Starting HiveCore execution", 10)
 
         # 启动容器工作区（用于隔离文件操作）
         await self._start_container_workspace()
@@ -874,7 +908,7 @@ class HiveCoreRunner:
             await self._initialize_hivecore_components(llm)
 
             # 3. 构建 IntentRequest 和 AcceptanceCriteria
-            self._update_progress("building_intent", "", "Analyzing requirements", 25)
+            await self._update_progress_async("building_intent", "", "Analyzing requirements", 25)
 
             intent = IntentRequestAdapter.from_requirement(
                 requirement=self.requirement,
@@ -890,13 +924,13 @@ class HiveCoreRunner:
             )
 
             # 4. 同步 ProjectMemory
-            self._update_progress("syncing_memory", "", "Syncing project memory", 30)
+            await self._update_progress_async("syncing_memory", "", "Syncing project memory", 30)
             project_memory = ProjectMemoryAdapter.from_project(self.project)
             # 设置到 execution loop
             self._execution_loop._project_memories[str(self.project.id)] = project_memory
 
             # 5. 执行任务
-            self._update_progress("executing", "", "Running agents", 40)
+            await self._update_progress_async("executing", "", "Running agents", 40)
 
             # 使用 async 版本避免事件循环冲突
             report = await self._execution_loop.run_cycle_async(
@@ -914,7 +948,7 @@ class HiveCoreRunner:
             )
 
             # 6. 转换结果
-            self._update_progress("finalizing", "", "Processing results", 90)
+            await self._update_progress_async("finalizing", "", "Processing results", 90)
 
             # 获取 ExecutionRound 实例 - 使用 sync_to_async 包装
             # 使用 select_related 预加载 project，避免后续懒加载触发同步 ORM 错误
@@ -978,13 +1012,13 @@ class HiveCoreRunner:
             if self._runtime_workspace:
                 await self._sync_workspace_files_to_artifacts(execution_round)
 
-            self._update_progress("completed", "", "", 100)
+            await self._update_progress_async("completed", "", "", 100)
 
             return result
 
         except Exception as e:
             logger.exception(f"[HiveCoreRunner] Execution failed: {e}")
-            self._update_progress("failed", "", str(e), 0)
+            await self._update_progress_async("failed", "", str(e), 0)
             raise
         finally:
             # 确保容器被停止（无论成功或失败）
