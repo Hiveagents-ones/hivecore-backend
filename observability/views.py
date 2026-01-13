@@ -8,7 +8,11 @@ Provides:
 """
 
 import json
+import logging
+
 from django.conf import settings
+
+logger = logging.getLogger(__name__)
 from django.http import StreamingHttpResponse
 from django.db.models import Sum, Avg, Count, Q
 from django.db.models.functions import TruncHour, TruncDay
@@ -84,13 +88,27 @@ class IngestUsageView(APIView):
 
         serializer = UsageRecordIngestSerializer(data=request.data)
         if not serializer.is_valid():
+            logger.warning(f"[IngestUsage] Validation failed: {serializer.errors}, data={request.data}")
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
         data = serializer.validated_data
 
+        # Map agentscope_project_id to Django Project (if it's a valid ID)
+        django_project = None
+        agentscope_project_id = data.get('agentscope_project_id', '')
+        if agentscope_project_id:
+            try:
+                from api.models import Project
+                # Try to find a Django Project with matching ID
+                django_project = Project.objects.filter(id=agentscope_project_id).first()
+            except Exception:
+                # If lookup fails, continue without project reference
+                pass
+
         # Create usage record
         usage = UsageRecord.objects.create(
             tenant=tenant,
+            project=django_project,  # Link to Django Project if found
             timestamp=data['timestamp'],
             agentscope_project_id=data['agentscope_project_id'],
             agentscope_agent_id=data['agentscope_agent_id'],
@@ -153,11 +171,24 @@ class IngestExecutionView(APIView):
         data = serializer.validated_data
         execution_id = data['execution_id']
 
+        # Map agentscope_project_id to Django Project (if it's a valid ID)
+        django_project = None
+        agentscope_project_id = data.get('agentscope_project_id', '')
+        if agentscope_project_id:
+            try:
+                from api.models import Project
+                # Try to find a Django Project with matching ID
+                django_project = Project.objects.filter(id=agentscope_project_id).first()
+            except Exception:
+                # If lookup fails, continue without project reference
+                pass
+
         # Update or create execution record
         execution, created = ExecutionRecord.objects.update_or_create(
             execution_id=execution_id,
             defaults={
                 'tenant': tenant,
+                'project': django_project,  # Link to Django Project if found
                 'agentscope_project_id': data['agentscope_project_id'],
                 'agentscope_agent_id': data['agentscope_agent_id'],
                 'agent_name': data['agent_name'],
