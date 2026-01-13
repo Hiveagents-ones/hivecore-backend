@@ -74,59 +74,87 @@ class AgentSelectionAdapter:
         "工程师": "general",
     }
 
-    # Backend Agent duty 字段到 HiveCore Agent manifest 路径的映射
-    # 用于在执行时懒加载 HiveCore ModularAgent
-    DUTY_TO_MANIFEST_MAP = {
+    # Backend Agent duty 字段到 HiveCore Agent 目录名的映射
+    # 使用相对目录名，在运行时动态解析绝对路径
+    DUTY_TO_AGENT_DIR_MAP = {
         # 后端开发 -> Django Expert (默认 Python 后端)
-        "后端开发": "/opt/hivecore/backend/src/agentscope/ones/agents/django_expert/manifest.json",
-        "Backend Developer": "/opt/hivecore/backend/src/agentscope/ones/agents/django_expert/manifest.json",
-        "Backend": "/opt/hivecore/backend/src/agentscope/ones/agents/django_expert/manifest.json",
-        "后端": "/opt/hivecore/backend/src/agentscope/ones/agents/django_expert/manifest.json",
+        "后端开发": ("ones_agents", "django_expert"),
+        "Backend Developer": ("ones_agents", "django_expert"),
+        "Backend": ("agent_market", "backend"),
+        "后端": ("ones_agents", "django_expert"),
 
         # 前端开发 -> Vite Expert (默认现代前端)
-        "前端开发": "/opt/hivecore/backend/src/agentscope/ones/agents/vite_expert/manifest.json",
-        "Frontend Developer": "/opt/hivecore/backend/src/agentscope/ones/agents/vite_expert/manifest.json",
-        "Frontend": "/opt/hivecore/backend/src/agentscope/ones/agents/vite_expert/manifest.json",
-        "前端": "/opt/hivecore/backend/src/agentscope/ones/agents/vite_expert/manifest.json",
+        "前端开发": ("ones_agents", "vite_expert"),
+        "Frontend Developer": ("ones_agents", "vite_expert"),
+        "Frontend": ("agent_market", "frontend"),
+        "前端": ("ones_agents", "vite_expert"),
 
-        # 产品/策划 -> Product (使用 builtin_core agent)
-        # 注意: 实际目录名是 product 而非 product_core
-        "产品经理": "/opt/hivecore/backend/agent_market/product/manifest.json",
-        "产品": "/opt/hivecore/backend/agent_market/product/manifest.json",
-        "策划": "/opt/hivecore/backend/agent_market/product/manifest.json",
-        "PM": "/opt/hivecore/backend/agent_market/product/manifest.json",
-        "Product Manager": "/opt/hivecore/backend/agent_market/product/manifest.json",
+        # 产品/策划 -> Product
+        "产品经理": ("agent_market", "product"),
+        "产品": ("agent_market", "product"),
+        "策划": ("agent_market", "product"),
+        "PM": ("agent_market", "product"),
+        "Product Manager": ("agent_market", "product"),
 
-        # 测试 -> QA (使用 builtin_core agent)
-        # 注意: 实际目录名是 qa 而非 qa_core
-        "测试工程师": "/opt/hivecore/backend/agent_market/qa/manifest.json",
-        "QA Engineer": "/opt/hivecore/backend/agent_market/qa/manifest.json",
-        "QA": "/opt/hivecore/backend/agent_market/qa/manifest.json",
-        "测试": "/opt/hivecore/backend/agent_market/qa/manifest.json",
+        # 测试 -> QA
+        "测试工程师": ("agent_market", "qa"),
+        "QA Engineer": ("agent_market", "qa"),
+        "QA": ("agent_market", "qa"),
+        "测试": ("agent_market", "qa"),
 
-        # 建筑/架构 -> Builder/Strategist (使用 builtin_core agent)
-        # 注意: 实际目录名是 builder 而非 builder_core
-        "架构师": "/opt/hivecore/backend/agent_market/builder/manifest.json",
-        "Architect": "/opt/hivecore/backend/agent_market/builder/manifest.json",
-        "架构": "/opt/hivecore/backend/agent_market/builder/manifest.json",
+        # 架构 -> Builder/Strategist
+        "架构师": ("agent_market", "builder"),
+        "Architect": ("agent_market", "builder"),
+        "架构": ("agent_market", "builder"),
+        "策略专家": ("agent_market", "strategist"),
+        "Strategy Expert": ("agent_market", "strategist"),
 
-        # 审查 -> Reviewer (使用 builtin_core agent)
-        # 注意: 实际目录名是 reviewer 而非 reviewer_core
-        "代码审查": "/opt/hivecore/backend/agent_market/reviewer/manifest.json",
-        "Code Reviewer": "/opt/hivecore/backend/agent_market/reviewer/manifest.json",
-        "Reviewer": "/opt/hivecore/backend/agent_market/reviewer/manifest.json",
+        # 审查 -> Reviewer
+        "代码审查": ("agent_market", "reviewer"),
+        "Code Reviewer": ("agent_market", "reviewer"),
+        "Reviewer": ("agent_market", "reviewer"),
 
-        # 设计 -> UX Designer (使用 builtin_core agent)
-        # 注意: 实际目录名是 ux_designer 而非 ux_core
-        "UI/UX": "/opt/hivecore/backend/agent_market/ux_designer/manifest.json",
-        "界面设计": "/opt/hivecore/backend/agent_market/ux_designer/manifest.json",
-        "设计师": "/opt/hivecore/backend/agent_market/ux_designer/manifest.json",
-        "UX Designer": "/opt/hivecore/backend/agent_market/ux_designer/manifest.json",
+        # 设计 -> UX Designer
+        "UI/UX": ("agent_market", "ux_designer"),
+        "界面设计": ("agent_market", "ux_designer"),
+        "设计师": ("agent_market", "ux_designer"),
+        "UX Designer": ("agent_market", "ux_designer"),
     }
+
+    # 缓存 agentscope 基础路径
+    _agentscope_base_path: str | None = None
+
+    @staticmethod
+    def _get_agentscope_base_path() -> str | None:
+        """获取 agentscope 包的基础路径。
+
+        Returns:
+            agentscope 包所在目录的路径，如果找不到返回 None
+        """
+        if AgentSelectionAdapter._agentscope_base_path:
+            return AgentSelectionAdapter._agentscope_base_path
+
+        try:
+            import agentscope
+            from pathlib import Path
+
+            # agentscope.__file__ 指向 __init__.py
+            # 父目录的父目录就是 agentscope 仓库根目录
+            package_path = Path(agentscope.__file__).parent  # .../src/agentscope
+            repo_path = package_path.parent.parent  # .../agentscope
+
+            AgentSelectionAdapter._agentscope_base_path = str(repo_path)
+            logger.debug(f"[AgentSelectionAdapter] agentscope base path: {repo_path}")
+            return str(repo_path)
+        except Exception as e:
+            logger.warning(f"[AgentSelectionAdapter] Failed to get agentscope path: {e}")
+            return None
 
     @staticmethod
     def _get_manifest_path_for_duty(duty: str | None) -> str | None:
         """根据 duty 获取对应的 HiveCore Agent manifest 路径。
+
+        使用动态路径解析，支持开发环境和生产环境。
 
         Args:
             duty: Backend Agent 的 duty 字段值
@@ -134,20 +162,54 @@ class AgentSelectionAdapter:
         Returns:
             manifest.json 的绝对路径，如果找不到映射则返回 None
         """
+        from pathlib import Path
+
         if not duty:
             return None
 
+        # 查找 duty 对应的目录信息
+        dir_info = None
+
         # 精确匹配
-        if duty in AgentSelectionAdapter.DUTY_TO_MANIFEST_MAP:
-            return AgentSelectionAdapter.DUTY_TO_MANIFEST_MAP[duty]
+        if duty in AgentSelectionAdapter.DUTY_TO_AGENT_DIR_MAP:
+            dir_info = AgentSelectionAdapter.DUTY_TO_AGENT_DIR_MAP[duty]
 
         # 模糊匹配 (包含关键词)
-        duty_lower = duty.lower()
-        for key, path in AgentSelectionAdapter.DUTY_TO_MANIFEST_MAP.items():
-            if key.lower() in duty_lower or duty_lower in key.lower():
-                return path
+        if not dir_info:
+            duty_lower = duty.lower()
+            for key, info in AgentSelectionAdapter.DUTY_TO_AGENT_DIR_MAP.items():
+                if key.lower() in duty_lower or duty_lower in key.lower():
+                    dir_info = info
+                    break
 
-        return None
+        if not dir_info:
+            return None
+
+        category, agent_dir = dir_info
+
+        # 获取 agentscope 基础路径
+        base_path = AgentSelectionAdapter._get_agentscope_base_path()
+        if not base_path:
+            logger.warning("[AgentSelectionAdapter] agentscope base path not found")
+            return None
+
+        base = Path(base_path)
+
+        # 根据分类确定完整路径
+        if category == "agent_market":
+            manifest_path = base / "agent_market" / agent_dir / "manifest.json"
+        elif category == "ones_agents":
+            manifest_path = base / "src" / "agentscope" / "ones" / "agents" / agent_dir / "manifest.json"
+        else:
+            return None
+
+        # 验证文件是否存在
+        if manifest_path.exists():
+            logger.debug(f"[AgentSelectionAdapter] Resolved manifest: {duty} -> {manifest_path}")
+            return str(manifest_path)
+        else:
+            logger.warning(f"[AgentSelectionAdapter] Manifest not found: {manifest_path}")
+            return None
 
     @staticmethod
     def sync_backend_agents_to_registry(
@@ -178,23 +240,32 @@ class AgentSelectionAdapter:
                 manifest_path = AgentSelectionAdapter._get_manifest_path_for_duty(backend_agent.duty)
 
                 # 构建 AgentProfile
-                # 来源: agentscope/src/agentscope/aa/__init__.py:AgentProfile
+                # 来源: agentscope/src/agentscope/aa/_types.py:AgentProfile
+                from agentscope.aa import StaticScore
+
+                # 创建默认的 static_score
+                static_score = StaticScore(
+                    performance=0.5,
+                    recognition=0.5,
+                    brand_certified=0.0,
+                    metaso_generated=1.0 if backend_agent.agent_no.startswith("metaso_") else 0.0,
+                )
+
                 profile = AgentProfile(
                     agent_id=backend_agent.agent_no,  # 使用 agent_no 作为 ID
                     name=backend_agent.name,
-                    role=backend_agent.duty,
+                    static_score=static_score,
                     capabilities=capabilities,
-                    # 其他字段
+                    is_cold_start=True,  # 新同步的 agent 默认为冷启动状态
                     s_base=0.8,  # 默认基础能力分数
-                    cold_start_slots=1,  # 默认冷启动槽数
                     metadata={
                         "backend_id": str(backend_agent.id),
-                        "duty": backend_agent.duty,
-                        "detail": backend_agent.detail,
-                        "cost_per_min": float(backend_agent.cost_per_min),
+                        "duty": backend_agent.duty or "",
+                        "detail": backend_agent.detail or "",
+                        "cost_per_min": str(float(backend_agent.cost_per_min)),
                         "avatar": backend_agent.avatar or "",
                         # 关键: 添加 manifest_path 用于懒加载
-                        "manifest_path": manifest_path,
+                        "manifest_path": manifest_path or "",
                     },
                 )
 
@@ -216,33 +287,26 @@ class AgentSelectionAdapter:
         return synced_count
 
     @staticmethod
-    def _parse_agent_capabilities(agent: Agent) -> list["AgentCapabilities"]:
-        """从 Backend Agent 解析能力列表。
+    def _parse_agent_capabilities(agent: Agent) -> "AgentCapabilities":
+        """从 Backend Agent 解析能力。
 
         Args:
             agent: Django Agent 模型
 
         Returns:
-            AgentCapabilities 列表
+            AgentCapabilities 实例（合并所有能力）
 
         来源: agentscope/src/agentscope/aa/_types.py:AgentCapabilities 定义
         """
         from agentscope.aa import AgentCapabilities
 
-        capabilities = []
-
         # 从 duty 字段映射主要能力
         duty = agent.duty or ""
         primary_capability = AgentSelectionAdapter.DUTY_TO_CAPABILITY_MAP.get(duty, "general")
 
-        # 添加主要能力
-        capabilities.append(
-            AgentCapabilities(
-                skills={primary_capability},
-                domains={primary_capability},
-                description=f"{duty} specialist",
-            )
-        )
+        # 初始化技能和领域集合
+        skills = {primary_capability}
+        domains = {primary_capability}
 
         # 从 detail 字段解析次要能力
         detail = agent.detail or ""
@@ -264,20 +328,15 @@ class AgentSelectionAdapter:
 
         for keyword, cap_skill in capability_keywords.items():
             if keyword.lower() in detail.lower():
-                # 避免重复 - 检查 skills 集合
-                existing_skills = set()
-                for cap in capabilities:
-                    existing_skills.update(cap.skills)
-                if cap_skill not in existing_skills:
-                    capabilities.append(
-                        AgentCapabilities(
-                            skills={cap_skill},
-                            domains={cap_skill},
-                            description=f"Secondary: {keyword}",
-                        )
-                    )
+                skills.add(cap_skill)
+                domains.add(cap_skill)
 
-        return capabilities
+        # 返回单个合并的 AgentCapabilities 对象
+        return AgentCapabilities(
+            skills=skills,
+            domains=domains,
+            description=f"{duty} specialist",
+        )
 
     @staticmethod
     def record_selection_decision(
@@ -342,7 +401,7 @@ class AgentSelectionAdapter:
             is_selected=(selection_order == 0),  # 第一个是选中的
             decision_source="system",
             selection_order=selection_order,
-            role_assigned=ranking.profile.role,
+            role_assigned=ranking.profile.metadata.get("duty", ""),
             batch_index=0,  # TODO: 从 SelectionDecision 中获取
         )
 
@@ -428,24 +487,32 @@ class AgentSelectionAdapter:
         Returns:
             HiveCore AgentProfile 实例
 
-        来源: agentscope/src/agentscope/aa/__init__.py:AgentProfile
+        来源: agentscope/src/agentscope/aa/_types.py:AgentProfile
         """
-        from agentscope.aa import AgentProfile
+        from agentscope.aa import AgentProfile, StaticScore
 
         capabilities = AgentSelectionAdapter._parse_agent_capabilities(backend_agent)
+
+        # 创建默认的 static_score
+        static_score = StaticScore(
+            performance=0.5,
+            recognition=0.5,
+            brand_certified=0.0,
+            metaso_generated=1.0 if backend_agent.agent_no.startswith("metaso_") else 0.0,
+        )
 
         return AgentProfile(
             agent_id=backend_agent.agent_no,
             name=backend_agent.name,
-            role=backend_agent.duty,
+            static_score=static_score,
             capabilities=capabilities,
+            is_cold_start=True,
             s_base=0.8,
-            cold_start_slots=1,
             metadata={
                 "backend_id": str(backend_agent.id),
-                "duty": backend_agent.duty,
-                "detail": backend_agent.detail,
-                "cost_per_min": float(backend_agent.cost_per_min),
+                "duty": backend_agent.duty or "",
+                "detail": backend_agent.detail or "",
+                "cost_per_min": str(float(backend_agent.cost_per_min)),
                 "avatar": backend_agent.avatar or "",
             },
         )

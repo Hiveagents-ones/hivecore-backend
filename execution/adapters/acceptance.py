@@ -15,12 +15,17 @@ class AcceptanceAgentAdapter:
     """AcceptanceAgent 适配器。"""
 
     @staticmethod
-    def initialize_agent(model: Any, project_id: str | None = None):
+    def initialize_agent(
+        model: Any,
+        project_id: str | None = None,
+        runtime_workspace: Any = None,
+    ):
         """初始化 AcceptanceAgent。
 
         Args:
             model: LLM 模型实例
             project_id: 项目 ID (可选)
+            runtime_workspace: RuntimeWorkspace 实例 (可选，用于 ECS 容器文件访问)
 
         Returns:
             AcceptanceAgent 实例，如果初始化失败返回 None
@@ -30,9 +35,11 @@ class AcceptanceAgentAdapter:
         try:
             from agentscope.ones.acceptance_agent import AcceptanceAgent
 
-            return AcceptanceAgent(
-                model=model,
-            )
+            kwargs = {"model": model}
+            if runtime_workspace is not None:
+                kwargs["runtime_workspace"] = runtime_workspace
+
+            return AcceptanceAgent(**kwargs)
         except Exception as e:
             logger.warning(f"[AcceptanceAgentAdapter] Failed to initialize AcceptanceAgent: {e}")
             return None

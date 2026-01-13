@@ -62,7 +62,8 @@ async def save_execution_snapshot_to_project(execution_round: ExecutionRound, re
     from observability.models import ExecutionRecord, TimelineEvent
 
     try:
-        project = execution_round.project
+        # 使用 sync_to_async 访问 ForeignKey 关系，避免在 async 上下文中触发懒加载
+        project = await sync_to_async(lambda: execution_round.project)()
         agentscope_project_id = str(execution_round.id)
 
         # 获取执行记录和时间线事件
@@ -341,6 +342,118 @@ class HiveCoreRunner:
             except ImportError:
                 pass
 
+    async def _sync_workspace_files_to_artifacts(
+        self,
+        execution_round: ExecutionRound,
+    ) -> None:
+        """从 ECS 容器同步生成的文件到数据库 artifacts。
+
+        在执行完成后、容器停止之前调用此方法，
+        从 ECS workspace 中提取所有生成的文件，
+        并保存为 ExecutionArtifact 记录。
+
+        Args:
+            execution_round: 执行轮次实例
+        """
+        if not self._runtime_workspace:
+            logger.warning("[HiveCoreRunner] No runtime workspace to sync files from")
+            return
+
+        try:
+            self._update_progress("syncing_files", "", "Syncing generated files", 92)
+
+            # 1. 列出工作区中的所有文件
+            files = await self._runtime_workspace.list_files_async(max_files=50)
+            if not files:
+                logger.info("[HiveCoreRunner] No files to sync from workspace")
+                return
+
+            logger.info(f"[HiveCoreRunner] Found {len(files)} files to sync: {files}")
+
+            # 2. 读取文件内容
+            file_contents = await self._runtime_workspace.read_files_async(files, max_files=20)
+            if not file_contents:
+                logger.warning("[HiveCoreRunner] Failed to read file contents")
+                return
+
+            logger.info(f"[HiveCoreRunner] Read {len(file_contents)} files")
+
+            # 3. 保存每个文件为 ExecutionArtifact
+            from execution.models import ExecutionArtifact
+            from execution.storage import store_artifact_content
+            import os
+
+            for file_path, content in file_contents.items():
+                if not content:
+                    continue
+
+                # 确定 artifact 类型和语言
+                ext = os.path.splitext(file_path)[1].lower()
+                artifact_type = 'code'
+                language = ''
+                content_type = 'text/plain'
+
+                # 语言映射
+                lang_map = {
+                    '.py': ('python', 'text/x-python'),
+                    '.js': ('javascript', 'text/javascript'),
+                    '.ts': ('typescript', 'text/typescript'),
+                    '.tsx': ('typescript', 'text/typescript-jsx'),
+                    '.jsx': ('javascript', 'text/javascript-jsx'),
+                    '.json': ('json', 'application/json'),
+                    '.yaml': ('yaml', 'text/yaml'),
+                    '.yml': ('yaml', 'text/yaml'),
+                    '.md': ('markdown', 'text/markdown'),
+                    '.html': ('html', 'text/html'),
+                    '.css': ('css', 'text/css'),
+                    '.sql': ('sql', 'text/x-sql'),
+                }
+                if ext in lang_map:
+                    language, content_type = lang_map[ext]
+
+                try:
+                    # 存储 artifact 内容（自动决定存储在 DB 还是 S3）
+                    content_for_db, content_hash, size_bytes, s3_key = store_artifact_content(
+                        execution_round_id=str(execution_round.id),
+                        file_path=file_path,
+                        content=content,
+                        content_type=content_type,
+                    )
+
+                    # 使用 sync_to_async 包装 ORM 操作
+                    def _create_artifact():
+                        artifact, created = ExecutionArtifact.objects.update_or_create(
+                            execution_round=execution_round,
+                            file_path=file_path,
+                            defaults={
+                                'tenant': execution_round.tenant,
+                                'artifact_type': artifact_type,
+                                'file_name': os.path.basename(file_path),
+                                'language': language,
+                                'content': content_for_db,
+                                'content_hash': content_hash,
+                                'size_bytes': size_bytes,
+                                's3_key': s3_key,
+                            }
+                        )
+                        return artifact, created
+
+                    artifact, created = await sync_to_async(_create_artifact, thread_sensitive=True)()
+
+                    logger.info(
+                        f"[HiveCoreRunner] Artifact {'created' if created else 'updated'}: "
+                        f"{file_path} ({size_bytes} bytes)"
+                    )
+
+                except Exception as e:
+                    logger.warning(f"[HiveCoreRunner] Failed to save artifact {file_path}: {e}")
+
+            self._update_progress("syncing_files", "", "Files synced successfully", 95)
+            logger.info(f"[HiveCoreRunner] Synced {len(file_contents)} artifacts to database")
+
+        except Exception as e:
+            logger.exception(f"[HiveCoreRunner] Error syncing workspace files: {e}")
+
     def _update_progress(
         self,
         phase: str,
@@ -383,61 +496,76 @@ class HiveCoreRunner:
         """更新 TeamMember 状态。
 
         根据 agent 事件类型更新对应 TeamMember 的状态到数据库。
+        使用后台线程执行数据库操作，避免在 async 上下文中阻塞。
 
         Args:
             agent_id: Agent ID（如 metaso_xxx）
             agent_name: Agent 名称
             event_type: 事件类型 (agent_started, agent_completed, agent_error)
         """
-        try:
-            from api.models import TeamMember, Agent
+        import threading
 
-            # 映射事件类型到 TeamMember 状态
-            status_map = {
-                'agent_started': 'Working',
-                'agent_completed': 'Complete',
-                'agent_error': 'Error',
-            }
+        project_id = self.project.id
 
-            new_status = status_map.get(event_type)
-            if not new_status:
-                return
+        def _do_update():
+            """在后台线程中执行数据库操作。"""
+            try:
+                from api.models import TeamMember
+                from django.db import connection
 
-            # 尝试通过 agent_no 匹配（agent_id 通常是 metaso_xxx 格式）
-            # 或通过 agent name 匹配
-            team_members = TeamMember.objects.filter(
-                project_id=self.project.id
-            ).select_related('agent')
+                # 映射事件类型到 TeamMember 状态
+                status_map = {
+                    'agent_started': 'Working',
+                    'agent_completed': 'Complete',
+                    'agent_error': 'Error',
+                }
 
-            updated = False
-            for tm in team_members:
-                # 匹配方式1: agent_no 包含 agent_id
-                # 匹配方式2: agent name 匹配
-                # 匹配方式3: role 匹配 agent_name
-                if (tm.agent and (
-                    tm.agent.agent_no == agent_id or
-                    agent_id in (tm.agent.agent_no or '') or
-                    tm.agent.name == agent_name or
-                    tm.role == agent_name
-                )):
-                    tm.status = new_status
-                    tm.save(update_fields=['status'])
-                    updated = True
-                    logger.info(
-                        f"[TeamMember] Updated status: project={self.project.id}, "
-                        f"agent={tm.agent.name if tm.agent else 'N/A'}, "
-                        f"status={new_status}"
+                new_status = status_map.get(event_type)
+                if not new_status:
+                    return
+
+                # 确保数据库连接
+                connection.ensure_connection()
+
+                # 尝试通过 agent_no 匹配（agent_id 通常是 metaso_xxx 格式）
+                # 或通过 agent name 匹配
+                team_members = TeamMember.objects.filter(
+                    project_id=project_id
+                ).select_related('agent')
+
+                updated = False
+                for tm in team_members:
+                    # 匹配方式1: agent_no 包含 agent_id
+                    # 匹配方式2: agent name 匹配
+                    # 匹配方式3: role 匹配 agent_name
+                    if (tm.agent and (
+                        tm.agent.agent_no == agent_id or
+                        agent_id in (tm.agent.agent_no or '') or
+                        tm.agent.name == agent_name or
+                        tm.role == agent_name
+                    )):
+                        tm.status = new_status
+                        tm.save(update_fields=['status'])
+                        updated = True
+                        logger.info(
+                            f"[TeamMember] Updated status: project={project_id}, "
+                            f"agent={tm.agent.name if tm.agent else 'N/A'}, "
+                            f"status={new_status}"
+                        )
+                        break
+
+                if not updated:
+                    logger.debug(
+                        f"[TeamMember] No matching member found for agent_id={agent_id}, "
+                        f"agent_name={agent_name}"
                     )
-                    break
 
-            if not updated:
-                logger.debug(
-                    f"[TeamMember] No matching member found for agent_id={agent_id}, "
-                    f"agent_name={agent_name}"
-                )
+            except Exception as e:
+                logger.warning(f"[TeamMember] Failed to update status: {e}")
 
-        except Exception as e:
-            logger.warning(f"[TeamMember] Failed to update status: {e}")
+        # 在后台线程中执行，避免阻塞 async 上下文
+        thread = threading.Thread(target=_do_update, daemon=True)
+        thread.start()
 
     def _initialize_llm(self) -> Any:
         """初始化 LLM 模型。
@@ -500,7 +628,8 @@ class HiveCoreRunner:
             KPITracker,
             ExecutionLoop,
         )
-        from agentscope.agent import spawn_metaso_agent
+        from agentscope.ones import spawn_modular_agent
+        from functools import partial
 
         self._update_progress("initializing_components", "", "Initializing HiveCore components", 20)
 
@@ -521,10 +650,11 @@ class HiveCoreRunner:
             logger.warning(f"[HiveCoreRunner] Failed to enable tracing: {e}")
             print(f"[HiveCoreRunner] Failed to enable tracing: {e}")
 
-        # 1. 初始化 ObservabilityHub + WebhookExporter
+        # 1. 初始化 ObservabilityHub + WebhookExporter + UsageCollector
         # 将 HiveCore 的可观测性数据推送到 Django Backend
+        self._usage_collector = None  # 初始化为 None
         try:
-            from agentscope.observability import ObservabilityHub, WebhookExporter
+            from agentscope.observability import ObservabilityHub, WebhookExporter, UsageCollector
 
             backend_url = getattr(settings, 'INTERNAL_API_URL', 'http://localhost:8000')
             observability_api_url = f"{backend_url}/api/v1/observability"
@@ -543,12 +673,16 @@ class HiveCoreRunner:
 
             hub = ObservabilityHub()
             hub.set_webhook(exporter)
+
+            # 初始化 UsageCollector 用于收集 LLM token 使用
+            self._usage_collector = UsageCollector(hub=hub)
+
             logger.info(
                 f"[HiveCoreRunner] WebhookExporter configured: "
                 f"api_url={observability_api_url}, "
                 f"has_api_key={bool(api_key)}"
             )
-            print(f"[HiveCoreRunner] WebhookExporter configured successfully!")
+            print(f"[HiveCoreRunner] WebhookExporter + UsageCollector configured successfully!")
         except Exception as e:
             import traceback
             logger.warning(
@@ -584,12 +718,16 @@ class HiveCoreRunner:
         self._resource_library = ResourceLibrary()
 
         # 5. AssistantOrchestrator
+        # Bind LLM and file tools to spawn_factory so dynamically created agents
+        # have LLM configured and can use claude_code_edit for file operations
+        spawn_factory_with_llm = partial(spawn_modular_agent, llm=llm, with_file_tools=True)
         self._orchestrator = AssistantOrchestrator(
             system_registry=self._system_registry,
-            spawn_factory=spawn_metaso_agent,
+            spawn_factory=spawn_factory_with_llm,
             enable_multi_agent=True,
             model_config_name=getattr(settings, 'HIVECORE_MODEL_CONFIG', None),
         )
+        logger.info(f"[HiveCoreRunner] spawn_factory configured with LLM: {type(llm).__name__}")
 
         # 从 registry 加载已注册的 agents (传递正确的路径)
         loaded_count = self._orchestrator.load_from_registry(registry_path=registry_path)
@@ -833,6 +971,12 @@ class HiveCoreRunner:
             # 同步 memory 回 project - 暂时跳过 (sync_to_project 是 pass 函数)
             # sync_memory = sync_to_async(ProjectMemoryAdapter.sync_to_project, thread_sensitive=True)
             # await sync_memory(project_memory, self.project)
+
+            # ============ 同步工作区文件到数据库 ============
+            # 在容器停止之前，从 ECS 容器中提取生成的文件并保存为 artifacts
+            # 注意：无论是否通过验收（accepted），都应该同步文件，让用户可以查看生成的内容
+            if self._runtime_workspace:
+                await self._sync_workspace_files_to_artifacts(execution_round)
 
             self._update_progress("completed", "", "", 100)
 
