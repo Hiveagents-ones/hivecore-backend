@@ -443,6 +443,8 @@ class ExecutionLoop:
         # 300s (5 min) to accommodate npm install + build for Node.js projects
         # Previous 120s was too short, causing 84+ timeout failures
         active_validation_timeout: float = 300.0,
+        # Callback for agent execution events (for SSE/observability)
+        on_agent_execute: Callable[[str, str, str, str], None] | None = None,
     ) -> None:
         self.project_pool = project_pool
         self.memory_pool = memory_pool
@@ -467,6 +469,8 @@ class ExecutionLoop:
         # Active validation: call Claude Code to verify task results
         self.enable_active_validation = enable_active_validation
         self.active_validation_timeout = active_validation_timeout
+        # Callback for agent execution events (agent_id, event_type, node_id, task)
+        self._on_agent_execute = on_agent_execute
         # Task-level validator (created lazily)
         self._task_validator: TaskLevelValidator | None = None
         # Project task boards for tracking agent-level progress
@@ -479,8 +483,6 @@ class ExecutionLoop:
         self._agent_enhancers: Dict[str, ExecutionEnhancer] = {}
         # Agent cache to avoid dynamic re-creation (NEW)
         self._agent_cache: Dict[str, Any] = {}
-        # Timeline tracker for agent execution recording
-        self._timeline_tracker = TimelineTracker()
 
     def get_project_memory(self, project_id: str) -> ProjectMemory:
         """Get or create project memory for a project.
@@ -891,33 +893,18 @@ class ExecutionLoop:
         This method enables agents loaded from registry (with only AgentProfile
         in _candidates) to be instantiated on-demand when needed for execution.
 
+        Falls back to spawning a new metaso agent if lazy loading fails.
+
         Args:
             agent_id: The agent identifier.
 
         Returns:
             The agent instance, or None if not found and cannot be loaded.
         """
-        # Debug: Log agent loading
-        _log_execution(
-            f"[ExecutionLoop] _get_or_load_agent: agent_id={agent_id}, "
-            f"workspace_dir={self.workspace_dir}",
-            level="warning",
-            prefix="[DEBUG]",
-        )
-
         # First try runtime_agents
         runtime_agents = self._get_runtime_agents()
         if agent_id in runtime_agents:
-            agent = runtime_agents[agent_id]
-            _log_execution(
-                f"[ExecutionLoop] Found agent in runtime_agents: agent_id={agent_id}, "
-                f"type={type(agent).__name__}, "
-                f"has_workspace_dir={hasattr(agent, 'workspace_dir')}, "
-                f"workspace_dir={getattr(agent, 'workspace_dir', 'N/A')}",
-                level="warning",
-                prefix="[DEBUG]",
-            )
-            return agent
+            return runtime_agents[agent_id]
 
         # Not in runtime_agents - try to lazy load from registry
         candidates = getattr(self.orchestrator, "_candidates", [])
@@ -928,17 +915,23 @@ class ExecutionLoop:
                 break
 
         if profile is None:
-            return None
+            _log_execution(
+                f"Agent {agent_id} 不在 _candidates 中",
+                level="warning",
+                prefix="[LazyLoad]",
+            )
+            # Try spawn fallback even without profile
+            return self._try_spawn_fallback_agent(agent_id, runtime_agents)
 
         # Check if we have manifest_path to load from
         manifest_path = profile.metadata.get("manifest_path")
         if not manifest_path:
             _log_execution(
-                f"Agent {agent_id} 无 manifest_path，无法加载实例",
+                f"Agent {agent_id} 无 manifest_path，尝试生成备用 Agent",
                 level="warning",
                 prefix="[LazyLoad]",
             )
-            return None
+            return self._try_spawn_fallback_agent(agent_id, runtime_agents, profile)
 
         # Try to load the agent instance
         try:
@@ -947,6 +940,16 @@ class ExecutionLoop:
 
             # manifest_path points to manifest.json, agent_dir is its parent
             agent_dir = str(Path(manifest_path).parent)
+
+            # Verify manifest exists
+            manifest_file = Path(manifest_path)
+            if not manifest_file.exists():
+                _log_execution(
+                    f"Agent {agent_id} manifest 文件不存在: {manifest_path}，尝试生成备用 Agent",
+                    level="warning",
+                    prefix="[LazyLoad]",
+                )
+                return self._try_spawn_fallback_agent(agent_id, runtime_agents, profile)
 
             # Get LLM from team_selector if available
             llm = None
@@ -983,7 +986,6 @@ class ExecutionLoop:
                 llm=llm,
                 mcp_clients=mcp_clients,
                 toolkit=toolkit,
-                workspace_dir=self.workspace_dir,
             )
 
             # Store in runtime_agents for future use
@@ -998,9 +1000,91 @@ class ExecutionLoop:
 
         except Exception as e:
             _log_execution(
-                f"Agent {agent_id} 懒加载失败: {e}",
+                f"Agent {agent_id} 懒加载失败: {e}，尝试生成备用 Agent",
                 level="error",
                 prefix="[LazyLoad]",
+            )
+            return self._try_spawn_fallback_agent(agent_id, runtime_agents, profile)
+
+    def _try_spawn_fallback_agent(
+        self,
+        agent_id: str,
+        runtime_agents: dict,
+        profile: "AgentProfile | None" = None,
+    ) -> object | None:
+        """Try to spawn a fallback agent using spawn_factory.
+
+        This provides a fallback mechanism when lazy loading fails.
+
+        Args:
+            agent_id: The original agent identifier.
+            runtime_agents: The runtime agents dictionary.
+            profile: Optional AgentProfile with metadata.
+
+        Returns:
+            The spawned agent instance, or None if spawning fails.
+        """
+        spawn_factory = getattr(self.orchestrator, "spawn_factory", None)
+        if spawn_factory is None:
+            _log_execution(
+                f"Agent {agent_id} 无法加载且无 spawn_factory 回退",
+                level="error",
+                prefix="[Fallback]",
+            )
+            return None
+
+        try:
+            from ..aa import Requirement
+
+            # Build a requirement from profile metadata or use defaults
+            duty = profile.metadata.get("duty", "") if profile else ""
+            detail = profile.metadata.get("detail", "") if profile else ""
+
+            # Create a generic requirement for the spawned agent
+            requirement = Requirement(
+                skills={"general", "software-engineering"},
+                tools=set(),
+                domains={"general"},
+                languages={"zh", "en"},
+            )
+
+            # Use duty as utterance context
+            utterance = f"执行 {duty} 相关任务" if duty else "执行通用开发任务"
+
+            _log_execution(
+                f"正在为 {agent_id} 生成备用 Agent (duty={duty})",
+                level="info",
+                prefix="[Fallback]",
+            )
+
+            # Spawn a new agent
+            spawned_profile, agent_instance = spawn_factory(requirement, utterance)
+
+            if agent_instance:
+                # Store with the original agent_id so it can be found later
+                runtime_agents[agent_id] = agent_instance
+                # Also store with spawned agent's ID
+                runtime_agents[spawned_profile.agent_id] = agent_instance
+
+                _log_execution(
+                    f"已生成备用 Agent: {spawned_profile.agent_id} (替代 {agent_id})",
+                    level="info",
+                    prefix="[Fallback]",
+                )
+                return agent_instance
+            else:
+                _log_execution(
+                    f"备用 Agent 生成失败: spawn_factory 返回 None",
+                    level="error",
+                    prefix="[Fallback]",
+                )
+                return None
+
+        except Exception as e:
+            _log_execution(
+                f"备用 Agent 生成异常: {e}",
+                level="error",
+                prefix="[Fallback]",
             )
             return None
 
@@ -1133,8 +1217,6 @@ class ExecutionLoop:
         *,
         context: ExecutionContext | None = None,
         node_id: str | None = None,
-        round_index: int = 1,
-        project_id: str | None = None,
     ) -> AgentOutput | None:
         """Invoke an agent with context from previous executions.
 
@@ -1143,8 +1225,6 @@ class ExecutionLoop:
             prompt: Base prompt (usually the user utterance)
             context: Accumulated context from previous agent executions
             node_id: Current task node identifier
-            round_index: Round index for observability tracking
-            project_id: Project ID for observability tracking
 
         Returns:
             AgentOutput capturing the result, or None if agent not found
@@ -1153,36 +1233,12 @@ class ExecutionLoop:
         if agent is None:
             return None
 
-        # Get agent name for tracking
-        agent_name = getattr(agent, 'name', agent_id)
-
-        # Debug: Print agent type using logger
-        logger.warning(
-            f"[DEBUG] _invoke_agent: agent_id={agent_id}, type={type(agent).__name__}, "
-            f"has_workspace_dir={hasattr(agent, 'workspace_dir')}, "
-            f"workspace_dir={getattr(agent, 'workspace_dir', 'N/A')}"
-        )
-
         # Build enriched prompt with context
         if context and node_id:
             requirement_desc = prompt  # Use original prompt as requirement description
             enriched_prompt = context.build_prompt(node_id, requirement_desc)
         else:
             enriched_prompt = prompt
-
-        # Start timeline tracking
-        timeline_exec_id = None
-        try:
-            timeline_exec_id = self._timeline_tracker.start_execution(
-                agent_id=agent_id,
-                agent_name=agent_name,
-                node_id=node_id or "unknown",
-                project_id=project_id,
-                round_index=round_index,
-            )
-        except Exception:
-            # Timeline tracking should not affect main flow
-            pass
 
         try:
             coro = agent.reply(Msg(name="system", role="user", content=enriched_prompt))
@@ -1192,18 +1248,6 @@ class ExecutionLoop:
             finally:
                 loop.close()
             content = result.get_text_content() or ""
-
-            # End timeline tracking with success
-            if timeline_exec_id:
-                try:
-                    self._timeline_tracker.end_execution(
-                        execution_id=timeline_exec_id,
-                        content=content,
-                        success=True,
-                    )
-                except Exception:
-                    pass
-
             return AgentOutput(
                 agent_id=agent_id,
                 node_id=node_id or "unknown",
@@ -1211,18 +1255,6 @@ class ExecutionLoop:
                 success=True,
             )
         except Exception as e:
-            # End timeline tracking with failure
-            if timeline_exec_id:
-                try:
-                    self._timeline_tracker.end_execution(
-                        execution_id=timeline_exec_id,
-                        content=f"执行失败: {str(e)}",
-                        success=False,
-                        error_message=str(e),
-                    )
-                except Exception:
-                    pass
-
             return AgentOutput(
                 agent_id=agent_id,
                 node_id=node_id or "unknown",
@@ -1237,36 +1269,26 @@ class ExecutionLoop:
         *,
         context: ExecutionContext | None = None,
         node_id: str | None = None,
-        round_index: int = 1,
-        project_id: str | None = None,
     ) -> AgentOutput | None:
-        """Async version of agent invocation with timeline tracking."""
+        """Async version of agent invocation."""
         agent = self._get_or_load_agent(agent_id)
         if agent is None:
             return None
-
-        # Get agent name for tracking
-        agent_name = getattr(agent, 'name', agent_id)
 
         if context and node_id:
             enriched_prompt = context.build_prompt(node_id, prompt)
         else:
             enriched_prompt = prompt
 
-        # Start timeline tracking
-        timeline_exec_id = None
-        try:
-            timeline_exec_id = self._timeline_tracker.start_execution(
-                agent_id=agent_id,
-                agent_name=agent_name,
-                node_id=node_id or "unknown",
-                project_id=project_id,
-                round_index=round_index,
-            )
-        except Exception as e:
-            # Timeline tracking should not affect main flow
-            import logging
-            logging.getLogger(__name__).debug(f"Failed to start timeline tracking: {e}")
+        # 获取 agent 名称用于事件发布
+        agent_name = getattr(agent, 'name', agent_id)
+
+        # 发布 agent_started 事件
+        if self._on_agent_execute:
+            try:
+                self._on_agent_execute(agent_id, 'agent_started', node_id or '', enriched_prompt[:100])
+            except Exception as callback_error:
+                _log_execution(f"Agent callback error (started): {callback_error}", level="warning")
 
         try:
             result = await agent.reply(
@@ -1274,62 +1296,46 @@ class ExecutionLoop:
                 task_id=node_id,  # Pass task_id for observability
             )
             content = result.get_text_content() or ""
-
-            # End timeline tracking with success
-            if timeline_exec_id:
-                try:
-                    self._timeline_tracker.end_execution(
-                        execution_id=timeline_exec_id,
-                        content=content,
-                        success=True,
-                    )
-                except Exception as e:
-                    import logging
-                    logging.getLogger(__name__).debug(f"Failed to end timeline tracking: {e}")
-
-            return AgentOutput(
+            output = AgentOutput(
                 agent_id=agent_id,
                 node_id=node_id or "unknown",
                 content=content,
                 success=True,
             )
-        except Exception as e:
-            # End timeline tracking with failure
-            if timeline_exec_id:
-                try:
-                    self._timeline_tracker.end_execution(
-                        execution_id=timeline_exec_id,
-                        content=f"执行失败: {str(e)}",
-                        success=False,
-                        error_message=str(e),
-                    )
-                except Exception:
-                    pass
 
-            return AgentOutput(
+            # 发布 agent_completed 事件
+            if self._on_agent_execute:
+                try:
+                    self._on_agent_execute(agent_id, 'agent_completed', node_id or '', content[:200])
+                except Exception as callback_error:
+                    _log_execution(f"Agent callback error (completed): {callback_error}", level="warning")
+
+            return output
+        except Exception as e:
+            output = AgentOutput(
                 agent_id=agent_id,
                 node_id=node_id or "unknown",
                 content=f"执行失败: {str(e)}",
                 success=False,
             )
 
+            # 发布 agent_error 事件
+            if self._on_agent_execute:
+                try:
+                    self._on_agent_execute(agent_id, 'agent_error', node_id or '', str(e))
+                except Exception as callback_error:
+                    _log_execution(f"Agent callback error (error): {callback_error}", level="warning")
+
+            return output
+
     async def _execute_with_msghub(
         self,
         graph: TaskGraph,
         context: ExecutionContext,
-        *,
-        round_index: int = 1,
-        project_id: str | None = None,
     ) -> list[AgentOutput]:
         """Execute tasks with MsgHub for agent-to-agent broadcasting.
 
         All agents are added to a MsgHub so they can observe each other's outputs.
-
-        Args:
-            graph: Task graph to execute.
-            context: Execution context.
-            round_index: Current round index.
-            project_id: Project ID for observability.
         """
         outputs: list[AgentOutput] = []
 
@@ -1462,8 +1468,6 @@ class ExecutionLoop:
                                 context.intent_utterance,
                                 context=context,
                                 node_id=node_id,
-                                round_index=round_index,
-                                project_id=project_id,
                             )
                             if output:
                                 outputs.append(output)
@@ -1515,8 +1519,6 @@ class ExecutionLoop:
                         context.intent_utterance,
                         context=context,
                         node_id=node_id,
-                        round_index=round_index,
-                        project_id=project_id,
                     )
 
                     task_duration = time.time() - task_start
@@ -1560,8 +1562,6 @@ class ExecutionLoop:
                                     agent_id=node.assigned_agent_id,
                                     context=context,
                                     workspace=workspace,
-                                    round_index=round_index,
-                                    project_id=project_id,
                                 )
                             else:
                                 # Fallback to original validation flow
@@ -1570,8 +1570,6 @@ class ExecutionLoop:
                                     node=node,
                                     output=output,
                                     context=context,
-                                    round_index=round_index,
-                                    project_id=project_id,
                                 )
 
                             if validation.passed:
@@ -1615,9 +1613,6 @@ class ExecutionLoop:
         node: Any,
         output: "AgentOutput",
         context: "ExecutionContext",
-        *,
-        round_index: int = 1,
-        project_id: str | None = None,
     ) -> TaskValidationResult:
         """Validate a task immediately after completion and fix if needed.
 
@@ -1695,8 +1690,6 @@ class ExecutionLoop:
                 fix_prompt,
                 context=context,
                 node_id=node_id,
-                round_index=round_index,
-                project_id=project_id,
             )
 
             # Update output
@@ -1731,9 +1724,6 @@ class ExecutionLoop:
         agent_id: str,
         context: "ExecutionContext",
         workspace: Any,
-        *,
-        round_index: int = 1,
-        project_id: str | None = None,
     ) -> TaskValidationResult:
         """Cherry-pick agent's commit to delivery and validate.
 
@@ -1817,8 +1807,6 @@ class ExecutionLoop:
                         reimpl_prompt,
                         context=context,
                         node_id=node_id,
-                        round_index=round_index,
-                        project_id=project_id,
                     )
                     # Retry cherry-pick
                     continue
@@ -1900,8 +1888,6 @@ class ExecutionLoop:
                     fix_prompt,
                     context=context,
                     node_id=node_id,
-                    round_index=round_index,
-                    project_id=project_id,
                 )
                 # Retry cherry-pick and validate
                 continue
@@ -1922,7 +1908,6 @@ class ExecutionLoop:
         graph: TaskGraph,
         context: ExecutionContext,
         round_index: int = 1,
-        project_id: str | None = None,
     ) -> list[AgentOutput]:
         """Execute tasks sequentially with context passing (sync version).
 
@@ -1936,19 +1921,67 @@ class ExecutionLoop:
         """
         outputs: list[AgentOutput] = []
 
+        # Initialize timeline tracker for observability
+        # 来源: agentscope/observability/_timeline_tracker.py:42-50
+        hub = ObservabilityHub()
+        timeline_tracker = TimelineTracker(hub=hub)
+
         for node_id in graph.topological_order():
             graph.mark_running(node_id)
             node = graph.get(node_id)
 
             if node.assigned_agent_id:
-                output = self._invoke_agent(
-                    node.assigned_agent_id,
-                    context.intent_utterance,
-                    context=context,
-                    node_id=node_id,
-                    round_index=round_index,
-                    project_id=project_id,
-                )
+                # Start timeline tracking
+                # 来源: agentscope/observability/_timeline_tracker.py:53-60
+                exec_id = None
+                try:
+                    exec_id = timeline_tracker.start_execution(
+                        agent_id=node.assigned_agent_id,
+                        agent_name=node.assigned_agent_id,
+                        node_id=node_id,
+                        project_id=getattr(self, "_project_id", None),
+                        round_index=round_index,
+                    )
+                except Exception:
+                    # Don't let observability errors affect main execution
+                    pass
+
+                output = None
+                execution_error = None
+                try:
+                    output = self._invoke_agent(
+                        node.assigned_agent_id,
+                        context.intent_utterance,
+                        context=context,
+                        node_id=node_id,
+                    )
+                except Exception as e:
+                    execution_error = e
+                    raise
+                finally:
+                    # End timeline tracking
+                    # 来源: agentscope/observability/_timeline_tracker.py:113-119
+                    if exec_id:
+                        try:
+                            if execution_error:
+                                timeline_tracker.end_execution(
+                                    execution_id=exec_id,
+                                    content=str(execution_error),
+                                    success=False,
+                                    error_message=str(execution_error),
+                                )
+                            else:
+                                timeline_tracker.end_execution(
+                                    execution_id=exec_id,
+                                    content=(
+                                        output.content[:500] if output else ""
+                                    ),
+                                    success=True,
+                                )
+                        except Exception:
+                            # Don't let observability errors affect main execution
+                            pass
+
                 if output:
                     outputs.append(output)
                     context.add_output(output)
@@ -1970,7 +2003,6 @@ class ExecutionLoop:
         graph: TaskGraph,
         context: ExecutionContext,
         round_index: int = 1,
-        project_id: str | None = None,
     ) -> list[AgentOutput]:
         """Execute tasks in parallel with agent collaboration.
 
@@ -2035,9 +2067,6 @@ class ExecutionLoop:
             agents=agents,
             agent_roles=agent_roles,
             timeout_seconds=self.parallel_timeout_seconds,
-            timeline_tracker=self._timeline_tracker,
-            round_index=round_index,
-            project_id=project_id,
         )
 
         _log_execution(
@@ -2306,14 +2335,12 @@ class ExecutionLoop:
                     prefix="[ExecutionLoop]",
                 )
                 round_outputs = asyncio.get_event_loop().run_until_complete(
-                    self._execute_parallel(
-                        graph, context, round_index=round_index, project_id=project_id
-                    )
+                    self._execute_parallel(graph, context, round_index=round_index)
                 )
             else:
                 # Use sequential execution (default)
                 round_outputs = self._execute_sequential(
-                    graph, context, round_index=round_index, project_id=project_id
+                    graph, context, round_index=round_index
                 )
             all_agent_outputs.extend(round_outputs)
 
@@ -2506,12 +2533,33 @@ class ExecutionLoop:
         """
         project_id = self._ensure_project(intent)
         self._persist_intent(intent)
+
+        # DEBUG: Log intent requirements
+        _log_execution(
+            f"[DEBUG] Intent requirements: {len(intent.requirements)} items, keys={list(intent.requirements.keys())}",
+            level="info",
+        )
+
         plan = self.orchestrator.plan_strategy(intent, acceptance)
+
+        # DEBUG: Log plan details
+        _log_execution(
+            f"[DEBUG] Plan: requirement_map={len(plan.requirement_map)}, "
+            f"rankings={len(plan.rankings)}, team_selections={len(plan.team_selections)}",
+            level="info",
+        )
+
         graph = self.task_graph_builder.build(
             requirements=plan.requirement_map,
             rankings=plan.rankings,
             edges=None,
             team_selections=plan.team_selections,
+        )
+
+        # DEBUG: Log graph nodes
+        _log_execution(
+            f"[DEBUG] Built graph with {len(list(graph.nodes()))} nodes",
+            level="info",
         )
 
         # Initialize project task board from plan
@@ -2544,14 +2592,10 @@ class ExecutionLoop:
 
             # Use MsgHub for agent interaction if enabled
             if self.enable_agent_msghub:
-                round_outputs = await self._execute_with_msghub(
-                    graph, context, round_index=round_index, project_id=project_id
-                )
+                round_outputs = await self._execute_with_msghub(graph, context)
             else:
                 # Fall back to sequential execution without MsgHub
-                round_outputs = self._execute_sequential(
-                    graph, context, round_index=round_index
-                )
+                round_outputs = self._execute_sequential(graph, context)
 
             all_agent_outputs.extend(round_outputs)
 
