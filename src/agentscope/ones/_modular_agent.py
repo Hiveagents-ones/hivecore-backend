@@ -607,6 +607,7 @@ class ModularAgent(AgentBase):
         # Runtime
         llm: ChatModelBase | None = None,
         mcp_clients: Sequence[MCPClientBase] | None = None,
+        workspace_dir: str | None = None,
     ) -> None:
         super().__init__()
         self.id = agent_id or f"modular-{shortuuid.uuid()[:8]}"
@@ -620,6 +621,12 @@ class ModularAgent(AgentBase):
         self.toolkit = toolkit or Toolkit()
         self.llm = llm
         self._mcp_clients = list(mcp_clients or [])
+        self.workspace_dir = workspace_dir  # 工作目录，用于 claude_code_edit fallback
+
+        # Debug: Log agent initialization
+        logger.warning(
+            f"[DEBUG] ModularAgent.__init__: id={self.id}, name={self.name}, workspace_dir={workspace_dir}"
+        )
 
         # Register MCP clients to toolkit
         self._mcp_registered = False
@@ -654,6 +661,13 @@ class ModularAgent(AgentBase):
         4. Repeat until LLM returns a final text response
         """
         import time as _time
+
+        # Debug: Log agent type and workspace_dir at the start of reply()
+        logger.warning(
+            f"[{self.id}] REPLY_START: type={type(self).__name__}, "
+            f"has_workspace_dir={hasattr(self, 'workspace_dir')}, "
+            f"workspace_dir={getattr(self, 'workspace_dir', 'N/A')}"
+        )
 
         # Get observer for ReAct loop visibility
         try:
@@ -790,40 +804,33 @@ class ModularAgent(AgentBase):
                     if not has_tool_calls:
                         # No tool calls - check if LLM output code blocks without using tools
                         if self._should_fallback_to_claude_code(text_content):
-                            # [CHANGED] 不再自动回退，而是打回让 LLM 重新生成
+                            # [FIXED] 当 LLM 不支持工具调用时，直接使用 fallback 机制
+                            # 而不是要求 LLM 重新生成（因为 SiliconFlow/Qwen 等模型可能不支持工具调用）
                             if observer:
                                 observer.on_fallback(
                                     self.id,
                                     "LLM 未使用工具",
-                                    "打回重新生成"
+                                    "调用 claude_code_edit fallback"
                                 )
-                            logger.warning(
-                                "[ModularAgent] LLM 输出了代码块但未调用工具，打回重新生成"
+                            logger.info(
+                                "[ModularAgent] LLM 输出了代码块但未调用工具，使用 fallback"
                             )
 
-                            # 将当前响应加入历史
-                            llm_messages.append({
-                                "role": "assistant",
-                                "content": text_content,
-                            })
+                            # 使用 fallback 机制调用 claude_code_edit 执行代码生成
+                            fallback_result = await self._fallback_claude_code_edit(
+                                user_query, text_content
+                            )
 
-                            # 添加提醒消息，要求 LLM 使用工具
-                            reminder = """【系统提醒】你刚才直接输出了代码块，但没有调用工具。
+                            if fallback_result:
+                                response_text = fallback_result
+                                success = True
+                            else:
+                                # Fallback 失败，返回原始文本
+                                response_text = text_content
+                                success = False
 
-**重要规则：**
-1. 禁止直接输出 ```code``` 代码块
-2. 必须通过 tool_use 调用 claude_code_edit 工具来创建/修改文件
-3. 工具调用格式示例：调用 claude_code_edit 工具，传入 prompt 参数描述要执行的操作
-
-请重新生成你的回复，这次必须使用 claude_code_edit 工具来执行代码操作。"""
-
-                            llm_messages.append({
-                                "role": "user",
-                                "content": reminder,
-                            })
-
-                            # 继续循环，让 LLM 重新生成
-                            continue
+                            # 退出循环
+                            break
 
                         # No code blocks, this is a normal text response - done
                         response_text = text_content
@@ -867,6 +874,34 @@ class ModularAgent(AgentBase):
                         tool_id = tool_call.get("id") if isinstance(tool_call, dict) else getattr(tool_call, "id", "")
                         tool_name = tool_call.get("name") if isinstance(tool_call, dict) else getattr(tool_call, "name", "")
                         tool_input = tool_call.get("input") if isinstance(tool_call, dict) else getattr(tool_call, "input", {})
+
+                        # Debug: log all tool calls to verify code path
+                        logger.warning(f"[{self.id}] TOOL_CALL: name={tool_name}, input_keys={list(tool_input.keys()) if isinstance(tool_input, dict) else 'N/A'}")
+
+                        # Auto-inject workspace parameter for claude_code tools
+                        # This ensures files are created in the correct project workspace
+                        if tool_name in ("claude_code_edit", "claude_code_chat"):
+                            # Debug: log tool_name and tool_input
+                            logger.warning(
+                                f"[{self.id}] DEBUG: tool_name={tool_name}, "
+                                f"has_workspace={'workspace' in tool_input}, "
+                                f"agent_workspace_dir={getattr(self, 'workspace_dir', 'N/A')}, "
+                                f"tool_input keys={list(tool_input.keys()) if isinstance(tool_input, dict) else 'N/A'}"
+                            )
+                            if "workspace" not in tool_input:
+                                if hasattr(self, "workspace_dir") and self.workspace_dir:
+                                    tool_input = dict(tool_input)  # Make a copy
+                                    tool_input["workspace"] = self.workspace_dir
+                                    logger.warning(
+                                        f"[{self.id}] Auto-injected workspace={self.workspace_dir} "
+                                        f"for tool={tool_name}"
+                                    )
+                                else:
+                                    logger.warning(
+                                        f"[{self.id}] Cannot inject workspace: "
+                                        f"hasattr={hasattr(self, 'workspace_dir')}, "
+                                        f"value={getattr(self, 'workspace_dir', 'N/A')}"
+                                    )
 
                         # Notify observer: tool call starting
                         if observer:
@@ -1092,10 +1127,15 @@ class ModularAgent(AgentBase):
 验证方式由你根据项目类型自行决定，确保代码可以正常运行。"""
 
             logger.info("[ModularAgent] 🖥️ Fallback: 调用 claude_code_edit 执行代码生成")
+            if self.workspace_dir:
+                logger.info("[ModularAgent]   工作目录: %s", self.workspace_dir)
             logger.info("[ModularAgent]   任务摘要: %s...", user_query[:100] if len(user_query) > 100 else user_query)
 
-            # Call claude_code_edit
-            result = await claude_code_edit(prompt=fallback_prompt)
+            # Call claude_code_edit with workspace_dir
+            result = await claude_code_edit(
+                prompt=fallback_prompt,
+                workspace=self.workspace_dir,
+            )
 
             # Extract result text
             result_text = ""
@@ -1187,6 +1227,7 @@ class ModularAgent(AgentBase):
         llm: ChatModelBase | None = None,
         mcp_clients: Sequence[MCPClientBase] | None = None,
         toolkit: Toolkit | None = None,
+        workspace_dir: str | None = None,
     ) -> "ModularAgent":
         """Deserialize agent state from dictionary.
 
@@ -1195,6 +1236,7 @@ class ModularAgent(AgentBase):
             llm: Optional LLM model (runtime config).
             mcp_clients: Optional MCP clients (runtime config).
             toolkit: Optional toolkit (runtime config).
+            workspace_dir: Optional workspace directory for code execution.
 
         Returns:
             Restored ModularAgent instance.
@@ -1209,6 +1251,7 @@ class ModularAgent(AgentBase):
             toolkit=toolkit,
             llm=llm,
             mcp_clients=mcp_clients,
+            workspace_dir=workspace_dir,
         )
 
     def save(self, path: str | "Path") -> None:
@@ -1236,6 +1279,7 @@ class ModularAgent(AgentBase):
         llm: ChatModelBase | None = None,
         mcp_clients: Sequence[MCPClientBase] | None = None,
         toolkit: Toolkit | None = None,
+        workspace_dir: str | None = None,
     ) -> "ModularAgent":
         """Load agent state from a JSON file.
 
@@ -1244,6 +1288,7 @@ class ModularAgent(AgentBase):
             llm: Optional LLM model (runtime config).
             mcp_clients: Optional MCP clients (runtime config).
             toolkit: Optional toolkit (runtime config).
+            workspace_dir: Optional workspace directory for code execution.
 
         Returns:
             Restored ModularAgent instance.
@@ -1255,7 +1300,7 @@ class ModularAgent(AgentBase):
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
 
-        agent = cls.from_dict(data, llm=llm, mcp_clients=mcp_clients, toolkit=toolkit)
+        agent = cls.from_dict(data, llm=llm, mcp_clients=mcp_clients, toolkit=toolkit, workspace_dir=workspace_dir)
         logger.info(f"Agent {agent.name} loaded from {path}")
         return agent
 
@@ -1422,6 +1467,7 @@ def spawn_modular_agent(
     with_file_tools: bool = False,
     persist_to: str | None = None,
     agent_spec: Any | None = None,
+    workspace_dir: str | None = None,
 ) -> tuple[Any, ModularAgent]:
     """Spawn a new ModularAgent based on requirements.
 
@@ -1442,12 +1488,16 @@ def spawn_modular_agent(
         with_file_tools: Whether to add file operation tools (view/write/insert).
         persist_to: Directory to persist agent manifest (e.g., "deliverables/agents").
         agent_spec: AgentSpec from LLM analysis with agent identity and capabilities.
+        workspace_dir: Optional workspace directory for code execution.
 
     Returns:
         Tuple of (AgentProfile, ModularAgent).
     """
     from pathlib import Path
     from ..aa import AgentProfile, AgentCapabilities, StaticScore
+
+    # Debug logging for workspace_dir
+    logger.info(f"[spawn_modular_agent] workspace_dir={workspace_dir}, agent_spec={agent_spec.name if agent_spec else None}")
 
     # Use agent_spec from LLM if provided, otherwise generate basic identity
     if agent_spec is not None:
@@ -1542,6 +1592,7 @@ def spawn_modular_agent(
     )
 
     # Create agent
+    logger.info(f"[spawn_modular_agent] Creating ModularAgent with workspace_dir={workspace_dir}")
     agent = ModularAgent(
         agent_id=agent_id,
         name=name,
@@ -1552,7 +1603,9 @@ def spawn_modular_agent(
         toolkit=final_toolkit,
         llm=llm,
         mcp_clients=mcp_clients,
+        workspace_dir=workspace_dir,  # 传递 workspace_dir 用于代码执行
     )
+    logger.info(f"[spawn_modular_agent] Created ModularAgent {agent_id}, agent.workspace_dir={agent.workspace_dir}")
 
     # Create profile
     # 秘塔生成的 Agent 设置：
@@ -1741,6 +1794,7 @@ def load_modular_agent(
     llm: "ChatModelBase | None" = None,
     mcp_clients: "Sequence[MCPClientBase] | None" = None,
     toolkit: "Toolkit | None" = None,
+    workspace_dir: str | None = None,
 ) -> "ModularAgent":
     """Load a ModularAgent from a saved directory.
 
@@ -1753,6 +1807,7 @@ def load_modular_agent(
         llm: Optional LLM model to use (not serialized).
         mcp_clients: Optional MCP clients to use (not serialized).
         toolkit: Optional toolkit to use (not serialized).
+        workspace_dir: Optional workspace directory for code execution.
 
     Returns:
         Restored ModularAgent instance.
@@ -1761,7 +1816,10 @@ def load_modular_agent(
         FileNotFoundError: If state.json doesn't exist in the directory.
         ValueError: If the state file is invalid.
     """
+    import sys
     from pathlib import Path
+
+    print(f"[DEBUG] load_modular_agent: agent_dir={agent_dir}, workspace_dir={workspace_dir}", file=sys.stderr, flush=True)
 
     agent_path = Path(agent_dir)
     state_file = agent_path / "state.json"
@@ -1777,7 +1835,10 @@ def load_modular_agent(
         llm=llm,
         mcp_clients=mcp_clients,
         toolkit=toolkit,
+        workspace_dir=workspace_dir,
     )
+
+    print(f"[DEBUG] load_modular_agent: loaded agent type={type(agent).__name__}, id={agent.id}, workspace_dir={getattr(agent, 'workspace_dir', 'N/A')}", file=sys.stderr, flush=True)
 
     from ..scripts._observability import get_logger
     get_logger().info(

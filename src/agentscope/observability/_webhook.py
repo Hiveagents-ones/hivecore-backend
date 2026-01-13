@@ -116,7 +116,7 @@ class WebhookExporter:
             "input_tokens": usage.input_tokens,
             "output_tokens": usage.output_tokens,
             "total_tokens": usage.total_tokens,
-            "cost_usd": float(usage.cost_usd),
+            "cost_usd": round(float(usage.cost_usd), 10),  # 截断到 10 位小数
             "duration_ms": usage.duration_ms,
             "span_id": usage.span_id or "",
         }
@@ -157,7 +157,7 @@ class WebhookExporter:
             "error_message": execution.error_message or "",
             "llm_calls": execution.llm_calls,
             "total_tokens": execution.total_tokens,
-            "total_cost_usd": float(execution.total_cost_usd),
+            "total_cost_usd": round(float(execution.total_cost_usd), 10),  # 截断到 10 位小数
         }
 
         if self.async_mode:

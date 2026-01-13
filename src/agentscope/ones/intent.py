@@ -121,6 +121,7 @@ class AssistantOrchestrator:
         self.spawn_factory = spawn_factory or (
             lambda requirement, utterance: spawn_metaso_agent(requirement, utterance)
         )
+        self.workspace_dir: str | None = None  # 工作目录，用于动态生成的 agent
 
     def register_candidates(self, candidates: Iterable[AgentProfile]) -> None:
         """Register agent candidates to the pool."""
@@ -245,7 +246,14 @@ class AssistantOrchestrator:
         Returns:
             AgentProfile of spawned agent, or None if spawn failed.
         """
+        # Debug: Log entry to this method
+        logger.warning(
+            f"[Intent] _spawn_agent_with_spec ENTRY: agent_id={getattr(agent_spec, 'agent_id', 'N/A')}, "
+            f"spawn_factory={self.spawn_factory is not None}"
+        )
+
         if self.spawn_factory is None:
+            logger.warning("[Intent] spawn_factory is None, returning None")
             return None
 
         # Call spawn_factory with agent_spec passed via requirement metadata
@@ -296,6 +304,15 @@ class AssistantOrchestrator:
                 with_file_tools=True,
                 agent_spec=agent_spec,
                 persist_to=persist_dir,
+                workspace_dir=self.workspace_dir,  # 传递 workspace_dir
+            )
+
+            # Debug: Log agent type and workspace_dir
+            logger.warning(
+                f"[Intent] SPAWNED_AGENT: agent_id={profile.agent_id}, "
+                f"type={type(agent_instance).__name__}, "
+                f"has_workspace_dir={hasattr(agent_instance, 'workspace_dir')}, "
+                f"workspace_dir={getattr(agent_instance, 'workspace_dir', 'N/A')}"
             )
 
             if profile.agent_id in self._runtime_agents:
@@ -348,15 +365,29 @@ class AssistantOrchestrator:
                 # Spawn new agents from LLM-generated specs
                 analysis = team_selection.llm_analysis
                 if analysis and analysis.new_agent_specs and self.spawn_factory:
+                    logger.warning(
+                        f"[Intent] Spawning agents: new_agent_specs={len(analysis.new_agent_specs)}, "
+                        f"spawn_factory={self.spawn_factory is not None}"
+                    )
                     for agent_spec in analysis.new_agent_specs:
                         if not agent_spec.agent_id:
                             continue
                         # Check if agent already exists
                         if agent_spec.agent_id in self._runtime_agents:
+                            logger.warning(
+                                f"[Intent] Agent {agent_spec.agent_id} already in runtime_agents, skipping"
+                            )
                             continue
                         # Spawn new agent with LLM-generated spec
+                        logger.warning(
+                            f"[Intent] Calling _spawn_agent_with_spec for {agent_spec.agent_id}"
+                        )
                         spawned = self._spawn_agent_with_spec(
                             requirement, intent.utterance, agent_spec
+                        )
+                        logger.warning(
+                            f"[Intent] _spawn_agent_with_spec returned: spawned={spawned is not None}, "
+                            f"agent_id={getattr(spawned, 'agent_id', 'N/A') if spawned else 'N/A'}"
                         )
                         if spawned:
                             logger.info(

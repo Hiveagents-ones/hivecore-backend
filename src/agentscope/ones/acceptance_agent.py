@@ -794,6 +794,21 @@ class AcceptanceAgent:
             except Exception as exc:
                 logger.warning("Failed to list workspace files: %s", exc)
 
+        # Fallback to direct os.walk() when orchestrator is not available
+        try:
+            import os
+            files = []
+            for root, dirs, filenames in os.walk(workspace_dir):
+                # Skip .git and __pycache__ directories
+                dirs[:] = [d for d in dirs if d not in ['.git', '__pycache__', 'node_modules', '.venv', 'venv']]
+                for filename in filenames:
+                    full_path = os.path.join(root, filename)
+                    rel_path = os.path.relpath(full_path, workspace_dir)
+                    files.append(rel_path)
+            return files[:100]  # Limit to 100 files
+        except Exception as exc:
+            logger.warning("Failed to list workspace files with os.walk: %s", exc)
+
         return []
 
     def _collect_files_recursive(
@@ -813,10 +828,21 @@ class AcceptanceAgent:
             base_path: Base path in container (e.g., "delivery" for /workspace/delivery).
         """
         for entry in entries:
-            if entry.startswith(".") or entry.startswith("_"):
+            # Skip entries that look like error messages
+            if not entry or entry.startswith(".") or entry.startswith("_"):
+                continue
+            # Filter out error messages that might have slipped through
+            if ("ls:" in entry or "cannot access" in entry or "Not a directory" in entry
+                    or "No such file" in entry or "/" in entry and "ls:" in entry):
+                logger.warning(f"[AcceptanceAgent] Skipping invalid entry: {entry}")
                 continue
             # File path relative to workspace_dir (for returned results)
             file_path = f"{prefix}/{entry}" if prefix else entry
+            # Sanitize: prevent path injection and limit depth
+            if file_path.count("/") > 10:  # Prevent runaway recursion
+                logger.warning(f"[AcceptanceAgent] Path too deep, treating as file: {file_path}")
+                all_files.append(file_path)
+                continue
             # Container path for list_directory calls
             container_path = f"{base_path}/{file_path}".lstrip("/") if base_path else file_path
             try:
@@ -1255,8 +1281,14 @@ class AcceptanceAgent:
         """
         # Prefer RuntimeWorkspace if available (same Docker sandbox)
         if self._runtime_workspace and self._runtime_workspace.is_initialized:
-            result = await self._runtime_workspace.execute_command(
-                command, working_dir=working_dir, timeout=timeout
+            # execute_command is synchronous, run in executor to avoid blocking
+            import asyncio
+            loop = asyncio.get_event_loop()
+            result = await loop.run_in_executor(
+                None,
+                lambda: self._runtime_workspace.execute_command(
+                    command, working_dir=working_dir, timeout=timeout
+                )
             )
             return {
                 "success": result.get("success", False),
