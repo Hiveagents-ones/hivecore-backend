@@ -6,9 +6,11 @@ from ._store_base import (
 )
 from ._qdrant_store import QdrantStore
 from ._milvuslite_store import MilvusLiteStore
+from ._pgvector_store import PgVectorStore
 
 __all__ = [
     "VDBStoreBase",
     "QdrantStore",
     "MilvusLiteStore",
+    "PgVectorStore",
 ]
