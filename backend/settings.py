@@ -520,3 +520,22 @@ LOGGING = {
         'level': 'INFO',
     },
 }
+# =============================================================================
+# API Keys from AWS Secrets Manager
+# =============================================================================
+# Load API keys from AWS Secrets Manager when running in AWS environment
+if USE_AWS:
+    # Metaso Search API Key
+    _metaso_secret = _get_aws_secret('hivecore/metaso-key')
+    if _metaso_secret.get('METASO_API_KEY'):
+        os.environ.setdefault('METASO_API_KEY', _metaso_secret['METASO_API_KEY'])
+
+    # Zhipu AI API Key (if not already set)
+    _zhipu_secret = _get_aws_secret('hivecore/zhipu-key')
+    if _zhipu_secret.get('ZHIPU_API_KEY'):
+        os.environ.setdefault('ZHIPU_API_KEY', _zhipu_secret['ZHIPU_API_KEY'])
+
+    # SiliconFlow API Key (if not already set)
+    _siliconflow_secret = _get_aws_secret('hivecore/siliconflow-key')
+    if _siliconflow_secret.get('SILICONFLOW_API_KEY'):
+        os.environ.setdefault('SILICONFLOW_API_KEY', _siliconflow_secret['SILICONFLOW_API_KEY'])
