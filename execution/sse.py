@@ -104,7 +104,7 @@ class ExecutionSSEView(APIView):
             yield from self._polling_stream(execution_round_id, execution_round)
 
     def _redis_stream(self, execution_round_id: str, execution_round: ExecutionRound):
-        """Stream events via Redis pub/sub.
+        """Stream events via Redis pub/sub with heartbeat.
 
         Args:
             execution_round_id: The execution round UUID.
@@ -114,7 +114,20 @@ class ExecutionSSEView(APIView):
             SSE formatted strings.
         """
         try:
-            for event in subscribe_execution(execution_round_id):
+            # subscribe_execution now yields None on timeout (every 15s)
+            for event in subscribe_execution(execution_round_id, timeout=15.0):
+                if event is None:
+                    # Timeout - send heartbeat to keep connection alive
+                    yield f"event: heartbeat\ndata: {json.dumps({'time': timezone.now().isoformat()})}\n\n"
+
+                    # Also check if execution has completed (in case we missed the event)
+                    execution_round.refresh_from_db()
+                    if execution_round.status in ['completed', 'failed', 'cancelled']:
+                        state = self._get_current_state(execution_round)
+                        yield f"event: execution_{execution_round.status}\ndata: {json.dumps(state)}\n\n"
+                        break
+                    continue
+
                 event_type = event.get('type', 'message')
                 event_data = event.get('data', {})
 
@@ -224,8 +237,11 @@ class ExecutionSSEView(APIView):
             progress = execution_round.progress
             state['progress'] = {
                 'phase': progress.current_phase,
+                'current_phase': progress.current_phase,
                 'agent': progress.current_agent,
+                'current_agent': progress.current_agent,
                 'task': progress.current_task,
+                'current_task': progress.current_task,
                 'progress_percent': progress.progress_percent,
                 'completed_tasks': progress.completed_tasks,
                 'total_tasks': progress.total_tasks,
