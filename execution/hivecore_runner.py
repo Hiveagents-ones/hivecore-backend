@@ -64,7 +64,7 @@ async def save_execution_snapshot_to_project(execution_round: ExecutionRound, re
     try:
         # 使用 sync_to_async 访问 ForeignKey 关系，避免在 async 上下文中触发懒加载
         project = await sync_to_async(lambda: execution_round.project)()
-        agentscope_project_id = str(execution_round.id)
+        agentscope_project_id = str(project.id)
 
         # 获取执行记录和时间线事件
         execution_records = await sync_to_async(
@@ -886,6 +886,7 @@ class HiveCoreRunner:
             enable_task_validation=False,  # 暂不启用任务级验证
             on_agent_execute=_create_agent_event_callback(),  # 添加 agent 执行事件回调
         )
+        self._execution_loop._project_id = str(self.project.id)
 
         # 设置 LLM 到 orchestrator 的 team_selector
         self._orchestrator.set_team_selector_model(llm)
