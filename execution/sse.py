@@ -139,10 +139,15 @@ class ExecutionSSEView(APIView):
                         except ExecutionProgress.DoesNotExist:
                             progress = None
                         if progress and progress.total_requirements:
+                            completed_tasks = progress.completed_requirements
+                            total_tasks = progress.total_requirements
+                            if completed_tasks == 0 and progress.progress_percent >= 100:
+                                completed_tasks = total_tasks
+
                             event_data = {
                                 **event_data,
-                                'completed_tasks': progress.completed_requirements,
-                                'total_tasks': progress.total_requirements,
+                                'completed_tasks': completed_tasks,
+                                'total_tasks': total_tasks,
                             }
 
                 yield f"event: {event_type}\ndata: {json.dumps(event_data)}\n\n"
@@ -205,6 +210,9 @@ class ExecutionSSEView(APIView):
                         total_tasks = progress.total_requirements
                         completed_tasks = progress.completed_requirements
 
+                    if completed_tasks == 0 and total_tasks and progress.progress_percent >= 100:
+                        completed_tasks = total_tasks
+
                     progress_data = {
                         'phase': progress.current_phase,
                         'agent': progress.current_agent,
@@ -260,6 +268,9 @@ class ExecutionSSEView(APIView):
             if total_tasks == 0 and progress.total_requirements:
                 total_tasks = progress.total_requirements
                 completed_tasks = progress.completed_requirements
+
+            if completed_tasks == 0 and total_tasks and progress.progress_percent >= 100:
+                completed_tasks = total_tasks
 
             state['progress'] = {
                 'phase': progress.current_phase,
