@@ -40,6 +40,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import pty
+import select
 import tempfile
 import time
 import uuid
@@ -684,7 +686,8 @@ class AWSRuntimeWorkspace:
     ) -> dict[str, Any]:
         """Execute a command in the sandbox container.
 
-        Uses ECS Exec to run commands in the running task.
+        Uses ECS Exec with PTY to run commands in the running task.
+        AWS ECS Exec only supports interactive mode which requires a TTY.
 
         Args:
             command: Command to execute.
@@ -729,30 +732,58 @@ class AWSRuntimeWorkspace:
                 "--region", self.region,
             ]
 
-            result = subprocess.run(
+            # Use PTY to simulate terminal (required for ECS Exec interactive mode)
+            # AWS ECS Exec only works with TTY, subprocess.run() without PTY causes
+            # "Cannot perform start session: EOF" error
+            master, slave = pty.openpty()
+
+            proc = subprocess.Popen(
                 exec_cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout or self.timeout,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                preexec_fn=os.setsid,
             )
 
-            # Filter out ECS Exec session messages from output
-            filtered_stdout = _filter_ecs_exec_output(result.stdout)
-            filtered_stderr = _filter_ecs_exec_output(result.stderr)
+            os.close(slave)
+
+            output_chunks = []
+            cmd_timeout = timeout or self.timeout
+            start_time = time.time()
+
+            while proc.poll() is None and (time.time() - start_time) < cmd_timeout:
+                r, _, _ = select.select([master], [], [], 0.5)
+                if r:
+                    try:
+                        data = os.read(master, 4096)
+                        if data:
+                            output_chunks.append(data.decode("utf-8", errors="replace"))
+                    except OSError:
+                        break
+
+            # Check if process is still running after timeout
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+            os.close(master)
+
+            raw_output = "".join(output_chunks)
+            filtered_output = _filter_ecs_exec_output(raw_output)
+            return_code = proc.returncode or 0
 
             return {
-                "success": result.returncode == 0,
-                "output": filtered_stdout,
-                "error": filtered_stderr if result.returncode != 0 else "",
+                "success": return_code == 0,
+                "output": filtered_output,
+                "error": "" if return_code == 0 else f"Exit code: {return_code}",
             }
 
-        except subprocess.TimeoutExpired:
-            return {
-                "success": False,
-                "output": "",
-                "error": "Command timed out",
-            }
         except Exception as e:
+            logger.error(f"[AWSRuntime] execute_command error: {e}")
             return {
                 "success": False,
                 "output": "",
