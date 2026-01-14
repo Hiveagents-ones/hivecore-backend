@@ -179,6 +179,7 @@ def publish_agent_event(
     event_type: Literal['agent_started', 'agent_completed', 'agent_error'],
     agent_name: str,
     *,
+    agent_id: str | None = None,
     task: str = '',
     output: str = '',
     error: str = '',
@@ -213,6 +214,44 @@ def publish_agent_event(
         data['tokens_used'] = tokens_used
     elif event_type == 'agent_error':
         data['error'] = error
+
+    try:
+        from execution.models import ExecutionRound
+        from observability.models import TimelineEvent
+
+        execution_round = ExecutionRound.objects.select_related('project').filter(
+            id=execution_round_id
+        ).first()
+        if execution_round:
+            options = execution_round.options or {}
+            if options.get('parallel', False):
+                project_id = str(execution_round.project_id)
+                timeline_event_type = (
+                    'agent_start' if event_type == 'agent_started' else 'agent_end'
+                )
+                message = task or output or error or ''
+
+                TimelineEvent.objects.create(
+                    tenant_id=tenant_id,
+                    event_type=timeline_event_type,
+                    agentscope_project_id=project_id,
+                    agentscope_agent_id=agent_id or agent_name,
+                    node_id='',
+                    message=message[:500],
+                    metadata={
+                        'agent_name': agent_name,
+                        'execution_round_id': execution_round_id,
+                        'event_type': event_type,
+                        'task': task,
+                        'output': output[:500] if output else '',
+                        'error': error,
+                    },
+                )
+    except Exception as exception:
+        logger.debug(
+            "[Observability] Failed to store timeline event: %s",
+            exception,
+        )
 
     return publish_event(
         tenant_id=tenant_id,
@@ -298,16 +337,18 @@ def subscribe_events(
 
 def subscribe_execution(
     execution_round_id: str,
-    timeout: float = 0,
-) -> Generator[dict[str, Any], None, None]:
+    timeout: float = 15.0,
+) -> Generator[dict[str, Any] | None, None, None]:
     """Subscribe to events for a specific execution round.
 
     Args:
         execution_round_id: Execution round UUID string.
-        timeout: Timeout in seconds (0 = no timeout).
+        timeout: Timeout in seconds for get_message. When timeout occurs,
+                 yields None to allow caller to send heartbeat. Default 15s.
 
     Yields:
-        dict: Event messages with 'type' and 'data' keys.
+        dict | None: Event messages with 'type' and 'data' keys,
+                     or None on timeout (for heartbeat).
     """
     client = _get_redis_client()
     if not client:
@@ -317,12 +358,28 @@ def subscribe_execution(
         pubsub = client.pubsub()
         pubsub.subscribe(f"execution:{execution_round_id}")
 
-        for message in pubsub.listen():
+        while True:
+            # Use get_message with timeout instead of blocking listen()
+            message = pubsub.get_message(timeout=timeout)
+
+            if message is None:
+                # Timeout - yield None to signal heartbeat needed
+                yield None
+                continue
+
             if message['type'] == 'message':
                 try:
                     yield json.loads(message['data'])
                 except json.JSONDecodeError:
                     pass
+            # Ignore subscribe/unsubscribe confirmation messages
 
+    except GeneratorExit:
+        # Client disconnected, clean up
+        try:
+            pubsub.unsubscribe()
+            pubsub.close()
+        except Exception:
+            pass
     except Exception as e:
         logger.warning(f"Error in subscribe_execution: {e}")

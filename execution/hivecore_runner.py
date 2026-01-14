@@ -856,6 +856,7 @@ class HiveCoreRunner:
                         tenant_id=self.tenant_id or "",
                         event_type=event_type,  # type: ignore
                         agent_name=agent_name,
+                        agent_id=agent_id,
                         task=message[:200],  # 限制长度
                         output=message if event_type == "agent_completed" else "",
                         error=message if event_type == "agent_error" else "",
