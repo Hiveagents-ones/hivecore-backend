@@ -6,11 +6,11 @@ from Celery tasks to execute HiveCore projects.
 
 仅支持 HiveCore 模式: 使用 HiveCoreRunner (ExecutionLoop)
 """
-import asyncio
 import logging
 import os
-from pathlib import Path
 from typing import Any
+
+from asgiref.sync import async_to_sync
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,9 @@ def run_execution_for_api(
     This is the main entry point for executing projects from the backend.
     It sets up the environment and calls the async execution function.
 
+    Uses async_to_sync instead of asyncio.run() for compatibility with
+    gevent-based workers (gunicorn --worker-class gevent).
+
     Args:
         execution_round_id: UUID of the ExecutionRound for progress tracking
         project_id: UUID of the Project being executed
@@ -59,7 +62,8 @@ def run_execution_for_api(
             - deliverables: Dict of requirement_id -> file_path
             - rounds: List of round results
     """
-    return asyncio.run(_run_execution_async(
+    # Use async_to_sync for gevent compatibility instead of asyncio.run()
+    return async_to_sync(_run_execution_async)(
         execution_round_id=execution_round_id,
         project_id=project_id,
         requirement=requirement,
@@ -71,7 +75,7 @@ def run_execution_for_api(
         use_pr_mode=use_pr_mode,
         skip_validation=skip_validation,
         use_edit_mode=use_edit_mode,
-    ))
+    )
 
 
 async def _run_execution_async(
@@ -113,6 +117,7 @@ async def _run_execution_async(
         project_id=project_id,
         requirement=requirement,
         tenant_id=tenant_id,
+        api_key=api_key,
         max_rounds=max_rounds,
         use_parallel=use_parallel,
     )
@@ -123,6 +128,7 @@ async def _run_with_hivecore(
     project_id: str,
     requirement: str,
     tenant_id: str | None = None,
+    api_key: str | None = None,
     max_rounds: int = 3,
     use_parallel: bool = True,
 ) -> dict[str, Any]:
@@ -135,6 +141,7 @@ async def _run_with_hivecore(
         project_id: 项目 ID
         requirement: 用户需求文本
         tenant_id: 租户 ID
+        api_key: 租户 API Key (用于 WebhookExporter)
         max_rounds: 最大执行轮次
         use_parallel: 是否使用并行执行
 
@@ -150,6 +157,7 @@ async def _run_with_hivecore(
         project_id=project_id,
         requirement=requirement,
         tenant_id=tenant_id,
+        api_key=api_key,
         max_rounds=max_rounds,
         use_parallel=use_parallel,
     )

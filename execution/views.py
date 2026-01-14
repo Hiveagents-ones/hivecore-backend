@@ -538,11 +538,15 @@ class ProjectExecuteView(APIView):
 
         return Response(
             {
-                'execution_round_id': str(execution_round.id),
+                'execution_round_id': str(execution_round.id),  # snake_case for backward compatibility
+                'executionRoundId': str(execution_round.id),    # camelCase for frontend
                 'task_id': task_id,
+                'taskId': task_id,                              # camelCase for frontend
                 'status': 'started',
                 'round_number': next_round_number,
+                'roundNumber': next_round_number,               # camelCase for frontend
                 'execution_mode': 'thread' if use_thread else 'celery',
+                'executionMode': 'thread' if use_thread else 'celery',  # camelCase for frontend
             },
             status=status.HTTP_202_ACCEPTED
         )
