@@ -131,6 +131,20 @@ class ExecutionSSEView(APIView):
                 event_type = event.get('type', 'message')
                 event_data = event.get('data', {})
 
+                if event_type == 'execution_progress':
+                    total_tasks = event_data.get('total_tasks') or 0
+                    if total_tasks == 0:
+                        try:
+                            progress = execution_round.progress
+                        except ExecutionProgress.DoesNotExist:
+                            progress = None
+                        if progress and progress.total_requirements:
+                            event_data = {
+                                **event_data,
+                                'completed_tasks': progress.completed_requirements,
+                                'total_tasks': progress.total_requirements,
+                            }
+
                 yield f"event: {event_type}\ndata: {json.dumps(event_data)}\n\n"
 
                 # Stop streaming if execution completed
@@ -185,13 +199,19 @@ class ExecutionSSEView(APIView):
                 # Check for progress change
                 try:
                     progress = execution_round.progress
+                    completed_tasks = progress.completed_tasks
+                    total_tasks = progress.total_tasks
+                    if total_tasks == 0 and progress.total_requirements:
+                        total_tasks = progress.total_requirements
+                        completed_tasks = progress.completed_requirements
+
                     progress_data = {
                         'phase': progress.current_phase,
                         'agent': progress.current_agent,
                         'task': progress.current_task,
                         'progress_percent': progress.progress_percent,
-                        'completed_tasks': progress.completed_tasks,
-                        'total_tasks': progress.total_tasks,
+                        'completed_tasks': completed_tasks,
+                        'total_tasks': total_tasks,
                     }
 
                     if progress_data != last_progress:
@@ -235,6 +255,12 @@ class ExecutionSSEView(APIView):
         # Add progress if available
         try:
             progress = execution_round.progress
+            completed_tasks = progress.completed_tasks
+            total_tasks = progress.total_tasks
+            if total_tasks == 0 and progress.total_requirements:
+                total_tasks = progress.total_requirements
+                completed_tasks = progress.completed_requirements
+
             state['progress'] = {
                 'phase': progress.current_phase,
                 'current_phase': progress.current_phase,
@@ -243,8 +269,8 @@ class ExecutionSSEView(APIView):
                 'task': progress.current_task,
                 'current_task': progress.current_task,
                 'progress_percent': progress.progress_percent,
-                'completed_tasks': progress.completed_tasks,
-                'total_tasks': progress.total_tasks,
+                'completed_tasks': completed_tasks,
+                'total_tasks': total_tasks,
                 'completed_requirements': progress.completed_requirements,
                 'total_requirements': progress.total_requirements,
             }
