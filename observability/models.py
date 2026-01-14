@@ -50,8 +50,8 @@ class UsageRecord(TenantModelMixin):
 
     # Cost and duration
     cost_usd = models.DecimalField(
-        max_digits=10,
-        decimal_places=6,
+        max_digits=20,
+        decimal_places=10,
         default=0,
         verbose_name='Cost (USD)'
     )
@@ -133,8 +133,8 @@ class ExecutionRecord(TenantModelMixin):
     llm_calls = models.IntegerField(default=0)
     total_tokens = models.IntegerField(default=0)
     total_cost_usd = models.DecimalField(
-        max_digits=10,
-        decimal_places=6,
+        max_digits=20,
+        decimal_places=10,
         default=0
     )
 
