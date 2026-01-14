@@ -1291,7 +1291,7 @@ class ExecutionLoop:
         project_id = getattr(self, "_project_id", None)
         if project_id:
             try:
-                hub = ObservabilityHub()
+                hub = getattr(self, "_observability_hub", None) or ObservabilityHub()
                 timeline_tracker = TimelineTracker(hub=hub)
                 execution_id = timeline_tracker.start_execution(
                     agent_id=agent_id,
@@ -1973,7 +1973,7 @@ class ExecutionLoop:
 
         # Initialize timeline tracker for observability
         # 来源: agentscope/observability/_timeline_tracker.py:42-50
-        hub = ObservabilityHub()
+        hub = getattr(self, "_observability_hub", None) or ObservabilityHub()
         timeline_tracker = TimelineTracker(hub=hub)
 
         for node_id in graph.topological_order():

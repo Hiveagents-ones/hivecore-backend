@@ -725,6 +725,7 @@ class HiveCoreRunner:
 
             hub = ObservabilityHub()
             hub.set_webhook(exporter)
+            self._observability_hub = hub
 
             # 初始化 UsageCollector 用于收集 LLM token 使用
             self._usage_collector = UsageCollector(hub=hub)
@@ -888,6 +889,7 @@ class HiveCoreRunner:
             on_agent_execute=_create_agent_event_callback(),  # 添加 agent 执行事件回调
         )
         self._execution_loop._project_id = str(self.project.id)
+        self._execution_loop._observability_hub = getattr(self, "_observability_hub", None)
 
         # 设置 LLM 到 orchestrator 的 team_selector
         self._orchestrator.set_team_selector_model(llm)
