@@ -113,9 +113,23 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
     def stats(self, request, pk=None):
         """Get statistics for a specific project."""
         project = self.get_object()
-        tasks = project.tasks.all()
-        total_progress = sum(t.progress for t in tasks)
-        total_progress_max = sum(t.progress_total for t in tasks) or 100
+        tasks = list(project.tasks.all())
+        total_progress = sum(task.progress for task in tasks)
+        total_progress_max = sum(task.progress_total for task in tasks) or 100
+
+        if not tasks:
+            from execution.models import ExecutionProgress
+
+            latest_round = project.execution_rounds.order_by('-created_at').first()
+            if latest_round:
+                try:
+                    progress = latest_round.progress
+                except ExecutionProgress.DoesNotExist:
+                    progress = None
+
+                if progress:
+                    total_progress = progress.progress_percent or 0
+                    total_progress_max = 100
 
         stats = {
             "member_count": project.team_members.count(),
