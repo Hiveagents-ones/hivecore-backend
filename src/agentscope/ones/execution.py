@@ -445,6 +445,8 @@ class ExecutionLoop:
         active_validation_timeout: float = 300.0,
         # Callback for agent execution events (for SSE/observability)
         on_agent_execute: Callable[[str, str, str, str], None] | None = None,
+        # Callback for task progress updates (completed_tasks, total_tasks)
+        on_task_progress: Callable[[int, int], None] | None = None,
     ) -> None:
         self.project_pool = project_pool
         self.memory_pool = memory_pool
@@ -1283,6 +1285,27 @@ class ExecutionLoop:
         # 获取 agent 名称用于事件发布
         agent_name = getattr(agent, 'name', agent_id)
 
+        # 记录可观测性时间线（并行执行时的补齐）
+        timeline_tracker = None
+        execution_id = None
+        project_id = getattr(self, "_project_id", None)
+        if project_id:
+            try:
+                hub = ObservabilityHub()
+                timeline_tracker = TimelineTracker(hub=hub)
+                execution_id = timeline_tracker.start_execution(
+                    agent_id=agent_id,
+                    agent_name=agent_name,
+                    node_id=node_id or "unknown",
+                    project_id=project_id,
+                    round_index=0,
+                )
+            except Exception as timeline_error:
+                _log_execution(
+                    f"Timeline tracking error (started): {timeline_error}",
+                    level="warning",
+                )
+
         # 发布 agent_started 事件
         if self._on_agent_execute:
             try:
@@ -1303,6 +1326,19 @@ class ExecutionLoop:
                 success=True,
             )
 
+            if execution_id and timeline_tracker:
+                try:
+                    timeline_tracker.end_execution(
+                        execution_id=execution_id,
+                        content=content[:500],
+                        success=True,
+                    )
+                except Exception as timeline_error:
+                    _log_execution(
+                        f"Timeline tracking error (completed): {timeline_error}",
+                        level="warning",
+                    )
+
             # 发布 agent_completed 事件
             if self._on_agent_execute:
                 try:
@@ -1318,6 +1354,20 @@ class ExecutionLoop:
                 content=f"执行失败: {str(e)}",
                 success=False,
             )
+
+            if execution_id and timeline_tracker:
+                try:
+                    timeline_tracker.end_execution(
+                        execution_id=execution_id,
+                        content=str(e),
+                        success=False,
+                        error_message=str(e),
+                    )
+                except Exception as timeline_error:
+                    _log_execution(
+                        f"Timeline tracking error (error): {timeline_error}",
+                        level="warning",
+                    )
 
             # 发布 agent_error 事件
             if self._on_agent_execute:
