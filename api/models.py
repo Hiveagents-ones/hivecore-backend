@@ -10,10 +10,22 @@ from django.db import models
 class Agent(models.Model):
     """Agent (AI assistant) model.
 
-    Agents are system-level resources shared across all tenants.
-    They represent the available AI assistants in the system.
+    Supports three types of agents:
+    - predefined: System agents loaded from manifest files
+    - metaso: Dynamically generated agents with Metaso knowledge bases
+    - custom: User-created custom agents
+
+    Predefined agents are shared across all tenants.
+    Metaso and custom agents are tenant-scoped.
     """
 
+    class SourceType(models.TextChoices):
+        """Agent source type."""
+        PREDEFINED = "predefined", "Predefined Agent"  # Loaded from manifest
+        METASO = "metaso", "Metaso Agent"  # Dynamically generated with KB
+        CUSTOM = "custom", "Custom Agent"  # User-created
+
+    # === Basic Info ===
     name = models.CharField(max_length=100, verbose_name="Agent name")
     agent_no = models.CharField(
         max_length=50, unique=True, verbose_name="Agent number (e.g., Agent No.1)"
@@ -25,6 +37,81 @@ class Agent(models.Model):
     cost_per_min = models.DecimalField(
         max_digits=10, decimal_places=2, default=0, verbose_name="Cost per minute ($)"
     )
+
+    # === Source Type & Identity ===
+    source_type = models.CharField(
+        max_length=20,
+        choices=SourceType.choices,
+        default=SourceType.PREDEFINED,
+        verbose_name="Agent source type",
+        help_text="predefined=system agent, metaso=dynamic with KB, custom=user-created",
+    )
+    runtime_agent_id = models.CharField(
+        max_length=100,
+        blank=True,
+        db_index=True,
+        verbose_name="Runtime agent ID",
+        help_text="Unique runtime identifier (e.g., metaso_frontend_abc123)",
+    )
+
+    # === Configuration ===
+    profile_json = models.JSONField(
+        default=dict,
+        blank=True,
+        verbose_name="Agent profile JSON",
+        help_text="Full agent configuration including skills, domains, system_prompt, search_query",
+    )
+    manifest_path = models.CharField(
+        max_length=500,
+        blank=True,
+        verbose_name="Manifest file path",
+        help_text="Path to manifest.json for predefined agents",
+    )
+
+    # === Skills & Domains (for search/matching) ===
+    skills = models.JSONField(
+        default=list,
+        blank=True,
+        verbose_name="Agent skills",
+        help_text="List of skills (e.g., ['python', 'django', 'rest_api'])",
+    )
+    domains = models.JSONField(
+        default=list,
+        blank=True,
+        verbose_name="Agent domains",
+        help_text="List of domains (e.g., ['backend', 'database'])",
+    )
+
+    # === Knowledge Base ===
+    knowledge_collection = models.CharField(
+        max_length=100,
+        blank=True,
+        verbose_name="Knowledge collection name",
+        help_text="Collection name in pgvector for this agent's knowledge base",
+    )
+    knowledge_initialized = models.BooleanField(
+        default=False,
+        verbose_name="Knowledge base initialized",
+        help_text="Whether the knowledge base has been built",
+    )
+    knowledge_initialized_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name="Knowledge initialization time",
+    )
+
+    # === Tenant (for metaso/custom agents) ===
+    tenant = models.ForeignKey(
+        'tenants.Tenant',
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='owned_agents',
+        verbose_name="Owner tenant",
+        help_text="Owner tenant for metaso/custom agents (null for predefined)",
+    )
+
+    # === Timestamps ===
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -32,9 +119,29 @@ class Agent(models.Model):
         verbose_name = "Agent"
         verbose_name_plural = "Agents"
         ordering = ["agent_no"]
+        indexes = [
+            models.Index(fields=["source_type"]),
+            models.Index(fields=["runtime_agent_id"]),
+            models.Index(fields=["tenant", "source_type"]),
+        ]
 
     def __str__(self):
         return f"{self.agent_no} - {self.name}"
+
+    @property
+    def is_metaso(self) -> bool:
+        """Check if this is a Metaso agent."""
+        return self.source_type == self.SourceType.METASO
+
+    @property
+    def search_query(self) -> str:
+        """Get the search query for knowledge base construction."""
+        return self.profile_json.get("search_query", "")
+
+    @property
+    def system_prompt(self) -> str:
+        """Get the system prompt for this agent."""
+        return self.profile_json.get("system_prompt", "")
 
 
 class Project(models.Model):

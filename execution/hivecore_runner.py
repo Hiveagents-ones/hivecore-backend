@@ -799,6 +799,19 @@ class HiveCoreRunner:
                 f"Backend agents to HiveCore"
             )
 
+        # P2: 同步项目团队 Agent（包括 Metaso Agent 的知识库构建）
+        if self.project.team_members.exists():
+            await self._update_progress_async("syncing_team", "", "Syncing project team agents", 24)
+            team_sync_result = await sync_to_async(
+                AgentSyncService.sync_project_team_agents
+            )(self.project, self._orchestrator, build_knowledge_bases=True)
+            logger.info(
+                f"[HiveCoreRunner] Synced project team: "
+                f"{team_sync_result['synced_count']}/{team_sync_result['total_count']} agents, "
+                f"{team_sync_result['metaso_count']} metaso, "
+                f"{team_sync_result['knowledge_built_count']} KB built"
+            )
+
         # 6. TaskGraphBuilder
         self._task_graph_builder = TaskGraphBuilder(
             fallback_agent_id="developer",

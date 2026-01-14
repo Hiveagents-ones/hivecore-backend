@@ -238,6 +238,143 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
             "members": serializer.data,
         }, status=status.HTTP_201_CREATED)
 
+    @extend_schema(
+        summary="Confirm team with selected agents",
+        description="""
+        Confirm team members from suggest_agents results.
+
+        This endpoint:
+        1. Creates Agent records for Metaso agents (source_type='metaso')
+        2. Creates TeamMember records linking agents to project
+        3. Updates project phase to 'working'
+
+        Request body:
+        {
+            "selections": [
+                {
+                    "selected_type": "metaso",  // or "library"
+                    "metaso_agent": {...},      // from suggest_agents
+                    "library_agent_id": 123     // DB Agent.id for library
+                }
+            ]
+        }
+        """,
+        tags=["Projects"],
+        responses={200: TeamMemberSerializer(many=True)},
+    )
+    @action(detail=True, methods=["post"], url_path="confirm-team")
+    def confirm_team(self, request, pk=None):
+        """Confirm team with selected agents from suggest_agents results.
+
+        This creates Agent records (for Metaso type) and TeamMember associations.
+        Knowledge bases are NOT built here - they are built lazily during execution.
+        """
+        import uuid
+        from django.db import transaction
+
+        project = self.get_object()
+        selections = request.data.get("selections", [])
+
+        if not selections:
+            return Response(
+                {"error": "No selections provided"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Get tenant from request (for Metaso agents)
+        tenant = getattr(request, 'tenant', None)
+
+        created_agents = []
+        team_members = []
+
+        with transaction.atomic():
+            # Clear existing team members if re-confirming
+            project.team_members.all().delete()
+
+            for idx, selection in enumerate(selections):
+                selected_type = selection.get("selected_type", "metaso")
+
+                if selected_type == "metaso":
+                    # Create new Metaso Agent record
+                    metaso_spec = selection.get("metaso_agent", {})
+                    if not metaso_spec:
+                        continue
+
+                    # Generate unique agent_no
+                    agent_no = f"Agent-{project.id}-{idx + 1}-{uuid.uuid4().hex[:6]}"
+
+                    # Extract fields from metaso_spec
+                    runtime_id = metaso_spec.get("agent_id", f"metaso_{uuid.uuid4().hex[:8]}")
+                    name = metaso_spec.get("name", "Metaso Agent")
+                    description = metaso_spec.get("description", "")
+                    skills = metaso_spec.get("skills", [])
+                    domains = metaso_spec.get("domains", [])
+                    system_prompt = metaso_spec.get("system_prompt", "")
+                    search_query = metaso_spec.get("search_query", "")
+
+                    # Create Agent record (knowledge_initialized=False)
+                    agent = Agent.objects.create(
+                        name=name,
+                        agent_no=agent_no,
+                        duty=metaso_spec.get("role", description[:100] if description else name),
+                        detail=description,
+                        source_type=Agent.SourceType.METASO,
+                        runtime_agent_id=runtime_id,
+                        knowledge_collection=runtime_id.replace("-", "_"),
+                        knowledge_initialized=False,  # Will be built during execution
+                        profile_json={
+                            "skills": skills,
+                            "domains": domains,
+                            "system_prompt": system_prompt,
+                            "search_query": search_query,
+                            "assigned_requirements": metaso_spec.get("assigned_requirements", []),
+                            "priority": metaso_spec.get("priority", "medium"),
+                        },
+                        skills=skills,
+                        domains=domains,
+                        tenant=tenant,
+                    )
+                    created_agents.append(agent)
+
+                elif selected_type == "library":
+                    # Use existing library Agent
+                    library_agent_id = selection.get("library_agent_id")
+                    if not library_agent_id:
+                        continue
+
+                    try:
+                        agent = Agent.objects.get(id=library_agent_id)
+                    except Agent.DoesNotExist:
+                        continue
+
+                else:
+                    continue
+
+                # Create TeamMember association
+                role = selection.get("role", agent.duty or agent.name)
+                member = TeamMember.objects.create(
+                    project=project,
+                    agent=agent,
+                    role=role,
+                    status=TeamMember.MemberStatus.AWAIT,
+                    time_spent="0mins",
+                    cost=0,
+                    progress=0,
+                    progress_total=100,
+                )
+                team_members.append(member)
+
+            # Update project
+            project.phase = Project.Phase.WORKING
+            project.member_count = len(team_members)
+            project.save(update_fields=["phase", "member_count", "updated_at"])
+
+        return Response({
+            "message": f"Team confirmed with {len(team_members)} members ({len(created_agents)} new Metaso agents)",
+            "team_members": TeamMemberSerializer(team_members, many=True).data,
+            "created_agent_ids": [a.id for a in created_agents],
+        }, status=status.HTTP_200_OK)
+
 
 @extend_schema_view(
     list=extend_schema(summary="List all conversations", tags=["Conversations"]),

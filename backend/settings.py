@@ -198,6 +198,20 @@ else:
     )
 
 
+# Vector Database (pgvector) - Separate instance for agent knowledge bases
+# This is intentionally separate from the main Django database to:
+# 1. Avoid impacting main DB performance with vector operations
+# 2. Allow independent scaling of vector storage
+# 3. Use pgvector extension without modifying production DB
+VECTOR_DATABASE_URL = os.environ.get('VECTOR_DATABASE_URL', '')
+
+if not VECTOR_DATABASE_URL:
+    import logging as _logging
+    _logging.getLogger(__name__).warning(
+        "VECTOR_DATABASE_URL not configured. Metaso agent knowledge bases will be disabled."
+    )
+
+
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
 

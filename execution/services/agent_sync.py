@@ -2,14 +2,19 @@
 """Backend Agent 同步服务
 
 从 Backend Agent 模型同步到 HiveCore SystemRegistry。
+支持 Predefined 和 Metaso 两种类型的 Agent。
 """
 import logging
-from typing import Any, Optional
+from typing import Any, Optional, TYPE_CHECKING
 
 from django.core.cache import cache
 
 from api.models import Agent
 from execution.adapters.selection import AgentSelectionAdapter
+
+if TYPE_CHECKING:
+    from api.models import Project
+    from agentscope.ones import AssistantOrchestrator
 
 logger = logging.getLogger(__name__)
 
@@ -318,3 +323,160 @@ class AgentSyncService:
             "score": 0.0,
             "reason": "未找到合适的 Agent",
         }
+
+    @staticmethod
+    def sync_project_team_agents(
+        project: "Project",
+        orchestrator: "AssistantOrchestrator",
+        build_knowledge_bases: bool = True,
+    ) -> dict[str, Any]:
+        """同步项目团队的 Agent 到 HiveCore。
+
+        此方法专门用于同步 confirm_team 后的团队成员。
+        对于 Metaso 类型的 Agent，会构建知识库（首次执行时）。
+
+        Args:
+            project: Project 实例
+            orchestrator: HiveCore AssistantOrchestrator 实例
+            build_knowledge_bases: 是否构建知识库（默认 True）
+
+        Returns:
+            同步结果字典:
+            - synced_count: 成功同步的 Agent 数量
+            - total_count: 总 Agent 数量
+            - metaso_count: Metaso Agent 数量
+            - knowledge_built_count: 成功构建知识库的数量
+            - agent_configs: Agent 配置列表
+        """
+        from execution.services.agent_loader import get_agent_loader
+
+        team_members = project.team_members.select_related('agent').all()
+        total_count = len(team_members)
+
+        if total_count == 0:
+            logger.warning(f"[AgentSyncService] No team members found for project {project.id}")
+            return {
+                "synced_count": 0,
+                "total_count": 0,
+                "metaso_count": 0,
+                "knowledge_built_count": 0,
+                "agent_configs": [],
+            }
+
+        loader = get_agent_loader()
+        synced_count = 0
+        metaso_count = 0
+        knowledge_built_count = 0
+        agent_configs = []
+
+        for member in team_members:
+            agent = member.agent
+            if not agent:
+                continue
+
+            try:
+                # 使用 AgentLoader 加载 Agent 配置
+                # 对于 Metaso Agent，这会自动构建知识库
+                if build_knowledge_bases:
+                    agent_config = loader.load_agent(agent)
+                else:
+                    # 不构建知识库，只获取配置
+                    profile = agent.profile_json or {}
+                    agent_config = {
+                        "agent_id": agent.runtime_agent_id or str(agent.id),
+                        "db_agent_id": agent.id,
+                        "name": agent.name,
+                        "source_type": agent.source_type,
+                        "system_prompt": profile.get("system_prompt", ""),
+                        "skills": agent.skills or [],
+                        "domains": agent.domains or [],
+                        "knowledge_collection": agent.knowledge_collection,
+                        "knowledge_initialized": agent.knowledge_initialized,
+                        "profile": profile,
+                    }
+
+                # 添加角色信息
+                agent_config["role"] = member.role
+                agent_config["team_member_id"] = member.id
+                agent_configs.append(agent_config)
+
+                # 统计 Metaso Agent
+                if agent.source_type == Agent.SourceType.METASO:
+                    metaso_count += 1
+                    if agent.knowledge_initialized:
+                        knowledge_built_count += 1
+
+                # 同步到 HiveCore orchestrator
+                profile = AgentSelectionAdapter.build_agent_profile_from_backend(agent)
+
+                # 如果是 Metaso Agent，需要添加额外的配置
+                if agent.source_type == Agent.SourceType.METASO:
+                    profile_dict = profile.__dict__ if hasattr(profile, '__dict__') else {}
+                    profile_dict['knowledge_collection'] = agent.knowledge_collection
+                    profile_dict['search_query'] = agent.profile_json.get('search_query', '')
+
+                orchestrator.register_candidates([profile])
+                synced_count += 1
+
+                logger.info(
+                    f"[AgentSyncService] Synced agent: {agent.agent_no} - {agent.name} "
+                    f"(type={agent.source_type}, knowledge_init={agent.knowledge_initialized})"
+                )
+
+            except Exception as e:
+                logger.error(f"[AgentSyncService] Failed to sync agent {agent.id}: {e}")
+
+        result = {
+            "synced_count": synced_count,
+            "total_count": total_count,
+            "metaso_count": metaso_count,
+            "knowledge_built_count": knowledge_built_count,
+            "agent_configs": agent_configs,
+        }
+
+        logger.info(
+            f"[AgentSyncService] Project team sync complete: "
+            f"{synced_count}/{total_count} agents, "
+            f"{metaso_count} metaso, "
+            f"{knowledge_built_count} KB built"
+        )
+
+        return result
+
+    @staticmethod
+    def get_project_team_agent_configs(project: "Project") -> list[dict[str, Any]]:
+        """获取项目团队的 Agent 配置列表（不构建知识库）。
+
+        Args:
+            project: Project 实例
+
+        Returns:
+            Agent 配置字典列表
+        """
+        from execution.services.agent_loader import AgentLoader
+
+        team_members = project.team_members.select_related('agent').all()
+        configs = []
+
+        for member in team_members:
+            agent = member.agent
+            if not agent:
+                continue
+
+            profile = agent.profile_json or {}
+            config = {
+                "agent_id": agent.runtime_agent_id or str(agent.id),
+                "db_agent_id": agent.id,
+                "name": agent.name,
+                "source_type": agent.source_type,
+                "system_prompt": profile.get("system_prompt", ""),
+                "skills": agent.skills or [],
+                "domains": agent.domains or [],
+                "knowledge_collection": agent.knowledge_collection,
+                "knowledge_initialized": agent.knowledge_initialized,
+                "role": member.role,
+                "team_member_id": member.id,
+            }
+            configs.append(config)
+
+        return configs

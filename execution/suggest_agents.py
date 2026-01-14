@@ -23,6 +23,7 @@ TEAM_PLANNING_PROMPT = """你是一个专业的项目团队规划专家。请分
 1. 纵览所有需求，理解项目的整体范围和复杂度
 2. 确定完成这些需求需要哪些专业角色（不是每个需求一个角色，而是整个项目需要的角色）
 3. 为每个角色定义职责、技能要求和工作范围
+4. 为每个角色生成一个用于构建知识库的搜索查询
 
 ## 输出格式
 请以 JSON 格式输出团队规划，格式如下：
@@ -39,7 +40,8 @@ TEAM_PLANNING_PROMPT = """你是一个专业的项目团队规划专家。请分
       "skills": ["技能1", "技能2"],
       "domains": ["领域1", "领域2"],
       "assigned_requirements": ["需求ID1", "需求ID2"],
-      "priority": "high/medium/low"
+      "priority": "high/medium/low",
+      "search_query": "用于构建该角色知识库的搜索查询（如：Vue3 TypeScript 商城前端开发最佳实践）"
     }}
   ],
   "reasoning": "团队结构设计的理由"
@@ -50,6 +52,7 @@ TEAM_PLANNING_PROMPT = """你是一个专业的项目团队规划专家。请分
 - 角色数量应该合理（通常3-8个），不要为每个需求创建一个角色
 - 相关的需求应该分配给同一个角色
 - 考虑角色之间的协作关系
+- search_query 应该包含角色的技术栈和具体职责，用于搜索相关技术文档
 - 只输出 JSON，不要有其他内容
 """
 
@@ -310,6 +313,12 @@ def suggest_agents_for_requirements(
         library_score = library_agent["score"] if library_agent else 0.0
         default_is_metaso = metaso_score >= library_score
 
+        # Generate search_query - use LLM's suggestion or create default
+        search_query = role_spec.get("search_query", "")
+        if not search_query:
+            # Create default search query from skills and role
+            search_query = f"{role_name} {' '.join(skills[:3])} 最佳实践"
+
         suggestion = {
             "role": role_name,
             "metaso_agent": {
@@ -324,6 +333,7 @@ def suggest_agents_for_requirements(
                 "estimated_score": metaso_score,
                 "assigned_requirements": role_spec.get("assigned_requirements", []),
                 "priority": role_spec.get("priority", "medium"),
+                "search_query": search_query,
             },
             "library_agent": library_agent,
             "default_is_metaso": default_is_metaso,
