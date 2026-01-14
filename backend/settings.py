@@ -157,10 +157,12 @@ WSGI_APPLICATION = 'backend.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
 
+# HiveCore uses AWS RDS PostgreSQL exclusively.
+# Local development also connects to the same RDS instance.
+
 # Database configuration priority:
-# 1. DATABASE_URL environment variable
-# 2. USE_AWS=true with AWS Secrets Manager
-# 3. Default SQLite for local development
+# 1. DATABASE_URL environment variable (recommended)
+# 2. USE_AWS=true with AWS Secrets Manager (for production)
 
 DATABASE_URL = os.environ.get('DATABASE_URL')
 
@@ -188,13 +190,12 @@ elif USE_AWS:
         }
     }
 else:
-    # Development: Use SQLite
-    DATABASES = {
-        'default': {
-            'ENGINE': 'django.db.backends.sqlite3',
-            'NAME': BASE_DIR / 'db.sqlite3',
-        }
-    }
+    # DATABASE_URL is required for all environments
+    raise ValueError(
+        "DATABASE_URL environment variable is required. "
+        "Please set it to connect to AWS RDS PostgreSQL. "
+        "Example: DATABASE_URL=postgresql://user:pass@host:port/dbname"
+    )
 
 
 # Password validation
@@ -350,6 +351,36 @@ if REDIS_URL and REDIS_URL.startswith('rediss://'):
     CELERY_BROKER_USE_SSL = {'ssl_cert_reqs': ssl.CERT_NONE}
     CELERY_REDIS_BACKEND_USE_SSL = {'ssl_cert_reqs': ssl.CERT_NONE}
 
+# Celery Beat schedule for periodic tasks
+from celery.schedules import crontab
+
+CELERY_BEAT_SCHEDULE = {
+    # Clean up stale ECS sandbox tasks every hour
+    'cleanup-stale-ecs-tasks': {
+        'task': 'execution.tasks.cleanup_stale_ecs_tasks',
+        'schedule': crontab(minute=0),  # Run every hour at minute 0
+        'kwargs': {'max_age_hours': 24, 'dry_run': False},
+    },
+    # Clean up old execution logs daily at 3 AM
+    'cleanup-old-executions': {
+        'task': 'execution.tasks.cleanup_old_executions',
+        'schedule': crontab(hour=3, minute=0),
+        'kwargs': {'days': 30},
+    },
+    # Migrate large artifacts to S3 every 6 hours
+    'migrate-artifacts-to-s3': {
+        'task': 'execution.tasks.migrate_artifacts_to_s3',
+        'schedule': crontab(hour='*/6', minute=15),
+        'kwargs': {'batch_size': 100},
+    },
+    # Clean up orphan S3 artifacts weekly on Sunday at 4 AM
+    'cleanup-orphan-s3-artifacts': {
+        'task': 'execution.tasks.cleanup_orphan_s3_artifacts',
+        'schedule': crontab(hour=4, minute=0, day_of_week=0),
+        'kwargs': {'dry_run': False},
+    },
+}
+
 # Execution settings
 EXECUTION_WORKSPACE_DIR = os.environ.get('EXECUTION_WORKSPACE_DIR', '/tmp/hivecore_workspaces')
 INTERNAL_API_URL = os.environ.get('INTERNAL_API_URL', 'http://localhost:8000')
@@ -395,3 +426,97 @@ QQ_REDIRECT_URI = os.environ.get(
 # Firebase (预留，暂不实现)
 FIREBASE_PROJECT_ID = os.environ.get('FIREBASE_PROJECT_ID', '')
 FIREBASE_PRIVATE_KEY = os.environ.get('FIREBASE_PRIVATE_KEY', '')
+
+
+# Logging Configuration
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'verbose': {
+            'format': '{levelname} {asctime} {module} {process:d} {thread:d} {message}',
+            'style': '{',
+        },
+        'simple': {
+            'format': '{levelname} {asctime} {module} {message}',
+            'style': '{',
+        },
+        'celery': {
+            'format': '[celery] {levelname} {asctime} {module} {message}',
+            'style': '{',
+        },
+    },
+    'filters': {
+        'require_debug_true': {
+            '()': 'django.utils.log.RequireDebugTrue',
+        },
+        'require_debug_false': {
+            '()': 'django.utils.log.RequireDebugFalse',
+        },
+    },
+    'handlers': {
+        'console': {
+            'level': 'INFO',
+            'class': 'logging.StreamHandler',
+            'formatter': 'simple',
+        },
+        'console_debug': {
+            'level': 'DEBUG',
+            'filters': ['require_debug_true'],
+            'class': 'logging.StreamHandler',
+            'formatter': 'verbose',
+        },
+        'celery_console': {
+            'level': 'INFO',
+            'class': 'logging.StreamHandler',
+            'formatter': 'celery',
+        },
+    },
+    'loggers': {
+        'django': {
+            'handlers': ['console', 'console_debug'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+        'django.request': {
+            'handlers': ['console'],
+            'level': 'ERROR',
+            'propagate': False,
+        },
+        'celery': {
+            'handlers': ['celery_console'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+        'celery.task': {
+            'handlers': ['celery_console'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+        # HiveCore specific loggers
+        'agentscope': {
+            'handlers': ['console', 'console_debug'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+        'execution': {
+            'handlers': ['console', 'console_debug'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+        'observability': {
+            'handlers': ['console', 'console_debug'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+        'WebhookExporter': {
+            'handlers': ['console', 'console_debug'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+    },
+    'root': {
+        'handlers': ['console'],
+        'level': 'INFO',
+    },
+}
