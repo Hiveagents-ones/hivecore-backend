@@ -695,6 +695,24 @@ class HiveCoreRunner:
 
             # 使用传入的 api_key (避免在 async 上下文中访问 Django ORM)
             api_key = self.api_key
+            if not api_key and self.tenant_id:
+                try:
+                    from asgiref.sync import sync_to_async
+                    from tenants.models import Tenant
+
+                    get_tenant = sync_to_async(
+                        lambda: Tenant.objects.filter(id=self.tenant_id).first(),
+                        thread_sensitive=True,
+                    )
+                    tenant = await get_tenant()
+                    if tenant and tenant.api_key:
+                        api_key = tenant.api_key
+                        self.api_key = api_key
+                except Exception as exception:
+                    logger.warning(
+                        "[HiveCoreRunner] Failed to load tenant API key: %s",
+                        exception,
+                    )
 
             print(f"[HiveCoreRunner] Initializing WebhookExporter: url={observability_api_url}, has_key={bool(api_key)}")
 

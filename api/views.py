@@ -116,6 +116,7 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         tasks = list(project.tasks.all())
         total_progress = sum(task.progress for task in tasks)
         total_progress_max = sum(task.progress_total for task in tasks) or 100
+        latest_round = None
 
         if not tasks:
             from execution.models import ExecutionProgress
@@ -131,9 +132,20 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     total_progress = progress.progress_percent or 0
                     total_progress_max = 100
 
+        run_time = project.run_time
+        if not run_time:
+            if latest_round is None:
+                latest_round = project.execution_rounds.order_by('-created_at').first()
+            if latest_round and latest_round.duration_seconds:
+                duration_seconds = int(latest_round.duration_seconds)
+                total_minutes = max(duration_seconds // 60, 0)
+                hours = total_minutes // 60
+                minutes = total_minutes % 60
+                run_time = f"{hours}h{minutes}mins"
+
         stats = {
             "member_count": project.team_members.count(),
-            "run_time": project.run_time or "0h",
+            "run_time": run_time or "0h",
             "credits_usage": project.credits_usage,
             "total_cost": project.total_cost,
             "progress": total_progress,
