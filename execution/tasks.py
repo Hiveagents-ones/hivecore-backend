@@ -90,13 +90,22 @@ def execute_project_task(self, execution_round_id: str):
     logger.info(f"Starting execution for round {execution_round_id}")
 
     # Load execution round
+    # Handle both UUID formats (with and without hyphens) due to char(32) column
+    # Note: Cannot use select_related('tenant') due to UUID format mismatch in JOIN
     try:
         execution_round = ExecutionRound.objects.select_related(
-            'project', 'tenant'
+            'project'
         ).get(id=execution_round_id)
     except ExecutionRound.DoesNotExist:
-        logger.error(f"ExecutionRound {execution_round_id} not found")
-        return {'error': 'ExecutionRound not found'}
+        # Try without hyphens (for char(32) column compatibility)
+        execution_round_id_clean = execution_round_id.replace('-', '')
+        try:
+            execution_round = ExecutionRound.objects.select_related(
+                'project'
+            ).get(id=execution_round_id_clean)
+        except ExecutionRound.DoesNotExist:
+            logger.error(f"ExecutionRound {execution_round_id} not found")
+            return {'error': 'ExecutionRound not found'}
 
     # Mark as running
     execution_round.start()
@@ -397,3 +406,129 @@ def sync_artifact_from_workspace(
         'storage': 's3' if s3_key else 'database',
     }
 
+
+@shared_task
+def cleanup_stale_ecs_tasks(
+    max_age_hours: int = 24,
+    cluster_name: str = 'hivecore-cluster',
+    task_family: str = 'hivecore-sandbox',
+    dry_run: bool = False,
+):
+    """Clean up stale ECS sandbox tasks that have been running too long.
+
+    This task scans for ECS tasks that:
+    - Belong to the hivecore-sandbox task family
+    - Have been running longer than max_age_hours
+    - Are likely orphaned due to execution crashes or timeouts
+
+    Args:
+        max_age_hours: Maximum age in hours before a task is considered stale.
+                       Default is 24 hours.
+        cluster_name: ECS cluster name. Default is 'hivecore-cluster'.
+        task_family: Task definition family to filter. Default is 'hivecore-sandbox'.
+        dry_run: If True, only report what would be stopped without actually stopping.
+
+    Returns:
+        dict: Summary of cleanup results.
+    """
+    from datetime import datetime, timezone as dt_timezone
+
+    try:
+        import boto3
+    except ImportError:
+        logger.warning("boto3 not installed, skipping ECS cleanup")
+        return {'status': 'skipped', 'reason': 'boto3 not installed'}
+
+    try:
+        ecs_client = boto3.client('ecs', region_name='ap-northeast-1')
+
+        # List all running tasks in the cluster
+        running_tasks = []
+        paginator = ecs_client.get_paginator('list_tasks')
+        for page in paginator.paginate(cluster=cluster_name, desiredStatus='RUNNING'):
+            running_tasks.extend(page.get('taskArns', []))
+
+        if not running_tasks:
+            logger.info("No running ECS tasks found")
+            return {'status': 'completed', 'stopped': 0, 'checked': 0}
+
+        # Describe tasks to get details
+        # ECS describe_tasks supports max 100 tasks per call
+        stale_tasks = []
+        checked = 0
+        now = datetime.now(dt_timezone.utc)
+
+        for i in range(0, len(running_tasks), 100):
+            batch = running_tasks[i:i+100]
+            response = ecs_client.describe_tasks(cluster=cluster_name, tasks=batch)
+
+            for task in response.get('tasks', []):
+                checked += 1
+                task_def_arn = task.get('taskDefinitionArn', '')
+
+                # Only process sandbox tasks
+                if task_family not in task_def_arn:
+                    continue
+
+                # Check task age
+                started_at = task.get('startedAt')
+                if not started_at:
+                    continue
+
+                age_hours = (now - started_at).total_seconds() / 3600
+
+                if age_hours > max_age_hours:
+                    task_id = task['taskArn'].split('/')[-1]
+                    stale_tasks.append({
+                        'task_arn': task['taskArn'],
+                        'task_id': task_id,
+                        'task_def': task_def_arn.split('/')[-1],
+                        'age_hours': round(age_hours, 2),
+                        'started_at': started_at.isoformat(),
+                    })
+
+        if not stale_tasks:
+            logger.info(f"No stale sandbox tasks found (checked {checked} tasks)")
+            return {'status': 'completed', 'stopped': 0, 'checked': checked}
+
+        logger.info(f"Found {len(stale_tasks)} stale sandbox tasks")
+
+        if dry_run:
+            logger.info(f"Dry run: Would stop {len(stale_tasks)} tasks")
+            return {
+                'status': 'dry_run',
+                'would_stop': len(stale_tasks),
+                'checked': checked,
+                'stale_tasks': stale_tasks,
+            }
+
+        # Stop stale tasks
+        stopped = 0
+        failed = 0
+        for task_info in stale_tasks:
+            try:
+                ecs_client.stop_task(
+                    cluster=cluster_name,
+                    task=task_info['task_id'],
+                    reason=f"Cleanup: task running for {task_info['age_hours']} hours (max {max_age_hours}h)",
+                )
+                stopped += 1
+                logger.info(
+                    f"Stopped stale task {task_info['task_id']} "
+                    f"(running for {task_info['age_hours']}h)"
+                )
+            except Exception as e:
+                failed += 1
+                logger.error(f"Failed to stop task {task_info['task_id']}: {e}")
+
+        logger.info(f"ECS cleanup completed: stopped {stopped}, failed {failed}")
+        return {
+            'status': 'completed',
+            'stopped': stopped,
+            'failed': failed,
+            'checked': checked,
+        }
+
+    except Exception as e:
+        logger.error(f"ECS cleanup failed: {e}")
+        return {'status': 'error', 'error': str(e)}
