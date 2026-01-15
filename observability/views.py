@@ -178,10 +178,10 @@ class IngestUsageView(APIView):
                     total_cost = float(stats['total_cost'] or 0)
                     total_calls = stats['total_calls'] or 0
                     
-                    # 发布 progress 事件
+                    # 发布 progress 事件（使用 'type' 而非 'event' 以匹配 _redis_stream 期望的格式）
                     channel = f"execution:{execution_round_id}"
                     progress_data = {
-                        'event': 'execution_progress',
+                        'type': 'execution_progress',
                         'data': {
                             'execution_round_id': execution_round_id,
                             'status': 'running',
