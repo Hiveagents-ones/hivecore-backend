@@ -24,8 +24,26 @@ def _publish_progress(execution_round, phase: str, message: str, progress_percen
     if not tenant_id:
         return
 
-    # Refresh from database to get latest stats
-    execution_round.refresh_from_db()
+    # Query real-time stats directly from UsageRecord table
+    # (ExecutionRound stats only update on agent_completed, but we need live data)
+    total_tokens = 0
+    total_cost_usd = 0.0
+    total_llm_calls = 0
+    try:
+        from observability.models import UsageRecord
+        from django.db.models import Sum, Count
+
+        project_id = str(execution_round.project_id)
+        stats = UsageRecord.objects.filter(project_id=project_id).aggregate(
+            total_tokens=Sum('total_tokens'),
+            total_cost=Sum('cost_usd'),
+            total_calls=Count('id'),
+        )
+        total_tokens = stats['total_tokens'] or 0
+        total_cost_usd = float(stats['total_cost'] or 0)
+        total_llm_calls = stats['total_calls'] or 0
+    except Exception as e:
+        logger.debug(f"[_publish_progress] Failed to query UsageRecord: {e}")
 
     publish_execution_progress(
         execution_round_id=str(execution_round.id),
@@ -35,9 +53,9 @@ def _publish_progress(execution_round, phase: str, message: str, progress_percen
         progress_percent=progress_percent,
         message=message,
         extra_data={
-            'total_tokens': execution_round.total_tokens,
-            'total_cost_usd': float(execution_round.total_cost_usd),
-            'total_llm_calls': execution_round.total_llm_calls,
+            'total_tokens': total_tokens,
+            'total_cost_usd': total_cost_usd,
+            'total_llm_calls': total_llm_calls,
         },
     )
 
