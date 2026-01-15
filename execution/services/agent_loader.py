@@ -285,10 +285,14 @@ class AgentLoader:
         from agentscope.rag._document import DocMetadata
         from agentscope.rag import Document
 
+        # Get tenant_id for RLS isolation
+        tenant_id = str(agent.tenant_id) if agent.tenant_id else None
+
         store = PgVectorStore(
             connection_string=self.vector_connection,
             collection_name=agent.knowledge_collection,
             dimensions=len(embeddings[0]) if embeddings and embeddings[0] else 1536,
+            tenant_id=tenant_id,
         )
 
         documents = []
@@ -334,9 +338,13 @@ class AgentLoader:
             logger.error(f"Query embedding failed: {e}")
             return []
 
+        # Get tenant_id for RLS isolation
+        tenant_id = str(agent.tenant_id) if agent.tenant_id else None
+
         store = PgVectorStore(
             connection_string=self.vector_connection,
             collection_name=agent.knowledge_collection,
+            tenant_id=tenant_id,
         )
 
         try:
