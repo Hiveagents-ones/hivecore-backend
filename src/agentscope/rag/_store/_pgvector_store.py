@@ -367,6 +367,7 @@ class PgVectorStore(VDBStoreBase):
             metadata_dict.setdefault("doc_id", row["doc_id"])
             metadata_dict.setdefault("chunk_id", row["chunk_id"])
             metadata_dict.setdefault("content", row["content"])
+            metadata_dict.setdefault("total_chunks", 1)
 
             doc = Document(
                 embedding=self._parse_vector(row["embedding"]),
