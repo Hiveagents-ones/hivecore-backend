@@ -1220,6 +1220,28 @@ async def run_hivecore_for_api(
             )
             execution_round = await get_round()
             if execution_round.tenant:
+                # Query real-time stats from UsageRecord table
+                extra_data = {}
+                try:
+                    from observability.models import UsageRecord
+                    from django.db.models import Sum, Count
+                    get_stats = sync_to_async(
+                        lambda: UsageRecord.objects.filter(project_id=str(project.id)).aggregate(
+                            total_tokens=Sum('total_tokens'),
+                            total_cost=Sum('cost_usd'),
+                            total_calls=Count('id'),
+                        ),
+                        thread_sensitive=True
+                    )
+                    stats = await get_stats()
+                    extra_data = {
+                        'total_tokens': stats['total_tokens'] or 0,
+                        'total_cost_usd': float(stats['total_cost'] or 0),
+                        'total_llm_calls': stats['total_calls'] or 0,
+                    }
+                except Exception as stats_err:
+                    logger.debug(f"Failed to query UsageRecord stats: {stats_err}")
+
                 publish_execution_progress(
                     execution_round_id=execution_round_id,
                     tenant_id=str(execution_round.tenant.id),
@@ -1231,6 +1253,7 @@ async def run_hivecore_for_api(
                     completed_tasks=progress.completed_tasks,
                     total_tasks=progress.total_tasks,
                     message=task,
+                    extra_data=extra_data,
                 )
         except Exception as e:
             logger.warning(f"Failed to update progress: {e}")
