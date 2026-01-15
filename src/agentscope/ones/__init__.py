@@ -88,7 +88,7 @@ from .task_board import (
 )
 from .summary import SummaryReport, build_summary
 from .aa_agent import AASystemAgent
-from .storage import AAMemoryRecord, AAMemoryStore
+from .storage import AAMemoryRecord, AAMemoryStore, AAMemoryStoreProtocol
 from .architect_agent import ArchitectAgent
 from .collaborative_execution import (
     CollaborativeExecution,
@@ -277,6 +277,7 @@ __all__ = [
     "AASystemAgent",
     "AAMemoryRecord",
     "AAMemoryStore",
+    "AAMemoryStoreProtocol",
     "ArchitectAgent",
     "CollaborativeExecution",
     "execute_with_real_collaboration",

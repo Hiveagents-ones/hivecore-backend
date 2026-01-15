@@ -10,7 +10,7 @@ from ..aa import Requirement
 from .execution import ExecutionLoop
 from .intent import AcceptanceCriteria, AssistantOrchestrator, IntentRequest
 from ._system import UserProfile
-from .storage import AAMemoryStore
+from .storage import AAMemoryStoreProtocol
 
 if TYPE_CHECKING:
     from .sandbox_orchestrator import SandboxOrchestrator
@@ -40,7 +40,7 @@ class AASystemAgent(AgentBase):
         metrics_resolver: MetricsResolver | None = None,
         project_resolver: ProjectResolver | None = None,
         user_profile: UserProfile | None = None,
-        memory_store: AAMemoryStore | None = None,
+        memory_store: AAMemoryStoreProtocol | None = None,
         initial_prompt: str | None = None,
         sandbox_orchestrator: "SandboxOrchestrator | None" = None,
     ) -> None:

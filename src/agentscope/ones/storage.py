@@ -7,7 +7,7 @@ import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 
 def _default_store_path() -> Path:
@@ -31,6 +31,39 @@ class AAMemoryRecord:
     def add_knowledge(self, entry: str) -> None:
         if entry not in self.knowledge_base:
             self.knowledge_base.append(entry)
+
+
+@runtime_checkable
+class AAMemoryStoreProtocol(Protocol):
+    """Protocol for AA memory storage implementations.
+
+    This protocol defines the interface for AA memory stores, allowing
+    different backends (JSON file, database, etc.) to be used interchangeably.
+
+    Implementations:
+        - AAMemoryStore: JSON file-based storage (local development)
+        - DBAAMemoryStore: Django ORM-based storage (production, in backend)
+    """
+
+    def load(self, user_id: str) -> AAMemoryRecord:
+        """Load memory record for a user."""
+        ...
+
+    def save(self, record: AAMemoryRecord) -> None:
+        """Save a complete memory record."""
+        ...
+
+    def append(self, user_id: str, role: str, content: str) -> None:
+        """Append a message to conversation log."""
+        ...
+
+    def update_prompt(self, user_id: str, prompt: str) -> None:
+        """Update the system prompt for a user."""
+        ...
+
+    def add_knowledge(self, user_id: str, entry: str) -> None:
+        """Add a knowledge entry for a user."""
+        ...
 
 
 class AAMemoryStore:
