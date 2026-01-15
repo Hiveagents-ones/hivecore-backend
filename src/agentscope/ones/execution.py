@@ -2474,10 +2474,18 @@ class ExecutionLoop:
                 _log_execution(
                     f"Acceptance validation: {acceptance_result.status.value} (score={acceptance_result.score:.2f})",
                 )
+                logger.info(
+                    f"[ExecutionLoop] Acceptance result: passed={acceptance_result.passed}, "
+                    f"score={acceptance_result.score:.2f}"
+                )
             else:
                 # No acceptance agent configured - use pass_ratio as fallback
                 # This is a simple heuristic, real validation requires AcceptanceAgent
                 accepted = pass_ratio >= 0.8
+                logger.warning(
+                    f"[ExecutionLoop] No AcceptanceAgent configured, "
+                    f"using pass_ratio fallback: {pass_ratio:.2f}, accepted={accepted}"
+                )
                 _log_execution(
                     f"No AcceptanceAgent configured, using pass_ratio fallback: {pass_ratio:.2f}",
                     level="warning",
@@ -2707,8 +2715,14 @@ class ExecutionLoop:
 
             # Run LLM-driven acceptance validation
             acceptance_result = None
+            # DEBUG: Log acceptance_agent status for troubleshooting
+            logger.warning(
+                f"[ExecutionLoop] DEBUG acceptance_agent check: "
+                f"type={type(self.acceptance_agent)}, is_none={self.acceptance_agent is None}"
+            )
             if self.acceptance_agent is not None:
                 _log_execution("Running LLM-driven acceptance validation...")
+                logger.info("[ExecutionLoop] Starting acceptance validation...")
                 # Use delivery_dir for acceptance (merged code), not working_dir
                 acceptance_workspace = self.workspace_dir
                 if self.acceptance_agent._runtime_workspace:
@@ -2731,10 +2745,18 @@ class ExecutionLoop:
                 _log_execution(
                     f"Acceptance validation: {acceptance_result.status.value} (score={acceptance_result.score:.2f})",
                 )
+                logger.info(
+                    f"[ExecutionLoop] Acceptance result: passed={acceptance_result.passed}, "
+                    f"score={acceptance_result.score:.2f}"
+                )
             else:
                 # No acceptance agent configured - use pass_ratio as fallback
                 # This is a simple heuristic, real validation requires AcceptanceAgent
                 accepted = pass_ratio >= 0.8
+                logger.warning(
+                    f"[ExecutionLoop] No AcceptanceAgent configured, "
+                    f"using pass_ratio fallback: {pass_ratio:.2f}, accepted={accepted}"
+                )
                 _log_execution(
                     f"No AcceptanceAgent configured, using pass_ratio fallback: {pass_ratio:.2f}",
                     level="warning",

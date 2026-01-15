@@ -1201,6 +1201,9 @@ class AcceptanceAgent:
             description = check_spec.get("description", "")
             env_str = check_spec.get("environment", "cli")
             action = check_spec.get("action", {})
+            # Handle case where LLM returns action as a list instead of dict
+            if isinstance(action, list):
+                action = action[0] if action else {}
             is_critical = check_spec.get("critical", False)
             phase = check_spec.get("phase", "function")
 

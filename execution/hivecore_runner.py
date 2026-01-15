@@ -245,6 +245,9 @@ class HiveCoreRunner:
         # ECS 必需模式，禁用本地文件系统操作
         self._use_container: bool = True  # 强制启用，不可配置
 
+        # Playwright MCP client for browser testing
+        self._playwright_mcp: Any = None
+
     def set_progress_callback(
         self,
         callback: Callable[[str, str, str, int], None],
@@ -315,6 +318,17 @@ class HiveCoreRunner:
 
     async def _stop_container_workspace(self) -> None:
         """停止容器工作区并清理资源。"""
+        # 1. 清理 Playwright MCP client
+        if self._playwright_mcp:
+            try:
+                await self._playwright_mcp.close()
+                logger.info("[HiveCoreRunner] Playwright MCP client closed")
+            except Exception as e:
+                logger.warning(f"[HiveCoreRunner] Error closing Playwright MCP: {e}")
+            finally:
+                self._playwright_mcp = None
+
+        # 2. 停止 ECS 容器
         if self._runtime_workspace:
             try:
                 from agentscope.scripts._claude_code import clear_container_context, set_default_workspace
@@ -697,7 +711,8 @@ class HiveCoreRunner:
             api_key = self.api_key
             if not api_key and self.tenant_id:
                 try:
-                    from asgiref.sync import sync_to_async
+                    # 注意: sync_to_async 已在模块顶部导入，此处不再重复导入
+                    # 避免创建局部变量遮蔽模块级导入
                     from tenants.models import Tenant
 
                     get_tenant = sync_to_async(
@@ -800,7 +815,12 @@ class HiveCoreRunner:
             )
 
         # P2: 同步项目团队 Agent（包括 Metaso Agent 的知识库构建）
-        if self.project.team_members.exists():
+        # 使用 sync_to_async 包装 ORM 查询
+        has_team_members = await sync_to_async(
+            lambda: self.project.team_members.exists(),
+            thread_sensitive=True
+        )()
+        if has_team_members:
             await self._update_progress_async("syncing_team", "", "Syncing project team agents", 24)
             team_sync_result = await sync_to_async(
                 AgentSyncService.sync_project_team_agents
@@ -822,6 +842,38 @@ class HiveCoreRunner:
         self._kpi_tracker = KPITracker(target_reduction=0.9)
 
         # 8. AcceptanceAgent (完整集成)
+        # 8.1 创建 Playwright MCP client 用于浏览器测试
+        playwright_mcp = None
+        if self.enable_acceptance:
+            try:
+                import os
+                from agentscope.mcp import StdIOStatefulClient
+
+                # Celery worker 使用 LoggingProxy 代理 stdout/stderr，
+                # 它没有 fileno() 方法，会导致 MCP stdio client 初始化失败。
+                # 通过传入 /dev/null 作为 errlog 来绕过这个问题。
+                devnull = open(os.devnull, 'w')
+                try:
+                    playwright_mcp = StdIOStatefulClient(
+                        name="playwright",
+                        command="npx",
+                        args=["@playwright/mcp@latest"],
+                        env={**os.environ, "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "0"},
+                        errlog=devnull,  # 避免 LoggingProxy 的 fileno 问题
+                    )
+                    await playwright_mcp.connect()
+                    self._playwright_mcp = playwright_mcp  # 保存引用以便后续清理
+                    self._devnull = devnull  # 保存 devnull 以便后续清理
+                    logger.info("[HiveCoreRunner] Playwright MCP client connected")
+                except Exception:
+                    devnull.close()
+                    raise
+            except Exception as e:
+                logger.warning(f"[HiveCoreRunner] Failed to initialize Playwright MCP: {e}")
+                # 如果 Playwright MCP 创建失败，记录警告但继续执行
+                # AcceptanceAgent 会在验证时检测到 playwright_mcp 为 None 并报告错误
+
+        # 8.2 创建 AcceptanceAgent
         acceptance_agent = None
         if self.enable_acceptance:
             try:
@@ -829,6 +881,7 @@ class HiveCoreRunner:
                     model=llm,
                     project_id=str(self.project.id),
                     runtime_workspace=self._runtime_workspace,  # 传递 ECS runtime_workspace
+                    playwright_mcp=playwright_mcp,  # 传递 Playwright MCP client
                 )
                 logger.info("[HiveCoreRunner] AcceptanceAgent initialized (P1 enhanced)")
             except Exception as e:
@@ -864,6 +917,29 @@ class HiveCoreRunner:
                         except Exception:
                             pass
 
+                    # 在 agent 完成时，从 ObservabilityHub 获取统计并更新数据库
+                    tokens_used = 0
+                    if event_type == "agent_completed" and self._observability_hub:
+                        try:
+                            project_id = str(self.project.id)
+                            records = self._observability_hub.get_usage_by_project(project_id)
+                            total_tokens = sum(r.total_tokens for r in records)
+                            total_cost = sum(r.cost_usd for r in records)
+                            total_llm_calls = len(records)
+
+                            # 更新 ExecutionRound 数据库
+                            from execution.models import ExecutionRound
+                            from decimal import Decimal
+                            ExecutionRound.objects.filter(id=self.execution_round_id).update(
+                                total_tokens=total_tokens,
+                                total_cost_usd=Decimal(str(total_cost)),
+                                total_llm_calls=total_llm_calls,
+                            )
+                            tokens_used = total_tokens
+                            logger.debug(f"[AgentCallback] Updated stats: tokens={total_tokens}, cost={total_cost}")
+                        except Exception as stats_error:
+                            logger.debug(f"[AgentCallback] Failed to update stats: {stats_error}")
+
                     # 发布事件到 Redis SSE
                     publish_agent_event(
                         execution_round_id=self.execution_round_id,
@@ -874,6 +950,7 @@ class HiveCoreRunner:
                         task=message[:200],  # 限制长度
                         output=message if event_type == "agent_completed" else "",
                         error=message if event_type == "agent_error" else "",
+                        tokens_used=tokens_used,
                     )
 
                     # 同步更新 TeamMember 状态到数据库
@@ -1019,9 +1096,14 @@ class HiveCoreRunner:
                 execution_round.status = "failed"
                 execution_round.error_message = "Execution failed acceptance criteria"
 
-            # 更新 summary
+            # 更新 summary 和 acceptance_map
+            logger.info(f"[HiveCoreRunner] report.acceptance_result = {report.acceptance_result}")
             if report.acceptance_result:
+                logger.info(f"[HiveCoreRunner] Saving acceptance_map: score={report.acceptance_result.score}, passed={report.acceptance_result.passed}")
                 execution_round.summary = report.acceptance_result.summary or execution_round.summary
+                execution_round.acceptance_map = report.acceptance_result.to_dict()
+            else:
+                logger.warning("[HiveCoreRunner] acceptance_result is None, not saving acceptance_map")
 
             # 设置完成时间
             from django.utils import timezone

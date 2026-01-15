@@ -19,6 +19,7 @@ class AcceptanceAgentAdapter:
         model: Any,
         project_id: str | None = None,
         runtime_workspace: Any = None,
+        playwright_mcp: Any = None,
     ):
         """初始化 AcceptanceAgent。
 
@@ -26,6 +27,7 @@ class AcceptanceAgentAdapter:
             model: LLM 模型实例
             project_id: 项目 ID (可选)
             runtime_workspace: RuntimeWorkspace 实例 (可选，用于 ECS 容器文件访问)
+            playwright_mcp: Playwright MCP client (可选，用于浏览器测试)
 
         Returns:
             AcceptanceAgent 实例，如果初始化失败返回 None
@@ -38,6 +40,8 @@ class AcceptanceAgentAdapter:
             kwargs = {"model": model}
             if runtime_workspace is not None:
                 kwargs["runtime_workspace"] = runtime_workspace
+            if playwright_mcp is not None:
+                kwargs["playwright_mcp"] = playwright_mcp
 
             return AcceptanceAgent(**kwargs)
         except Exception as e:

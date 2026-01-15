@@ -24,6 +24,9 @@ def _publish_progress(execution_round, phase: str, message: str, progress_percen
     if not tenant_id:
         return
 
+    # Refresh from database to get latest stats
+    execution_round.refresh_from_db()
+
     publish_execution_progress(
         execution_round_id=str(execution_round.id),
         tenant_id=tenant_id,
@@ -31,6 +34,11 @@ def _publish_progress(execution_round, phase: str, message: str, progress_percen
         phase=phase,
         progress_percent=progress_percent,
         message=message,
+        extra_data={
+            'total_tokens': execution_round.total_tokens,
+            'total_cost_usd': float(execution_round.total_cost_usd),
+            'total_llm_calls': execution_round.total_llm_calls,
+        },
     )
 
 
@@ -155,7 +163,29 @@ def execute_project_task(self, execution_round_id: str):
         execution_round.total_tokens = result.get('total_tokens', 0)
         execution_round.total_cost_usd = result.get('total_cost', 0)
         execution_round.total_llm_calls = result.get('total_llm_calls', 0)
-        execution_round.complete(summary=result.get('summary', ''))
+
+        # Check acceptance result to determine final status
+        # HiveCoreRunner sets 'accepted' field based on AcceptanceAgent validation
+        accepted = result.get('accepted', False)
+        if accepted:
+            # 保存 acceptance_map（需在 complete() 之前设置，因为 complete() 只更新特定字段）
+            if result.get('acceptance_result'):
+                execution_round.acceptance_map = result['acceptance_result']
+                execution_round.save(update_fields=['acceptance_map', 'updated_at'])
+            execution_round.complete(summary=result.get('summary', ''))
+            final_status = 'completed'
+            status_message = 'Execution completed successfully'
+        else:
+            # Keep the status as set by HiveCoreRunner (which should be 'failed')
+            # but ensure we have the correct state
+            execution_round.status = 'completed'  # Task finished, but acceptance failed
+            execution_round.summary = result.get('summary', 'Acceptance validation did not pass')
+            # 保存 acceptance_map
+            if result.get('acceptance_result'):
+                execution_round.acceptance_map = result['acceptance_result']
+            execution_round.save()
+            final_status = 'completed'  # Task completed, even if not accepted
+            status_message = 'Execution completed (acceptance not passed)'
 
         # Update progress to completed
         progress.update_phase('completed', '', '')
@@ -164,18 +194,19 @@ def execute_project_task(self, execution_round_id: str):
         # Publish completed event
         _publish_status_change(
             execution_round,
-            'completed',
-            'Execution completed successfully',
+            final_status,
+            status_message,
             extra_data={
                 'summary': result.get('summary', ''),
                 'total_tokens': result.get('total_tokens', 0),
                 'total_cost_usd': result.get('total_cost', 0),
+                'accepted': accepted,
             }
         )
 
-        logger.info(f"Execution completed for round {execution_round_id}")
+        logger.info(f"Execution completed for round {execution_round_id}, accepted={accepted}")
         return {
-            'status': 'completed',
+            'status': final_status,
             'execution_round_id': execution_round_id,
             'summary': result.get('summary', ''),
         }
