@@ -88,13 +88,14 @@ class PgVectorStore(VDBStoreBase):
 
     _UPSERT_SQL = """
     INSERT INTO knowledge_embeddings
-    (id, collection_name, doc_id, chunk_id, content, embedding, metadata, updated_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+    (id, collection_name, doc_id, chunk_id, content, embedding, metadata, tenant_id, updated_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
     ON CONFLICT (collection_name, doc_id, chunk_id)
     DO UPDATE SET
         content = EXCLUDED.content,
         embedding = EXCLUDED.embedding,
         metadata = EXCLUDED.metadata,
+        tenant_id = EXCLUDED.tenant_id,
         updated_at = NOW()
     """
 
@@ -152,6 +153,7 @@ class PgVectorStore(VDBStoreBase):
         distance: Literal["cosine", "l2", "inner_product"] = "cosine",
         pool_min_size: int = 1,
         pool_max_size: int = 10,
+        tenant_id: str | None = None,
     ) -> None:
         """Initialize the PgVector store.
 
@@ -174,6 +176,10 @@ class PgVectorStore(VDBStoreBase):
                 Minimum number of connections in the pool.
             pool_max_size (`int`, default 10):
                 Maximum number of connections in the pool.
+            tenant_id (`str | None`, default None):
+                Tenant ID for Row Level Security isolation. When set,
+                all operations will be restricted to this tenant's data.
+                This is enforced at the database level via RLS policies.
         """
         self.connection_string = connection_string
         self.collection_name = collection_name
@@ -181,6 +187,7 @@ class PgVectorStore(VDBStoreBase):
         self.distance = distance
         self.pool_min_size = pool_min_size
         self.pool_max_size = pool_max_size
+        self.tenant_id = tenant_id
 
         self._pool: "asyncpg.Pool | None" = None
         self._initialized = False
@@ -213,6 +220,22 @@ class PgVectorStore(VDBStoreBase):
             )
 
         return self._pool
+
+    async def _set_tenant_context(self, conn: "asyncpg.Connection") -> None:
+        """Set tenant context for Row Level Security.
+
+        This sets the PostgreSQL session variable 'app.current_tenant' which
+        is used by RLS policies to enforce tenant isolation. All subsequent
+        queries on this connection will be restricted to the tenant's data.
+
+        Args:
+            conn: Database connection to set context on.
+        """
+        if self.tenant_id:
+            await conn.execute(
+                "SELECT set_config('app.current_tenant', $1, false)",
+                self.tenant_id,
+            )
 
     async def _ensure_schema(self) -> None:
         """Ensure the database schema exists (table, indexes)."""
@@ -261,6 +284,9 @@ class PgVectorStore(VDBStoreBase):
 
         pool = await self._get_pool()
         async with pool.acquire() as conn:
+            # Set tenant context for RLS
+            await self._set_tenant_context(conn)
+
             # Prepare batch insert
             records = []
             for doc in documents:
@@ -273,6 +299,7 @@ class PgVectorStore(VDBStoreBase):
                     meta.content,
                     self._format_vector(doc.embedding),
                     json.dumps(self._metadata_to_dict(meta), ensure_ascii=False),
+                    self.tenant_id,  # tenant_id for RLS isolation
                 )
                 records.append(record)
 
@@ -323,6 +350,9 @@ class PgVectorStore(VDBStoreBase):
 
         pool = await self._get_pool()
         async with pool.acquire() as conn:
+            # Set tenant context for RLS
+            await self._set_tenant_context(conn)
+
             rows = await conn.fetch(
                 sql,
                 self._format_vector(query_embedding),
@@ -363,6 +393,9 @@ class PgVectorStore(VDBStoreBase):
         pool = await self._get_pool()
 
         async with pool.acquire() as conn:
+            # Set tenant context for RLS
+            await self._set_tenant_context(conn)
+
             if doc_id:
                 # Delete specific document
                 await conn.execute(
@@ -398,6 +431,9 @@ class PgVectorStore(VDBStoreBase):
 
         pool = await self._get_pool()
         async with pool.acquire() as conn:
+            # Set tenant context for RLS
+            await self._set_tenant_context(conn)
+
             result = await conn.fetchval(self._COUNT_SQL, self.collection_name)
             return result or 0
 
