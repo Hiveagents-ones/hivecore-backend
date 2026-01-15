@@ -24,6 +24,8 @@ from .views import (
     RequirementViewSet,
     TaskViewSet,
     TeamMemberViewSet,
+    UserAssistantMemoryView,
+    UserAssistantView,
 )
 
 router = DefaultRouter()
@@ -58,4 +60,7 @@ urlpatterns = [
     path("", include(router.urls)),
     # Project context endpoint (for agent prompts)
     path("projects/<int:project_id>/context/", ProjectContextView.as_view(), name="project-context"),
+    # User Assistant endpoints
+    path("assistant/", UserAssistantView.as_view(), name="user-assistant"),
+    path("assistant/memory/", UserAssistantMemoryView.as_view(), name="user-assistant-memory"),
 ]

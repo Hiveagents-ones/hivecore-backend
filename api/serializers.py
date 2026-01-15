@@ -11,6 +11,7 @@ from .models import (
     AgentCollaboration,
     AgentTaskItem,
     AgentThinking,
+    AssistantMemoryEntry,
     Conversation,
     DeliveryStandard,
     File,
@@ -23,6 +24,7 @@ from .models import (
     Requirement,
     Task,
     TeamMember,
+    UserAssistant,
 )
 
 
@@ -614,3 +616,66 @@ class ChatResponseSerializer(serializers.Serializer):
     assistant_message = MessageSerializer(help_text="The assistant's response")
     requirements_created = RequirementSerializer(many=True, help_text="Newly created requirements")
     requirements_updated = RequirementSerializer(many=True, help_text="Updated requirements")
+
+
+# ============ User Assistant Serializers ============
+
+
+class AssistantMemoryEntrySerializer(serializers.ModelSerializer):
+    """Serializer for AssistantMemoryEntry model."""
+
+    class Meta:
+        model = AssistantMemoryEntry
+        fields = [
+            'id',
+            'session_id',
+            'entry_type',
+            'role',
+            'content',
+            'project',
+            'metadata',
+            'created_at',
+        ]
+        read_only_fields = ['id', 'created_at']
+
+
+class UserAssistantSerializer(serializers.ModelSerializer):
+    """Serializer for UserAssistant model."""
+
+    knowledge_collection_name = serializers.SerializerMethodField(
+        help_text="Auto-generated knowledge collection name"
+    )
+
+    class Meta:
+        model = UserAssistant
+        fields = [
+            'id',
+            'name',
+            'system_prompt',
+            'preferences',
+            'knowledge_collection',
+            'knowledge_collection_name',
+            'knowledge_initialized',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = ['id', 'knowledge_collection_name', 'created_at', 'updated_at']
+
+    def get_knowledge_collection_name(self, obj):
+        """Get the auto-generated knowledge collection name."""
+        return obj.get_knowledge_collection_name()
+
+
+class UserAssistantUpdateSerializer(serializers.ModelSerializer):
+    """Serializer for updating UserAssistant."""
+
+    class Meta:
+        model = UserAssistant
+        fields = ['name', 'system_prompt', 'preferences']
+
+
+class AssistantMemoryListSerializer(serializers.Serializer):
+    """Serializer for listing assistant memory entries."""
+
+    total_count = serializers.IntegerField(help_text="Total number of entries")
+    entries = AssistantMemoryEntrySerializer(many=True, help_text="Memory entries")

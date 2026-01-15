@@ -4,6 +4,9 @@ HiveCore API Models
 Data models for the HiveCore multi-agent orchestration system.
 """
 
+import uuid
+
+from django.conf import settings
 from django.db import models
 
 
@@ -802,3 +805,149 @@ class ProjectFileRegistry(models.Model):
 
     def __str__(self):
         return f"{self.file_path}: {self.description[:50]}"
+
+
+class UserAssistant(models.Model):
+    """User's personal AA (Assistant Agent) instance.
+
+    Each user has exactly one AA that persists across all projects.
+    The AA has its own memory (conversation history) and knowledge base,
+    isolated from other users.
+
+    Knowledge collection naming convention: ua_{tenant_id}_{user_id}
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='assistant',
+        verbose_name="Owner user",
+    )
+
+    # AA configuration
+    name = models.CharField(
+        max_length=100,
+        default='My Assistant',
+        verbose_name="Assistant name",
+    )
+    system_prompt = models.TextField(
+        blank=True,
+        verbose_name="Custom system prompt",
+        help_text="Custom instructions for the AA behavior",
+    )
+    preferences = models.JSONField(
+        default=dict,
+        blank=True,
+        verbose_name="User preferences",
+        help_text="User-specific preferences (language, style, etc.)",
+    )
+
+    # Knowledge base
+    knowledge_collection = models.CharField(
+        max_length=100,
+        blank=True,
+        verbose_name="Knowledge collection name",
+        help_text="Collection name in pgvector for user's personal knowledge",
+    )
+    knowledge_initialized = models.BooleanField(
+        default=False,
+        verbose_name="Knowledge base initialized",
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "User Assistant"
+        verbose_name_plural = "User Assistants"
+
+    def __str__(self):
+        return f"{self.name} (User: {self.user_id})"
+
+    def get_knowledge_collection_name(self) -> str:
+        """Generate or return the knowledge collection name.
+
+        Format: ua_{tenant_id}_{user_id}
+        """
+        if self.knowledge_collection:
+            return self.knowledge_collection
+
+        # Get tenant_id from user's tenant profile
+        tenant_id = "default"
+        if hasattr(self.user, 'tenant_profile') and self.user.tenant_profile:
+            tenant_id = str(self.user.tenant_profile.tenant_id)
+
+        return f"ua_{tenant_id}_{self.user_id}"
+
+
+class AssistantMemoryEntry(models.Model):
+    """AA conversation memory entry.
+
+    Stores conversation history and extracted facts for the user's AA.
+    Supports different entry types:
+    - conversation: Raw conversation messages
+    - summary: Summarized conversation segments
+    - fact: Extracted user facts/preferences
+    """
+
+    class EntryType(models.TextChoices):
+        CONVERSATION = 'conversation', 'Conversation Message'
+        SUMMARY = 'summary', 'Conversation Summary'
+        FACT = 'fact', 'Extracted Fact'
+
+    user_assistant = models.ForeignKey(
+        UserAssistant,
+        on_delete=models.CASCADE,
+        related_name='memory_entries',
+        verbose_name="User Assistant",
+    )
+    session_id = models.CharField(
+        max_length=100,
+        blank=True,
+        db_index=True,
+        verbose_name="Session ID",
+        help_text="Groups messages by conversation session",
+    )
+    entry_type = models.CharField(
+        max_length=20,
+        choices=EntryType.choices,
+        default=EntryType.CONVERSATION,
+        verbose_name="Entry type",
+    )
+    role = models.CharField(
+        max_length=20,
+        verbose_name="Message role",
+        help_text="user, assistant, or system",
+    )
+    content = models.TextField(
+        verbose_name="Message content",
+    )
+    project = models.ForeignKey(
+        Project,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='assistant_memory_entries',
+        verbose_name="Related project",
+        help_text="Project context where this message occurred",
+    )
+    metadata = models.JSONField(
+        default=dict,
+        blank=True,
+        verbose_name="Additional metadata",
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        verbose_name = "Assistant Memory Entry"
+        verbose_name_plural = "Assistant Memory Entries"
+        ordering = ["created_at"]
+        indexes = [
+            models.Index(fields=["user_assistant", "session_id"]),
+            models.Index(fields=["user_assistant", "entry_type"]),
+        ]
+
+    def __str__(self):
+        return f"{self.role}: {self.content[:50]}..."

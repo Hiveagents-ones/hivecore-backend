@@ -17,6 +17,7 @@ from .models import (
     AgentCollaboration,
     AgentTaskItem,
     AgentThinking,
+    AssistantMemoryEntry,
     Conversation,
     DeliveryStandard,
     File,
@@ -29,6 +30,7 @@ from .models import (
     Requirement,
     Task,
     TeamMember,
+    UserAssistant,
 )
 from .serializers import (
     AgentCollaborationSerializer,
@@ -37,6 +39,8 @@ from .serializers import (
     AgentSerializer,
     AgentTaskItemSerializer,
     AgentThinkingSerializer,
+    AssistantMemoryEntrySerializer,
+    AssistantMemoryListSerializer,
     ChatRequestSerializer,
     ChatResponseSerializer,
     ConversationListSerializer,
@@ -59,6 +63,8 @@ from .serializers import (
     RequirementSerializer,
     TaskSerializer,
     TeamMemberSerializer,
+    UserAssistantSerializer,
+    UserAssistantUpdateSerializer,
 )
 
 
@@ -1390,3 +1396,160 @@ class ProjectContextView(APIView):
             'file_registry': ProjectFileRegistrySerializer(file_registry, many=True).data,
             'context_for_prompt': context_for_prompt,
         })
+
+
+# ============ User Assistant Endpoints ============
+
+
+class UserAssistantView(APIView):
+    """API view for managing the current user's AA (Assistant Agent).
+
+    Each user has exactly one AA that persists across all projects.
+    The AA has its own memory and knowledge base, isolated from other users.
+
+    Endpoints:
+        GET /api/v1/assistant/ - Get current user's AA
+        PUT /api/v1/assistant/ - Update AA configuration
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    @extend_schema(
+        summary="Get current user's assistant",
+        description="Get the AA (Assistant Agent) for the currently authenticated user.",
+        tags=["User Assistant"],
+        responses={200: UserAssistantSerializer},
+    )
+    def get(self, request):
+        """Get the current user's assistant."""
+        assistant, created = UserAssistant.objects.get_or_create(user=request.user)
+        if created:
+            assistant.knowledge_collection = assistant.get_knowledge_collection_name()
+            assistant.save(update_fields=['knowledge_collection'])
+
+        serializer = UserAssistantSerializer(assistant)
+        return Response(serializer.data)
+
+    @extend_schema(
+        summary="Update current user's assistant",
+        description="Update the AA configuration (name, system_prompt, preferences).",
+        tags=["User Assistant"],
+        request=UserAssistantUpdateSerializer,
+        responses={200: UserAssistantSerializer},
+    )
+    def put(self, request):
+        """Update the current user's assistant."""
+        assistant, _ = UserAssistant.objects.get_or_create(user=request.user)
+
+        serializer = UserAssistantUpdateSerializer(assistant, data=request.data, partial=True)
+        if serializer.is_valid():
+            serializer.save()
+            return Response(UserAssistantSerializer(assistant).data)
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+
+class UserAssistantMemoryView(APIView):
+    """API view for managing user assistant memory.
+
+    Endpoints:
+        GET /api/v1/assistant/memory/ - Get conversation history
+        POST /api/v1/assistant/memory/ - Add a memory entry
+        DELETE /api/v1/assistant/memory/ - Clear memory (with filters)
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    @extend_schema(
+        summary="Get assistant memory",
+        description="""
+        Get conversation history and knowledge entries for the user's AA.
+
+        Query parameters:
+        - entry_type: Filter by type (conversation, summary, fact)
+        - session_id: Filter by session ID
+        - limit: Maximum entries to return (default: 100)
+        - offset: Number of entries to skip
+        """,
+        tags=["User Assistant"],
+        responses={200: AssistantMemoryListSerializer},
+    )
+    def get(self, request):
+        """Get assistant memory entries."""
+        assistant, _ = UserAssistant.objects.get_or_create(user=request.user)
+
+        queryset = AssistantMemoryEntry.objects.filter(user_assistant=assistant)
+
+        # Apply filters
+        entry_type = request.query_params.get('entry_type')
+        if entry_type:
+            queryset = queryset.filter(entry_type=entry_type)
+
+        session_id = request.query_params.get('session_id')
+        if session_id:
+            queryset = queryset.filter(session_id=session_id)
+
+        # Pagination
+        total_count = queryset.count()
+        limit = int(request.query_params.get('limit', 100))
+        offset = int(request.query_params.get('offset', 0))
+        entries = queryset.order_by('-created_at')[offset:offset + limit]
+
+        return Response({
+            'total_count': total_count,
+            'entries': AssistantMemoryEntrySerializer(entries, many=True).data,
+        })
+
+    @extend_schema(
+        summary="Add memory entry",
+        description="Add a new memory entry (conversation message or fact).",
+        tags=["User Assistant"],
+        request=AssistantMemoryEntrySerializer,
+        responses={201: AssistantMemoryEntrySerializer},
+    )
+    def post(self, request):
+        """Add a new memory entry."""
+        assistant, _ = UserAssistant.objects.get_or_create(user=request.user)
+
+        serializer = AssistantMemoryEntrySerializer(data=request.data)
+        if serializer.is_valid():
+            serializer.save(user_assistant=assistant)
+            return Response(serializer.data, status=status.HTTP_201_CREATED)
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    @extend_schema(
+        summary="Clear memory",
+        description="""
+        Clear memory entries for the user's AA.
+
+        Query parameters:
+        - session_id: Only clear entries from this session
+        - entry_type: Only clear entries of this type
+        - all: Set to 'true' to clear all entries (requires confirmation)
+        """,
+        tags=["User Assistant"],
+        responses={200: {"type": "object", "properties": {"deleted_count": {"type": "integer"}}}},
+    )
+    def delete(self, request):
+        """Clear memory entries."""
+        assistant, _ = UserAssistant.objects.get_or_create(user=request.user)
+
+        queryset = AssistantMemoryEntry.objects.filter(user_assistant=assistant)
+
+        # Safety: require explicit 'all=true' or specific filters
+        clear_all = request.query_params.get('all', 'false').lower() == 'true'
+        session_id = request.query_params.get('session_id')
+        entry_type = request.query_params.get('entry_type')
+
+        if not clear_all and not session_id and not entry_type:
+            return Response(
+                {'error': 'Must specify session_id, entry_type, or all=true'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if session_id:
+            queryset = queryset.filter(session_id=session_id)
+        if entry_type:
+            queryset = queryset.filter(entry_type=entry_type)
+
+        deleted_count, _ = queryset.delete()
+        return Response({'deleted_count': deleted_count})
