@@ -487,10 +487,18 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         3. Extracts requirements from the conversation
         4. Creates/updates requirement records
         5. Returns the response with updated requirements
+        6. Saves messages to user's AA memory (DBAAMemoryStore)
         """
         from .chat_service import get_chat_service, FileAttachment as ServiceFileAttachment
+        from .services import DBAAMemoryStore
 
         conversation = self.get_object()
+
+        # Initialize AA memory store for the current user
+        user_id = str(request.user.id)
+        session_id = f"conv_{conversation.id}"
+        project_id = conversation.project_id if hasattr(conversation, 'project_id') else None
+        memory_store = DBAAMemoryStore(session_id=session_id, project_id=project_id)
 
         # Validate request
         serializer = ChatRequestSerializer(data=request.data)
@@ -512,6 +520,13 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             type='user',
             content=user_content,
         )
+
+        # Save user message to AA memory
+        try:
+            memory_store.append(user_id, 'user', user_content)
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(f"Failed to save user message to AA memory: {e}")
 
         # Process file attachments
         attachments = []
@@ -558,6 +573,13 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             type='assistant',
             content=chat_response.content,
         )
+
+        # Save assistant message to AA memory
+        try:
+            memory_store.append(user_id, 'assistant', chat_response.content)
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(f"Failed to save assistant message to AA memory: {e}")
 
         # Process extracted requirements
         requirements_created = []
@@ -631,10 +653,18 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     def chat_stream(self, request, pk=None):
         """Stream chat with AA assistant using SSE."""
         import json
+        import logging
         from django.http import StreamingHttpResponse
         from .chat_service import get_chat_service, FileAttachment as ServiceFileAttachment
+        from .services import DBAAMemoryStore
 
         conversation = self.get_object()
+
+        # Initialize AA memory store for the current user
+        user_id = str(request.user.id)
+        session_id = f"conv_{conversation.id}"
+        project_id = conversation.project_id if hasattr(conversation, 'project_id') else None
+        memory_store = DBAAMemoryStore(session_id=session_id, project_id=project_id)
 
         # Validate request
         serializer = ChatRequestSerializer(data=request.data)
@@ -656,6 +686,12 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             type='user',
             content=user_content,
         )
+
+        # Save user message to AA memory
+        try:
+            memory_store.append(user_id, 'user', user_content)
+        except Exception as e:
+            logging.getLogger(__name__).warning(f"Failed to save user message to AA memory: {e}")
 
         # Process file attachments
         attachments = []
@@ -721,6 +757,11 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                             type='assistant',
                             content=full_content,
                         )
+                        # Save assistant message to AA memory
+                        try:
+                            memory_store.append(user_id, 'assistant', full_content)
+                        except Exception as e:
+                            logging.getLogger(__name__).warning(f"Failed to save assistant message to AA memory: {e}")
                         # Process requirements
                         requirements_created = []
                         for req in requirements_data:
