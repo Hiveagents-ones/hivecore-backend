@@ -483,19 +483,28 @@ class PgVectorStore(VDBStoreBase):
         Returns:
             dict: Metadata as dictionary.
         """
+        # Handle content - extract text if it's a TextBlock
+        content = metadata.content
+        if hasattr(content, "text"):
+            content = content.text
+        elif not isinstance(content, str):
+            content = str(content)
+
         result = {
-            "doc_id": metadata.doc_id,
-            "chunk_id": metadata.chunk_id,
-            "content": metadata.content,
+            "doc_id": str(metadata.doc_id),
+            "chunk_id": str(metadata.chunk_id),
+            "content": content,
         }
 
-        # Add optional fields if present
-        if hasattr(metadata, "title") and metadata.title:
-            result["title"] = metadata.title
-        if hasattr(metadata, "url") and metadata.url:
-            result["url"] = metadata.url
-        if hasattr(metadata, "source") and metadata.source:
-            result["source"] = metadata.source
+        # Add optional fields if present (use getattr with default to avoid
+        # KeyError from DictMixin's __getattr__)
+        for field in ("title", "url", "source"):
+            try:
+                value = getattr(metadata, field, None)
+                if value:
+                    result[field] = value
+            except (KeyError, AttributeError):
+                pass
 
         return result
 
