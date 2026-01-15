@@ -917,26 +917,34 @@ class HiveCoreRunner:
                         except Exception:
                             pass
 
-                    # 在 agent 完成时，从 ObservabilityHub 获取统计并更新数据库
+                    # 在 agent 完成时，从数据库查询统计并更新 ExecutionRound
                     tokens_used = 0
-                    if event_type == "agent_completed" and self._observability_hub:
+                    if event_type == "agent_completed":
                         try:
-                            project_id = str(self.project.id)
-                            records = self._observability_hub.get_usage_by_project(project_id)
-                            total_tokens = sum(r.total_tokens for r in records)
-                            total_cost = sum(r.cost_usd for r in records)
-                            total_llm_calls = len(records)
-
-                            # 更新 ExecutionRound 数据库
+                            from observability.models import UsageRecord
                             from execution.models import ExecutionRound
                             from decimal import Decimal
+                            from django.db.models import Sum, Count
+
+                            project_id = str(self.project.id)
+                            # 直接从数据库聚合查询 (WebhookExporter 已异步写入)
+                            stats = UsageRecord.objects.filter(project_id=project_id).aggregate(
+                                total_tokens=Sum('total_tokens'),
+                                total_cost=Sum('cost_usd'),
+                                total_calls=Count('id'),
+                            )
+                            total_tokens = stats['total_tokens'] or 0
+                            total_cost = stats['total_cost'] or 0
+                            total_llm_calls = stats['total_calls'] or 0
+
+                            # 更新 ExecutionRound 数据库
                             ExecutionRound.objects.filter(id=self.execution_round_id).update(
                                 total_tokens=total_tokens,
                                 total_cost_usd=Decimal(str(total_cost)),
                                 total_llm_calls=total_llm_calls,
                             )
                             tokens_used = total_tokens
-                            logger.debug(f"[AgentCallback] Updated stats: tokens={total_tokens}, cost={total_cost}")
+                            logger.debug(f"[AgentCallback] Updated stats from DB: tokens={total_tokens}, cost={total_cost}, calls={total_llm_calls}")
                         except Exception as stats_error:
                             logger.debug(f"[AgentCallback] Failed to update stats: {stats_error}")
 
