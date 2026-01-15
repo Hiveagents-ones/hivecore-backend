@@ -755,108 +755,179 @@ class AcceptanceAgent:
         return "\n".join(envs)
 
     async def _list_workspace_files(self, workspace_dir: str) -> list[str]:
-        """List files in workspace directory."""
-        # Prefer RuntimeWorkspace if available (uses same Docker sandbox)
+        """List files in workspace directory.
+
+        Uses `git ls-files` to respect .gitignore and avoid traversing
+        dependency directories (node_modules, vendor, etc.).
+        """
+        max_files = 100
+
+        # Method 1: RuntimeWorkspace (ECS container)
         if self._runtime_workspace and self._runtime_workspace.is_initialized:
-            try:
-                # Use relative path from workspace_dir to RuntimeWorkspace base
-                # This handles cases where workspace_dir might be delivery_dir
-                # or working_dir different from RuntimeWorkspace.workspace_dir
-                rt_base = getattr(self._runtime_workspace, "base_workspace_dir", "/workspace")
-                if workspace_dir.startswith(rt_base):
-                    # Extract relative path from base
-                    rel_path = workspace_dir[len(rt_base):].lstrip("/")
-                else:
-                    rel_path = ""
-                files = self._runtime_workspace.list_directory(rel_path)
-                if files:
-                    # Recursively get all files
-                    all_files = []
-                    self._collect_files_recursive(all_files, "", files, base_path=rel_path)
-                    return all_files[:100]
-            except Exception as exc:
-                logger.warning("Failed to list files via RuntimeWorkspace: %s", exc)
+            files = await self._list_files_via_runtime(workspace_dir, max_files)
+            if files:
+                return files
 
-        # Fallback to SandboxOrchestrator
+        # Method 2: SandboxOrchestrator
         if self._orchestrator:
-            try:
-                result = self._orchestrator.execute_command(
-                    f"find {workspace_dir} -type f -name '*' | head -100",
-                    timeout=30,
-                )
-                if result.success:
-                    files = [
-                        f.replace(workspace_dir + "/", "")
-                        for f in result.output.strip().split("\n")
-                        if f
-                    ]
-                    return files
-            except Exception as exc:
-                logger.warning("Failed to list workspace files: %s", exc)
+            files = self._list_files_via_orchestrator(workspace_dir, max_files)
+            if files:
+                return files
 
-        # Fallback to direct os.walk() when orchestrator is not available
+        # Method 3: Local filesystem
+        return self._list_files_locally(workspace_dir, max_files)
+
+    async def _list_files_via_runtime(
+        self, workspace_dir: str, max_files: int
+    ) -> list[str]:
+        """List files via RuntimeWorkspace using git ls-files."""
         try:
-            import os
-            files = []
-            for root, dirs, filenames in os.walk(workspace_dir):
-                # Skip .git and __pycache__ directories
-                dirs[:] = [d for d in dirs if d not in ['.git', '__pycache__', 'node_modules', '.venv', 'venv']]
-                for filename in filenames:
-                    full_path = os.path.join(root, filename)
-                    rel_path = os.path.relpath(full_path, workspace_dir)
-                    files.append(rel_path)
-            return files[:100]  # Limit to 100 files
+            rt_base = getattr(
+                self._runtime_workspace, "base_workspace_dir", "/workspace"
+            )
+            if workspace_dir.startswith(rt_base):
+                rel_path = workspace_dir[len(rt_base):].lstrip("/")
+            else:
+                rel_path = ""
+
+            # Use git ls-files to list tracked files (respects .gitignore)
+            git_cmd = f"cd {workspace_dir} && git ls-files 2>/dev/null | head -n {max_files}"
+            result = self._runtime_workspace.execute_command(git_cmd, timeout=30)
+
+            if result.get("success") and result.get("output", "").strip():
+                files = [
+                    f.strip() for f in result["output"].strip().split("\n")
+                    if f.strip() and not f.startswith("fatal:")
+                ]
+                if files:
+                    logger.info(
+                        "[AcceptanceAgent] Listed %d files via git ls-files (runtime)",
+                        len(files),
+                    )
+                    return files[:max_files]
+
+            # Fallback: use find with depth limit if not a git repo
+            logger.info("[AcceptanceAgent] Not a git repo, using find with depth limit")
+            find_cmd = (
+                f"cd {workspace_dir} && "
+                f"find . -maxdepth 5 -type f "
+                f"! -path '*/\\.*' "  # Skip hidden dirs
+                f"2>/dev/null | head -n {max_files}"
+            )
+            result = self._runtime_workspace.execute_command(find_cmd, timeout=30)
+            if result.get("success") and result.get("output", "").strip():
+                files = [
+                    f.lstrip("./").strip()
+                    for f in result["output"].strip().split("\n")
+                    if f.strip() and f != "."
+                ]
+                return files[:max_files]
+
         except Exception as exc:
-            logger.warning("Failed to list workspace files with os.walk: %s", exc)
+            logger.warning("Failed to list files via RuntimeWorkspace: %s", exc)
 
         return []
 
-    def _collect_files_recursive(
-        self,
-        all_files: list[str],
-        prefix: str,
-        entries: list[str],
-        *,
-        base_path: str = "",
-    ) -> None:
-        """Recursively collect files from directory listing.
-
-        Args:
-            all_files: List to append file paths to.
-            prefix: Current path prefix for file names.
-            entries: Directory entries to process.
-            base_path: Base path in container (e.g., "delivery" for /workspace/delivery).
-        """
-        for entry in entries:
-            # Skip entries that look like error messages
-            if not entry or entry.startswith(".") or entry.startswith("_"):
-                continue
-            # Filter out error messages that might have slipped through
-            if ("ls:" in entry or "cannot access" in entry or "Not a directory" in entry
-                    or "No such file" in entry or "/" in entry and "ls:" in entry):
-                logger.warning(f"[AcceptanceAgent] Skipping invalid entry: {entry}")
-                continue
-            # File path relative to workspace_dir (for returned results)
-            file_path = f"{prefix}/{entry}" if prefix else entry
-            # Sanitize: prevent path injection and limit depth
-            if file_path.count("/") > 10:  # Prevent runaway recursion
-                logger.warning(f"[AcceptanceAgent] Path too deep, treating as file: {file_path}")
-                all_files.append(file_path)
-                continue
-            # Container path for list_directory calls
-            container_path = f"{base_path}/{file_path}".lstrip("/") if base_path else file_path
-            try:
-                # Try to list as directory
-                sub_entries = self._runtime_workspace.list_directory(container_path)
-                if sub_entries:
-                    self._collect_files_recursive(
-                        all_files, file_path, sub_entries, base_path=base_path
+    def _list_files_via_orchestrator(
+        self, workspace_dir: str, max_files: int
+    ) -> list[str]:
+        """List files via SandboxOrchestrator using git ls-files."""
+        try:
+            # Try git ls-files first
+            result = self._orchestrator.execute_command(
+                f"cd {workspace_dir} && git ls-files 2>/dev/null | head -n {max_files}",
+                timeout=30,
+            )
+            if result.success and result.output.strip():
+                files = [
+                    f.strip() for f in result.output.strip().split("\n")
+                    if f.strip() and not f.startswith("fatal:")
+                ]
+                if files:
+                    logger.info(
+                        "[AcceptanceAgent] Listed %d files via git ls-files (orchestrator)",
+                        len(files),
                     )
-                else:
-                    all_files.append(file_path)
-            except Exception:
-                # Probably a file, not a directory
-                all_files.append(file_path)
+                    return files[:max_files]
+
+            # Fallback: find with depth limit
+            result = self._orchestrator.execute_command(
+                f"find {workspace_dir} -maxdepth 5 -type f "
+                f"! -path '*/\\.*' 2>/dev/null | head -n {max_files}",
+                timeout=30,
+            )
+            if result.success:
+                files = [
+                    f.replace(workspace_dir + "/", "")
+                    for f in result.output.strip().split("\n")
+                    if f
+                ]
+                return files[:max_files]
+
+        except Exception as exc:
+            logger.warning("Failed to list workspace files via orchestrator: %s", exc)
+
+        return []
+
+    def _list_files_locally(self, workspace_dir: str, max_files: int) -> list[str]:
+        """List files from local filesystem using git ls-files."""
+        import os
+        import subprocess
+
+        # Try git ls-files first
+        try:
+            result = subprocess.run(
+                ["git", "ls-files"],
+                cwd=workspace_dir,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                files = [
+                    f.strip() for f in result.stdout.strip().split("\n")
+                    if f.strip()
+                ]
+                if files:
+                    logger.info(
+                        "[AcceptanceAgent] Listed %d files via git ls-files (local)",
+                        len(files),
+                    )
+                    return files[:max_files]
+        except Exception as exc:
+            logger.debug("git ls-files failed: %s", exc)
+
+        # Fallback: os.walk with depth limit
+        try:
+            files = []
+            max_depth = 5
+            base_depth = workspace_dir.rstrip(os.sep).count(os.sep)
+
+            for root, dirs, filenames in os.walk(workspace_dir):
+                # Check depth
+                current_depth = root.count(os.sep) - base_depth
+                if current_depth >= max_depth:
+                    dirs[:] = []  # Don't recurse deeper
+                    continue
+
+                # Skip hidden directories
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+
+                for filename in filenames:
+                    if filename.startswith("."):
+                        continue
+                    full_path = os.path.join(root, filename)
+                    rel_path = os.path.relpath(full_path, workspace_dir)
+                    files.append(rel_path)
+                    if len(files) >= max_files:
+                        return files
+
+            return files[:max_files]
+
+        except Exception as exc:
+            logger.warning("Failed to list workspace files locally: %s", exc)
+
+        return []
 
     async def _generate_validation_strategy(
         self,
