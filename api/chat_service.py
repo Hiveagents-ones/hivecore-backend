@@ -215,15 +215,30 @@ class AAChatService:
         conversation_history: list[dict[str, str]],
         user_message: str,
         attachments: list[FileAttachment] | None = None,
+        aa_memory_context: list[dict[str, str]] | None = None,
     ) -> list[dict[str, str]]:
         """Build messages list for LLM call.
 
         Args:
-            conversation_history: Previous messages
+            conversation_history: Previous messages in current conversation
             user_message: The new user message
             attachments: Optional file attachments for the current message
+            aa_memory_context: Optional AA memory from previous conversations
         """
-        messages = [{'role': 'system', 'content': self.SYSTEM_PROMPT}]
+        # Build system prompt with AA memory context
+        system_content = self.SYSTEM_PROMPT
+
+        if aa_memory_context:
+            # Add memory context to system prompt
+            memory_summary = "\n\n## 用户历史对话记忆\n\n"
+            memory_summary += "以下是用户在之前对话中讨论过的内容，请参考这些信息来提供更好的服务：\n\n"
+            for msg in aa_memory_context[-20:]:  # Limit to last 20 messages
+                role_label = "用户" if msg['role'] == 'user' else "助手"
+                content = msg['content'][:500] + "..." if len(msg['content']) > 500 else msg['content']
+                memory_summary += f"**{role_label}**: {content}\n\n"
+            system_content = self.SYSTEM_PROMPT + memory_summary
+
+        messages = [{'role': 'system', 'content': system_content}]
 
         # Add conversation history
         for msg in conversation_history:
@@ -325,6 +340,7 @@ class AAChatService:
         conversation_history: list[dict[str, str]],
         user_message: str,
         attachments: list[FileAttachment] | None = None,
+        aa_memory_context: list[dict[str, str]] | None = None,
     ) -> ChatResponse:
         """Process a chat message and return AA response.
 
@@ -332,6 +348,7 @@ class AAChatService:
             conversation_history: Previous messages in format [{'type': 'user'|'assistant', 'content': str}]
             user_message: The new user message
             attachments: Optional file attachments for context
+            aa_memory_context: Optional AA memory from previous conversations
 
         Returns:
             ChatResponse with AA's reply and extracted requirements
@@ -342,7 +359,7 @@ class AAChatService:
             # Mock response for testing
             return self._mock_response(user_message, attachments)
 
-        messages = self._build_messages(conversation_history, user_message, attachments)
+        messages = self._build_messages(conversation_history, user_message, attachments, aa_memory_context)
 
         try:
             # Call LLM - different APIs for different providers
@@ -381,18 +398,26 @@ class AAChatService:
         conversation_history: list[dict[str, str]],
         user_message: str,
         attachments: list[FileAttachment] | None = None,
+        aa_memory_context: list[dict[str, str]] | None = None,
     ) -> ChatResponse:
         """Synchronous version of chat."""
         import asyncio
-        return asyncio.run(self.chat(conversation_history, user_message, attachments))
+        return asyncio.run(self.chat(conversation_history, user_message, attachments, aa_memory_context))
 
     def chat_stream(
         self,
         conversation_history: list[dict[str, str]],
         user_message: str,
         attachments: list[FileAttachment] | None = None,
+        aa_memory_context: list[dict[str, str]] | None = None,
     ):
         """Stream chat response token by token.
+
+        Args:
+            conversation_history: Previous messages in format [{'type': 'user'|'assistant', 'content': str}]
+            user_message: The new user message
+            attachments: Optional file attachments for context
+            aa_memory_context: Optional AA memory from previous conversations
 
         Yields:
             dict with 'type' and 'content':
@@ -416,7 +441,7 @@ class AAChatService:
             ]}
             return
 
-        messages = self._build_messages(conversation_history, user_message, attachments)
+        messages = self._build_messages(conversation_history, user_message, attachments, aa_memory_context)
 
         try:
             # Stream response - different APIs for different providers

@@ -551,13 +551,26 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     summary=attachment.summary or None,
                 ))
 
-        # Call AA chat service with attachments
+        # Load AA memory from previous conversations for context
+        aa_memory_context = None
+        try:
+            aa_memory_context = memory_store.get_memory_for_context(
+                user_id,
+                limit=50,
+                exclude_session_id=session_id,
+            )
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(f"Failed to load AA memory context: {e}")
+
+        # Call AA chat service with attachments and memory context
         chat_service = get_chat_service()
         try:
             chat_response = chat_service.chat_sync(
                 history,
                 user_content,
                 attachments=attachments if attachments else None,
+                aa_memory_context=aa_memory_context if aa_memory_context else None,
             )
         except Exception as e:
             # Rollback user message on error
@@ -712,6 +725,17 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     summary=attachment.summary or None,
                 ))
 
+        # Load AA memory from previous conversations for context
+        aa_memory_context = None
+        try:
+            aa_memory_context = memory_store.get_memory_for_context(
+                user_id,
+                limit=50,
+                exclude_session_id=session_id,
+            )
+        except Exception as e:
+            logging.getLogger(__name__).warning(f"Failed to load AA memory context: {e}")
+
         def event_stream():
             chat_service = get_chat_service()
             full_content = ""
@@ -722,6 +746,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     history,
                     user_content,
                     attachments=attachments if attachments else None,
+                    aa_memory_context=aa_memory_context if aa_memory_context else None,
                 ):
                     if event['type'] == 'token':
                         full_content += event['content']

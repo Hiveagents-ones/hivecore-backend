@@ -278,6 +278,45 @@ class DBAAMemoryStore:
             for e in reversed(list(entries))
         ]
 
+    def get_memory_for_context(
+        self,
+        user_id: str,
+        limit: int = 50,
+        exclude_session_id: str | None = None,
+    ) -> list[dict[str, str]]:
+        """Get historical conversation messages for LLM context.
+
+        This method retrieves messages from previous conversations to provide
+        context for the LLM, excluding the current session's messages.
+
+        Args:
+            user_id: User ID.
+            limit: Maximum number of messages to return.
+            exclude_session_id: Session ID to exclude (typically current session).
+
+        Returns:
+            List of message dictionaries with 'role' and 'content' keys.
+        """
+        from api.models import AssistantMemoryEntry
+
+        assistant = self._get_or_create_assistant(user_id)
+
+        queryset = AssistantMemoryEntry.objects.filter(
+            user_assistant=assistant,
+            entry_type=AssistantMemoryEntry.EntryType.CONVERSATION,
+        )
+
+        if exclude_session_id:
+            queryset = queryset.exclude(session_id=exclude_session_id)
+
+        entries = queryset.order_by('-created_at')[:limit]
+
+        # Reverse to get chronological order
+        return [
+            {"role": e.role, "content": e.content}
+            for e in reversed(list(entries))
+        ]
+
     def clear_session(self, user_id: str, session_id: str) -> int:
         """Clear all messages for a specific session.
 
