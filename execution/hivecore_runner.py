@@ -269,7 +269,11 @@ class HiveCoreRunner:
         """
         try:
             from agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
-            from agentscope.scripts._claude_code import set_ecs_context
+            from agentscope.scripts._claude_code import set_ecs_context, clear_container_context
+
+            # 清除可能遗留的旧 ECS context（防止多任务并行时状态污染）
+            clear_container_context()
+            logger.info("[HiveCoreRunner] Cleared old ECS context before starting new workspace")
 
             await self._update_progress_async("starting_ecs", "", "Starting AWS ECS workspace", 5)
 
@@ -448,6 +452,27 @@ class HiveCoreRunner:
                                 'content_hash': content_hash,
                                 'size_bytes': size_bytes,
                                 's3_key': s3_key,
+                            }
+                        )
+
+                        # 同时创建/更新 File 记录，以便 file-tree API 能够返回执行生成的文件
+                        from api.models import File
+                        file_type_map = {
+                            'code': File.FileType.CODE,
+                            'config': File.FileType.OTHER,
+                            'document': File.FileType.DOCUMENT,
+                            'test': File.FileType.CODE,
+                            'style': File.FileType.CODE,
+                            'asset': File.FileType.OTHER,
+                            'other': File.FileType.OTHER,
+                        }
+                        File.objects.update_or_create(
+                            project=execution_round.project,
+                            name=os.path.basename(file_path),
+                            defaults={
+                                'file_type': file_type_map.get(artifact_type, File.FileType.OTHER),
+                                'size': size_bytes,
+                                'description': f'Generated from execution round {execution_round.id}',
                             }
                         )
                         return artifact, created
@@ -736,6 +761,10 @@ class HiveCoreRunner:
                 api_key=api_key,
                 timeout=10.0,
                 async_mode=True,  # 异步推送，不阻塞执行
+                extra_headers={
+                    "X-Execution-Round": str(self.execution_round_id),
+                    "X-Tenant-Id": str(self.tenant_id) if self.tenant_id else "",
+                },
             )
 
             hub = ObservabilityHub()
@@ -786,9 +815,14 @@ class HiveCoreRunner:
         self._resource_library = ResourceLibrary()
 
         # 5. AssistantOrchestrator
-        # Bind LLM and file tools to spawn_factory so dynamically created agents
-        # have LLM configured and can use claude_code_edit for file operations
-        spawn_factory_with_llm = partial(spawn_modular_agent, llm=llm, with_file_tools=True)
+        # Bind LLM, file tools and workspace_dir to spawn_factory so dynamically created agents
+        # have LLM configured and can use claude_code_edit for file operations in ECS container
+        spawn_factory_with_llm = partial(
+            spawn_modular_agent,
+            llm=llm,
+            with_file_tools=True,
+            workspace_dir=str(self.workspace_dir),  # 绑定 ECS 容器内的 workspace
+        )
         self._orchestrator = AssistantOrchestrator(
             system_registry=self._system_registry,
             spawn_factory=spawn_factory_with_llm,

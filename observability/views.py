@@ -131,29 +131,71 @@ class IngestUsageView(APIView):
             span_id=data.get('span_id', ''),
         )
 
-        # Publish SSE event
-        self._publish_sse(tenant, 'usage', {
-            'id': str(usage.id),
-            'agent_name': usage.agent_name,
-            'total_tokens': usage.total_tokens,
-            'cost_usd': float(usage.cost_usd),
-        })
+        # Publish SSE event with progress to execution channel
+        self._publish_sse(request, tenant, usage)
 
         return Response({'status': 'ok', 'id': str(usage.id)}, status=status.HTTP_201_CREATED)
 
-    def _publish_sse(self, tenant, event_type, data):
-        """Publish event to Redis for SSE subscribers."""
+    def _publish_sse(self, request, tenant, usage):
+        """Publish progress event with updated stats to execution SSE channel.
+        
+        This is called after each LLM call to update token/cost stats in real-time.
+        """
         try:
             import redis
             redis_url = getattr(settings, 'REDIS_URL', None)
-            if redis_url:
-                r = redis.from_url(redis_url)
-                r.publish(f"sse:{tenant.id}", json.dumps({
-                    'type': event_type,
-                    'data': data
-                }))
-        except Exception:
-            # Redis not available, skip SSE
+            if not redis_url:
+                return
+            
+            r = redis.from_url(redis_url)
+            
+            # 1. 发布原始 usage 事件到 sse:{tenant.id}（保持兼容）
+            r.publish(f"sse:{tenant.id}", json.dumps({
+                'type': 'usage',
+                'data': {
+                    'id': str(usage.id),
+                    'agent_name': usage.agent_name,
+                    'total_tokens': usage.total_tokens,
+                    'cost_usd': float(usage.cost_usd),
+                }
+            }))
+            
+            # 2. 如果有 execution_round_id，发布 progress 事件到 execution:{id}
+            execution_round_id = request.headers.get('X-Execution-Round', '')
+            if execution_round_id:
+                project_id = usage.agentscope_project_id
+                if project_id:
+                    # 获取该项目的累计统计
+                    stats = UsageRecord.objects.filter(
+                        agentscope_project_id=project_id
+                    ).aggregate(
+                        total_tokens=Sum('total_tokens'),
+                        total_cost=Sum('cost_usd'),
+                        total_calls=Count('id'),
+                    )
+                    
+                    total_tokens = stats['total_tokens'] or 0
+                    total_cost = float(stats['total_cost'] or 0)
+                    total_calls = stats['total_calls'] or 0
+                    
+                    # 发布 progress 事件
+                    channel = f"execution:{execution_round_id}"
+                    progress_data = {
+                        'event': 'execution_progress',
+                        'data': {
+                            'execution_round_id': execution_round_id,
+                            'status': 'running',
+                            'phase': 'executing',
+                            'total_tokens': total_tokens,
+                            'total_cost_usd': total_cost,
+                            'total_llm_calls': total_calls,
+                            'message': f'LLM call: +{usage.total_tokens} tokens',
+                        }
+                    }
+                    r.publish(channel, json.dumps(progress_data))
+                    logger.info(f"[IngestUsage] Published progress to {channel}: tokens={total_tokens}, cost={total_cost}")
+        except Exception as e:
+            logger.warning(f"[IngestUsage] Failed to publish SSE: {e}")
             pass
 
 
