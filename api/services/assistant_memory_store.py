@@ -1,40 +1,23 @@
 """
 Database-backed storage for AA memory.
 
-Provides a Django ORM-based implementation of the AAMemoryStore interface,
+Provides a Django ORM-based implementation of the AAMemoryStoreProtocol interface,
 allowing AA conversation history and knowledge to be stored in PostgreSQL
 instead of local JSON files.
+
+This module implements the same interface as agentscope.ones.storage.AAMemoryStore,
+making it compatible with AASystemAgent.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+
+# Import AAMemoryRecord from agentscope to ensure type compatibility
+from agentscope.ones.storage import AAMemoryRecord
 
 if TYPE_CHECKING:
     from api.models import AssistantMemoryEntry, UserAssistant
-
-
-@dataclass
-class AAMemoryRecord:
-    """Representation of long-term AA memory for a single user.
-
-    Compatible with the original AAMemoryRecord from agentscope.ones.storage.
-    """
-
-    user_id: str
-    prompt: str = ""
-    knowledge_base: list[str] = field(default_factory=list)
-    conversation_log: list[dict[str, str]] = field(default_factory=list)
-
-    def append_message(self, role: str, content: str) -> None:
-        """Append a message to conversation log."""
-        self.conversation_log.append({"role": role, "content": content})
-
-    def add_knowledge(self, entry: str) -> None:
-        """Add knowledge entry if not already present."""
-        if entry not in self.knowledge_base:
-            self.knowledge_base.append(entry)
 
 
 class DBAAMemoryStore:
