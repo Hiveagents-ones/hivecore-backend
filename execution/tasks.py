@@ -594,8 +594,11 @@ def cleanup_stale_ecs_tasks(
 # ============================================================================
 
 
-async def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', tool_name: str = ''):
+def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', tool_name: str = ''):
     """Incrementally sync filetree after each toolkit execution.
+
+    This is a SYNC function that internally calls async methods via async_to_sync.
+    This avoids Django ORM "async context" errors when called from Celery tasks.
 
     Args:
         execution_round: ExecutionRound instance
@@ -603,15 +606,17 @@ async def sync_filetree_incremental(execution_round, workspace, agent_name: str 
         agent_name: Name of the agent that triggered this sync
         tool_name: Name of the tool that was executed
     """
+    from asgiref.sync import async_to_sync
     from django.utils import timezone
     from execution.models import ExecutionArtifact
     from observability.pubsub import publish_filetree_updated
+    import os
 
     tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
 
     try:
         # List files in workspace (with limit to avoid overwhelming)
-        files = await workspace.list_files_async(max_files=100)
+        files = async_to_sync(workspace.list_files_async)(max_files=100)
 
         # Get existing artifacts for comparison
         existing_paths = set(
@@ -624,9 +629,8 @@ async def sync_filetree_incremental(execution_round, workspace, agent_name: str 
 
         # Read and save new files (limit batch size)
         if new_files:
-            contents = await workspace.read_files_async(new_files[:20], max_size=50000)
+            contents = async_to_sync(workspace.read_files_async)(new_files[:20], max_size=50000)
             for path, content in contents.items():
-                import os
                 ExecutionArtifact.objects.update_or_create(
                     execution_round=execution_round,
                     file_path=path,
@@ -740,8 +744,8 @@ def execute_tool_task(
         # Run tool execution
         result = async_to_sync(toolkit.call_tool_function)(tool_call)
 
-        # Sync filetree after tool execution
-        async_to_sync(sync_filetree_incremental)(
+        # Sync filetree after tool execution (now a sync function)
+        sync_filetree_incremental(
             execution_round,
             workspace,
             agent_name=checkpoint.agent_id,
@@ -933,7 +937,7 @@ def agent_reasoning_task(
                 region=region,
             )
             async_to_sync(workspace.attach)(task_arn)
-            async_to_sync(sync_filetree_incremental)(
+            sync_filetree_incremental(
                 execution_round,
                 workspace,
                 agent_name=agent_id,
@@ -1249,8 +1253,8 @@ def finalize_execution_task(
             )
             async_to_sync(workspace.attach)(task_arn)
 
-            # Comprehensive file sync
-            async_to_sync(sync_filetree_incremental)(
+            # Comprehensive file sync (now a sync function)
+            sync_filetree_incremental(
                 execution_round,
                 workspace,
                 agent_name='finalize',
