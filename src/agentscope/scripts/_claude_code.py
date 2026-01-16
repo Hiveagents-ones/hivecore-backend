@@ -469,6 +469,9 @@ async def _claude_code_edit_in_ecs(
         container_workspace,
     )
     logger.info("[ClaudeCode] 任务: %s", prompt_preview)
+    # Log full prompt for debugging (last 300 chars which should contain the actual task)
+    if len(prompt) > 100:
+        logger.info("[ClaudeCode] 任务(末尾): ...%s", prompt[-300:])
 
     # Get ECS context
     global _ecs_cluster, _ecs_region, _ecs_container_name
