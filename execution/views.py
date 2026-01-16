@@ -461,9 +461,9 @@ class ProjectExecuteView(APIView):
             r = redis_lib.from_url(redis_url, socket_connect_timeout=2)
             r.ping()  # Test connection
 
-            # Redis is available, use Celery
-            from .tasks import execute_project_task
-            task = execute_project_task.delay(
+            # Redis is available, use Celery (v2 架构: Per-Tool-Call)
+            from .tasks import execute_project_task_v2
+            task = execute_project_task_v2.delay(
                 execution_round_id=str(execution_round.id),
             )
             task_id = task.id
