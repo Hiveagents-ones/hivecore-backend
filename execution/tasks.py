@@ -724,7 +724,7 @@ def execute_tool_task(
         async_to_sync(workspace.attach)(task_arn)
 
         # Set ECS context for toolkit (must use keyword arguments)
-        from src.agentscope.scripts._claude_code import set_ecs_context
+        from agentscope.scripts._claude_code import set_ecs_context
         set_ecs_context(
             task_arn=task_arn,
             cluster=cluster,
@@ -843,7 +843,7 @@ def agent_reasoning_task(
         async_to_sync(workspace.attach)(task_arn)
 
         # Set ECS context (must use keyword arguments for correct parameter mapping)
-        from src.agentscope.scripts._claude_code import set_ecs_context
+        from agentscope.scripts._claude_code import set_ecs_context
         set_ecs_context(
             task_arn=task_arn,
             cluster=cluster,
@@ -1103,7 +1103,7 @@ def acceptance_task(
         ecs_context = execution_round.ecs_context
         runtime_workspace = None
         if ecs_context:
-            from src.agentscope.scripts._claude_code import set_ecs_context
+            from agentscope.scripts._claude_code import set_ecs_context
             from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
 
             set_ecs_context(
@@ -1360,7 +1360,7 @@ def round_orchestrator_task(
         # Set up ECS context from execution_round (already started by execute_project_task_v2)
         ecs_context = execution_round.ecs_context
         if ecs_context:
-            from src.agentscope.scripts._claude_code import set_ecs_context, set_sse_context
+            from agentscope.scripts._claude_code import set_ecs_context, set_sse_context
 
             set_ecs_context(
                 task_arn=ecs_context.get('task_arn'),
@@ -1504,7 +1504,7 @@ def execute_project_task_v2(self, execution_round_id: str):
     try:
         # Start ECS container
         from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
-        from src.agentscope.scripts._claude_code import (
+        from agentscope.scripts._claude_code import (
             set_ecs_context, clear_container_context, set_sse_context
         )
 
