@@ -150,13 +150,13 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                 minutes = total_minutes % 60
                 run_time = f"{hours}h{minutes}mins"
 
-        # 从 ExecutionRound 聚合 token 和 cost 数据（累加所有轮次）
-        execution_stats = project.execution_rounds.aggregate(
+        # 从 UsageRecord 聚合 token 和 cost 数据（通过 observability 推送的实际使用数据）
+        usage_stats = project.usage_records.aggregate(
             total_tokens=Sum('total_tokens'),
-            total_cost=Sum('total_cost_usd'),
+            total_cost=Sum('cost_usd'),
         )
-        credits_usage = execution_stats.get('total_tokens') or project.credits_usage or 0
-        total_cost = execution_stats.get('total_cost') or project.total_cost or 0
+        credits_usage = usage_stats.get('total_tokens') or project.credits_usage or 0
+        total_cost = usage_stats.get('total_cost') or project.total_cost or 0
 
         stats = {
             "member_count": project.team_members.count(),
