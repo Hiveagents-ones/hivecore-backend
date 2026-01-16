@@ -1465,6 +1465,10 @@ async def initialize_hivecore_components_for_task(
     )
     loaded_count = orchestrator.load_from_registry(registry_path=registry_path)
     orchestrator.workspace_dir = workspace_dir
+
+    # ⭐ 关键：设置 LLM 到 TeamSelector，启用动态 Agent 生成
+    orchestrator.set_team_selector_model(llm)
+
     logger.info(f"[initialize_hivecore_components_for_task] Loaded {loaded_count} agents")
 
     # TaskGraphBuilder
