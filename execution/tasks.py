@@ -710,8 +710,18 @@ def execute_tool_task(
 
         task_arn = execution_round.ecs_context.get('task_arn')
         workspace_path = execution_round.ecs_context.get('workspace', '/workspace')
+        cluster = execution_round.ecs_context.get('cluster', 'hivecore-cluster')
+        region = execution_round.ecs_context.get('region', 'ap-northeast-1')
 
-        workspace = AWSRuntimeWorkspace.attach(task_arn)
+        # Create workspace instance and attach to existing ECS task
+        workspace = AWSRuntimeWorkspace(
+            execution_id=f"exec-{execution_round_id[:8]}",
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else f"tenant-{execution_round.project_id}",
+            project_id=str(execution_round.project_id) if execution_round.project_id else None,
+            cluster_name=cluster,
+            region=region,
+        )
+        async_to_sync(workspace.attach)(task_arn)
 
         # Set ECS context for toolkit
         from src.agentscope.scripts._claude_code import set_ecs_context
@@ -813,8 +823,18 @@ def agent_reasoning_task(
 
         task_arn = execution_round.ecs_context.get('task_arn')
         workspace_path = execution_round.ecs_context.get('workspace', '/workspace')
+        cluster = execution_round.ecs_context.get('cluster', 'hivecore-cluster')
+        region = execution_round.ecs_context.get('region', 'ap-northeast-1')
 
-        workspace = AWSRuntimeWorkspace.attach(task_arn)
+        # Create workspace instance and attach to existing ECS task
+        workspace = AWSRuntimeWorkspace(
+            execution_id=f"exec-{execution_round_id[:8]}",
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else f"tenant-{execution_round.project_id}",
+            project_id=str(execution_round.project_id) if execution_round.project_id else None,
+            cluster_name=cluster,
+            region=region,
+        )
+        async_to_sync(workspace.attach)(task_arn)
 
         # Set ECS context
         from src.agentscope.scripts._claude_code import set_ecs_context
