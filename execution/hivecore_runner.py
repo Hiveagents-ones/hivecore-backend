@@ -269,7 +269,9 @@ class HiveCoreRunner:
         """
         try:
             from agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
-            from agentscope.scripts._claude_code import set_ecs_context, clear_container_context
+            from agentscope.scripts._claude_code import (
+                set_ecs_context, clear_container_context, set_sse_context
+            )
 
             # 清除可能遗留的旧 ECS context（防止多任务并行时状态污染）
             clear_container_context()
@@ -306,10 +308,16 @@ class HiveCoreRunner:
                 workspace="/workspace",
             )
 
+            # 设置 SSE 上下文，让 ClaudeCode 工具调用事件推送到前端
+            set_sse_context(
+                execution_round_id=self.execution_round_id,
+                tenant_id=self.tenant_id,
+            )
+
             # 更新 workspace_dir 为容器内路径
             self.workspace_dir = "/workspace"
 
-            logger.info("[HiveCoreRunner] ECS context set for claude_code_edit")
+            logger.info("[HiveCoreRunner] ECS context and SSE context set for claude_code_edit")
 
         except Exception as e:
             logger.error(f"[HiveCoreRunner] Failed to start ECS workspace: {e}")
@@ -335,10 +343,15 @@ class HiveCoreRunner:
         # 2. 停止 ECS 容器
         if self._runtime_workspace:
             try:
-                from agentscope.scripts._claude_code import clear_container_context, set_default_workspace
+                from agentscope.scripts._claude_code import (
+                    clear_container_context, set_default_workspace, clear_sse_context
+                )
 
                 # 清除容器上下文
                 clear_container_context()
+
+                # 清除 SSE 上下文
+                clear_sse_context()
 
                 # 清除全局默认 workspace
                 set_default_workspace(None)

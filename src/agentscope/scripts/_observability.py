@@ -2180,7 +2180,7 @@ def get_agent_react_observer() -> AgentReActObserver:
 class ClaudeCodeObserver:
     """Observer for Claude Code execution.
 
-    Provides real-time logging during Claude Code CLI execution.
+    Provides real-time logging and SSE event publishing during Claude Code CLI execution.
     """
 
     def __init__(self, ctx: ObservabilityContext | None = None):
@@ -2191,21 +2191,97 @@ class ClaudeCodeObserver:
         """
         self._ctx = ctx
         self._current_agent: str | None = None
+        self._current_agent_name: str | None = None
         self._message_count: int = 0
+        # SSE context for publishing events
+        self._execution_round_id: str | None = None
+        self._tenant_id: str | None = None
+        # Track pending tool calls for matching with results
+        self._pending_tools: dict[str, dict] = {}  # tool_use_id -> {name, input, start_time}
 
     @property
     def ctx(self) -> ObservabilityContext:
         """Get observability context."""
         return self._ctx or get_context()
 
-    def set_agent(self, agent_id: str) -> None:
+    def set_agent(self, agent_id: str, agent_name: str | None = None) -> None:
         """Set current agent for logging context.
 
         Args:
             agent_id: Agent identifier
+            agent_name: Human-readable agent name (optional)
         """
         self._current_agent = agent_id
+        self._current_agent_name = agent_name or agent_id
         self._message_count = 0
+        self._pending_tools.clear()
+
+    def set_sse_context(
+        self,
+        execution_round_id: str | None,
+        tenant_id: str | None,
+    ) -> None:
+        """Set SSE publishing context.
+
+        When set, tool call events will be published to Redis SSE
+        for real-time frontend display.
+
+        Args:
+            execution_round_id: Execution round UUID
+            tenant_id: Tenant UUID
+        """
+        self._execution_round_id = execution_round_id
+        self._tenant_id = tenant_id
+
+    def _publish_tool_event(
+        self,
+        tool_name: str,
+        tool_input: dict | None = None,
+        tool_output: str = "",
+        success: bool = True,
+        duration_ms: float = 0,
+        event_subtype: str = "tool_call",
+    ) -> None:
+        """Publish tool event to SSE if context is set.
+
+        Args:
+            tool_name: Name of the tool
+            tool_input: Tool input parameters
+            tool_output: Tool output (for results)
+            success: Whether tool call succeeded
+            duration_ms: Execution duration
+            event_subtype: 'tool_call' or 'tool_result'
+        """
+        if not self._execution_round_id or not self._tenant_id:
+            return
+
+        try:
+            # Import here to avoid circular imports
+            import sys
+            if "observability.pubsub" in sys.modules:
+                from observability.pubsub import publish_tool_event
+            else:
+                # Try direct import
+                try:
+                    from observability.pubsub import publish_tool_event
+                except ImportError:
+                    return
+
+            publish_tool_event(
+                execution_round_id=self._execution_round_id,
+                tenant_id=self._tenant_id,
+                tool_name=tool_name,
+                agent_id=self._current_agent or "",
+                agent_name=self._current_agent_name or "",
+                tool_input=tool_input,
+                tool_output=tool_output,
+                success=success,
+                duration_ms=duration_ms,
+                event_subtype=event_subtype,
+            )
+        except Exception as e:
+            # Don't let SSE publishing failures break execution
+            self.ctx.logger.debug(f"[ClaudeCodeObserver] Failed to publish SSE event: {e}")
 
     def on_progress(self, msg: dict) -> None:
         """Called for each stream-json message from Claude Code.
@@ -2228,15 +2304,58 @@ class ClaudeCodeObserver:
                             self.ctx.logger.info(f"{agent_prefix}     📝 {text}...")
                     elif block.get("type") == "tool_use":
                         tool_name = block.get("name", "unknown")
+                        tool_id = block.get("id", "")
+                        tool_input = block.get("input", {})
                         self.ctx.logger.info(f"{agent_prefix}     🛠️ 调用工具: {tool_name}")
+
+                        # Track pending tool call
+                        self._pending_tools[tool_id] = {
+                            "name": tool_name,
+                            "input": tool_input,
+                            "start_time": time.perf_counter(),
+                        }
+
+                        # Publish tool_call event to SSE
+                        self._publish_tool_event(
+                            tool_name=tool_name,
+                            tool_input=tool_input,
+                            event_subtype="tool_call",
+                        )
 
         elif msg_type == "user":
             # Tool results from Claude Code
             content = msg.get("message", {}).get("content", [])
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "tool_result":
-                    tool_id = block.get("tool_use_id", "")[:8]
-                    self.ctx.logger.debug(f"{agent_prefix}     ← 工具结果 ({tool_id})")
+                    tool_id = block.get("tool_use_id", "")
+                    is_error = block.get("is_error", False)
+                    result_content = block.get("content", "")
+
+                    # Get corresponding tool call info
+                    tool_info = self._pending_tools.pop(tool_id, None)
+                    if tool_info:
+                        tool_name = tool_info["name"]
+                        duration_ms = (time.perf_counter() - tool_info["start_time"]) * 1000
+
+                        # Truncate result for logging
+                        result_preview = str(result_content)[:80] if result_content else ""
+
+                        status = "✗" if is_error else "✓"
+                        self.ctx.logger.debug(
+                            f"{agent_prefix}     {status} {tool_name} ({duration_ms:.0f}ms): {result_preview}"
+                        )
+
+                        # Publish tool_result event to SSE
+                        self._publish_tool_event(
+                            tool_name=tool_name,
+                            tool_input=tool_info.get("input"),
+                            tool_output=str(result_content)[:500] if result_content else "",
+                            success=not is_error,
+                            duration_ms=duration_ms,
+                            event_subtype="tool_result",
+                        )
+                    else:
+                        self.ctx.logger.debug(f"{agent_prefix}     ← 工具结果 ({tool_id[:8]})")
 
         elif msg_type == "system":
             # System messages

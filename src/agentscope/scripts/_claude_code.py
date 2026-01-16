@@ -67,19 +67,26 @@ _ecs_mode: bool = False
 
 # Current agent context for observability
 _current_agent_id: str | None = None
+_current_agent_name: str | None = None
+
+# SSE context for ClaudeCode tool event publishing
+_current_execution_round_id: str | None = None
+_current_tenant_id: str | None = None
 
 # Default workspace for code execution (can be set via set_default_workspace)
 _default_workspace: str | None = None
 
 
-def set_current_agent_id(agent_id: str | None) -> None:
+def set_current_agent_id(agent_id: str | None, agent_name: str | None = None) -> None:
     """Set current agent ID for Claude Code observability.
 
     Args:
         agent_id: Agent ID, or None to clear.
+        agent_name: Human-readable agent name (optional).
     """
-    global _current_agent_id
+    global _current_agent_id, _current_agent_name
     _current_agent_id = agent_id
+    _current_agent_name = agent_name
 
 
 def get_current_agent_id() -> str | None:
@@ -89,6 +96,51 @@ def get_current_agent_id() -> str | None:
         Current agent ID or None.
     """
     return _current_agent_id
+
+
+def get_current_agent_name() -> str | None:
+    """Get current agent name.
+
+    Returns:
+        Current agent name or None.
+    """
+    return _current_agent_name
+
+
+def set_sse_context(
+    execution_round_id: str | None,
+    tenant_id: str | None,
+) -> None:
+    """Set SSE context for ClaudeCode tool event publishing.
+
+    When set, ClaudeCode tool calls (Read, Write, Edit, Bash, etc.)
+    will be published to Redis SSE for real-time frontend display.
+
+    This should be called before executing agents that use ClaudeCode.
+
+    Args:
+        execution_round_id: Execution round UUID, or None to disable.
+        tenant_id: Tenant UUID, or None to disable.
+    """
+    global _current_execution_round_id, _current_tenant_id
+    _current_execution_round_id = execution_round_id
+    _current_tenant_id = tenant_id
+
+
+def get_sse_context() -> tuple[str | None, str | None]:
+    """Get current SSE context.
+
+    Returns:
+        Tuple of (execution_round_id, tenant_id).
+    """
+    return _current_execution_round_id, _current_tenant_id
+
+
+def clear_sse_context() -> None:
+    """Clear SSE context."""
+    global _current_execution_round_id, _current_tenant_id
+    _current_execution_round_id = None
+    _current_tenant_id = None
 
 
 def set_default_workspace(workspace: str | None) -> None:
@@ -330,14 +382,20 @@ async def claude_code_edit(
 
     # Use global agent_id if not provided as argument
     effective_agent_id = agent_id or get_current_agent_id()
+    effective_agent_name = get_current_agent_name()
 
-    # Create observer for real-time logging if agent_id is available
+    # Get SSE context for tool event publishing
+    execution_round_id, tenant_id = get_sse_context()
+
+    # Create observer for real-time logging and SSE event publishing
     on_progress_callback = None
-    if effective_agent_id:
+    if effective_agent_id or execution_round_id:
         try:
             from ._observability import get_claude_code_observer
             observer = get_claude_code_observer()
-            observer.set_agent(effective_agent_id)
+            observer.set_agent(effective_agent_id or "unknown", effective_agent_name)
+            # Set SSE context for tool event publishing
+            observer.set_sse_context(execution_round_id, tenant_id)
             on_progress_callback = observer.on_progress
         except ImportError:
             pass  # Observability not available

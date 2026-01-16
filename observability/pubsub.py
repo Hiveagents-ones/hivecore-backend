@@ -261,6 +261,127 @@ def publish_agent_event(
     )
 
 
+def publish_tool_event(
+    execution_round_id: str,
+    tenant_id: str,
+    tool_name: str,
+    *,
+    agent_id: str = '',
+    agent_name: str = '',
+    tool_input: dict[str, Any] | None = None,
+    tool_output: str = '',
+    success: bool = True,
+    duration_ms: float = 0,
+    event_subtype: str = 'tool_call',  # tool_call, tool_result
+) -> bool:
+    """Publish ClaudeCode tool call event.
+
+    This enables real-time visibility into what ClaudeCode is doing:
+    - File reads/writes
+    - Bash commands
+    - Glob/Grep searches
+    - And other tool operations
+
+    Args:
+        execution_round_id: The execution round UUID.
+        tenant_id: Tenant UUID string.
+        tool_name: Name of the tool (Read, Write, Edit, Bash, Glob, Grep, etc.)
+        agent_id: Agent ID that called the tool.
+        agent_name: Human-readable agent name.
+        tool_input: Tool input parameters (will be sanitized).
+        tool_output: Tool output (truncated).
+        success: Whether tool call succeeded.
+        duration_ms: Tool execution duration in milliseconds.
+        event_subtype: 'tool_call' for start, 'tool_result' for end.
+
+    Returns:
+        bool: True if published successfully.
+    """
+    # Sanitize tool input for display (remove large content)
+    sanitized_input = {}
+    if tool_input:
+        for key, value in tool_input.items():
+            if key == 'content' and isinstance(value, str) and len(value) > 100:
+                sanitized_input[key] = f"{value[:100]}... ({len(value)} chars)"
+            elif isinstance(value, str) and len(value) > 200:
+                sanitized_input[key] = f"{value[:200]}..."
+            else:
+                sanitized_input[key] = value
+
+    # Format human-readable description
+    description = _format_tool_description(tool_name, sanitized_input)
+
+    data = {
+        'execution_round_id': execution_round_id,
+        'tool_name': tool_name,
+        'agent_id': agent_id,
+        'agent_name': agent_name,
+        'tool_input': sanitized_input,
+        'tool_output': tool_output[:500] if tool_output else '',
+        'success': success,
+        'duration_ms': duration_ms,
+        'description': description,
+        'subtype': event_subtype,
+    }
+
+    return publish_event(
+        tenant_id=tenant_id,
+        event_type='tool_called',
+        data=data,
+        execution_round_id=execution_round_id,
+    )
+
+
+def _format_tool_description(tool_name: str, tool_input: dict[str, Any] | None) -> str:
+    """Format tool call into human-readable description.
+
+    Args:
+        tool_name: Name of the tool.
+        tool_input: Tool input parameters.
+
+    Returns:
+        Human-readable description in Chinese.
+    """
+    if not tool_input:
+        return f"调用 {tool_name}"
+
+    if tool_name == 'Read':
+        file_path = tool_input.get('file_path', '')
+        return f"📖 读取文件: {file_path}"
+
+    elif tool_name == 'Write':
+        file_path = tool_input.get('file_path', '')
+        content = tool_input.get('content', '')
+        char_count = len(content) if isinstance(content, str) else 0
+        return f"✏️ 写入文件: {file_path} ({char_count} 字符)"
+
+    elif tool_name == 'Edit':
+        file_path = tool_input.get('file_path', '')
+        return f"🔧 编辑文件: {file_path}"
+
+    elif tool_name == 'Bash':
+        command = tool_input.get('command', '')[:60]
+        return f"💻 执行命令: {command}"
+
+    elif tool_name == 'Glob':
+        pattern = tool_input.get('pattern', '')
+        return f"🔍 搜索文件: {pattern}"
+
+    elif tool_name == 'Grep':
+        pattern = tool_input.get('pattern', '')
+        return f"🔍 搜索内容: {pattern}"
+
+    elif tool_name == 'TodoWrite':
+        return "📋 更新任务列表"
+
+    elif tool_name == 'Task':
+        prompt = tool_input.get('prompt', '')[:50]
+        return f"🤖 启动子任务: {prompt}..."
+
+    else:
+        return f"🔧 {tool_name}"
+
+
 def publish_artifact_event(
     execution_round_id: str,
     tenant_id: str,
