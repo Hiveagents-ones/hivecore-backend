@@ -1533,10 +1533,12 @@ def build_task_graph_from_requirement(
     nodes_data = []
     node_dependencies = {}
     for node in graph.nodes():
+        # TaskNode 属性: node_id, assigned_agent_id (property), requirement, status
         node_data = {
             'node_id': node.node_id,
-            'agent_id': node.agent_id,
-            'task': node.task,
+            'agent_id': node.assigned_agent_id,  # 使用 property 获取主 agent
+            'agent_ids': node.assigned_agent_ids,  # 保留完整的 agent 列表（协作任务用）
+            'requirement': str(node.requirement) if node.requirement else None,
             'status': node.status.value if hasattr(node.status, 'value') else str(node.status),
         }
         nodes_data.append(node_data)
