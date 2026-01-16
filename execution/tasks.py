@@ -629,7 +629,7 @@ def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', 
 
         # Read and save new files (limit batch size)
         if new_files:
-            contents = async_to_sync(workspace.read_files_async)(new_files[:20], max_size=50000)
+            contents = async_to_sync(workspace.read_files_async)(new_files[:20], max_files=20)
             for path, content in contents.items():
                 ExecutionArtifact.objects.update_or_create(
                     execution_round=execution_round,
