@@ -1548,39 +1548,38 @@ def build_task_graph_from_requirement(
 
     topological_order = list(graph.nodes())  # 已按拓扑排序
 
-    # 序列化 plan 数据（Requirement 对象需要转换为 dict）
-    def serialize_requirement(req):
-        """将 Requirement 对象序列化为 dict."""
-        if req is None:
+    # 序列化 plan 数据（复杂对象需要转换为可 JSON 序列化的格式）
+    def serialize_object(obj):
+        """将复杂对象序列化为可 JSON 存储的格式."""
+        if obj is None:
             return None
-        if isinstance(req, str):
-            return req
-        if hasattr(req, '__dict__'):
+        if isinstance(obj, (str, int, float, bool)):
+            return obj
+        if isinstance(obj, (list, tuple)):
+            return [serialize_object(item) for item in obj]
+        if isinstance(obj, dict):
+            return {k: serialize_object(v) for k, v in obj.items()}
+        if isinstance(obj, set):
+            return list(obj)
+        if hasattr(obj, '__dict__'):
             result = {}
-            for k, v in req.__dict__.items():
-                if isinstance(v, set):
-                    result[k] = list(v)
-                elif hasattr(v, '__dict__'):
-                    result[k] = serialize_requirement(v)
-                else:
-                    result[k] = v
+            for k, v in obj.__dict__.items():
+                if not k.startswith('_'):  # 跳过私有属性
+                    result[k] = serialize_object(v)
             return result
-        return str(req)
-
-    serialized_requirement_map = {
-        k: serialize_requirement(v) for k, v in plan.requirement_map.items()
-    } if plan.requirement_map else {}
+        # 其他类型转为字符串
+        return str(obj)
 
     return {
         'nodes': nodes_data,
         'topological_order': [n.node_id for n in topological_order],
         'completed_nodes': [],
         'node_dependencies': node_dependencies,
-        'plan': {
-            'requirement_map': serialized_requirement_map,
-            'rankings': plan.rankings,  # 这些通常是字符串列表
-            'team_selections': plan.team_selections,  # 这些通常是字符串列表
-        }
+        'plan': serialize_object({
+            'requirement_map': plan.requirement_map,
+            'rankings': plan.rankings,
+            'team_selections': plan.team_selections,
+        })
     }
 
 
