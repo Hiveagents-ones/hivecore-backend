@@ -818,7 +818,12 @@ class ModularAgent(AgentBase):
 
                     if not has_tool_calls:
                         # No tool calls - check if LLM output code blocks without using tools
-                        if self._should_fallback_to_claude_code(text_content):
+                        should_fallback = self._should_fallback_to_claude_code(text_content)
+                        logger.info(
+                            f"[{self.id}] NO_TOOL_CALLS: should_fallback={should_fallback}, "
+                            f"text_preview={text_content[:200] if text_content else 'N/A'}..."
+                        )
+                        if should_fallback:
                             # [FIXED] 当 LLM 不支持工具调用时，直接使用 fallback 机制
                             # 而不是要求 LLM 重新生成（因为 SiliconFlow/Qwen 等模型可能不支持工具调用）
                             if observer:
