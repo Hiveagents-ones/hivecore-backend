@@ -723,9 +723,15 @@ def execute_tool_task(
         )
         async_to_sync(workspace.attach)(task_arn)
 
-        # Set ECS context for toolkit
+        # Set ECS context for toolkit (must use keyword arguments)
         from src.agentscope.scripts._claude_code import set_ecs_context
-        set_ecs_context(task_arn, workspace_path)
+        set_ecs_context(
+            task_arn=task_arn,
+            cluster=cluster,
+            region=region,
+            container_name='sandbox',
+            workspace=workspace_path,
+        )
 
         # Execute the tool
         from src.agentscope.ones.toolkits._hive_toolkit import get_hive_toolkit
@@ -836,9 +842,15 @@ def agent_reasoning_task(
         )
         async_to_sync(workspace.attach)(task_arn)
 
-        # Set ECS context
+        # Set ECS context (must use keyword arguments for correct parameter mapping)
         from src.agentscope.scripts._claude_code import set_ecs_context
-        set_ecs_context(task_arn, workspace_path)
+        set_ecs_context(
+            task_arn=task_arn,
+            cluster=cluster,
+            region=region,
+            container_name='sandbox',
+            workspace=workspace_path,
+        )
 
         # Load or create Agent
         from execution.hivecore_runner import create_agent_for_task
