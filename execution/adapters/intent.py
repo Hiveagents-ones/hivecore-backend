@@ -80,6 +80,8 @@ class IntentRequestAdapter:
             domains={"backend", "frontend", "specialist"},
             # 语言
             languages={"zh", "en"},
+            # ⭐ 关键：将实际需求文本传递给 TeamSelector 进行 LLM 分析
+            notes=requirement,
         )
 
         # HiveCore 的 requirements 字段用于 Agent 选择
