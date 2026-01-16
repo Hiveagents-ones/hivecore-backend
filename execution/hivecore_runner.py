@@ -1672,12 +1672,15 @@ async def run_acceptance_validation(
             playwright_mcp=None,  # 简化版本，不使用 Playwright
         )
 
-        acceptance_criteria = AcceptanceCriteriaAdapter.build_from_project(project)
+        acceptance_criteria_obj = AcceptanceCriteriaAdapter.build_from_project(project)
 
-        # 运行验收
+        # 运行验收 - AcceptanceCriteria 只有 description 和 metrics，转换为 list
+        acceptance_criteria_list = [acceptance_criteria_obj.description] if acceptance_criteria_obj.description else []
+
         result = await acceptance_agent.validate(
-            criteria=acceptance_criteria,
             workspace_dir="/workspace",
+            user_requirement=execution_round.requirement_text or "",
+            acceptance_criteria=acceptance_criteria_list,
         )
 
         return {
