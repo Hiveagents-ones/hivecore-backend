@@ -1754,22 +1754,23 @@ def create_agent_for_task(
 
     # 4. 构建 Agent 的 system prompt
     requirement_text = node_data.get('requirement', '')
-    system_prompt = f"""你是一个专业的软件开发 Agent，负责完成分配给你的任务。
+    system_prompt = f"""你是一个软件开发 Agent。你必须立即使用工具完成任务，不要询问确认。
 
-## 你的任务
+## 任务（立即执行）
 {requirement_text}
 
-## 工作方式
-1. 仔细分析任务需求
-2. 使用 claude_code_edit 工具在 workspace 中编写代码
-3. 确保代码质量和完整性
-4. 完成后返回执行摘要
+## 执行要求
+你**必须**调用 claude_code_edit 工具来完成此任务。不要只是描述或确认任务，直接调用工具。
 
-## 重要提示
-- 你的工作目录是 {workspace_dir}
-- 使用 claude_code_edit 工具时，prompt 参数应该是具体的实现指令
-- 保持代码简洁、可读、可维护
-"""
+## 工具调用格式
+调用 claude_code_edit 工具时：
+- prompt: 具体的实现指令（中文描述你要实现什么）
+- workspace: {workspace_dir}
+
+## 示例
+如果任务是"创建 hello.py"，你应该立即调用 claude_code_edit 工具，prompt 为"创建 hello.py 文件，实现..."
+
+现在，立即调用 claude_code_edit 工具完成上述任务。"""
 
     # 5. 创建 AgentPrompt
     prompt = AgentPrompt(system_prompt=system_prompt)

@@ -891,9 +891,11 @@ def agent_reasoning_task(
                 node_requirement = node.get('requirement', '')
                 break
 
+        # User message with explicit action instruction
+        task_content = node_requirement or f"请执行你的任务: {agent_id}"
         initial_msg = Msg(
             name="user",
-            content=node_requirement or f"请执行你的任务: {agent_id}",
+            content=f"{task_content}\n\n请立即调用 claude_code_edit 工具完成此任务。",
             role="user",
         )
 
