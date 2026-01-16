@@ -718,6 +718,11 @@ class AWSRuntimeWorkspace:
             else:
                 full_command = f"cd {self.workspace_dir} && {command}"
 
+            # Append exit code capture - ECS Exec doesn't pass container command's exit code,
+            # so we capture it manually and parse from output
+            exit_code_marker = "__ECS_EXIT_CODE__"
+            full_command = f"{full_command}; echo {exit_code_marker}=$?"
+
             # Use AWS CLI for ECS Exec (boto3 doesn't support interactive exec well)
             # Note: Wrap command in bash -c for proper execution
             # Escape single quotes in command for bash -c
@@ -774,12 +779,24 @@ class AWSRuntimeWorkspace:
 
             raw_output = "".join(output_chunks)
             filtered_output = _filter_ecs_exec_output(raw_output)
-            return_code = proc.returncode or 0
+
+            # Parse the actual exit code from output (ECS Exec doesn't pass it)
+            import re
+            exit_code_match = re.search(rf"{exit_code_marker}=(\d+)", filtered_output)
+            if exit_code_match:
+                actual_exit_code = int(exit_code_match.group(1))
+                # Remove the exit code marker line from output
+                filtered_output = re.sub(
+                    rf"\n?{exit_code_marker}=\d+\s*$", "", filtered_output
+                ).strip()
+            else:
+                # Fallback to process return code if marker not found
+                actual_exit_code = proc.returncode or 0
 
             return {
-                "success": return_code == 0,
+                "success": actual_exit_code == 0,
                 "output": filtered_output,
-                "error": "" if return_code == 0 else f"Exit code: {return_code}",
+                "error": "" if actual_exit_code == 0 else f"Exit code: {actual_exit_code}",
             }
 
         except Exception as e:
