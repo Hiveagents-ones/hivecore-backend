@@ -950,8 +950,19 @@ def finalize_execution_task(
         if execution_round.ecs_context:
             from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
 
-            task_arn = execution_round.ecs_context.get('task_arn')
-            workspace = AWSRuntimeWorkspace.attach(task_arn)
+            ecs_ctx = execution_round.ecs_context
+            task_arn = ecs_ctx.get('task_arn')
+
+            # Create workspace instance and attach to existing ECS task
+            workspace = AWSRuntimeWorkspace(
+                execution_id=f"finalize-{execution_round_id[:8]}",
+                tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else '',
+                project_id=str(execution_round.project_id),
+                cluster_name=ecs_ctx.get('cluster', 'hivecore-cluster'),
+                task_definition="hivecore-sandbox",
+                region=ecs_ctx.get('region', 'ap-northeast-1'),
+            )
+            async_to_sync(workspace.attach)(task_arn)
 
             # Comprehensive file sync
             async_to_sync(sync_filetree_incremental)(
