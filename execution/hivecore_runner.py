@@ -1683,11 +1683,23 @@ async def run_acceptance_validation(
             acceptance_criteria=acceptance_criteria_list,
         )
 
+        # Serialize ValidationCheck objects to dicts
+        from dataclasses import asdict, is_dataclass
+        raw_checks = getattr(result, 'checks', [])
+        serialized_checks = [
+            asdict(c) if is_dataclass(c) else c
+            for c in raw_checks
+        ]
+        # Convert Enum values to strings
+        for check in serialized_checks:
+            if isinstance(check, dict) and 'environment' in check:
+                check['environment'] = str(check['environment'])
+
         return {
             'passed': result.passed if hasattr(result, 'passed') else result.status == 'accepted',
             'score': getattr(result, 'score', 0.0),
             'summary': getattr(result, 'summary', ''),
-            'checks': getattr(result, 'checks', []),
+            'checks': serialized_checks,
         }
     except Exception as e:
         logger.error(f"[run_acceptance_validation] Failed: {e}")
