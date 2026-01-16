@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """The StdIO MCP server implementation in AgentScope, which provides
 function-level fine-grained control over the MCP servers using standard IO."""
-from typing import Literal
+import sys
+from typing import Literal, TextIO
 
 from mcp import stdio_client, StdioServerParameters
 
@@ -41,6 +42,7 @@ class StdIOStatefulClient(StatefulClientBase):
             "ignore",
             "replace",
         ] = "strict",
+        errlog: TextIO | None = None,
     ) -> None:
         """Initialize the MCP server with std IO.
 
@@ -62,6 +64,11 @@ class StdIOStatefulClient(StatefulClientBase):
             encoding_error_handler (`Literal["strict", "ignore", "replace"]`, \
              defaults to "strict"):
                 The text encoding error handler.
+            errlog (`TextIO | None`, optional):
+                The file to write stderr output to. Defaults to sys.stderr.
+                Can be set to open('/dev/null', 'w') to suppress stderr,
+                which is useful in environments where sys.stderr has no fileno
+                (e.g., Celery workers with LoggingProxy).
         """
         super().__init__(name=name)
 
@@ -74,4 +81,5 @@ class StdIOStatefulClient(StatefulClientBase):
                 encoding=encoding,
                 encoding_error_handler=encoding_error_handler,
             ),
+            errlog=errlog if errlog is not None else sys.stderr,
         )
