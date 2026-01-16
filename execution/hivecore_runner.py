@@ -1694,3 +1694,94 @@ async def run_acceptance_validation(
             'summary': f"Acceptance validation failed: {e}",
             'checks': [],
         }
+
+
+def create_agent_for_task(
+    agent_id: str,
+    node_id: str,
+    task_graph_state: dict,
+    workspace_dir: str = "/workspace",
+) -> Any:
+    """为 Celery 任务创建 Agent 实例.
+
+    这个函数在 agent_reasoning_task 中调用，用于创建一个可以执行任务的 Agent。
+    它使用简化的初始化流程，只配置执行所需的最小组件。
+
+    Args:
+        agent_id: Agent 标识符
+        node_id: TaskGraph 节点 ID
+        task_graph_state: TaskGraph 状态字典
+        workspace_dir: 工作目录路径
+
+    Returns:
+        Agent 实例 (ModularAgent 或 ReActAgent)
+    """
+    from agentscope.ones._modular_agent import ModularAgent, AgentPrompt
+    from agentscope.scripts.hive_toolkit import HiveToolkitManager
+
+    # 1. 初始化 LLM
+    llm = initialize_llm_for_task()
+
+    # 2. 获取节点的 requirement 信息
+    node_data = None
+    for node in task_graph_state.get('nodes', []):
+        if node['node_id'] == node_id:
+            node_data = node
+            break
+
+    if not node_data:
+        raise ValueError(f"Node {node_id} not found in task_graph_state")
+
+    # 3. 使用 HiveToolkitManager 创建 toolkit（包含 claude_code_edit 等工具）
+    toolkit_manager = HiveToolkitManager(llm=llm)
+    toolkit = toolkit_manager.build_toolkit()
+
+    # 4. 构建 Agent 的 system prompt
+    requirement_text = node_data.get('requirement', '')
+    system_prompt = f"""你是一个专业的软件开发 Agent，负责完成分配给你的任务。
+
+## 你的任务
+{requirement_text}
+
+## 工作方式
+1. 仔细分析任务需求
+2. 使用 claude_code_edit 工具在 workspace 中编写代码
+3. 确保代码质量和完整性
+4. 完成后返回执行摘要
+
+## 重要提示
+- 你的工作目录是 {workspace_dir}
+- 使用 claude_code_edit 工具时，prompt 参数应该是具体的实现指令
+- 保持代码简洁、可读、可维护
+"""
+
+    # 5. 创建 AgentPrompt
+    prompt = AgentPrompt(system_prompt=system_prompt)
+
+    # 6. 创建 ModularAgent
+    agent = ModularAgent(
+        name=agent_id,
+        llm=llm,
+        toolkit=toolkit,
+        prompt=prompt,
+        workspace_dir=workspace_dir,
+    )
+
+    logger.info(f"[create_agent_for_task] Created agent {agent_id} for node {node_id}")
+    return agent
+
+
+def get_node_requirement(task_graph_state: dict, node_id: str) -> str | None:
+    """从 TaskGraph 状态中获取节点的 requirement 文本.
+
+    Args:
+        task_graph_state: TaskGraph 状态字典
+        node_id: 节点 ID
+
+    Returns:
+        Requirement 文本，如果未找到返回 None
+    """
+    for node in task_graph_state.get('nodes', []):
+        if node['node_id'] == node_id:
+            return node.get('requirement')
+    return None

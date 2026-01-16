@@ -841,9 +841,19 @@ def agent_reasoning_task(
         set_ecs_context(task_arn, workspace_path)
 
         # Load or create Agent
-        from src.agentscope.ones.aa_agent import get_agent_from_registry
+        from execution.hivecore_runner import create_agent_for_task
 
-        agent = get_agent_from_registry(agent_id)
+        # Get task_graph_state from execution_round
+        task_graph_state = execution_round.task_graph_state
+        if not task_graph_state:
+            raise ValueError(f"No task_graph_state found for round {execution_round_id}")
+
+        agent = create_agent_for_task(
+            agent_id=agent_id,
+            node_id=node_id,
+            task_graph_state=task_graph_state,
+            workspace_dir=workspace_path,
+        )
 
         # Restore from checkpoint if resuming
         if checkpoint_id:
@@ -868,54 +878,55 @@ def agent_reasoning_task(
         else:
             checkpoint = None
 
-        # Execute reasoning step
-        msg_reasoning = async_to_sync(agent._reasoning)()
+        # Execute agent task using reply() method
+        # Note: ModularAgent.reply() implements a complete ReAct loop with tool calling
+        # This is a simplified version that doesn't suspend on tool calls
+        from agentscope.message import Msg
 
-        # Check for tool calls
-        tool_calls = list(msg_reasoning.get_content_blocks("tool_use"))
+        # Create initial message with the task requirement
+        requirement_text = task_graph_state.get('plan', {}).get('requirement_map', {})
+        node_requirement = None
+        for node in task_graph_state.get('nodes', []):
+            if node['node_id'] == node_id:
+                node_requirement = node.get('requirement', '')
+                break
 
-        if tool_calls:
-            # Suspend: save state and trigger tool execution
-            logger.info(
-                f"[agent_reasoning_task] Agent {agent_id} suspending with "
-                f"{len(tool_calls)} tool calls"
-            )
+        initial_msg = Msg(
+            name="user",
+            content=node_requirement or f"请执行你的任务: {agent_id}",
+            role="user",
+        )
 
-            new_checkpoint = ExecutionCheckpoint.objects.create(
-                tenant=execution_round.tenant,
-                execution_round=execution_round,
-                agent_id=agent_id,
-                node_id=node_id,
-                agent_state=agent.state_dict(),
-                pending_tool_calls=tool_calls,
-                current_iteration=getattr(agent, '_current_iteration', 0),
-                inner_round_number=execution_round.current_inner_round,
-            )
+        logger.info(f"[agent_reasoning_task] Agent {agent_id} executing task...")
 
-            # Trigger tool execution tasks
-            for tool_call in tool_calls:
-                execute_tool_task.delay(
-                    execution_round_id,
-                    str(new_checkpoint.id),
-                    tool_call,
-                )
+        # Execute the complete task
+        response_msg = async_to_sync(agent.reply)(initial_msg)
 
-            # Mark old checkpoint as completed if exists
-            if checkpoint:
-                checkpoint.mark_completed()
-
-            return {
-                'status': 'suspended',
-                'agent_id': agent_id,
-                'tool_calls_count': len(tool_calls),
-                'checkpoint_id': str(new_checkpoint.id),
-            }
-
-        # No tool calls: Agent completed
+        # Agent completed
         logger.info(f"[agent_reasoning_task] Agent {agent_id} completed")
 
         if checkpoint:
             checkpoint.mark_completed()
+
+        # Sync filetree after agent completion
+        try:
+            from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+            workspace = AWSRuntimeWorkspace(
+                execution_id=f"exec-{execution_round_id[:8]}",
+                tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else f"tenant-{execution_round.project_id}",
+                project_id=str(execution_round.project_id) if execution_round.project_id else None,
+                cluster_name=cluster,
+                region=region,
+            )
+            async_to_sync(workspace.attach)(task_arn)
+            async_to_sync(sync_filetree_incremental)(
+                execution_round,
+                workspace,
+                agent_name=agent_id,
+                tool_name='reply',
+            )
+        except Exception as sync_err:
+            logger.warning(f"[agent_reasoning_task] Filetree sync failed: {sync_err}")
 
         # Notify completion handler to trigger next agents or acceptance
         logger.info(f"[agent_reasoning_task] Triggering agent_completion_handler for node {node_id}")
@@ -925,11 +936,16 @@ def agent_reasoning_task(
             node_id,
         )
 
+        # Extract response text
+        response_text = ""
+        if response_msg:
+            response_text = response_msg.get_text_content() if hasattr(response_msg, 'get_text_content') else str(response_msg.content)
+
         return {
             'status': 'completed',
             'agent_id': agent_id,
             'node_id': node_id,
-            'result': str(msg_reasoning.content)[:500],
+            'result': response_text[:500] if response_text else 'No response',
         }
 
     except Exception as e:
