@@ -1515,6 +1515,7 @@ def execute_project_task_v2(self, execution_round_id: str):
         logger.info(f"[execute_project_task_v2] ECS started: {workspace.task_arn}")
 
         # Save ECS context
+        logger.info(f"[execute_project_task_v2] Saving ECS context...")
         execution_round.ecs_context = {
             'task_arn': workspace.task_arn,
             'cluster': 'hivecore-cluster',
@@ -1524,8 +1525,10 @@ def execute_project_task_v2(self, execution_round_id: str):
         }
         execution_round.execution_phase = 'ecs_started'
         execution_round.save(update_fields=['ecs_context', 'execution_phase', 'updated_at'])
+        logger.info(f"[execute_project_task_v2] ECS context saved")
 
         # Set global ECS context
+        logger.info(f"[execute_project_task_v2] Setting global ECS context...")
         set_ecs_context(
             task_arn=workspace.task_arn,
             cluster="hivecore-cluster",
@@ -1537,12 +1540,15 @@ def execute_project_task_v2(self, execution_round_id: str):
             execution_round_id=execution_round_id,
             tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
         )
+        logger.info(f"[execute_project_task_v2] Global context set")
 
         progress.update_phase('executing', '', 'Triggering round orchestrator')
         _publish_progress(execution_round, 'executing', 'Starting execution', 10)
 
         # Trigger round orchestrator
+        logger.info(f"[execute_project_task_v2] Triggering round_orchestrator_task...")
         round_orchestrator_task.delay(execution_round_id, round_number=1)
+        logger.info(f"[execute_project_task_v2] round_orchestrator_task triggered")
 
         return {
             'status': 'triggered',
