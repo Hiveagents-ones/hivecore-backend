@@ -652,6 +652,12 @@ async def _claude_code_edit_in_ecs(
                     if msg_type == "result":
                         final_result = msg
                         logger.info("[ClaudeCode] Found result message!")
+                    # Call on_progress callback for tool event publishing
+                    if on_progress:
+                        try:
+                            on_progress(msg)
+                        except Exception as e:
+                            logger.debug("[ClaudeCode] on_progress callback error: %s", e)
                 except json.JSONDecodeError:
                     pass
 
