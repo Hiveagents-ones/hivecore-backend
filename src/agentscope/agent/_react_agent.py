@@ -267,6 +267,10 @@ class ReActAgent(ReActAgentBase):
         self.register_state("name")
         self.register_state("_sys_prompt")
 
+        # Track current iteration for suspend-resume capability
+        self._current_iteration = 0
+        self.register_state("_current_iteration")
+
         self.register_instance_hook(
             "pre_print",
             "finish_function_pre_print_hook",
@@ -316,7 +320,8 @@ class ReActAgent(ReActAgentBase):
 
         # The reasoning-acting loop
         reply_msg = None
-        for _ in range(self.max_iters):
+        for i in range(self._current_iteration, self.max_iters):
+            self._current_iteration = i
             msg_reasoning = await self._reasoning()
 
             futures = [
