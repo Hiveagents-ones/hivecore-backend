@@ -118,6 +118,9 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"])
     def stats(self, request, pk=None):
         """Get statistics for a specific project."""
+        from django.db.models import Sum
+        from execution.models import ExecutionProgress
+
         project = self.get_object()
         tasks = list(project.tasks.all())
         total_progress = sum(task.progress for task in tasks)
@@ -125,8 +128,6 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         latest_round = None
 
         if not tasks:
-            from execution.models import ExecutionProgress
-
             latest_round = project.execution_rounds.order_by('-created_at').first()
             if latest_round:
                 try:
@@ -149,11 +150,19 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                 minutes = total_minutes % 60
                 run_time = f"{hours}h{minutes}mins"
 
+        # 从 ExecutionRound 聚合 token 和 cost 数据（累加所有轮次）
+        execution_stats = project.execution_rounds.aggregate(
+            total_tokens=Sum('total_tokens'),
+            total_cost=Sum('total_cost_usd'),
+        )
+        credits_usage = execution_stats.get('total_tokens') or project.credits_usage or 0
+        total_cost = execution_stats.get('total_cost') or project.total_cost or 0
+
         stats = {
             "member_count": project.team_members.count(),
             "run_time": run_time or "0h",
-            "credits_usage": project.credits_usage,
-            "total_cost": project.total_cost,
+            "credits_usage": credits_usage,
+            "total_cost": float(total_cost),
             "progress": total_progress,
             "progress_total": total_progress_max,
         }
