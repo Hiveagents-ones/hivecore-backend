@@ -722,6 +722,11 @@ class ModularAgent(AgentBase):
         tool_schemas = None
         if self.toolkit and hasattr(self.toolkit, "get_json_schemas"):
             tool_schemas = self.toolkit.get_json_schemas()
+            # Debug: log registered tool names
+            tool_names = [t.get("function", {}).get("name", "?") for t in (tool_schemas or [])]
+            logger.warning(
+                f"[{self.id}] TOOL_SCHEMAS: count={len(tool_schemas or [])}, names={tool_names}"
+            )
 
         # ReAct loop with tool calling
         max_iters = kwargs.get("max_iters", 10)
@@ -796,6 +801,15 @@ class ModularAgent(AgentBase):
                                 tool_call_blocks.append(block)
                             elif block.type == "text":
                                 text_content += getattr(block, "text", "")
+
+                    # Debug: log LLM response details
+                    logger.warning(
+                        f"[{self.id}] LLM_RESPONSE: iter={iterations_used}, "
+                        f"has_tool_calls={has_tool_calls}, "
+                        f"tool_call_count={len(tool_call_blocks)}, "
+                        f"text_len={len(text_content)}, "
+                        f"text_preview={text_content[:200] if text_content else 'N/A'}..."
+                    )
 
                     # Notify observer: agent thinking (if text content)
                     if observer and text_content:
