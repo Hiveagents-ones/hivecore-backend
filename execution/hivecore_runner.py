@@ -1744,6 +1744,14 @@ def create_agent_for_task(
         tools_filter={"claude_code_edit", "claude_code_chat"}
     )
 
+    # Debug: 确认 toolkit 中注册的工具
+    if hasattr(toolkit, "get_json_schemas"):
+        tool_schemas = toolkit.get_json_schemas()
+        tool_names = [t.get("function", {}).get("name", "?") for t in (tool_schemas or [])]
+        logger.info(f"[create_agent_for_task] Toolkit created with {len(tool_schemas or [])} tools: {tool_names}")
+    else:
+        logger.warning(f"[create_agent_for_task] Toolkit has no get_json_schemas method")
+
     # 4. 构建 Agent 的 system prompt
     requirement_text = node_data.get('requirement', '')
     system_prompt = f"""你是一个专业的软件开发 Agent，负责完成分配给你的任务。

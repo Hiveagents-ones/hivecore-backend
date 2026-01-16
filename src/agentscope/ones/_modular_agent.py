@@ -722,12 +722,13 @@ class ModularAgent(AgentBase):
         tool_schemas = None
         if self.toolkit and hasattr(self.toolkit, "get_json_schemas"):
             tool_schemas = self.toolkit.get_json_schemas()
-            # Log registered tool names via observability system
-            if observer:
-                tool_names = [t.get("function", {}).get("name", "?") for t in (tool_schemas or [])]
-                observer.ctx.logger.debug(
-                    f"[{self.id}] TOOL_SCHEMAS: count={len(tool_schemas or [])}, names={tool_names}"
-                )
+            # Log registered tool names (use INFO level to ensure visibility)
+            tool_names = [t.get("function", {}).get("name", "?") for t in (tool_schemas or [])]
+            logger.info(
+                f"[{self.id}] TOOL_SCHEMAS: count={len(tool_schemas or [])}, names={tool_names}"
+            )
+        else:
+            logger.warning(f"[{self.id}] NO_TOOLKIT: toolkit={self.toolkit}")
 
         # ReAct loop with tool calling
         max_iters = kwargs.get("max_iters", 10)
@@ -803,14 +804,13 @@ class ModularAgent(AgentBase):
                             elif block.type == "text":
                                 text_content += getattr(block, "text", "")
 
-                    # Log LLM response details via observability system
-                    if observer:
-                        observer.ctx.logger.debug(
-                            f"[{self.id}] LLM_RESPONSE: iter={iterations_used}, "
-                            f"has_tool_calls={has_tool_calls}, "
-                            f"tool_call_count={len(tool_call_blocks)}, "
-                            f"text_len={len(text_content)}"
-                        )
+                    # Log LLM response details (use INFO level to ensure visibility)
+                    logger.info(
+                        f"[{self.id}] LLM_RESPONSE: iter={iterations_used}, "
+                        f"has_tool_calls={has_tool_calls}, "
+                        f"tool_call_count={len(tool_call_blocks)}, "
+                        f"text_len={len(text_content)}"
+                    )
 
                     # Notify observer: agent thinking (if text content)
                     if observer and text_content:
