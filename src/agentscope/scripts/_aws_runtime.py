@@ -774,12 +774,31 @@ class AWSRuntimeWorkspace:
 
             raw_output = "".join(output_chunks)
             filtered_output = _filter_ecs_exec_output(raw_output)
-            return_code = proc.returncode or 0
+
+            # ECS Exec doesn't pass the exit code from the container command,
+            # so we check for common error patterns in the output
+            error_patterns = [
+                "command not found",
+                "No such file or directory",
+                "Permission denied",
+                "Error:",
+                "error:",
+                "FAILED",
+                "ModuleNotFoundError",
+                "ImportError",
+                "SyntaxError",
+                "NameError",
+                "TypeError",
+                "ValueError",
+                "FileNotFoundError",
+                "IndentationError",
+            ]
+            has_error = any(pattern in filtered_output for pattern in error_patterns)
 
             return {
-                "success": return_code == 0,
+                "success": not has_error,
                 "output": filtered_output,
-                "error": "" if return_code == 0 else f"Exit code: {return_code}",
+                "error": "Command output indicates error" if has_error else "",
             }
 
         except Exception as e:
