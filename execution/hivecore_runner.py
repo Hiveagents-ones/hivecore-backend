@@ -1735,9 +1735,14 @@ def create_agent_for_task(
     if not node_data:
         raise ValueError(f"Node {node_id} not found in task_graph_state")
 
-    # 3. 使用 HiveToolkitManager 创建 toolkit（包含 claude_code_edit 等工具）
+    # 3. 使用 HiveToolkitManager 创建 toolkit
+    # 重要: 只注册 claude_code_edit 和 claude_code_chat 工具
+    # 不注册 execute_shell_command/execute_python_code，因为这些在 Worker 本地执行
+    # 而不是在 ECS 容器内执行。claude_code_edit 会通过 set_ecs_context 在 ECS 内执行。
     toolkit_manager = HiveToolkitManager(llm=llm)
-    toolkit = toolkit_manager.build_toolkit()
+    toolkit = toolkit_manager.build_toolkit(
+        tools_filter={"claude_code_edit", "claude_code_chat"}
+    )
 
     # 4. 构建 Agent 的 system prompt
     requirement_text = node_data.get('requirement', '')
