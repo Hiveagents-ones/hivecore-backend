@@ -42,6 +42,8 @@ ExecutionEventType = Literal[
     'artifact_created',
     'log_message',
     'usage_recorded',
+    'tool_called',
+    'filetree_updated',  # Per-Tool-Call architecture: incremental filetree sync
 ]
 
 
@@ -504,3 +506,45 @@ def subscribe_execution(
             pass
     except Exception as e:
         logger.warning(f"Error in subscribe_execution: {e}")
+
+
+def publish_filetree_updated(
+    execution_round_id: str,
+    tenant_id: str,
+    *,
+    files_count: int = 0,
+    new_files: list[str] | None = None,
+    modified_files: list[str] | None = None,
+    agent_name: str = '',
+    tool_name: str = '',
+) -> bool:
+    """Publish filetree update event after tool execution.
+
+    Part of the Per-Tool-Call architecture: notifies frontend
+    to refresh filetree after each toolkit execution.
+
+    Args:
+        execution_round_id: The execution round UUID.
+        tenant_id: Tenant UUID string.
+        files_count: Total number of files in workspace.
+        new_files: List of newly created file paths.
+        modified_files: List of modified file paths.
+        agent_name: Agent that triggered the tool.
+        tool_name: Tool that was executed (e.g., 'claude_code_edit').
+
+    Returns:
+        bool: True if published successfully.
+    """
+    return publish_event(
+        tenant_id=tenant_id,
+        event_type='filetree_updated',
+        data={
+            'execution_round_id': execution_round_id,
+            'files_count': files_count,
+            'new_files': new_files or [],
+            'modified_files': modified_files or [],
+            'agent_name': agent_name,
+            'tool_name': tool_name,
+        },
+        execution_round_id=execution_round_id,
+    )

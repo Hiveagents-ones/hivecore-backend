@@ -581,3 +581,428 @@ def cleanup_stale_ecs_tasks(
     except Exception as e:
         logger.error(f"ECS cleanup failed: {e}")
         return {'status': 'error', 'error': str(e)}
+
+
+# ============================================================================
+# Per-Tool-Call Architecture: New Celery Tasks
+# ============================================================================
+# These tasks implement the suspend-resume mechanism for Worker efficiency.
+# Key design:
+#   - Worker is released BEFORE slow ClaudeCode tool execution
+#   - Worker is reclaimed AFTER tool completion via callback
+#   - ECS container stays running for the entire project execution
+# ============================================================================
+
+
+async def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', tool_name: str = ''):
+    """Incrementally sync filetree after each toolkit execution.
+
+    Args:
+        execution_round: ExecutionRound instance
+        workspace: AWSRuntimeWorkspace instance
+        agent_name: Name of the agent that triggered this sync
+        tool_name: Name of the tool that was executed
+    """
+    from django.utils import timezone
+    from execution.models import ExecutionArtifact
+    from observability.pubsub import publish_filetree_updated
+
+    tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
+
+    try:
+        # List files in workspace (with limit to avoid overwhelming)
+        files = await workspace.list_files_async(max_files=100)
+
+        # Get existing artifacts for comparison
+        existing_paths = set(
+            ExecutionArtifact.objects.filter(execution_round=execution_round)
+            .values_list('file_path', flat=True)
+        )
+
+        # Find new/modified files
+        new_files = [f for f in files if f not in existing_paths]
+
+        # Read and save new files (limit batch size)
+        if new_files:
+            contents = await workspace.read_files_async(new_files[:20], max_size=50000)
+            for path, content in contents.items():
+                import os
+                ExecutionArtifact.objects.update_or_create(
+                    execution_round=execution_round,
+                    file_path=path,
+                    defaults={
+                        'tenant': execution_round.tenant,
+                        'artifact_type': 'code',
+                        'file_name': os.path.basename(path),
+                        'content': content[:100000] if content else '',  # Limit size
+                        'size_bytes': len(content) if content else 0,
+                        'updated_at': timezone.now(),
+                    }
+                )
+
+        # Publish SSE event to notify frontend
+        if tenant_id:
+            publish_filetree_updated(
+                execution_round_id=str(execution_round.id),
+                tenant_id=tenant_id,
+                files_count=len(files),
+                new_files=new_files[:20],  # Limit list size
+                agent_name=agent_name,
+                tool_name=tool_name,
+            )
+
+        logger.info(
+            f"[sync_filetree] Synced {len(new_files)} new files for round {execution_round.id}"
+        )
+
+    except Exception as e:
+        logger.warning(f"[sync_filetree] Failed to sync filetree: {e}")
+
+
+@shared_task(bind=True, max_retries=1, time_limit=600, soft_time_limit=580)
+def execute_tool_task(
+    self,
+    execution_round_id: str,
+    checkpoint_id: str,
+    tool_call: dict,
+):
+    """Execute a single tool call (e.g., claude_code_edit).
+
+    This is the longest-running task (~30s to 8min for ClaudeCode).
+    After completion, it syncs filetree and triggers Agent resume if all tools done.
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound
+        checkpoint_id: UUID of the ExecutionCheckpoint
+        tool_call: Tool call dict with {id, name, input}
+    """
+    import asyncio
+    from asgiref.sync import async_to_sync
+    from execution.models import ExecutionRound, ExecutionCheckpoint
+
+    logger.info(
+        f"[execute_tool_task] Starting tool {tool_call.get('name')} "
+        f"for checkpoint {checkpoint_id}"
+    )
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant'
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"ExecutionRound {execution_round_id} not found")
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    try:
+        checkpoint = ExecutionCheckpoint.objects.get(id=checkpoint_id)
+    except ExecutionCheckpoint.DoesNotExist:
+        logger.error(f"ExecutionCheckpoint {checkpoint_id} not found")
+        return {'status': 'error', 'error': 'ExecutionCheckpoint not found'}
+
+    # Check if ECS context is available
+    if not execution_round.ecs_context:
+        logger.error(f"No ECS context for round {execution_round_id}")
+        return {'status': 'error', 'error': 'No ECS context'}
+
+    try:
+        # Import and attach to ECS workspace
+        from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+
+        task_arn = execution_round.ecs_context.get('task_arn')
+        workspace_path = execution_round.ecs_context.get('workspace', '/workspace')
+
+        workspace = AWSRuntimeWorkspace.attach(task_arn)
+
+        # Set ECS context for toolkit
+        from src.agentscope.scripts._claude_code import set_ecs_context
+        set_ecs_context(task_arn, workspace_path)
+
+        # Execute the tool
+        from src.agentscope.ones.toolkits._hive_toolkit import get_hive_toolkit
+        toolkit = get_hive_toolkit()
+
+        # Run tool execution
+        result = async_to_sync(toolkit.call_tool_function)(tool_call)
+
+        # Sync filetree after tool execution
+        async_to_sync(sync_filetree_incremental)(
+            execution_round,
+            workspace,
+            agent_name=checkpoint.agent_id,
+            tool_name=tool_call.get('name', 'unknown'),
+        )
+
+        # Update checkpoint with tool result
+        checkpoint.add_tool_result(tool_call['id'], result)
+
+        # Check if all tools are completed
+        if checkpoint.all_tools_completed():
+            logger.info(
+                f"[execute_tool_task] All tools completed for checkpoint {checkpoint_id}, "
+                f"triggering Agent resume"
+            )
+            # Trigger Agent resume
+            agent_reasoning_task.delay(
+                execution_round_id,
+                checkpoint.agent_id,
+                checkpoint.node_id,
+                checkpoint_id,
+            )
+
+        return {
+            'status': 'completed',
+            'tool_call_id': tool_call['id'],
+            'result_preview': str(result)[:200],
+        }
+
+    except Exception as e:
+        error_msg = f"{type(e).__name__}: {str(e)}"
+        logger.error(f"[execute_tool_task] Failed: {error_msg}")
+
+        # Mark checkpoint as failed and trigger error handling
+        checkpoint.tool_results[tool_call['id']] = {'error': error_msg}
+        checkpoint.save()
+
+        return {'status': 'error', 'error': error_msg}
+
+
+@shared_task(bind=True, max_retries=1, time_limit=180, soft_time_limit=170)
+def agent_reasoning_task(
+    self,
+    execution_round_id: str,
+    agent_id: str,
+    node_id: str,
+    checkpoint_id: str | None = None,
+):
+    """Execute Agent reasoning step (~10s LLM call).
+
+    When encountering tool calls, suspends execution and triggers execute_tool_task.
+    When no tool calls, completes the Agent and notifies orchestrator.
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound
+        agent_id: Agent identifier
+        node_id: Node ID in TaskGraph
+        checkpoint_id: Optional checkpoint ID for resume
+    """
+    import asyncio
+    from asgiref.sync import async_to_sync
+    from execution.models import ExecutionRound, ExecutionCheckpoint
+
+    logger.info(
+        f"[agent_reasoning_task] Agent {agent_id} "
+        f"{'resuming' if checkpoint_id else 'starting'}"
+    )
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant'
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"ExecutionRound {execution_round_id} not found")
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    # Check if ECS context is available
+    if not execution_round.ecs_context:
+        logger.error(f"No ECS context for round {execution_round_id}")
+        return {'status': 'error', 'error': 'No ECS context'}
+
+    try:
+        # Import and attach to ECS workspace
+        from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+
+        task_arn = execution_round.ecs_context.get('task_arn')
+        workspace_path = execution_round.ecs_context.get('workspace', '/workspace')
+
+        workspace = AWSRuntimeWorkspace.attach(task_arn)
+
+        # Set ECS context
+        from src.agentscope.scripts._claude_code import set_ecs_context
+        set_ecs_context(task_arn, workspace_path)
+
+        # Load or create Agent
+        from src.agentscope.ones.aa_agent import get_agent_from_registry
+
+        agent = get_agent_from_registry(agent_id)
+
+        # Restore from checkpoint if resuming
+        if checkpoint_id:
+            checkpoint = ExecutionCheckpoint.objects.get(id=checkpoint_id)
+            checkpoint.mark_resuming()
+
+            # Restore Agent state
+            agent.load_state_dict(checkpoint.agent_state)
+
+            # Inject tool results into memory
+            for tool_call_id, result in checkpoint.tool_results.items():
+                from agentscope.message import Msg
+                tool_result_msg = Msg(
+                    "system",
+                    [{
+                        "type": "tool_result",
+                        "tool_use_id": tool_call_id,
+                        "content": str(result),
+                    }]
+                )
+                async_to_sync(agent.memory.add)(tool_result_msg)
+        else:
+            checkpoint = None
+
+        # Execute reasoning step
+        msg_reasoning = async_to_sync(agent._reasoning)()
+
+        # Check for tool calls
+        tool_calls = list(msg_reasoning.get_content_blocks("tool_use"))
+
+        if tool_calls:
+            # Suspend: save state and trigger tool execution
+            logger.info(
+                f"[agent_reasoning_task] Agent {agent_id} suspending with "
+                f"{len(tool_calls)} tool calls"
+            )
+
+            new_checkpoint = ExecutionCheckpoint.objects.create(
+                tenant=execution_round.tenant,
+                execution_round=execution_round,
+                agent_id=agent_id,
+                node_id=node_id,
+                agent_state=agent.state_dict(),
+                pending_tool_calls=tool_calls,
+                current_iteration=getattr(agent, '_current_iteration', 0),
+                inner_round_number=execution_round.current_inner_round,
+            )
+
+            # Trigger tool execution tasks
+            for tool_call in tool_calls:
+                execute_tool_task.delay(
+                    execution_round_id,
+                    str(new_checkpoint.id),
+                    tool_call,
+                )
+
+            # Mark old checkpoint as completed if exists
+            if checkpoint:
+                checkpoint.mark_completed()
+
+            return {
+                'status': 'suspended',
+                'agent_id': agent_id,
+                'tool_calls_count': len(tool_calls),
+                'checkpoint_id': str(new_checkpoint.id),
+            }
+
+        # No tool calls: Agent completed
+        logger.info(f"[agent_reasoning_task] Agent {agent_id} completed")
+
+        if checkpoint:
+            checkpoint.mark_completed()
+
+        # Notify orchestrator about Agent completion
+        # (Implementation depends on round orchestration strategy)
+        # For now, just return completion status
+        return {
+            'status': 'completed',
+            'agent_id': agent_id,
+            'result': str(msg_reasoning.content)[:500],
+        }
+
+    except Exception as e:
+        error_msg = f"{type(e).__name__}: {str(e)}"
+        logger.error(f"[agent_reasoning_task] Failed: {error_msg}")
+        return {'status': 'error', 'error': error_msg}
+
+
+@shared_task(bind=True, max_retries=0, time_limit=300, soft_time_limit=290)
+def finalize_execution_task(
+    self,
+    execution_round_id: str,
+    failed: bool = False,
+    error_message: str = '',
+):
+    """Finalize project execution (all rounds, all Agents completed).
+
+    - Final filetree sync to artifacts
+    - Stop ECS container (only released after project completion)
+    - Update ExecutionRound final status
+    - Cleanup checkpoints
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound
+        failed: Whether execution failed
+        error_message: Error message if failed
+    """
+    import asyncio
+    from asgiref.sync import async_to_sync
+    from execution.models import ExecutionRound, ExecutionCheckpoint
+
+    logger.info(f"[finalize_execution_task] Finalizing round {execution_round_id}")
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant'
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"ExecutionRound {execution_round_id} not found")
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    try:
+        # Final filetree sync
+        if execution_round.ecs_context:
+            from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+
+            task_arn = execution_round.ecs_context.get('task_arn')
+            workspace = AWSRuntimeWorkspace.attach(task_arn)
+
+            # Comprehensive file sync
+            async_to_sync(sync_filetree_incremental)(
+                execution_round,
+                workspace,
+                agent_name='finalize',
+                tool_name='final_sync',
+            )
+
+            # Stop ECS container
+            logger.info(f"[finalize_execution_task] Stopping ECS container {task_arn}")
+            async_to_sync(workspace.stop)()
+
+        # Update execution status
+        if failed:
+            execution_round.fail(error_message)
+            final_status = 'failed'
+        else:
+            execution_round.complete(summary='Execution completed via Per-Tool-Call architecture')
+            final_status = 'completed'
+
+        # Clear ECS context
+        execution_round.ecs_context = None
+        execution_round.execution_phase = 'completed'
+        execution_round.save(update_fields=['ecs_context', 'execution_phase', 'updated_at'])
+
+        # Cleanup checkpoints
+        deleted_count = ExecutionCheckpoint.objects.filter(
+            execution_round=execution_round
+        ).delete()[0]
+        logger.info(f"[finalize_execution_task] Cleaned up {deleted_count} checkpoints")
+
+        # Publish completion event
+        _publish_status_change(
+            execution_round,
+            final_status,
+            'Execution finalized',
+            extra_data={'cleanup_checkpoints': deleted_count},
+        )
+
+        return {
+            'status': final_status,
+            'execution_round_id': execution_round_id,
+            'checkpoints_cleaned': deleted_count,
+        }
+
+    except Exception as e:
+        error_msg = f"{type(e).__name__}: {str(e)}"
+        logger.error(f"[finalize_execution_task] Failed: {error_msg}")
+
+        # Mark as failed if finalization itself fails
+        execution_round.fail(f"Finalization failed: {error_msg}")
+
+        return {'status': 'error', 'error': error_msg}

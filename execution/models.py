@@ -60,6 +60,18 @@ class ExecutionRound(TenantModelMixin):
     current_inner_round = models.IntegerField(default=0, help_text='Current inner round number for task sharding')
     total_inner_rounds = models.IntegerField(default=0, help_text='Total completed inner rounds')
 
+    # ============ Per-Tool-Call 架构新增字段 ============
+    # ECS 容器上下文（整个项目执行期间保持运行）
+    ecs_context = models.JSONField(
+        null=True, blank=True,
+        help_text='ECS container context: {"task_arn": "...", "workspace": "/workspace"}'
+    )
+    # 执行阶段（用于任务协调）
+    execution_phase = models.CharField(
+        max_length=30, default='pending',
+        help_text='Current execution phase: pending, ecs_starting, agents_running, finalizing'
+    )
+
     # Spec 缓存（避免重复解析）
     parsed_spec = models.JSONField(null=True, blank=True, help_text='Parsed requirement specification')
     acceptance_map = models.JSONField(null=True, blank=True, help_text='Acceptance criteria map')
@@ -557,3 +569,84 @@ class ExecutionProgress(models.Model):
         self.current_requirement_id = requirement_id
         self.current_inner_round = inner_round
         self.save(update_fields=['current_requirement_id', 'current_inner_round', 'updated_at'])
+
+
+class ExecutionCheckpoint(TenantModelMixin):
+    """Agent execution checkpoint for suspend-resume capability.
+
+    Stores Agent state snapshots when suspending execution before a tool call,
+    enabling the Worker to be released and later resumed with tool results.
+
+    Part of the Per-Tool-Call task sharding architecture.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    execution_round = models.ForeignKey(
+        ExecutionRound,
+        on_delete=models.CASCADE,
+        related_name='checkpoints',
+    )
+
+    # Agent identification
+    agent_id = models.CharField(max_length=100, help_text='Agent identifier in registry')
+    node_id = models.CharField(max_length=50, help_text='Node ID in TaskGraph')
+
+    # Agent state snapshot (from agent.state_dict())
+    agent_state = models.JSONField(help_text='Serialized Agent state')
+
+    # Tool call information
+    pending_tool_calls = models.JSONField(
+        default=list,
+        help_text='List of pending ToolUseBlock dicts'
+    )
+    tool_results = models.JSONField(
+        default=dict,
+        help_text='Map of tool_call_id -> result'
+    )
+
+    # Loop state tracking
+    current_iteration = models.IntegerField(default=0, help_text='Current ReAct iteration')
+
+    # Round coordination
+    inner_round_number = models.IntegerField(default=1, help_text='Inner round within project execution')
+
+    # Status
+    STATUS_CHOICES = [
+        ('suspended', 'Suspended'),  # Waiting for tool results
+        ('resuming', 'Resuming'),    # Being resumed
+        ('completed', 'Completed'),  # Agent finished
+    ]
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='suspended')
+
+    # Timestamps
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['execution_round', 'agent_id']),
+            models.Index(fields=['execution_round', 'status']),
+        ]
+
+    def __str__(self):
+        return f"Checkpoint {self.agent_id} @ iter {self.current_iteration} ({self.status})"
+
+    def add_tool_result(self, tool_call_id: str, result: dict):
+        """Add a tool result to the checkpoint."""
+        self.tool_results[tool_call_id] = result
+        self.save(update_fields=['tool_results', 'updated_at'])
+
+    def all_tools_completed(self) -> bool:
+        """Check if all pending tool calls have results."""
+        return len(self.tool_results) >= len(self.pending_tool_calls)
+
+    def mark_resuming(self):
+        """Mark checkpoint as being resumed."""
+        self.status = 'resuming'
+        self.save(update_fields=['status', 'updated_at'])
+
+    def mark_completed(self):
+        """Mark checkpoint as completed (Agent finished)."""
+        self.status = 'completed'
+        self.save(update_fields=['status', 'updated_at'])
