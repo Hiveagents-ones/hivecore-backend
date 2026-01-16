@@ -1369,3 +1369,304 @@ async def run_hivecore_for_api(
     runner.set_progress_callback(update_progress)
 
     return await runner.run()
+
+
+# ============ Per-Tool-Call 架构辅助函数 ============
+# 以下函数用于在 Celery tasks 中独立调用 HiveCore 组件，
+# 实现细粒度的任务拆分和调度。
+
+
+def initialize_llm_for_task() -> Any:
+    """初始化 LLM 模型（独立于 HiveCoreRunner）。
+
+    Returns:
+        LLM 模型实例
+
+    来源: agentscope/scripts/_llm_utils.py:initialize_llm
+    """
+    from agentscope.scripts._llm_utils import initialize_llm
+
+    llm, provider = initialize_llm("auto")
+    logger.info(f"[initialize_llm_for_task] LLM initialized: {provider}")
+    return llm
+
+
+async def initialize_hivecore_components_for_task(
+    project: Project,
+    execution_round: ExecutionRound,
+    llm: Any,
+    workspace_dir: str = "/workspace",
+) -> dict:
+    """初始化 HiveCore 核心组件（用于 Per-Tool-Call 任务）。
+
+    这是一个轻量级的初始化函数，只初始化规划和 Agent 调度所需的组件，
+    不启动 ECS 容器或配置 WebhookExporter。
+
+    Args:
+        project: Django Project 实例
+        execution_round: ExecutionRound 实例
+        llm: LLM 模型实例
+        workspace_dir: 工作目录路径
+
+    Returns:
+        包含核心组件的字典:
+        - orchestrator: AssistantOrchestrator
+        - task_graph_builder: TaskGraphBuilder
+        - system_registry: SystemRegistry
+        - project_pool: ProjectPool
+        - memory_pool: MemoryPool
+    """
+    from agentscope.ones import (
+        SystemRegistry,
+        ProjectPool,
+        MemoryPool,
+        ResourceLibrary,
+        AssistantOrchestrator,
+        TaskGraphBuilder,
+    )
+    from agentscope.ones import spawn_modular_agent
+    from functools import partial
+
+    # 启用 AgentScope tracing
+    try:
+        from agentscope import _config
+        _config.trace_enabled = True
+        _config.current_project_id = str(project.id)
+    except Exception as e:
+        logger.warning(f"[initialize_hivecore_components_for_task] Failed to enable tracing: {e}")
+
+    # 初始化 Agent 注册表
+    from execution.services.agent_registry import AgentRegistryService
+    init_result = AgentRegistryService.initialize_registry()
+    registry_path = AgentRegistryService.get_registry_for_orchestrator()
+    logger.info(
+        f"[initialize_hivecore_components_for_task] Registry initialized: "
+        f"agents={init_result['builtin_agents_registered']}"
+    )
+
+    # 初始化核心组件
+    system_registry = SystemRegistry()
+    project_pool = ProjectPool()
+    memory_pool = MemoryPool()
+    resource_library = ResourceLibrary()
+
+    # AssistantOrchestrator
+    spawn_factory_with_llm = partial(
+        spawn_modular_agent,
+        llm=llm,
+        with_file_tools=True,
+        workspace_dir=workspace_dir,
+    )
+    orchestrator = AssistantOrchestrator(
+        system_registry=system_registry,
+        spawn_factory=spawn_factory_with_llm,
+        enable_multi_agent=True,
+        model_config_name=getattr(settings, 'HIVECORE_MODEL_CONFIG', None),
+    )
+    loaded_count = orchestrator.load_from_registry(registry_path=registry_path)
+    orchestrator.workspace_dir = workspace_dir
+    logger.info(f"[initialize_hivecore_components_for_task] Loaded {loaded_count} agents")
+
+    # TaskGraphBuilder
+    task_graph_builder = TaskGraphBuilder(
+        fallback_agent_id="developer",
+        use_type_routing=True,
+    )
+
+    return {
+        'orchestrator': orchestrator,
+        'task_graph_builder': task_graph_builder,
+        'system_registry': system_registry,
+        'project_pool': project_pool,
+        'memory_pool': memory_pool,
+        'resource_library': resource_library,
+    }
+
+
+def build_task_graph_from_requirement(
+    orchestrator: Any,
+    task_graph_builder: Any,
+    project: Project,
+    requirement: str,
+) -> dict:
+    """根据需求构建 TaskGraph。
+
+    Args:
+        orchestrator: AssistantOrchestrator 实例
+        task_graph_builder: TaskGraphBuilder 实例
+        project: Django Project 实例
+        requirement: 需求文本
+
+    Returns:
+        TaskGraph 状态字典，可序列化存储到数据库:
+        {
+            'nodes': [...],
+            'topological_order': [...],
+            'completed_nodes': [],
+            'node_dependencies': {...},
+        }
+    """
+    # 构建 Intent 和 Acceptance
+    intent = IntentRequestAdapter.from_requirement(
+        requirement=requirement,
+        project=project,
+        user_id=f"project-{project.id}",
+    )
+    acceptance = AcceptanceCriteriaAdapter.build_from_project(project)
+
+    # 规划策略
+    plan = orchestrator.plan_strategy(intent, acceptance)
+    logger.info(
+        f"[build_task_graph_from_requirement] Plan: "
+        f"rankings={len(plan.rankings)}, team_selections={len(plan.team_selections)}"
+    )
+
+    # 构建 TaskGraph
+    graph = task_graph_builder.build(
+        requirements=plan.requirement_map,
+        rankings=plan.rankings,
+        edges=None,
+        team_selections=plan.team_selections,
+    )
+
+    # 序列化为可存储的状态
+    nodes_data = []
+    node_dependencies = {}
+    for node in graph.nodes():
+        node_data = {
+            'node_id': node.node_id,
+            'agent_id': node.agent_id,
+            'task': node.task,
+            'status': node.status.value if hasattr(node.status, 'value') else str(node.status),
+        }
+        nodes_data.append(node_data)
+        # 收集依赖关系
+        predecessors = list(graph.predecessors(node.node_id)) if hasattr(graph, 'predecessors') else []
+        node_dependencies[node.node_id] = predecessors
+
+    topological_order = list(graph.nodes())  # 已按拓扑排序
+
+    return {
+        'nodes': nodes_data,
+        'topological_order': [n.node_id for n in topological_order],
+        'completed_nodes': [],
+        'node_dependencies': node_dependencies,
+        'plan': {
+            'requirement_map': plan.requirement_map,
+            'rankings': plan.rankings,
+            'team_selections': plan.team_selections,
+        }
+    }
+
+
+def get_ready_nodes_from_state(task_graph_state: dict) -> list[str]:
+    """从 TaskGraph 状态中获取可以启动的节点。
+
+    一个节点可以启动当且仅当：
+    1. 它尚未完成
+    2. 它的所有依赖节点都已完成
+
+    Args:
+        task_graph_state: TaskGraph 状态字典
+
+    Returns:
+        可以启动的节点 ID 列表
+    """
+    completed = set(task_graph_state.get('completed_nodes', []))
+    dependencies = task_graph_state.get('node_dependencies', {})
+    all_nodes = [n['node_id'] for n in task_graph_state.get('nodes', [])]
+
+    ready_nodes = []
+    for node_id in all_nodes:
+        if node_id in completed:
+            continue
+        deps = dependencies.get(node_id, [])
+        if all(dep in completed for dep in deps):
+            ready_nodes.append(node_id)
+
+    return ready_nodes
+
+
+def get_node_agent_id(task_graph_state: dict, node_id: str) -> str | None:
+    """从 TaskGraph 状态中获取节点对应的 Agent ID。
+
+    Args:
+        task_graph_state: TaskGraph 状态字典
+        node_id: 节点 ID
+
+    Returns:
+        Agent ID，如果未找到返回 None
+    """
+    for node in task_graph_state.get('nodes', []):
+        if node['node_id'] == node_id:
+            return node['agent_id']
+    return None
+
+
+def all_nodes_completed(task_graph_state: dict) -> bool:
+    """检查是否所有节点都已完成。
+
+    Args:
+        task_graph_state: TaskGraph 状态字典
+
+    Returns:
+        如果所有节点都已完成返回 True
+    """
+    completed = set(task_graph_state.get('completed_nodes', []))
+    all_nodes = set(n['node_id'] for n in task_graph_state.get('nodes', []))
+    return completed == all_nodes
+
+
+async def run_acceptance_validation(
+    project: Project,
+    execution_round: ExecutionRound,
+    llm: Any,
+    runtime_workspace: Any = None,
+) -> dict:
+    """运行验收 Agent 进行验收验证。
+
+    Args:
+        project: Django Project 实例
+        execution_round: ExecutionRound 实例
+        llm: LLM 模型实例
+        runtime_workspace: 可选的 ECS runtime workspace
+
+    Returns:
+        验收结果字典:
+        {
+            'passed': bool,
+            'score': float,
+            'summary': str,
+            'checks': [...],
+        }
+    """
+    try:
+        acceptance_agent = AcceptanceAgentAdapter.initialize_agent(
+            model=llm,
+            project_id=str(project.id),
+            runtime_workspace=runtime_workspace,
+            playwright_mcp=None,  # 简化版本，不使用 Playwright
+        )
+
+        acceptance_criteria = AcceptanceCriteriaAdapter.build_from_project(project)
+
+        # 运行验收
+        result = await acceptance_agent.validate(
+            criteria=acceptance_criteria,
+            workspace_dir="/workspace",
+        )
+
+        return {
+            'passed': result.passed if hasattr(result, 'passed') else result.status == 'accepted',
+            'score': getattr(result, 'score', 0.0),
+            'summary': getattr(result, 'summary', ''),
+            'checks': getattr(result, 'checks', []),
+        }
+    except Exception as e:
+        logger.error(f"[run_acceptance_validation] Failed: {e}")
+        return {
+            'passed': False,
+            'score': 0.0,
+            'summary': f"Acceptance validation failed: {e}",
+            'checks': [],
+        }

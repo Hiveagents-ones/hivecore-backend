@@ -897,18 +897,253 @@ def agent_reasoning_task(
         if checkpoint:
             checkpoint.mark_completed()
 
-        # Notify orchestrator about Agent completion
-        # (Implementation depends on round orchestration strategy)
-        # For now, just return completion status
+        # Notify completion handler to trigger next agents or acceptance
+        logger.info(f"[agent_reasoning_task] Triggering agent_completion_handler for node {node_id}")
+        agent_completion_handler.delay(
+            execution_round_id,
+            agent_id,
+            node_id,
+        )
+
         return {
             'status': 'completed',
             'agent_id': agent_id,
+            'node_id': node_id,
             'result': str(msg_reasoning.content)[:500],
         }
 
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}"
         logger.error(f"[agent_reasoning_task] Failed: {error_msg}")
+        return {'status': 'error', 'error': error_msg}
+
+
+@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55)
+def agent_completion_handler(
+    self,
+    execution_round_id: str,
+    agent_id: str,
+    node_id: str,
+):
+    """Handle Agent completion and trigger next steps.
+
+    Called when an Agent completes (no more tool calls).
+    Checks if there are dependent agents to trigger, or if all agents are done.
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound
+        agent_id: Agent identifier
+        node_id: Node ID in TaskGraph
+    """
+    from execution.models import ExecutionRound
+    from execution.hivecore_runner import (
+        get_ready_nodes_from_state,
+        get_node_agent_id,
+        all_nodes_completed,
+    )
+
+    logger.info(
+        f"[agent_completion_handler] Agent {agent_id} (node {node_id}) completed"
+    )
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant'
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"ExecutionRound {execution_round_id} not found")
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    # Get current task graph state
+    task_graph_state = execution_round.task_graph_state
+    if not task_graph_state:
+        logger.error(f"[agent_completion_handler] No task_graph_state for {execution_round_id}")
+        return {'status': 'error', 'error': 'No task_graph_state'}
+
+    # Mark current node as completed
+    completed_nodes = task_graph_state.get('completed_nodes', [])
+    if node_id not in completed_nodes:
+        completed_nodes.append(node_id)
+        task_graph_state['completed_nodes'] = completed_nodes
+        execution_round.task_graph_state = task_graph_state
+        execution_round.save(update_fields=['task_graph_state', 'updated_at'])
+
+    logger.info(
+        f"[agent_completion_handler] Completed nodes: {len(completed_nodes)}/{len(task_graph_state['nodes'])}"
+    )
+
+    # Check if all agents are done
+    if all_nodes_completed(task_graph_state):
+        logger.info("[agent_completion_handler] All agents completed, triggering acceptance")
+        acceptance_task.delay(execution_round_id)
+        return {
+            'status': 'all_completed',
+            'completed_count': len(completed_nodes),
+        }
+
+    # Find newly ready nodes (dependencies satisfied)
+    ready_nodes = get_ready_nodes_from_state(task_graph_state)
+    # Filter out already completed nodes
+    new_ready_nodes = [n for n in ready_nodes if n not in completed_nodes]
+
+    triggered_count = 0
+    for next_node_id in new_ready_nodes:
+        next_agent_id = get_node_agent_id(task_graph_state, next_node_id)
+        if next_agent_id:
+            logger.info(
+                f"[agent_completion_handler] Triggering next agent: "
+                f"node={next_node_id}, agent={next_agent_id}"
+            )
+            agent_reasoning_task.delay(
+                execution_round_id,
+                next_agent_id,
+                next_node_id,
+            )
+            triggered_count += 1
+
+    return {
+        'status': 'triggered_next',
+        'completed_count': len(completed_nodes),
+        'triggered_count': triggered_count,
+    }
+
+
+@shared_task(bind=True, max_retries=0, time_limit=180, soft_time_limit=170)
+def acceptance_task(
+    self,
+    execution_round_id: str,
+):
+    """Run acceptance validation after all Agents complete.
+
+    This task:
+    1. Runs the AcceptanceAgent to validate deliverables
+    2. Decides whether to finalize or continue to next round
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound
+    """
+    from asgiref.sync import async_to_sync
+    from execution.models import ExecutionRound
+    from execution.hivecore_runner import (
+        initialize_llm_for_task,
+        run_acceptance_validation,
+    )
+
+    logger.info(f"[acceptance_task] Running acceptance for {execution_round_id}")
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant'
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"ExecutionRound {execution_round_id} not found")
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    # Update phase
+    execution_round.execution_phase = 'acceptance'
+    execution_round.save(update_fields=['execution_phase', 'updated_at'])
+
+    try:
+        # Get execution options
+        options = execution_round.options or {}
+        max_rounds = options.get('max_rounds', 3)
+        current_round = execution_round.task_graph_state.get('current_round', 1) if execution_round.task_graph_state else 1
+
+        # Set up ECS context
+        ecs_context = execution_round.ecs_context
+        runtime_workspace = None
+        if ecs_context:
+            from src.agentscope.scripts._claude_code import set_ecs_context
+            from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+
+            set_ecs_context(
+                task_arn=ecs_context.get('task_arn'),
+                cluster=ecs_context.get('cluster', 'hivecore-cluster'),
+                region=ecs_context.get('region', 'ap-northeast-1'),
+                container_name=ecs_context.get('container_name', 'sandbox'),
+                workspace=ecs_context.get('workspace', '/workspace'),
+            )
+
+            # Create runtime workspace for acceptance validation
+            try:
+                runtime_workspace = AWSRuntimeWorkspace(
+                    execution_id=f"acceptance-{str(execution_round.id)[:8]}",
+                    tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else '',
+                    project_id=str(execution_round.project_id),
+                    cluster_name=ecs_context.get('cluster', 'hivecore-cluster'),
+                    task_definition="hivecore-sandbox",
+                    region=ecs_context.get('region', 'ap-northeast-1'),
+                )
+                async_to_sync(runtime_workspace.attach)(ecs_context.get('task_arn'))
+            except Exception as ws_error:
+                logger.warning(f"[acceptance_task] Failed to attach workspace: {ws_error}")
+                runtime_workspace = None
+
+        # Initialize LLM and run acceptance
+        llm = initialize_llm_for_task()
+        acceptance_result = async_to_sync(run_acceptance_validation)(
+            project=execution_round.project,
+            execution_round=execution_round,
+            llm=llm,
+            runtime_workspace=runtime_workspace,
+        )
+
+        logger.info(
+            f"[acceptance_task] Result: passed={acceptance_result['passed']}, "
+            f"score={acceptance_result['score']}"
+        )
+
+        # Update acceptance result
+        execution_round.acceptance_map = acceptance_result
+        execution_round.save(update_fields=['acceptance_map', 'updated_at'])
+
+        # Decide next action
+        if acceptance_result['passed'] or current_round >= max_rounds:
+            # Execution complete - trigger finalization
+            logger.info(
+                f"[acceptance_task] Finalizing: passed={acceptance_result['passed']}, "
+                f"round={current_round}/{max_rounds}"
+            )
+            finalize_execution_task.delay(
+                execution_round_id,
+                failed=not acceptance_result['passed'],
+                error_message='' if acceptance_result['passed'] else acceptance_result.get('summary', 'Acceptance failed'),
+            )
+            return {
+                'status': 'accepted' if acceptance_result['passed'] else 'max_rounds_reached',
+                'score': acceptance_result['score'],
+                'round': current_round,
+            }
+        else:
+            # Continue to next round
+            logger.info(
+                f"[acceptance_task] Round {current_round} not accepted, "
+                f"triggering round {current_round + 1}"
+            )
+            round_orchestrator_task.delay(
+                execution_round_id,
+                round_number=current_round + 1,
+            )
+            return {
+                'status': 'continuing',
+                'score': acceptance_result['score'],
+                'round': current_round,
+                'next_round': current_round + 1,
+            }
+
+    except Exception as e:
+        error_msg = f"{type(e).__name__}: {str(e)}"
+        logger.error(f"[acceptance_task] Failed: {error_msg}")
+        import traceback
+        logger.error(f"[acceptance_task] Traceback: {traceback.format_exc()}")
+
+        # Trigger finalization with failure
+        finalize_execution_task.delay(
+            execution_round_id,
+            failed=True,
+            error_message=error_msg,
+        )
+
         return {'status': 'error', 'error': error_msg}
 
 
@@ -1025,17 +1260,16 @@ def round_orchestrator_task(
     execution_round_id: str,
     round_number: int = 1,
 ):
-    """Orchestrate a single execution round.
+    """Orchestrate a single execution round (Per-Tool-Call 第二阶段版本).
 
     This task handles:
-    1. Planning strategy and building TaskGraph
-    2. Triggering Agent tasks in topological order
-    3. Waiting for all Agents to complete
-    4. Running acceptance validation
-    5. Deciding: continue to next round OR finalize
+    1. Initialize HiveCore components (LLM, Orchestrator, TaskGraphBuilder)
+    2. Plan strategy and build TaskGraph
+    3. Save TaskGraph state to database
+    4. Trigger first batch of Agent tasks (nodes with no dependencies)
 
-    Note: This is the Per-Tool-Call version of HiveCoreRunner.run().
-    Currently it delegates to HiveCoreRunner for backwards compatibility.
+    Agent completion is handled by agent_completion_handler, which triggers
+    subsequent agents or acceptance validation.
 
     Args:
         execution_round_id: UUID of the ExecutionRound
@@ -1043,6 +1277,13 @@ def round_orchestrator_task(
     """
     from asgiref.sync import async_to_sync
     from execution.models import ExecutionRound, ExecutionProgress
+    from execution.hivecore_runner import (
+        initialize_llm_for_task,
+        initialize_hivecore_components_for_task,
+        build_task_graph_from_requirement,
+        get_ready_nodes_from_state,
+        get_node_agent_id,
+    )
 
     logger.info(
         f"[round_orchestrator_task] Starting round {round_number} "
@@ -1058,14 +1299,13 @@ def round_orchestrator_task(
         return {'status': 'error', 'error': 'ExecutionRound not found'}
 
     # Update phase
-    execution_round.execution_phase = 'agents_running'
+    execution_round.execution_phase = 'planning'
     execution_round.current_inner_round = round_number
     execution_round.save(update_fields=['execution_phase', 'current_inner_round', 'updated_at'])
 
     try:
         # Get execution options
         options = execution_round.options or {}
-        max_rounds = options.get('max_rounds', 3)
 
         # Set up ECS context from execution_round (already started by execute_project_task_v2)
         ecs_context = execution_round.ecs_context
@@ -1085,58 +1325,75 @@ def round_orchestrator_task(
             )
             logger.info(f"[round_orchestrator_task] Using ECS context: {ecs_context.get('task_arn')}")
 
-        # For now, delegate to HiveCoreRunner for actual execution
-        # TODO: Replace with Per-Tool-Call Agent orchestration
-        from execution.hivecore_runner import HiveCoreRunner
+        # 1. Initialize LLM
+        logger.info("[round_orchestrator_task] Initializing LLM...")
+        llm = initialize_llm_for_task()
 
-        runner = HiveCoreRunner(
+        # 2. Initialize HiveCore components
+        logger.info("[round_orchestrator_task] Initializing HiveCore components...")
+        components = async_to_sync(initialize_hivecore_components_for_task)(
             project=execution_round.project,
-            requirement=execution_round.requirement_text,
-            workspace_dir='/workspace',
-            execution_round_id=str(execution_round.id),
-            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
-            max_rounds=max_rounds,
-            use_parallel=options.get('parallel', True),
-            skip_ecs_start=bool(ecs_context),  # Skip ECS start if already running
+            execution_round=execution_round,
+            llm=llm,
+            workspace_dir=ecs_context.get('workspace', '/workspace') if ecs_context else '/workspace',
         )
 
-        # Run execution (this still uses the old synchronous flow)
-        result = async_to_sync(runner.run)()
+        # 3. Build TaskGraph
+        logger.info("[round_orchestrator_task] Building TaskGraph...")
+        task_graph_state = build_task_graph_from_requirement(
+            orchestrator=components['orchestrator'],
+            task_graph_builder=components['task_graph_builder'],
+            project=execution_round.project,
+            requirement=execution_round.requirement_text,
+        )
 
-        # Check acceptance and decide next action
-        accepted = result.get('accepted', False)
+        # Add round number to state
+        task_graph_state['current_round'] = round_number
 
-        if accepted or round_number >= max_rounds:
-            # Execution complete - trigger finalization
-            finalize_execution_task.delay(
-                execution_round_id,
-                failed=not accepted,
-                error_message='' if accepted else 'Acceptance validation failed',
-            )
-            return {
-                'status': 'completed' if accepted else 'max_rounds_reached',
-                'round_number': round_number,
-                'accepted': accepted,
-            }
-        else:
-            # Continue to next round
-            logger.info(
-                f"[round_orchestrator_task] Round {round_number} not accepted, "
-                f"triggering round {round_number + 1}"
-            )
-            round_orchestrator_task.delay(
-                execution_round_id,
-                round_number + 1,
-            )
-            return {
-                'status': 'continuing',
-                'round_number': round_number,
-                'next_round': round_number + 1,
-            }
+        # 4. Save TaskGraph state to database
+        execution_round.task_graph_state = task_graph_state
+        execution_round.execution_phase = 'agents_running'
+        execution_round.save(update_fields=['task_graph_state', 'execution_phase', 'updated_at'])
+
+        logger.info(
+            f"[round_orchestrator_task] TaskGraph built: "
+            f"{len(task_graph_state['nodes'])} nodes, "
+            f"order={task_graph_state['topological_order']}"
+        )
+
+        # 5. Trigger first batch of Agent tasks (nodes with no dependencies)
+        ready_nodes = get_ready_nodes_from_state(task_graph_state)
+        logger.info(f"[round_orchestrator_task] Ready nodes to trigger: {ready_nodes}")
+
+        triggered_count = 0
+        for node_id in ready_nodes:
+            agent_id = get_node_agent_id(task_graph_state, node_id)
+            if agent_id:
+                logger.info(f"[round_orchestrator_task] Triggering agent_reasoning_task: node={node_id}, agent={agent_id}")
+                agent_reasoning_task.delay(
+                    execution_round_id,
+                    agent_id,
+                    node_id,
+                )
+                triggered_count += 1
+
+        if triggered_count == 0:
+            # No agents to trigger - this shouldn't happen normally
+            logger.warning("[round_orchestrator_task] No agents to trigger, going to acceptance")
+            acceptance_task.delay(execution_round_id)
+
+        return {
+            'status': 'agents_triggered',
+            'round_number': round_number,
+            'nodes_count': len(task_graph_state['nodes']),
+            'triggered_count': triggered_count,
+        }
 
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}"
         logger.error(f"[round_orchestrator_task] Failed: {error_msg}")
+        import traceback
+        logger.error(f"[round_orchestrator_task] Traceback: {traceback.format_exc()}")
 
         # Trigger finalization with failure
         finalize_execution_task.delay(

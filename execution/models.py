@@ -71,6 +71,11 @@ class ExecutionRound(TenantModelMixin):
         max_length=30, default='pending',
         help_text='Current execution phase: pending, ecs_starting, agents_running, finalizing'
     )
+    # TaskGraph 状态（用于跨任务协调 Agent 执行）
+    task_graph_state = models.JSONField(
+        null=True, blank=True,
+        help_text='TaskGraph state: {nodes: [...], topological_order: [...], completed_nodes: [...]}'
+    )
 
     # Spec 缓存（避免重复解析）
     parsed_spec = models.JSONField(null=True, blank=True, help_text='Parsed requirement specification')
