@@ -1006,3 +1006,237 @@ def finalize_execution_task(
         execution_round.fail(f"Finalization failed: {error_msg}")
 
         return {'status': 'error', 'error': error_msg}
+
+
+@shared_task(bind=True, max_retries=0, time_limit=300, soft_time_limit=290)
+def round_orchestrator_task(
+    self,
+    execution_round_id: str,
+    round_number: int = 1,
+):
+    """Orchestrate a single execution round.
+
+    This task handles:
+    1. Planning strategy and building TaskGraph
+    2. Triggering Agent tasks in topological order
+    3. Waiting for all Agents to complete
+    4. Running acceptance validation
+    5. Deciding: continue to next round OR finalize
+
+    Note: This is the Per-Tool-Call version of HiveCoreRunner.run().
+    Currently it delegates to HiveCoreRunner for backwards compatibility.
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound
+        round_number: Current round number (1-indexed)
+    """
+    from asgiref.sync import async_to_sync
+    from execution.models import ExecutionRound, ExecutionProgress
+
+    logger.info(
+        f"[round_orchestrator_task] Starting round {round_number} "
+        f"for execution {execution_round_id}"
+    )
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant'
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"ExecutionRound {execution_round_id} not found")
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    # Update phase
+    execution_round.execution_phase = 'agents_running'
+    execution_round.current_inner_round = round_number
+    execution_round.save(update_fields=['execution_phase', 'current_inner_round', 'updated_at'])
+
+    try:
+        # Get execution options
+        options = execution_round.options or {}
+        max_rounds = options.get('max_rounds', 3)
+
+        # For now, delegate to HiveCoreRunner for actual execution
+        # TODO: Replace with Per-Tool-Call Agent orchestration
+        from execution.hivecore_runner import HiveCoreRunner
+
+        runner = HiveCoreRunner(
+            project=execution_round.project,
+            requirement=execution_round.requirement_text,
+            workspace_dir='/workspace',
+            execution_round_id=str(execution_round.id),
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
+            max_rounds=max_rounds,
+            use_parallel=options.get('parallel', True),
+        )
+
+        # Run execution (this still uses the old synchronous flow)
+        result = async_to_sync(runner.run)()
+
+        # Check acceptance and decide next action
+        accepted = result.get('accepted', False)
+
+        if accepted or round_number >= max_rounds:
+            # Execution complete - trigger finalization
+            finalize_execution_task.delay(
+                execution_round_id,
+                failed=not accepted,
+                error_message='' if accepted else 'Acceptance validation failed',
+            )
+            return {
+                'status': 'completed' if accepted else 'max_rounds_reached',
+                'round_number': round_number,
+                'accepted': accepted,
+            }
+        else:
+            # Continue to next round
+            logger.info(
+                f"[round_orchestrator_task] Round {round_number} not accepted, "
+                f"triggering round {round_number + 1}"
+            )
+            round_orchestrator_task.delay(
+                execution_round_id,
+                round_number + 1,
+            )
+            return {
+                'status': 'continuing',
+                'round_number': round_number,
+                'next_round': round_number + 1,
+            }
+
+    except Exception as e:
+        error_msg = f"{type(e).__name__}: {str(e)}"
+        logger.error(f"[round_orchestrator_task] Failed: {error_msg}")
+
+        # Trigger finalization with failure
+        finalize_execution_task.delay(
+            execution_round_id,
+            failed=True,
+            error_message=error_msg,
+        )
+
+        return {'status': 'error', 'error': error_msg}
+
+
+@shared_task(bind=True, max_retries=0, time_limit=600, soft_time_limit=580)
+def execute_project_task_v2(self, execution_round_id: str):
+    """Per-Tool-Call version of execute_project_task.
+
+    This is the new entry point for project execution using the
+    Per-Tool-Call architecture. It:
+    1. Starts ECS container
+    2. Saves ecs_context to database
+    3. Triggers round_orchestrator_task
+
+    Note: Use this for new executions to benefit from improved concurrency.
+    The original execute_project_task is still available for compatibility.
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound to execute
+    """
+    from asgiref.sync import async_to_sync
+    from execution.models import ExecutionRound, ExecutionProgress
+
+    logger.info(f"[execute_project_task_v2] Starting execution {execution_round_id}")
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant'
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"ExecutionRound {execution_round_id} not found")
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    # Mark as running
+    execution_round.start()
+    execution_round.execution_phase = 'ecs_starting'
+    execution_round.save(update_fields=['execution_phase', 'updated_at'])
+
+    # Publish started event
+    _publish_status_change(execution_round, 'started', 'Execution started (v2)')
+
+    # Create/update progress
+    try:
+        progress = execution_round.progress
+    except ExecutionProgress.DoesNotExist:
+        progress = ExecutionProgress.objects.create(execution_round=execution_round)
+
+    progress.update_phase('initializing', '', 'Starting ECS container')
+    _publish_progress(execution_round, 'initializing', 'Starting ECS container', 5)
+
+    try:
+        # Start ECS container
+        from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+        from src.agentscope.scripts._claude_code import (
+            set_ecs_context, clear_container_context, set_sse_context
+        )
+
+        clear_container_context()
+
+        workspace = AWSRuntimeWorkspace(
+            execution_id=f"exec-{execution_round_id[:8]}",
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else f"tenant-{execution_round.project_id}",
+            project_id=str(execution_round.project_id),
+            cluster_name="hivecore-cluster",
+            task_definition="hivecore-sandbox",
+            region="ap-northeast-1",
+            timeout=1800,
+        )
+
+        success = async_to_sync(workspace.start)()
+        if not success:
+            raise RuntimeError("Failed to start ECS container")
+
+        logger.info(f"[execute_project_task_v2] ECS started: {workspace.task_arn}")
+
+        # Save ECS context
+        execution_round.ecs_context = {
+            'task_arn': workspace.task_arn,
+            'cluster': 'hivecore-cluster',
+            'region': 'ap-northeast-1',
+            'container_name': 'sandbox',
+            'workspace': '/workspace',
+        }
+        execution_round.execution_phase = 'ecs_started'
+        execution_round.save(update_fields=['ecs_context', 'execution_phase', 'updated_at'])
+
+        # Set global ECS context
+        set_ecs_context(
+            task_arn=workspace.task_arn,
+            cluster="hivecore-cluster",
+            region="ap-northeast-1",
+            container_name="sandbox",
+            workspace="/workspace",
+        )
+        set_sse_context(
+            execution_round_id=execution_round_id,
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
+        )
+
+        progress.update_phase('executing', '', 'Triggering round orchestrator')
+        _publish_progress(execution_round, 'executing', 'Starting execution', 10)
+
+        # Trigger round orchestrator
+        round_orchestrator_task.delay(execution_round_id, round_number=1)
+
+        return {
+            'status': 'triggered',
+            'execution_round_id': execution_round_id,
+            'ecs_task_arn': workspace.task_arn,
+        }
+
+    except Exception as e:
+        error_msg = f"{type(e).__name__}: {str(e)}"
+        logger.error(f"[execute_project_task_v2] Failed to start: {error_msg}")
+
+        execution_round.fail(error_msg)
+        progress.update_phase('failed', '', str(e))
+
+        _publish_status_change(
+            execution_round,
+            'failed',
+            f'Failed to start execution: {str(e)}',
+            extra_data={'error': str(e)}
+        )
+
+        return {'status': 'error', 'error': error_msg}

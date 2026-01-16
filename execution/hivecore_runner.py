@@ -317,6 +317,34 @@ class HiveCoreRunner:
             # 更新 workspace_dir 为容器内路径
             self.workspace_dir = "/workspace"
 
+            # ⭐ Per-Tool-Call 架构: 保存 ecs_context 到数据库
+            # 这样其他 Worker 可以 attach 到同一个 ECS 容器
+            try:
+                from asgiref.sync import sync_to_async
+                from execution.models import ExecutionRound
+
+                async def save_ecs_context():
+                    execution_round = await sync_to_async(
+                        ExecutionRound.objects.get, thread_sensitive=True
+                    )(id=self.execution_round_id)
+                    execution_round.ecs_context = {
+                        'task_arn': self._runtime_workspace.task_arn,
+                        'cluster': 'hivecore-cluster',
+                        'region': 'ap-northeast-1',
+                        'container_name': 'sandbox',
+                        'workspace': '/workspace',
+                    }
+                    execution_round.execution_phase = 'ecs_started'
+                    await sync_to_async(
+                        execution_round.save,
+                        thread_sensitive=True
+                    )(update_fields=['ecs_context', 'execution_phase', 'updated_at'])
+                    logger.info(f"[HiveCoreRunner] Saved ecs_context to ExecutionRound {self.execution_round_id}")
+
+                await save_ecs_context()
+            except Exception as e:
+                logger.warning(f"[HiveCoreRunner] Failed to save ecs_context: {e}")
+
             logger.info("[HiveCoreRunner] ECS context and SSE context set for claude_code_edit")
 
         except Exception as e:
