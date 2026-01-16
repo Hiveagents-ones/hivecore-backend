@@ -1056,6 +1056,24 @@ def round_orchestrator_task(
         options = execution_round.options or {}
         max_rounds = options.get('max_rounds', 3)
 
+        # Set up ECS context from execution_round (already started by execute_project_task_v2)
+        ecs_context = execution_round.ecs_context
+        if ecs_context:
+            from src.agentscope.scripts._claude_code import set_ecs_context, set_sse_context
+
+            set_ecs_context(
+                task_arn=ecs_context.get('task_arn'),
+                cluster=ecs_context.get('cluster', 'hivecore-cluster'),
+                region=ecs_context.get('region', 'ap-northeast-1'),
+                container_name=ecs_context.get('container_name', 'sandbox'),
+                workspace=ecs_context.get('workspace', '/workspace'),
+            )
+            set_sse_context(
+                execution_round_id=str(execution_round.id),
+                tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
+            )
+            logger.info(f"[round_orchestrator_task] Using ECS context: {ecs_context.get('task_arn')}")
+
         # For now, delegate to HiveCoreRunner for actual execution
         # TODO: Replace with Per-Tool-Call Agent orchestration
         from execution.hivecore_runner import HiveCoreRunner
@@ -1068,6 +1086,7 @@ def round_orchestrator_task(
             tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
             max_rounds=max_rounds,
             use_parallel=options.get('parallel', True),
+            skip_ecs_start=bool(ecs_context),  # Skip ECS start if already running
         )
 
         # Run execution (this still uses the old synchronous flow)

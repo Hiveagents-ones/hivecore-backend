@@ -187,6 +187,7 @@ class HiveCoreRunner:
         max_rounds: int = 3,
         use_parallel: bool = False,
         enable_acceptance: bool = True,
+        skip_ecs_start: bool = False,
     ):
         """初始化 HiveCoreRunner。
 
@@ -201,6 +202,7 @@ class HiveCoreRunner:
             max_rounds: 最大执行轮次
             use_parallel: 是否使用并行执行
             enable_acceptance: 是否启用验收代理
+            skip_ecs_start: 是否跳过 ECS 启动 (Per-Tool-Call 架构中已由入口任务启动)
         """
         self.project = project
         self.requirement = requirement
@@ -211,6 +213,7 @@ class HiveCoreRunner:
         self.llm_model = llm_model
         self.max_rounds = max_rounds
         self.use_parallel = use_parallel
+        self.skip_ecs_start = skip_ecs_start
 
         # Set global default workspace for claude_code_edit
         try:
@@ -221,8 +224,9 @@ class HiveCoreRunner:
             pass
         self.enable_acceptance = enable_acceptance
 
-        # 确保工作目录存在
-        self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        # 确保工作目录存在 (仅在本地模式下)
+        if not skip_ecs_start:
+            self.workspace_dir.mkdir(parents=True, exist_ok=True)
 
         # HiveCore 组件 (延迟初始化)
         self._execution_loop: Any = None
@@ -266,7 +270,14 @@ class HiveCoreRunner:
         确保文件操作在 ECS 容器内进行，而不是在宿主机上。
 
         注意：此方法强制使用 ECS 容器，如果启动失败将抛出异常。
+        如果 skip_ecs_start=True，则假设 ECS 已由外部启动，仅设置 workspace 路径。
         """
+        # Per-Tool-Call 架构：如果 ECS 已由 execute_project_task_v2 启动，跳过启动步骤
+        if self.skip_ecs_start:
+            self.workspace_dir = "/workspace"
+            logger.info("[HiveCoreRunner] Skipping ECS start (already started by entry task)")
+            return
+
         try:
             from agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
             from agentscope.scripts._claude_code import (
@@ -357,7 +368,11 @@ class HiveCoreRunner:
             ) from e
 
     async def _stop_container_workspace(self) -> None:
-        """停止容器工作区并清理资源。"""
+        """停止容器工作区并清理资源。
+
+        注意：如果 skip_ecs_start=True，则不停止 ECS 容器，
+        由 finalize_execution_task 负责停止。
+        """
         # 1. 清理 Playwright MCP client
         if self._playwright_mcp:
             try:
@@ -367,6 +382,11 @@ class HiveCoreRunner:
                 logger.warning(f"[HiveCoreRunner] Error closing Playwright MCP: {e}")
             finally:
                 self._playwright_mcp = None
+
+        # Per-Tool-Call 架构：如果 ECS 由外部启动，不在这里停止
+        if self.skip_ecs_start:
+            logger.info("[HiveCoreRunner] Skipping ECS stop (managed by finalize_execution_task)")
+            return
 
         # 2. 停止 ECS 容器
         if self._runtime_workspace:
