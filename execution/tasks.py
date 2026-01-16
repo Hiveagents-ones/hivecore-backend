@@ -782,7 +782,7 @@ def execute_tool_task(
         return {'status': 'error', 'error': error_msg}
 
 
-@shared_task(bind=True, max_retries=1, time_limit=180, soft_time_limit=170)
+@shared_task(bind=True, max_retries=1, time_limit=1200, soft_time_limit=1180)
 def agent_reasoning_task(
     self,
     execution_round_id: str,
@@ -790,10 +790,10 @@ def agent_reasoning_task(
     node_id: str,
     checkpoint_id: str | None = None,
 ):
-    """Execute Agent reasoning step (~10s LLM call).
+    """Execute Agent task via complete ReAct loop (may take 5-20 minutes).
 
-    When encountering tool calls, suspends execution and triggers execute_tool_task.
-    When no tool calls, completes the Agent and notifies orchestrator.
+    Runs the full Agent execution including LLM reasoning and tool calls.
+    The agent.reply() method handles the complete ReAct loop internally.
 
     Args:
         execution_round_id: UUID of the ExecutionRound
