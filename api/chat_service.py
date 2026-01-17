@@ -676,7 +676,7 @@ class AAChatService:
 
             # Parse the complete response to extract requirements (fallback if not sent during stream)
             logger.info("Stream complete. Full response length: %d", len(full_response))
-            parsed = self._parse_response(full_response, user_message=user_message)
+            parsed = self._parse_response(full_response)
             logger.info("Parsed requirements count: %d", len(parsed.requirements))
 
             # Clean the content for display (remove internal markers)
