@@ -34,6 +34,10 @@ _MODEL_PRICING: Dict[str, Dict[str, float]] = {
     # DeepSeek
     "deepseek-chat": {"input_per_1k": 0.00014, "output_per_1k": 0.00028},
     "deepseek-coder": {"input_per_1k": 0.00014, "output_per_1k": 0.00028},
+    # Zhipu GLM (SiliconFlow pricing, ~¥0.1/1K = $0.014/1K)
+    "glm-4": {"input_per_1k": 0.00021, "output_per_1k": 0.00021},
+    "glm-4.7": {"input_per_1k": 0.00021, "output_per_1k": 0.00021},
+    "glm-4-flash": {"input_per_1k": 0.0001, "output_per_1k": 0.0001},
     # Local models (free)
     "default_local": {"input_per_1k": 0.0, "output_per_1k": 0.0},
 }
@@ -85,6 +89,8 @@ def get_model_pricing(model_name: str) -> Dict[str, float]:
         ("gemini-2.0", "gemini-2.0-flash"),
         ("qwen", "qwen2.5"),
         ("deepseek", "deepseek-chat"),
+        ("glm-4", "glm-4"),
+        ("glm", "glm-4"),
     ]
 
     for pattern, pricing_key in model_families:
