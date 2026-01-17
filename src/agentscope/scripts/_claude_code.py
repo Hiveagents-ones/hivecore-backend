@@ -1314,7 +1314,7 @@ def _collect_claude_code_usage(usage: dict[str, Any]) -> None:
         project_id = getattr(_config, "current_project_id", None)
 
         # Create a mock ChatUsage-like object for the collector
-        from agentscope.model import ChatUsage
+        from agentscope.model._model_usage import ChatUsage
 
         # Calculate cost if not provided (Claude Sonnet pricing)
         # Input: $3/M tokens, Output: $15/M tokens
