@@ -168,6 +168,80 @@ def _save_claude_code_usage(result, execution_round, checkpoint, tool_call):
         logger.warning(f"[_save_claude_code_usage] Failed to save usage: {e}")
 
 
+def _serialize_tool_result(result):
+    """Serialize a tool result to a JSON-serializable dict.
+
+    Converts ToolResponse and its content blocks to plain dicts.
+    Handles async_generator and other non-serializable types.
+
+    Args:
+        result: ToolResponse or dict from tool execution
+
+    Returns:
+        A JSON-serializable dict
+    """
+    from dataclasses import is_dataclass
+    import inspect
+
+    if result is None:
+        return None
+
+    # If already a dict, return as-is
+    if isinstance(result, dict):
+        return result
+
+    # Handle async_generator - consume and convert to list
+    if inspect.isasyncgen(result):
+        return {'error': 'async_generator not supported', 'type': 'async_generator'}
+
+    # If it's a dataclass (ToolResponse, TextBlock, etc.)
+    if is_dataclass(result):
+        try:
+            # Manual conversion to handle nested objects
+            result_dict = {}
+
+            # Handle ToolResponse specifically
+            if hasattr(result, 'content'):
+                content_list = []
+                for block in result.content:
+                    if is_dataclass(block):
+                        block_dict = {}
+                        for field_name in block.__dataclass_fields__:
+                            value = getattr(block, field_name)
+                            # Skip non-serializable values
+                            if inspect.isasyncgen(value) or callable(value):
+                                continue
+                            block_dict[field_name] = value
+                        content_list.append(block_dict)
+                    elif isinstance(block, dict):
+                        content_list.append(block)
+                    else:
+                        content_list.append({'text': str(block)})
+                result_dict['content'] = content_list
+
+            if hasattr(result, 'metadata') and result.metadata:
+                result_dict['metadata'] = result.metadata
+
+            if hasattr(result, 'stream'):
+                result_dict['stream'] = result.stream
+
+            if hasattr(result, 'is_last'):
+                result_dict['is_last'] = result.is_last
+
+            if hasattr(result, 'is_interrupted'):
+                result_dict['is_interrupted'] = result.is_interrupted
+
+            return result_dict
+        except Exception as e:
+            logger.warning(f"[_serialize_tool_result] Dataclass conversion failed: {e}")
+
+    # Try to convert to string as fallback
+    try:
+        return {'text': str(result)}
+    except Exception:
+        return {'error': 'Unable to serialize tool result'}
+
+
 @shared_task(bind=True, max_retries=0, time_limit=3600, soft_time_limit=3500)
 def execute_project_task(self, execution_round_id: str):
     """Execute a project in the background.
@@ -833,8 +907,9 @@ def execute_tool_task(
             tool_name=tool_call.get('name', 'unknown'),
         )
 
-        # Update checkpoint with tool result
-        checkpoint.add_tool_result(tool_call['id'], result)
+        # Update checkpoint with tool result (serialize to ensure JSON compatibility)
+        serialized_result = _serialize_tool_result(result)
+        checkpoint.add_tool_result(tool_call['id'], serialized_result)
 
         # Check if all tools are completed
         if checkpoint.all_tools_completed():
