@@ -682,11 +682,33 @@ async def _claude_code_edit_in_ecs(
         # Process result
         if final_result:
             result_type = final_result.get("resultType", "success")
+
+            # ⭐ 提取 ClaudeCode 的 token 统计
+            usage_metadata = None
+            usage_data = final_result.get("usage") or {}
+            if usage_data:
+                usage_metadata = {
+                    "claude_code_usage": {
+                        "input_tokens": usage_data.get("input_tokens", 0),
+                        "output_tokens": usage_data.get("output_tokens", 0),
+                        "cache_creation_input_tokens": usage_data.get("cache_creation_input_tokens", 0),
+                        "cache_read_input_tokens": usage_data.get("cache_read_input_tokens", 0),
+                        "total_cost_usd": usage_data.get("total_cost_usd", 0),
+                    }
+                }
+                logger.info(
+                    "[ClaudeCode] Token usage: input=%d, output=%d, cost=$%.6f",
+                    usage_metadata["claude_code_usage"]["input_tokens"],
+                    usage_metadata["claude_code_usage"]["output_tokens"],
+                    usage_metadata["claude_code_usage"]["total_cost_usd"],
+                )
+
             if result_type == "success":
                 content = final_result.get("output", "Code editing completed")
                 logger.info("[ClaudeCode] Success result: %s...", content[:100] if content else "empty")
                 return ToolResponse(
-                    content=[TextBlock(type="text", text=content)]
+                    content=[TextBlock(type="text", text=content)],
+                    metadata=usage_metadata,
                 )
             else:
                 error_msg = final_result.get("error", "Unknown error")
@@ -695,7 +717,8 @@ async def _claude_code_edit_in_ecs(
                     content=[TextBlock(
                         type="text",
                         text=f"[ERROR] {error_msg}",
-                    )]
+                    )],
+                    metadata=usage_metadata,
                 )
 
         # Fallback: return last line of output (after filtering)
@@ -956,15 +979,38 @@ async def _claude_code_edit_in_container(
         if final_result:
             result_text = final_result.get("result", "")
             is_error = final_result.get("is_error", False)
+
+            # ⭐ 提取 ClaudeCode 的 token 统计
+            usage_metadata = None
+            usage_data = final_result.get("usage") or {}
+            if usage_data:
+                usage_metadata = {
+                    "claude_code_usage": {
+                        "input_tokens": usage_data.get("input_tokens", 0),
+                        "output_tokens": usage_data.get("output_tokens", 0),
+                        "cache_creation_input_tokens": usage_data.get("cache_creation_input_tokens", 0),
+                        "cache_read_input_tokens": usage_data.get("cache_read_input_tokens", 0),
+                        "total_cost_usd": usage_data.get("total_cost_usd", 0),
+                    }
+                }
+                logger.info(
+                    "[ClaudeCode] Token usage: input=%d, output=%d, cost=$%.6f",
+                    usage_metadata["claude_code_usage"]["input_tokens"],
+                    usage_metadata["claude_code_usage"]["output_tokens"],
+                    usage_metadata["claude_code_usage"]["total_cost_usd"],
+                )
+
             if is_error:
                 return ToolResponse(
                     content=[TextBlock(
                         type="text",
                         text=f"[ERROR] {result_text}",
-                    )]
+                    )],
+                    metadata=usage_metadata,
                 )
             return ToolResponse(
-                content=[TextBlock(type="text", text=f"**Result:** {result_text}")]
+                content=[TextBlock(type="text", text=f"**Result:** {result_text}")],
+                metadata=usage_metadata,
             )
         else:
             # No result message, return raw output
