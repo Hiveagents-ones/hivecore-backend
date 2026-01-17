@@ -1061,15 +1061,21 @@ def agent_reasoning_task(
                     execution_round=execution_round,
                     agent_id=agent_id,
                     node_id=node_id,
+                    agent_state=step_result.agent_state,
+                    llm_messages=step_result.llm_messages,
+                    current_iteration=step_result.current_iteration,
+                    pending_tool_calls=[tc.to_dict() for tc in step_result.tool_calls],
+                    tool_results={},
+                    status='suspended',
                 )
-
-            checkpoint.agent_state = step_result.agent_state
-            checkpoint.llm_messages = step_result.llm_messages
-            checkpoint.current_iteration = step_result.current_iteration
-            checkpoint.pending_tool_calls = [tc.to_dict() for tc in step_result.tool_calls]
-            checkpoint.tool_results = {}  # 清空，等待新结果
-            checkpoint.status = 'suspended'
-            checkpoint.save()
+            else:
+                checkpoint.agent_state = step_result.agent_state
+                checkpoint.llm_messages = step_result.llm_messages
+                checkpoint.current_iteration = step_result.current_iteration
+                checkpoint.pending_tool_calls = [tc.to_dict() for tc in step_result.tool_calls]
+                checkpoint.tool_results = {}  # 清空，等待新结果
+                checkpoint.status = 'suspended'
+                checkpoint.save()
 
             # Schedule tool execution tasks
             for tool_call in step_result.tool_calls:
