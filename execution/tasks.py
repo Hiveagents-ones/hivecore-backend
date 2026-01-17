@@ -916,13 +916,30 @@ def agent_reasoning_task(
             workspace=workspace_path,
         )
 
-        # ⭐ 设置 tracing（每个 task 都需要，因为可能在不同的 worker 进程中）
+        # ⭐ 设置 tracing 和 WebhookExporter（每个 task 都需要，因为可能在不同的 worker 进程中）
         try:
             from agentscope import _config
             _config.trace_enabled = True
             _config.current_project_id = str(execution_round.project_id)
+
+            # 配置 WebhookExporter
+            from agentscope.observability import ObservabilityHub, WebhookExporter
+            from django.conf import settings
+
+            backend_url = getattr(settings, 'INTERNAL_API_URL', 'http://localhost:8000')
+            api_key = execution_round.tenant.api_key if execution_round.tenant else None
+
+            exporter = WebhookExporter(
+                api_url=f"{backend_url}/api/v1/observability",
+                api_key=api_key,
+                timeout=10.0,
+                async_mode=True,
+            )
+            hub = ObservabilityHub()
+            hub.set_webhook(exporter)
+
             logger.info(
-                f"[agent_reasoning_task] Tracing enabled: project_id={_config.current_project_id}"
+                f"[agent_reasoning_task] Tracing + WebhookExporter enabled: project_id={_config.current_project_id}"
             )
         except Exception as e:
             logger.warning(f"[agent_reasoning_task] Failed to enable tracing: {e}")
