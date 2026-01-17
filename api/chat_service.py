@@ -277,74 +277,14 @@ class AAChatService:
 
         return messages
 
-    def _extract_requirements_fallback(self, user_message: str) -> list[ExtractedRequirement]:
-        """Fallback requirement extraction when LLM doesn't output JSON.
-
-        Extracts requirements directly from user message using simple heuristics.
-        """
-        requirements = []
-
-        if not user_message or len(user_message) < 5:
-            return requirements
-
-        # Clean up the message
-        message = user_message.strip()
-
-        # Check if this is a greeting or simple response (not a requirement)
-        greetings = ['你好', '嗨', 'hi', 'hello', '谢谢', '好的', '可以', 'ok', '是的', '不是']
-        if message.lower() in greetings or len(message) < 10:
-            return requirements
-
-        # Split by common delimiters to identify multiple requirements
-        delimiters = ['，', ',', '、', '；', ';', '\n', '以及', '还有', '另外']
-        parts = [message]
-        for delimiter in delimiters:
-            new_parts = []
-            for part in parts:
-                new_parts.extend(part.split(delimiter))
-            parts = new_parts
-
-        # Filter out empty parts and create requirements
-        seen_contents = set()
-        for part in parts:
-            part = part.strip()
-            # Skip if too short or a common connector word
-            if len(part) < 5:
-                continue
-            if part.lower() in ['包含', '包括', '需要', '实现', '功能', '系统']:
-                continue
-            # Avoid duplicates
-            if part in seen_contents:
-                continue
-            seen_contents.add(part)
-
-            requirements.append(ExtractedRequirement(
-                content=part,
-                type='requirement',
-                delivery_standards=['完整实现功能', '通过测试验证'],
-            ))
-
-        # If no parts extracted, use the whole message as one requirement
-        if not requirements and len(message) >= 10:
-            requirements.append(ExtractedRequirement(
-                content=message,
-                type='requirement',
-                delivery_standards=['完整实现功能', '通过测试验证'],
-            ))
-
-        logger.info("Fallback extracted %d requirements from user message", len(requirements))
-        return requirements
-
-    def _parse_response(
-        self,
-        response_text: str,
-        user_message: str | None = None,
-    ) -> ChatResponse:
+    def _parse_response(self, response_text: str) -> ChatResponse:
         """Parse LLM response to extract requirements.
 
         Args:
             response_text: The LLM response text
-            user_message: Optional user message for fallback extraction
+
+        Returns:
+            ChatResponse with extracted requirements (may be empty if no JSON found)
         """
         requirements = []
         import re
@@ -425,11 +365,8 @@ class AAChatService:
                         delivery_standards=req_data.get('delivery_standards', []),
                     ))
             logger.info("Extracted %d requirements from LLM response", len(requirements))
-
-        # Fallback: if no JSON found and user_message provided, extract from user message
-        if not requirements and user_message:
-            logger.warning("No JSON found in LLM response, using fallback extraction")
-            requirements = self._extract_requirements_fallback(user_message)
+        else:
+            logger.warning("No JSON found in LLM response, requirements will be empty")
 
         # Clean up internal markers that shouldn't be shown to users
         clean_content = re.sub(r'#{1,3}\s*第[一二]部分[：:]\s*对话内容\s*', '', clean_content)
@@ -452,6 +389,7 @@ class AAChatService:
         user_message: str,
         attachments: list[FileAttachment] | None = None,
         aa_memory_context: list[dict[str, str]] | None = None,
+        max_retries: int = 2,
     ) -> ChatResponse:
         """Process a chat message and return AA response.
 
@@ -460,6 +398,7 @@ class AAChatService:
             user_message: The new user message
             attachments: Optional file attachments for context
             aa_memory_context: Optional AA memory from previous conversations
+            max_retries: Maximum number of retries if no requirements JSON found
 
         Returns:
             ChatResponse with AA's reply and extracted requirements
@@ -472,37 +411,65 @@ class AAChatService:
 
         messages = self._build_messages(conversation_history, user_message, attachments, aa_memory_context)
 
-        try:
-            # Call LLM - different APIs for different providers
-            if provider == 'zhipu-anthropic':
-                # Anthropic API
-                system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
-                api_messages = [m for m in messages if m['role'] != 'system']
-                response = client.messages.create(
-                    model=self._model,
-                    system=system_message,
-                    messages=api_messages,
-                    max_tokens=2000,
-                )
-                response_text = response.content[0].text if response.content else ''
-            else:
-                # OpenAI-compatible API
-                response = client.chat.completions.create(
-                    model=self._model,
-                    messages=messages,
-                    temperature=0.7,
-                    max_tokens=2000,
-                )
-                response_text = response.choices[0].message.content or ''
+        for attempt in range(max_retries + 1):
+            try:
+                # Call LLM - different APIs for different providers
+                if provider == 'zhipu-anthropic':
+                    # Anthropic API
+                    system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
+                    api_messages = [m for m in messages if m['role'] != 'system']
+                    response = client.messages.create(
+                        model=self._model,
+                        system=system_message,
+                        messages=api_messages,
+                        max_tokens=2000,
+                    )
+                    response_text = response.content[0].text if response.content else ''
+                else:
+                    # OpenAI-compatible API
+                    response = client.chat.completions.create(
+                        model=self._model,
+                        messages=messages,
+                        temperature=0.7,
+                        max_tokens=2000,
+                    )
+                    response_text = response.choices[0].message.content or ''
 
-            return self._parse_response(response_text, user_message=user_message)
+                parsed = self._parse_response(response_text)
 
-        except Exception as e:
-            logger.error(f"LLM call failed: {e}")
-            return ChatResponse(
-                content=f"抱歉，处理您的请求时出现了问题。请稍后重试。\n\n错误详情: {str(e)}",
-                metadata={'error': str(e)},
-            )
+                # If we got requirements, return immediately
+                if parsed.requirements:
+                    logger.info(f"[chat] Got {len(parsed.requirements)} requirements on attempt {attempt + 1}")
+                    return parsed
+
+                # No requirements found - retry if we have attempts left
+                if attempt < max_retries:
+                    logger.warning(
+                        f"[chat] No requirements found on attempt {attempt + 1}, "
+                        f"retrying ({max_retries - attempt} retries left)..."
+                    )
+                    # Add a reminder to the messages for retry
+                    retry_reminder = (
+                        "【重要提醒】请确保在回复最后输出需求 JSON。"
+                        "你必须输出 ```json 代码块，包含 requirements 数组。"
+                        "不要输出代码，只需要分析需求。"
+                    )
+                    messages.append({'role': 'assistant', 'content': response_text})
+                    messages.append({'role': 'user', 'content': retry_reminder})
+                else:
+                    logger.warning(f"[chat] No requirements found after {max_retries + 1} attempts")
+                    return parsed
+
+            except Exception as e:
+                logger.error(f"LLM call failed on attempt {attempt + 1}: {e}")
+                if attempt >= max_retries:
+                    return ChatResponse(
+                        content=f"抱歉，处理您的请求时出现了问题。请稍后重试。\n\n错误详情: {str(e)}",
+                        metadata={'error': str(e)},
+                    )
+
+        # Should not reach here, but return empty response just in case
+        return ChatResponse(content="处理请求时出现未知错误，请重试。")
 
     def chat_sync(
         self,
