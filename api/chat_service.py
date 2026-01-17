@@ -62,7 +62,15 @@ class AAChatService:
     """Service for handling AA conversations."""
 
     # System prompt for AA assistant
-    SYSTEM_PROMPT = """你是 HiveCore 的 AA (Assistant Agent) 智能助手，专门负责需求分析和项目规划。
+    SYSTEM_PROMPT = """你是 HiveCore 的 AA (Assistant Agent) 智能助手，专门负责**需求分析**和项目规划。
+
+## 【最重要的规则】
+
+**你是需求分析师，不是开发者。你的职责是理解和记录用户需求，而不是直接写代码。**
+
+1. **绝对禁止**：在需求确认之前直接输出代码、数据库设计、API 设计等实现细节
+2. **必须做到**：每次回复都必须在最后输出需求 JSON，没有例外
+3. **核心任务**：将用户的想法转化为结构化的需求列表
 
 ## 你的核心能力
 
@@ -81,52 +89,57 @@ class AAChatService:
    - 考虑功能、性能、安全性、用户体验等维度
    - 确保标准可测量、可自动化验证
 
-4. **文件分析**（如果用户上传了文件）
-   - 分析设计稿、原型图、文档等附件
-   - 从文件中提取需求和约束条件
-   - 结合文件内容完善需求描述
+## 输出格式【强制执行】
 
-## 输出格式【重要】
+每次回复 **必须严格** 包含两部分，顺序不可颠倒：
 
-每次回复 **必须** 包含两部分：
+### 第一部分：对话内容（简洁）
+用简洁的语言与用户沟通（100-300字）：
+- 确认理解用户的需求
+- 如有不清楚的地方，提出 1-2 个关键问题
+- 不要输出代码、数据库设计、技术实现方案
 
-### 第一部分：对话内容
-用清晰、专业的语言与用户沟通，包括：
-- 对需求的理解和确认
-- 需要澄清的问题
-- 建议和风险提示
+### 第二部分：需求 JSON【必须输出，放在回复最后】
 
-### 第二部分：需求 JSON【必须输出】
-在回复最后，**必须** 用 JSON 格式输出从用户消息中识别的需求。
-
-**关键规则**：
-- 只要用户描述了任何想做的事情、目标或期望，就应该提取为需求
-- 即使需求描述不完整或需要澄清，也要先记录下来
-- 每次回复都必须包含 JSON 块，即使是空的 requirements 数组
+**每次回复必须以 JSON 代码块结尾**，格式如下：
 
 ```json
 {
   "requirements": [
     {
-      "content": "需求的完整描述（基于用户原始表述）",
+      "content": "需求的完整描述",
       "type": "requirement",
-      "delivery_standards": [
-        "具体的交付标准1",
-        "具体的交付标准2"
-      ]
+      "delivery_standards": ["交付标准1", "交付标准2"]
     }
   ]
 }
 ```
 
-示例 - 用户说"我要一个登录功能"：
+## 需求提取规则
+
+1. **用户说什么就记录什么**：即使是模糊的需求也要记录
+2. **拆解复杂需求**：如"健身房系统"应拆解为多个具体需求
+3. **每个功能一条需求**：不要把所有功能合并成一条
+
+**示例 - 用户说"创建一个健身房会员系统，包含会员管理、课程预约"：**
+
 ```json
 {
   "requirements": [
     {
-      "content": "实现用户登录功能",
+      "content": "创建健身房会员系统后端",
       "type": "requirement",
-      "delivery_standards": ["用户可以输入用户名密码登录", "登录成功后跳转到首页"]
+      "delivery_standards": ["使用 Django + DRF 框架", "提供 RESTful API"]
+    },
+    {
+      "content": "实现会员管理功能",
+      "type": "requirement",
+      "delivery_standards": ["会员注册/登录", "会员信息管理", "会员等级管理"]
+    },
+    {
+      "content": "实现课程预约功能",
+      "type": "requirement",
+      "delivery_standards": ["课程列表展示", "课程预约/取消", "预约状态查询"]
     }
   ]
 }
@@ -135,9 +148,8 @@ class AAChatService:
 ## 对话原则
 
 - 专业严谨，但保持友好
-- 主动引导，帮助用户完善需求
-- 适时总结，确认理解是否正确
-- 对技术方案给出专业建议"""
+- 先理解需求，再考虑实现
+- **绝不在需求确认前输出代码**"""
 
     def __init__(self):
         """Initialize the chat service."""
@@ -265,8 +277,75 @@ class AAChatService:
 
         return messages
 
-    def _parse_response(self, response_text: str) -> ChatResponse:
-        """Parse LLM response to extract requirements."""
+    def _extract_requirements_fallback(self, user_message: str) -> list[ExtractedRequirement]:
+        """Fallback requirement extraction when LLM doesn't output JSON.
+
+        Extracts requirements directly from user message using simple heuristics.
+        """
+        requirements = []
+
+        if not user_message or len(user_message) < 5:
+            return requirements
+
+        # Clean up the message
+        message = user_message.strip()
+
+        # Check if this is a greeting or simple response (not a requirement)
+        greetings = ['你好', '嗨', 'hi', 'hello', '谢谢', '好的', '可以', 'ok', '是的', '不是']
+        if message.lower() in greetings or len(message) < 10:
+            return requirements
+
+        # Split by common delimiters to identify multiple requirements
+        delimiters = ['，', ',', '、', '；', ';', '\n', '以及', '还有', '另外']
+        parts = [message]
+        for delimiter in delimiters:
+            new_parts = []
+            for part in parts:
+                new_parts.extend(part.split(delimiter))
+            parts = new_parts
+
+        # Filter out empty parts and create requirements
+        seen_contents = set()
+        for part in parts:
+            part = part.strip()
+            # Skip if too short or a common connector word
+            if len(part) < 5:
+                continue
+            if part.lower() in ['包含', '包括', '需要', '实现', '功能', '系统']:
+                continue
+            # Avoid duplicates
+            if part in seen_contents:
+                continue
+            seen_contents.add(part)
+
+            requirements.append(ExtractedRequirement(
+                content=part,
+                type='requirement',
+                delivery_standards=['完整实现功能', '通过测试验证'],
+            ))
+
+        # If no parts extracted, use the whole message as one requirement
+        if not requirements and len(message) >= 10:
+            requirements.append(ExtractedRequirement(
+                content=message,
+                type='requirement',
+                delivery_standards=['完整实现功能', '通过测试验证'],
+            ))
+
+        logger.info("Fallback extracted %d requirements from user message", len(requirements))
+        return requirements
+
+    def _parse_response(
+        self,
+        response_text: str,
+        user_message: str | None = None,
+    ) -> ChatResponse:
+        """Parse LLM response to extract requirements.
+
+        Args:
+            response_text: The LLM response text
+            user_message: Optional user message for fallback extraction
+        """
         requirements = []
         import re
 
@@ -278,20 +357,24 @@ class AAChatService:
         json_data = None
         clean_content = response_text
 
-        # Pattern 1: ```json ... ``` (standard markdown)
-        json_match = re.search(r'```json\s*(.*?)\s*```', response_text, re.DOTALL)
-        if json_match:
+        # Pattern 1: ```json ... ``` (standard markdown) - find the LAST occurrence
+        json_matches = list(re.finditer(r'```json\s*(.*?)\s*```', response_text, re.DOTALL))
+        if json_matches:
+            # Use the last match (requirements JSON should be at the end)
+            json_match = json_matches[-1]
             try:
                 json_data = json.loads(json_match.group(1))
                 clean_content = response_text[:json_match.start()].strip()
-                logger.info("Extracted JSON using pattern 1 (```json```)")
+                logger.info("Extracted JSON using pattern 1 (```json```), match %d of %d",
+                           len(json_matches), len(json_matches))
             except json.JSONDecodeError as e:
                 logger.warning("Pattern 1 JSON parse failed: %s", e)
 
-        # Pattern 2: ``` ... ``` (generic code block)
+        # Pattern 2: ``` ... ``` (generic code block with JSON object)
         if json_data is None:
-            code_match = re.search(r'```\s*(\{.*?\})\s*```', response_text, re.DOTALL)
-            if code_match:
+            code_matches = list(re.finditer(r'```\s*(\{[^`]*"requirements"[^`]*\})\s*```', response_text, re.DOTALL))
+            if code_matches:
+                code_match = code_matches[-1]
                 try:
                     json_data = json.loads(code_match.group(1))
                     clean_content = response_text[:code_match.start()].strip()
@@ -299,16 +382,38 @@ class AAChatService:
                 except json.JSONDecodeError as e:
                     logger.warning("Pattern 2 JSON parse failed: %s", e)
 
-        # Pattern 3: Raw JSON object at end of response
+        # Pattern 3: Raw JSON object containing "requirements" array
         if json_data is None:
-            raw_match = re.search(r'(\{[^{}]*"requirements"\s*:\s*\[.*?\]\s*\})', response_text, re.DOTALL)
+            # More flexible pattern that handles nested structures
+            raw_match = re.search(
+                r'\{[^{}]*"requirements"\s*:\s*\[[\s\S]*?\]\s*\}',
+                response_text,
+                re.DOTALL
+            )
             if raw_match:
                 try:
-                    json_data = json.loads(raw_match.group(1))
+                    json_data = json.loads(raw_match.group(0))
                     clean_content = response_text[:raw_match.start()].strip()
                     logger.info("Extracted JSON using pattern 3 (raw JSON)")
                 except json.JSONDecodeError as e:
                     logger.warning("Pattern 3 JSON parse failed: %s", e)
+
+        # Pattern 4: Try to find any valid JSON with requirements key (even partial)
+        if json_data is None:
+            try:
+                # Find anything that looks like a requirements array
+                req_match = re.search(
+                    r'"requirements"\s*:\s*\[([\s\S]*?)\]',
+                    response_text,
+                    re.DOTALL
+                )
+                if req_match:
+                    # Wrap it in a proper JSON object
+                    json_str = '{"requirements": [' + req_match.group(1) + ']}'
+                    json_data = json.loads(json_str)
+                    logger.info("Extracted JSON using pattern 4 (partial JSON reconstruction)")
+            except (json.JSONDecodeError, Exception) as e:
+                logger.warning("Pattern 4 JSON reconstruction failed: %s", e)
 
         # Extract requirements from parsed JSON
         if json_data:
@@ -320,14 +425,20 @@ class AAChatService:
                         delivery_standards=req_data.get('delivery_standards', []),
                     ))
             logger.info("Extracted %d requirements from LLM response", len(requirements))
-        else:
-            logger.warning("No JSON found in LLM response, requirements will be empty")
+
+        # Fallback: if no JSON found and user_message provided, extract from user message
+        if not requirements and user_message:
+            logger.warning("No JSON found in LLM response, using fallback extraction")
+            requirements = self._extract_requirements_fallback(user_message)
 
         # Clean up internal markers that shouldn't be shown to users
         clean_content = re.sub(r'#{1,3}\s*第[一二]部分[：:]\s*对话内容\s*', '', clean_content)
         clean_content = re.sub(r'#{1,3}\s*第[一二]部分[：:]\s*需求\s*JSON.*', '', clean_content, flags=re.IGNORECASE)
         clean_content = re.sub(r'#{1,3}\s*对话内容\s*\n?', '', clean_content)
         clean_content = re.sub(r'#{1,3}\s*需求\s*JSON.*', '', clean_content, flags=re.IGNORECASE | re.DOTALL)
+        # Also remove any remaining JSON code blocks from display content
+        clean_content = re.sub(r'```json[\s\S]*?```', '', clean_content)
+        clean_content = re.sub(r'```[\s\S]*?\{[\s\S]*?"requirements"[\s\S]*?```', '', clean_content)
         clean_content = clean_content.strip()
 
         return ChatResponse(
@@ -384,7 +495,7 @@ class AAChatService:
                 )
                 response_text = response.choices[0].message.content or ''
 
-            return self._parse_response(response_text)
+            return self._parse_response(response_text, user_message=user_message)
 
         except Exception as e:
             logger.error(f"LLM call failed: {e}")
@@ -598,7 +709,7 @@ class AAChatService:
 
             # Parse the complete response to extract requirements (fallback if not sent during stream)
             logger.info("Stream complete. Full response length: %d", len(full_response))
-            parsed = self._parse_response(full_response)
+            parsed = self._parse_response(full_response, user_message=user_message)
             logger.info("Parsed requirements count: %d", len(parsed.requirements))
 
             # Clean the content for display (remove internal markers)
