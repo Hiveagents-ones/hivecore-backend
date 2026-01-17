@@ -83,17 +83,26 @@ def _collect_usage_to_hub(
     try:
         from ..observability import UsageCollector
 
+        project_id = getattr(_config, "current_project_id", None)
+        logger.info(
+            f"[Tracing] Collecting usage to hub: "
+            f"model={model_name}, project_id={project_id}, "
+            f"input_tokens={getattr(usage, 'input_tokens', 'N/A')}, "
+            f"output_tokens={getattr(usage, 'output_tokens', 'N/A')}"
+        )
+
         collector = UsageCollector()
         collector.collect_from_chat_usage(
             usage=usage,
             agent_id=agent_id,
             agent_name=agent_name,
             model_name=model_name,
-            project_id=getattr(_config, "current_project_id", None),
+            project_id=project_id,
         )
+        logger.info("[Tracing] Usage collected successfully")
     except Exception as e:
-        # Observability should not affect main flow
-        logger.debug("Failed to collect usage to ObservabilityHub: %s", e)
+        # Observability should not affect main flow - but log as warning for debugging
+        logger.warning("Failed to collect usage to ObservabilityHub: %s", e)
 
 
 def _trace_sync_generator_wrapper(

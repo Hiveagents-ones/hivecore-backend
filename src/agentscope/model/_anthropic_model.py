@@ -295,11 +295,27 @@ class AnthropicChatModel(ChatModelBase):
                         metadata = content_block.input
 
         usage = None
+        # 诊断日志：检查 GLM-4.7 是否返回 usage 数据
+        logger.info(
+            f"[Anthropic] Response usage check: "
+            f"has_usage={hasattr(response, 'usage')}, "
+            f"usage_value={getattr(response, 'usage', 'N/A')}, "
+            f"model={self.model_name}"
+        )
         if response.usage:
             usage = ChatUsage(
                 input_tokens=response.usage.input_tokens,
                 output_tokens=response.usage.output_tokens,
                 time=(datetime.now() - start_datetime).total_seconds(),
+            )
+            logger.info(
+                f"[Anthropic] Usage captured: "
+                f"input_tokens={usage.input_tokens}, "
+                f"output_tokens={usage.output_tokens}"
+            )
+        else:
+            logger.warning(
+                f"[Anthropic] No usage data in response for model {self.model_name}"
             )
 
         parsed_response = ChatResponse(

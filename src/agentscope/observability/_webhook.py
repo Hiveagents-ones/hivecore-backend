@@ -209,12 +209,19 @@ class WebhookExporter:
         try:
             import json
 
+            logger.info(
+                f"[WebhookExporter] Pushing {endpoint} to {url}, "
+                f"has_api_key={bool(self.api_key)}, "
+                f"data_keys={list(data.keys())}"
+            )
+
             resp = self.session.post(
                 url,
                 data=json.dumps(data, default=str),
                 timeout=self.timeout,
             )
             if resp.status_code == 201:
+                logger.info(f"[WebhookExporter] Successfully pushed {endpoint}")
                 return True
             else:
                 logger.warning(
