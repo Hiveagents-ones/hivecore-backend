@@ -1290,8 +1290,16 @@ def _collect_claude_code_usage(usage: dict[str, Any]) -> None:
     try:
         from agentscope import _config
 
+        trace_enabled = getattr(_config, "trace_enabled", False)
+        project_id = getattr(_config, "current_project_id", None)
+        logger.info(
+            "[ClaudeCode] _collect_claude_code_usage: trace_enabled=%s, project_id=%s",
+            trace_enabled, project_id
+        )
+
         # Check if tracing is enabled
-        if not getattr(_config, "trace_enabled", False):
+        if not trace_enabled:
+            logger.info("[ClaudeCode] Tracing not enabled, skipping usage collection")
             return
 
         input_tokens = usage.get("input_tokens", 0)
@@ -1337,7 +1345,7 @@ def _collect_claude_code_usage(usage: dict[str, Any]) -> None:
         )
 
     except Exception as e:
-        logger.debug("[ClaudeCode] Failed to collect usage: %s", e)
+        logger.warning("[ClaudeCode] Failed to collect usage: %s", e)
 
 
 def _log_claude_code_result(output: dict[str, Any]) -> None:
