@@ -612,6 +612,12 @@ class ExecutionCheckpoint(TenantModelMixin):
     # Loop state tracking
     current_iteration = models.IntegerField(default=0, help_text='Current ReAct iteration')
 
+    # LLM conversation history for stepped execution
+    llm_messages = models.JSONField(
+        default=list,
+        help_text='LLM message history for SteppedReActExecutor resume'
+    )
+
     # Round coordination
     inner_round_number = models.IntegerField(default=1, help_text='Inner round within project execution')
 

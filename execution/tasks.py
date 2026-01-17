@@ -735,7 +735,7 @@ def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', 
         logger.warning(f"[sync_filetree] Failed to sync filetree: {e}")
 
 
-@shared_task(bind=True, max_retries=1, time_limit=600, soft_time_limit=580)
+@shared_task(bind=True, max_retries=2, time_limit=7200, soft_time_limit=7100)
 def execute_tool_task(
     self,
     execution_round_id: str,
@@ -744,7 +744,12 @@ def execute_tool_task(
 ):
     """Execute a single tool call (e.g., claude_code_edit).
 
-    This is the longest-running task (~30s to 8min for ClaudeCode).
+    Per-Tool-Call 架构关键任务:
+    - 工具执行可能需要 1-60 分钟（ClaudeCode 复杂任务）
+    - 不使用严格的时间限制，而是依赖 ClaudeCode 自身的 max_turns 限制
+    - time_limit=7200 是极端情况保护（2小时）
+    - Worker 只用于工具执行，Agent 推理在单独的任务中
+
     After completion, it syncs filetree and triggers Agent resume if all tools done.
 
     Args:
@@ -861,7 +866,7 @@ def execute_tool_task(
         return {'status': 'error', 'error': error_msg}
 
 
-@shared_task(bind=True, max_retries=1, time_limit=1200, soft_time_limit=1180)
+@shared_task(bind=True, max_retries=20, time_limit=180, soft_time_limit=170)
 def agent_reasoning_task(
     self,
     execution_round_id: str,
@@ -869,10 +874,13 @@ def agent_reasoning_task(
     node_id: str,
     checkpoint_id: str | None = None,
 ):
-    """Execute Agent task via complete ReAct loop (may take 5-20 minutes).
+    """Execute Agent single-step reasoning (Per-Tool-Call 架构).
 
-    Runs the full Agent execution including LLM reasoning and tool calls.
-    The agent.reply() method handles the complete ReAct loop internally.
+    关键变化:
+    - time_limit 降低到 180 秒（每步只做一次 LLM 推理）
+    - 如果 LLM 返回工具调用，挂起并调度 execute_tool_task
+    - 工具完成后会再次调度此任务恢复推理
+    - 使用轮次限制（max_iterations）而非时间限制
 
     Args:
         execution_round_id: UUID of the ExecutionRound
@@ -880,13 +888,13 @@ def agent_reasoning_task(
         node_id: Node ID in TaskGraph
         checkpoint_id: Optional checkpoint ID for resume
     """
-    import asyncio
     from asgiref.sync import async_to_sync
     from execution.models import ExecutionRound, ExecutionCheckpoint
+    from execution.stepped_executor import SteppedReActExecutor, StepStatus
 
     logger.info(
         f"[agent_reasoning_task] Agent {agent_id} "
-        f"{'resuming' if checkpoint_id else 'starting'}"
+        f"{'resuming from checkpoint' if checkpoint_id else 'starting fresh'}"
     )
 
     try:
@@ -967,6 +975,10 @@ def agent_reasoning_task(
         if not task_graph_state:
             raise ValueError(f"No task_graph_state found for round {execution_round_id}")
 
+        # Get execution options for max_iterations
+        options = execution_round.options or {}
+        max_iterations = options.get('max_iterations', 20)
+
         agent = create_agent_for_task(
             agent_id=agent_id,
             node_id=node_id,
@@ -974,104 +986,168 @@ def agent_reasoning_task(
             workspace_dir=workspace_path,
         )
 
+        # Create SteppedReActExecutor
+        executor = SteppedReActExecutor(
+            agent=agent,
+            max_iterations=max_iterations,
+            workspace_dir=workspace_path,
+        )
+
         # Restore from checkpoint if resuming
+        tool_results = None
         if checkpoint_id:
             checkpoint = ExecutionCheckpoint.objects.get(id=checkpoint_id)
             checkpoint.mark_resuming()
 
-            # Restore Agent state
-            agent.load_state_dict(checkpoint.agent_state)
+            # Restore executor state
+            executor.restore_state(
+                agent_state=checkpoint.agent_state or {},
+                llm_messages=checkpoint.llm_messages or [],
+                current_iteration=checkpoint.current_iteration or 0,
+            )
 
-            # Inject tool results into memory
-            for tool_call_id, result in checkpoint.tool_results.items():
-                from agentscope.message import Msg
-                tool_result_msg = Msg(
-                    "system",
-                    [{
-                        "type": "tool_result",
-                        "tool_use_id": tool_call_id,
-                        "content": str(result),
-                    }]
-                )
-                async_to_sync(agent.memory.add)(tool_result_msg)
+            # Get tool results from checkpoint
+            tool_results = checkpoint.tool_results or {}
+            logger.info(
+                f"[agent_reasoning_task] Restored from checkpoint: "
+                f"iteration={checkpoint.current_iteration}, tool_results={len(tool_results)}"
+            )
         else:
             checkpoint = None
 
-        # Execute agent task using reply() method
-        # Note: ModularAgent.reply() implements a complete ReAct loop with tool calling
-        # This is a simplified version that doesn't suspend on tool calls
-        from agentscope.message import Msg
+        # Prepare initial message (only for first call)
+        initial_msg = None
+        if not checkpoint_id:
+            from agentscope.message import Msg
 
-        # Create initial message with the task requirement
-        requirement_text = task_graph_state.get('plan', {}).get('requirement_map', {})
-        node_requirement = None
-        for node in task_graph_state.get('nodes', []):
-            if node['node_id'] == node_id:
-                node_requirement = node.get('requirement', '')
-                break
+            # Get node requirement
+            node_requirement = None
+            for node in task_graph_state.get('nodes', []):
+                if node['node_id'] == node_id:
+                    node_requirement = node.get('requirement', '')
+                    break
 
-        # User message with explicit action instruction
-        task_content = node_requirement or f"请执行你的任务: {agent_id}"
-        initial_msg = Msg(
-            name="user",
-            content=f"{task_content}\n\n请立即调用 claude_code_edit 工具完成此任务。",
-            role="user",
+            task_content = node_requirement or f"请执行你的任务: {agent_id}"
+            initial_msg = Msg(
+                name="user",
+                content=f"{task_content}\n\n请立即调用 claude_code_edit 工具完成此任务。",
+                role="user",
+            )
+
+        logger.info(f"[agent_reasoning_task] Agent {agent_id} executing step...")
+
+        # Execute single step
+        step_result = async_to_sync(executor.step)(
+            input_msg=initial_msg,
+            tool_results=tool_results,
         )
 
-        logger.info(f"[agent_reasoning_task] Agent {agent_id} executing task...")
-
-        # Execute the complete task
-        response_msg = async_to_sync(agent.reply)(initial_msg)
-
-        # Agent completed
-        logger.info(f"[agent_reasoning_task] Agent {agent_id} completed")
-
-        if checkpoint:
-            checkpoint.mark_completed()
-
-        # Sync filetree after agent completion
-        try:
-            from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
-            workspace = AWSRuntimeWorkspace(
-                execution_id=f"exec-{execution_round_id[:8]}",
-                tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else f"tenant-{execution_round.project_id}",
-                project_id=str(execution_round.project_id) if execution_round.project_id else None,
-                cluster_name=cluster,
-                region=region,
-            )
-            async_to_sync(workspace.attach)(task_arn)
-            sync_filetree_incremental(
-                execution_round,
-                workspace,
-                agent_name=agent_id,
-                tool_name='reply',
-            )
-        except Exception as sync_err:
-            logger.warning(f"[agent_reasoning_task] Filetree sync failed: {sync_err}")
-
-        # Notify completion handler to trigger next agents or acceptance
-        logger.info(f"[agent_reasoning_task] Triggering agent_completion_handler for node {node_id}")
-        agent_completion_handler.delay(
-            execution_round_id,
-            agent_id,
-            node_id,
+        logger.info(
+            f"[agent_reasoning_task] Step result: status={step_result.status.value}, "
+            f"iteration={step_result.current_iteration}, tool_calls={len(step_result.tool_calls)}"
         )
 
-        # Extract response text
-        response_text = ""
-        if response_msg:
-            response_text = response_msg.get_text_content() if hasattr(response_msg, 'get_text_content') else str(response_msg.content)
+        # Handle step result
+        if step_result.status == StepStatus.NEED_TOOL_EXECUTION:
+            # 需要执行工具 - 保存 Checkpoint，调度工具任务，然后结束（释放 Worker）
+            logger.info(
+                f"[agent_reasoning_task] Suspending for tool execution: "
+                f"{[tc.name for tc in step_result.tool_calls]}"
+            )
 
-        return {
-            'status': 'completed',
-            'agent_id': agent_id,
-            'node_id': node_id,
-            'result': response_text[:500] if response_text else 'No response',
-        }
+            # Create or update checkpoint
+            if not checkpoint:
+                checkpoint = ExecutionCheckpoint.objects.create(
+                    execution_round=execution_round,
+                    agent_id=agent_id,
+                    node_id=node_id,
+                )
+
+            checkpoint.agent_state = step_result.agent_state
+            checkpoint.llm_messages = step_result.llm_messages
+            checkpoint.current_iteration = step_result.current_iteration
+            checkpoint.pending_tool_calls = [tc.to_dict() for tc in step_result.tool_calls]
+            checkpoint.tool_results = {}  # 清空，等待新结果
+            checkpoint.status = 'suspended'
+            checkpoint.save()
+
+            # Schedule tool execution tasks
+            for tool_call in step_result.tool_calls:
+                logger.info(
+                    f"[agent_reasoning_task] Scheduling execute_tool_task: {tool_call.name}"
+                )
+                execute_tool_task.delay(
+                    execution_round_id,
+                    str(checkpoint.id),
+                    tool_call.to_dict(),
+                )
+
+            return {
+                'status': 'suspended',
+                'agent_id': agent_id,
+                'node_id': node_id,
+                'iteration': step_result.current_iteration,
+                'tool_calls_count': len(step_result.tool_calls),
+            }
+
+        elif step_result.status in (StepStatus.COMPLETED, StepStatus.MAX_ITERATIONS):
+            # Agent 完成或达到最大轮次
+            logger.info(
+                f"[agent_reasoning_task] Agent {agent_id} completed: "
+                f"status={step_result.status.value}, iterations={step_result.current_iteration}"
+            )
+
+            if checkpoint:
+                checkpoint.mark_completed()
+
+            # Sync filetree after agent completion
+            try:
+                sync_filetree_incremental(
+                    execution_round,
+                    workspace,
+                    agent_name=agent_id,
+                    tool_name='step',
+                )
+            except Exception as sync_err:
+                logger.warning(f"[agent_reasoning_task] Filetree sync failed: {sync_err}")
+
+            # Notify completion handler to trigger next agents or acceptance
+            logger.info(f"[agent_reasoning_task] Triggering agent_completion_handler for node {node_id}")
+            agent_completion_handler.delay(
+                execution_round_id,
+                agent_id,
+                node_id,
+            )
+
+            return {
+                'status': 'completed',
+                'agent_id': agent_id,
+                'node_id': node_id,
+                'iterations': step_result.current_iteration,
+                'result': step_result.response_text[:500] if step_result.response_text else 'No response',
+            }
+
+        else:
+            # Error
+            error_msg = step_result.error_message or 'Unknown error'
+            logger.error(f"[agent_reasoning_task] Step failed: {error_msg}")
+
+            if checkpoint:
+                checkpoint.status = 'failed'
+                checkpoint.save()
+
+            return {
+                'status': 'error',
+                'agent_id': agent_id,
+                'node_id': node_id,
+                'error': error_msg,
+            }
 
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}"
         logger.error(f"[agent_reasoning_task] Failed: {error_msg}")
+        import traceback
+        logger.error(f"[agent_reasoning_task] Traceback: {traceback.format_exc()}")
         return {'status': 'error', 'error': error_msg}
 
 
