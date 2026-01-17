@@ -433,9 +433,19 @@ class SteppedReActExecutor:
 
     def _get_agent_state(self) -> dict[str, Any]:
         """获取 Agent 状态快照。"""
-        if hasattr(self.agent, 'to_dict'):
-            return self.agent.to_dict()
-        return {}
+        try:
+            if hasattr(self.agent, 'to_dict'):
+                state = self.agent.to_dict()
+                if state:
+                    return state
+        except Exception as e:
+            logger.warning(f"[SteppedReActExecutor] Failed to get agent state: {e}")
+        # 返回基本状态信息，确保不为空
+        return {
+            "agent_id": getattr(self.agent, 'agent_id', 'unknown'),
+            "name": getattr(self.agent, 'name', 'unknown'),
+            "iteration": self.current_iteration,
+        }
 
     def _supports_tool_use_format(self) -> bool:
         """检查 LLM 是否支持原生 tool_use 格式。"""
