@@ -1399,12 +1399,12 @@ async def initialize_hivecore_components_for_task(
 ) -> dict:
     """初始化 HiveCore 核心组件（用于 Per-Tool-Call 任务）。
 
-    这是一个轻量级的初始化函数，只初始化规划和 Agent 调度所需的组件，
-    不启动 ECS 容器或配置 WebhookExporter。
+    这是一个轻量级的初始化函数，初始化规划和 Agent 调度所需的组件，
+    以及 WebhookExporter 用于推送 token 统计。不启动 ECS 容器。
 
     Args:
         project: Django Project 实例
-        execution_round: ExecutionRound 实例
+        execution_round: ExecutionRound 实例（需要 select_related('tenant')）
         llm: LLM 模型实例
         workspace_dir: 工作目录路径
 
@@ -1432,8 +1432,46 @@ async def initialize_hivecore_components_for_task(
         from agentscope import _config
         _config.trace_enabled = True
         _config.current_project_id = str(project.id)
+        logger.info(
+            f"[initialize_hivecore_components_for_task] Tracing enabled: "
+            f"project_id={_config.current_project_id}"
+        )
     except Exception as e:
         logger.warning(f"[initialize_hivecore_components_for_task] Failed to enable tracing: {e}")
+
+    # ⭐ 配置 WebhookExporter 用于推送 token 统计
+    try:
+        from agentscope.observability import ObservabilityHub, WebhookExporter
+
+        backend_url = getattr(settings, 'INTERNAL_API_URL', 'http://localhost:8000')
+        observability_api_url = f"{backend_url}/api/v1/observability"
+
+        # 获取 tenant API key
+        api_key = None
+        if execution_round.tenant and execution_round.tenant.api_key:
+            api_key = execution_round.tenant.api_key
+
+        logger.info(
+            f"[initialize_hivecore_components_for_task] Configuring WebhookExporter: "
+            f"url={observability_api_url}, has_api_key={bool(api_key)}"
+        )
+
+        exporter = WebhookExporter(
+            api_url=observability_api_url,
+            api_key=api_key,
+            timeout=10.0,
+            async_mode=True,
+            extra_headers={
+                "X-Execution-Round": str(execution_round.id),
+                "X-Tenant-Id": str(execution_round.tenant_id) if execution_round.tenant_id else "",
+            },
+        )
+
+        hub = ObservabilityHub()
+        hub.set_webhook(exporter)
+        logger.info("[initialize_hivecore_components_for_task] WebhookExporter configured successfully")
+    except Exception as e:
+        logger.warning(f"[initialize_hivecore_components_for_task] Failed to configure WebhookExporter: {e}")
 
     # 初始化 Agent 注册表
     from execution.services.agent_registry import AgentRegistryService
