@@ -6,6 +6,7 @@ Provides tenant isolation at the row level using tenant_id field.
 
 import uuid
 import secrets
+from decimal import Decimal
 from django.db import models
 from django.contrib.auth.models import User
 
@@ -53,6 +54,20 @@ class Tenant(models.Model):
         verbose_name='Max agents per project'
     )
 
+    # Wallet
+    wallet_balance = models.DecimalField(
+        max_digits=20,
+        decimal_places=10,
+        default=Decimal('0'),
+        verbose_name='Wallet balance (USD)'
+    )
+    overdraft_limit = models.DecimalField(
+        max_digits=20,
+        decimal_places=10,
+        default=Decimal('0'),
+        verbose_name='Overdraft limit (USD)'
+    )
+
     # Status
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -81,6 +96,14 @@ class Tenant(models.Model):
         self.api_key = self._generate_api_key()
         self.save(update_fields=['api_key', 'updated_at'])
         return self.api_key
+
+    def get_available_balance(self) -> Decimal:
+        """Get available balance (balance + overdraft limit)."""
+        return self.wallet_balance + self.overdraft_limit
+
+    def can_start_new_task(self) -> bool:
+        """Check if tenant can start a new task based on available balance."""
+        return self.get_available_balance() > Decimal('0')
 
 
 class TenantUser(models.Model):
@@ -121,3 +144,80 @@ class TenantUser(models.Model):
     @property
     def is_admin(self):
         return self.role in (self.Role.OWNER, self.Role.ADMIN)
+
+
+class WalletTransaction(models.Model):
+    """Wallet transaction record for audit and tracking.
+
+    Records all deposits, deductions, refunds, and adjustments.
+    """
+
+    class TransactionType(models.TextChoices):
+        DEPOSIT = 'deposit', 'Deposit'
+        DEDUCTION = 'deduction', 'Deduction'
+        REFUND = 'refund', 'Refund'
+        ADJUSTMENT = 'adjustment', 'Adjustment'
+        INITIAL = 'initial', 'Initial Grant'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant,
+        on_delete=models.CASCADE,
+        related_name='wallet_transactions'
+    )
+
+    # Transaction details
+    transaction_type = models.CharField(
+        max_length=20,
+        choices=TransactionType.choices,
+        verbose_name='Transaction type'
+    )
+    amount = models.DecimalField(
+        max_digits=20,
+        decimal_places=10,
+        verbose_name='Amount (positive=credit, negative=debit)'
+    )
+    balance_after = models.DecimalField(
+        max_digits=20,
+        decimal_places=10,
+        verbose_name='Balance after transaction'
+    )
+
+    # Related records
+    usage_record = models.ForeignKey(
+        'observability.UsageRecord',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='wallet_transactions',
+        help_text='Related UsageRecord for toolkit deductions'
+    )
+    execution_round = models.ForeignKey(
+        'execution.ExecutionRound',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='wallet_transactions',
+        help_text='Related ExecutionRound'
+    )
+
+    # Metadata
+    description = models.TextField(blank=True, verbose_name='Description')
+    source = models.CharField(
+        max_length=50,
+        blank=True,
+        verbose_name='Transaction source'
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = 'Wallet Transaction'
+        verbose_name_plural = 'Wallet Transactions'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['tenant', 'created_at']),
+            models.Index(fields=['tenant', 'transaction_type']),
+        ]
+
+    def __str__(self):
+        return f"{self.tenant.name}: {self.get_transaction_type_display()} {self.amount}"

@@ -534,6 +534,34 @@ LOGGING = {
         'level': 'INFO',
     },
 }
+
+# =============================================================================
+# Wallet System Configuration
+# =============================================================================
+from decimal import Decimal
+
+# Default initial balance for new users (USD)
+WALLET_INITIAL_BALANCE = Decimal(os.environ.get('WALLET_INITIAL_BALANCE', '1.00'))
+
+# Default overdraft limit (USD)
+WALLET_DEFAULT_OVERDRAFT = Decimal(os.environ.get('WALLET_DEFAULT_OVERDRAFT', '0.50'))
+
+# Per-tier wallet configuration
+WALLET_TIER_CONFIG = {
+    'free': {
+        'initial_balance': Decimal(os.environ.get('WALLET_FREE_INITIAL', '1.00')),
+        'overdraft_limit': Decimal(os.environ.get('WALLET_FREE_OVERDRAFT', '0.50')),
+    },
+    'team': {
+        'initial_balance': Decimal(os.environ.get('WALLET_TEAM_INITIAL', '10.00')),
+        'overdraft_limit': Decimal(os.environ.get('WALLET_TEAM_OVERDRAFT', '5.00')),
+    },
+    'business': {
+        'initial_balance': Decimal(os.environ.get('WALLET_BUSINESS_INITIAL', '100.00')),
+        'overdraft_limit': Decimal(os.environ.get('WALLET_BUSINESS_OVERDRAFT', '50.00')),
+    },
+}
+
 # =============================================================================
 # API Keys from AWS Secrets Manager
 # =============================================================================

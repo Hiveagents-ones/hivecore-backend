@@ -131,6 +131,19 @@ class IngestUsageView(APIView):
             span_id=data.get('span_id', ''),
         )
 
+        # Deduct from wallet
+        if cost_usd_decimal > 0:
+            try:
+                from tenants.wallet import deduct_for_usage
+                deduct_for_usage(
+                    tenant=tenant,
+                    cost_usd=cost_usd_decimal,
+                    usage_record=usage,
+                    description=f"LLM: {data['model_name']} ({data['total_tokens']} tokens)",
+                )
+            except Exception as e:
+                logger.warning(f"[IngestUsage] Wallet deduction failed: {e}")
+
         # Publish SSE event with progress to execution channel
         self._publish_sse(request, tenant, usage)
 

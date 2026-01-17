@@ -149,6 +149,10 @@ class OAuthBaseView(APIView):
                 role=TenantUser.Role.OWNER,
             )
 
+            # Initialize wallet for new tenant
+            from tenants.wallet import initialize_wallet_for_tenant
+            initialize_wallet_for_tenant(tenant)
+
             # Create default project for new user
             Project.objects.create(
                 tenant=tenant,
@@ -741,6 +745,11 @@ class PhoneLoginView(APIView):
                         user=user,
                         role=TenantUser.Role.OWNER,
                     )
+
+                    # Initialize wallet for new tenant
+                    from tenants.wallet import initialize_wallet_for_tenant
+                    initialize_wallet_for_tenant(tenant)
+
                     Project.objects.create(
                         tenant=tenant,
                         name='默认项目',

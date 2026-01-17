@@ -128,14 +128,14 @@ def _save_claude_code_usage(result, execution_round, checkpoint, tool_call):
         from observability.models import UsageRecord
 
         # Create UsageRecord for ClaudeCode usage
-        UsageRecord.objects.create(
+        usage_record = UsageRecord.objects.create(
             tenant=execution_round.tenant,
             project=execution_round.project,
             timestamp=timezone.now(),
             agentscope_project_id=str(execution_round.project_id),
             agentscope_agent_id=f"claude_code_{checkpoint.agent_id}",
             agent_name=f"ClaudeCode ({checkpoint.agent_id})",
-            model_name="claude-sonnet-4",  # ClaudeCode uses Claude Sonnet
+            model_name="GLM-4",  # ClaudeCode uses GLM via Zhipu API
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             total_tokens=input_tokens + output_tokens,
@@ -143,6 +143,21 @@ def _save_claude_code_usage(result, execution_round, checkpoint, tool_call):
             duration_ms=0,  # Duration not available from ClaudeCode
             span_id=tool_call.get('id', ''),
         )
+
+        # Deduct from wallet
+        if total_cost_usd > 0:
+            try:
+                from decimal import Decimal
+                from tenants.wallet import deduct_for_usage
+                deduct_for_usage(
+                    tenant=execution_round.tenant,
+                    cost_usd=Decimal(str(total_cost_usd)),
+                    usage_record=usage_record,
+                    execution_round=execution_round,
+                    description=f"ClaudeCode: {input_tokens + output_tokens} tokens",
+                )
+            except Exception as e:
+                logger.warning(f"[_save_claude_code_usage] Wallet deduction failed: {e}")
 
         logger.info(
             f"[_save_claude_code_usage] Saved ClaudeCode usage: "
@@ -1608,6 +1623,20 @@ def execute_project_task_v2(self, execution_round_id: str):
     except ExecutionRound.DoesNotExist:
         logger.error(f"ExecutionRound {execution_round_id} not found")
         return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    # Check wallet balance before starting
+    if execution_round.tenant:
+        from tenants.wallet import check_balance_for_new_task
+        can_start, message = check_balance_for_new_task(execution_round.tenant)
+        if not can_start:
+            logger.warning(f"[execute_project_task_v2] Insufficient balance: {message}")
+            execution_round.fail(f"Insufficient balance: {message}")
+            _publish_status_change(execution_round, 'failed', message)
+            return {
+                'status': 'error',
+                'error': 'insufficient_balance',
+                'message': message,
+            }
 
     # Mark as running
     execution_round.start()
