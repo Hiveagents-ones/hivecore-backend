@@ -96,6 +96,63 @@ def _publish_status_change(execution_round, status: str, message: str = '', extr
     )
 
 
+def _save_claude_code_usage(result, execution_round, checkpoint, tool_call):
+    """Save ClaudeCode token usage to UsageRecord table.
+
+    Extracts usage metadata from ToolResponse and creates a UsageRecord
+    for ClaudeCode's token consumption (separate from Agent LLM calls).
+
+    Args:
+        result: ToolResponse from tool execution
+        execution_round: ExecutionRound instance
+        checkpoint: ExecutionCheckpoint instance
+        tool_call: The tool call dict
+    """
+    try:
+        # Check if result has metadata with claude_code_usage
+        if not hasattr(result, 'metadata') or not result.metadata:
+            return
+
+        usage = result.metadata.get('claude_code_usage')
+        if not usage:
+            return
+
+        input_tokens = usage.get('input_tokens', 0)
+        output_tokens = usage.get('output_tokens', 0)
+        total_cost_usd = usage.get('total_cost_usd', 0)
+
+        if input_tokens == 0 and output_tokens == 0:
+            return
+
+        from django.utils import timezone
+        from observability.models import UsageRecord
+
+        # Create UsageRecord for ClaudeCode usage
+        UsageRecord.objects.create(
+            tenant=execution_round.tenant,
+            project=execution_round.project,
+            timestamp=timezone.now(),
+            agentscope_project_id=str(execution_round.project_id),
+            agentscope_agent_id=f"claude_code_{checkpoint.agent_id}",
+            agent_name=f"ClaudeCode ({checkpoint.agent_id})",
+            model_name="claude-sonnet-4",  # ClaudeCode uses Claude Sonnet
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=input_tokens + output_tokens,
+            cost_usd=total_cost_usd,
+            duration_ms=0,  # Duration not available from ClaudeCode
+            span_id=tool_call.get('id', ''),
+        )
+
+        logger.info(
+            f"[_save_claude_code_usage] Saved ClaudeCode usage: "
+            f"input={input_tokens}, output={output_tokens}, cost=${total_cost_usd:.6f}"
+        )
+
+    except Exception as e:
+        logger.warning(f"[_save_claude_code_usage] Failed to save usage: {e}")
+
+
 @shared_task(bind=True, max_retries=0, time_limit=3600, soft_time_limit=3500)
 def execute_project_task(self, execution_round_id: str):
     """Execute a project in the background.
@@ -743,6 +800,9 @@ def execute_tool_task(
 
         # Run tool execution
         result = async_to_sync(toolkit.call_tool_function)(tool_call)
+
+        # ⭐ 提取并保存 ClaudeCode 的 token 统计
+        _save_claude_code_usage(result, execution_round, checkpoint, tool_call)
 
         # Sync filetree after tool execution (now a sync function)
         sync_filetree_incremental(
