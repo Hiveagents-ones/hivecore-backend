@@ -916,6 +916,17 @@ def agent_reasoning_task(
             workspace=workspace_path,
         )
 
+        # ⭐ 设置 tracing（每个 task 都需要，因为可能在不同的 worker 进程中）
+        try:
+            from agentscope import _config
+            _config.trace_enabled = True
+            _config.current_project_id = str(execution_round.project_id)
+            logger.info(
+                f"[agent_reasoning_task] Tracing enabled: project_id={_config.current_project_id}"
+            )
+        except Exception as e:
+            logger.warning(f"[agent_reasoning_task] Failed to enable tracing: {e}")
+
         # Load or create Agent
         from execution.hivecore_runner import create_agent_for_task
 
