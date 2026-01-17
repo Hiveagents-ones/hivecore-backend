@@ -1265,6 +1265,39 @@ def finalize_execution_task(
             logger.info(f"[finalize_execution_task] Stopping ECS container {task_arn}")
             async_to_sync(workspace.stop)()
 
+        # ⭐ 聚合 UsageRecord 数据到 ExecutionRound
+        try:
+            from django.db.models import Sum, Count
+            from observability.models import UsageRecord
+
+            project_id = str(execution_round.project_id)
+
+            # 通过 agentscope_project_id 聚合 UsageRecord
+            usage_stats = UsageRecord.objects.filter(
+                agentscope_project_id=project_id
+            ).aggregate(
+                total_tokens=Sum('total_tokens'),
+                total_cost=Sum('cost_usd'),
+                total_calls=Count('id'),
+            )
+
+            tokens = usage_stats['total_tokens'] or 0
+            cost = usage_stats['total_cost'] or 0
+            calls = usage_stats['total_calls'] or 0
+
+            logger.info(
+                f"[finalize_execution_task] Aggregating UsageRecord: "
+                f"project_id={project_id}, tokens={tokens}, cost={cost}, calls={calls}"
+            )
+
+            execution_round.total_tokens = tokens
+            execution_round.total_cost_usd = cost
+            execution_round.total_llm_calls = calls
+            execution_round.save(update_fields=['total_tokens', 'total_cost_usd', 'total_llm_calls', 'updated_at'])
+
+        except Exception as e:
+            logger.warning(f"[finalize_execution_task] Failed to aggregate UsageRecord: {e}")
+
         # Update execution status
         if failed:
             execution_round.fail(error_message)
