@@ -1317,10 +1317,11 @@ def _collect_claude_code_usage(usage: dict[str, Any]) -> None:
         from agentscope.model._model_usage import ChatUsage
 
         # Calculate cost if not provided (Claude Sonnet pricing)
-        # Input: $3/M tokens, Output: $15/M tokens
+        # ClaudeCode uses Zhipu's Anthropic-compatible API, actually runs GLM
+        # GLM pricing: $0.00021/1K tokens for both input and output
         total_cost = usage.get("total_cost_usd", 0)
         if total_cost == 0:
-            total_cost = (input_tokens * 3 + output_tokens * 15) / 1_000_000
+            total_cost = (input_tokens + output_tokens) * 0.00021 / 1000
 
         chat_usage = ChatUsage(
             input_tokens=input_tokens,
@@ -1330,7 +1331,7 @@ def _collect_claude_code_usage(usage: dict[str, Any]) -> None:
 
         collector.collect_from_chat_usage(
             usage=chat_usage,
-            model_name="claude-sonnet-4",
+            model_name="GLM-4",  # Actually uses GLM via Zhipu API
             agent_id="claude_code",
             agent_name="ClaudeCode",
             project_id=project_id,
