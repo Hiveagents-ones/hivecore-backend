@@ -49,6 +49,7 @@ class UsageCollector:
         model_name: str,
         project_id: str | None = None,
         span_id: str | None = None,
+        cost_override: float | None = None,
     ) -> UsageRecord:
         """Create a UsageRecord from ChatUsage and store it.
 
@@ -65,17 +66,22 @@ class UsageCollector:
                 The project ID if available.
             span_id (`str | None`, optional):
                 The OpenTelemetry span ID if available.
+            cost_override (`float | None`, optional):
+                Override the calculated cost with this value.
 
         Returns:
             `UsageRecord`:
                 The created and stored usage record.
         """
-        # Calculate cost based on model pricing
-        cost_usd = calculate_cost(
-            input_tokens=usage.input_tokens,
-            output_tokens=usage.output_tokens,
-            model_name=model_name,
-        )
+        # Calculate cost based on model pricing (or use override)
+        if cost_override is not None:
+            cost_usd = cost_override
+        else:
+            cost_usd = calculate_cost(
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                model_name=model_name,
+            )
 
         record = UsageRecord(
             timestamp=datetime.now(),

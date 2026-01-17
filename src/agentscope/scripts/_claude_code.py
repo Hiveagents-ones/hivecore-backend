@@ -697,11 +697,13 @@ async def _claude_code_edit_in_ecs(
                     }
                 }
                 logger.info(
-                    "[ClaudeCode] Token usage: input=%d, output=%d, cost=$%.6f",
+                    "[ClaudeCode] Token usage (ECS): input=%d, output=%d, cost=$%.6f",
                     usage_metadata["claude_code_usage"]["input_tokens"],
                     usage_metadata["claude_code_usage"]["output_tokens"],
                     usage_metadata["claude_code_usage"]["total_cost_usd"],
                 )
+                # ⭐ 直接推送到 ObservabilityHub
+                _collect_claude_code_usage(usage_metadata["claude_code_usage"])
 
             if result_type == "success":
                 content = final_result.get("output", "Code editing completed")
@@ -994,11 +996,13 @@ async def _claude_code_edit_in_container(
                     }
                 }
                 logger.info(
-                    "[ClaudeCode] Token usage: input=%d, output=%d, cost=$%.6f",
+                    "[ClaudeCode] Token usage (Docker): input=%d, output=%d, cost=$%.6f",
                     usage_metadata["claude_code_usage"]["input_tokens"],
                     usage_metadata["claude_code_usage"]["output_tokens"],
                     usage_metadata["claude_code_usage"]["total_cost_usd"],
                 )
+                # ⭐ 直接推送到 ObservabilityHub
+                _collect_claude_code_usage(usage_metadata["claude_code_usage"])
 
             if is_error:
                 return ToolResponse(
@@ -1272,6 +1276,68 @@ def _log_stream_event(event: dict[str, Any]) -> None:
     # Final result event
     elif event_type == "result":
         logger.info("[ClaudeCode] ✅ 执行完成")
+
+
+def _collect_claude_code_usage(usage: dict[str, Any]) -> None:
+    """Collect ClaudeCode token usage to ObservabilityHub.
+
+    This function pushes ClaudeCode's token consumption (separate from
+    Agent LLM calls) to the observability system for cost tracking.
+
+    Args:
+        usage: Dict with input_tokens, output_tokens, total_cost_usd, etc.
+    """
+    try:
+        from agentscope import _config
+
+        # Check if tracing is enabled
+        if not getattr(_config, "trace_enabled", False):
+            return
+
+        input_tokens = usage.get("input_tokens", 0)
+        output_tokens = usage.get("output_tokens", 0)
+
+        if input_tokens == 0 and output_tokens == 0:
+            return
+
+        from agentscope.observability import UsageCollector
+
+        collector = UsageCollector()
+        project_id = getattr(_config, "current_project_id", None)
+
+        # Create a mock ChatUsage-like object for the collector
+        from agentscope.model import ChatUsage
+
+        # Calculate cost if not provided (Claude Sonnet pricing)
+        # Input: $3/M tokens, Output: $15/M tokens
+        total_cost = usage.get("total_cost_usd", 0)
+        if total_cost == 0:
+            total_cost = (input_tokens * 3 + output_tokens * 15) / 1_000_000
+
+        chat_usage = ChatUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            time=0,  # Duration not available
+        )
+
+        collector.collect_from_chat_usage(
+            usage=chat_usage,
+            model_name="claude-sonnet-4",
+            agent_id="claude_code",
+            agent_name="ClaudeCode",
+            project_id=project_id,
+            cost_override=total_cost,
+        )
+
+        logger.info(
+            "[ClaudeCode] Usage collected to hub: input=%d, output=%d, cost=$%.6f",
+            input_tokens,
+            output_tokens,
+            total_cost,
+        )
+
+    except Exception as e:
+        logger.debug("[ClaudeCode] Failed to collect usage: %s", e)
 
 
 def _log_claude_code_result(output: dict[str, Any]) -> None:
