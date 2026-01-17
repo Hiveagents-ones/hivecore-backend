@@ -815,8 +815,9 @@ def execute_tool_task(
         )
 
         # Execute the tool
-        from src.agentscope.ones.toolkits._hive_toolkit import get_hive_toolkit
-        toolkit = get_hive_toolkit()
+        from agentscope.scripts.hive_toolkit import HiveToolkitManager
+        toolkit_manager = HiveToolkitManager()
+        toolkit = toolkit_manager.build_toolkit()
 
         # Run tool execution
         result = async_to_sync(toolkit.call_tool_function)(tool_call)
