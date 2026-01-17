@@ -1059,6 +1059,7 @@ def agent_reasoning_task(
             if not checkpoint:
                 checkpoint = ExecutionCheckpoint.objects.create(
                     execution_round=execution_round,
+                    tenant=execution_round.tenant,  # Required by TenantModelMixin
                     agent_id=agent_id,
                     node_id=node_id,
                     agent_state=step_result.agent_state,
