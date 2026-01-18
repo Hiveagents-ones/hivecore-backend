@@ -171,8 +171,11 @@ def _save_claude_code_usage(result, execution_round, checkpoint, tool_call):
 async def _consume_tool_generator(toolkit, tool_call):
     """Consume an async generator from toolkit.call_tool_function.
 
-    toolkit.call_tool_function returns AsyncGenerator[ToolResponse, None].
-    This helper consumes the generator and returns the final ToolResponse.
+    toolkit.call_tool_function is decorated with @trace_toolkit, which wraps it
+    as an async function returning AsyncGenerator[ToolResponse, None].
+    We need to:
+    1. await the coroutine to get the async generator
+    2. async for to iterate through the generator
 
     Args:
         toolkit: The Toolkit instance
@@ -182,7 +185,9 @@ async def _consume_tool_generator(toolkit, tool_call):
         The final ToolResponse after consuming all chunks
     """
     result = None
-    tool_gen = toolkit.call_tool_function(tool_call)
+    # First await the coroutine to get the async generator
+    tool_gen = await toolkit.call_tool_function(tool_call)
+    # Then iterate through the async generator
     async for chunk in tool_gen:
         result = chunk  # Keep the last chunk (accumulated result)
     return result
