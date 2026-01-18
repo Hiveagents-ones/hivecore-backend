@@ -1680,7 +1680,7 @@ def acceptance_task(
             'name': 'claude_code_edit',
             'input': {
                 'prompt': acceptance_prompt,
-                'max_turns': 10,  # Limit turns for acceptance
+                # Note: claude_code_edit only accepts: prompt, workspace, api_key, timeout, agent_id
             },
         }
 
