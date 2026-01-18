@@ -713,7 +713,8 @@ async def _claude_code_edit_in_ecs(
                 _collect_claude_code_usage(usage_metadata["claude_code_usage"])
 
             if result_type == "success":
-                content = final_result.get("output", "Code editing completed")
+                # Claude Code CLI uses "result" field (not "output")
+                content = final_result.get("result", "") or final_result.get("output", "Code editing completed")
                 logger.info("[ClaudeCode] Success result: %s...", content[:100] if content else "empty")
                 return ToolResponse(
                     content=[TextBlock(type="text", text=content)],
