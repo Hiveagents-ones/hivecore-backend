@@ -1028,7 +1028,7 @@ def execute_tool_task(
         async_to_sync(workspace.attach)(task_arn)
 
         # Set ECS context for toolkit (must use keyword arguments)
-        from agentscope.scripts._claude_code import set_ecs_context
+        from agentscope.scripts._claude_code import set_ecs_context, set_sse_context
         set_ecs_context(
             task_arn=task_arn,
             cluster=cluster,
@@ -1036,14 +1036,48 @@ def execute_tool_task(
             container_name='sandbox',
             workspace=workspace_path,
         )
+        # ⭐ 设置 SSE context（每个 task 都需要，因为可能在不同的 worker 进程中）
+        set_sse_context(
+            execution_round_id=execution_round_id,
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
+        )
+        logger.info(f"[execute_tool_task] SSE context set: execution_round_id={execution_round_id}")
 
         # Execute the tool
         from agentscope.scripts.hive_toolkit import HiveToolkitManager
         toolkit_manager = HiveToolkitManager()
         toolkit = toolkit_manager.build_toolkit()
 
+        # ⭐ 记录工具执行开始时间
+        import time
+        tool_start_time = time.time()
+        tool_name = tool_call.get('name', 'unknown')
+        tool_input = tool_call.get('input', {})
+
         # Run tool execution
         result = async_to_sync(toolkit.call_tool_function)(tool_call)
+
+        # ⭐ 计算执行时长并发布工具事件到 SSE 和 TimelineEvent
+        tool_duration_ms = (time.time() - tool_start_time) * 1000
+        try:
+            from observability.pubsub import publish_tool_event
+            # 获取工具输出的文本表示
+            tool_output = str(result)[:500] if result else ''
+            publish_tool_event(
+                execution_round_id=execution_round_id,
+                tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
+                tool_name=tool_name,
+                agent_id=checkpoint.agent_id,
+                agent_name=checkpoint.agent_id,
+                tool_input=tool_input,
+                tool_output=tool_output,
+                success=True,
+                duration_ms=tool_duration_ms,
+                event_subtype='tool_call',
+            )
+            logger.info(f"[execute_tool_task] Published tool_call event: {tool_name} ({tool_duration_ms:.0f}ms)")
+        except Exception as e:
+            logger.warning(f"[execute_tool_task] Failed to publish tool event: {e}")
 
         # ⭐ 提取并保存 ClaudeCode 的 token 统计
         _save_claude_code_usage(result, execution_round, checkpoint, tool_call)
@@ -1095,6 +1129,26 @@ def execute_tool_task(
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}"
         logger.error(f"[execute_tool_task] Failed: {error_msg}")
+
+        # ⭐ 发布失败的工具事件
+        try:
+            from observability.pubsub import publish_tool_event
+            tool_name = tool_call.get('name', 'unknown')
+            tool_input = tool_call.get('input', {})
+            publish_tool_event(
+                execution_round_id=execution_round_id,
+                tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
+                tool_name=tool_name,
+                agent_id=checkpoint.agent_id if checkpoint else '',
+                agent_name=checkpoint.agent_id if checkpoint else '',
+                tool_input=tool_input,
+                tool_output=error_msg,
+                success=False,
+                duration_ms=0,
+                event_subtype='tool_call',
+            )
+        except Exception as publish_err:
+            logger.warning(f"[execute_tool_task] Failed to publish error event: {publish_err}")
 
         # Mark checkpoint as failed and trigger error handling
         checkpoint.tool_results[tool_call['id']] = {'error': error_msg}
@@ -1167,7 +1221,7 @@ def agent_reasoning_task(
         async_to_sync(workspace.attach)(task_arn)
 
         # Set ECS context (must use keyword arguments for correct parameter mapping)
-        from agentscope.scripts._claude_code import set_ecs_context
+        from agentscope.scripts._claude_code import set_ecs_context, set_sse_context
         set_ecs_context(
             task_arn=task_arn,
             cluster=cluster,
@@ -1175,6 +1229,12 @@ def agent_reasoning_task(
             container_name='sandbox',
             workspace=workspace_path,
         )
+        # ⭐ 设置 SSE context（每个 task 都需要，因为可能在不同的 worker 进程中）
+        set_sse_context(
+            execution_round_id=execution_round_id,
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
+        )
+        logger.info(f"[agent_reasoning_task] SSE context set: execution_round_id={execution_round_id}")
 
         # ⭐ 设置 tracing 和 WebhookExporter（每个 task 都需要，因为可能在不同的 worker 进程中）
         try:
@@ -1273,6 +1333,24 @@ def agent_reasoning_task(
 
         logger.info(f"[agent_reasoning_task] Agent {agent_id} executing step...")
 
+        # 发布 agent_started 事件（仅在首次执行时）
+        if not checkpoint_id:
+            try:
+                from observability.pubsub import publish_agent_event
+                tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
+                task_msg = task_content if 'task_content' in locals() else f"执行任务: {agent_id}"
+                logger.info(f"[agent_reasoning_task] Publishing agent_started event for {agent_id}")
+                publish_agent_event(
+                    execution_round_id=execution_round_id,
+                    tenant_id=tenant_id,
+                    event_type='agent_started',
+                    agent_name=agent_id,
+                    task=task_msg,
+                )
+                logger.info(f"[agent_reasoning_task] agent_started event published for {agent_id}")
+            except Exception as pub_err:
+                logger.warning(f"[agent_reasoning_task] Failed to publish agent_started: {pub_err}")
+
         # Execute single step
         step_result = async_to_sync(executor.step)(
             input_msg=initial_msg,
@@ -1355,6 +1433,22 @@ def agent_reasoning_task(
             except Exception as sync_err:
                 logger.warning(f"[agent_reasoning_task] Filetree sync failed: {sync_err}")
 
+            # 发布 agent_completed 事件
+            try:
+                from observability.pubsub import publish_agent_event
+                tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
+                logger.info(f"[agent_reasoning_task] Publishing agent_completed event for {agent_id}")
+                publish_agent_event(
+                    execution_round_id=execution_round_id,
+                    tenant_id=tenant_id,
+                    event_type='agent_completed',
+                    agent_name=agent_id,
+                    output=step_result.response_text[:500] if step_result.response_text else '',
+                )
+                logger.info(f"[agent_reasoning_task] agent_completed event published for {agent_id}")
+            except Exception as pub_err:
+                logger.warning(f"[agent_reasoning_task] Failed to publish agent_completed: {pub_err}")
+
             # Notify completion handler to trigger next agents or acceptance
             logger.info(f"[agent_reasoning_task] Triggering agent_completion_handler for node {node_id}")
             agent_completion_handler.delay(
@@ -1375,6 +1469,22 @@ def agent_reasoning_task(
             # Error
             error_msg = step_result.error_message or 'Unknown error'
             logger.error(f"[agent_reasoning_task] Step failed: {error_msg}")
+
+            # 发布 agent_error 事件
+            try:
+                from observability.pubsub import publish_agent_event
+                tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
+                logger.info(f"[agent_reasoning_task] Publishing agent_error event for {agent_id}")
+                publish_agent_event(
+                    execution_round_id=execution_round_id,
+                    tenant_id=tenant_id,
+                    event_type='agent_error',
+                    agent_name=agent_id,
+                    error=error_msg,
+                )
+                logger.info(f"[agent_reasoning_task] agent_error event published for {agent_id}")
+            except Exception as pub_err:
+                logger.warning(f"[agent_reasoning_task] Failed to publish agent_error: {pub_err}")
 
             if checkpoint:
                 checkpoint.status = 'failed'
