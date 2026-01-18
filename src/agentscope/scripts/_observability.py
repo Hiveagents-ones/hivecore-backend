@@ -2283,6 +2283,38 @@ class ClaudeCodeObserver:
             # Don't let SSE publishing failures break execution
             self.ctx.logger.debug(f"[ClaudeCodeObserver] Failed to publish SSE event: {e}")
 
+    def _publish_thinking_event(self, thinking_content: str) -> None:
+        """Publish thinking event to SSE for display in thinking history panel.
+
+        Args:
+            thinking_content: The thinking/reasoning content from Claude.
+        """
+        if not self._execution_round_id or not self._tenant_id:
+            return
+        if not thinking_content or len(thinking_content.strip()) < 20:
+            return
+
+        try:
+            import sys
+            if "observability.pubsub" in sys.modules:
+                from observability.pubsub import publish_thinking_event
+            else:
+                try:
+                    from observability.pubsub import publish_thinking_event
+                except ImportError:
+                    return
+
+            publish_thinking_event(
+                execution_round_id=self._execution_round_id,
+                tenant_id=self._tenant_id,
+                agent_name=self._current_agent_name or "",
+                thinking_content=thinking_content,
+                agent_id=self._current_agent,
+                thinking_type='reasoning',
+            )
+        except Exception as e:
+            self.ctx.logger.debug(f"[ClaudeCodeObserver] Failed to publish thinking: {e}")
+
     def on_progress(self, msg: dict) -> None:
         """Called for each stream-json message from Claude Code.
 
@@ -2299,9 +2331,13 @@ class ClaudeCodeObserver:
             for block in content:
                 if isinstance(block, dict):
                     if block.get("type") == "text":
-                        text = block.get("text", "")[:100]
+                        text = block.get("text", "")
                         if text:
-                            self.ctx.logger.info(f"{agent_prefix}     📝 {text}...")
+                            # Publish thinking event (Claude's reasoning before tool calls)
+                            self._publish_thinking_event(text)
+                            # Log preview
+                            text_preview = text[:100]
+                            self.ctx.logger.info(f"{agent_prefix}     📝 {text_preview}...")
                     elif block.get("type") == "tool_use":
                         tool_name = block.get("name", "unknown")
                         tool_id = block.get("id", "")

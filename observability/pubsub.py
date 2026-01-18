@@ -280,6 +280,23 @@ def publish_agent_event(
                 content=message,
                 event_type=event_type,
             )
+
+            # 当 agent_started 时，创建 thinking 事件（任务分析）
+            if event_type == 'agent_started' and task:
+                TimelineEvent.objects.create(
+                    tenant_id=tenant_id,
+                    event_type='thinking',
+                    agentscope_project_id=project_id,
+                    agentscope_agent_id=agent_id or agent_name,
+                    node_id='',
+                    message=f"📋 收到任务:\n{task[:500]}",
+                    metadata={
+                        'agent_name': agent_name,
+                        'execution_round_id': execution_round_id,
+                        'thinking_type': 'task_received',
+                        'content': task[:2000],
+                    },
+                )
     except Exception as exception:
         logger.debug(
             "[Observability] Failed to store timeline event: %s",
@@ -390,6 +407,66 @@ def publish_tool_event(
         data=data,
         execution_round_id=execution_round_id,
     )
+
+
+def publish_thinking_event(
+    execution_round_id: str,
+    tenant_id: str,
+    agent_name: str,
+    thinking_content: str,
+    *,
+    agent_id: str | None = None,
+    thinking_type: str = 'reasoning',
+) -> bool:
+    """Publish agent thinking event for display in thinking history panel.
+
+    This captures the agent's reasoning and planning process before tool calls,
+    enabling visibility into the agent's decision-making.
+
+    Args:
+        execution_round_id: The execution round UUID.
+        tenant_id: Tenant UUID string.
+        agent_name: Name of the agent.
+        thinking_content: The thinking/reasoning content from the agent.
+        agent_id: Optional agent ID.
+        thinking_type: Type of thinking (reasoning, planning, task_received).
+
+    Returns:
+        bool: True if published successfully.
+    """
+    if not thinking_content or len(thinking_content.strip()) < 10:
+        return False
+
+    try:
+        from execution.models import ExecutionRound
+        from observability.models import TimelineEvent
+
+        execution_round = ExecutionRound.objects.filter(id=execution_round_id).first()
+        if execution_round:
+            TimelineEvent.objects.create(
+                tenant_id=tenant_id,
+                event_type='thinking',
+                agentscope_project_id=str(execution_round.project_id),
+                agentscope_agent_id=agent_id or agent_name,
+                node_id='',
+                message=thinking_content[:500],
+                metadata={
+                    'agent_name': agent_name,
+                    'execution_round_id': execution_round_id,
+                    'thinking_type': thinking_type,
+                    'content': thinking_content[:2000],
+                },
+            )
+            logger.debug(
+                "[Observability] Published thinking event: %s (%s)",
+                agent_name,
+                thinking_type,
+            )
+            return True
+    except Exception as e:
+        logger.debug("[Observability] Failed to publish thinking event: %s", e)
+
+    return False
 
 
 def _format_tool_description(tool_name: str, tool_input: dict[str, Any] | None) -> str:
