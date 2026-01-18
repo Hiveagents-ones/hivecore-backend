@@ -68,11 +68,27 @@ class IntentRequestAdapter:
         from agentscope.ones.intent import IntentRequest
         from agentscope.aa import Requirement
 
-        # 检查项目是否有 TeamMember
-        # 如果有，为每个 TeamMember 创建独立的 requirement
-        requirements, pre_assigned_agents = IntentRequestAdapter._build_requirements_from_team(
-            project, requirement
+        # 创建默认的 Requirement
+        # 这不是"假数据"，而是 HiveCore Agent 选择所必需的配置参数
+        # 就像需要传递 API key 一样，requirements 定义了任务需要什么类型的 Agent
+        default_requirement = Requirement(
+            # 技能集合 - 使用通用技能让 HiveCore 匹配最合适的 Agent
+            skills={"web-development", "programming", "software-engineering"},
+            # 工具集合 - 通用开发工具
+            tools=set(),
+            # 域集合 - 包含主要域，让 HiveCore 根据需求选择
+            domains={"backend", "frontend", "specialist"},
+            # 语言
+            languages={"zh", "en"},
+            # ⭐ 关键：将实际需求文本传递给 TeamSelector 进行 LLM 分析
+            notes=requirement,
         )
+
+        # HiveCore 的 requirements 字段用于 Agent 选择
+        # key 是 requirement ID，value 是 Requirement 对象
+        requirements = {
+            "req-001": default_requirement,
+        }
 
         # 构建 IntentRequest
         return IntentRequest(
@@ -83,113 +99,4 @@ class IntentRequestAdapter:
             artifact_type=artifact_type,  # 不提供默认值，由调用方决定
             requirements=requirements,
             sandbox_decision=None,
-            pre_assigned_agents=pre_assigned_agents,
         )
-
-    @staticmethod
-    def _build_requirements_from_team(
-        project: "Project",
-        requirement_text: str,
-    ) -> tuple[dict[str, "Requirement"], dict[str, str]]:
-        """从项目团队构建 requirements 字典和预分配 Agent 映射。
-
-        如果项目有 TeamMember，为每个成员创建独立的 requirement，
-        并记录对应的 Agent ID 到 pre_assigned_agents 映射中。
-        这样 TaskGraphBuilder 会为每个 Agent 创建一个 TaskNode，
-        并直接使用预分配的 Agent，跳过选择过程。
-
-        Args:
-            project: Django Project 模型实例
-            requirement_text: 用户需求文本
-
-        Returns:
-            (requirements, pre_assigned_agents) 元组:
-            - requirements: 字典，key 是 agent_no，value 是 Requirement
-            - pre_assigned_agents: 字典，key 是 agent_no，value 是 agent_no（用于 TaskGraphBuilder）
-        """
-        from agentscope.aa import Requirement
-
-        requirements = {}
-        pre_assigned_agents = {}
-
-        try:
-            # 获取项目的 TeamMember 列表
-            team_members = list(
-                project.team_members.select_related('agent').all()
-            )
-
-            if team_members:
-                logger.info(
-                    f"[IntentRequestAdapter] Building requirements for {len(team_members)} "
-                    f"team members in project {project.id}"
-                )
-
-                for idx, member in enumerate(team_members, start=1):
-                    agent = member.agent
-                    if not agent:
-                        continue
-
-                    # 使用 agent_no 作为 requirement ID（保证唯一性）
-                    req_id = agent.agent_no or f"member-{idx}"
-
-                    # 从 Agent 配置中提取 skills 和 domains
-                    agent_skills = set(agent.skills or [])
-                    agent_domains = set(agent.domains or [])
-
-                    # 如果 Agent 没有配置 skills/domains，使用默认值
-                    if not agent_skills:
-                        agent_skills = {"programming", "software-engineering"}
-                    if not agent_domains:
-                        agent_domains = {"specialist"}
-
-                    # 使用 member.role 作为任务描述的一部分
-                    role_desc = member.role or agent.duty or agent.name
-                    task_notes = f"[{role_desc}] {requirement_text}"
-
-                    # 为每个 TeamMember 创建独立的 Requirement
-                    member_requirement = Requirement(
-                        skills=agent_skills,
-                        tools=set(),
-                        domains=agent_domains,
-                        languages={"zh", "en"},
-                        notes=task_notes,
-                    )
-
-                    requirements[req_id] = member_requirement
-
-                    # 记录预分配的 Agent ID
-                    # 使用 runtime_agent_id 如果有，否则使用 agent_no
-                    assigned_agent_id = agent.runtime_agent_id or agent.agent_no
-                    pre_assigned_agents[req_id] = assigned_agent_id
-
-                    logger.debug(
-                        f"[IntentRequestAdapter] Created requirement '{req_id}' "
-                        f"for agent {agent.name} with role '{role_desc}', "
-                        f"pre_assigned_agent={assigned_agent_id}"
-                    )
-
-                logger.info(
-                    f"[IntentRequestAdapter] Created {len(requirements)} requirements "
-                    f"from team members with pre_assigned_agents={list(pre_assigned_agents.values())}"
-                )
-
-        except Exception as e:
-            logger.warning(
-                f"[IntentRequestAdapter] Failed to build requirements from team: {e}"
-            )
-
-        # 如果没有 TeamMember 或提取失败，使用默认的单一 requirement
-        if not requirements:
-            default_requirement = Requirement(
-                skills={"web-development", "programming", "software-engineering"},
-                tools=set(),
-                domains={"backend", "frontend", "specialist"},
-                languages={"zh", "en"},
-                notes=requirement_text,
-            )
-            requirements = {"req-001": default_requirement}
-            logger.debug(
-                "[IntentRequestAdapter] Using default single requirement (no team members)"
-            )
-
-        return requirements, pre_assigned_agents
