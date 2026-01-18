@@ -2315,6 +2315,65 @@ class ClaudeCodeObserver:
         except Exception as e:
             self.ctx.logger.debug(f"[ClaudeCodeObserver] Failed to publish thinking: {e}")
 
+    def _publish_task_board_event(self, tool_input: dict) -> None:
+        """Publish task board event when TodoWrite or task_board_write is called.
+
+        Args:
+            tool_input: Tool input containing 'todos' list.
+        """
+        if not self._execution_round_id or not self._tenant_id:
+            return
+
+        todos = tool_input.get("todos", [])
+        if not todos or not isinstance(todos, list):
+            return
+
+        # Convert todos to standard task format
+        tasks = []
+        for todo in todos:
+            if isinstance(todo, dict):
+                tasks.append({
+                    "task_id": str(len(tasks) + 1),
+                    "description": todo.get("content", ""),
+                    "status": todo.get("status", "pending"),
+                    "activeForm": todo.get("activeForm", todo.get("content", "")),
+                })
+
+        if not tasks:
+            return
+
+        try:
+            import sys
+            if "observability.pubsub" in sys.modules:
+                from observability.pubsub import publish_task_board_event
+            else:
+                try:
+                    from observability.pubsub import publish_task_board_event
+                except ImportError:
+                    return
+
+            # Get project_id from execution round
+            from execution.models import ExecutionRound
+            execution_round = ExecutionRound.objects.filter(
+                id=self._execution_round_id
+            ).first()
+            project_id = str(execution_round.project_id) if execution_round else ""
+
+            publish_task_board_event(
+                execution_round_id=self._execution_round_id,
+                tenant_id=self._tenant_id,
+                project_id=project_id,
+                agent_name=self._current_agent_name or "",
+                tasks=tasks,
+                agent_id=self._current_agent,
+                agent_status='working',
+            )
+            self.ctx.logger.debug(
+                f"[ClaudeCodeObserver] Published task_board event: {len(tasks)} tasks"
+            )
+        except Exception as e:
+            self.ctx.logger.debug(f"[ClaudeCodeObserver] Failed to publish task_board: {e}")
+
     def on_progress(self, msg: dict) -> None:
         """Called for each stream-json message from Claude Code.
 
@@ -2357,6 +2416,10 @@ class ClaudeCodeObserver:
                             tool_input=tool_input,
                             event_subtype="tool_call",
                         )
+
+                        # Special handling for task board tools
+                        if tool_name in ("TodoWrite", "task_board_write"):
+                            self._publish_task_board_event(tool_input)
 
         elif msg_type == "user":
             # Tool results from Claude Code

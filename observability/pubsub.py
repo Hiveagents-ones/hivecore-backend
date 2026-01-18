@@ -469,6 +469,101 @@ def publish_thinking_event(
     return False
 
 
+def publish_task_board_event(
+    execution_round_id: str,
+    tenant_id: str,
+    project_id: str,
+    agent_name: str,
+    tasks: list[dict[str, Any]],
+    *,
+    agent_id: str | None = None,
+    agent_status: str = 'working',
+    current_task_id: str | None = None,
+) -> bool:
+    """Publish task board update event for display in task board panel.
+
+    This publishes HiveCore's TaskBoard data (not ClaudeCode's TodoWrite).
+    The task board shows the actual task assignments and progress from the
+    execution engine.
+
+    Args:
+        execution_round_id: The execution round UUID.
+        tenant_id: Tenant UUID string.
+        project_id: Project ID string.
+        agent_name: Name of the agent.
+        tasks: List of task items with structure:
+            - task_id: str
+            - description: str
+            - status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'blocked'
+            - assigned_to: str | None
+        agent_id: Optional agent ID.
+        agent_status: Agent status ('idle', 'working', 'blocked', 'completed').
+        current_task_id: ID of the currently executing task.
+
+    Returns:
+        bool: True if published successfully.
+    """
+    if not tasks:
+        return False
+
+    # Build SSE event data
+    data = {
+        'execution_round_id': execution_round_id,
+        'project_id': project_id,
+        'agent_name': agent_name,
+        'agent_id': agent_id or agent_name,
+        'agent_status': agent_status,
+        'current_task_id': current_task_id,
+        'tasks': tasks,
+        'task_count': len(tasks),
+        'completed_count': sum(1 for t in tasks if t.get('status') == 'completed'),
+        'in_progress_count': sum(1 for t in tasks if t.get('status') == 'in_progress'),
+    }
+
+    # Save to TimelineEvent for historical display
+    try:
+        from execution.models import ExecutionRound
+        from observability.models import TimelineEvent
+
+        execution_round = ExecutionRound.objects.filter(id=execution_round_id).first()
+        if execution_round:
+            # Create task_board type event
+            TimelineEvent.objects.create(
+                tenant_id=tenant_id,
+                event_type='task_board',
+                agentscope_project_id=project_id,
+                agentscope_agent_id=agent_id or agent_name,
+                node_id=current_task_id or '',
+                message=f"📋 任务板更新: {data['completed_count']}/{data['task_count']} 完成",
+                metadata={
+                    'agent_name': agent_name,
+                    'execution_round_id': execution_round_id,
+                    'agent_status': agent_status,
+                    'current_task_id': current_task_id,
+                    'tasks': tasks[:10],  # Limit to 10 tasks to avoid large payload
+                    'task_count': data['task_count'],
+                    'completed_count': data['completed_count'],
+                    'in_progress_count': data['in_progress_count'],
+                },
+            )
+            logger.debug(
+                "[Observability] Published task_board event: %s (%d tasks)",
+                agent_name,
+                len(tasks),
+            )
+    except Exception as e:
+        logger.debug("[Observability] Failed to save task_board to DB: %s", e)
+
+    # Publish SSE event
+    return publish_event(
+        tenant_id=tenant_id,
+        event_type='task_board_updated',
+        data=data,
+        execution_round_id=execution_round_id,
+        project_id=project_id,
+    )
+
+
 def _format_tool_description(tool_name: str, tool_input: dict[str, Any] | None) -> str:
     """Format tool call into human-readable description.
 
