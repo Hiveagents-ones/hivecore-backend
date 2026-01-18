@@ -1125,10 +1125,24 @@ class HiveCoreRunner:
             # 3. 构建 IntentRequest 和 AcceptanceCriteria
             await self._update_progress_async("building_intent", "", "Analyzing requirements", 25)
 
-            intent = IntentRequestAdapter.from_requirement(
-                requirement=self.requirement,
-                project=self.project,
-                user_id=f"tenant-{self.tenant_id}" if self.tenant_id else f"user-{self.project.id}",
+            # ⭐ 使用 from_project 从数据库读取结构化需求
+            # 这样每个需求会创建独立的 TaskNode，分配不同的 Agent
+            # 使用 sync_to_async 包装同步 ORM 操作
+            from asgiref.sync import sync_to_async
+
+            build_intent = sync_to_async(
+                lambda: IntentRequestAdapter.from_project(
+                    project=self.project,
+                    user_id=f"tenant-{self.tenant_id}" if self.tenant_id else f"user-{self.project.id}",
+                ),
+                thread_sensitive=True,
+            )
+            intent = await build_intent()
+
+            # 记录创建的需求数量
+            logger.info(
+                f"[HiveCoreRunner] Created IntentRequest with {len(intent.requirements)} requirements: "
+                f"{list(intent.requirements.keys())}"
             )
 
             acceptance = AcceptanceCriteriaAdapter.build_from_project(self.project)

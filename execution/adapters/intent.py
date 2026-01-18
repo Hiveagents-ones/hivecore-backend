@@ -6,8 +6,69 @@
 注意: 只使用实际存在的数据库字段，不添加假数据。
 """
 import logging
+import re
 
 logger = logging.getLogger(__name__)
+
+# 技能关键词映射 - 用于从需求内容推断技能
+# 来源: agentscope/src/agentscope/scripts/_runtime.py:87-161
+_SKILL_KEYWORDS: dict[str, list[str]] = {
+    "frontend": [
+        "react", "vue", "angular", "html", "css", "javascript", "typescript",
+        "前端", "页面", "ui", "ux", "组件", "样式", "布局", "响应式",
+        "tailwind", "sass", "less", "webpack", "vite", "next.js", "nuxt",
+    ],
+    "backend": [
+        "fastapi", "django", "flask", "express", "spring", "api", "rest",
+        "后端", "服务端", "接口", "数据库", "缓存", "认证", "授权",
+        "graphql", "microservice", "微服务", "node.js", "python", "java", "go",
+    ],
+    "database": [
+        "mysql", "postgresql", "mongodb", "redis", "sqlite", "数据库",
+        "sql", "nosql", "orm", "迁移", "索引", "查询", "存储",
+    ],
+    "testing": [
+        "pytest", "jest", "cypress", "测试", "单元测试", "集成测试",
+        "e2e", "test", "mock", "覆盖率", "qa", "质量",
+    ],
+    "devops": [
+        "docker", "kubernetes", "k8s", "ci/cd", "部署", "运维",
+        "aws", "azure", "gcp", "云", "容器", "监控", "日志",
+    ],
+    "design": [
+        "figma", "sketch", "设计", "原型", "交互", "用户体验",
+        "wireframe", "mockup", "视觉", "色彩", "字体",
+    ],
+}
+
+
+def _infer_skills_and_domains(content: str) -> tuple[set[str], set[str]]:
+    """从需求内容推断技能和域。
+
+    Args:
+        content: 需求内容文本
+
+    Returns:
+        (skills, domains) 元组
+
+    来源: agentscope/src/agentscope/scripts/_runtime.py:163-183
+    """
+    content_lower = content.lower()
+    skills: set[str] = set()
+    domains: set[str] = set()
+
+    for domain, keywords in _SKILL_KEYWORDS.items():
+        if any(kw in content_lower for kw in keywords):
+            domains.add(domain)
+            skills.add(domain)
+
+    # 如果没有匹配到任何域，使用通用技能
+    if not skills:
+        skills = {"programming", "software-engineering"}
+    if not domains:
+        domains = {"general"}
+
+    return skills, domains
 
 
 class AcceptanceCriteriaAdapter:
@@ -46,13 +107,122 @@ class IntentRequestAdapter:
     """IntentRequest 适配器。"""
 
     @staticmethod
+    def from_project(
+        project: "Project",
+        user_id: str | None = None,
+        artifact_type: str | None = None,
+    ) -> "IntentRequest":
+        """从 Project 的数据库需求构建 IntentRequest。
+
+        ⭐ 核心改进：从数据库读取结构化的多个需求，而不是单一文本字符串。
+        这样 HiveCore 可以为每个需求创建独立的 TaskNode，分配不同的 Agent。
+
+        Args:
+            project: Django Project 模型实例
+            user_id: 用户 ID
+            artifact_type: 产物类型 (可选)
+
+        Returns:
+            HiveCore IntentRequest 实例，包含多个结构化需求
+
+        来源: agentscope/src/agentscope/ones/intent.py:29-39
+        """
+        from agentscope.ones.intent import IntentRequest
+        from agentscope.aa import Requirement as HiveCoreRequirement
+
+        requirements: dict[str, HiveCoreRequirement] = {}
+        utterance_parts: list[str] = []
+
+        # 从数据库读取结构化需求
+        # 来源: backend/api/models.py:337-384
+        db_requirements = []
+        if project.main_conversation:
+            db_requirements = list(
+                project.main_conversation.requirements.prefetch_related(
+                    "delivery_standards"
+                ).order_by("created_at")
+            )
+
+        if db_requirements:
+            # ✅ 多需求模式：为每个数据库 Requirement 创建 HiveCore Requirement
+            for i, db_req in enumerate(db_requirements, 1):
+                req_id = f"req-{i:03d}"
+
+                # 获取交付标准
+                delivery_standards = [
+                    ds.content
+                    for ds in db_req.delivery_standards.order_by("order")
+                ]
+
+                # 从需求内容推断技能和域
+                skills, domains = _infer_skills_and_domains(db_req.content)
+
+                # 构建 notes：包含需求内容和交付标准
+                notes_parts = [db_req.content]
+                if delivery_standards:
+                    notes_parts.append("\n\n交付标准:")
+                    for ds in delivery_standards:
+                        notes_parts.append(f"- {ds}")
+
+                requirements[req_id] = HiveCoreRequirement(
+                    skills=skills,
+                    tools=set(),
+                    domains=domains,
+                    languages={"zh", "en"},
+                    notes="\n".join(notes_parts),
+                )
+
+                utterance_parts.append(db_req.content)
+
+                logger.info(
+                    f"[IntentRequestAdapter] Created {req_id}: "
+                    f"skills={skills}, domains={domains}, "
+                    f"delivery_standards={len(delivery_standards)}"
+                )
+
+            logger.info(
+                f"[IntentRequestAdapter] Created {len(requirements)} requirements "
+                f"from database for project {project.id}"
+            )
+        else:
+            # ⚠️ 回退模式：如果没有数据库需求，使用项目描述
+            logger.warning(
+                f"[IntentRequestAdapter] No requirements found in database "
+                f"for project {project.id}, using fallback"
+            )
+            fallback_content = project.description or "完成项目任务"
+            skills, domains = _infer_skills_and_domains(fallback_content)
+
+            requirements["req-001"] = HiveCoreRequirement(
+                skills=skills or {"programming", "software-engineering"},
+                tools=set(),
+                domains=domains or {"general"},
+                languages={"zh", "en"},
+                notes=fallback_content,
+            )
+            utterance_parts.append(fallback_content)
+
+        # 构建 IntentRequest
+        return IntentRequest(
+            user_id=user_id or f"project-{project.id}",
+            utterance="\n\n".join(utterance_parts),
+            project_id=str(project.id),
+            notes=project.description or "",
+            artifact_type=artifact_type,
+            requirements=requirements,
+            sandbox_decision=None,
+        )
+
+    @staticmethod
     def from_requirement(
         requirement: str,
         project: "Project",
         user_id: str | None = None,
         artifact_type: str | None = None,
     ) -> "IntentRequest":
-        """从用户需求构建 IntentRequest。
+        """从用户需求文本构建 IntentRequest（向后兼容）。
+
+        ⚠️ 注意：此方法只创建单一 requirement，建议使用 from_project() 替代。
 
         Args:
             requirement: 用户需求文本
@@ -68,35 +238,27 @@ class IntentRequestAdapter:
         from agentscope.ones.intent import IntentRequest
         from agentscope.aa import Requirement
 
-        # 创建默认的 Requirement
-        # 这不是"假数据"，而是 HiveCore Agent 选择所必需的配置参数
-        # 就像需要传递 API key 一样，requirements 定义了任务需要什么类型的 Agent
+        # 从需求文本推断技能和域
+        skills, domains = _infer_skills_and_domains(requirement)
+
         default_requirement = Requirement(
-            # 技能集合 - 使用通用技能让 HiveCore 匹配最合适的 Agent
-            skills={"web-development", "programming", "software-engineering"},
-            # 工具集合 - 通用开发工具
+            skills=skills,
             tools=set(),
-            # 域集合 - 包含主要域，让 HiveCore 根据需求选择
-            domains={"backend", "frontend", "specialist"},
-            # 语言
+            domains=domains,
             languages={"zh", "en"},
-            # ⭐ 关键：将实际需求文本传递给 TeamSelector 进行 LLM 分析
             notes=requirement,
         )
 
-        # HiveCore 的 requirements 字段用于 Agent 选择
-        # key 是 requirement ID，value 是 Requirement 对象
         requirements = {
             "req-001": default_requirement,
         }
 
-        # 构建 IntentRequest
         return IntentRequest(
             user_id=user_id or f"project-{project.id}",
             utterance=requirement,
             project_id=str(project.id),
             notes=project.description or "",
-            artifact_type=artifact_type,  # 不提供默认值，由调用方决定
+            artifact_type=artifact_type,
             requirements=requirements,
             sandbox_decision=None,
         )
