@@ -1562,12 +1562,19 @@ def build_task_graph_from_requirement(
             'node_dependencies': {...},
         }
     """
-    # 构建 Intent 和 Acceptance
-    intent = IntentRequestAdapter.from_requirement(
-        requirement=requirement,
+    # ⭐ 使用 from_project 从数据库读取结构化需求
+    # 这样每个需求会创建独立的 TaskNode，分配不同的 Agent
+    intent = IntentRequestAdapter.from_project(
         project=project,
         user_id=f"project-{project.id}",
     )
+
+    # 记录创建的需求数量
+    logger.info(
+        f"[build_task_graph_from_requirement] Created IntentRequest with "
+        f"{len(intent.requirements)} requirements: {list(intent.requirements.keys())}"
+    )
+
     acceptance = AcceptanceCriteriaAdapter.build_from_project(project)
 
     # 规划策略
