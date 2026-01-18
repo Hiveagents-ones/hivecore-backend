@@ -167,6 +167,22 @@ def publish_execution_progress(
     if extra_data:
         data.update(extra_data)
 
+    # 写入 AgentTaskItem 数据（用于任务板显示）
+    if current_agent and current_task:
+        try:
+            from execution.models import ExecutionRound
+            execution_round = ExecutionRound.objects.filter(id=execution_round_id).first()
+            if execution_round:
+                _save_agent_task_item(
+                    project_id=execution_round.project_id,
+                    agent_name=current_agent,
+                    task_content=current_task,
+                    phase=phase,
+                    progress_percent=progress_percent,
+                )
+        except Exception as e:
+            logger.debug("[Observability] Failed to save AgentTaskItem: %s", e)
+
     return publish_event(
         tenant_id=tenant_id,
         event_type='execution_progress',
@@ -225,30 +241,45 @@ def publish_agent_event(
             id=execution_round_id
         ).first()
         if execution_round:
-            options = execution_round.options or {}
-            if options.get('parallel', False):
-                project_id = str(execution_round.project_id)
-                timeline_event_type = (
-                    'agent_start' if event_type == 'agent_started' else 'agent_end'
-                )
-                message = task or output or error or ''
+            project_id = str(execution_round.project_id)
+            timeline_event_type = (
+                'agent_start' if event_type == 'agent_started' else 'agent_end'
+            )
+            message = task or output or error or ''
 
-                TimelineEvent.objects.create(
-                    tenant_id=tenant_id,
-                    event_type=timeline_event_type,
-                    agentscope_project_id=project_id,
-                    agentscope_agent_id=agent_id or agent_name,
-                    node_id='',
-                    message=message[:500],
-                    metadata={
-                        'agent_name': agent_name,
-                        'execution_round_id': execution_round_id,
-                        'event_type': event_type,
-                        'task': task,
-                        'output': output[:500] if output else '',
-                        'error': error,
-                    },
-                )
+            # 始终创建 TimelineEvent（不再限制 parallel 模式）
+            TimelineEvent.objects.create(
+                tenant_id=tenant_id,
+                event_type=timeline_event_type,
+                agentscope_project_id=project_id,
+                agentscope_agent_id=agent_id or agent_name,
+                node_id='',
+                message=message[:500],
+                metadata={
+                    'agent_name': agent_name,
+                    'execution_round_id': execution_round_id,
+                    'event_type': event_type,
+                    'task': task,
+                    'output': output[:500] if output else '',
+                    'error': error,
+                },
+            )
+
+            # 写入 AgentThinking 数据（用于右侧抽屉显示）
+            _save_agent_thinking(
+                project_id=execution_round.project_id,
+                agent_name=agent_name,
+                content=message,
+                event_type=event_type,
+            )
+
+            # 写入 AgentCollaboration 数据（用于协作历史显示）
+            _save_agent_collaboration(
+                project_id=execution_round.project_id,
+                agent_name=agent_name,
+                content=message,
+                event_type=event_type,
+            )
     except Exception as exception:
         logger.debug(
             "[Observability] Failed to store timeline event: %s",
@@ -326,6 +357,33 @@ def publish_tool_event(
         'subtype': event_subtype,
     }
 
+    # 写入 TimelineEvent 持久化存储（用于历史数据查询）
+    try:
+        from execution.models import ExecutionRound
+        from observability.models import TimelineEvent
+
+        execution_round = ExecutionRound.objects.filter(id=execution_round_id).first()
+        if execution_round:
+            TimelineEvent.objects.create(
+                tenant_id=tenant_id,
+                event_type='tool_call',
+                agentscope_project_id=str(execution_round.project_id),
+                agentscope_agent_id=agent_id or agent_name,
+                message=description,
+                metadata={
+                    'tool_name': tool_name,
+                    'tool_input': sanitized_input,
+                    'tool_output': tool_output[:500] if tool_output else '',
+                    'success': success,
+                    'duration_ms': duration_ms,
+                    'agent_name': agent_name,
+                    'execution_round_id': execution_round_id,
+                    'subtype': event_subtype,
+                },
+            )
+    except Exception as e:
+        logger.debug("[Observability] Failed to store tool_call timeline: %s", e)
+
     return publish_event(
         tenant_id=tenant_id,
         event_type='tool_called',
@@ -382,6 +440,222 @@ def _format_tool_description(tool_name: str, tool_input: dict[str, Any] | None) 
 
     else:
         return f"🔧 {tool_name}"
+
+
+def _save_agent_thinking(
+    project_id: int,
+    agent_name: str,
+    content: str,
+    event_type: str,
+) -> None:
+    """Save agent thinking to database for detail panel display.
+
+    Args:
+        project_id: Project ID.
+        agent_name: Agent name or agent_no.
+        content: Thinking content (task or output).
+        event_type: Event type (agent_started, agent_completed, agent_error).
+    """
+    if not content:
+        return
+
+    try:
+        from django.db.models import Q
+        from api.models import AgentThinking, TeamMember
+
+        # 查找项目中的 TeamMember，匹配 agent name 或 agent_no
+        team_member = TeamMember.objects.select_related('agent').filter(
+            project_id=project_id
+        ).filter(
+            # 尝试匹配 agent.name 或 agent.agent_no
+            Q(agent__name__icontains=agent_name) |
+            Q(agent__agent_no__icontains=agent_name)
+        ).first()
+
+        if not team_member:
+            # 尝试直接通过 agent_no 查找（metaso 格式可能完全匹配）
+            team_member = TeamMember.objects.select_related('agent').filter(
+                project_id=project_id,
+                agent__agent_no=agent_name,
+            ).first()
+
+        if not team_member:
+            # 尝试模糊匹配
+            for tm in TeamMember.objects.select_related('agent').filter(project_id=project_id):
+                if (agent_name.lower() in tm.agent.name.lower() or
+                    tm.agent.name.lower() in agent_name.lower() or
+                    agent_name.lower() in tm.agent.agent_no.lower() or
+                    tm.agent.agent_no.lower() in agent_name.lower()):
+                    team_member = tm
+                    break
+
+        if team_member:
+            # 更新或创建 AgentThinking
+            thinking, created = AgentThinking.objects.update_or_create(
+                agent=team_member.agent,
+                project_id=project_id,
+                defaults={'content': content[:2000]},  # 限制长度
+            )
+            logger.debug(
+                "[Observability] %s AgentThinking for agent %s: %s",
+                "Created" if created else "Updated",
+                agent_name,
+                content[:100],
+            )
+        else:
+            logger.debug(
+                "[Observability] Could not find TeamMember for agent %s in project %d",
+                agent_name,
+                project_id,
+            )
+    except Exception as e:
+        logger.debug("[Observability] Failed to save AgentThinking: %s", e)
+
+
+def _save_agent_task_item(
+    project_id: int,
+    agent_name: str,
+    task_content: str,
+    phase: str,
+    progress_percent: int,
+) -> None:
+    """Save agent task item to database for task board display.
+
+    Args:
+        project_id: Project ID.
+        agent_name: Agent name or agent_no.
+        task_content: Current task description.
+        phase: Current execution phase.
+        progress_percent: Progress percentage.
+    """
+    if not task_content:
+        return
+
+    try:
+        from django.db.models import Q
+        from api.models import AgentTaskItem, TeamMember
+
+        # 查找项目中的 TeamMember
+        team_member = TeamMember.objects.select_related('agent').filter(
+            project_id=project_id
+        ).filter(
+            Q(agent__name__icontains=agent_name) |
+            Q(agent__agent_no__icontains=agent_name)
+        ).first()
+
+        if not team_member:
+            team_member = TeamMember.objects.select_related('agent').filter(
+                project_id=project_id,
+                agent__agent_no=agent_name,
+            ).first()
+
+        if not team_member:
+            # 尝试模糊匹配
+            for tm in TeamMember.objects.select_related('agent').filter(project_id=project_id):
+                if (agent_name.lower() in tm.agent.name.lower() or
+                    tm.agent.name.lower() in agent_name.lower() or
+                    agent_name.lower() in tm.agent.agent_no.lower() or
+                    tm.agent.agent_no.lower() in agent_name.lower()):
+                    team_member = tm
+                    break
+
+        if team_member:
+            # 检查是否已存在相同内容的任务项
+            existing = AgentTaskItem.objects.filter(
+                agent=team_member.agent,
+                project_id=project_id,
+                content=task_content[:500],
+            ).first()
+
+            if not existing:
+                # 获取当前最大 order
+                max_order = AgentTaskItem.objects.filter(
+                    agent=team_member.agent,
+                    project_id=project_id,
+                ).order_by('-order').values_list('order', flat=True).first() or 0
+
+                AgentTaskItem.objects.create(
+                    agent=team_member.agent,
+                    project_id=project_id,
+                    category=phase or 'executing',
+                    content=task_content[:500],
+                    is_checked=progress_percent >= 100,
+                    order=max_order + 1,
+                )
+                logger.debug(
+                    "[Observability] Created AgentTaskItem for agent %s: %s",
+                    agent_name,
+                    task_content[:100],
+                )
+    except Exception as e:
+        logger.debug("[Observability] Failed to save AgentTaskItem: %s", e)
+
+
+def _save_agent_collaboration(
+    project_id: int,
+    agent_name: str,
+    content: str,
+    event_type: str,
+) -> None:
+    """Save agent collaboration to database for collaboration history display.
+
+    Args:
+        project_id: Project ID.
+        agent_name: Agent name or agent_no.
+        content: Collaboration message content.
+        event_type: Event type (agent_started, agent_completed, agent_error).
+    """
+    if not content:
+        return
+
+    try:
+        from django.db.models import Q
+        from api.models import AgentCollaboration, TeamMember
+
+        # 查找项目中的 TeamMember
+        team_member = TeamMember.objects.select_related('agent').filter(
+            project_id=project_id
+        ).filter(
+            Q(agent__name__icontains=agent_name) |
+            Q(agent__agent_no__icontains=agent_name)
+        ).first()
+
+        if not team_member:
+            team_member = TeamMember.objects.select_related('agent').filter(
+                project_id=project_id,
+                agent__agent_no=agent_name,
+            ).first()
+
+        if not team_member:
+            # 尝试模糊匹配
+            for tm in TeamMember.objects.select_related('agent').filter(project_id=project_id):
+                if (agent_name.lower() in tm.agent.name.lower() or
+                    tm.agent.name.lower() in agent_name.lower() or
+                    agent_name.lower() in tm.agent.agent_no.lower() or
+                    tm.agent.agent_no.lower() in agent_name.lower()):
+                    team_member = tm
+                    break
+
+        if team_member:
+            # 根据事件类型确定方向
+            direction = 'sent' if event_type == 'agent_completed' else 'received'
+
+            # 创建协作记录
+            AgentCollaboration.objects.create(
+                agent=team_member.agent,
+                project_id=project_id,
+                direction=direction,
+                from_agent=None,  # System message
+                to_agent=None,
+                content=content[:1000],
+            )
+            logger.debug(
+                "[Observability] Created AgentCollaboration for agent %s: %s",
+                agent_name,
+                content[:100],
+            )
+    except Exception as e:
+        logger.debug("[Observability] Failed to save AgentCollaboration: %s", e)
 
 
 def publish_artifact_event(
