@@ -242,6 +242,152 @@ def _serialize_tool_result(result):
         return {'error': 'Unable to serialize tool result'}
 
 
+def _build_acceptance_prompt(execution_round) -> str:
+    """构建验收 prompt，让 Claude Code 在容器中执行全面验收。
+
+    Args:
+        execution_round: ExecutionRound 实例
+
+    Returns:
+        验收 prompt 字符串
+    """
+    requirement = execution_round.requirement_text or "项目需求未指定"
+
+    return f"""你是一个项目验收专家。请对当前工作区的项目进行验收测试。
+
+## 用户需求
+{requirement}
+
+## 验收步骤
+
+请按以下步骤执行验收，并记录每一步的结果：
+
+### 1. 文件检查
+- 列出工作区中的所有文件（使用 ls -la 或 find 命令）
+- 检查关键文件是否存在（index.html, package.json, main.py, app.py 等）
+- 检查文件是否非空
+
+### 2. 依赖和构建（如适用）
+- 如果有 package.json: 检查是否能运行 `npm install`（如果 node_modules 不存在）
+- 如果有 requirements.txt: 检查是否能运行 `pip install -r requirements.txt`
+- 如果有构建脚本: 尝试运行构建命令
+
+### 3. 语法检查
+- HTML: 检查基本结构是否完整（有 html, head, body 标签）
+- JavaScript: 使用 `node --check <file>` 检查语法
+- Python: 使用 `python -m py_compile <file>` 检查语法
+- CSS: 检查是否有明显语法错误
+
+### 4. 功能验证
+- 检查代码是否实现了用户需求的核心功能
+- 对于 Web 项目：检查 HTML 结构、JS 逻辑、样式
+- 对于后端项目：检查 API 路由、数据处理逻辑
+
+## 输出要求
+
+验收完成后，请输出：
+
+1. **验收报告**（人类可读的总结）
+
+2. **JSON 结果**（必须包含，用于系统解析）：
+```json
+{{
+  "passed": true或false,
+  "score": 0.0到1.0之间的数字,
+  "summary": "一句话总结验收结果",
+  "checks": [
+    {{"name": "文件检查", "passed": true或false, "output": "检查详情"}},
+    {{"name": "语法检查", "passed": true或false, "output": "检查详情"}},
+    {{"name": "功能验证", "passed": true或false, "output": "检查详情"}}
+  ]
+}}
+```
+
+**评分标准**:
+- 1.0: 完全满足需求，无错误
+- 0.8-0.9: 基本满足需求，有小问题
+- 0.6-0.7: 部分满足需求，有明显问题
+- 0.0-0.5: 未满足需求或有严重错误
+
+**重要**: 对于简单的静态网页项目（只有 HTML/CSS/JS），只要文件存在且语法正确，就应该给予较高评分（0.8+）。
+
+请开始验收。
+"""
+
+
+def _parse_acceptance_result(result_data: dict) -> dict:
+    """从 Claude Code 输出中解析验收结果。
+
+    Args:
+        result_data: 工具执行结果（序列化后的 ToolResponse）
+
+    Returns:
+        验收结果字典: {passed, score, summary, checks}
+    """
+    import re
+    import json
+
+    # 获取输出文本
+    text = ""
+    if isinstance(result_data, dict) and 'content' in result_data:
+        for block in result_data['content']:
+            if isinstance(block, dict) and 'text' in block:
+                text += block['text']
+    elif isinstance(result_data, str):
+        text = result_data
+    else:
+        text = str(result_data)
+
+    # 尝试提取 JSON 块（多种模式）
+    json_patterns = [
+        r'```json\s*(\{.*?\})\s*```',
+        r'```\s*(\{[^`]*"passed"[^`]*\})\s*```',
+        r'(\{[^{}]*"passed"\s*:\s*(?:true|false)[^{}]*\})',
+    ]
+
+    for pattern in json_patterns:
+        matches = re.findall(pattern, text, re.DOTALL | re.IGNORECASE)
+        for match in matches:
+            try:
+                result = json.loads(match)
+                if 'passed' in result:
+                    return {
+                        'passed': bool(result.get('passed', False)),
+                        'score': float(result.get('score', 0.0)),
+                        'summary': str(result.get('summary', '')),
+                        'checks': result.get('checks', []),
+                    }
+            except json.JSONDecodeError:
+                continue
+
+    # 回退：从文本推断
+    text_lower = text.lower()
+    passed = any(x in text_lower for x in [
+        '"passed": true',
+        '"passed":true',
+        '验收通过',
+        '全部通过',
+        '验收结论: 通过',
+        '验收结论：通过',
+    ])
+
+    # 尝试从文本中提取分数
+    score = 1.0 if passed else 0.0
+    score_match = re.search(r'"score"\s*:\s*([\d.]+)', text)
+    if score_match:
+        try:
+            score = float(score_match.group(1))
+        except ValueError:
+            pass
+
+    return {
+        'passed': passed,
+        'score': score,
+        'summary': text[:500] if len(text) > 500 else text,
+        'checks': [],
+    }
+
+
 @shared_task(bind=True, max_retries=0, time_limit=3600, soft_time_limit=3500)
 def execute_project_task(self, execution_round_id: str):
     """Execute a project in the background.
@@ -815,6 +961,7 @@ def execute_tool_task(
     execution_round_id: str,
     checkpoint_id: str,
     tool_call: dict,
+    is_acceptance: bool = False,
 ):
     """Execute a single tool call (e.g., claude_code_edit).
 
@@ -825,11 +972,13 @@ def execute_tool_task(
     - Worker 只用于工具执行，Agent 推理在单独的任务中
 
     After completion, it syncs filetree and triggers Agent resume if all tools done.
+    For acceptance tasks, triggers acceptance_completion_task instead.
 
     Args:
         execution_round_id: UUID of the ExecutionRound
         checkpoint_id: UUID of the ExecutionCheckpoint
         tool_call: Tool call dict with {id, name, input}
+        is_acceptance: If True, this is an acceptance validation task
     """
     import asyncio
     from asgiref.sync import async_to_sync
@@ -913,22 +1062,34 @@ def execute_tool_task(
 
         # Check if all tools are completed
         if checkpoint.all_tools_completed():
-            logger.info(
-                f"[execute_tool_task] All tools completed for checkpoint {checkpoint_id}, "
-                f"triggering Agent resume"
-            )
-            # Trigger Agent resume
-            agent_reasoning_task.delay(
-                execution_round_id,
-                checkpoint.agent_id,
-                checkpoint.node_id,
-                checkpoint_id,
-            )
+            if is_acceptance:
+                # Acceptance task - trigger completion handler
+                logger.info(
+                    f"[execute_tool_task] Acceptance tool completed for checkpoint {checkpoint_id}, "
+                    f"triggering acceptance_completion_task"
+                )
+                acceptance_completion_task.delay(
+                    execution_round_id,
+                    checkpoint_id,
+                )
+            else:
+                # Normal agent - trigger resume
+                logger.info(
+                    f"[execute_tool_task] All tools completed for checkpoint {checkpoint_id}, "
+                    f"triggering Agent resume"
+                )
+                agent_reasoning_task.delay(
+                    execution_round_id,
+                    checkpoint.agent_id,
+                    checkpoint.node_id,
+                    checkpoint_id,
+                )
 
         return {
             'status': 'completed',
             'tool_call_id': tool_call['id'],
             'result_preview': str(result)[:200],
+            'is_acceptance': is_acceptance,
         }
 
     except Exception as e:
@@ -1324,28 +1485,31 @@ def agent_completion_handler(
     }
 
 
-@shared_task(bind=True, max_retries=0, time_limit=180, soft_time_limit=170)
+@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55)
 def acceptance_task(
     self,
     execution_round_id: str,
 ):
-    """Run acceptance validation after all Agents complete.
+    """Run acceptance validation after all Agents complete (Per-Tool-Call 架构).
+
+    Per-Tool-Call 改进版本:
+    - 不在 Worker 中直接运行验收，而是调度 execute_tool_task
+    - 验收在 ECS 容器中通过 Claude Code 执行
+    - Worker 只创建 checkpoint 和调度任务，然后立即释放
 
     This task:
-    1. Runs the AcceptanceAgent to validate deliverables
-    2. Decides whether to finalize or continue to next round
+    1. Creates acceptance prompt using _build_acceptance_prompt
+    2. Creates ExecutionCheckpoint for acceptance
+    3. Schedules execute_tool_task with is_acceptance=True
+    4. Returns immediately (releases Worker)
 
     Args:
         execution_round_id: UUID of the ExecutionRound
     """
-    from asgiref.sync import async_to_sync
-    from execution.models import ExecutionRound
-    from execution.hivecore_runner import (
-        initialize_llm_for_task,
-        run_acceptance_validation,
-    )
+    import uuid
+    from execution.models import ExecutionRound, ExecutionCheckpoint
 
-    logger.info(f"[acceptance_task] Running acceptance for {execution_round_id}")
+    logger.info(f"[acceptance_task] Starting acceptance for {execution_round_id}")
 
     try:
         execution_round = ExecutionRound.objects.select_related(
@@ -1355,75 +1519,176 @@ def acceptance_task(
         logger.error(f"ExecutionRound {execution_round_id} not found")
         return {'status': 'error', 'error': 'ExecutionRound not found'}
 
+    # Check ECS context
+    if not execution_round.ecs_context:
+        logger.error(f"[acceptance_task] No ECS context for {execution_round_id}")
+        finalize_execution_task.delay(
+            execution_round_id,
+            failed=True,
+            error_message='No ECS context for acceptance validation',
+        )
+        return {'status': 'error', 'error': 'No ECS context'}
+
     # Update phase
     execution_round.execution_phase = 'acceptance'
     execution_round.save(update_fields=['execution_phase', 'updated_at'])
 
     try:
-        # Get execution options
-        options = execution_round.options or {}
-        max_rounds = options.get('max_rounds', 3)
-        current_round = execution_round.task_graph_state.get('current_round', 1) if execution_round.task_graph_state else 1
+        # Build acceptance prompt
+        acceptance_prompt = _build_acceptance_prompt(execution_round)
 
-        # Set up ECS context
-        ecs_context = execution_round.ecs_context
-        runtime_workspace = None
-        if ecs_context:
-            from agentscope.scripts._claude_code import set_ecs_context
-            from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+        # Create tool call for claude_code_edit
+        tool_call_id = f"acceptance_{uuid.uuid4().hex[:8]}"
+        tool_call = {
+            'id': tool_call_id,
+            'name': 'claude_code_edit',
+            'input': {
+                'prompt': acceptance_prompt,
+                'max_turns': 10,  # Limit turns for acceptance
+            },
+        }
 
-            set_ecs_context(
-                task_arn=ecs_context.get('task_arn'),
-                cluster=ecs_context.get('cluster', 'hivecore-cluster'),
-                region=ecs_context.get('region', 'ap-northeast-1'),
-                container_name=ecs_context.get('container_name', 'sandbox'),
-                workspace=ecs_context.get('workspace', '/workspace'),
-            )
-
-            # Create runtime workspace for acceptance validation
-            try:
-                runtime_workspace = AWSRuntimeWorkspace(
-                    execution_id=f"acceptance-{str(execution_round.id)[:8]}",
-                    tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else '',
-                    project_id=str(execution_round.project_id),
-                    cluster_name=ecs_context.get('cluster', 'hivecore-cluster'),
-                    task_definition="hivecore-sandbox",
-                    region=ecs_context.get('region', 'ap-northeast-1'),
-                )
-                async_to_sync(runtime_workspace.attach)(ecs_context.get('task_arn'))
-            except Exception as ws_error:
-                logger.warning(f"[acceptance_task] Failed to attach workspace: {ws_error}")
-                runtime_workspace = None
-
-        # Initialize LLM and run acceptance
-        llm = initialize_llm_for_task()
-        acceptance_result = async_to_sync(run_acceptance_validation)(
-            project=execution_round.project,
+        # Create checkpoint for acceptance
+        checkpoint = ExecutionCheckpoint.objects.create(
             execution_round=execution_round,
-            llm=llm,
-            runtime_workspace=runtime_workspace,
+            tenant=execution_round.tenant,
+            agent_id='acceptance_agent',
+            node_id='acceptance_validation',
+            agent_state={},
+            llm_messages=[],
+            current_iteration=0,
+            pending_tool_calls=[tool_call],
+            tool_results={},
+            status='suspended',
         )
 
         logger.info(
-            f"[acceptance_task] Result: passed={acceptance_result['passed']}, "
-            f"score={acceptance_result['score']}"
+            f"[acceptance_task] Created checkpoint {checkpoint.id}, "
+            f"scheduling execute_tool_task with is_acceptance=True"
         )
 
-        # Update acceptance result
+        # Schedule tool execution (releases Worker immediately)
+        execute_tool_task.delay(
+            execution_round_id,
+            str(checkpoint.id),
+            tool_call,
+            is_acceptance=True,
+        )
+
+        return {
+            'status': 'scheduled',
+            'checkpoint_id': str(checkpoint.id),
+            'tool_call_id': tool_call_id,
+        }
+
+    except Exception as e:
+        error_msg = f"{type(e).__name__}: {str(e)}"
+        logger.error(f"[acceptance_task] Failed: {error_msg}")
+        import traceback
+        logger.error(f"[acceptance_task] Traceback: {traceback.format_exc()}")
+
+        # Trigger finalization with failure
+        finalize_execution_task.delay(
+            execution_round_id,
+            failed=True,
+            error_message=error_msg,
+        )
+
+        return {'status': 'error', 'error': error_msg}
+
+
+@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55)
+def acceptance_completion_task(
+    self,
+    execution_round_id: str,
+    checkpoint_id: str,
+):
+    """Handle acceptance validation completion (Per-Tool-Call 架构).
+
+    Called after Claude Code completes the acceptance validation in ECS container.
+    This task:
+    1. Retrieves tool execution result from checkpoint
+    2. Parses acceptance result using _parse_acceptance_result
+    3. Updates ExecutionRound.acceptance_map
+    4. Decides next action: finalize or continue to next round
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound
+        checkpoint_id: UUID of the ExecutionCheckpoint with acceptance result
+    """
+    from execution.models import ExecutionRound, ExecutionCheckpoint
+
+    logger.info(
+        f"[acceptance_completion_task] Processing acceptance result "
+        f"for checkpoint {checkpoint_id}"
+    )
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant'
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"ExecutionRound {execution_round_id} not found")
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    try:
+        checkpoint = ExecutionCheckpoint.objects.get(id=checkpoint_id)
+    except ExecutionCheckpoint.DoesNotExist:
+        logger.error(f"ExecutionCheckpoint {checkpoint_id} not found")
+        return {'status': 'error', 'error': 'ExecutionCheckpoint not found'}
+
+    try:
+        # Get tool results from checkpoint
+        tool_results = checkpoint.tool_results or {}
+        if not tool_results:
+            logger.warning(
+                f"[acceptance_completion_task] No tool results in checkpoint {checkpoint_id}"
+            )
+            acceptance_result = {
+                'passed': False,
+                'score': 0.0,
+                'summary': 'No acceptance result available',
+                'checks': [],
+            }
+        else:
+            # Get the first (and should be only) tool result
+            result_data = list(tool_results.values())[0]
+            acceptance_result = _parse_acceptance_result(result_data)
+
+        logger.info(
+            f"[acceptance_completion_task] Parsed result: "
+            f"passed={acceptance_result['passed']}, score={acceptance_result['score']}"
+        )
+
+        # Mark checkpoint as completed
+        checkpoint.mark_completed()
+
+        # Update acceptance_map
         execution_round.acceptance_map = acceptance_result
         execution_round.save(update_fields=['acceptance_map', 'updated_at'])
+
+        # Get execution options
+        options = execution_round.options or {}
+        max_rounds = options.get('max_rounds', 3)
+        current_round = (
+            execution_round.task_graph_state.get('current_round', 1)
+            if execution_round.task_graph_state else 1
+        )
 
         # Decide next action
         if acceptance_result['passed'] or current_round >= max_rounds:
             # Execution complete - trigger finalization
             logger.info(
-                f"[acceptance_task] Finalizing: passed={acceptance_result['passed']}, "
-                f"round={current_round}/{max_rounds}"
+                f"[acceptance_completion_task] Finalizing: "
+                f"passed={acceptance_result['passed']}, round={current_round}/{max_rounds}"
             )
             finalize_execution_task.delay(
                 execution_round_id,
                 failed=not acceptance_result['passed'],
-                error_message='' if acceptance_result['passed'] else acceptance_result.get('summary', 'Acceptance failed'),
+                error_message=(
+                    '' if acceptance_result['passed']
+                    else acceptance_result.get('summary', 'Acceptance failed')
+                ),
             )
             return {
                 'status': 'accepted' if acceptance_result['passed'] else 'max_rounds_reached',
@@ -1433,7 +1698,7 @@ def acceptance_task(
         else:
             # Continue to next round
             logger.info(
-                f"[acceptance_task] Round {current_round} not accepted, "
+                f"[acceptance_completion_task] Round {current_round} not accepted, "
                 f"triggering round {current_round + 1}"
             )
             round_orchestrator_task.delay(
@@ -1449,9 +1714,9 @@ def acceptance_task(
 
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}"
-        logger.error(f"[acceptance_task] Failed: {error_msg}")
+        logger.error(f"[acceptance_completion_task] Failed: {error_msg}")
         import traceback
-        logger.error(f"[acceptance_task] Traceback: {traceback.format_exc()}")
+        logger.error(f"[acceptance_completion_task] Traceback: {traceback.format_exc()}")
 
         # Trigger finalization with failure
         finalize_execution_task.delay(
