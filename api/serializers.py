@@ -415,12 +415,39 @@ class FolderListSerializer(serializers.ModelSerializer):
         return obj.files.count()
 
 
+class ArtifactFileSerializer(serializers.Serializer):
+    """Serializer for ExecutionArtifact files."""
+
+    id = serializers.CharField()
+    name = serializers.CharField()
+    file_path = serializers.CharField()
+    size_bytes = serializers.IntegerField()
+    artifact_type = serializers.CharField(allow_blank=True)
+    language = serializers.CharField(allow_blank=True)
+    created_at = serializers.CharField(allow_null=True)
+    updated_at = serializers.CharField(allow_null=True)
+
+
+class ArtifactFolderSerializer(serializers.Serializer):
+    """Serializer for artifact folders."""
+
+    name = serializers.CharField()
+    files = ArtifactFileSerializer(many=True)
+
+
 class FileTreeSerializer(serializers.Serializer):
-    """Serializer for the complete file tree."""
+    """Serializer for the complete file tree.
+
+    Combines data from File/Folder models and ExecutionArtifact model.
+    """
 
     total_files = serializers.IntegerField()
     folders = FolderSerializer(many=True)
     root_files = FileSerializer(many=True)
+    # ExecutionArtifact data
+    artifact_folders = ArtifactFolderSerializer(many=True, required=False, default=[])
+    artifact_files = ArtifactFileSerializer(many=True, required=False, default=[])
+    artifact_count = serializers.IntegerField(required=False, default=0)
 
 
 class ProjectDecisionSerializer(serializers.ModelSerializer):

@@ -1289,20 +1289,81 @@ class ProjectViewSetExtended(ProjectViewSet):
     )
     @action(detail=True, methods=["get"], url_path="file-tree")
     def file_tree(self, request, pk=None):
-        """Get complete file tree for a project."""
+        """Get complete file tree for a project.
+
+        Combines data from:
+        1. File/Folder models (legacy/manual uploads)
+        2. ExecutionArtifact model (auto-generated from execution)
+        """
         project = self.get_object()
 
         # Get root folders (no parent)
         root_folders = Folder.objects.filter(project=project, parent__isnull=True)
         # Get root files (no folder)
         root_files = File.objects.filter(project=project, folder__isnull=True)
-        # Get total file count
+        # Get total file count from File model
         total_files = File.objects.filter(project=project).count()
 
+        # Also get files from ExecutionArtifact
+        from execution.models import ExecutionArtifact
+        artifacts = ExecutionArtifact.objects.filter(
+            execution_round__project=project
+        ).order_by('-updated_at')
+
+        # Build artifact files list (convert to File-like structure)
+        artifact_files = []
+        artifact_folders = {}  # Track folders from artifact paths
+
+        for artifact in artifacts:
+            file_path = artifact.file_path or artifact.file_name
+            if not file_path:
+                continue
+
+            # Parse path to extract folder structure
+            parts = file_path.split('/')
+            if len(parts) > 1:
+                # Has folder structure
+                folder_name = parts[0]
+                if folder_name not in artifact_folders:
+                    artifact_folders[folder_name] = {
+                        'name': folder_name,
+                        'files': [],
+                    }
+                artifact_folders[folder_name]['files'].append({
+                    'id': str(artifact.id),
+                    'name': '/'.join(parts[1:]),
+                    'file_path': file_path,
+                    'size_bytes': artifact.size_bytes or 0,
+                    'artifact_type': artifact.artifact_type,
+                    'language': artifact.language or '',
+                    'created_at': artifact.created_at.isoformat() if artifact.created_at else None,
+                    'updated_at': artifact.updated_at.isoformat() if artifact.updated_at else None,
+                })
+            else:
+                # Root level file
+                artifact_files.append({
+                    'id': str(artifact.id),
+                    'name': file_path,
+                    'file_path': file_path,
+                    'size_bytes': artifact.size_bytes or 0,
+                    'artifact_type': artifact.artifact_type,
+                    'language': artifact.language or '',
+                    'created_at': artifact.created_at.isoformat() if artifact.created_at else None,
+                    'updated_at': artifact.updated_at.isoformat() if artifact.updated_at else None,
+                })
+
+        # Combine counts
+        total_artifacts = artifacts.count()
+        combined_total = total_files + total_artifacts
+
         data = {
-            "total_files": total_files,
+            "total_files": combined_total,
             "folders": root_folders,
             "root_files": root_files,
+            # Include artifact data separately for frontend flexibility
+            "artifact_folders": list(artifact_folders.values()),
+            "artifact_files": artifact_files,
+            "artifact_count": total_artifacts,
         }
 
         serializer = FileTreeSerializer(data)
