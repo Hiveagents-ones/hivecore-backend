@@ -168,6 +168,26 @@ def _save_claude_code_usage(result, execution_round, checkpoint, tool_call):
         logger.warning(f"[_save_claude_code_usage] Failed to save usage: {e}")
 
 
+async def _consume_tool_generator(toolkit, tool_call):
+    """Consume an async generator from toolkit.call_tool_function.
+
+    toolkit.call_tool_function returns AsyncGenerator[ToolResponse, None].
+    This helper consumes the generator and returns the final ToolResponse.
+
+    Args:
+        toolkit: The Toolkit instance
+        tool_call: Tool call dict with {id, name, input}
+
+    Returns:
+        The final ToolResponse after consuming all chunks
+    """
+    result = None
+    tool_gen = toolkit.call_tool_function(tool_call)
+    async for chunk in tool_gen:
+        result = chunk  # Keep the last chunk (accumulated result)
+    return result
+
+
 def _serialize_tool_result(result):
     """Serialize a tool result to a JSON-serializable dict.
 
@@ -190,8 +210,9 @@ def _serialize_tool_result(result):
     if isinstance(result, dict):
         return result
 
-    # Handle async_generator - consume and convert to list
+    # Handle async_generator - this should not happen if _consume_tool_generator is used
     if inspect.isasyncgen(result):
+        logger.warning("[_serialize_tool_result] Received async_generator - should use _consume_tool_generator")
         return {'error': 'async_generator not supported', 'type': 'async_generator'}
 
     # If it's a dataclass (ToolResponse, TextBlock, etc.)
@@ -1054,8 +1075,8 @@ def execute_tool_task(
         tool_name = tool_call.get('name', 'unknown')
         tool_input = tool_call.get('input', {})
 
-        # Run tool execution
-        result = async_to_sync(toolkit.call_tool_function)(tool_call)
+        # Run tool execution - use _consume_tool_generator to properly handle async generator
+        result = async_to_sync(_consume_tool_generator)(toolkit, tool_call)
 
         # ⭐ 计算执行时长并发布工具事件到 SSE 和 TimelineEvent
         tool_duration_ms = (time.time() - tool_start_time) * 1000
