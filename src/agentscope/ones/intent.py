@@ -37,6 +37,9 @@ class IntentRequest:
     artifact_type: str | None = None
     requirements: dict[str, Requirement] = field(default_factory=dict)
     sandbox_decision: "SandboxDecision | None" = None
+    # Pre-assigned agents mapping: requirement_id -> agent_id
+    # Used when project has TeamMembers to skip agent selection
+    pre_assigned_agents: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

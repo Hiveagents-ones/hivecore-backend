@@ -1569,6 +1569,7 @@ def build_task_graph_from_requirement(
         rankings=plan.rankings,
         edges=None,
         team_selections=plan.team_selections,
+        pre_assigned_agents=intent.pre_assigned_agents,
     )
 
     # 序列化为可存储的状态

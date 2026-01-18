@@ -2347,6 +2347,7 @@ class ExecutionLoop:
             rankings=plan.rankings,
             edges=None,
             team_selections=plan.team_selections,
+            pre_assigned_agents=intent.pre_assigned_agents,
         )
 
         # Initialize project task board from plan
@@ -2528,6 +2529,7 @@ class ExecutionLoop:
                 requirements=plan.requirement_map,
                 rankings=plan.rankings,
                 edges=None,
+                pre_assigned_agents=intent.pre_assigned_agents,
             )
             observed_cost *= 0.8
             observed_time *= 0.8
@@ -2612,11 +2614,13 @@ class ExecutionLoop:
             rankings=plan.rankings,
             edges=None,
             team_selections=plan.team_selections,
+            pre_assigned_agents=intent.pre_assigned_agents,
         )
 
         # DEBUG: Log graph nodes
         _log_execution(
-            f"[DEBUG] Built graph with {len(list(graph.nodes()))} nodes",
+            f"[DEBUG] Built graph with {len(list(graph.nodes()))} nodes, "
+            f"pre_assigned_agents={len(intent.pre_assigned_agents)}",
             level="info",
         )
 
@@ -2814,6 +2818,7 @@ class ExecutionLoop:
                 requirements=plan.requirement_map,
                 rankings=plan.rankings,
                 edges=None,
+                pre_assigned_agents=intent.pre_assigned_agents,
             )
             observed_cost *= 0.8
             observed_time *= 0.8

@@ -198,6 +198,7 @@ class TaskGraphBuilder:
         rankings: dict[str, CandidateRanking],
         edges: Iterable[tuple[str, str]] | None = None,
         team_selections: dict | None = None,
+        pre_assigned_agents: dict[str, str] | None = None,
     ) -> TaskGraph:
         """Build task graph with agent assignments.
 
@@ -206,12 +207,16 @@ class TaskGraphBuilder:
             rankings: Map of node_id to CandidateRanking (backward compatible).
             edges: Dependency edges as (from_node, to_node) tuples.
             team_selections: Map of node_id to TeamSelection (multi-agent).
+            pre_assigned_agents: Map of node_id to agent_id for pre-assigned agents.
+                When provided, skips ranking/routing and uses the specified agent directly.
+                This is used for project TeamMember assignments.
 
         Returns:
             TaskGraph with assigned agents.
         """
         graph = TaskGraph()
         team_selections = team_selections or {}
+        pre_assigned_agents = pre_assigned_agents or {}
 
         # Import routing function if type-based routing is enabled
         route_fn = None
@@ -223,10 +228,22 @@ class TaskGraphBuilder:
                 pass
 
         for node_id, requirement in requirements.items():
-            # Check if we have team selection (multi-agent mode)
-            team_selection = team_selections.get(node_id)
+            # Priority 1: Check for pre-assigned agent (from TeamMember)
+            if node_id in pre_assigned_agents:
+                agent_id = pre_assigned_agents[node_id]
+                agent_ids = [agent_id] if agent_id else []
+                metadata = {
+                    "selected_agent": agent_id or "unassigned",
+                    "decision_source": "team_member_assignment",
+                    "rationale": f"预分配 Agent: {agent_id}",
+                    "combined_score": "",
+                }
+                logger.debug(
+                    f"[TaskGraphBuilder] Using pre-assigned agent {agent_id} for node {node_id}"
+                )
 
-            if team_selection and team_selection.agent_ids:
+            # Priority 2: Check if we have team selection (multi-agent mode)
+            elif (team_selection := team_selections.get(node_id)) and team_selection.agent_ids:
                 # Multi-agent mode: use team selection
                 agent_ids = team_selection.agent_ids
                 primary_agent = team_selection.primary_agent_id
@@ -251,7 +268,7 @@ class TaskGraphBuilder:
                     metadata["llm_reasoning"] = reasoning[:200]
 
             else:
-                # Single-agent mode (backward compatible)
+                # Priority 3: Single-agent mode (backward compatible)
                 candidate = rankings.get(node_id)
                 agent_id = candidate.profile.agent_id if candidate else self.fallback_agent_id
                 rationales = []
