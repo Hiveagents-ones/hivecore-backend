@@ -19,6 +19,7 @@ Usage:
 """
 import json
 import logging
+import re
 from datetime import datetime
 from typing import Any, Generator, Literal
 
@@ -283,18 +284,30 @@ def publish_agent_event(
 
             # 当 agent_started 时，创建 thinking 事件（任务分析）
             if event_type == 'agent_started' and task:
+                # 从 Requirement 对象字符串中提取 notes 字段（用户友好的描述）
+                # 格式: Requirement(..., notes='创建一个简单的Hello World程序')
+                user_friendly_task = task
+                if task.startswith('Requirement(') and "notes='" in task:
+                    notes_match = re.search(r"notes='([^']*)'", task)
+                    if notes_match and notes_match.group(1):
+                        user_friendly_task = notes_match.group(1)
+                elif task.startswith('Requirement(') and 'notes="' in task:
+                    notes_match = re.search(r'notes="([^"]*)"', task)
+                    if notes_match and notes_match.group(1):
+                        user_friendly_task = notes_match.group(1)
+
                 TimelineEvent.objects.create(
                     tenant_id=tenant_id,
                     event_type='thinking',
                     agentscope_project_id=project_id,
                     agentscope_agent_id=agent_id or agent_name,
                     node_id='',
-                    message=f"📋 收到任务:\n{task[:500]}",
+                    message=f"📋 收到任务:\n{user_friendly_task[:500]}",
                     metadata={
                         'agent_name': agent_name,
                         'execution_round_id': execution_round_id,
                         'thinking_type': 'task_received',
-                        'content': task[:2000],
+                        'content': user_friendly_task[:2000],
                     },
                 )
     except Exception as exception:
