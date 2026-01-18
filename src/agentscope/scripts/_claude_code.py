@@ -681,6 +681,13 @@ async def _claude_code_edit_in_ecs(
 
         # Process result
         if final_result:
+            # Debug: log the keys and content of final_result
+            logger.info(
+                "[ClaudeCode] final_result keys: %s, result=%s, output=%s",
+                list(final_result.keys()),
+                str(final_result.get("result", ""))[:200] if final_result.get("result") else None,
+                str(final_result.get("output", ""))[:200] if final_result.get("output") else None,
+            )
             result_type = final_result.get("resultType", "success")
 
             # ⭐ 提取 ClaudeCode 的 token 统计
