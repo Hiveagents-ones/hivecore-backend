@@ -38,6 +38,8 @@ class AcceptanceAgentAdapter:
             from agentscope.ones.acceptance_agent import AcceptanceAgent
 
             kwargs = {"model": model}
+            if project_id is not None:
+                kwargs["project_id"] = project_id
             if runtime_workspace is not None:
                 kwargs["runtime_workspace"] = runtime_workspace
             if playwright_mcp is not None:
