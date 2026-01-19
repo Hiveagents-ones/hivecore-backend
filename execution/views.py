@@ -989,7 +989,8 @@ class ToolCallbackView(APIView):
 
         # 检查是否所有工具都完成
         if checkpoint.all_tools_completed():
-            is_acceptance = checkpoint.metadata.get('is_acceptance', False) if checkpoint.metadata else False
+            # is_acceptance 从请求数据中获取
+            is_acceptance = request.data.get('is_acceptance', False)
 
             if is_acceptance:
                 logger.info(f"[ToolCallback] All tools completed, triggering acceptance_completion_task")
