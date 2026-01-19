@@ -526,7 +526,7 @@ class TaskGraphAdapter:
             team_selection = TeamSelection(
                 requirement_id=req_id,
                 assignments=[role_assignment],
-                collaboration_mode=CollaborationMode.INDEPENDENT,
+                collaboration_mode=CollaborationMode.SINGLE,  # 单 Agent，无需协作
                 llm_analysis=None,
             )
             team_selections[req_id] = team_selection
