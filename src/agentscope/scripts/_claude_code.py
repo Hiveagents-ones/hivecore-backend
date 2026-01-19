@@ -386,6 +386,10 @@ async def claude_code_edit(
 
     # Get SSE context for tool event publishing
     execution_round_id, tenant_id = get_sse_context()
+    logger.info(
+        "[claude_code_edit] SSE context: execution_round_id=%s, tenant_id=%s, agent_id=%s",
+        execution_round_id, tenant_id, effective_agent_id
+    )
 
     # Create observer for real-time logging and SSE event publishing
     on_progress_callback = None
@@ -397,8 +401,12 @@ async def claude_code_edit(
             # Set SSE context for tool event publishing
             observer.set_sse_context(execution_round_id, tenant_id)
             on_progress_callback = observer.on_progress
-        except ImportError:
-            pass  # Observability not available
+            logger.info(
+                "[claude_code_edit] Observer created, on_progress_callback=%s",
+                "set" if on_progress_callback else "None"
+            )
+        except ImportError as e:
+            logger.warning("[claude_code_edit] Failed to import observability: %s", e)
 
     if is_ecs_mode:
         # ECS Fargate mode - execute in remote ECS container
@@ -432,6 +440,7 @@ async def claude_code_edit(
             workspace=effective_workspace,
             api_key=api_key,
             timeout=timeout,
+            on_progress=on_progress_callback,
         )
 
 
@@ -1054,14 +1063,19 @@ async def _claude_code_edit_local(
     workspace: str | None = None,
     api_key: str | None = None,
     timeout: int = 480,
+    on_progress: Any | None = None,
 ) -> ToolResponse:
-    """Execute Claude Code CLI on the host machine.
+    """Execute Claude Code CLI on the host machine with streaming output.
+
+    Uses stream-json format for real-time output monitoring, supporting
+    the on_progress callback for observability events (tool calls, thinking).
 
     Args:
         prompt: The editing instruction/prompt.
         workspace: Working directory.
         api_key: Zhipu API key.
         timeout: Timeout in seconds.
+        on_progress: Optional callback for progress updates (tool calls, thinking).
 
     Returns:
         ToolResponse with execution result.
@@ -1101,21 +1115,25 @@ async def _claude_code_edit_local(
     # Claude Code uses ANTHROPIC_AUTH_TOKEN for authentication
     env["ANTHROPIC_AUTH_TOKEN"] = resolved_api_key
 
-    # Build command
-    # Using -p for prompt mode, --output-format json for structured output
-    cmd = [
-        "claude",
-        "-p", prompt,
-        "--output-format", "json",
-        "--dangerously-skip-permissions",  # Skip permission prompts for automation
-    ]
+    # Build command with stream-json format for real-time output
+    # Using -p for prompt mode, --output-format stream-json for streaming
+    import base64
+    import time
+
+    prompt_b64 = base64.b64encode(prompt.encode("utf-8")).decode("ascii")
+
+    # Use base64 encoding to avoid quote escaping issues
+    cmd_str = (
+        f"echo '{prompt_b64}' | base64 -d > /tmp/prompt.txt && "
+        f"claude -p \"$(cat /tmp/prompt.txt)\" "
+        f"--output-format stream-json --verbose --dangerously-skip-permissions"
+    )
+
+    start_time = time.time()
+    output_lines: list[str] = []
+    final_result: dict | None = None
 
     try:
-        # Build the command string for shell execution
-        # Escape quotes in prompt properly
-        escaped_prompt = prompt.replace('"', '\\"').replace("'", "'\"'\"'")
-        cmd_str = f"claude -p '{escaped_prompt}' --output-format json --dangerously-skip-permissions"
-
         process = await asyncio.create_subprocess_shell(
             cmd_str,
             cwd=str(cwd),
@@ -1126,44 +1144,137 @@ async def _claude_code_edit_local(
         )
 
         try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError:
+            # Stream output using chunked read for real-time progress
+            read_buffer = b""
+            chunk_size = 65536  # 64KB chunks
+
+            while True:
+                # Check total timeout
+                if timeout and (time.time() - start_time) > timeout:
+                    process.kill()
+                    await process.wait()
+                    return ToolResponse(
+                        content=[TextBlock(
+                            type="text",
+                            text=f"[ERROR] Claude Code timed out after {timeout} seconds.",
+                        )]
+                    )
+
+                # Read next chunk (with 30s activity timeout)
+                try:
+                    chunk = await asyncio.wait_for(
+                        process.stdout.read(chunk_size),
+                        timeout=30,
+                    )
+                except asyncio.TimeoutError:
+                    # No output for 30 seconds - continue waiting
+                    continue
+
+                if not chunk:
+                    # EOF - process finished
+                    if read_buffer:
+                        line = read_buffer.decode("utf-8", errors="replace").strip()
+                        if line:
+                            output_lines.append(line)
+                            try:
+                                msg = json.loads(line)
+                                if msg.get("type") == "result":
+                                    final_result = msg
+                            except json.JSONDecodeError:
+                                pass
+                    break
+
+                read_buffer += chunk
+
+                # Process all complete lines in buffer
+                while b"\n" in read_buffer:
+                    line_bytes, read_buffer = read_buffer.split(b"\n", 1)
+                    line = line_bytes.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+
+                    output_lines.append(line)
+
+                    # Parse NDJSON message
+                    try:
+                        msg = json.loads(line)
+                        msg_type = msg.get("type", "")
+
+                        # Call progress callback if provided
+                        if on_progress:
+                            try:
+                                if asyncio.iscoroutinefunction(on_progress):
+                                    await on_progress(msg)
+                                else:
+                                    on_progress(msg)
+                            except Exception as e:
+                                logger.warning("[ClaudeCode] on_progress callback error: %s", e)
+
+                        # Capture final result
+                        if msg_type == "result":
+                            final_result = msg
+
+                    except json.JSONDecodeError:
+                        # Not JSON, skip
+                        pass
+
+            # Wait for process to finish
+            await process.wait()
+
+        except Exception as e:
             process.kill()
             await process.wait()
             return ToolResponse(
                 content=[TextBlock(
                     type="text",
-                    text=f"[ERROR] Claude Code timed out after {timeout} seconds.",
+                    text=f"[ERROR] Claude Code execution error: {str(e)[:500]}",
                 )]
             )
 
-        stdout_text = stdout.decode("utf-8", errors="replace")
-        stderr_text = stderr.decode("utf-8", errors="replace")
-
+        # Check return code
         if process.returncode != 0:
+            stderr_bytes = await process.stderr.read()
+            stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+            error_preview = stderr_text[:500] if stderr_text else "Unknown error"
             return ToolResponse(
                 content=[TextBlock(
                     type="text",
-                    text=f"[ERROR] Claude Code failed (exit {process.returncode}):\n{stderr_text}\n{stdout_text}",
+                    text=f"[ERROR] Claude Code failed (exit {process.returncode}): {error_preview}",
                 )]
             )
 
-        # Try to parse JSON output
-        try:
-            output_data = json.loads(stdout_text)
-            # Format the response nicely
-            formatted = _format_claude_code_output(output_data)
+        # Format result from stream-json output
+        if final_result:
+            result_text = final_result.get("result", "")
+            is_error = final_result.get("is_error", False)
+
+            # Extract token usage metadata
+            usage_metadata = None
+            usage_data = final_result.get("usage") or {}
+            if usage_data:
+                usage_metadata = {
+                    "claude_code_usage": {
+                        "input_tokens": usage_data.get("input_tokens", 0),
+                        "output_tokens": usage_data.get("output_tokens", 0),
+                    }
+                }
+
+            if is_error:
+                return ToolResponse(
+                    content=[TextBlock(type="text", text=f"[ERROR] {result_text}")],
+                    metadata=usage_metadata,
+                )
+
             return ToolResponse(
-                content=[TextBlock(type="text", text=formatted)]
+                content=[TextBlock(type="text", text=result_text)],
+                metadata=usage_metadata,
             )
-        except json.JSONDecodeError:
-            # Return raw output if not JSON
-            return ToolResponse(
-                content=[TextBlock(type="text", text=stdout_text)]
-            )
+
+        # Fallback: try to extract from raw output
+        combined_output = "\n".join(output_lines[-10:])  # Last 10 lines
+        return ToolResponse(
+            content=[TextBlock(type="text", text=combined_output or "Claude Code completed with no output.")]
+        )
 
     except FileNotFoundError:
         return ToolResponse(

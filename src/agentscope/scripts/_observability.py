@@ -2253,6 +2253,10 @@ class ClaudeCodeObserver:
             event_subtype: 'tool_call' or 'tool_result'
         """
         if not self._execution_round_id or not self._tenant_id:
+            self.ctx.logger.debug(
+                f"[ClaudeCodeObserver] _publish_tool_event: SSE context not set, "
+                f"skipping {tool_name} ({event_subtype})"
+            )
             return
 
         try:
@@ -2278,6 +2282,9 @@ class ClaudeCodeObserver:
                 success=success,
                 duration_ms=duration_ms,
                 event_subtype=event_subtype,
+            )
+            self.ctx.logger.info(
+                f"[ClaudeCodeObserver] Published tool event: {tool_name} ({event_subtype})"
             )
         except Exception as e:
             # Don't let SSE publishing failures break execution
@@ -2321,7 +2328,14 @@ class ClaudeCodeObserver:
         Args:
             tool_input: Tool input containing 'todos' list.
         """
+        self.ctx.logger.info(
+            f"[ClaudeCodeObserver] _publish_task_board_event called: "
+            f"execution_round_id={self._execution_round_id}, tenant_id={self._tenant_id}"
+        )
         if not self._execution_round_id or not self._tenant_id:
+            self.ctx.logger.warning(
+                "[ClaudeCodeObserver] SSE context not set, skipping task_board event"
+            )
             return
 
         todos = tool_input.get("todos", [])
@@ -2382,6 +2396,11 @@ class ClaudeCodeObserver:
         """
         self._message_count += 1
         msg_type = msg.get("type", "")
+        # Debug: log that on_progress was called
+        self.ctx.logger.debug(
+            f"[ClaudeCodeObserver] on_progress called: msg_type={msg_type}, "
+            f"count={self._message_count}, sse_context={bool(self._execution_round_id)}"
+        )
         agent_prefix = f"[{self._current_agent}]" if self._current_agent else "[ClaudeCode]"
 
         if msg_type == "assistant":
@@ -2419,6 +2438,10 @@ class ClaudeCodeObserver:
 
                         # Special handling for task board tools
                         if tool_name in ("TodoWrite", "task_board_write"):
+                            self.ctx.logger.info(
+                                f"[ClaudeCodeObserver] Detected task board tool: {tool_name}, "
+                                f"todos_count={len(tool_input.get('todos', []))}"
+                            )
                             self._publish_task_board_event(tool_input)
 
         elif msg_type == "user":
