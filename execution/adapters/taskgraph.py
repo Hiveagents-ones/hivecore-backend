@@ -387,3 +387,163 @@ class TaskGraphAdapter:
         lines.append("}")
 
         return "\n".join(lines)
+
+    @staticmethod
+    def assign_requirements_to_team_members(
+        project: Project,
+        intent: "IntentRequest",
+        acceptance: "AcceptanceCriteria",
+    ) -> "StrategyPlan":
+        """直接将需求分配给项目团队成员，跳过 AA 评分选择。
+
+        ⭐ 核心改进：用户在招聘 Agent 时已经完成了选择，无需再次评分。
+        此方法直接将需求轮询分配给 TeamMember。
+
+        Args:
+            project: Django Project 实例
+            intent: IntentRequest 包含需求列表
+            acceptance: 验收标准
+
+        Returns:
+            StrategyPlan 实例，包含直接分配的 agent
+
+        来源: 用户需求 - "直接分配需求到 Agent 就可以了"
+        """
+        from agentscope.ones.intent import StrategyPlan
+        from agentscope.aa import (
+            CandidateRanking,
+            RequirementFitBreakdown,
+            SelectionDecision,
+            SelectionRound,
+            TeamSelection,
+            RoleAssignment,
+            TeamRole,
+            CollaborationMode,
+        )
+        from execution.adapters.selection import AgentSelectionAdapter
+
+        rankings: dict[str, CandidateRanking] = {}
+        decisions: dict[str, SelectionDecision] = {}
+        team_selections: dict[str, TeamSelection] = {}
+
+        # 获取项目团队成员
+        team_members = list(project.team_members.select_related("agent").all())
+
+        if not team_members:
+            logger.warning(
+                f"[TaskGraphAdapter] Project {project.id} has no team members, "
+                "cannot assign requirements"
+            )
+            return StrategyPlan(
+                requirement_map=intent.requirements,
+                rankings={},
+                decision={},
+                acceptance=acceptance,
+                team_selections={},
+            )
+
+        logger.info(
+            f"[TaskGraphAdapter] Direct assignment: {len(intent.requirements)} requirements "
+            f"-> {len(team_members)} team members"
+        )
+
+        # 将 TeamMember 转换为 AgentProfile 列表
+        agent_profiles = []
+        for tm in team_members:
+            try:
+                profile = AgentSelectionAdapter.build_agent_profile_from_backend(tm.agent)
+                agent_profiles.append((tm, profile))
+                logger.debug(
+                    f"[TaskGraphAdapter] Team member: {tm.agent.name} ({tm.agent.agent_no})"
+                )
+            except Exception as e:
+                logger.warning(f"[TaskGraphAdapter] Failed to build profile for {tm.agent.id}: {e}")
+
+        if not agent_profiles:
+            logger.error(
+                f"[TaskGraphAdapter] No valid agent profiles for project {project.id}"
+            )
+            return StrategyPlan(
+                requirement_map=intent.requirements,
+                rankings={},
+                decision={},
+                acceptance=acceptance,
+                team_selections={},
+            )
+
+        # 轮询分配需求到 Agent
+        requirement_ids = list(intent.requirements.keys())
+        for i, req_id in enumerate(requirement_ids):
+            requirement = intent.requirements[req_id]
+
+            # 轮询选择 Agent
+            tm, profile = agent_profiles[i % len(agent_profiles)]
+
+            # 创建 "完美匹配" 的 CandidateRanking（因为用户已选择）
+            perfect_fit = RequirementFitBreakdown(
+                score=1.0,
+                matched={},
+                missing={},
+                partial_matches={},
+                rationales=["用户已选择此 Agent 加入项目团队"],
+            )
+
+            ranking = CandidateRanking(
+                profile=profile,
+                s_base=profile.s_base,
+                requirement_fit=perfect_fit,
+                combined_score=1.0,  # 满分，因为用户已选择
+                cold_start_slot_reserved=False,
+                risk_notes=["直接分配（跳过 AA 评分）"],
+            )
+
+            rankings[req_id] = ranking
+
+            # 创建 SelectionDecision
+            decision = SelectionDecision(
+                selected=ranking,
+                ranked_candidates=[ranking],
+                decision_source="direct_assignment",
+                batch_index=0,
+                audit_round=SelectionRound(
+                    batch_index=0,
+                    requirement=requirement,
+                    candidates=[ranking],
+                    decision_source="direct_assignment",
+                    selected_agent_id=profile.agent_id,
+                ),
+            )
+            decisions[req_id] = decision
+
+            # 创建 TeamSelection（单 Agent 团队）
+            role_assignment = RoleAssignment(
+                role=TeamRole.IMPLEMENTER,  # 默认为实现者角色
+                agent=profile,
+                ranking=ranking,
+                is_required=True,
+            )
+
+            team_selection = TeamSelection(
+                requirement_id=req_id,
+                assignments=[role_assignment],
+                collaboration_mode=CollaborationMode.INDEPENDENT,
+                llm_analysis=None,
+            )
+            team_selections[req_id] = team_selection
+
+            logger.info(
+                f"[TaskGraphAdapter] Assigned {req_id} -> {profile.agent_id} ({profile.name})"
+            )
+
+        logger.info(
+            f"[TaskGraphAdapter] Direct assignment complete: "
+            f"{len(rankings)} requirements assigned"
+        )
+
+        return StrategyPlan(
+            requirement_map=intent.requirements,
+            rankings=rankings,
+            decision=decisions,
+            acceptance=acceptance,
+            team_selections=team_selections,
+        )

@@ -900,29 +900,31 @@ class HiveCoreRunner:
         self._orchestrator.workspace_dir = str(self.workspace_dir)
         logger.info(f"[HiveCoreRunner] Set orchestrator.workspace_dir = {self.workspace_dir}")
 
-        # P1 增强: 同步 Backend Agent 到 HiveCore
+        # P1: 同步 Backend Agent 到 HiveCore
+        # 注意: 由于使用 assign_requirements_to_team_members 直接分配，
+        # 全局 Agent 不再参与选择，此同步仅用于保持兼容性
         if self._agent_sync_enabled:
             await self._update_progress_async("syncing_agents", "", "Syncing Backend agents to HiveCore", 22)
             sync_result = await sync_to_async(AgentSyncService.sync_all_agents)(self._orchestrator)
             logger.info(
                 f"[HiveCoreRunner] Synced {sync_result['synced_count']}/{sync_result['total_count']} "
-                f"Backend agents to HiveCore"
+                f"Backend agents to HiveCore (not used for selection)"
             )
 
         # P2: 同步项目团队 Agent（包括 Metaso Agent 的知识库构建）
-        # 使用 sync_to_async 包装 ORM 查询
+        # 主要用途: 构建 Metaso Agent 的知识库
+        # Agent 选择现在通过 assign_requirements_to_team_members 直接从 TeamMember 分配
         has_team_members = await sync_to_async(
             lambda: self.project.team_members.exists(),
             thread_sensitive=True
         )()
         if has_team_members:
-            await self._update_progress_async("syncing_team", "", "Syncing project team agents", 24)
+            await self._update_progress_async("syncing_team", "", "Building knowledge bases for team agents", 24)
             team_sync_result = await sync_to_async(
                 AgentSyncService.sync_project_team_agents
             )(self.project, self._orchestrator, build_knowledge_bases=True)
             logger.info(
-                f"[HiveCoreRunner] Synced project team: "
-                f"{team_sync_result['synced_count']}/{team_sync_result['total_count']} agents, "
+                f"[HiveCoreRunner] Team knowledge bases built: "
                 f"{team_sync_result['metaso_count']} metaso, "
                 f"{team_sync_result['knowledge_built_count']} KB built"
             )
@@ -1577,10 +1579,15 @@ def build_task_graph_from_requirement(
 
     acceptance = AcceptanceCriteriaAdapter.build_from_project(project)
 
-    # 规划策略
-    plan = orchestrator.plan_strategy(intent, acceptance)
+    # ⭐ 直接分配需求到 TeamMember（跳过 AA 评分选择）
+    # 用户在招聘 Agent 时已经完成了选择，无需再次评分
+    plan = TaskGraphAdapter.assign_requirements_to_team_members(
+        project=project,
+        intent=intent,
+        acceptance=acceptance,
+    )
     logger.info(
-        f"[build_task_graph_from_requirement] Plan: "
+        f"[build_task_graph_from_requirement] Direct assignment plan: "
         f"rankings={len(plan.rankings)}, team_selections={len(plan.team_selections)}"
     )
 
