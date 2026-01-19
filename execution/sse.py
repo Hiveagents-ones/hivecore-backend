@@ -11,8 +11,11 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 
+from django.db.models import Sum, Count
+
 from observability.views import IsAuthenticatedOrAPIKey
 from observability.pubsub import subscribe_execution, _get_redis_client
+from observability.models import UsageRecord
 from authentication.backends import QueryParamJWTAuthentication, JWTAuthenticationWithTenant
 from .models import ExecutionRound, ExecutionProgress
 
@@ -249,15 +252,31 @@ class ExecutionSSEView(APIView):
         Returns:
             dict: Current state including status, progress, and summary.
         """
+        # Get usage stats from UsageRecord as fallback (similar to status endpoint)
+        # 来源: execution/views.py:71-78
+        usage_stats = {}
+        if execution_round.project_id:
+            try:
+                usage_stats = UsageRecord.objects.filter(
+                    project_id=str(execution_round.project_id),
+                ).aggregate(
+                    total_tokens=Sum('total_tokens'),
+                    total_cost=Sum('cost_usd'),
+                    total_calls=Count('id'),
+                )
+            except Exception:
+                pass  # Fallback to model fields if query fails
+
         state = {
             'execution_round_id': str(execution_round.id),
             'status': execution_round.status,
             'round_number': execution_round.round_number,
             'started_at': execution_round.started_at.isoformat() if execution_round.started_at else None,
             'completed_at': execution_round.completed_at.isoformat() if execution_round.completed_at else None,
-            'total_tokens': execution_round.total_tokens,
-            'total_cost_usd': float(execution_round.total_cost_usd),
-            'total_llm_calls': execution_round.total_llm_calls,
+            # Use UsageRecord stats as fallback when model fields are 0
+            'total_tokens': execution_round.total_tokens or usage_stats.get('total_tokens') or 0,
+            'total_cost_usd': float(execution_round.total_cost_usd or usage_stats.get('total_cost') or 0),
+            'total_llm_calls': execution_round.total_llm_calls or usage_stats.get('total_calls') or 0,
         }
 
         # Add progress if available
