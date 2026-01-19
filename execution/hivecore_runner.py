@@ -1082,6 +1082,9 @@ class HiveCoreRunner:
             enable_agent_msghub=True,  # 启用 MsgHub 进行 Agent 通信
             enable_task_validation=False,  # 暂不启用任务级验证
             on_agent_execute=_create_agent_event_callback(),  # 添加 agent 执行事件回调
+            # SSE context for publishing task board events to frontend
+            sse_execution_round_id=self.execution_round_id,
+            sse_tenant_id=self.tenant_id,
         )
         self._execution_loop._project_id = str(self.project.id)
         self._execution_loop._observability_hub = getattr(self, "_observability_hub", None)
