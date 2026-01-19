@@ -132,6 +132,10 @@ def publish_execution_progress(
     total_tasks: int = 0,
     message: str = '',
     extra_data: dict[str, Any] | None = None,
+    # Usage statistics (for frontend display)
+    total_tokens: int = 0,
+    total_cost_usd: float = 0.0,
+    total_llm_calls: int = 0,
 ) -> bool:
     """Publish execution progress update.
 
@@ -149,6 +153,9 @@ def publish_execution_progress(
         total_tasks: Total number of tasks.
         message: Human-readable status message.
         extra_data: Additional data to include.
+        total_tokens: Total tokens consumed so far.
+        total_cost_usd: Total cost in USD so far.
+        total_llm_calls: Total number of LLM API calls.
 
     Returns:
         bool: True if published successfully.
@@ -163,6 +170,10 @@ def publish_execution_progress(
         'completed_tasks': completed_tasks,
         'total_tasks': total_tasks,
         'message': message,
+        # Usage statistics
+        'totalTokens': total_tokens,
+        'totalCostUsd': total_cost_usd,
+        'totalLlmCalls': total_llm_calls,
     }
 
     if extra_data:

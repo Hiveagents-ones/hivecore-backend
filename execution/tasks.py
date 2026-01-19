@@ -52,11 +52,10 @@ def _publish_progress(execution_round, phase: str, message: str, progress_percen
         phase=phase,
         progress_percent=progress_percent,
         message=message,
-        extra_data={
-            'total_tokens': total_tokens,
-            'total_cost_usd': total_cost_usd,
-            'total_llm_calls': total_llm_calls,
-        },
+        # Usage statistics (directly passed for frontend display)
+        total_tokens=total_tokens,
+        total_cost_usd=total_cost_usd,
+        total_llm_calls=total_llm_calls,
     )
 
 
@@ -1040,6 +1039,20 @@ def execute_tool_task_async(
         logger.error(f"[execute_tool_task_async] No ECS container for round {execution_round_id}")
         return {'status': 'error', 'error': 'ECS container not running'}
 
+    # 获取 agent_id
+    agent_id = checkpoint.agent_id
+
+    # 构建 worktree_dir（如果启用了并行执行）
+    parallel_enabled = ecs_context.get('parallel_execution', False)
+    if parallel_enabled and agent_id:
+        worktree_dir = f"/workspace/working/{agent_id}"
+        logger.info(
+            f"[execute_tool_task_async] Parallel mode enabled, "
+            f"using worktree: {worktree_dir}"
+        )
+    else:
+        worktree_dir = None  # 使用默认 /workspace
+
     # 生成唯一任务 ID
     task_id = str(uuid.uuid4())
 
@@ -1056,6 +1069,8 @@ def execute_tool_task_async(
         'callback_url': callback_url,
         'timeout': 3600,  # 1 小时
         'is_acceptance': is_acceptance,
+        'worktree_dir': worktree_dir,
+        'agent_id': agent_id,
     }
 
     # 发送到 Redis 队列

@@ -900,6 +900,15 @@ class HiveCoreRunner:
         self._orchestrator.workspace_dir = str(self.workspace_dir)
         logger.info(f"[HiveCoreRunner] Set orchestrator.workspace_dir = {self.workspace_dir}")
 
+        # 设置 _workspace 属性，启用 CollaborativeExecutor 的 Git Worktree 支持
+        # 这使得多 Agent 并行执行时可以使用独立的 worktree 目录
+        if self._runtime_workspace:
+            self._orchestrator._workspace = self._runtime_workspace
+            logger.info(
+                f"[HiveCoreRunner] Set orchestrator._workspace for multi-agent collaboration "
+                f"(container_id={getattr(self._runtime_workspace, 'container_id', None)})"
+            )
+
         # P1: 同步 Backend Agent 到 HiveCore
         # 注意: 由于使用 assign_requirements_to_team_members 直接分配，
         # 全局 Agent 不再参与选择，此同步仅用于保持兼容性
@@ -1335,7 +1344,9 @@ async def run_hivecore_for_api(
             execution_round = await get_round()
             if execution_round.tenant:
                 # Query real-time stats from UsageRecord table
-                extra_data = {}
+                total_tokens = 0
+                total_cost_usd = 0.0
+                total_llm_calls = 0
                 try:
                     from observability.models import UsageRecord
                     from django.db.models import Sum, Count
@@ -1348,11 +1359,9 @@ async def run_hivecore_for_api(
                         thread_sensitive=True
                     )
                     stats = await get_stats()
-                    extra_data = {
-                        'total_tokens': stats['total_tokens'] or 0,
-                        'total_cost_usd': float(stats['total_cost'] or 0),
-                        'total_llm_calls': stats['total_calls'] or 0,
-                    }
+                    total_tokens = stats['total_tokens'] or 0
+                    total_cost_usd = float(stats['total_cost'] or 0)
+                    total_llm_calls = stats['total_calls'] or 0
                 except Exception as stats_err:
                     logger.debug(f"Failed to query UsageRecord stats: {stats_err}")
 
@@ -1367,7 +1376,10 @@ async def run_hivecore_for_api(
                     completed_tasks=progress.completed_tasks,
                     total_tasks=progress.total_tasks,
                     message=task,
-                    extra_data=extra_data,
+                    # Usage statistics (directly passed for frontend display)
+                    total_tokens=total_tokens,
+                    total_cost_usd=total_cost_usd,
+                    total_llm_calls=total_llm_calls,
                 )
         except Exception as e:
             logger.warning(f"Failed to update progress: {e}")
