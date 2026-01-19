@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """Serializers for execution app."""
+from django.db.models import Sum, Count
 from rest_framework import serializers
+
+from observability.models import UsageRecord
 from .models import (
     ExecutionRound,
     AgentSelectionDecision,
@@ -60,6 +63,11 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
     duration_seconds = serializers.FloatField(read_only=True)
     progress = ExecutionProgressSerializer(read_only=True)
 
+    # Override usage fields to use UsageRecord fallback
+    total_tokens = serializers.SerializerMethodField()
+    total_cost_usd = serializers.SerializerMethodField()
+    total_llm_calls = serializers.SerializerMethodField()
+
     class Meta:
         model = ExecutionRound
         fields = [
@@ -83,6 +91,52 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
             'created_at',
             'updated_at',
         ]
+
+    def _get_usage_stats(self, obj):
+        """Get usage stats from UsageRecord as fallback.
+
+        来源: execution/sse.py:255-268
+        """
+        if not hasattr(self, '_usage_stats_cache'):
+            self._usage_stats_cache = {}
+
+        if obj.id not in self._usage_stats_cache:
+            stats = {}
+            if obj.project_id:
+                try:
+                    stats = UsageRecord.objects.filter(
+                        project_id=str(obj.project_id),
+                    ).aggregate(
+                        total_tokens=Sum('total_tokens'),
+                        total_cost=Sum('cost_usd'),
+                        total_calls=Count('id'),
+                    )
+                except Exception:
+                    pass
+            self._usage_stats_cache[obj.id] = stats
+
+        return self._usage_stats_cache[obj.id]
+
+    def get_total_tokens(self, obj):
+        """Get total tokens with UsageRecord fallback."""
+        if obj.total_tokens:
+            return obj.total_tokens
+        stats = self._get_usage_stats(obj)
+        return stats.get('total_tokens') or 0
+
+    def get_total_cost_usd(self, obj):
+        """Get total cost with UsageRecord fallback."""
+        if obj.total_cost_usd:
+            return float(obj.total_cost_usd)
+        stats = self._get_usage_stats(obj)
+        return float(stats.get('total_cost') or 0)
+
+    def get_total_llm_calls(self, obj):
+        """Get total LLM calls with UsageRecord fallback."""
+        if obj.total_llm_calls:
+            return obj.total_llm_calls
+        stats = self._get_usage_stats(obj)
+        return stats.get('total_calls') or 0
 
 
 class ExecutionStartSerializer(serializers.Serializer):
