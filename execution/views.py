@@ -963,7 +963,7 @@ class ToolCallbackView(APIView):
 
         # 发布 SSE 事件
         try:
-            from observability.pubsub import publish_tool_event
+            from observability.pubsub import publish_tool_event, publish_execution_progress
             from .hivecore_runner import get_node_agent_name
 
             # 获取 agent 友好名称
@@ -984,6 +984,38 @@ class ToolCallbackView(APIView):
                 event_subtype='tool_result',
             )
             logger.info(f"[ToolCallback] Published tool_result SSE event")
+
+            # 发布 execution_progress 事件（包含实时 usage 统计）
+            if execution_round.tenant_id:
+                try:
+                    from observability.models import UsageRecord
+                    from django.db.models import Sum, Count
+
+                    project_id = str(execution_round.project_id)
+                    stats = UsageRecord.objects.filter(project_id=project_id).aggregate(
+                        total_tokens=Sum('total_tokens'),
+                        total_cost=Sum('cost_usd'),
+                        total_calls=Count('id'),
+                    )
+                    total_tokens = stats['total_tokens'] or 0
+                    total_cost_usd = float(stats['total_cost'] or 0)
+                    total_llm_calls = stats['total_calls'] or 0
+
+                    publish_execution_progress(
+                        execution_round_id=execution_round_id,
+                        tenant_id=str(execution_round.tenant_id),
+                        status=execution_round.status,
+                        phase='executing',
+                        current_agent=display_name,
+                        message=f'Tool completed: {tool_call_id}',
+                        total_tokens=total_tokens,
+                        total_cost_usd=total_cost_usd,
+                        total_llm_calls=total_llm_calls,
+                    )
+                    logger.info(f"[ToolCallback] Published execution_progress with usage: tokens={total_tokens}, cost=${total_cost_usd:.4f}")
+                except Exception as usage_err:
+                    logger.debug(f"[ToolCallback] Failed to publish usage progress: {usage_err}")
+
         except Exception as e:
             logger.warning(f"[ToolCallback] Failed to publish SSE event: {e}")
 
