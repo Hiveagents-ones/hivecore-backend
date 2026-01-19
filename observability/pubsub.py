@@ -170,10 +170,10 @@ def publish_execution_progress(
         'completed_tasks': completed_tasks,
         'total_tasks': total_tasks,
         'message': message,
-        # Usage statistics
-        'totalTokens': total_tokens,
-        'totalCostUsd': total_cost_usd,
-        'totalLlmCalls': total_llm_calls,
+        # Usage statistics (snake_case to match frontend transformProgressData)
+        'total_tokens': total_tokens,
+        'total_cost_usd': total_cost_usd,
+        'total_llm_calls': total_llm_calls,
     }
 
     if extra_data:
