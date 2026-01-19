@@ -1019,6 +1019,40 @@ class ToolCallbackView(APIView):
         except Exception as e:
             logger.warning(f"[ToolCallback] Failed to publish SSE event: {e}")
 
+        # 同步文件树（从 ECS 容器提取生成的文件）
+        if success and execution_round.ecs_context:
+            try:
+                from asgiref.sync import async_to_sync
+                from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+                from .tasks import sync_filetree_incremental
+
+                ecs_ctx = execution_round.ecs_context
+                task_arn = ecs_ctx.get('task_arn')
+                cluster = ecs_ctx.get('cluster', 'hivecore-cluster')
+                region = ecs_ctx.get('region', 'ap-northeast-1')
+
+                if task_arn:
+                    # 创建 workspace 并 attach 到 ECS 任务
+                    workspace = AWSRuntimeWorkspace(
+                        execution_id=f"exec-{execution_round_id[:8]}",
+                        tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else f"tenant-{execution_round.project_id}",
+                        project_id=str(execution_round.project_id) if execution_round.project_id else None,
+                        cluster_name=cluster,
+                        region=region,
+                    )
+                    async_to_sync(workspace.attach)(task_arn)
+
+                    # 同步文件
+                    sync_filetree_incremental(
+                        execution_round,
+                        workspace,
+                        agent_name=checkpoint.agent_id,
+                        tool_name='claude_code_edit',
+                    )
+                    logger.info(f"[ToolCallback] Synced filetree for round {execution_round_id}")
+            except Exception as sync_err:
+                logger.warning(f"[ToolCallback] Failed to sync filetree: {sync_err}")
+
         # 检查是否所有工具都完成
         if checkpoint.all_tools_completed():
             # is_acceptance 从请求数据中获取
