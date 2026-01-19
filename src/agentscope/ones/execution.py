@@ -447,6 +447,9 @@ class ExecutionLoop:
         on_agent_execute: Callable[[str, str, str, str], None] | None = None,
         # Callback for task progress updates (completed_tasks, total_tasks)
         on_task_progress: Callable[[int, int], None] | None = None,
+        # SSE context for publishing task board events to frontend
+        sse_execution_round_id: str | None = None,
+        sse_tenant_id: str | None = None,
     ) -> None:
         self.project_pool = project_pool
         self.memory_pool = memory_pool
@@ -473,6 +476,9 @@ class ExecutionLoop:
         self.active_validation_timeout = active_validation_timeout
         # Callback for agent execution events (agent_id, event_type, node_id, task)
         self._on_agent_execute = on_agent_execute
+        # SSE context for publishing task board events
+        self._sse_execution_round_id = sse_execution_round_id
+        self._sse_tenant_id = sse_tenant_id
         # Task-level validator (created lazily)
         self._task_validator: TaskLevelValidator | None = None
         # Project task boards for tracking agent-level progress
@@ -1144,6 +1150,9 @@ class ExecutionLoop:
                 role=node_id,
             )
 
+        # Publish initial task board to frontend SSE
+        self._publish_task_board_to_sse(project_id, board)
+
         return board
 
     def _update_task_board_status(
@@ -1173,6 +1182,63 @@ class ExecutionLoop:
                         agent_board.complete_task(task_id)
                     elif status_str == "failed":
                         agent_board.fail_task(task_id)
+
+        # Publish updated task board to frontend SSE
+        self._publish_task_board_to_sse(project_id, board)
+
+    def _publish_task_board_to_sse(
+        self,
+        project_id: str,
+        board: "ProjectTaskBoard",
+    ) -> None:
+        """Publish task board state to frontend via SSE.
+
+        This method publishes HiveCore's native task board data to the frontend
+        so that task assignments are visible immediately when agents start working,
+        not just when ClaudeCode's TodoWrite tool is called.
+
+        Args:
+            project_id: The project identifier.
+            board: The ProjectTaskBoard to publish.
+        """
+        if not self._sse_execution_round_id or not self._sse_tenant_id:
+            return  # No SSE context, skip publishing
+
+        try:
+            from observability.pubsub import publish_task_board_event
+
+            # Publish each agent's task board
+            for agent_id, agent_board in board.agent_boards.items():
+                tasks = []
+                for task in agent_board.tasks.values():
+                    tasks.append({
+                        'task_id': task.task_id,
+                        'description': task.description,
+                        'status': task.status.value if hasattr(task.status, 'value') else str(task.status),
+                        'assigned_to': task.assigned_to,
+                    })
+
+                if tasks:
+                    publish_task_board_event(
+                        execution_round_id=self._sse_execution_round_id,
+                        tenant_id=self._sse_tenant_id,
+                        project_id=project_id,
+                        agent_name=agent_board.agent_name,
+                        tasks=tasks,
+                        agent_id=agent_id,
+                        agent_status=agent_board.status,
+                        current_task_id=agent_board.current_task_id,
+                    )
+                    logger.debug(
+                        f"[TaskBoard] Published {len(tasks)} tasks for agent "
+                        f"{agent_board.agent_name} to SSE"
+                    )
+        except ImportError:
+            # observability.pubsub not available (e.g., running outside Django)
+            pass
+        except Exception as e:
+            # Log but don't interrupt execution
+            logger.debug(f"[TaskBoard] Failed to publish task board to SSE: {e}")
 
     def _update_agent_scores(
         self,
