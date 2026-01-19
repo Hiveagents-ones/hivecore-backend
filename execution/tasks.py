@@ -981,6 +981,138 @@ def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', 
         logger.warning(f"[sync_filetree] Failed to sync filetree: {e}")
 
 
+# ============================================================================
+# Async Tool Execution (Container Task Agent Mode)
+# ============================================================================
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=5)
+def execute_tool_task_async(
+    self,
+    execution_round_id: str,
+    checkpoint_id: str,
+    tool_call: dict,
+    is_acceptance: bool = False,
+):
+    """异步执行工具任务 - 提交到容器队列后立即返回。
+
+    Per-Tool-Call 架构 V2 (异步模式):
+    - Worker 只负责提交任务到 Redis 队列
+    - 容器内的 Task Agent 执行实际工作
+    - 完成后通过 HTTP 回调触发下一步
+    - Worker 立即释放，不阻塞
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound
+        checkpoint_id: UUID of the ExecutionCheckpoint
+        tool_call: Tool call dict with {id, name, input}
+        is_acceptance: If True, this is an acceptance validation task
+    """
+    import json
+    import uuid
+    import redis
+    from django.conf import settings
+    from execution.models import ExecutionRound, ExecutionCheckpoint
+
+    logger.info(
+        f"[execute_tool_task_async] Starting async tool submission for "
+        f"checkpoint {checkpoint_id}, tool {tool_call.get('name')}"
+    )
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant'
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"[execute_tool_task_async] ExecutionRound {execution_round_id} not found")
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    try:
+        checkpoint = ExecutionCheckpoint.objects.get(id=checkpoint_id)
+    except ExecutionCheckpoint.DoesNotExist:
+        logger.error(f"[execute_tool_task_async] ExecutionCheckpoint {checkpoint_id} not found")
+        return {'status': 'error', 'error': 'ExecutionCheckpoint not found'}
+
+    # 获取项目 ID 和 ECS 上下文
+    project_id = str(execution_round.project_id) if execution_round.project_id else 'default'
+    ecs_context = execution_round.ecs_context or {}
+
+    if not ecs_context.get('task_arn'):
+        logger.error(f"[execute_tool_task_async] No ECS container for round {execution_round_id}")
+        return {'status': 'error', 'error': 'ECS container not running'}
+
+    # 生成唯一任务 ID
+    task_id = str(uuid.uuid4())
+
+    # 构建回调 URL
+    backend_url = getattr(settings, 'BACKEND_URL', 'https://mainapi.yisuitec.com')
+    callback_url = f"{backend_url}/api/v1/execution/tool-callback/"
+
+    # 构建任务请求
+    task_request = {
+        'task_id': task_id,
+        'checkpoint_id': str(checkpoint_id),
+        'execution_round_id': str(execution_round_id),
+        'tool_call': tool_call,
+        'callback_url': callback_url,
+        'timeout': 3600,  # 1 小时
+        'is_acceptance': is_acceptance,
+    }
+
+    # 发送到 Redis 队列
+    try:
+        redis_url = getattr(settings, 'CELERY_BROKER_URL', 'redis://localhost:6379/0')
+        redis_client = redis.from_url(redis_url)
+        queue_name = f"claudecode:tasks:{project_id}"
+
+        redis_client.lpush(queue_name, json.dumps(task_request))
+        logger.info(
+            f"[execute_tool_task_async] Task {task_id} submitted to queue {queue_name}"
+        )
+    except Exception as e:
+        logger.error(f"[execute_tool_task_async] Failed to submit task to Redis: {e}")
+        # 回退到同步模式
+        logger.info("[execute_tool_task_async] Falling back to sync mode")
+        return execute_tool_task.apply(
+            args=[execution_round_id, checkpoint_id, tool_call, is_acceptance]
+        ).get()
+
+    # 发布 SSE 事件（工具开始执行）
+    try:
+        from observability.pubsub import publish_tool_event
+        from execution.hivecore_runner import get_node_agent_name
+
+        task_graph_state = execution_round.task_graph_state
+        display_name = get_node_agent_name(task_graph_state, checkpoint.node_id) if task_graph_state else checkpoint.agent_id
+        display_name = display_name or checkpoint.agent_id
+
+        publish_tool_event(
+            execution_round_id=execution_round_id,
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
+            tool_name=tool_call.get('name', 'claude_code_edit'),
+            agent_id=checkpoint.agent_id,
+            agent_name=display_name,
+            tool_input=tool_call.get('input', {}),
+            tool_output='Task submitted to container, waiting for execution...',
+            success=True,
+            duration_ms=0,
+            event_subtype='tool_call',
+        )
+    except Exception as e:
+        logger.warning(f"[execute_tool_task_async] Failed to publish SSE event: {e}")
+
+    # 立即返回，Worker 释放
+    return {
+        'status': 'submitted',
+        'task_id': task_id,
+        'queue': f"claudecode:tasks:{project_id}",
+        'mode': 'async',
+    }
+
+
+# ============================================================================
+# Sync Tool Execution (Legacy execute-command Mode)
+# ============================================================================
+
 @shared_task(bind=True, max_retries=2, time_limit=7200, soft_time_limit=7100)
 def execute_tool_task(
     self,
@@ -2129,6 +2261,56 @@ def round_orchestrator_task(
             f"{len(task_graph_state['nodes'])} nodes, "
             f"order={task_graph_state['topological_order']}"
         )
+
+        # 4.5. Publish initial task board to SSE
+        try:
+            from observability.pubsub import publish_task_board_event
+
+            # Group tasks by agent
+            agent_tasks: dict[str, list[dict]] = {}
+            agent_names: dict[str, str] = {}
+            for node in task_graph_state.get('nodes', []):
+                agent_id = node.get('agent_id')
+                if not agent_id:
+                    continue
+                if agent_id not in agent_tasks:
+                    agent_tasks[agent_id] = []
+                    agent_names[agent_id] = node.get('agent_name', agent_id)
+
+                # Extract requirement description
+                req_str = node.get('requirement', '')
+                description = req_str
+                if 'notes=' in req_str:
+                    # Parse the notes field from Requirement string
+                    import re
+                    match = re.search(r"notes='([^']*)'", req_str)
+                    if match:
+                        description = match.group(1).replace('\\n', '\n').split('\n')[0]
+
+                agent_tasks[agent_id].append({
+                    'task_id': node.get('node_id'),
+                    'description': description[:200] if description else f"Task {node.get('node_id')}",
+                    'status': node.get('status', 'pending'),
+                    'assigned_to': agent_names.get(agent_id, agent_id),
+                })
+
+            # Publish task board for each agent
+            for agent_id, tasks in agent_tasks.items():
+                publish_task_board_event(
+                    execution_round_id=str(execution_round.id),
+                    tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else '',
+                    project_id=str(execution_round.project_id),
+                    agent_name=agent_names.get(agent_id, agent_id),
+                    tasks=tasks,
+                    agent_id=agent_id,
+                    agent_status='idle',
+                )
+                logger.info(
+                    f"[round_orchestrator_task] Published task_board for agent {agent_id}: "
+                    f"{len(tasks)} tasks"
+                )
+        except Exception as e:
+            logger.warning(f"[round_orchestrator_task] Failed to publish task_board: {e}")
 
         # 5. Trigger first batch of Agent tasks (nodes with no dependencies)
         ready_nodes = get_ready_nodes_from_state(task_graph_state)

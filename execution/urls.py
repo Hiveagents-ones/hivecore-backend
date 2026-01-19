@@ -9,6 +9,7 @@ from .views import (
     AgentSelectionDecisionViewSet,
     ProjectExecuteView,
     ActiveExecutionsView,
+    ToolCallbackView,
 )
 from .sse import ExecutionSSEView, ActiveExecutionsSSEView
 
@@ -23,6 +24,8 @@ urlpatterns = [
     # SSE endpoints for real-time updates
     path('stream/', ActiveExecutionsSSEView.as_view(), name='execution-stream'),
     path('rounds/<uuid:pk>/stream/', ExecutionSSEView.as_view(), name='execution-round-stream'),
+    # Internal callback for async tool execution
+    path('tool-callback/', ToolCallbackView.as_view(), name='tool-callback'),
 ]
 
 # Note: ProjectExecuteView is mounted under /api/v1/projects/{id}/execute/

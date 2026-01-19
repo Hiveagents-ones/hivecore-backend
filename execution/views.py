@@ -878,3 +878,142 @@ class CreateMetasoAgentView(APIView):
         return Response({
             'agent': agent_serializer.data,
         }, status=status.HTTP_201_CREATED)
+
+
+class ToolCallbackView(APIView):
+    """接收容器内 Task Agent 的工具执行结果回调。
+
+    POST /api/v1/execution/tool-callback/
+
+    这是内部 API，由 ECS 容器内的 Task Agent 调用。
+    不需要用户认证，但应限制来源 IP（VPC 内部）。
+    """
+
+    # 内部回调，不需要用户认证
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        """处理工具执行完成回调"""
+        import logging
+        from .models import ExecutionRound, ExecutionCheckpoint
+        from .tasks import agent_reasoning_task, acceptance_completion_task
+
+        logger = logging.getLogger(__name__)
+
+        data = request.data
+        task_id = data.get('task_id')
+        checkpoint_id = data.get('checkpoint_id')
+        execution_round_id = data.get('execution_round_id')
+        tool_call_id = data.get('tool_call_id')
+        success = data.get('success', False)
+        result = data.get('result')
+        error = data.get('error')
+        duration_ms = data.get('duration_ms', 0)
+        usage = data.get('usage', {})
+
+        logger.info(
+            f"[ToolCallback] Received callback: task_id={task_id}, "
+            f"checkpoint_id={checkpoint_id}, success={success}"
+        )
+
+        if not checkpoint_id or not execution_round_id:
+            return Response(
+                {'error': 'Missing checkpoint_id or execution_round_id'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            execution_round = ExecutionRound.objects.get(id=execution_round_id)
+            checkpoint = ExecutionCheckpoint.objects.get(id=checkpoint_id)
+        except ExecutionRound.DoesNotExist:
+            logger.error(f"[ToolCallback] ExecutionRound not found: {execution_round_id}")
+            return Response(
+                {'error': 'ExecutionRound not found'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+        except ExecutionCheckpoint.DoesNotExist:
+            logger.error(f"[ToolCallback] Checkpoint not found: {checkpoint_id}")
+            return Response(
+                {'error': 'Checkpoint not found'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        # 更新 checkpoint 的工具结果
+        if tool_call_id:
+            if success:
+                # 序列化结果
+                serialized_result = self._serialize_result(result)
+                checkpoint.add_tool_result(tool_call_id, serialized_result)
+                logger.info(f"[ToolCallback] Tool result added for {tool_call_id}")
+            else:
+                # 记录错误
+                checkpoint.add_tool_error(tool_call_id, error or 'Unknown error')
+                logger.error(f"[ToolCallback] Tool error for {tool_call_id}: {error}")
+
+        # 更新 usage 统计
+        if usage:
+            try:
+                total_tokens = usage.get('total_tokens', 0)
+                if total_tokens:
+                    execution_round.total_tokens = (execution_round.total_tokens or 0) + total_tokens
+                    execution_round.save(update_fields=['total_tokens'])
+            except Exception as e:
+                logger.warning(f"[ToolCallback] Failed to update usage: {e}")
+
+        # 发布 SSE 事件
+        try:
+            from observability.pubsub import publish_tool_event
+            from .hivecore_runner import get_node_agent_name
+
+            # 获取 agent 友好名称
+            task_graph_state = execution_round.task_graph_state
+            display_name = get_node_agent_name(task_graph_state, checkpoint.node_id) if task_graph_state else checkpoint.agent_id
+            display_name = display_name or checkpoint.agent_id
+
+            publish_tool_event(
+                execution_round_id=execution_round_id,
+                tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
+                tool_name='claude_code_edit',
+                agent_id=checkpoint.agent_id,
+                agent_name=display_name,
+                tool_input={},
+                tool_output=str(result)[:500] if result else (error or ''),
+                success=success,
+                duration_ms=duration_ms,
+                event_subtype='tool_result',
+            )
+            logger.info(f"[ToolCallback] Published tool_result SSE event")
+        except Exception as e:
+            logger.warning(f"[ToolCallback] Failed to publish SSE event: {e}")
+
+        # 检查是否所有工具都完成
+        if checkpoint.all_tools_completed():
+            is_acceptance = checkpoint.metadata.get('is_acceptance', False) if checkpoint.metadata else False
+
+            if is_acceptance:
+                logger.info(f"[ToolCallback] All tools completed, triggering acceptance_completion_task")
+                acceptance_completion_task.delay(execution_round_id, checkpoint_id)
+            else:
+                logger.info(f"[ToolCallback] All tools completed, triggering agent_reasoning_task")
+                agent_reasoning_task.delay(
+                    execution_round_id,
+                    checkpoint.agent_id,
+                    checkpoint.node_id,
+                )
+
+        return Response({'status': 'ok'})
+
+    def _serialize_result(self, result):
+        """序列化工具结果，确保 JSON 兼容"""
+        if result is None:
+            return None
+
+        if isinstance(result, dict):
+            # 提取有用信息
+            return {
+                'type': result.get('type', 'result'),
+                'result': result.get('result', result.get('output', str(result))),
+            }
+
+        return {'result': str(result)}

@@ -172,6 +172,47 @@ class AWSRuntimeWorkspace:
         """Check if the workspace is initialized."""
         return self._started and self.task_arn is not None
 
+    def _get_container_environment(self) -> list[dict[str, str]]:
+        """Get environment variables for the container.
+
+        Returns:
+            List of environment variable dicts for ECS container overrides.
+        """
+        env_vars = [
+            # Basic execution info
+            {"name": "EXECUTION_ID", "value": self.execution_id},
+            {"name": "TENANT_ID", "value": self.tenant_id},
+            {"name": "S3_BUCKET", "value": self.s3_bucket},
+            {"name": "S3_PREFIX", "value": self.s3_prefix},
+        ]
+
+        # Add project ID if available
+        if self.project_id:
+            env_vars.append({"name": "PROJECT_ID", "value": self.project_id})
+
+        # Task Agent environment variables (for async execution mode)
+        redis_url = os.getenv("CELERY_BROKER_URL") or os.getenv("REDIS_URL")
+        if redis_url:
+            env_vars.append({"name": "REDIS_URL", "value": redis_url})
+
+        backend_url = os.getenv("BACKEND_URL", "https://mainapi.yisuitec.com")
+        env_vars.append({"name": "BACKEND_URL", "value": backend_url})
+
+        # Anthropic API credentials (for ClaudeCode)
+        anthropic_key = os.getenv("ANTHROPIC_API_KEY")
+        if anthropic_key:
+            env_vars.append({"name": "ANTHROPIC_API_KEY", "value": anthropic_key})
+
+        anthropic_base = os.getenv("ANTHROPIC_BASE_URL")
+        if anthropic_base:
+            env_vars.append({"name": "ANTHROPIC_BASE_URL", "value": anthropic_base})
+
+        anthropic_token = os.getenv("ANTHROPIC_AUTH_TOKEN")
+        if anthropic_token:
+            env_vars.append({"name": "ANTHROPIC_AUTH_TOKEN", "value": anthropic_token})
+
+        return env_vars
+
     async def attach(self, task_arn: str) -> bool:
         """Attach to an existing ECS task.
 
@@ -246,12 +287,7 @@ class AWSRuntimeWorkspace:
                     "containerOverrides": [
                         {
                             "name": "sandbox",
-                            "environment": [
-                                {"name": "EXECUTION_ID", "value": self.execution_id},
-                                {"name": "TENANT_ID", "value": self.tenant_id},
-                                {"name": "S3_BUCKET", "value": self.s3_bucket},
-                                {"name": "S3_PREFIX", "value": self.s3_prefix},
-                            ],
+                            "environment": self._get_container_environment(),
                         }
                     ]
                 },

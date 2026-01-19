@@ -648,6 +648,14 @@ class ExecutionCheckpoint(TenantModelMixin):
         self.tool_results[tool_call_id] = result
         self.save(update_fields=['tool_results', 'updated_at'])
 
+    def add_tool_error(self, tool_call_id: str, error: str):
+        """Add a tool error to the checkpoint."""
+        self.tool_results[tool_call_id] = {
+            'error': True,
+            'message': error,
+        }
+        self.save(update_fields=['tool_results', 'updated_at'])
+
     def all_tools_completed(self) -> bool:
         """Check if all pending tool calls have results."""
         return len(self.tool_results) >= len(self.pending_tool_calls)
