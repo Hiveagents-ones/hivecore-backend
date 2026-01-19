@@ -233,11 +233,18 @@ class TaskGraphBuilder:
 
                 # Build metadata from team selection
                 role_info = []
+                agent_names = []
                 for assignment in team_selection.assignments:
                     role_info.append(f"{assignment.role}:{assignment.agent.agent_id}")
+                    agent_names.append(assignment.agent.name)
+
+                # Get primary agent name
+                primary_agent_name = agent_names[0] if agent_names else "unassigned"
 
                 metadata = {
                     "selected_agent": primary_agent or "unassigned",
+                    "agent_name": primary_agent_name,  # 添加友好名称
+                    "agent_names": ", ".join(agent_names),  # 所有 agent 名称
                     "decision_source": "team_selection",
                     "team_roles": ", ".join(role_info),
                     "collaboration_mode": team_selection.collaboration_mode.value,
@@ -254,6 +261,7 @@ class TaskGraphBuilder:
                 # Single-agent mode (backward compatible)
                 candidate = rankings.get(node_id)
                 agent_id = candidate.profile.agent_id if candidate else self.fallback_agent_id
+                agent_name = candidate.profile.name if candidate else "unassigned"
                 rationales = []
                 combined_score = None
                 decision_source = "fallback"
@@ -281,6 +289,7 @@ class TaskGraphBuilder:
                 agent_ids = [agent_id] if agent_id else []
                 metadata = {
                     "selected_agent": agent_id or "unassigned",
+                    "agent_name": agent_name,  # 添加友好名称
                     "decision_source": decision_source,
                     "rationale": " | ".join(rationales),
                     "combined_score": combined_score or "",

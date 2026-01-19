@@ -1603,13 +1603,17 @@ def build_task_graph_from_requirement(
     nodes_data = []
     node_dependencies = {}
     for node in graph.nodes():
-        # TaskNode 属性: node_id, assigned_agent_id (property), requirement, status
+        # TaskNode 属性: node_id, assigned_agent_id (property), requirement, status, metadata
+        # 从 metadata 中获取 agent_name（友好名称）
+        agent_name = node.metadata.get('agent_name', node.assigned_agent_id) if node.metadata else node.assigned_agent_id
         node_data = {
             'node_id': node.node_id,
             'agent_id': node.assigned_agent_id,  # 使用 property 获取主 agent
+            'agent_name': agent_name,  # 友好名称（显示用）
             'agent_ids': node.assigned_agent_ids,  # 保留完整的 agent 列表（协作任务用）
             'requirement': str(node.requirement) if node.requirement else None,
             'status': node.status.value if hasattr(node.status, 'value') else str(node.status),
+            'metadata': node.metadata if node.metadata else {},
         }
         nodes_data.append(node_data)
         # 收集依赖关系
@@ -1694,6 +1698,23 @@ def get_node_agent_id(task_graph_state: dict, node_id: str) -> str | None:
     for node in task_graph_state.get('nodes', []):
         if node['node_id'] == node_id:
             return node['agent_id']
+    return None
+
+
+def get_node_agent_name(task_graph_state: dict, node_id: str) -> str | None:
+    """从 TaskGraph 状态中获取节点对应的 Agent 友好名称。
+
+    Args:
+        task_graph_state: TaskGraph 状态字典
+        node_id: 节点 ID
+
+    Returns:
+        Agent 友好名称，如果未找到返回 None
+    """
+    for node in task_graph_state.get('nodes', []):
+        if node['node_id'] == node_id:
+            # 优先返回 agent_name，如果没有则返回 agent_id
+            return node.get('agent_name') or node.get('agent_id')
     return None
 
 

@@ -1087,14 +1087,19 @@ def execute_tool_task(
         tool_duration_ms = (time.time() - tool_start_time) * 1000
         try:
             from observability.pubsub import publish_tool_event
+            from execution.hivecore_runner import get_node_agent_name
             # 获取工具输出的文本表示
             tool_output = str(result)[:500] if result else ''
+            # 获取 agent 友好名称（用于前端显示）
+            task_graph_state = execution_round.task_graph_state
+            display_name = get_node_agent_name(task_graph_state, checkpoint.node_id) if task_graph_state else checkpoint.agent_id
+            display_name = display_name or checkpoint.agent_id
             publish_tool_event(
                 execution_round_id=execution_round_id,
                 tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
                 tool_name=tool_name,
                 agent_id=checkpoint.agent_id,
-                agent_name=checkpoint.agent_id,
+                agent_name=display_name,
                 tool_input=tool_input,
                 tool_output=tool_output,
                 success=True,
@@ -1159,14 +1164,19 @@ def execute_tool_task(
         # ⭐ 发布失败的工具事件
         try:
             from observability.pubsub import publish_tool_event
+            from execution.hivecore_runner import get_node_agent_name
             tool_name = tool_call.get('name', 'unknown')
             tool_input = tool_call.get('input', {})
+            # 获取 agent 友好名称（用于前端显示）
+            display_name = checkpoint.agent_id if checkpoint else ''
+            if checkpoint and execution_round.task_graph_state:
+                display_name = get_node_agent_name(execution_round.task_graph_state, checkpoint.node_id) or display_name
             publish_tool_event(
                 execution_round_id=execution_round_id,
                 tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
                 tool_name=tool_name,
                 agent_id=checkpoint.agent_id if checkpoint else '',
-                agent_name=checkpoint.agent_id if checkpoint else '',
+                agent_name=display_name,
                 tool_input=tool_input,
                 tool_output=error_msg,
                 success=False,
@@ -1363,14 +1373,17 @@ def agent_reasoning_task(
         if not checkpoint_id:
             try:
                 from observability.pubsub import publish_agent_event
+                from execution.hivecore_runner import get_node_agent_name
                 tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
                 task_msg = task_content if 'task_content' in locals() else f"执行任务: {agent_id}"
-                logger.info(f"[agent_reasoning_task] Publishing agent_started event for {agent_id}")
+                # 获取 agent 友好名称（用于前端显示）
+                display_name = get_node_agent_name(task_graph_state, node_id) or agent_id
+                logger.info(f"[agent_reasoning_task] Publishing agent_started event for {agent_id} (display: {display_name})")
                 publish_agent_event(
                     execution_round_id=execution_round_id,
                     tenant_id=tenant_id,
                     event_type='agent_started',
-                    agent_name=agent_id,
+                    agent_name=display_name,
                     task=task_msg,
                 )
                 logger.info(f"[agent_reasoning_task] agent_started event published for {agent_id}")
@@ -1462,13 +1475,16 @@ def agent_reasoning_task(
             # 发布 agent_completed 事件
             try:
                 from observability.pubsub import publish_agent_event
+                from execution.hivecore_runner import get_node_agent_name
                 tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
-                logger.info(f"[agent_reasoning_task] Publishing agent_completed event for {agent_id}")
+                # 获取 agent 友好名称（用于前端显示）
+                display_name = get_node_agent_name(task_graph_state, node_id) or agent_id
+                logger.info(f"[agent_reasoning_task] Publishing agent_completed event for {agent_id} (display: {display_name})")
                 publish_agent_event(
                     execution_round_id=execution_round_id,
                     tenant_id=tenant_id,
                     event_type='agent_completed',
-                    agent_name=agent_id,
+                    agent_name=display_name,
                     output=step_result.response_text[:500] if step_result.response_text else '',
                 )
                 logger.info(f"[agent_reasoning_task] agent_completed event published for {agent_id}")
@@ -1499,13 +1515,16 @@ def agent_reasoning_task(
             # 发布 agent_error 事件
             try:
                 from observability.pubsub import publish_agent_event
+                from execution.hivecore_runner import get_node_agent_name
                 tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
-                logger.info(f"[agent_reasoning_task] Publishing agent_error event for {agent_id}")
+                # 获取 agent 友好名称（用于前端显示）
+                display_name = get_node_agent_name(task_graph_state, node_id) or agent_id
+                logger.info(f"[agent_reasoning_task] Publishing agent_error event for {agent_id} (display: {display_name})")
                 publish_agent_event(
                     execution_round_id=execution_round_id,
                     tenant_id=tenant_id,
                     event_type='agent_error',
-                    agent_name=agent_id,
+                    agent_name=display_name,
                     error=error_msg,
                 )
                 logger.info(f"[agent_reasoning_task] agent_error event published for {agent_id}")
