@@ -517,7 +517,7 @@ class TaskGraphAdapter:
 
             # 创建 TeamSelection（单 Agent 团队）
             role_assignment = RoleAssignment(
-                role=TeamRole.IMPLEMENTER,  # 默认为实现者角色
+                role=TeamRole.FULLSTACK_DEV,  # 默认为全栈开发角色
                 agent=profile,
                 ranking=ranking,
                 is_required=True,
