@@ -1564,12 +1564,12 @@ def agent_reasoning_task(
                 checkpoint.status = 'suspended'
                 checkpoint.save()
 
-            # Schedule tool execution tasks
+            # Schedule tool execution tasks (async mode - Worker releases immediately)
             for tool_call in step_result.tool_calls:
                 logger.info(
-                    f"[agent_reasoning_task] Scheduling execute_tool_task: {tool_call.name}"
+                    f"[agent_reasoning_task] Scheduling execute_tool_task_async: {tool_call.name}"
                 )
-                execute_tool_task.delay(
+                execute_tool_task_async.delay(
                     execution_round_id,
                     str(checkpoint.id),
                     tool_call.to_dict(),
@@ -1851,11 +1851,11 @@ def acceptance_task(
 
         logger.info(
             f"[acceptance_task] Created checkpoint {checkpoint.id}, "
-            f"scheduling execute_tool_task with is_acceptance=True"
+            f"scheduling execute_tool_task_async with is_acceptance=True"
         )
 
-        # Schedule tool execution (releases Worker immediately)
-        execute_tool_task.delay(
+        # Schedule tool execution (async mode - Worker releases immediately)
+        execute_tool_task_async.delay(
             execution_round_id,
             str(checkpoint.id),
             tool_call,
