@@ -210,7 +210,7 @@ def publish_agent_event(
     agent_name: str,
     *,
     agent_id: str | None = None,
-    task: str = '',
+    task: str | dict = '',
     output: str = '',
     error: str = '',
     duration_ms: float = 0,
@@ -223,7 +223,7 @@ def publish_agent_event(
         tenant_id: Tenant UUID string.
         event_type: Type of agent event.
         agent_name: Name of the agent.
-        task: Task being executed.
+        task: Task being executed (string or dict from Requirement.to_dict()).
         output: Output from agent (for completed events).
         error: Error message (for error events).
         duration_ms: Execution duration in milliseconds.
@@ -235,7 +235,7 @@ def publish_agent_event(
     data = {
         'execution_round_id': execution_round_id,
         'agent_name': agent_name,
-        'task': task,
+        'task': task,  # Can be dict (new format) or string (legacy)
     }
 
     if event_type == 'agent_completed':
@@ -257,7 +257,11 @@ def publish_agent_event(
             timeline_event_type = (
                 'agent_start' if event_type == 'agent_started' else 'agent_end'
             )
-            message = task or output or error or ''
+            # Handle task as dict (extract notes) or string
+            if isinstance(task, dict):
+                message = task.get('notes') or str(task)
+            else:
+                message = task or output or error or ''
 
             # 始终创建 TimelineEvent（不再限制 parallel 模式）
             TimelineEvent.objects.create(
@@ -266,7 +270,7 @@ def publish_agent_event(
                 agentscope_project_id=project_id,
                 agentscope_agent_id=agent_id or agent_name,
                 node_id='',
-                message=message[:500],
+                message=str(message)[:500],
                 metadata={
                     'agent_name': agent_name,
                     'execution_round_id': execution_round_id,

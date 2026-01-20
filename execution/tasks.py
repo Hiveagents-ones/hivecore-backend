@@ -1502,9 +1502,18 @@ def agent_reasoning_task(
 
             # Get node requirement
             node_requirement = None
+            node_requirement_obj = None  # Keep the original object for SSE
             for node in task_graph_state.get('nodes', []):
                 if node['node_id'] == node_id:
-                    node_requirement = node.get('requirement', '')
+                    req = node.get('requirement', '')
+                    # Handle both dict (new format) and string (legacy format)
+                    if isinstance(req, dict):
+                        node_requirement_obj = req
+                        # Extract notes for task content, fallback to string repr
+                        node_requirement = req.get('notes') or str(req)
+                    else:
+                        node_requirement = req
+                        node_requirement_obj = req
                     break
 
             task_content = node_requirement or f"请执行你的任务: {agent_id}"
@@ -1522,7 +1531,10 @@ def agent_reasoning_task(
                 from observability.pubsub import publish_agent_event
                 from execution.hivecore_runner import get_node_agent_name
                 tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
-                task_msg = task_content if 'task_content' in locals() else f"执行任务: {agent_id}"
+                # Use requirement object (dict or string) for SSE event
+                task_for_sse = node_requirement_obj if 'node_requirement_obj' in locals() else (
+                    task_content if 'task_content' in locals() else f"执行任务: {agent_id}"
+                )
                 # 获取 agent 友好名称（用于前端显示）
                 display_name = get_node_agent_name(task_graph_state, node_id) or agent_id
                 logger.info(f"[agent_reasoning_task] Publishing agent_started event for {agent_id} (display: {display_name})")
@@ -1531,7 +1543,7 @@ def agent_reasoning_task(
                     tenant_id=tenant_id,
                     event_type='agent_started',
                     agent_name=display_name,
-                    task=task_msg,
+                    task=task_for_sse,
                 )
                 logger.info(f"[agent_reasoning_task] agent_started event published for {agent_id}")
             except Exception as pub_err:
