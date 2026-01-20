@@ -1236,6 +1236,81 @@ class HiveCoreRunner:
             else:
                 logger.warning("[HiveCoreRunner] acceptance_result is None, not saving acceptance_map")
 
+            # ============ 保存 parsed_spec 和需求统计 ============
+            # 从 intent 对象构建 parsed_spec，使前端可以显示需求列表和状态
+            def _build_parsed_spec_sync() -> dict:
+                """同步构建 parsed_spec。"""
+                requirements_list = []
+                # 从数据库获取原始需求（包含交付标准）
+                db_requirements = []
+                if self.project.main_conversation:
+                    db_requirements = list(
+                        self.project.main_conversation.requirements.prefetch_related(
+                            "delivery_standards"
+                        ).order_by("created_at")
+                    )
+
+                for i, db_req in enumerate(db_requirements, 1):
+                    req_id = f"req-{i:03d}"
+                    # 获取交付标准
+                    acceptance_criteria = [
+                        ds.content
+                        for ds in db_req.delivery_standards.order_by("order")
+                    ]
+                    requirements_list.append({
+                        "id": req_id,
+                        "content": db_req.content,
+                        "acceptance_criteria": acceptance_criteria,
+                    })
+
+                return {"requirements": requirements_list}
+
+            build_spec = sync_to_async(_build_parsed_spec_sync, thread_sensitive=True)
+            parsed_spec = await build_spec()
+            execution_round.parsed_spec = parsed_spec
+            logger.info(f"[HiveCoreRunner] Saved parsed_spec with {len(parsed_spec.get('requirements', []))} requirements")
+
+            # 更新需求统计字段
+            total_reqs = len(parsed_spec.get("requirements", []))
+            execution_round.total_requirements = total_reqs
+
+            # 从 acceptance_map 计算通过/失败数量
+            if execution_round.acceptance_map:
+                acc_map = execution_round.acceptance_map
+                # acceptance_map 可能是整体结果或按需求分组
+                # 尝试按需求 ID 分组的格式
+                passed_count = 0
+                failed_count = 0
+                for req in parsed_spec.get("requirements", []):
+                    req_id = req.get("id")
+                    if req_id and req_id in acc_map:
+                        if acc_map[req_id].get("is_passed"):
+                            passed_count += 1
+                        else:
+                            failed_count += 1
+                    elif "passed" in acc_map:
+                        # 整体结果格式，按比例估算
+                        pass_rate = acc_map.get("score", 0)
+                        passed_count = int(total_reqs * pass_rate)
+                        failed_count = total_reqs - passed_count
+                        break
+
+                execution_round.passed_requirements = passed_count
+                execution_round.failed_requirements = failed_count
+            else:
+                # 没有验收结果时，根据整体状态设置
+                if report.accepted:
+                    execution_round.passed_requirements = total_reqs
+                    execution_round.failed_requirements = 0
+                else:
+                    execution_round.passed_requirements = 0
+                    execution_round.failed_requirements = total_reqs
+
+            logger.info(
+                f"[HiveCoreRunner] Requirements stats: total={execution_round.total_requirements}, "
+                f"passed={execution_round.passed_requirements}, failed={execution_round.failed_requirements}"
+            )
+
             # 设置完成时间
             from django.utils import timezone
             execution_round.completed_at = timezone.now()

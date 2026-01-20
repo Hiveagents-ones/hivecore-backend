@@ -37,6 +37,7 @@ Usage::
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -47,6 +48,8 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
+
+from ._git_worktree import GitWorktreeMixin
 
 logger = logging.getLogger(__name__)
 
@@ -77,13 +80,18 @@ def _filter_ecs_exec_output(output: str) -> str:
     return "\n".join(lines).strip()
 
 
-class AWSRuntimeWorkspace:
+class AWSRuntimeWorkspace(GitWorktreeMixin):
     """AWS ECS-based workspace for isolated code execution.
 
     Provides multi-tenant isolation using:
     - Separate ECS Fargate task per execution
     - S3 bucket for file transfer (isolated by execution_id)
     - VPC security groups for network isolation
+
+    Inherits GitWorktreeMixin for multi-agent collaboration support:
+    - Git worktree isolation per agent
+    - Cherry-pick merging strategy
+    - Conflict detection and resolution
 
     Args:
         execution_id (`str`):
@@ -142,6 +150,18 @@ class AWSRuntimeWorkspace:
         # Lazy-loaded AWS clients
         self._ecs_client: Any = None
         self._s3_client: Any = None
+
+        # GitWorktreeMixin support: delivery/working directories for PR mode
+        self.delivery_dir = f"{self.workspace_dir}/delivery"
+        self.working_dir = f"{self.workspace_dir}/working"
+
+        # Agent worktree tracking (for GitWorktreeMixin)
+        self._agent_worktrees: set[str] = set()
+        self._fallback_agents: set[str] = set()
+
+        # GitWorktreeMixin requires container_id attribute
+        # This will be set when task_arn is assigned
+        self.container_id: str | None = None
 
     @property
     def base_workspace_dir(self) -> str:
@@ -211,6 +231,13 @@ class AWSRuntimeWorkspace:
         if anthropic_token:
             env_vars.append({"name": "ANTHROPIC_AUTH_TOKEN", "value": anthropic_token})
 
+        # 并发执行配置
+        max_concurrent = os.getenv("MAX_CONCURRENT_TASKS", "3")
+        env_vars.append({"name": "MAX_CONCURRENT_TASKS", "value": max_concurrent})
+
+        parallel_execution = os.getenv("PARALLEL_EXECUTION", "true")
+        env_vars.append({"name": "PARALLEL_EXECUTION", "value": parallel_execution})
+
         return env_vars
 
     async def attach(self, task_arn: str) -> bool:
@@ -244,6 +271,7 @@ class AWSRuntimeWorkspace:
                 return False
 
             self.task_arn = task_arn
+            self.container_id = task_arn  # Sync for GitWorktreeMixin
             self._started = True
 
             # Get container IP
@@ -303,6 +331,7 @@ class AWSRuntimeWorkspace:
                 return False
 
             self.task_arn = response["tasks"][0]["taskArn"]
+            self.container_id = self.task_arn  # Sync for GitWorktreeMixin
             logger.info(f"[AWSRuntime] Started task: {self.task_arn}")
 
             # Wait for task to be running
@@ -311,6 +340,28 @@ class AWSRuntimeWorkspace:
                 return False
 
             self._started = True
+
+            # Initialize delivery/working directories for PR mode (GitWorktreeMixin)
+            try:
+                await self.exec(f"mkdir -p {self.delivery_dir} {self.working_dir}")
+                await self.exec(f"chown -R node:node {self.delivery_dir} {self.working_dir}")
+                logger.info(
+                    f"[AWSRuntime] Created PR mode directories: "
+                    f"{self.delivery_dir}, {self.working_dir}"
+                )
+
+                # Initialize git repo for multi-agent collaboration
+                git_init_success = await self.init_git_repo()
+                if git_init_success:
+                    logger.info("[AWSRuntime] Git repo initialized for multi-agent collaboration")
+                else:
+                    logger.warning(
+                        "[AWSRuntime] Git init failed, multi-agent collaboration will use fallback mode"
+                    )
+            except Exception as git_err:
+                logger.warning(f"[AWSRuntime] PR mode setup failed: {git_err}")
+                # Non-fatal: continue without PR mode
+
             return True
 
         except Exception as e:
@@ -378,6 +429,7 @@ class AWSRuntimeWorkspace:
                 logger.warning(f"[AWSRuntime] Error stopping task: {e}")
             finally:
                 self.task_arn = None
+                self.container_id = None  # Sync for GitWorktreeMixin
                 self._started = False
 
         # Cleanup S3 files (optional, could keep for debugging)
@@ -842,6 +894,23 @@ class AWSRuntimeWorkspace:
                 "output": "",
                 "error": str(e),
             }
+
+    async def exec(self, cmd: str) -> dict[str, Any]:
+        """Execute command in container (async version for GitWorktreeMixin).
+
+        This wraps execute_command() to provide the async interface required
+        by GitWorktreeMixin for git operations.
+
+        Args:
+            cmd: Command to execute in the container.
+
+        Returns:
+            `dict`: Result with 'success', 'output', 'error' keys.
+        """
+        # Run synchronous execute_command in thread pool to avoid blocking
+        loop = asyncio.get_event_loop()
+        result = await loop.run_in_executor(None, self.execute_command, cmd)
+        return result
 
     def execute_setup_commands(self, commands: list[str]) -> list[dict[str, Any]]:
         """Execute multiple setup commands.
