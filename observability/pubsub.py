@@ -294,9 +294,13 @@ def publish_agent_event(
             # Handle task as dict (extract notes) or string
             if isinstance(task, dict):
                 message = task.get('notes') or str(task)
+                logger.info("[DEBUG] task is dict, message=%s", message[:100] if message else '')
             else:
                 # 从 Requirement 字符串中提取用户友好的描述
+                raw_task = task
                 message = _extract_user_friendly_message(task) or output or error or ''
+                logger.info("[DEBUG] task is str, raw=%s..., extracted=%s...",
+                           raw_task[:50] if raw_task else '', message[:50] if message else '')
 
             # 始终创建 TimelineEvent（不再限制 parallel 模式）
             TimelineEvent.objects.create(
