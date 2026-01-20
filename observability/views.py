@@ -13,6 +13,8 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from django.conf import settings
 
+from observability.pubsub import _extract_user_friendly_message
+
 logger = logging.getLogger(__name__)
 from django.http import StreamingHttpResponse
 from django.db.models import Sum, Avg, Count, Q
@@ -326,13 +328,17 @@ class IngestTimelineView(APIView):
 
         data = serializer.validated_data
 
+        # 从 Requirement 字符串中提取用户友好的消息
+        raw_message = data.get('message', '')
+        friendly_message = _extract_user_friendly_message(raw_message) if raw_message else ''
+
         event = TimelineEvent.objects.create(
             tenant=tenant,
             event_type=data['event_type'],
             agentscope_project_id=data.get('project_id', ''),
             agentscope_agent_id=data.get('agent_id', ''),
             node_id=data.get('node_id', ''),
-            message=data.get('message', ''),
+            message=friendly_message,
             metadata=data.get('metadata', {}),
         )
 
