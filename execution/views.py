@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
 """Views for execution app."""
+import logging
+
 from django.shortcuts import get_object_or_404
 from django.db import models
+
+logger = logging.getLogger(__name__)
 from django.db.models import Sum, Avg
 from rest_framework import viewsets, status
 from rest_framework.views import APIView
@@ -417,6 +421,27 @@ class ProjectExecuteView(APIView):
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
         data = serializer.validated_data
+
+        # Check if there's already a running or pending execution round
+        # This prevents duplicate execution rounds from being created
+        existing_active_round = ExecutionRound.objects.filter(
+            project=project,
+            status__in=['pending', 'running']
+        ).order_by('-created_at').first()
+
+        if existing_active_round:
+            logger.warning(
+                f"[ExecutionStartView] Project {project_id} already has an active "
+                f"execution round: {existing_active_round.id} (status: {existing_active_round.status})"
+            )
+            return Response(
+                {
+                    'error': 'Project already has an active execution',
+                    'execution_round_id': str(existing_active_round.id),
+                    'status': existing_active_round.status,
+                },
+                status=status.HTTP_409_CONFLICT
+            )
 
         # Get next round number
         last_round = ExecutionRound.objects.filter(project=project).order_by('-round_number').first()
