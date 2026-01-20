@@ -880,6 +880,95 @@ class CreateMetasoAgentView(APIView):
         }, status=status.HTTP_201_CREATED)
 
 
+class BatchCreateMetasoAgentView(APIView):
+    """Batch create agents from Metaso agent specifications.
+
+    POST /api/v1/agents/batch-create-metaso/
+
+    Creates multiple agents in a single request for better performance.
+    """
+
+    permission_classes = [IsAuthenticatedOrAPIKey]
+
+    def post(self, request):
+        from api.models import Agent, Project
+        from .serializers import (
+            BatchCreateMetasoAgentRequestSerializer,
+            BatchCreateMetasoAgentResponseSerializer,
+        )
+        import uuid
+
+        # Validate input
+        serializer = BatchCreateMetasoAgentRequestSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        project_id = serializer.validated_data['project_id']
+        agents_data = serializer.validated_data['agents']
+
+        # Verify project exists
+        project = get_object_or_404(Project, pk=project_id)
+        tenant = getattr(request, 'tenant', None)
+
+        # Verify tenant access
+        if tenant and project.tenant and project.tenant != tenant:
+            return Response(
+                {'error': 'Access denied'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        results = []
+        success_count = 0
+        error_count = 0
+
+        for item in agents_data:
+            role = item['role']
+            spec = item['spec']
+
+            try:
+                # Generate a unique agent_no
+                agent_no = f"metaso_{uuid.uuid4().hex[:8]}"
+
+                # Create the agent
+                agent = Agent.objects.create(
+                    name=spec['name'],
+                    agent_no=agent_no,
+                    duty=spec.get('domains', [''])[0] if spec.get('domains') else '',
+                    detail=spec['description'],
+                    preview='',
+                    avatar='',
+                    cost_per_min=0.0,
+                )
+
+                results.append({
+                    'role': role,
+                    'agent_id': agent.id,
+                    'success': True,
+                    'error': None,
+                })
+                success_count += 1
+
+            except Exception as e:
+                results.append({
+                    'role': role,
+                    'agent_id': 0,
+                    'success': False,
+                    'error': str(e),
+                })
+                error_count += 1
+
+        response_data = {
+            'results': results,
+            'success_count': success_count,
+            'error_count': error_count,
+        }
+
+        response_serializer = BatchCreateMetasoAgentResponseSerializer(data=response_data)
+        if response_serializer.is_valid():
+            return Response(response_serializer.validated_data, status=status.HTTP_201_CREATED)
+        return Response(response_data, status=status.HTTP_201_CREATED)
+
+
 class ToolCallbackView(APIView):
     """接收容器内 Task Agent 的工具执行结果回调。
 

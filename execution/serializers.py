@@ -554,6 +554,43 @@ class CreateMetasoAgentRequestSerializer(serializers.Serializer):
     project_id = serializers.IntegerField(help_text='Project ID to associate with')
 
 
+class BatchCreateMetasoAgentItemSerializer(serializers.Serializer):
+    """Serializer for a single item in batch create-metaso-agent request."""
+
+    role = serializers.CharField(help_text='Role name for this agent')
+    spec = MetasoAgentSerializer(help_text='Metaso agent specification')
+
+
+class BatchCreateMetasoAgentRequestSerializer(serializers.Serializer):
+    """Serializer for batch create-metaso-agent request."""
+
+    project_id = serializers.IntegerField(help_text='Project ID to associate with')
+    agents = serializers.ListField(
+        child=BatchCreateMetasoAgentItemSerializer(),
+        help_text='List of agents to create',
+    )
+
+
+class BatchCreateMetasoAgentResultSerializer(serializers.Serializer):
+    """Serializer for a single result in batch create-metaso-agent response."""
+
+    role = serializers.CharField(help_text='Role name')
+    agent_id = serializers.IntegerField(help_text='Created agent ID')
+    success = serializers.BooleanField(help_text='Whether creation succeeded')
+    error = serializers.CharField(allow_null=True, required=False, help_text='Error message if failed')
+
+
+class BatchCreateMetasoAgentResponseSerializer(serializers.Serializer):
+    """Serializer for batch create-metaso-agent response."""
+
+    results = serializers.ListField(
+        child=BatchCreateMetasoAgentResultSerializer(),
+        help_text='List of creation results',
+    )
+    success_count = serializers.IntegerField(help_text='Number of successful creations')
+    error_count = serializers.IntegerField(help_text='Number of failed creations')
+
+
 # ============ Avatar Generation Serializers ============
 
 class AvatarGenerationRequestSerializer(serializers.Serializer):

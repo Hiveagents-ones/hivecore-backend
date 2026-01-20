@@ -987,6 +987,113 @@ class TeamMemberViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     serializer_class = TeamMemberSerializer
     filterset_fields = ["project", "agent"]
 
+    @extend_schema(
+        summary="Batch add team members",
+        description="Add multiple team members to a project in a single request.",
+        tags=["Team Members"],
+        request={
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "integer", "description": "Project ID"},
+                "members": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "agent_id": {"type": "integer"},
+                            "role": {"type": "string"},
+                        },
+                        "required": ["agent_id", "role"],
+                    },
+                },
+            },
+            "required": ["project_id", "members"],
+        },
+        responses={201: TeamMemberSerializer(many=True)},
+    )
+    @action(detail=False, methods=["post"], url_path="batch-add")
+    def batch_add(self, request):
+        """Batch add team members to a project."""
+        from django.db import transaction
+
+        project_id = request.data.get("project_id")
+        members_data = request.data.get("members", [])
+
+        if not project_id:
+            return Response(
+                {"error": "project_id is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not members_data:
+            return Response(
+                {"error": "members list is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            project = Project.objects.get(pk=project_id)
+        except Project.DoesNotExist:
+            return Response(
+                {"error": "Project not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Verify tenant access
+        tenant = getattr(request, "tenant", None)
+        if tenant and project.tenant and project.tenant != tenant:
+            return Response(
+                {"error": "Access denied"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        created_members = []
+        errors = []
+
+        with transaction.atomic():
+            for item in members_data:
+                agent_id = item.get("agent_id")
+                role = item.get("role", "")
+
+                if not agent_id:
+                    errors.append({"role": role, "error": "agent_id is required"})
+                    continue
+
+                try:
+                    agent = Agent.objects.get(pk=agent_id)
+                except Agent.DoesNotExist:
+                    errors.append({"role": role, "error": f"Agent {agent_id} not found"})
+                    continue
+
+                try:
+                    member = TeamMember.objects.create(
+                        project=project,
+                        agent=agent,
+                        role=role or agent.duty or agent.name,
+                        status=TeamMember.MemberStatus.AWAIT,
+                        time_spent="0mins",
+                        cost=0,
+                        progress=0,
+                        progress_total=100,
+                    )
+                    created_members.append(member)
+                except Exception as e:
+                    errors.append({"role": role, "error": str(e)})
+
+            # Update project member count
+            project.member_count = project.team_members.count()
+            project.save(update_fields=["member_count", "updated_at"])
+
+        response_data = {
+            "created": TeamMemberSerializer(created_members, many=True).data,
+            "success_count": len(created_members),
+            "error_count": len(errors),
+        }
+        if errors:
+            response_data["errors"] = errors
+
+        return Response(response_data, status=status.HTTP_201_CREATED)
+
 
 @extend_schema_view(
     list=extend_schema(summary="List all tasks", tags=["Tasks"]),
