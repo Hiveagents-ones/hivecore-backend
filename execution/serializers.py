@@ -27,6 +27,8 @@ class ExecutionProgressSerializer(serializers.ModelSerializer):
             'total_tasks',
             'completed_requirements',
             'total_requirements',
+            'current_requirement_id',
+            'current_inner_round',
             'last_event',
             'last_event_data',
             'updated_at',
@@ -88,6 +90,12 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
             'total_cost_usd',
             'total_llm_calls',
             'progress',
+            # Requirement tracking fields
+            'parsed_spec',
+            'acceptance_map',
+            'total_requirements',
+            'passed_requirements',
+            'failed_requirements',
             'created_at',
             'updated_at',
         ]
