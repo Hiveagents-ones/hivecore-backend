@@ -203,6 +203,40 @@ def publish_execution_progress(
     )
 
 
+def _extract_user_friendly_message(task: str) -> str:
+    """从 Requirement 对象字符串中提取用户友好的消息。
+
+    如果 task 是 Requirement(..., notes='xxx') 格式，提取 notes 字段。
+    否则返回原始 task 字符串。
+
+    Args:
+        task (`str`):
+            任务描述字符串，可能是 Requirement 对象的 repr
+
+    Returns:
+        `str`:
+            用户友好的任务描述
+    """
+    if not task or not isinstance(task, str):
+        return task or ''
+
+    # 检测 Requirement 对象格式
+    if task.startswith('Requirement('):
+        # 尝试提取 notes 字段（单引号）
+        if "notes='" in task:
+            notes_match = re.search(r"notes='([^']*(?:\\'[^']*)*)'", task)
+            if notes_match and notes_match.group(1):
+                # 还原转义字符
+                return notes_match.group(1).replace('\\n', '\n').replace("\\'", "'")
+        # 尝试提取 notes 字段（双引号）
+        elif 'notes="' in task:
+            notes_match = re.search(r'notes="([^"]*(?:\\"[^"]*)*)"', task)
+            if notes_match and notes_match.group(1):
+                return notes_match.group(1).replace('\\n', '\n').replace('\\"', '"')
+
+    return task
+
+
 def publish_agent_event(
     execution_round_id: str,
     tenant_id: str,
@@ -261,7 +295,8 @@ def publish_agent_event(
             if isinstance(task, dict):
                 message = task.get('notes') or str(task)
             else:
-                message = task or output or error or ''
+                # 从 Requirement 字符串中提取用户友好的描述
+                message = _extract_user_friendly_message(task) or output or error or ''
 
             # 始终创建 TimelineEvent（不再限制 parallel 模式）
             TimelineEvent.objects.create(
@@ -299,17 +334,7 @@ def publish_agent_event(
 
             # 当 agent_started 时，创建 thinking 事件（任务分析）
             if event_type == 'agent_started' and task:
-                # 从 Requirement 对象字符串中提取 notes 字段（用户友好的描述）
-                # 格式: Requirement(..., notes='创建一个简单的Hello World程序')
-                user_friendly_task = task
-                if task.startswith('Requirement(') and "notes='" in task:
-                    notes_match = re.search(r"notes='([^']*)'", task)
-                    if notes_match and notes_match.group(1):
-                        user_friendly_task = notes_match.group(1)
-                elif task.startswith('Requirement(') and 'notes="' in task:
-                    notes_match = re.search(r'notes="([^"]*)"', task)
-                    if notes_match and notes_match.group(1):
-                        user_friendly_task = notes_match.group(1)
+                user_friendly_task = _extract_user_friendly_message(task)
 
                 TimelineEvent.objects.create(
                     tenant_id=tenant_id,
