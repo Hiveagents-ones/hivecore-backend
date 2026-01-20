@@ -309,6 +309,26 @@ class Requirement:
     weight_overrides: dict[str, float] = field(default_factory=dict)
     notes: str | None = None
 
+    def to_dict(self) -> dict:
+        """Convert to JSON-serializable dictionary.
+
+        Returns:
+            `dict`:
+                A dictionary representation of the requirement with all set
+                fields converted to lists for JSON serialization.
+        """
+        return {
+            "skills": list(self.skills) if self.skills else [],
+            "tools": list(self.tools) if self.tools else [],
+            "domains": list(self.domains) if self.domains else [],
+            "languages": list(self.languages) if self.languages else [],
+            "regions": list(self.regions) if self.regions else [],
+            "compliance_tags": (
+                list(self.compliance_tags) if self.compliance_tags else []
+            ),
+            "notes": self.notes,
+        }
+
 
 # Alias for backward compatibility
 RoleRequirement = Requirement

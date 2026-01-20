@@ -1626,7 +1626,7 @@ def build_task_graph_from_requirement(
             'agent_id': node.assigned_agent_id,  # 使用 property 获取主 agent
             'agent_name': agent_name,  # 友好名称（显示用）
             'agent_ids': node.assigned_agent_ids,  # 保留完整的 agent 列表（协作任务用）
-            'requirement': str(node.requirement) if node.requirement else None,
+            'requirement': node.requirement.to_dict() if node.requirement else None,
             'status': node.status.value if hasattr(node.status, 'value') else str(node.status),
             'metadata': node.metadata if node.metadata else {},
         }
