@@ -496,9 +496,7 @@ class ProjectExecuteView(APIView):
             execution_round.save(update_fields=['celery_task_id'])
         except Exception as e:
             # Celery/Redis not available, use thread-based execution
-            import logging
             import threading
-            logger = logging.getLogger(__name__)
             logger.warning(f'Celery not available ({e}), using thread execution')
             use_thread = True
 
