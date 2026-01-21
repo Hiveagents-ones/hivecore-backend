@@ -1560,6 +1560,25 @@ def agent_reasoning_task(
             f"iteration={step_result.current_iteration}, tool_calls={len(step_result.tool_calls)}"
         )
 
+        # 发布 Agent thinking 事件（LLM 推理响应）
+        if step_result.response_text:
+            try:
+                from observability.pubsub import publish_thinking_event
+                from execution.hivecore_runner import get_node_agent_name
+                tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
+                display_name = get_node_agent_name(task_graph_state, node_id) or agent_id
+                publish_thinking_event(
+                    execution_round_id=execution_round_id,
+                    tenant_id=tenant_id,
+                    agent_name=display_name,
+                    thinking_content=step_result.response_text,
+                    agent_id=agent_id,
+                    thinking_type='agent_thinking',
+                )
+                logger.info(f"[agent_reasoning_task] agent_thinking event published for {agent_id}")
+            except Exception as think_err:
+                logger.warning(f"[agent_reasoning_task] Failed to publish agent_thinking: {think_err}")
+
         # Handle step result
         if step_result.status == StepStatus.NEED_TOOL_EXECUTION:
             # 需要执行工具 - 保存 Checkpoint，调度工具任务，然后结束（释放 Worker）
