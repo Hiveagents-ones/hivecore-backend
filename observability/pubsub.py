@@ -266,10 +266,16 @@ def publish_agent_event(
     Returns:
         bool: True if published successfully.
     """
+    # 确保 task 是字符串，避免前端显示 [object Object]
+    if isinstance(task, dict):
+        task_str = task.get('notes') or task.get('content') or str(task)
+    else:
+        task_str = str(task) if task else ''
+
     data = {
         'execution_round_id': execution_round_id,
         'agent_name': agent_name,
-        'task': task,  # Can be dict (new format) or string (legacy)
+        'task': task_str,  # 始终是字符串
     }
 
     if event_type == 'agent_completed':
@@ -287,6 +293,8 @@ def publish_agent_event(
             id=execution_round_id
         ).first()
         if execution_round:
+            # 添加 round_number 到 SSE 事件数据，前端用于按轮次分组显示
+            data['round_number'] = execution_round.round_number
             project_id = str(execution_round.project_id)
             timeline_event_type = (
                 'agent_start' if event_type == 'agent_started' else 'agent_end'
@@ -434,6 +442,8 @@ def publish_tool_event(
 
         execution_round = ExecutionRound.objects.filter(id=execution_round_id).first()
         if execution_round:
+            # 添加 round_number 到 SSE 事件数据，前端用于按轮次分组显示
+            data['round_number'] = execution_round.round_number
             TimelineEvent.objects.create(
                 tenant_id=tenant_id,
                 event_type='tool_call',
