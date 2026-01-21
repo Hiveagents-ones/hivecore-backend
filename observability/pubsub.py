@@ -328,6 +328,7 @@ def publish_agent_event(
                     'task': task,
                     'output': output[:500] if output else '',
                     'error': error,
+                    'round_number': data.get('round_number'),  # 添加轮次编号用于历史数据展示
                 },
             )
 
@@ -473,6 +474,7 @@ def publish_tool_event(
                     'agent_name': agent_name,
                     'execution_round_id': execution_round_id,
                     'subtype': event_subtype,
+                    'round_number': data.get('round_number'),  # 添加轮次编号用于历史数据展示
                 },
             )
     except Exception as e:
