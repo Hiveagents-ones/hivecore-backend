@@ -285,6 +285,15 @@ def publish_agent_event(
     elif event_type == 'agent_error':
         data['error'] = error
 
+    # 单独查询 round_number，确保即使后续代码失败也能添加到 SSE 事件
+    try:
+        from execution.models import ExecutionRound
+        execution_round_obj = ExecutionRound.objects.filter(id=execution_round_id).first()
+        if execution_round_obj:
+            data['round_number'] = execution_round_obj.round_number
+    except Exception as e:
+        logger.debug("[Observability] Failed to get round_number: %s", e)
+
     try:
         from execution.models import ExecutionRound
         from observability.models import TimelineEvent
@@ -293,8 +302,6 @@ def publish_agent_event(
             id=execution_round_id
         ).first()
         if execution_round:
-            # 添加 round_number 到 SSE 事件数据，前端用于按轮次分组显示
-            data['round_number'] = execution_round.round_number
             project_id = str(execution_round.project_id)
             timeline_event_type = (
                 'agent_start' if event_type == 'agent_started' else 'agent_end'
@@ -435,6 +442,15 @@ def publish_tool_event(
         'subtype': event_subtype,
     }
 
+    # 单独查询 round_number，确保即使后续代码失败也能添加到 SSE 事件
+    try:
+        from execution.models import ExecutionRound
+        execution_round_obj = ExecutionRound.objects.filter(id=execution_round_id).first()
+        if execution_round_obj:
+            data['round_number'] = execution_round_obj.round_number
+    except Exception as e:
+        logger.debug("[Observability] Failed to get round_number for tool event: %s", e)
+
     # 写入 TimelineEvent 持久化存储（用于历史数据查询）
     try:
         from execution.models import ExecutionRound
@@ -442,8 +458,6 @@ def publish_tool_event(
 
         execution_round = ExecutionRound.objects.filter(id=execution_round_id).first()
         if execution_round:
-            # 添加 round_number 到 SSE 事件数据，前端用于按轮次分组显示
-            data['round_number'] = execution_round.round_number
             TimelineEvent.objects.create(
                 tenant_id=tenant_id,
                 event_type='tool_call',
