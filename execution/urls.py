@@ -12,6 +12,13 @@ from .views import (
     ToolCallbackView,
 )
 from .sse import ExecutionSSEView, ActiveExecutionsSSEView
+from .preview_views import (
+    PreviewStatusView,
+    PreviewStopView,
+    PreviewExtendView,
+    PreviewLogsView,
+    PreviewListView,
+)
 
 router = DefaultRouter()
 router.register(r'rounds', ExecutionRoundViewSet, basename='execution-round')
@@ -26,6 +33,12 @@ urlpatterns = [
     path('rounds/<uuid:pk>/stream/', ExecutionSSEView.as_view(), name='execution-round-stream'),
     # Internal callback for async tool execution
     path('tool-callback/', ToolCallbackView.as_view(), name='tool-callback'),
+    # Preview endpoints
+    path('rounds/<uuid:pk>/preview/', PreviewStatusView.as_view(), name='preview-status'),
+    path('rounds/<uuid:pk>/preview/stop/', PreviewStopView.as_view(), name='preview-stop'),
+    path('rounds/<uuid:pk>/preview/extend/', PreviewExtendView.as_view(), name='preview-extend'),
+    path('rounds/<uuid:pk>/preview/logs/', PreviewLogsView.as_view(), name='preview-logs'),
+    path('previews/', PreviewListView.as_view(), name='preview-list'),
 ]
 
 # Note: ProjectExecuteView is mounted under /api/v1/projects/{id}/execute/

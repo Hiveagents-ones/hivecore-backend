@@ -539,6 +539,16 @@ def execute_project_task(self, execution_round_id: str):
             }
         )
 
+        # Trigger preview decision after execution completes
+        # This will analyze artifacts and decide whether to start a preview service
+        try:
+            from execution.preview_tasks import preview_decision_task
+            preview_decision_task.delay(execution_round_id)
+            logger.info(f"[Preview] Triggered preview decision for round {execution_round_id}")
+        except Exception as preview_error:
+            logger.warning(f"[Preview] Failed to trigger preview decision: {preview_error}")
+            # Don't fail the execution if preview decision fails
+
         logger.info(f"Execution completed for round {execution_round_id}, accepted={accepted}")
         return {
             'status': final_status,
@@ -1913,6 +1923,22 @@ def acceptance_task(
     execution_round.execution_phase = 'acceptance'
     execution_round.save(update_fields=['execution_phase', 'updated_at'])
 
+    # 防止竞态条件：检查是否已存在 acceptance checkpoint
+    existing_acceptance = ExecutionCheckpoint.objects.filter(
+        execution_round=execution_round,
+        agent_id='acceptance_agent',
+        status__in=['suspended', 'resuming', 'running'],
+    ).first()
+    if existing_acceptance:
+        logger.info(
+            f"[acceptance_task] Acceptance checkpoint already exists: {existing_acceptance.id}, skipping"
+        )
+        return {
+            'status': 'skipped',
+            'reason': 'Acceptance checkpoint already exists',
+            'checkpoint_id': str(existing_acceptance.id),
+        }
+
     try:
         # Build acceptance prompt
         acceptance_prompt = _build_acceptance_prompt(execution_round)
@@ -2168,9 +2194,10 @@ def finalize_execution_task(
                 tool_name='final_sync',
             )
 
-            # Stop ECS container
-            logger.info(f"[finalize_execution_task] Stopping ECS container {task_arn}")
-            async_to_sync(workspace.stop)()
+            # NOTE: Do NOT stop ECS container here!
+            # preview_decision_task will decide whether to:
+            # - Start preview service (keep container running)
+            # - Stop container (if no preview needed)
 
         # ⭐ 聚合 UsageRecord 数据到 ExecutionRound
         try:
@@ -2213,10 +2240,9 @@ def finalize_execution_task(
             execution_round.complete(summary='Execution completed via Per-Tool-Call architecture')
             final_status = 'completed'
 
-        # Clear ECS context
-        execution_round.ecs_context = None
+        # Update execution phase (but keep ecs_context for preview_decision_task)
         execution_round.execution_phase = 'completed'
-        execution_round.save(update_fields=['ecs_context', 'execution_phase', 'updated_at'])
+        execution_round.save(update_fields=['execution_phase', 'updated_at'])
 
         # Cleanup checkpoints
         deleted_count = ExecutionCheckpoint.objects.filter(
@@ -2231,6 +2257,25 @@ def finalize_execution_task(
             'Execution finalized',
             extra_data={'cleanup_checkpoints': deleted_count},
         )
+
+        # Trigger preview decision after execution completes
+        # This will analyze artifacts and decide whether to start a preview service
+        # or stop the ECS container
+        try:
+            from execution.preview_tasks import preview_decision_task
+            preview_decision_task.delay(execution_round_id)
+            logger.info(f"[finalize_execution_task] Triggered preview decision for round {execution_round_id}")
+        except Exception as preview_error:
+            logger.warning(f"[finalize_execution_task] Failed to trigger preview decision: {preview_error}")
+            # If preview decision fails, stop the container manually
+            if execution_round.ecs_context:
+                task_arn = execution_round.ecs_context.get('task_arn')
+                if task_arn:
+                    try:
+                        from execution.preview_tasks import stop_ecs_container_task
+                        stop_ecs_container_task.delay(task_arn, "Preview decision failed")
+                    except Exception:
+                        pass
 
         return {
             'status': final_status,

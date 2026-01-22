@@ -669,3 +669,176 @@ class ExecutionCheckpoint(TenantModelMixin):
         """Mark checkpoint as completed (Agent finished)."""
         self.status = 'completed'
         self.save(update_fields=['status', 'updated_at'])
+
+
+class PreviewSession(TenantModelMixin):
+    """Preview session for running code previews.
+
+    A preview session is created when an execution round generates code
+    that needs to be previewed (e.g., frontend/backend applications).
+    The session reuses the existing ECS container from execution.
+
+    Attributes:
+        execution_round: The execution round this preview belongs to
+        status: Current preview status (pending/building/running/stopped/error)
+        preview_type: Type of preview (static/frontend/backend/fullstack)
+        preview_config: AI-generated configuration for the preview
+        container_ip: Public IP of the ECS container
+        exposed_port: Port the preview service is running on
+        preview_hash: Unique hash for the preview URL
+        preview_url: Full preview URL (bit.yisuitec.com/preview/{hash}/)
+        expires_at: When the preview session expires (24 hours by default)
+    """
+
+    PREVIEW_STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('building', 'Building'),
+        ('running', 'Running'),
+        ('stopped', 'Stopped'),
+        ('error', 'Error'),
+    ]
+
+    PREVIEW_TYPE_CHOICES = [
+        ('static', 'Static'),
+        ('frontend', 'Frontend'),
+        ('backend', 'Backend'),
+        ('fullstack', 'Fullstack'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    execution_round = models.OneToOneField(
+        ExecutionRound,
+        on_delete=models.CASCADE,
+        related_name='preview_session',
+        help_text='The execution round this preview belongs to (one-to-one)',
+    )
+
+    # Status
+    status = models.CharField(
+        max_length=20,
+        choices=PREVIEW_STATUS_CHOICES,
+        default='pending',
+    )
+    status_message = models.TextField(blank=True)
+
+    # Preview configuration (AI-generated)
+    preview_config = models.JSONField(
+        default=dict,
+        help_text='AI-generated config: install_command, build_command, start_command, port, healthcheck_path',
+    )
+    preview_type = models.CharField(
+        max_length=20,
+        choices=PREVIEW_TYPE_CHOICES,
+        default='frontend',
+    )
+
+    # Container info (reuses ECS from execution_round.ecs_context)
+    container_ip = models.GenericIPAddressField(null=True, blank=True)
+    exposed_port = models.IntegerField(default=3000)
+
+    # ALB routing info
+    target_group_arn = models.CharField(max_length=500, blank=True)
+    listener_rule_arn = models.CharField(max_length=500, blank=True)
+
+    # Access info
+    preview_hash = models.CharField(max_length=12, unique=True, db_index=True)
+    preview_url = models.URLField(blank=True)
+
+    # Timing
+    created_at = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField()
+    last_accessed_at = models.DateTimeField(null=True, blank=True)
+
+    # Logs
+    build_logs = models.TextField(blank=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['status', 'expires_at']),
+            models.Index(fields=['preview_hash']),
+        ]
+
+    def __str__(self):
+        return f"Preview {self.preview_hash} ({self.status})"
+
+    def save(self, *args, **kwargs):
+        from datetime import timedelta
+
+        # Generate preview_hash if not set
+        if not self.preview_hash:
+            self.preview_hash = uuid.uuid4().hex[:12]
+
+        # Set expires_at if not set (24 hours from now)
+        if not self.expires_at:
+            self.expires_at = timezone.now() + timedelta(hours=24)
+
+        # Generate preview_url if not set
+        if not self.preview_url:
+            self.preview_url = f"https://bit.yisuitec.com/preview/{self.preview_hash}/"
+
+        super().save(*args, **kwargs)
+
+    @property
+    def ecs_task_arn(self) -> str | None:
+        """Get ECS task ARN from associated execution round."""
+        if self.execution_round and self.execution_round.ecs_context:
+            return self.execution_round.ecs_context.get('task_arn')
+        return None
+
+    @property
+    def is_expired(self) -> bool:
+        """Check if preview session has expired."""
+        return timezone.now() > self.expires_at
+
+    def extend_expiry(self, hours: int = 24):
+        """Extend preview expiry time.
+
+        Args:
+            hours: Number of hours to extend (default 24)
+        """
+        from datetime import timedelta
+        self.expires_at = timezone.now() + timedelta(hours=hours)
+        self.save(update_fields=['expires_at'])
+
+    def mark_building(self):
+        """Mark preview as building."""
+        self.status = 'building'
+        self.started_at = timezone.now()
+        self.save(update_fields=['status', 'started_at'])
+
+    def mark_running(self, container_ip: str, port: int):
+        """Mark preview as running.
+
+        Args:
+            container_ip: Public IP of the container
+            port: Port the service is running on
+        """
+        self.status = 'running'
+        self.container_ip = container_ip
+        self.exposed_port = port
+        self.save(update_fields=['status', 'container_ip', 'exposed_port'])
+
+    def mark_stopped(self):
+        """Mark preview as stopped."""
+        self.status = 'stopped'
+        self.save(update_fields=['status'])
+
+    def mark_error(self, message: str):
+        """Mark preview as error.
+
+        Args:
+            message: Error message
+        """
+        self.status = 'error'
+        self.status_message = message
+        self.save(update_fields=['status', 'status_message'])
+
+    def append_log(self, log_line: str):
+        """Append a line to build logs.
+
+        Args:
+            log_line: Log line to append
+        """
+        self.build_logs += f"{log_line}\n"
+        self.save(update_fields=['build_logs'])

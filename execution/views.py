@@ -1179,6 +1179,7 @@ class ToolCallbackView(APIView):
                     execution_round_id,
                     checkpoint.agent_id,
                     checkpoint.node_id,
+                    checkpoint_id,  # 必须传入，否则会创建新checkpoint导致无限循环
                 )
 
         return Response({'status': 'ok'})

@@ -1,0 +1,374 @@
+# -*- coding: utf-8 -*-
+"""Celery tasks for preview functionality.
+
+This module contains tasks for:
+1. Deciding whether to start a preview after execution
+2. Starting preview services in containers
+3. Stopping preview services
+4. Cleaning up expired previews
+"""
+import asyncio
+import logging
+from datetime import timedelta
+
+from celery import shared_task
+
+logger = logging.getLogger(__name__)
+
+
+def _run_async(coro):
+    """Run an async function in sync context."""
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            # If event loop is running, create a new one
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                future = executor.submit(asyncio.run, coro)
+                return future.result()
+        return loop.run_until_complete(coro)
+    except RuntimeError:
+        return asyncio.run(coro)
+
+
+@shared_task(bind=True, max_retries=2, default_retry_delay=10)
+def preview_decision_task(self, execution_round_id: str) -> dict:
+    """Decide whether to start a preview after execution completes.
+
+    This task is triggered after execution completion to:
+    1. Analyze execution artifacts
+    2. Determine if preview is needed (via LLM)
+    3. Trigger preview startup if needed
+    4. Or stop the container if no preview is needed
+
+    Args:
+        execution_round_id: UUID of the completed execution round
+
+    Returns:
+        dict: Decision result with needs_preview, reason, preview_type
+    """
+    from execution.models import ExecutionRound, ExecutionArtifact
+    from execution.preview_service import PreviewDecisionService, PreviewConfig
+
+    logger.info(f"[PreviewDecision] Analyzing execution {execution_round_id}")
+
+    try:
+        # Load execution round
+        execution_round = ExecutionRound.objects.select_related("tenant").get(id=execution_round_id)
+        artifacts = list(ExecutionArtifact.objects.filter(execution_round=execution_round))
+
+        logger.info(f"[PreviewDecision] Found {len(artifacts)} artifacts")
+
+        # Analyze with LLM
+        service = PreviewDecisionService()
+        decision = _run_async(
+            service.should_start_preview(
+                artifacts=artifacts,
+                ecs_context=execution_round.ecs_context,
+            )
+        )
+
+        logger.info(
+            f"[PreviewDecision] Decision: needs_preview={decision.needs_preview}, "
+            f"type={decision.preview_type}, reason={decision.reason}"
+        )
+
+        if decision.needs_preview:
+            # Trigger preview startup
+            start_preview_in_container.delay(
+                execution_round_id=execution_round_id,
+                config={
+                    "install_command": decision.config.install_command,
+                    "build_command": decision.config.build_command,
+                    "start_command": decision.config.start_command,
+                    "port": decision.config.port,
+                    "healthcheck_path": decision.config.healthcheck_path,
+                },
+                preview_type=decision.preview_type,
+            )
+        else:
+            # No preview needed, stop the container and clear ecs_context
+            task_arn = execution_round.ecs_context.get("task_arn") if execution_round.ecs_context else None
+            if task_arn:
+                stop_ecs_container_task.delay(task_arn, "No preview needed")
+
+            # Clear ecs_context since container is being stopped
+            execution_round.ecs_context = None
+            execution_round.save(update_fields=["ecs_context", "updated_at"])
+            logger.info(f"[PreviewDecision] Cleared ecs_context for round {execution_round_id}")
+
+        return {
+            "needs_preview": decision.needs_preview,
+            "reason": decision.reason,
+            "preview_type": decision.preview_type,
+        }
+
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"[PreviewDecision] ExecutionRound not found: {execution_round_id}")
+        return {"error": "ExecutionRound not found"}
+
+    except Exception as e:
+        logger.error(f"[PreviewDecision] Error: {e}")
+        raise self.retry(exc=e)
+
+
+@shared_task(bind=True, max_retries=2, default_retry_delay=30)
+def start_preview_in_container(
+    self,
+    execution_round_id: str,
+    config: dict,
+    preview_type: str,
+) -> dict:
+    """Start preview service in the existing ECS container.
+
+    Args:
+        execution_round_id: UUID of the execution round
+        config: Preview configuration from AI analysis
+        preview_type: Type of preview (frontend, backend, fullstack)
+
+    Returns:
+        dict: Result with status and preview_url
+    """
+    from django.utils import timezone
+    from execution.models import ExecutionRound, PreviewSession
+    from execution.preview_service import PreviewStartupService, PreviewConfig, ALBRouteManager
+
+    logger.info(f"[StartPreview] Starting preview for {execution_round_id}")
+
+    try:
+        # Load execution round
+        execution_round = ExecutionRound.objects.select_related("tenant").get(id=execution_round_id)
+
+        # Check if preview session already exists
+        try:
+            session = execution_round.preview_session
+            if session.status in ("running", "building"):
+                logger.warning(f"[StartPreview] Preview already exists: {session.preview_hash}")
+                return {"status": "already_exists", "preview_url": session.preview_url}
+        except PreviewSession.DoesNotExist:
+            pass
+
+        # Create preview session
+        session = PreviewSession.objects.create(
+            tenant=execution_round.tenant,
+            execution_round=execution_round,
+            preview_config=config,
+            preview_type=preview_type,
+            exposed_port=config.get("port", 3000),
+            status="building",
+        )
+        logger.info(f"[StartPreview] Created session: {session.preview_hash}")
+
+        # Build PreviewConfig
+        preview_config = PreviewConfig(
+            install_command=config.get("install_command"),
+            build_command=config.get("build_command"),
+            start_command=config.get("start_command", "python -m http.server 3000"),
+            port=config.get("port", 3000),
+            healthcheck_path=config.get("healthcheck_path", "/"),
+        )
+
+        # Start preview service
+        startup_service = PreviewStartupService()
+        result = _run_async(
+            startup_service.start_preview(
+                session=session,
+                ecs_context=execution_round.ecs_context,
+                config=preview_config,
+            )
+        )
+
+        # Register with ALB
+        alb_manager = ALBRouteManager()
+        tg_arn, rule_arn = _run_async(
+            alb_manager.register_preview(
+                preview_hash=session.preview_hash,
+                container_ip=result["container_ip"],
+                port=result["port"],
+            )
+        )
+
+        # Update session
+        session.status = "running"
+        session.container_ip = result["container_ip"]
+        session.target_group_arn = tg_arn
+        session.listener_rule_arn = rule_arn
+        session.started_at = timezone.now()
+        session.save()
+
+        logger.info(f"[StartPreview] Preview running at {session.preview_url}")
+
+        return {
+            "status": "running",
+            "preview_url": session.preview_url,
+            "preview_hash": session.preview_hash,
+        }
+
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"[StartPreview] ExecutionRound not found: {execution_round_id}")
+        return {"error": "ExecutionRound not found"}
+
+    except Exception as e:
+        logger.error(f"[StartPreview] Error: {e}")
+
+        # Update session status to error
+        try:
+            session = ExecutionRound.objects.get(id=execution_round_id).preview_session
+            session.mark_error(str(e))
+        except Exception:
+            pass
+
+        raise self.retry(exc=e)
+
+
+@shared_task(bind=True, max_retries=1)
+def stop_preview_task(self, session_id: str) -> dict:
+    """Stop a preview service and clean up resources.
+
+    Args:
+        session_id: UUID of the PreviewSession
+
+    Returns:
+        dict: Result with status
+    """
+    from execution.models import PreviewSession
+    from execution.preview_service import ALBRouteManager, stop_ecs_container
+
+    logger.info(f"[StopPreview] Stopping preview session {session_id}")
+
+    try:
+        session = PreviewSession.objects.select_related("execution_round").get(id=session_id)
+
+        # Clean up ALB routes
+        alb_manager = ALBRouteManager()
+        _run_async(alb_manager.unregister_preview(session))
+
+        # Stop ECS container
+        task_arn = session.ecs_task_arn
+        if task_arn:
+            _run_async(stop_ecs_container(task_arn, "Preview session stopped"))
+
+        # Update session status
+        session.mark_stopped()
+
+        logger.info(f"[StopPreview] Preview stopped: {session.preview_hash}")
+        return {"status": "stopped", "preview_hash": session.preview_hash}
+
+    except PreviewSession.DoesNotExist:
+        logger.error(f"[StopPreview] PreviewSession not found: {session_id}")
+        return {"error": "PreviewSession not found"}
+
+    except Exception as e:
+        logger.error(f"[StopPreview] Error: {e}")
+        return {"error": str(e)}
+
+
+@shared_task
+def stop_ecs_container_task(task_arn: str, reason: str = "Task completed") -> dict:
+    """Stop an ECS container.
+
+    Args:
+        task_arn: ARN of the ECS task
+        reason: Reason for stopping
+
+    Returns:
+        dict: Result with status
+    """
+    from execution.preview_service import stop_ecs_container
+
+    logger.info(f"[StopECS] Stopping container: {task_arn}")
+
+    try:
+        success = _run_async(stop_ecs_container(task_arn, reason))
+        return {"status": "stopped" if success else "failed", "task_arn": task_arn}
+
+    except Exception as e:
+        logger.error(f"[StopECS] Error: {e}")
+        return {"error": str(e)}
+
+
+@shared_task
+def cleanup_expired_previews() -> dict:
+    """Clean up expired preview sessions.
+
+    This task should be scheduled to run periodically (e.g., hourly)
+    via Celery Beat.
+
+    Returns:
+        dict: Summary of cleanup results
+    """
+    from django.utils import timezone
+    from execution.models import PreviewSession
+
+    logger.info("[CleanupPreviews] Starting cleanup of expired previews")
+
+    try:
+        expired_sessions = PreviewSession.objects.filter(
+            status="running",
+            expires_at__lt=timezone.now(),
+        )
+
+        count = expired_sessions.count()
+        logger.info(f"[CleanupPreviews] Found {count} expired previews")
+
+        stopped = 0
+        failed = 0
+
+        for session in expired_sessions:
+            try:
+                stop_preview_task.delay(str(session.id))
+                stopped += 1
+            except Exception as e:
+                logger.error(f"[CleanupPreviews] Failed to stop {session.preview_hash}: {e}")
+                failed += 1
+
+        logger.info(f"[CleanupPreviews] Cleanup complete: {stopped} stopped, {failed} failed")
+        return {
+            "status": "completed",
+            "expired_count": count,
+            "stopped": stopped,
+            "failed": failed,
+        }
+
+    except Exception as e:
+        logger.error(f"[CleanupPreviews] Error: {e}")
+        return {"error": str(e)}
+
+
+@shared_task
+def extend_preview_task(session_id: str, hours: int = 24) -> dict:
+    """Extend a preview session's expiry time.
+
+    Args:
+        session_id: UUID of the PreviewSession
+        hours: Number of hours to extend (default 24)
+
+    Returns:
+        dict: Result with new expiry time
+    """
+    from execution.models import PreviewSession
+
+    logger.info(f"[ExtendPreview] Extending preview {session_id} by {hours} hours")
+
+    try:
+        session = PreviewSession.objects.get(id=session_id)
+
+        if session.status != "running":
+            return {"error": f"Preview is not running (status: {session.status})"}
+
+        session.extend_expiry(hours)
+
+        logger.info(f"[ExtendPreview] Extended to {session.expires_at}")
+        return {
+            "status": "extended",
+            "preview_hash": session.preview_hash,
+            "expires_at": session.expires_at.isoformat(),
+        }
+
+    except PreviewSession.DoesNotExist:
+        logger.error(f"[ExtendPreview] PreviewSession not found: {session_id}")
+        return {"error": "PreviewSession not found"}
+
+    except Exception as e:
+        logger.error(f"[ExtendPreview] Error: {e}")
+        return {"error": str(e)}
