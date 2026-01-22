@@ -428,11 +428,23 @@ class PreviewStartupService:
                 if not result.get("success"):
                     await append_log(f"[Build] Warning: {result.get('error', 'Unknown error')}")
 
-            # Step 3: Start the preview service in background
+            # Step 3: Set up directory structure for URL path matching
+            # ALB forwards full path /preview/{hash}/ so we need matching directory structure
+            preview_hash = session.preview_hash
+            await append_log(f"[Setup] Creating directory structure for /preview/{preview_hash}/")
+
+            setup_result = workspace.execute_command(
+                f"mkdir -p /workspace/preview && ln -sfn /workspace/delivery /workspace/preview/{preview_hash}",
+                timeout=5,
+            )
+            if not setup_result.get("success"):
+                await append_log(f"[Setup] Warning: {setup_result.get('error', 'Unknown error')}")
+
+            # Step 4: Start the preview service in background
             # Use setsid to properly detach the process (works better with ECS execute_command)
-            # Write a startup script to avoid shell parsing issues
+            # Server runs from /workspace to serve /preview/{hash}/ paths correctly
             script_content = f'''#!/bin/bash
-cd /workspace/delivery
+cd /workspace
 {config.start_command} > /tmp/preview.log 2>&1
 '''
             workspace.execute_command(
@@ -448,14 +460,16 @@ cd /workspace/delivery
             )
             await append_log(f"[Start] Launched preview service")
 
-            # Step 4: Wait for service to be ready
+            # Step 5: Wait for service to be ready
+            # Use the full path including preview prefix for health check
+            healthcheck_path = f"/preview/{preview_hash}{config.healthcheck_path}"
             await self._wait_for_service_ready(
                 workspace,
                 config.port,
-                config.healthcheck_path,
+                healthcheck_path,
             )
 
-            # Step 5: Get container IPs (private for ALB, public for display)
+            # Step 6: Get container IPs (private for ALB, public for display)
             ips = await self._get_container_ips(ecs_context["task_arn"])
 
             return {
