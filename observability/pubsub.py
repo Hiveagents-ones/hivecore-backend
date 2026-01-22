@@ -136,6 +136,8 @@ def publish_execution_progress(
     total_tokens: int = 0,
     total_cost_usd: float = 0.0,
     total_llm_calls: int = 0,
+    # Current requirement tracking
+    current_requirement_id: str | None = None,
 ) -> bool:
     """Publish execution progress update.
 
@@ -175,6 +177,10 @@ def publish_execution_progress(
         'total_cost_usd': total_cost_usd,
         'total_llm_calls': total_llm_calls,
     }
+
+    # 添加当前需求 ID（用于前端显示需求状态）
+    if current_requirement_id:
+        data['current_requirement_id'] = current_requirement_id
 
     if extra_data:
         data.update(extra_data)
@@ -249,6 +255,7 @@ def publish_agent_event(
     error: str = '',
     duration_ms: float = 0,
     tokens_used: int = 0,
+    current_requirement_id: str | None = None,
 ) -> bool:
     """Publish agent lifecycle event.
 
@@ -277,6 +284,10 @@ def publish_agent_event(
         'agent_name': agent_name,
         'task': task_str,  # 始终是字符串
     }
+
+    # 添加当前需求 ID（用于前端显示需求状态）
+    if current_requirement_id:
+        data['current_requirement_id'] = current_requirement_id
 
     if event_type == 'agent_completed':
         data['output'] = output[:500] if output else ''  # Truncate large outputs

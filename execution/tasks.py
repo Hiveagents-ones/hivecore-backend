@@ -1544,6 +1544,7 @@ def agent_reasoning_task(
                     event_type='agent_started',
                     agent_name=display_name,
                     task=task_for_sse,
+                    current_requirement_id=node_id,  # node_id 就是 requirement_id
                 )
                 logger.info(f"[agent_reasoning_task] agent_started event published for {agent_id}")
             except Exception as pub_err:
@@ -1664,10 +1665,23 @@ def agent_reasoning_task(
                     event_type='agent_completed',
                     agent_name=display_name,
                     output=step_result.response_text[:500] if step_result.response_text else '',
+                    current_requirement_id=node_id,  # node_id 就是 requirement_id
                 )
                 logger.info(f"[agent_reasoning_task] agent_completed event published for {agent_id}")
             except Exception as pub_err:
                 logger.warning(f"[agent_reasoning_task] Failed to publish agent_completed: {pub_err}")
+
+            # 发布 progress 更新（包含最新的 token 统计）
+            # 这样前端可以在每个 Agent 完成后获取最新的 usage 数据
+            try:
+                _publish_progress(
+                    execution_round,
+                    phase='agents_running',
+                    message=f'{display_name} 完成',
+                    progress_percent=execution_round.progress.progress_percent if hasattr(execution_round, 'progress') else 0,
+                )
+            except Exception as prog_err:
+                logger.debug(f"[agent_reasoning_task] Failed to publish progress: {prog_err}")
 
             # Notify completion handler to trigger next agents or acceptance
             logger.info(f"[agent_reasoning_task] Triggering agent_completion_handler for node {node_id}")
@@ -1704,6 +1718,7 @@ def agent_reasoning_task(
                     event_type='agent_error',
                     agent_name=display_name,
                     error=error_msg,
+                    current_requirement_id=node_id,  # node_id 就是 requirement_id
                 )
                 logger.info(f"[agent_reasoning_task] agent_error event published for {agent_id}")
             except Exception as pub_err:
@@ -1781,6 +1796,38 @@ def agent_completion_handler(
     logger.info(
         f"[agent_completion_handler] Completed nodes: {len(completed_nodes)}/{len(task_graph_state['nodes'])}"
     )
+
+    # 动态计算进度百分比并更新 ExecutionProgress
+    total_nodes = len(task_graph_state.get('nodes', []))
+    completed_count = len(completed_nodes)
+    progress_percent = int((completed_count / total_nodes * 100)) if total_nodes > 0 else 0
+
+    try:
+        if hasattr(execution_round, 'progress') and execution_round.progress:
+            execution_round.progress.update_progress(
+                percent=progress_percent,
+                completed_tasks=completed_count,
+                total_tasks=total_nodes,
+            )
+            logger.info(
+                f"[agent_completion_handler] Updated progress: {progress_percent}% "
+                f"({completed_count}/{total_nodes})"
+            )
+    except Exception as progress_err:
+        logger.warning(f"[agent_completion_handler] Failed to update progress: {progress_err}")
+
+    # 发布进度更新 SSE 事件
+    try:
+        tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
+        _publish_progress(
+            execution_round,
+            phase='agents_running',
+            message=f'Agent {agent_id} completed ({completed_count}/{total_nodes})',
+            progress_percent=progress_percent,
+        )
+        logger.info(f"[agent_completion_handler] Published progress update: {progress_percent}%")
+    except Exception as pub_err:
+        logger.warning(f"[agent_completion_handler] Failed to publish progress: {pub_err}")
 
     # Check if all agents are done
     if all_nodes_completed(task_graph_state):
