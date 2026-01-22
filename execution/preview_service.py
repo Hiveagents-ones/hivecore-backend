@@ -20,6 +20,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from asgiref.sync import sync_to_async
+
 logger = logging.getLogger(__name__)
 
 
@@ -396,39 +398,43 @@ class PreviewStartupService:
             if not await workspace.attach(ecs_context["task_arn"]):
                 raise RuntimeError(f"Could not attach to container: {ecs_context['task_arn']}")
 
+            # Helper to append log asynchronously (ORM calls must use sync_to_async)
+            async def append_log(msg: str):
+                await sync_to_async(session.append_log)(msg)
+
             # Step 1: Install dependencies if needed
             if config.install_command:
-                session.append_log(f"[Install] Running: {config.install_command}")
+                await append_log(f"[Install] Running: {config.install_command}")
                 result = workspace.execute_command(
                     config.install_command,
                     working_dir="/workspace/delivery",
                     timeout=300,
                 )
-                session.append_log(f"[Install] Output: {result.get('output', '')[:2000]}")
+                await append_log(f"[Install] Output: {result.get('output', '')[:2000]}")
 
                 if not result.get("success"):
-                    session.append_log(f"[Install] Warning: {result.get('error', 'Unknown error')}")
+                    await append_log(f"[Install] Warning: {result.get('error', 'Unknown error')}")
 
             # Step 2: Build if needed
             if config.build_command:
-                session.append_log(f"[Build] Running: {config.build_command}")
+                await append_log(f"[Build] Running: {config.build_command}")
                 result = workspace.execute_command(
                     config.build_command,
                     working_dir="/workspace/delivery",
                     timeout=300,
                 )
-                session.append_log(f"[Build] Output: {result.get('output', '')[:2000]}")
+                await append_log(f"[Build] Output: {result.get('output', '')[:2000]}")
 
                 if not result.get("success"):
-                    session.append_log(f"[Build] Warning: {result.get('error', 'Unknown error')}")
+                    await append_log(f"[Build] Warning: {result.get('error', 'Unknown error')}")
 
             # Step 3: Start the preview service in background
             # Use nohup to run in background
             start_cmd = f"cd /workspace/delivery && nohup {config.start_command} > /tmp/preview.log 2>&1 &"
-            session.append_log(f"[Start] Running: {start_cmd}")
+            await append_log(f"[Start] Running: {start_cmd}")
 
             result = workspace.execute_command(start_cmd, timeout=10)
-            session.append_log(f"[Start] Launched preview service")
+            await append_log(f"[Start] Launched preview service")
 
             # Step 4: Wait for service to be ready
             await self._wait_for_service_ready(
