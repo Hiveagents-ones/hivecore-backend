@@ -140,24 +140,37 @@ def start_preview_in_container(
         execution_round = ExecutionRound.objects.select_related("tenant").get(id=execution_round_id)
 
         # Check if preview session already exists
+        session = None
         try:
             session = execution_round.preview_session
-            if session.status in ("running", "building"):
-                logger.warning(f"[StartPreview] Preview already exists: {session.preview_hash}")
+            if session.status == "running":
+                logger.warning(f"[StartPreview] Preview already running: {session.preview_hash}")
                 return {"status": "already_exists", "preview_url": session.preview_url}
+            elif session.status == "building":
+                # Another task is already building, skip
+                logger.warning(f"[StartPreview] Preview already building: {session.preview_hash}")
+                return {"status": "already_building", "preview_hash": session.preview_hash}
+            else:
+                # Session exists but in error/stopped state, reuse it
+                logger.info(f"[StartPreview] Reusing existing session {session.preview_hash} (was {session.status})")
+                session.status = "building"
+                session.status_message = ""
+                session.preview_config = config
+                session.preview_type = preview_type
+                session.exposed_port = config.get("port", 3000)
+                session.build_logs = ""
+                session.save()
         except PreviewSession.DoesNotExist:
-            pass
-
-        # Create preview session
-        session = PreviewSession.objects.create(
-            tenant=execution_round.tenant,
-            execution_round=execution_round,
-            preview_config=config,
-            preview_type=preview_type,
-            exposed_port=config.get("port", 3000),
-            status="building",
-        )
-        logger.info(f"[StartPreview] Created session: {session.preview_hash}")
+            # Create new preview session
+            session = PreviewSession.objects.create(
+                tenant=execution_round.tenant,
+                execution_round=execution_round,
+                preview_config=config,
+                preview_type=preview_type,
+                exposed_port=config.get("port", 3000),
+                status="building",
+            )
+            logger.info(f"[StartPreview] Created session: {session.preview_hash}")
 
         # Build PreviewConfig
         preview_config = PreviewConfig(
