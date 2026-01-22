@@ -430,6 +430,7 @@ class PreviewStartupService:
 
             # Step 3: Set up directory structure for URL path matching
             # ALB forwards full path /preview/{hash}/ so we need matching directory structure
+            # We use /tmp/preview_root as the server root to avoid circular symlinks
             preview_hash = session.preview_hash
             await append_log(f"[Setup] Creating directory structure for /preview/{preview_hash}/")
 
@@ -458,30 +459,31 @@ class PreviewStartupService:
                     content_dir = "/workspace/delivery"
                     await append_log(f"[Setup] No content found, defaulting to /workspace/delivery")
 
-            # Create /workspace/preview/{hash}/ -> content_dir symlink
-            # This allows HTTP server to serve content at /preview/{hash}/ path
+            # Create /tmp/preview_root/preview/{hash}/ -> content_dir symlink
+            # This creates the path structure: /tmp/preview_root/preview/{hash}/
+            # Server runs from /tmp/preview_root and serves /preview/{hash}/ path correctly
             setup_result = workspace.execute_command(
-                f"mkdir -p /workspace/preview && rm -f /workspace/preview/{preview_hash} && "
-                f"ln -sfn {content_dir} /workspace/preview/{preview_hash}",
+                f"mkdir -p /tmp/preview_root/preview && rm -f /tmp/preview_root/preview/{preview_hash} && "
+                f"ln -sfn {content_dir} /tmp/preview_root/preview/{preview_hash}",
                 timeout=5,
             )
             if setup_result.get("success"):
-                await append_log(f"[Setup] Created symlink /workspace/preview/{preview_hash} -> {content_dir}")
+                await append_log(f"[Setup] Created symlink /tmp/preview_root/preview/{preview_hash} -> {content_dir}")
             else:
                 await append_log(f"[Setup] Warning: {setup_result.get('error', 'Unknown error')}")
 
             # Verify symlink
             verify_result = workspace.execute_command(
-                f"ls -la /workspace/preview/{preview_hash}/ 2>&1 | head -3",
+                f"ls -la /tmp/preview_root/preview/{preview_hash}/ 2>&1 | head -3",
                 timeout=5,
             )
             await append_log(f"[Setup] Verify: {verify_result.get('output', '')[:200]}")
 
             # Step 4: Start the preview service in background
             # Use setsid to properly detach the process (works better with ECS execute_command)
-            # Server runs from /workspace to serve /preview/{hash}/ paths correctly
+            # Server runs from /tmp/preview_root to serve /preview/{hash}/ paths correctly
             script_content = f'''#!/bin/bash
-cd /workspace
+cd /tmp/preview_root
 {config.start_command} > /tmp/preview.log 2>&1
 '''
             workspace.execute_command(
