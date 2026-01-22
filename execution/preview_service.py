@@ -433,12 +433,49 @@ class PreviewStartupService:
             preview_hash = session.preview_hash
             await append_log(f"[Setup] Creating directory structure for /preview/{preview_hash}/")
 
-            setup_result = workspace.execute_command(
-                f"mkdir -p /workspace/preview && ln -sfn /workspace/delivery /workspace/preview/{preview_hash}",
+            # Check where the content files are located
+            check_delivery = workspace.execute_command(
+                "ls /workspace/delivery/*.html /workspace/delivery/index.* 2>/dev/null | head -1",
                 timeout=5,
             )
-            if not setup_result.get("success"):
+            delivery_output = check_delivery.get("output", "").strip()
+
+            if delivery_output:
+                content_dir = "/workspace/delivery"
+                await append_log(f"[Setup] Content found in /workspace/delivery")
+            else:
+                # Check root workspace
+                check_root = workspace.execute_command(
+                    "ls /workspace/*.html /workspace/index.* 2>/dev/null | head -1",
+                    timeout=5,
+                )
+                root_output = check_root.get("output", "").strip()
+                if root_output:
+                    content_dir = "/workspace"
+                    await append_log(f"[Setup] Content found in /workspace")
+                else:
+                    # Default to /workspace/delivery even if empty
+                    content_dir = "/workspace/delivery"
+                    await append_log(f"[Setup] No content found, defaulting to /workspace/delivery")
+
+            # Create /workspace/preview/{hash}/ -> content_dir symlink
+            # This allows HTTP server to serve content at /preview/{hash}/ path
+            setup_result = workspace.execute_command(
+                f"mkdir -p /workspace/preview && rm -f /workspace/preview/{preview_hash} && "
+                f"ln -sfn {content_dir} /workspace/preview/{preview_hash}",
+                timeout=5,
+            )
+            if setup_result.get("success"):
+                await append_log(f"[Setup] Created symlink /workspace/preview/{preview_hash} -> {content_dir}")
+            else:
                 await append_log(f"[Setup] Warning: {setup_result.get('error', 'Unknown error')}")
+
+            # Verify symlink
+            verify_result = workspace.execute_command(
+                f"ls -la /workspace/preview/{preview_hash}/ 2>&1 | head -3",
+                timeout=5,
+            )
+            await append_log(f"[Setup] Verify: {verify_result.get('output', '')[:200]}")
 
             # Step 4: Start the preview service in background
             # Use setsid to properly detach the process (works better with ECS execute_command)
