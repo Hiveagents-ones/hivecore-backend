@@ -429,11 +429,23 @@ class PreviewStartupService:
                     await append_log(f"[Build] Warning: {result.get('error', 'Unknown error')}")
 
             # Step 3: Start the preview service in background
-            # Use nohup to run in background
-            start_cmd = f"cd /workspace/delivery && nohup {config.start_command} > /tmp/preview.log 2>&1 &"
-            await append_log(f"[Start] Running: {start_cmd}")
+            # Use setsid to properly detach the process (works better with ECS execute_command)
+            # Write a startup script to avoid shell parsing issues
+            script_content = f'''#!/bin/bash
+cd /workspace/delivery
+{config.start_command} > /tmp/preview.log 2>&1
+'''
+            workspace.execute_command(
+                f"echo '{script_content}' > /tmp/start_preview.sh && chmod +x /tmp/start_preview.sh",
+                timeout=5,
+            )
+            await append_log(f"[Start] Starting: {config.start_command}")
 
-            result = workspace.execute_command(start_cmd, timeout=10)
+            # Use setsid to run in a new session (detached from terminal)
+            result = workspace.execute_command(
+                "setsid /tmp/start_preview.sh > /dev/null 2>&1 < /dev/null",
+                timeout=10,
+            )
             await append_log(f"[Start] Launched preview service")
 
             # Step 4: Wait for service to be ready
