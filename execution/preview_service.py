@@ -443,11 +443,12 @@ class PreviewStartupService:
                 config.healthcheck_path,
             )
 
-            # Step 5: Get container public IP
-            container_ip = await self._get_container_public_ip(ecs_context["task_arn"])
+            # Step 5: Get container IPs (private for ALB, public for display)
+            ips = await self._get_container_ips(ecs_context["task_arn"])
 
             return {
-                "container_ip": container_ip,
+                "container_ip": ips["public_ip"] or ips["private_ip"],  # For display
+                "private_ip": ips["private_ip"],  # For ALB registration
                 "port": config.port,
             }
 
@@ -496,14 +497,14 @@ class PreviewStartupService:
         logger.warning(f"[PreviewStartup] Service not ready after {max_retries} retries")
         return False
 
-    async def _get_container_public_ip(self, task_arn: str) -> str:
-        """Get the public IP of an ECS task.
+    async def _get_container_ips(self, task_arn: str) -> dict[str, str]:
+        """Get both public and private IPs of an ECS task.
 
         Args:
             task_arn: ARN of the ECS task
 
         Returns:
-            str: Public IP address
+            dict: Contains 'public_ip' and 'private_ip'
         """
         try:
             import boto3
@@ -534,7 +535,7 @@ class PreviewStartupService:
             if not eni_id:
                 raise RuntimeError("Could not find ENI for task")
 
-            # Get public IP from ENI
+            # Get IPs from ENI
             eni_response = ec2.describe_network_interfaces(
                 NetworkInterfaceIds=[eni_id],
             )
@@ -543,17 +544,24 @@ class PreviewStartupService:
                 raise RuntimeError(f"ENI not found: {eni_id}")
 
             eni = eni_response["NetworkInterfaces"][0]
+
+            # Get private IP (required for ALB registration)
+            private_ip = eni.get("PrivateIpAddress")
+            if not private_ip:
+                raise RuntimeError("No private IP found for ENI")
+
+            # Get public IP (optional, for external access display)
             association = eni.get("Association", {})
             public_ip = association.get("PublicIp")
 
-            if not public_ip:
-                raise RuntimeError("No public IP assigned to ENI")
-
-            logger.info(f"[PreviewStartup] Container public IP: {public_ip}")
-            return public_ip
+            logger.info(f"[PreviewStartup] Container IPs - private: {private_ip}, public: {public_ip}")
+            return {
+                "private_ip": private_ip,
+                "public_ip": public_ip,  # May be None if no public IP
+            }
 
         except Exception as e:
-            logger.error(f"[PreviewStartup] Failed to get public IP: {e}")
+            logger.error(f"[PreviewStartup] Failed to get container IPs: {e}")
             raise
 
 

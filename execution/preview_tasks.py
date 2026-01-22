@@ -191,12 +191,12 @@ def start_preview_in_container(
             )
         )
 
-        # Register with ALB
+        # Register with ALB (use private IP for ALB, which requires VPC IP)
         alb_manager = ALBRouteManager()
         tg_arn, rule_arn = _run_async(
             alb_manager.register_preview(
                 preview_hash=session.preview_hash,
-                container_ip=result["container_ip"],
+                container_ip=result["private_ip"],  # ALB requires private/VPC IP
                 port=result["port"],
             )
         )
