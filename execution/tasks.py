@@ -1060,6 +1060,33 @@ def execute_tool_task_async(
             f"[execute_tool_task_async] Parallel mode enabled, "
             f"using worktree: {worktree_dir}"
         )
+
+        # 创建 agent worktree（如果尚未创建）
+        try:
+            from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+            from asgiref.sync import async_to_sync
+
+            workspace = AWSRuntimeWorkspace(
+                execution_id=f"exec-{execution_round_id[:8]}",
+                tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else 'default',
+                project_id=str(execution_round.project_id),
+                cluster_name=ecs_context.get('cluster', 'hivecore-cluster'),
+                task_definition="hivecore-sandbox",
+                region=ecs_context.get('region', 'ap-northeast-1'),
+            )
+            # Attach to existing container
+            attach_success = async_to_sync(workspace.attach)(ecs_context.get('task_arn'))
+            if attach_success:
+                # Create worktree for this agent
+                worktree_success = async_to_sync(workspace.create_agent_worktree)(agent_id)
+                if worktree_success:
+                    logger.info(f"[execute_tool_task_async] Created worktree for {agent_id}")
+                else:
+                    logger.warning(f"[execute_tool_task_async] Failed to create worktree for {agent_id}")
+            else:
+                logger.warning(f"[execute_tool_task_async] Failed to attach to container for worktree")
+        except Exception as e:
+            logger.warning(f"[execute_tool_task_async] Worktree creation error: {e}")
     else:
         worktree_dir = None  # 使用默认 /workspace
 
@@ -2587,10 +2614,19 @@ def execute_project_task_v2(self, execution_round_id: str):
             'region': 'ap-northeast-1',
             'container_name': 'sandbox',
             'workspace': '/workspace',
+            'parallel_execution': True,  # Enable git worktree isolation per agent
         }
         execution_round.execution_phase = 'ecs_started'
         execution_round.save(update_fields=['ecs_context', 'execution_phase', 'updated_at'])
         logger.info(f"[execute_project_task_v2] ECS context saved")
+
+        # Initialize git repo for worktree support (parallel execution)
+        logger.info(f"[execute_project_task_v2] Initializing git repo for worktree support...")
+        git_init_success = async_to_sync(workspace.init_git_repo)()
+        if git_init_success:
+            logger.info(f"[execute_project_task_v2] Git repo initialized successfully")
+        else:
+            logger.warning(f"[execute_project_task_v2] Git repo init failed, worktree may not work")
 
         # Set global ECS context
         logger.info(f"[execute_project_task_v2] Setting global ECS context...")
