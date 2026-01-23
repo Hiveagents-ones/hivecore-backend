@@ -76,11 +76,14 @@ async def run_workflow(
     # Ensure we're NOT in container mode (we're running locally inside the container)
     set_container_context(None)
 
-    # Set up environment for Claude Code
-    os.environ["ANTHROPIC_BASE_URL"] = "https://open.bigmodel.cn/api/anthropic"
-    os.environ["ANTHROPIC_API_KEY"] = zhipu_api_key
-    os.environ["ANTHROPIC_AUTH_TOKEN"] = zhipu_api_key
-    os.environ["ZHIPU_API_KEY"] = zhipu_api_key
+    # Set up environment for Claude Code from centralized config
+    from agentscope.scripts._llm_config import get_claude_code_config
+    _cc_cfg = get_claude_code_config()
+    cc_api_key = zhipu_api_key or _cc_cfg["api_key"]
+    cc_base_url = _cc_cfg["base_url"]
+    os.environ["ANTHROPIC_BASE_URL"] = cc_base_url
+    os.environ["ANTHROPIC_API_KEY"] = cc_api_key
+    os.environ["ANTHROPIC_AUTH_TOKEN"] = cc_api_key
 
     yield WorkflowProgress(
         phase="init",

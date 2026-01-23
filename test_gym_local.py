@@ -17,15 +17,14 @@ async def main():
     from agentscope.scripts._spec import collect_spec, enrich_acceptance_map
     from agentscope.scripts._execution import run_execution
     from agentscope.scripts._observability import init_observability
-    from agentscope.scripts._llm_utils import load_siliconflow_env, initialize_llm
+    from agentscope.scripts._llm_utils import initialize_llm
 
     # Configure logging
     init_observability(log_level="DEBUG")
 
-    # Initialize LLM
+    # Initialize LLM (reads from centralized config)
     print("初始化 LLM...")
-    silicon_creds = load_siliconflow_env()
-    llm, provider = initialize_llm("siliconflow", silicon_creds)
+    llm, provider = initialize_llm()
     print(f"使用 LLM 提供方: {provider}")
 
     # Requirement

@@ -1,0 +1,140 @@
+# -*- coding: utf-8 -*-
+"""Centralized LLM provider configuration.
+
+All LLM configuration is sourced from AWS Secrets Manager:
+- hivecore/agent-llm: Agent LLM (for reasoning/orchestration)
+- hivecore/claude-code-llm: Claude Code CLI LLM (Anthropic-compatible API)
+
+For local development, override via environment variables with the same names.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from functools import lru_cache
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+_AWS_REGION = "ap-northeast-1"
+
+
+@lru_cache(maxsize=4)
+def _load_secret(secret_name: str) -> dict[str, str]:
+    """Load configuration from AWS Secrets Manager.
+
+    Falls back to empty dict if AWS is unavailable (local development).
+
+    Args:
+        secret_name (`str`):
+            The AWS Secrets Manager secret ID.
+
+    Returns:
+        `dict[str, str]`:
+            Parsed secret key-value pairs.
+    """
+    try:
+        import boto3
+
+        client = boto3.client("secretsmanager", region_name=_AWS_REGION)
+        response = client.get_secret_value(SecretId=secret_name)
+        return json.loads(response["SecretString"])
+    except Exception as exc:
+        logger.debug(
+            "Could not load AWS secret '%s': %s. "
+            "Falling back to environment variables.",
+            secret_name,
+            exc,
+        )
+        return {}
+
+
+def _load_env_file() -> None:
+    """Load .env file if present (for local development).
+
+    Searches common locations and loads environment variables
+    without overriding existing ones.
+    """
+    from pathlib import Path
+
+    env_candidates = [
+        Path.cwd() / ".env",
+        Path.cwd().parent / ".env",
+        Path(__file__).parent.parent.parent.parent / ".env",
+    ]
+    for env_path in env_candidates:
+        if env_path.exists():
+            try:
+                with open(env_path) as f:
+                    for line in f:
+                        line = line.strip()
+                        if line and not line.startswith("#") and "=" in line:
+                            key, _, value = line.partition("=")
+                            key = key.strip()
+                            value = value.strip().strip('"').strip("'")
+                            if key and value and key not in os.environ:
+                                os.environ[key] = value
+                break
+            except Exception:
+                pass
+
+
+def get_agent_llm_config() -> dict[str, str]:
+    """Get Agent LLM configuration (no auto-detection, direct read).
+
+    Priority: AWS Secret > environment variable.
+
+    Returns:
+        `dict[str, str]`:
+            Keys: provider, api_key, base_url, model.
+    """
+    _load_env_file()
+    secret = _load_secret("hivecore/agent-llm")
+    return {
+        "provider": (
+            secret.get("AGENT_LLM_PROVIDER")
+            or os.getenv("AGENT_LLM_PROVIDER", "")
+        ),
+        "api_key": (
+            secret.get("AGENT_LLM_API_KEY")
+            or os.getenv("AGENT_LLM_API_KEY", "")
+        ),
+        "base_url": (
+            secret.get("AGENT_LLM_BASE_URL")
+            or os.getenv("AGENT_LLM_BASE_URL", "")
+        ),
+        "model": (
+            secret.get("AGENT_LLM_MODEL")
+            or os.getenv("AGENT_LLM_MODEL", "")
+        ),
+    }
+
+
+def get_claude_code_config() -> dict[str, str]:
+    """Get Claude Code CLI LLM configuration (direct read).
+
+    Priority: AWS Secret > environment variable.
+
+    Returns:
+        `dict[str, str]`:
+            Keys: api_key, base_url.
+    """
+    _load_env_file()
+    secret = _load_secret("hivecore/claude-code-llm")
+    return {
+        "api_key": (
+            secret.get("CLAUDE_CODE_API_KEY")
+            or os.getenv("CLAUDE_CODE_API_KEY", "")
+        ),
+        "base_url": (
+            secret.get("CLAUDE_CODE_BASE_URL")
+            or os.getenv("CLAUDE_CODE_BASE_URL", "")
+        ),
+    }
+
+
+__all__ = [
+    "get_agent_llm_config",
+    "get_claude_code_config",
+]

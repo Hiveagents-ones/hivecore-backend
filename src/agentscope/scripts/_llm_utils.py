@@ -2,16 +2,18 @@
 """LLM utility functions for initialization, calling, and JSON parsing.
 
 This module provides:
-- LLM provider initialization (SiliconFlow, Ollama)
+- LLM provider initialization (via centralized _llm_config)
 - Raw and JSON-structured LLM calls with retry logic
 - JSON extraction and repair utilities
 """
 from __future__ import annotations
 
 import json
-import os
+import logging
 import re
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 def extract_text_from_response(resp: Any) -> str:
@@ -70,261 +72,88 @@ def extract_text_from_response(resp: Any) -> str:
     return str(resp)
 
 
-def _load_env_file() -> None:
-    """Load .env file if present.
-
-    Searches common locations and loads environment variables.
-    """
-    from pathlib import Path
-    env_candidates = [
-        Path.cwd() / ".env",
-        Path.cwd().parent / ".env",
-        Path(__file__).parent.parent.parent.parent / ".env",
-    ]
-    for env_path in env_candidates:
-        if env_path.exists():
-            try:
-                with open(env_path) as f:
-                    for line in f:
-                        line = line.strip()
-                        if line and not line.startswith("#") and "=" in line:
-                            key, _, value = line.partition("=")
-                            key = key.strip()
-                            value = value.strip().strip('"').strip("'")
-                            if key and value and key not in os.environ:
-                                os.environ[key] = value
-                break
-            except Exception:
-                pass
-
-
-def load_zhipu_env() -> dict[str, str | None]:
-    """Load Zhipu AI credentials from environment variables.
-
-    Returns:
-        dict: Dictionary with api_key, base_url, and model.
-    """
-    _load_env_file()
-    return {
-        "api_key": os.getenv("ZHIPU_API_KEY"),
-        "base_url": os.getenv("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4"),
-        "model": os.getenv("ZHIPU_MODEL", "glm-4-plus"),
-    }
-
-
-def load_zhipu_anthropic_env() -> dict[str, str | None]:
-    """Load Zhipu AI Anthropic-compatible credentials from environment variables.
-
-    Returns:
-        dict: Dictionary with api_key, base_url, and model.
-    """
-    _load_env_file()
-    return {
-        "api_key": os.getenv("ZHIPU_API_KEY"),
-        "base_url": os.getenv("ZHIPU_ANTHROPIC_BASE_URL", "https://open.bigmodel.cn/api/anthropic"),
-        "model": os.getenv("ZHIPU_ANTHROPIC_MODEL", "GLM-4.7"),
-    }
-
-
-def load_siliconflow_env() -> dict[str, str | None]:
-    """Load SiliconFlow credentials from environment variables.
-
-    Automatically loads .env file if present.
-
-    Returns:
-        dict: Dictionary with api_key, base_url, and model.
-    """
-    _load_env_file()
-    return {
-        "api_key": os.getenv("SILICONFLOW_API_KEY"),
-        "base_url": os.getenv("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1"),
-        "model": os.getenv("SILICONFLOW_MODEL", "Qwen/Qwen2.5-72B-Instruct"),
-        # API format: "openai" (default) or "anthropic" (for GLM-4.7 tool_use support)
-        "api_format": os.getenv("SILICONFLOW_API_FORMAT", "auto"),
-    }
-
-
-def get_llm_provider() -> str:
-    """Get the configured LLM provider.
-
-    Returns:
-        str: Provider name ('zhipu-anthropic', 'zhipu', 'siliconflow', or 'auto')
-    """
-    _load_env_file()
-    return os.getenv("LLM_PROVIDER", "auto")
-
-
-def _should_use_anthropic_format(model_name: str, api_format: str) -> bool:
-    """Determine if Anthropic API format should be used.
-
-    Args:
-        model_name: The model name
-        api_format: User-specified format ("auto", "anthropic", or "openai")
-
-    Returns:
-        bool: True if Anthropic format should be used
-    """
-    if api_format == "anthropic":
-        return True
-    if api_format == "openai":
-        return False
-    # Auto-detect based on model name
-    # GLM-4.x models support Anthropic format with native tool_use
-    anthropic_models = ["GLM-4.7", "GLM-4.6", "GLM-4.5"]
-    return any(m in model_name for m in anthropic_models)
-
-
 def initialize_llm(
     provider: str | None = None,
     silicon_creds: dict[str, str | None] | None = None,
     zhipu_creds: dict[str, str | None] | None = None,
 ) -> tuple[Any, str]:
-    """Initialize LLM model based on provider configuration.
+    """Initialize LLM based on centralized config (no auto-detection).
+
+    Configuration is read from AWS Secrets Manager (hivecore/agent-llm)
+    or environment variables (AGENT_LLM_PROVIDER, AGENT_LLM_API_KEY, etc.).
 
     Args:
-        provider: Provider name ('auto', 'zhipu-anthropic', 'zhipu', 'siliconflow').
-            If None or 'auto', uses LLM_PROVIDER env var.
-        silicon_creds: SiliconFlow credentials dict (optional)
-        zhipu_creds: Zhipu AI credentials dict (optional)
+        provider (`str | None`, optional):
+            Provider override. If None or "auto", reads from config.
+        silicon_creds (`dict | None`, optional):
+            Deprecated, ignored. Kept for backward compatibility.
+        zhipu_creds (`dict | None`, optional):
+            Deprecated, ignored. Kept for backward compatibility.
 
     Returns:
-        tuple: (llm_instance, provider_name_used)
+        `tuple[Any, str]`:
+            (llm_instance, provider_name_used)
     """
-    # Determine provider
-    if provider is None or provider == "auto":
-        provider = get_llm_provider()
-        if provider == "auto":
-            # Auto-detect: prefer zhipu-anthropic if configured
-            zhipu_creds = load_zhipu_anthropic_env()
-            if zhipu_creds.get("api_key"):
-                provider = "zhipu-anthropic"
-            else:
-                provider = "siliconflow"
+    from ._llm_config import get_agent_llm_config
+
+    cfg = get_agent_llm_config()
+    # Treat None and "auto" as "read from config"
+    if not provider or provider == "auto":
+        provider = cfg["provider"]
+    api_key = cfg["api_key"]
+    base_url = cfg["base_url"]
+    model = cfg["model"]
+
+    if not provider:
+        raise ValueError(
+            "AGENT_LLM_PROVIDER not configured. "
+            "Set in AWS Secret 'hivecore/agent-llm' or environment variable."
+        )
+    if not api_key:
+        raise ValueError(
+            "AGENT_LLM_API_KEY not configured. "
+            "Set in AWS Secret 'hivecore/agent-llm' or environment variable."
+        )
 
     from ._observability import get_logger
-    logger = get_logger()
+    obs_logger = get_logger()
 
-    if provider == "zhipu-anthropic":
-        # Use Zhipu AI Anthropic-compatible API (native tool_use support)
-        zhipu_creds = load_zhipu_anthropic_env()
-
-        if not zhipu_creds.get("api_key"):
-            raise ValueError(
-                "Zhipu API key not found. Please set ZHIPU_API_KEY environment variable."
-            )
-
-        model_name = zhipu_creds.get("model") or "GLM-4.7"
-        api_key = zhipu_creds.get("api_key") or ""
-        base_url = zhipu_creds.get("base_url") or "https://open.bigmodel.cn/api/anthropic"
-
-        logger.info(f"[LLM] Using Zhipu AI Anthropic-compatible API: {model_name}")
+    if provider in ("zhipu-anthropic", "anthropic"):
+        obs_logger.info(f"[LLM] Using Anthropic-compatible API: {model}")
 
         from agentscope.model import AnthropicChatModel
-        # Zhipu uses Bearer token auth instead of x-api-key
-        # Pass api_key as None and use default_headers for Bearer auth
+
         return (
             AnthropicChatModel(
-                model_name=model_name,
-                api_key=api_key,  # Anthropic SDK will use this as x-api-key
+                model_name=model,
+                api_key=api_key,
                 max_tokens=8192,
                 stream=False,
                 client_args={
                     "base_url": base_url,
-                    # Override auth header with Bearer token format
                     "default_headers": {
                         "Authorization": f"Bearer {api_key}",
                     },
                 },
             ),
-            "zhipu-anthropic",
+            provider,
         )
-
-    elif provider == "zhipu":
-        # Use Zhipu AI OpenAI-compatible API (has issues with tool_result)
-        zhipu_creds = zhipu_creds or load_zhipu_env()
-
-        if not zhipu_creds.get("api_key"):
-            raise ValueError(
-                "Zhipu API key not found. Please set ZHIPU_API_KEY environment variable."
-            )
-
-        model_name = zhipu_creds.get("model") or "glm-4-plus"
-        api_key = zhipu_creds.get("api_key") or ""
-        base_url = zhipu_creds.get("base_url") or "https://open.bigmodel.cn/api/paas/v4"
-
-        logger.info(f"[LLM] Using Zhipu AI OpenAI-compatible API: {model_name}")
+    elif provider in ("siliconflow", "openai"):
+        obs_logger.info(f"[LLM] Using OpenAI-compatible API: {model}")
 
         from agentscope.model import OpenAIChatModel
+
         return (
             OpenAIChatModel(
-                model_name=model_name,
+                model_name=model,
                 api_key=api_key,
                 stream=False,
-                client_args={
-                    "base_url": base_url,
-                },
+                client_args={"base_url": base_url},
             ),
-            "zhipu",
+            provider,
         )
-
     else:
-        # SiliconFlow provider
-        silicon_creds = silicon_creds or load_siliconflow_env()
-
-        if not silicon_creds.get("api_key"):
-            raise ValueError(
-                "SiliconFlow API key not found. Please set SILICONFLOW_API_KEY environment variable."
-            )
-
-        model_name = silicon_creds.get("model") or "Qwen/Qwen2.5-72B-Instruct"
-        api_key = silicon_creds.get("api_key") or ""
-        base_url = silicon_creds.get("base_url") or "https://api.siliconflow.cn/v1"
-        api_format = silicon_creds.get("api_format") or "auto"
-
-        use_anthropic = _should_use_anthropic_format(model_name, api_format)
-
-        if use_anthropic:
-            # Use Anthropic format for GLM-4.x models (supports native tool_use)
-            from agentscope.model import AnthropicChatModel
-
-            logger.info(
-                f"[LLM] Using SiliconFlow Anthropic format: {model_name}"
-            )
-
-            # Anthropic SDK automatically appends /v1/messages to base_url
-            anthropic_base_url = base_url.rstrip("/")
-            if anthropic_base_url.endswith("/v1"):
-                anthropic_base_url = anthropic_base_url[:-3]
-
-            return (
-                AnthropicChatModel(
-                    model_name=model_name,
-                    api_key=api_key,
-                    max_tokens=8192,
-                    stream=False,
-                    client_args={
-                        "base_url": anthropic_base_url,
-                    },
-                ),
-                "siliconflow-anthropic",
-            )
-        else:
-            # Use OpenAI format (default)
-            from agentscope.model import OpenAIChatModel
-
-            logger.info(f"[LLM] Using SiliconFlow OpenAI format: {model_name}")
-
-            return (
-                OpenAIChatModel(
-                    model_name=model_name,
-                    api_key=api_key,
-                    stream=False,
-                    client_args={
-                        "base_url": base_url,
-                    },
-                ),
-                "siliconflow",
-            )
+        raise ValueError(f"Unknown AGENT_LLM_PROVIDER: {provider}")
 
 
 async def call_llm_raw(
@@ -364,8 +193,12 @@ async def call_llm_raw(
             start_time = observer.on_call_start(label, len(messages))
 
         try:
-            # OpenAIChatModel.__call__ is async, so await it directly
-            resp = await llm(messages, temperature=temperature)
+            # Rate limit API calls to prevent 429 errors
+            from ._api_scheduler import zhipu_rate_limit
+
+            async with zhipu_rate_limit(label or "agent_llm"):
+                # OpenAIChatModel.__call__ is async, so await it directly
+                resp = await llm(messages, temperature=temperature)
             text = extract_text_from_response(resp)
 
             # Track token usage if available
@@ -393,7 +226,18 @@ async def call_llm_raw(
             if verbose:
                 observer.on_call_error(label, exc, attempt + 1, retries)
             if attempt < retries - 1:
-                await asyncio.sleep(1.5 * (attempt + 1))
+                # Longer backoff for 429 rate limit errors
+                is_rate_limit = "429" in str(exc) or "rate" in str(exc).lower()
+                if is_rate_limit:
+                    wait_time = 10.0 * (attempt + 1)  # 10s, 20s, 30s...
+                    logger.warning(
+                        "[call_llm_raw] Rate limit hit, waiting %.1fs (attempt=%d)",
+                        wait_time,
+                        attempt + 1,
+                    )
+                else:
+                    wait_time = 1.5 * (attempt + 1)
+                await asyncio.sleep(wait_time)
 
     raise RuntimeError(f"LLM 调用失败 ({label}): {last_err}")
 
@@ -562,10 +406,6 @@ async def call_llm_json(
 
 
 __all__ = [
-    "load_zhipu_env",
-    "load_zhipu_anthropic_env",
-    "load_siliconflow_env",
-    "get_llm_provider",
     "initialize_llm",
     "call_llm_raw",
     "call_llm_json",
@@ -573,5 +413,4 @@ __all__ = [
     "repair_truncated_json",
     "parse_json_from_text",
     "extract_text_from_response",
-    "_should_use_anthropic_format",
 ]

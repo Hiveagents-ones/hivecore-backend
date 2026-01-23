@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """Claude Code integration for HiveCore.
 
-This module provides a wrapper to invoke Claude Code CLI for code editing tasks,
-using Zhipu GLM-4.7 as the backend model.
+This module provides a wrapper to invoke Claude Code CLI for code editing tasks.
+LLM configuration is read from centralized config (_llm_config).
 
 Supports two execution modes:
 1. Local mode: Claude Code CLI runs on host machine
@@ -51,8 +51,6 @@ from agentscope.tool import ToolResponse
 
 logger = logging.getLogger(__name__)
 
-# Default Zhipu API configuration
-DEFAULT_ZHIPU_BASE_URL = "https://open.bigmodel.cn/api/anthropic"
 
 # Container execution context (Docker)
 _container_id: str | None = None
@@ -368,8 +366,8 @@ async def claude_code_edit(
             Agent ID for observability. If provided, enables real-time logging.
             Defaults to current directory (or container workspace in container mode).
         api_key (`str | None`, optional):
-            Zhipu API key. If not provided, uses ZHIPU_API_KEY
-            environment variable.
+            API key override. If not provided, reads from
+            centralized config (AWS Secret or CLAUDE_CODE_API_KEY env).
         timeout (`int`, optional):
             Timeout in seconds. Defaults to 480 (8 minutes).
 
@@ -377,71 +375,75 @@ async def claude_code_edit(
         `ToolResponse`:
             The result of the Claude Code execution.
     """
-    # Check if we should run in container mode
-    container_id, container_workspace, is_ecs_mode = get_container_context()
+    # Rate limit API calls to prevent 429 errors
+    from ._api_scheduler import zhipu_rate_limit
 
-    # Use global agent_id if not provided as argument
-    effective_agent_id = agent_id or get_current_agent_id()
-    effective_agent_name = get_current_agent_name()
+    async with zhipu_rate_limit("claude_code"):
+        # Check if we should run in container mode
+        container_id, container_workspace, is_ecs_mode = get_container_context()
 
-    # Get SSE context for tool event publishing
-    execution_round_id, tenant_id = get_sse_context()
-    logger.info(
-        "[claude_code_edit] SSE context: execution_round_id=%s, tenant_id=%s, agent_id=%s",
-        execution_round_id, tenant_id, effective_agent_id
-    )
+        # Use global agent_id if not provided as argument
+        effective_agent_id = agent_id or get_current_agent_id()
+        effective_agent_name = get_current_agent_name()
 
-    # Create observer for real-time logging and SSE event publishing
-    on_progress_callback = None
-    if effective_agent_id or execution_round_id:
-        try:
-            from ._observability import get_claude_code_observer
-            observer = get_claude_code_observer()
-            observer.set_agent(effective_agent_id or "unknown", effective_agent_name)
-            # Set SSE context for tool event publishing
-            observer.set_sse_context(execution_round_id, tenant_id)
-            on_progress_callback = observer.on_progress
-            logger.info(
-                "[claude_code_edit] Observer created, on_progress_callback=%s",
-                "set" if on_progress_callback else "None"
+        # Get SSE context for tool event publishing
+        execution_round_id, tenant_id = get_sse_context()
+        logger.info(
+            "[claude_code_edit] SSE context: execution_round_id=%s, tenant_id=%s, agent_id=%s",
+            execution_round_id, tenant_id, effective_agent_id
+        )
+
+        # Create observer for real-time logging and SSE event publishing
+        on_progress_callback = None
+        if effective_agent_id or execution_round_id:
+            try:
+                from ._observability import get_claude_code_observer
+                observer = get_claude_code_observer()
+                observer.set_agent(effective_agent_id or "unknown", effective_agent_name)
+                # Set SSE context for tool event publishing
+                observer.set_sse_context(execution_round_id, tenant_id)
+                on_progress_callback = observer.on_progress
+                logger.info(
+                    "[claude_code_edit] Observer created, on_progress_callback=%s",
+                    "set" if on_progress_callback else "None"
+                )
+            except ImportError as e:
+                logger.warning("[claude_code_edit] Failed to import observability: %s", e)
+
+        if is_ecs_mode:
+            # ECS Fargate mode - execute in remote ECS container
+            constrained_prompt = _build_workspace_constraint_prompt(container_workspace) + prompt
+            return await _claude_code_edit_in_ecs(
+                prompt=constrained_prompt,
+                task_arn=container_id,  # task_arn stored in container_id
+                container_workspace=container_workspace,
+                api_key=api_key,
+                timeout=timeout,
+                on_progress=on_progress_callback,
             )
-        except ImportError as e:
-            logger.warning("[claude_code_edit] Failed to import observability: %s", e)
+        elif container_id:
+            # [PR-MODE] Inject workspace constraint to prevent cross-directory operations
+            # This is critical for multi-agent isolation in PR mode
+            constrained_prompt = _build_workspace_constraint_prompt(container_workspace) + prompt
 
-    if is_ecs_mode:
-        # ECS Fargate mode - execute in remote ECS container
-        constrained_prompt = _build_workspace_constraint_prompt(container_workspace) + prompt
-        return await _claude_code_edit_in_ecs(
-            prompt=constrained_prompt,
-            task_arn=container_id,  # task_arn stored in container_id
-            container_workspace=container_workspace,
-            api_key=api_key,
-            timeout=timeout,
-            on_progress=on_progress_callback,
-        )
-    elif container_id:
-        # [PR-MODE] Inject workspace constraint to prevent cross-directory operations
-        # This is critical for multi-agent isolation in PR mode
-        constrained_prompt = _build_workspace_constraint_prompt(container_workspace) + prompt
-
-        return await _claude_code_edit_in_container(
-            prompt=constrained_prompt,
-            container_id=container_id,
-            container_workspace=container_workspace,
-            api_key=api_key,
-            timeout=timeout,
-            on_progress=on_progress_callback,
-        )
-    else:
-        # Use global default workspace if workspace parameter is not provided
-        effective_workspace = workspace or get_default_workspace()
-        return await _claude_code_edit_local(
-            prompt=prompt,
-            workspace=effective_workspace,
-            api_key=api_key,
-            timeout=timeout,
-            on_progress=on_progress_callback,
-        )
+            return await _claude_code_edit_in_container(
+                prompt=constrained_prompt,
+                container_id=container_id,
+                container_workspace=container_workspace,
+                api_key=api_key,
+                timeout=timeout,
+                on_progress=on_progress_callback,
+            )
+        else:
+            # Use global default workspace if workspace parameter is not provided
+            effective_workspace = workspace or get_default_workspace()
+            return await _claude_code_edit_local(
+                prompt=prompt,
+                workspace=effective_workspace,
+                api_key=api_key,
+                timeout=timeout,
+                on_progress=on_progress_callback,
+            )
 
 
 async def _claude_code_edit_in_ecs(
@@ -498,8 +500,11 @@ async def _claude_code_edit_in_ecs(
 【任务】
 {prompt}"""
 
-    # Resolve API key
-    resolved_api_key = api_key or os.environ.get("ZHIPU_API_KEY", "")
+    # Resolve API key and base URL from centralized config
+    from ._llm_config import get_claude_code_config
+    _cc_cfg = get_claude_code_config()
+    resolved_api_key = api_key or _cc_cfg["api_key"]
+    resolved_base_url = _cc_cfg["base_url"]
     logger.info("[ClaudeCode] Resolved API key: %s... (length: %d)",
                resolved_api_key[:8] if resolved_api_key else "None",
                len(resolved_api_key) if resolved_api_key else 0)
@@ -507,7 +512,7 @@ async def _claude_code_edit_in_ecs(
         return ToolResponse(
             content=[TextBlock(
                 type="text",
-                text="[ERROR] No API key provided. Set ZHIPU_API_KEY in .env file.",
+                text="[ERROR] No API key provided. Set CLAUDE_CODE_API_KEY in AWS Secret or env.",
             )]
         )
 
@@ -516,19 +521,11 @@ async def _claude_code_edit_in_ecs(
     prompt_b64 = base64.b64encode(enhanced_prompt.encode("utf-8")).decode("ascii")
 
     # Build ECS execute command
-    # Note: This uses synchronous subprocess since AWS CLI doesn't have async interface
-    # IMPORTANT: Run claude as 'node' user because --dangerously-skip-permissions
-    # cannot be used with root/sudo privileges (security restriction in Claude Code CLI)
-    # Use sudo -H to preserve environment variables for the node user
-    #
-    # Strategy: Write command to a script file first to avoid complex quoting issues
-    # Then execute the script - this is more reliable than passing complex commands
-    # via --command with nested quotes
     escaped_command = (
         f"echo {prompt_b64} | base64 -d > /tmp/prompt.txt && "
         f"cd {container_workspace} && "
         f"sudo -H -u node env "
-        f"ANTHROPIC_BASE_URL={DEFAULT_ZHIPU_BASE_URL} "
+        f"ANTHROPIC_BASE_URL={resolved_base_url} "
         f"ANTHROPIC_API_KEY={resolved_api_key} "
         f"ANTHROPIC_AUTH_TOKEN={resolved_api_key} "
         f"HOME=/home/node "
@@ -841,13 +838,16 @@ async def _claude_code_edit_in_container(
 【任务】
 {prompt}"""
 
-    # Resolve API key
-    resolved_api_key = api_key or os.environ.get("ZHIPU_API_KEY", "")
+    # Resolve API key and base URL from centralized config
+    from ._llm_config import get_claude_code_config
+    _cc_cfg = get_claude_code_config()
+    resolved_api_key = api_key or _cc_cfg["api_key"]
+    resolved_base_url = _cc_cfg["base_url"]
     if not resolved_api_key:
         return ToolResponse(
             content=[TextBlock(
                 type="text",
-                text="[ERROR] No API key provided. Set ZHIPU_API_KEY in .env file.",
+                text="[ERROR] No API key provided. Set CLAUDE_CODE_API_KEY in AWS Secret or env.",
             )]
         )
 
@@ -856,14 +856,12 @@ async def _claude_code_edit_in_container(
     prompt_b64 = base64.b64encode(enhanced_prompt.encode("utf-8")).decode("ascii")
 
     # Build docker exec command with stream-json format
-    # Write prompt to temp file, then use $(cat file) to pass it as positional argument
-    # This allows stream-json format which requires --verbose
     docker_cmd = [
         "docker", "exec",
         "--user", "node",
         "-w", container_workspace,
         "-e", "HOME=/home/node",
-        "-e", f"ANTHROPIC_BASE_URL={DEFAULT_ZHIPU_BASE_URL}",
+        "-e", f"ANTHROPIC_BASE_URL={resolved_base_url}",
         "-e", f"ANTHROPIC_API_KEY={resolved_api_key}",
         "-e", f"ANTHROPIC_AUTH_TOKEN={resolved_api_key}",
         container_id,
@@ -1085,19 +1083,20 @@ async def _claude_code_edit_local(
     if not cwd.exists():
         cwd.mkdir(parents=True, exist_ok=True)
 
-    # Resolve API key - prioritize ZHIPU_API_KEY from .env
-    resolved_api_key = api_key or os.environ.get("ZHIPU_API_KEY", "")
+    # Resolve API key and base URL from centralized config
+    from ._llm_config import get_claude_code_config
+    _cc_cfg = get_claude_code_config()
+    resolved_api_key = api_key or _cc_cfg["api_key"]
+    resolved_base_url = _cc_cfg["base_url"]
     if not resolved_api_key:
         return ToolResponse(
             content=[TextBlock(
                 type="text",
-                text="[ERROR] No API key provided. Set ZHIPU_API_KEY in .env file.",
+                text="[ERROR] No API key provided. Set CLAUDE_CODE_API_KEY in AWS Secret or env.",
             )]
         )
 
     # Build a CLEAN environment for Claude Code subprocess
-    # IMPORTANT: We must NOT inherit the parent's ANTHROPIC_AUTH_TOKEN
-    # because it might be a 'cr_' token from the current Claude Code session
     env = {}
 
     # Copy essential environment variables
@@ -1109,10 +1108,9 @@ async def _claude_code_edit_local(
         if var in os.environ:
             env[var] = os.environ[var]
 
-    # Set Zhipu configuration - this OVERRIDES any inherited values
-    env["ANTHROPIC_BASE_URL"] = DEFAULT_ZHIPU_BASE_URL
+    # Set LLM configuration from centralized config
+    env["ANTHROPIC_BASE_URL"] = resolved_base_url
     env["ANTHROPIC_API_KEY"] = resolved_api_key
-    # Claude Code uses ANTHROPIC_AUTH_TOKEN for authentication
     env["ANTHROPIC_AUTH_TOKEN"] = resolved_api_key
 
     # Build command with stream-json format for real-time output

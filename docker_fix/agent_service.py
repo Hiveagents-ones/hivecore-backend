@@ -27,8 +27,24 @@ app = FastAPI(title="Agent Service", version="1.0.0")
 
 # Configuration
 WORKSPACE_DIR = os.environ.get("WORKSPACE_DIR", "/workspace")
-ZHIPU_API_KEY = os.environ.get("ZHIPU_API_KEY", "")
-ZHIPU_BASE_URL = "https://open.bigmodel.cn/api/anthropic"
+
+
+def _get_claude_code_creds() -> tuple[str, str]:
+    """Get Claude Code API credentials from centralized config.
+
+    Returns:
+        tuple: (api_key, base_url)
+    """
+    try:
+        from agentscope.scripts._llm_config import get_claude_code_config
+        cfg = get_claude_code_config()
+        return cfg["api_key"], cfg["base_url"]
+    except ImportError:
+        # Fallback to environment variables if agentscope not installed
+        return (
+            os.environ.get("CLAUDE_CODE_API_KEY", ""),
+            os.environ.get("CLAUDE_CODE_BASE_URL", ""),
+        )
 
 
 class TaskRequest(BaseModel):
@@ -75,10 +91,11 @@ async def call_claude_code(request: ClaudeCodeRequest):
     Since we're inside the container, Claude Code runs locally
     without docker exec.
     """
-    if not ZHIPU_API_KEY:
+    cc_api_key, cc_base_url = _get_claude_code_creds()
+    if not cc_api_key:
         return ClaudeCodeResponse(
             success=False,
-            error="ZHIPU_API_KEY not set"
+            error="CLAUDE_CODE_API_KEY not configured"
         )
 
     try:
@@ -87,9 +104,9 @@ async def call_claude_code(request: ClaudeCodeRequest):
 
         # Build environment for Claude Code
         env = os.environ.copy()
-        env["ANTHROPIC_BASE_URL"] = ZHIPU_BASE_URL
-        env["ANTHROPIC_API_KEY"] = ZHIPU_API_KEY
-        env["ANTHROPIC_AUTH_TOKEN"] = ZHIPU_API_KEY
+        env["ANTHROPIC_BASE_URL"] = cc_base_url
+        env["ANTHROPIC_API_KEY"] = cc_api_key
+        env["ANTHROPIC_AUTH_TOKEN"] = cc_api_key
         env["HOME"] = "/home/node"
 
         # Call Claude Code as 'node' user

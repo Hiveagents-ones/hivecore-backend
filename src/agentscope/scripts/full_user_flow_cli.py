@@ -30,7 +30,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-# Load .env file for environment variables (ZHIPU_API_KEY, etc.)
+# Load .env file for environment variables
 try:
     from dotenv import load_dotenv
     # Try to load from current directory, then from agentscope directory
@@ -45,14 +45,15 @@ try:
 except ImportError:
     pass  # dotenv not installed, rely on system environment variables
 
-# Re-export key symbols from submodules for backward compatibility
+# Re-export key symbols from submodules
 from ._llm_utils import (
-    load_zhipu_env,
-    load_siliconflow_env,
-    get_llm_provider,
     initialize_llm,
     call_llm_raw,
     call_llm_json,
+)
+from ._llm_config import (
+    get_agent_llm_config,
+    get_claude_code_config,
 )
 from ._mcp import (
     MCPServerConfig,

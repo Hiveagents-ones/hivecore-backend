@@ -158,62 +158,43 @@ class AAChatService:
         self._model = None
 
     def _get_llm(self):
-        """Lazy-load LLM client.
+        """Lazy-load LLM client from centralized config.
 
-        Supports multiple providers via LLM_PROVIDER env var:
-        - zhipu-anthropic: Zhipu AI with Anthropic-compatible API
-        - zhipu: Zhipu AI with OpenAI-compatible API
-        - siliconflow: SiliconFlow with OpenAI-compatible API
+        Configuration is read from AWS Secrets Manager (hivecore/agent-llm)
+        or environment variables (AGENT_LLM_PROVIDER, AGENT_LLM_API_KEY, etc.).
         """
         if self._client is not None:
             return self._client, self._provider
 
-        import os
-        provider = os.environ.get('LLM_PROVIDER', '').lower()
-
         try:
-            # Zhipu Anthropic mode
-            if provider == 'zhipu-anthropic':
-                zhipu_key = os.environ.get('ZHIPU_API_KEY')
-                zhipu_base = os.environ.get('ZHIPU_ANTHROPIC_BASE_URL', 'https://open.bigmodel.cn/api/anthropic')
-                zhipu_model = os.environ.get('ZHIPU_ANTHROPIC_MODEL', 'GLM-4.7')
+            from agentscope.scripts._llm_config import get_agent_llm_config
+            cfg = get_agent_llm_config()
+            provider = cfg["provider"]
+            api_key = cfg["api_key"]
+            base_url = cfg["base_url"]
+            model = cfg["model"]
 
-                if zhipu_key:
-                    from anthropic import Anthropic
-                    self._client = Anthropic(api_key=zhipu_key, base_url=zhipu_base)
-                    self._provider = 'zhipu-anthropic'
-                    self._model = zhipu_model
-                    logger.info(f"[LLM] Using Zhipu AI Anthropic-compatible API: {zhipu_model}")
-                    return self._client, self._provider
+            if not api_key:
+                logger.warning("[LLM] AGENT_LLM_API_KEY not configured, using mock mode")
+                return None, 'mock'
 
-            from openai import OpenAI
-
-            # Try Zhipu OpenAI mode
-            zhipu_key = os.environ.get('ZHIPU_API_KEY')
-            zhipu_base = os.environ.get('ZHIPU_BASE_URL', 'https://open.bigmodel.cn/api/paas/v4')
-            zhipu_model = os.environ.get('ZHIPU_MODEL', 'glm-4-plus')
-
-            if zhipu_key and provider != 'siliconflow':
-                self._client = OpenAI(api_key=zhipu_key, base_url=zhipu_base)
-                self._provider = 'zhipu'
-                self._model = zhipu_model
-                logger.info(f"[LLM] Using Zhipu AI OpenAI-compatible API: {zhipu_model}")
+            if provider in ("zhipu-anthropic", "anthropic"):
+                from anthropic import Anthropic
+                self._client = Anthropic(api_key=api_key, base_url=base_url)
+                self._provider = provider
+                self._model = model
+                logger.info(f"[LLM] Using Anthropic-compatible API: {model}")
                 return self._client, self._provider
-
-            # Try SiliconFlow
-            sf_key = os.environ.get('SILICONFLOW_API_KEY')
-            sf_base = os.environ.get('SILICONFLOW_BASE_URL', 'https://api.siliconflow.cn/v1')
-            sf_model = os.environ.get('SILICONFLOW_MODEL', 'Qwen/Qwen2.5-72B-Instruct')
-
-            if sf_key:
-                self._client = OpenAI(api_key=sf_key, base_url=sf_base)
-                self._provider = 'siliconflow'
-                self._model = sf_model
-                logger.info(f"[LLM] Using SiliconFlow: {sf_model}")
+            elif provider in ("siliconflow", "openai"):
+                from openai import OpenAI
+                self._client = OpenAI(api_key=api_key, base_url=base_url)
+                self._provider = provider
+                self._model = model
+                logger.info(f"[LLM] Using OpenAI-compatible API: {model}")
                 return self._client, self._provider
-
-            logger.warning("[LLM] No API key found, using mock mode")
-            return None, 'mock'
+            else:
+                logger.warning(f"[LLM] Unknown provider '{provider}', using mock mode")
+                return None, 'mock'
 
         except ImportError as e:
             logger.warning(f"[LLM] Required package not available ({e}), using mock mode")
