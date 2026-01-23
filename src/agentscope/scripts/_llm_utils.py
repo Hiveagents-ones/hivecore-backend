@@ -72,6 +72,40 @@ def extract_text_from_response(resp: Any) -> str:
     return str(resp)
 
 
+# Cached LLM instance for hot-swap support
+_cached_llm: Any = None
+_cached_llm_fingerprint: str = ""
+
+
+def get_llm() -> tuple[Any, str]:
+    """Get LLM instance, auto-refreshing when config changes.
+
+    Unlike `initialize_llm()`, this function caches the LLM instance
+    and only recreates it when the underlying config (provider, api_key,
+    base_url, model) changes. Safe to call before every LLM invocation.
+
+    Returns:
+        `tuple[Any, str]`:
+            (llm_instance, provider_name_used)
+    """
+    global _cached_llm, _cached_llm_fingerprint
+    from ._llm_config import get_agent_llm_config
+
+    cfg = get_agent_llm_config()
+    fingerprint = f"{cfg['provider']}|{cfg['api_key']}|{cfg['base_url']}|{cfg['model']}"
+
+    if _cached_llm is not None and fingerprint == _cached_llm_fingerprint:
+        provider = cfg["provider"] or "unknown"
+        return _cached_llm, provider
+
+    # Config changed (or first call) — rebuild LLM
+    llm, provider = initialize_llm()
+    _cached_llm = llm
+    _cached_llm_fingerprint = fingerprint
+    logger.info("[get_llm] LLM instance refreshed: provider=%s, model=%s", provider, cfg["model"])
+    return llm, provider
+
+
 def initialize_llm(
     provider: str | None = None,
     silicon_creds: dict[str, str | None] | None = None,
@@ -423,6 +457,7 @@ async def call_llm_json(
 
 
 __all__ = [
+    "get_llm",
     "initialize_llm",
     "call_llm_raw",
     "call_llm_json",

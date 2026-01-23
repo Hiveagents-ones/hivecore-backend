@@ -12,19 +12,23 @@ from __future__ import annotations
 import json
 import logging
 import os
-from functools import lru_cache
+import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 _AWS_REGION = "ap-northeast-1"
 
+# TTL cache: refresh secrets every 60 seconds
+_SECRET_TTL = 60
+_secret_cache: dict[str, tuple[dict[str, str], float]] = {}
 
-@lru_cache(maxsize=4)
+
 def _load_secret(secret_name: str) -> dict[str, str]:
-    """Load configuration from AWS Secrets Manager.
+    """Load configuration from AWS Secrets Manager with TTL cache.
 
-    Falls back to empty dict if AWS is unavailable (local development).
+    Caches the result for 60 seconds, then re-fetches from AWS.
+    This allows hot-switching providers without restarting services.
 
     Args:
         secret_name (`str`):
@@ -34,12 +38,21 @@ def _load_secret(secret_name: str) -> dict[str, str]:
         `dict[str, str]`:
             Parsed secret key-value pairs.
     """
+    now = time.time()
+    cached = _secret_cache.get(secret_name)
+    if cached is not None:
+        value, fetched_at = cached
+        if now - fetched_at < _SECRET_TTL:
+            return value
+
     try:
         import boto3
 
         client = boto3.client("secretsmanager", region_name=_AWS_REGION)
         response = client.get_secret_value(SecretId=secret_name)
-        return json.loads(response["SecretString"])
+        result = json.loads(response["SecretString"])
+        _secret_cache[secret_name] = (result, now)
+        return result
     except Exception as exc:
         logger.debug(
             "Could not load AWS secret '%s': %s. "
@@ -47,6 +60,9 @@ def _load_secret(secret_name: str) -> dict[str, str]:
             secret_name,
             exc,
         )
+        # On error, keep using cached value if available
+        if cached is not None:
+            return cached[0]
         return {}
 
 
