@@ -118,8 +118,9 @@ def initialize_llm(
     from ._observability import get_logger
     obs_logger = get_logger()
 
-    if provider in ("zhipu-anthropic", "anthropic"):
-        obs_logger.info(f"[LLM] Using Anthropic-compatible API: {model}")
+    if provider in ("zhipu-anthropic",):
+        # Zhipu uses Bearer token auth instead of standard x-api-key
+        obs_logger.info(f"[LLM] Using Zhipu Anthropic-compatible API: {model}")
 
         from agentscope.model import AnthropicChatModel
 
@@ -135,6 +136,22 @@ def initialize_llm(
                         "Authorization": f"Bearer {api_key}",
                     },
                 },
+            ),
+            provider,
+        )
+    elif provider in ("minimax", "anthropic"):
+        # Standard Anthropic-compatible API (x-api-key auth)
+        obs_logger.info(f"[LLM] Using Anthropic-compatible API: {model}")
+
+        from agentscope.model import AnthropicChatModel
+
+        return (
+            AnthropicChatModel(
+                model_name=model,
+                api_key=api_key,
+                max_tokens=8192,
+                stream=False,
+                client_args={"base_url": base_url},
             ),
             provider,
         )

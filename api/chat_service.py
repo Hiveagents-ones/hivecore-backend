@@ -178,7 +178,7 @@ class AAChatService:
                 logger.warning("[LLM] AGENT_LLM_API_KEY not configured, using mock mode")
                 return None, 'mock'
 
-            if provider in ("zhipu-anthropic", "anthropic"):
+            if provider in ("zhipu-anthropic", "minimax", "anthropic"):
                 from anthropic import Anthropic
                 self._client = Anthropic(api_key=api_key, base_url=base_url)
                 self._provider = provider
