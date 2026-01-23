@@ -16,6 +16,7 @@ from rest_framework_simplejwt.views import (
 from execution.views import (
     ProjectExecuteView,
     SuggestAgentsView,
+    SuggestAgentsStreamView,
     GenerateAvatarsView,
     RankAgentsView,
     CreateMetasoAgentView,
@@ -69,6 +70,7 @@ urlpatterns = [
     path('api/v1/agents/generate-avatars/', GenerateAvatarsView.as_view(), name='agents-generate-avatars'),
     path('api/v1/projects/<int:project_id>/execute/', ProjectExecuteView.as_view(), name='project-execute'),
     path('api/v1/projects/<int:project_id>/suggest-agents/', SuggestAgentsView.as_view(), name='project-suggest-agents'),
+    path('api/v1/projects/<int:project_id>/suggest-agents-stream/', SuggestAgentsStreamView.as_view(), name='project-suggest-agents-stream'),
     path('api/v1/projects/<int:project_id>/rank-agents/', RankAgentsView.as_view(), name='project-rank-agents'),
     path('api/v1/agents/create-metaso/', CreateMetasoAgentView.as_view(), name='agents-create-metaso'),
     path('api/v1/agents/batch-create-metaso/', BatchCreateMetasoAgentView.as_view(), name='agents-batch-create-metaso'),

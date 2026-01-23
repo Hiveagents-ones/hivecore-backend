@@ -690,6 +690,48 @@ class SuggestAgentsView(APIView):
         return Response(response_serializer.validated_data, status=status.HTTP_200_OK)
 
 
+class SuggestAgentsStreamView(APIView):
+    """Stream agent suggestions for project requirements using SSE.
+
+    POST /api/v1/projects/{id}/suggest-agents-stream/
+    """
+
+    permission_classes = [IsAuthenticatedOrAPIKey]
+
+    def post(self, request, project_id):
+        from api.models import Project
+        from django.http import StreamingHttpResponse
+        from .serializers import SuggestAgentsRequestSerializer
+        from .suggest_agents_stream import suggest_agents_stream
+
+        # Get project
+        project = get_object_or_404(Project, pk=project_id)
+        tenant = getattr(request, 'tenant', None)
+
+        # Verify tenant access
+        if tenant and project.tenant and project.tenant != tenant:
+            return Response(
+                {'error': 'Access denied'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        # Validate input
+        serializer = SuggestAgentsRequestSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        requirements = serializer.validated_data['requirements']
+
+        # Return streaming response
+        response = StreamingHttpResponse(
+            suggest_agents_stream(requirements),
+            content_type='text/event-stream',
+        )
+        response['Cache-Control'] = 'no-cache'
+        response['X-Accel-Buffering'] = 'no'
+        return response
+
+
 class GenerateAvatarsView(APIView):
     """Generate avatars for agents using Nano Banana 2 (Gemini).
 
