@@ -395,7 +395,7 @@ class AAChatService:
         for attempt in range(max_retries + 1):
             try:
                 # Call LLM - different APIs for different providers
-                if provider == 'zhipu-anthropic':
+                if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
                     # Anthropic API
                     system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                     api_messages = [m for m in messages if m['role'] != 'system']
@@ -504,7 +504,7 @@ class AAChatService:
 
         try:
             # Stream response - different APIs for different providers
-            if provider == 'zhipu-anthropic':
+            if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
                 # Anthropic API: system message is separate
                 system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                 api_messages = [m for m in messages if m['role'] != 'system']
@@ -610,7 +610,7 @@ class AAChatService:
             for event in stream:
                 # Extract token based on provider
                 token = None
-                if provider == 'zhipu-anthropic':
+                if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
                     # Anthropic stream format
                     if hasattr(event, 'type'):
                         if event.type == 'content_block_delta' and hasattr(event.delta, 'text'):
