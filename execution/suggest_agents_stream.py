@@ -50,7 +50,7 @@ def suggest_agents_stream(
     Yields:
         SSE-formatted event strings.
     """
-    from agentscope.scripts._llm_utils import initialize_llm
+    from agentscope.scripts._llm_config import get_agent_llm_config
 
     if not requirements:
         yield _format_sse_event("error", {"error": "Requirements list cannot be empty", "phase": "init"})
@@ -62,8 +62,31 @@ def suggest_agents_stream(
         "message": "AI is analyzing requirements and planning team structure...",
     })
 
+    # Initialize sync LLM client directly (like chat_service.py)
     try:
-        llm, provider = initialize_llm("auto")
+        cfg = get_agent_llm_config()
+        provider = cfg["provider"]
+        api_key = cfg["api_key"]
+        base_url = cfg["base_url"]
+        model = cfg["model"]
+
+        if not api_key or not provider:
+            raise ValueError("AGENT_LLM_PROVIDER or AGENT_LLM_API_KEY not configured")
+
+        if provider in ("zhipu-anthropic", "minimax", "anthropic"):
+            from anthropic import Anthropic
+            extra_kwargs = {}
+            if provider == "zhipu-anthropic":
+                # Zhipu uses Bearer token auth instead of standard x-api-key
+                extra_kwargs["default_headers"] = {"Authorization": f"Bearer {api_key}"}
+            client = Anthropic(api_key=api_key, base_url=base_url, **extra_kwargs)
+        elif provider in ("siliconflow", "openai"):
+            from openai import OpenAI
+            client = OpenAI(api_key=api_key, base_url=base_url)
+        else:
+            raise ValueError(f"Unknown provider: {provider}")
+
+        logger.info("[suggest_agents_stream] Using provider=%s, model=%s", provider, model)
     except Exception as e:
         logger.error("Failed to initialize LLM: %s", e)
         yield _format_sse_event("error", {"error": f"LLM initialization failed: {str(e)}", "phase": "init"})
@@ -75,11 +98,11 @@ def suggest_agents_stream(
 
     try:
         # Create streaming LLM call
-        if provider == 'zhipu-anthropic':
+        if provider in ("zhipu-anthropic", "minimax", "anthropic"):
             system_message = ""
             api_messages = messages
-            stream = llm._client.messages.create(
-                model=llm._model if hasattr(llm, '_model') else "claude-sonnet-4-20250514",
+            stream = client.messages.create(
+                model=model,
                 system=system_message,
                 messages=api_messages,
                 max_tokens=4000,
@@ -87,8 +110,8 @@ def suggest_agents_stream(
             )
         else:
             # OpenAI-compatible API
-            stream = llm._client.chat.completions.create(
-                model=llm._model if hasattr(llm, '_model') else "auto",
+            stream = client.chat.completions.create(
+                model=model,
                 messages=messages,
                 temperature=0.7,
                 max_tokens=4000,
@@ -199,7 +222,7 @@ def suggest_agents_stream(
     try:
         for event in stream:
             token = None
-            if provider == 'zhipu-anthropic':
+            if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
                 if hasattr(event, 'type'):
                     if event.type == 'content_block_delta' and hasattr(event.delta, 'text'):
                         token = event.delta.text
