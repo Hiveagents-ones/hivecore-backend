@@ -99,26 +99,133 @@ def _compute_library_agent_score(
     skills: list[str],
     domains: list[str],
 ) -> float:
-    """Compute score for a library agent based on role/skills/domains match."""
+    """Compute score for a library agent based on role/skills/domains match.
+
+    Scoring uses three dimensions:
+    1. Role match (30%): Compare requested role with agent.duty
+    2. Skills match (40%): Compare requested skills with agent.skills (structured)
+       and fallback to agent.detail (text)
+    3. Domains match (30%): Compare requested domains with agent.domains (structured)
+       and fallback to agent.detail (text)
+
+    Args:
+        agent: Agent model instance with duty, detail, skills, domains fields.
+        role (`str`): The requested role name.
+        skills (`list[str]`): The requested skill keywords.
+        domains (`list[str]`): The requested domain keywords.
+
+    Returns:
+        `float`: Score between 0.0 and 1.0.
+    """
     score = 0.0
     agent_duty = (agent.duty or "").lower()
     role_lower = role.lower()
 
-    if role_lower in agent_duty or agent_duty in role_lower:
-        score += 0.3
-    elif any(word in agent_duty for word in role_lower.split()):
-        score += 0.15
+    # --- 1. Role matching (30% weight) ---
+    if role_lower and agent_duty:
+        if role_lower == agent_duty:
+            # Exact match
+            score += 0.3
+        elif role_lower in agent_duty or agent_duty in role_lower:
+            # Substring containment (e.g., "前端开发" in "Web前端开发")
+            score += 0.25
+        else:
+            # Character-level overlap for Chinese text
+            # (split() doesn't work for Chinese, so use character n-gram overlap)
+            overlap = _text_overlap_ratio(role_lower, agent_duty)
+            if overlap >= 0.5:
+                score += 0.2
+            elif overlap >= 0.3:
+                score += 0.1
 
-    agent_detail = (agent.detail or "").lower()
+    # --- 2. Skills matching (40% weight) ---
     if skills:
-        matched_skills = sum(1 for s in skills if s.lower() in agent_detail)
-        score += 0.4 * (matched_skills / len(skills))
+        # Primary: match against agent.skills (structured JSON field)
+        agent_skills = [s.lower() for s in (agent.skills or [])]
+        # Secondary: match against agent.detail (text fallback)
+        agent_detail = (agent.detail or "").lower()
 
+        matched_count = 0
+        for s in skills:
+            s_lower = s.lower()
+            if any(_skill_match(s_lower, as_) for as_ in agent_skills):
+                matched_count += 1
+            elif s_lower in agent_detail:
+                matched_count += 0.5  # Half credit for text-only match
+
+        score += 0.4 * (matched_count / len(skills))
+
+    # --- 3. Domains matching (30% weight) ---
     if domains:
-        matched_domains = sum(1 for d in domains if d.lower() in agent_detail)
-        score += 0.3 * (matched_domains / len(domains))
+        # Primary: match against agent.domains (structured JSON field)
+        agent_domains = [d.lower() for d in (agent.domains or [])]
+        # Secondary: match against agent.detail (text fallback)
+        agent_detail = (agent.detail or "").lower()
+
+        matched_count = 0
+        for d in domains:
+            d_lower = d.lower()
+            if any(_skill_match(d_lower, ad) for ad in agent_domains):
+                matched_count += 1
+            elif d_lower in agent_detail:
+                matched_count += 0.5
+
+        score += 0.3 * (matched_count / len(domains))
 
     return min(1.0, score)
+
+
+def _skill_match(query: str, target: str) -> bool:
+    """Check if two skill/domain strings match.
+
+    Handles cases like:
+    - Exact: "react" == "react"
+    - Containment: "前端开发" in "Web前端开发"
+    - English case-insensitive + partial: "typescript" vs "ts"
+
+    Args:
+        query (`str`): The requested skill (lowercase).
+        target (`str`): The agent's skill (lowercase).
+
+    Returns:
+        `bool`: True if they match.
+    """
+    if query == target:
+        return True
+    if query in target or target in query:
+        return True
+    # Handle underscore/hyphen/space normalization
+    q_normalized = query.replace("_", " ").replace("-", " ")
+    t_normalized = target.replace("_", " ").replace("-", " ")
+    if q_normalized == t_normalized:
+        return True
+    if q_normalized in t_normalized or t_normalized in q_normalized:
+        return True
+    return False
+
+
+def _text_overlap_ratio(text_a: str, text_b: str) -> float:
+    """Compute character-level overlap ratio between two strings.
+
+    Useful for Chinese text where word splitting is unreliable.
+
+    Args:
+        text_a (`str`): First string.
+        text_b (`str`): Second string.
+
+    Returns:
+        `float`: Overlap ratio between 0.0 and 1.0.
+    """
+    if not text_a or not text_b:
+        return 0.0
+    set_a = set(text_a)
+    set_b = set(text_b)
+    intersection = set_a & set_b
+    # Use the smaller set as denominator to be more lenient
+    min_len = min(len(set_a), len(set_b))
+    if min_len == 0:
+        return 0.0
+    return len(intersection) / min_len
 
 
 def _format_requirements_for_prompt(requirements: list[dict[str, Any]]) -> str:
