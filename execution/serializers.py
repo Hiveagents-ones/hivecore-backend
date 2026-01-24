@@ -441,6 +441,23 @@ class MetasoAgentSerializer(serializers.Serializer):
         help_text='Agent system prompt',
     )
     estimated_score = serializers.FloatField(help_text='Estimated score for this agent')
+    assigned_requirements = serializers.ListField(
+        child=serializers.CharField(),
+        required=False,
+        default=list,
+        help_text='List of requirement IDs assigned to this agent role',
+    )
+    priority = serializers.CharField(
+        required=False,
+        default='medium',
+        help_text='Priority level: high/medium/low',
+    )
+    search_query = serializers.CharField(
+        required=False,
+        default='',
+        allow_blank=True,
+        help_text='Search query for building knowledge base',
+    )
 
 
 class LibraryAgentSerializer(serializers.Serializer):
