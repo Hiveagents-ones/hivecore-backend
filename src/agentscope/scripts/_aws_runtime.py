@@ -430,11 +430,15 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
                                     self.container_ip = detail.get("value")
                                     break
                     logger.info(f"[AWSRuntime] Task running, IP: {self.container_ip}")
-                    # Wait additional time for execute command agent to be ready
-                    # The execute command agent needs extra time after task is RUNNING
-                    logger.info("[AWSRuntime] Waiting for execute command agent to be ready...")
-                    await asyncio.sleep(10)
-                    return True
+
+                    # Wait for Execute Command Agent to be ready
+                    # SSM Agent needs time to start and register after container is RUNNING
+                    logger.info("[AWSRuntime] Waiting for Execute Command Agent to be ready...")
+                    if await self._wait_for_execute_command_ready():
+                        return True
+                    else:
+                        logger.error("[AWSRuntime] Execute Command Agent not ready")
+                        return False
 
                 elif status in ("STOPPED", "DEPROVISIONING"):
                     logger.error(f"[AWSRuntime] Task stopped unexpectedly")
@@ -443,6 +447,55 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
             await asyncio.sleep(2)
 
         logger.error(f"[AWSRuntime] Timeout waiting for task to start")
+        return False
+
+    async def _wait_for_execute_command_ready(
+        self, max_wait: int = 60, retry_interval: int = 5
+    ) -> bool:
+        """Wait for Execute Command Agent (SSM Agent) to be ready.
+
+        The SSM Agent inside the container needs time to start and register
+        with Systems Manager after the ECS task enters RUNNING state.
+        This method probes the agent by executing a simple command.
+
+        Args:
+            max_wait: Maximum wait time in seconds.
+            retry_interval: Interval between retry attempts in seconds.
+
+        Returns:
+            `bool`: True if Execute Command is ready.
+        """
+        import asyncio
+
+        start_time = time.time()
+        attempt = 0
+
+        while time.time() - start_time < max_wait:
+            attempt += 1
+            logger.info(
+                f"[AWSRuntime] Probing Execute Command readiness (attempt {attempt})..."
+            )
+
+            # Try a simple command to verify Execute Command is working
+            result = self.execute_command("echo ready", timeout=10)
+
+            if result.get("success") and "ready" in result.get("output", ""):
+                logger.info(
+                    f"[AWSRuntime] Execute Command ready after {attempt} attempts "
+                    f"({time.time() - start_time:.1f}s)"
+                )
+                return True
+
+            # Log the failure reason for debugging
+            error = result.get("error", "unknown")
+            logger.debug(f"[AWSRuntime] Probe failed: {error}")
+
+            await asyncio.sleep(retry_interval)
+
+        logger.error(
+            f"[AWSRuntime] Execute Command not ready after {max_wait}s "
+            f"({attempt} attempts)"
+        )
         return False
 
     async def stop(self) -> None:
