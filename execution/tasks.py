@@ -1689,6 +1689,32 @@ def agent_reasoning_task(
             if checkpoint:
                 checkpoint.mark_completed()
 
+            # Commit and merge agent changes to main (for worktree mode)
+            parallel_enabled = ecs_context.get('parallel_execution', False)
+            if parallel_enabled:
+                try:
+                    # Step 1: Commit agent's changes
+                    commit_success = async_to_sync(workspace.commit_agent_changes)(
+                        agent_id,
+                        f"Agent {agent_id} completed task"
+                    )
+                    if commit_success:
+                        logger.info(f"[agent_reasoning_task] Committed changes for {agent_id}")
+                    else:
+                        logger.warning(f"[agent_reasoning_task] No changes to commit for {agent_id}")
+
+                    # Step 2: Merge agent branch to main
+                    merge_result = async_to_sync(workspace.merge_agent_to_main)(agent_id)
+                    if merge_result.success:
+                        logger.info(f"[agent_reasoning_task] Merged {agent_id} to main")
+                    else:
+                        logger.warning(
+                            f"[agent_reasoning_task] Merge failed for {agent_id}: "
+                            f"{merge_result.message}, conflicts: {merge_result.conflicts}"
+                        )
+                except Exception as merge_err:
+                    logger.warning(f"[agent_reasoning_task] Commit/merge failed for {agent_id}: {merge_err}")
+
             # Sync filetree after agent completion
             try:
                 sync_filetree_incremental(
