@@ -1690,7 +1690,7 @@ def agent_reasoning_task(
                 checkpoint.mark_completed()
 
             # Commit and merge agent changes to main (for worktree mode)
-            parallel_enabled = ecs_context.get('parallel_execution', False)
+            parallel_enabled = execution_round.ecs_context.get('parallel_execution', False)
             if parallel_enabled:
                 try:
                     # Step 1: Commit agent's changes
