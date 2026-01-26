@@ -1053,15 +1053,16 @@ def execute_tool_task_async(
     agent_id = checkpoint.agent_id
 
     # 构建 worktree_dir（如果启用了并行执行）
+    # STRICT MODE: 并行执行必须成功创建 worktree，否则报错
     parallel_enabled = ecs_context.get('parallel_execution', False)
     if parallel_enabled and agent_id:
         worktree_dir = f"/workspace/working/{agent_id}"
         logger.info(
-            f"[execute_tool_task_async] Parallel mode enabled, "
-            f"using worktree: {worktree_dir}"
+            f"[execute_tool_task_async] Parallel mode enabled (STRICT), "
+            f"creating worktree: {worktree_dir}"
         )
 
-        # 创建 agent worktree（如果尚未创建）
+        # 创建 agent worktree（必须成功）
         try:
             from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
             from asgiref.sync import async_to_sync
@@ -1076,19 +1077,30 @@ def execute_tool_task_async(
             )
             # Attach to existing container
             attach_success = async_to_sync(workspace.attach)(ecs_context.get('task_arn'))
-            if attach_success:
-                # Create worktree for this agent
-                worktree_success = async_to_sync(workspace.create_agent_worktree)(agent_id)
-                if worktree_success:
-                    logger.info(f"[execute_tool_task_async] Created worktree for {agent_id}")
-                else:
-                    logger.warning(f"[execute_tool_task_async] Failed to create worktree for {agent_id}")
-            else:
-                logger.warning(f"[execute_tool_task_async] Failed to attach to container for worktree")
+            if not attach_success:
+                error_msg = f"Failed to attach to ECS container for worktree creation (agent: {agent_id})"
+                logger.error(f"[execute_tool_task_async] {error_msg}")
+                return {'status': 'error', 'error': error_msg}
+
+            # Create worktree for this agent (REQUIRED)
+            worktree_success = async_to_sync(workspace.create_agent_worktree)(agent_id)
+            if not worktree_success:
+                error_msg = (
+                    f"Failed to create worktree for agent {agent_id}. "
+                    f"Multi-agent isolation requires successful worktree creation."
+                )
+                logger.error(f"[execute_tool_task_async] {error_msg}")
+                return {'status': 'error', 'error': error_msg}
+
+            logger.info(f"[execute_tool_task_async] Successfully created worktree for {agent_id}")
+
         except Exception as e:
-            logger.warning(f"[execute_tool_task_async] Worktree creation error: {e}")
+            error_msg = f"Worktree creation failed with exception for agent {agent_id}: {e}"
+            logger.error(f"[execute_tool_task_async] {error_msg}")
+            return {'status': 'error', 'error': error_msg}
     else:
-        worktree_dir = None  # 使用默认 /workspace
+        worktree_dir = None  # 使用默认 /workspace（单 agent 模式）
+        logger.info(f"[execute_tool_task_async] Single agent mode, using default /workspace")
 
     # 生成唯一任务 ID
     task_id = str(uuid.uuid4())

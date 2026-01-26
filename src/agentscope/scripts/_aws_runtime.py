@@ -342,25 +342,55 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
             self._started = True
 
             # Initialize delivery/working directories for PR mode (GitWorktreeMixin)
-            try:
-                await self.exec(f"mkdir -p {self.delivery_dir} {self.working_dir}")
-                await self.exec(f"chown -R node:node {self.delivery_dir} {self.working_dir}")
-                logger.info(
-                    f"[AWSRuntime] Created PR mode directories: "
-                    f"{self.delivery_dir}, {self.working_dir}"
-                )
+            # STRICT MODE: Directory creation is required for multi-agent isolation
+            logger.info("[AWSRuntime] Creating PR mode directories (strict mode)...")
 
-                # Initialize git repo for multi-agent collaboration
-                git_init_success = await self.init_git_repo()
-                if git_init_success:
-                    logger.info("[AWSRuntime] Git repo initialized for multi-agent collaboration")
-                else:
-                    logger.warning(
-                        "[AWSRuntime] Git init failed, multi-agent collaboration will use fallback mode"
-                    )
-            except Exception as git_err:
-                logger.warning(f"[AWSRuntime] PR mode setup failed: {git_err}")
-                # Non-fatal: continue without PR mode
+            # Step 1: Create directories
+            mkdir_result = await self.exec(
+                f"mkdir -p {self.delivery_dir} {self.working_dir}"
+            )
+            if not mkdir_result.get("success"):
+                logger.error(
+                    f"[AWSRuntime] Failed to create directories: {mkdir_result.get('error')}"
+                )
+                return False
+
+            # Step 2: Set ownership
+            chown_result = await self.exec(
+                f"chown -R node:node {self.delivery_dir} {self.working_dir}"
+            )
+            if not chown_result.get("success"):
+                logger.error(
+                    f"[AWSRuntime] Failed to set directory ownership: {chown_result.get('error')}"
+                )
+                return False
+
+            # Step 3: Verify directories actually exist
+            verify_result = await self.exec(
+                f"test -d {self.delivery_dir} && test -d {self.working_dir} && echo 'dirs_exist'"
+            )
+            if not verify_result.get("success") or "dirs_exist" not in verify_result.get("output", ""):
+                logger.error(
+                    f"[AWSRuntime] Directory verification failed: "
+                    f"delivery_dir={self.delivery_dir}, working_dir={self.working_dir}"
+                )
+                return False
+
+            logger.info(
+                f"[AWSRuntime] Created and verified PR mode directories: "
+                f"{self.delivery_dir}, {self.working_dir}"
+            )
+
+            # Step 4: Initialize git repo for multi-agent collaboration (REQUIRED)
+            git_init_success = await self.init_git_repo()
+            if not git_init_success:
+                logger.error(
+                    "[AWSRuntime] Git repo initialization failed - "
+                    "multi-agent worktree isolation will not work"
+                )
+                return False
+
+            logger.info("[AWSRuntime] Git repo initialized for multi-agent collaboration")
 
             return True
 
