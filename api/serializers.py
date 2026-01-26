@@ -257,6 +257,8 @@ class ProjectListSerializer(serializers.ModelSerializer):
             "member_count",
             "progress",
             "total_cost",
+            "latest_execution_round_id",
+            "execution_snapshot",
             "created_at",
         ]
 
