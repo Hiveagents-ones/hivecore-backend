@@ -382,13 +382,19 @@ def _parse_roles_from_response(response_text: str) -> list[dict[str, Any]]:
 
 
 def _compute_parent_requirement_indices(
-    assigned_requirements: list[str],
+    assigned_requirements: list[str | int],
     requirements: list[dict[str, Any]],
 ) -> list[int]:
     """Compute parent requirement node indices for a role.
 
+    Supports multiple formats for assigned_requirements:
+    - Integer indices (1-based, as returned by LLM): [1, 2, 3]
+    - String indices: ["1", "2", "3"]
+    - ID strings: ["req-123", "req-456"]
+    - Content text: ["需求内容"]
+
     Args:
-        assigned_requirements: LLM-returned assigned requirements (ID or content text).
+        assigned_requirements: LLM-returned assigned requirements.
         requirements: Original requirement list.
 
     Returns:
@@ -398,25 +404,49 @@ def _compute_parent_requirement_indices(
         # No assignment info, return all requirement indices
         return list(range(len(requirements)))
 
+    total_reqs = len(requirements)
     indices = []
-    for req_id_or_content in assigned_requirements:
-        for idx, req in enumerate(requirements):
-            # ID match
-            if str(req.get("id", "")) == str(req_id_or_content):
-                indices.append(idx)
-                break
-            # Exact text match
-            content = req.get("content", "")
-            if content == req_id_or_content:
-                indices.append(idx)
-                break
-            # Contains match
-            if req_id_or_content in content or content in req_id_or_content:
-                indices.append(idx)
-                break
-        else:
-            # No match found, skip this requirement
-            continue
+
+    for item in assigned_requirements:
+        matched_idx = None
+
+        # Try 1: Direct integer (1-based index from LLM)
+        if isinstance(item, int):
+            # Convert 1-based to 0-based
+            zero_based = item - 1
+            if 0 <= zero_based < total_reqs:
+                matched_idx = zero_based
+
+        # Try 2: String that looks like a number (1-based)
+        elif isinstance(item, str):
+            item_str = item.strip()
+
+            # Check if it's a pure number string
+            if item_str.isdigit():
+                one_based = int(item_str)
+                zero_based = one_based - 1
+                if 0 <= zero_based < total_reqs:
+                    matched_idx = zero_based
+
+            # Try ID match or content match
+            if matched_idx is None:
+                for idx, req in enumerate(requirements):
+                    # ID match
+                    if str(req.get("id", "")) == item_str:
+                        matched_idx = idx
+                        break
+                    # Exact content match
+                    content = req.get("content", "")
+                    if content == item_str:
+                        matched_idx = idx
+                        break
+                    # Contains match (only if item is long enough to be meaningful)
+                    if len(item_str) >= 4 and (item_str in content or content in item_str):
+                        matched_idx = idx
+                        break
+
+        if matched_idx is not None:
+            indices.append(matched_idx)
 
     # Deduplicate and sort; fallback to all indices if no matches
     return sorted(set(indices)) if indices else list(range(len(requirements)))

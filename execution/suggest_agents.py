@@ -39,7 +39,7 @@ TEAM_PLANNING_PROMPT = """你是一个专业的项目团队规划专家。请分
       "description": "该角色在本项目中的具体职责",
       "skills": ["技能1", "技能2"],
       "domains": ["领域1", "领域2"],
-      "assigned_requirements": ["需求ID1", "需求ID2"],
+      "assigned_requirements": [1, 2],
       "priority": "high/medium/low",
       "search_query": "用于构建该角色知识库的搜索查询（如：Vue3 TypeScript 商城前端开发最佳实践）"
     }}
@@ -53,6 +53,7 @@ TEAM_PLANNING_PROMPT = """你是一个专业的项目团队规划专家。请分
 - 相关的需求应该分配给同一个角色
 - 考虑角色之间的协作关系
 - search_query 应该包含角色的技术栈和具体职责，用于搜索相关技术文档
+- **assigned_requirements 必须使用需求的序号（整数），如 [1, 2] 表示负责第1和第2条需求**
 - 只输出 JSON，不要有其他内容
 """
 
@@ -229,14 +230,17 @@ def _text_overlap_ratio(text_a: str, text_b: str) -> float:
 
 
 def _format_requirements_for_prompt(requirements: list[dict[str, Any]]) -> str:
-    """Format requirements list into readable text for LLM prompt."""
+    """Format requirements list into readable text for LLM prompt.
+
+    Uses simple 1-based indices for easy reference in assigned_requirements.
+    """
     lines = []
     for i, req in enumerate(requirements, 1):
-        req_id = req.get("id", f"req-{i}")
         content = req.get("content", "")
         skills = req.get("skills", [])
 
-        line = f"{i}. [{req_id}] {content}"
+        # Use simple index format: "1. content" for easier LLM reference
+        line = f"{i}. {content}"
         if skills:
             line += f" (技能要求: {', '.join(skills)})"
         lines.append(line)
