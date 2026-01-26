@@ -410,6 +410,27 @@ SPECTACULAR_SETTINGS = {
     'VERSION': '1.0.0',
     'SERVE_INCLUDE_SCHEMA': False,
     'COMPONENT_SPLIT_REQUEST': True,
+    # Security schemes for Swagger UI
+    'SECURITY': [
+        {'jwtAuth': []},
+        {'apiKeyAuth': []},
+    ],
+    'APPEND_COMPONENTS': {
+        'securitySchemes': {
+            'jwtAuth': {
+                'type': 'http',
+                'scheme': 'bearer',
+                'bearerFormat': 'JWT',
+                'description': 'JWT Bearer token. Format: Bearer <token>',
+            },
+            'apiKeyAuth': {
+                'type': 'apiKey',
+                'in': 'header',
+                'name': 'X-API-Key',
+                'description': 'API Key for agentscope integration. Format: hc_xxx',
+            },
+        },
+    },
 }
 
 # OAuth Configuration
