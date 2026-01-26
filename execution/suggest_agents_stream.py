@@ -49,6 +49,11 @@ def suggest_agents_stream(
 
     Yields:
         SSE-formatted event strings.
+
+    Note:
+        Each agent_matched event includes `parentRequirementIndices` which contains
+        the indices of parent requirement nodes (0-based). This allows the frontend
+        to directly construct edges without text matching.
     """
     from agentscope.scripts._llm_config import get_agent_llm_config
 
@@ -330,6 +335,12 @@ def suggest_agents_stream(
             else (library_agent["agent_id"] if library_agent else metaso_agent_id)
         )
 
+        # Compute parent requirement indices
+        parent_indices = _compute_parent_requirement_indices(
+            assigned_requirements,
+            requirements,
+        )
+
         suggestion = {
             "role": role_name,
             "metaso_agent": metaso_agent,
@@ -346,6 +357,7 @@ def suggest_agents_stream(
             "libraryAgent": library_agent,
             "defaultIsMetaso": default_is_metaso,
             "defaultAgentId": default_agent_id,
+            "parentRequirementIndices": parent_indices,
         })
 
     # --- Done ---
@@ -367,6 +379,47 @@ def _parse_roles_from_response(response_text: str) -> list[dict[str, Any]]:
     if parsed:
         return parsed.get("roles", [])
     return []
+
+
+def _compute_parent_requirement_indices(
+    assigned_requirements: list[str],
+    requirements: list[dict[str, Any]],
+) -> list[int]:
+    """Compute parent requirement node indices for a role.
+
+    Args:
+        assigned_requirements: LLM-returned assigned requirements (ID or content text).
+        requirements: Original requirement list.
+
+    Returns:
+        List of requirement indices (0-based).
+    """
+    if not assigned_requirements:
+        # No assignment info, return all requirement indices
+        return list(range(len(requirements)))
+
+    indices = []
+    for req_id_or_content in assigned_requirements:
+        for idx, req in enumerate(requirements):
+            # ID match
+            if str(req.get("id", "")) == str(req_id_or_content):
+                indices.append(idx)
+                break
+            # Exact text match
+            content = req.get("content", "")
+            if content == req_id_or_content:
+                indices.append(idx)
+                break
+            # Contains match
+            if req_id_or_content in content or content in req_id_or_content:
+                indices.append(idx)
+                break
+        else:
+            # No match found, skip this requirement
+            continue
+
+    # Deduplicate and sort; fallback to all indices if no matches
+    return sorted(set(indices)) if indices else list(range(len(requirements)))
 
 
 def _parse_full_response(response_text: str) -> dict[str, Any] | None:
