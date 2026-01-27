@@ -128,23 +128,40 @@ class AAChatService:
 - 如有不清楚的地方，提出 1-2 个关键问题
 - 帮助用户澄清和完善需求
 
-## 需求提取规则
+## 需求管理规则【重要】
 
+### 处理已有需求
+当对话中已存在需求列表时：
+1. **保留已有需求**：除非用户明确要求删除或修改
+2. **追加新需求**：用户提到的新功能要追加到列表中
+3. **更新已有需求**：如果用户补充了某个需求的细节，更新对应需求的交付标准
+4. **整合历史对话**：如果用户之前提到过但没有被记录的需求，也要补充进来
+
+### 需求提取规则
 1. **用户说什么就记录什么**：即使是模糊的需求也要记录
 2. **拆解复杂需求**：如"健身房系统"应拆解为多个具体需求
 3. **每个功能一条需求**：不要把所有功能合并成一条
 4. **交付标准要具体可验证**：如"支持用户注册"而非"用户功能"
+5. **回顾历史对话**：检查之前对话中是否有遗漏的需求
 
 ## 示例
 
+### 示例1：首次对话
 用户说："创建一个健身房会员系统，包含会员管理、课程预约"
 
-你应该：
-1. 先用文字回复确认理解并提问
-2. 然后调用 save_requirements 工具保存：
-   - 需求1: 创建健身房会员系统后端（交付标准：Django框架、RESTful API）
-   - 需求2: 实现会员管理功能（交付标准：注册登录、信息管理）
-   - 需求3: 实现课程预约功能（交付标准：课程列表、预约取消）"""
+调用 save_requirements 保存：
+- 需求1: 创建健身房会员系统后端（交付标准：Django框架、RESTful API）
+- 需求2: 实现会员管理功能（交付标准：注册登录、信息管理）
+- 需求3: 实现课程预约功能（交付标准：课程列表、预约取消）
+
+### 示例2：连续对话（已有需求）
+已有需求：[会员管理功能, 课程预约功能]
+用户说："再加一个支付功能，会员管理还要支持等级"
+
+调用 save_requirements 保存（包含更新后的完整列表）：
+- 需求1: 实现会员管理功能（交付标准：注册登录、信息管理、**会员等级管理**）← 更新
+- 需求2: 实现课程预约功能（交付标准：课程列表、预约取消）← 保留
+- 需求3: 实现支付功能（交付标准：在线支付、支付记录查询）← 新增"""
 
     def __init__(self):
         """Initialize the chat service."""
@@ -204,6 +221,7 @@ class AAChatService:
         user_message: str,
         attachments: list[FileAttachment] | None = None,
         aa_memory_context: list[dict[str, str]] | None = None,
+        existing_requirements: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, str]]:
         """Build messages list for LLM call.
 
@@ -212,19 +230,37 @@ class AAChatService:
             user_message: The new user message
             attachments: Optional file attachments for the current message
             aa_memory_context: Optional AA memory from previous conversations
+            existing_requirements: Current requirements in this conversation
         """
         # Build system prompt with AA memory context
         system_content = self.SYSTEM_PROMPT
 
+        # Add AA memory context (previous conversation history)
         if aa_memory_context:
-            # Add memory context to system prompt
             memory_summary = "\n\n## 用户历史对话记忆\n\n"
             memory_summary += "以下是用户在之前对话中讨论过的内容，请参考这些信息来提供更好的服务：\n\n"
             for msg in aa_memory_context[-20:]:  # Limit to last 20 messages
                 role_label = "用户" if msg['role'] == 'user' else "助手"
                 content = msg['content'][:500] + "..." if len(msg['content']) > 500 else msg['content']
                 memory_summary += f"**{role_label}**: {content}\n\n"
-            system_content = self.SYSTEM_PROMPT + memory_summary
+            system_content += memory_summary
+
+        # Add existing requirements context
+        if existing_requirements:
+            req_context = "\n\n## 当前对话已有的需求列表\n\n"
+            req_context += "以下是本次对话中已经提取的需求，请在此基础上进行更新（保留、修改或新增）：\n\n"
+            for i, req in enumerate(existing_requirements, 1):
+                req_content = req.get('content', '')
+                req_type = req.get('type', 'requirement')
+                delivery_standards = req.get('delivery_standards', [])
+                req_context += f"### 需求 {i}\n"
+                req_context += f"- **内容**: {req_content}\n"
+                req_context += f"- **类型**: {req_type}\n"
+                if delivery_standards:
+                    req_context += f"- **交付标准**: {', '.join(delivery_standards)}\n"
+                req_context += "\n"
+            req_context += "【注意】请在 save_requirements 工具中输出**完整的更新后需求列表**，包括保留的旧需求和新增的需求。\n"
+            system_content += req_context
 
         messages = [{'role': 'system', 'content': system_content}]
 
@@ -399,6 +435,7 @@ class AAChatService:
         user_message: str,
         attachments: list[FileAttachment] | None = None,
         aa_memory_context: list[dict[str, str]] | None = None,
+        existing_requirements: list[dict[str, Any]] | None = None,
         max_retries: int = 2,
     ) -> ChatResponse:
         """Process a chat message and return AA response.
@@ -410,6 +447,7 @@ class AAChatService:
             user_message: The new user message
             attachments: Optional file attachments for context
             aa_memory_context: Optional AA memory from previous conversations
+            existing_requirements: Current requirements in this conversation (for incremental updates)
             max_retries: Maximum number of retries if tool use fails
 
         Returns:
@@ -421,7 +459,9 @@ class AAChatService:
             # Mock response for testing
             return self._mock_response(user_message, attachments)
 
-        messages = self._build_messages(conversation_history, user_message, attachments, aa_memory_context)
+        messages = self._build_messages(
+            conversation_history, user_message, attachments, aa_memory_context, existing_requirements
+        )
 
         for attempt in range(max_retries + 1):
             try:
@@ -531,10 +571,13 @@ class AAChatService:
         user_message: str,
         attachments: list[FileAttachment] | None = None,
         aa_memory_context: list[dict[str, str]] | None = None,
+        existing_requirements: list[dict[str, Any]] | None = None,
     ) -> ChatResponse:
         """Synchronous version of chat."""
         import asyncio
-        return asyncio.run(self.chat(conversation_history, user_message, attachments, aa_memory_context))
+        return asyncio.run(self.chat(
+            conversation_history, user_message, attachments, aa_memory_context, existing_requirements
+        ))
 
     def chat_stream(
         self,
@@ -542,6 +585,7 @@ class AAChatService:
         user_message: str,
         attachments: list[FileAttachment] | None = None,
         aa_memory_context: list[dict[str, str]] | None = None,
+        existing_requirements: list[dict[str, Any]] | None = None,
     ):
         """Stream chat response with Tool Use for structured requirement extraction.
 
@@ -550,6 +594,7 @@ class AAChatService:
             user_message: The new user message
             attachments: Optional file attachments for context
             aa_memory_context: Optional AA memory from previous conversations
+            existing_requirements: Current requirements in this conversation (for incremental updates)
 
         Yields:
             dict with 'type' and 'content':
@@ -575,7 +620,9 @@ class AAChatService:
             ]}
             return
 
-        messages = self._build_messages(conversation_history, user_message, attachments, aa_memory_context)
+        messages = self._build_messages(
+            conversation_history, user_message, attachments, aa_memory_context, existing_requirements
+        )
 
         try:
             # Stream response with Tool Use

@@ -572,7 +572,16 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             import logging
             logging.getLogger(__name__).warning(f"Failed to load AA memory context: {e}")
 
-        # Call AA chat service with attachments and memory context
+        # Get existing requirements for this conversation
+        existing_requirements = []
+        for req in conversation.requirements.prefetch_related('delivery_standards').all():
+            existing_requirements.append({
+                'content': req.content,
+                'type': req.type,
+                'delivery_standards': [ds.content for ds in req.delivery_standards.all()],
+            })
+
+        # Call AA chat service with attachments, memory context, and existing requirements
         chat_service = get_chat_service()
         try:
             chat_response = chat_service.chat_sync(
@@ -580,6 +589,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 user_content,
                 attachments=attachments if attachments else None,
                 aa_memory_context=aa_memory_context if aa_memory_context else None,
+                existing_requirements=existing_requirements if existing_requirements else None,
             )
         except Exception as e:
             # Rollback user message on error
@@ -604,36 +614,18 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             logging.getLogger(__name__).warning(f"Failed to save assistant message to AA memory: {e}")
 
         # Process extracted requirements
+        # Since LLM returns complete updated list, replace all requirements
         requirements_created = []
-        requirements_updated = []
+        old_count = conversation.requirements.count()
 
-        for extracted in chat_response.requirements:
-            if not extracted.content:
-                continue
+        if chat_response.requirements:
+            # Clear old requirements and create new ones from LLM's complete list
+            conversation.requirements.all().delete()
 
-            # Check if similar requirement exists
-            existing = Requirement.objects.filter(
-                conversation=conversation,
-                content__icontains=extracted.content[:50],
-            ).first()
+            for extracted in chat_response.requirements:
+                if not extracted.content:
+                    continue
 
-            if existing:
-                # Update existing requirement
-                existing.content = extracted.content
-                existing.type = extracted.type
-                existing.save()
-
-                # Update delivery standards
-                existing.delivery_standards.all().delete()
-                for idx, ds_content in enumerate(extracted.delivery_standards):
-                    DeliveryStandard.objects.create(
-                        requirement=existing,
-                        content=ds_content,
-                        order=idx,
-                    )
-                requirements_updated.append(existing)
-            else:
-                # Create new requirement
                 requirement = Requirement.objects.create(
                     conversation=conversation,
                     content=extracted.content,
@@ -646,6 +638,9 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                         order=idx,
                     )
                 requirements_created.append(requirement)
+
+        # For backwards compatibility, track updates
+        requirements_updated = []  # All are now in created since we replace the whole list
 
         # Build response with attachments
         response_data = {
@@ -745,6 +740,15 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         except Exception as e:
             logging.getLogger(__name__).warning(f"Failed to load AA memory context: {e}")
 
+        # Get existing requirements for this conversation
+        existing_requirements = []
+        for req in conversation.requirements.prefetch_related('delivery_standards').all():
+            existing_requirements.append({
+                'content': req.content,
+                'type': req.type,
+                'delivery_standards': [ds.content for ds in req.delivery_standards.all()],
+            })
+
         def event_stream():
             chat_service = get_chat_service()
             full_content = ""
@@ -756,6 +760,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     user_content,
                     attachments=attachments if attachments else None,
                     aa_memory_context=aa_memory_context if aa_memory_context else None,
+                    existing_requirements=existing_requirements if existing_requirements else None,
                 ):
                     if event['type'] == 'token':
                         full_content += event['content']
@@ -796,22 +801,27 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                             memory_store.append(user_id, 'assistant', full_content)
                         except Exception as e:
                             logging.getLogger(__name__).warning(f"Failed to save assistant message to AA memory: {e}")
-                        # Process requirements
+                        # Process requirements - replace all with LLM's complete updated list
                         requirements_created = []
-                        for req in requirements_data:
-                            if not req.get('content'):
-                                continue
-                            requirement = Requirement.objects.create(
-                                conversation=conversation,
-                                content=req['content'],
-                                type=req.get('type', 'requirement'),
-                            )
-                            for idx, ds_content in enumerate(req.get('delivery_standards', [])):
-                                DeliveryStandard.objects.create(
-                                    requirement=requirement,
-                                    content=ds_content,
-                                    order=idx,
+                        if requirements_data:
+                            # Clear old requirements first
+                            conversation.requirements.all().delete()
+
+                            for req in requirements_data:
+                                if not req.get('content'):
+                                    continue
+                                requirement = Requirement.objects.create(
+                                    conversation=conversation,
+                                    content=req['content'],
+                                    type=req.get('type', 'requirement'),
                                 )
+                                for idx, ds_content in enumerate(req.get('delivery_standards', [])):
+                                    DeliveryStandard.objects.create(
+                                        requirement=requirement,
+                                        content=ds_content,
+                                        order=idx,
+                                    )
+                                requirements_created.append(requirement)
                             requirements_created.append({
                                 'id': requirement.id,
                                 'content': requirement.content,
