@@ -917,17 +917,26 @@ class EmailLoginView(APIView):
                 status=status.HTTP_401_UNAUTHORIZED
             )
 
-        # Generate username from email (email_xxx_at_xxx_com format)
-        username = f'email_{email.replace("@", "_at_").replace(".", "_")}'
+        # Check if user with this email already exists
+        try:
+            user = User.objects.get(email=email)
+            is_new = False
+        except User.DoesNotExist:
+            # Generate username from email prefix
+            base_username = email.split('@')[0][:30]
+            username = base_username
+            counter = 1
+            while User.objects.filter(username=username).exists():
+                username = f'{base_username[:25]}_{counter}'
+                counter += 1
 
-        # Get or create user
-        user, is_new = User.objects.get_or_create(
-            username=username,
-            defaults={
-                'email': email,
-                'first_name': email.split('@')[0][:30],  # Use email prefix as name
-            }
-        )
+            # Create new user
+            user = User.objects.create_user(
+                username=username,
+                email=email,
+                first_name=base_username[:30],
+            )
+            is_new = True
 
         # Create tenant and project for new user
         if is_new:
