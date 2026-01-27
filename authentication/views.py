@@ -861,18 +861,9 @@ class SendEmailCodeView(APIView):
         EmailVerificationService.store_code(email, code)
 
         # Send email (best effort - code is already stored)
-        success = EmailVerificationService.send_verification_email(email, code)
+        EmailVerificationService.send_verification_email(email, code)
 
-        # Check if in development mode or SES not configured
-        use_aws = getattr(settings, 'USE_AWS', False)
-        response_data = {'message': '验证码已发送到您的邮箱'}
-
-        if not use_aws or not success:
-            # Development mode or SES failed - show hint with code
-            response_data['hint'] = f'验证码为 {code}'
-            logger.info(f"Email verification code for {email}: {code}")
-
-        return Response(response_data)
+        return Response({'message': '验证码已发送到您的邮箱'})
 
 
 class EmailLoginView(APIView):
