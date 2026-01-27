@@ -821,13 +821,16 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                                         content=ds_content,
                                         order=idx,
                                     )
-                                requirements_created.append(requirement)
-                            requirements_created.append({
-                                'id': requirement.id,
-                                'content': requirement.content,
-                                'type': requirement.type,
-                                'delivery_standards': [{'id': ds.id, 'content': ds.content} for ds in requirement.delivery_standards.all()],
-                            })
+                                # Add serialized requirement with delivery standards
+                                requirements_created.append({
+                                    'id': requirement.id,
+                                    'content': requirement.content,
+                                    'type': requirement.type,
+                                    'delivery_standards': [
+                                        {'id': ds.id, 'content': ds.content, 'order': ds.order}
+                                        for ds in requirement.delivery_standards.all()
+                                    ],
+                                })
 
                         done_data = {
                             'user_message': {'id': user_message.id, 'type': 'user', 'content': user_content},
