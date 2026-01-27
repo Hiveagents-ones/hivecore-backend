@@ -462,6 +462,10 @@ QQ_REDIRECT_URI = os.environ.get(
 FIREBASE_PROJECT_ID = os.environ.get('FIREBASE_PROJECT_ID', '')
 FIREBASE_PRIVATE_KEY = os.environ.get('FIREBASE_PRIVATE_KEY', '')
 
+# AWS SES Configuration for email verification
+AWS_SES_REGION = os.environ.get('AWS_SES_REGION', 'ap-northeast-1')
+SES_SENDER_EMAIL = os.environ.get('SES_SENDER_EMAIL', 'noreply@yisuitec.com')
+
 
 # Logging Configuration
 LOGGING = {

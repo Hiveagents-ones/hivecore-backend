@@ -816,3 +816,179 @@ class SendVerificationCodeView(APIView):
             # 测试阶段返回提示
             'hint': '测试阶段：138开头手机号使用验证码 202601',
         })
+
+
+class SendEmailCodeView(APIView):
+    """Send verification code to email.
+
+    POST /api/v1/auth/oauth/email/send-code/
+    """
+
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        """Send verification code to email address.
+
+        Args:
+            email: Email address (required)
+
+        Returns:
+            Success message or error.
+        """
+        from .services import EmailVerificationService
+
+        email = request.data.get('email', '').strip().lower()
+
+        # Validate email format
+        import re
+        email_pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+        if not email or not re.match(email_pattern, email):
+            return Response(
+                {'error': '请输入正确的邮箱地址'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # Check rate limit
+        can_send, remaining = EmailVerificationService.can_send_code(email)
+        if not can_send:
+            return Response(
+                {'error': f'请等待 {remaining} 秒后再发送'},
+                status=status.HTTP_429_TOO_MANY_REQUESTS
+            )
+
+        # Generate and store code
+        code = EmailVerificationService.generate_code()
+        EmailVerificationService.store_code(email, code)
+
+        # Send email
+        success = EmailVerificationService.send_verification_email(email, code)
+
+        if success:
+            # Check if in development mode
+            use_aws = getattr(settings, 'USE_AWS', False)
+            response_data = {'message': '验证码已发送到您的邮箱'}
+
+            if not use_aws:
+                # Development mode hint
+                response_data['hint'] = f'开发环境：验证码为 {code}'
+                logger.info(f"[DEV] Email verification code for {email}: {code}")
+
+            return Response(response_data)
+        else:
+            return Response(
+                {'error': '发送验证码失败，请稍后重试'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+
+class EmailLoginView(APIView):
+    """Email + verification code login.
+
+    POST /api/v1/auth/oauth/email/login/
+    """
+
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        """Login with email and verification code.
+
+        Args:
+            email: Email address (required)
+            verificationCode: Verification code (required)
+            invitationCode: Invitation code (optional)
+
+        Returns:
+            JWT tokens and user info on success.
+        """
+        from .services import EmailVerificationService
+
+        email = request.data.get('email', '').strip().lower()
+        verification_code = request.data.get('verificationCode', '').strip()
+        # Backwards compatibility
+        if not verification_code:
+            verification_code = request.data.get('code', '').strip()
+        invitation_code = request.data.get('invitationCode', '').strip()
+
+        # Validate input
+        if not email or not verification_code:
+            return Response(
+                {'error': '请填写邮箱和验证码'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # Validate email format
+        import re
+        email_pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+        if not re.match(email_pattern, email):
+            return Response(
+                {'error': '请输入正确的邮箱地址'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # Verify code
+        if not EmailVerificationService.verify_code(email, verification_code):
+            return Response(
+                {'error': '验证码错误或已过期'},
+                status=status.HTTP_401_UNAUTHORIZED
+            )
+
+        # Generate username from email (email_xxx_at_xxx_com format)
+        username = f'email_{email.replace("@", "_at_").replace(".", "_")}'
+
+        # Get or create user
+        user, is_new = User.objects.get_or_create(
+            username=username,
+            defaults={
+                'email': email,
+                'first_name': email.split('@')[0][:30],  # Use email prefix as name
+            }
+        )
+
+        # Create tenant and project for new user
+        if is_new:
+            with transaction.atomic():
+                # Generate unique slug
+                base_slug = f'email-{email.replace("@", "-at-").replace(".", "-")}'[:50]
+                slug = base_slug
+                counter = 1
+                while Tenant.objects.filter(slug=slug).exists():
+                    slug = f'{base_slug[:45]}-{counter}'
+                    counter += 1
+
+                tenant = Tenant.objects.create(
+                    name=f'{email}的工作空间',
+                    slug=slug,
+                )
+                TenantUser.objects.create(
+                    tenant=tenant,
+                    user=user,
+                    role=TenantUser.Role.OWNER,
+                )
+
+                # Initialize wallet for new tenant
+                from tenants.wallet import initialize_wallet_for_tenant
+                initialize_wallet_for_tenant(tenant)
+
+                Project.objects.create(
+                    tenant=tenant,
+                    name='默认项目',
+                    description='自动创建的默认项目',
+                )
+            logger.info(f"Created new user via email login: {email[:3]}***")
+
+        # Generate JWT tokens
+        refresh = RefreshToken.for_user(user)
+        tokens = {
+            'access': str(refresh.access_token),
+            'refresh': str(refresh),
+        }
+
+        return Response({
+            'tokens': tokens,
+            'user': {
+                'id': user.id,
+                'username': user.username,
+                'email': email,
+            },
+            'is_new_user': is_new,
+        })

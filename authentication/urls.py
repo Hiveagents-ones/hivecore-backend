@@ -66,4 +66,16 @@ urlpatterns = [
         views.SendVerificationCodeView.as_view(),
         name='phone-send-code'
     ),
+
+    # Email login
+    path(
+        'email/login/',
+        views.EmailLoginView.as_view(),
+        name='email-login'
+    ),
+    path(
+        'email/send-code/',
+        views.SendEmailCodeView.as_view(),
+        name='email-send-code'
+    ),
 ]
