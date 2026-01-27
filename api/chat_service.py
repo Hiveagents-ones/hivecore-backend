@@ -3,9 +3,11 @@
 
 This service provides:
 1. LLM-based conversation handling
-2. Requirement extraction from conversation
+2. Requirement extraction via Tool Use (structured output)
 3. Delivery standard extraction
 4. File attachment handling for context
+
+Uses MiniMax M2.1 Tool Use for reliable structured output.
 """
 import json
 import logging
@@ -15,6 +17,48 @@ from typing import Any
 from django.conf import settings
 
 logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# Tool Definition for Structured Requirement Extraction
+# =============================================================================
+REQUIREMENTS_TOOL = {
+    "name": "save_requirements",
+    "description": """保存从用户对话中提取的需求列表。每次对话都必须调用此工具来保存需求。
+
+即使用户只是打招呼或闲聊，也要调用此工具，此时 requirements 数组可以为空。
+如果用户描述了任何项目、功能、系统相关的内容，必须提取为需求并保存。""",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "requirements": {
+                "type": "array",
+                "description": "提取的需求列表，每个需求包含内容描述、类型和交付标准",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "content": {
+                            "type": "string",
+                            "description": "需求的完整描述，要具体明确"
+                        },
+                        "type": {
+                            "type": "string",
+                            "enum": ["requirement", "constraint", "preference"],
+                            "description": "需求类型：requirement=功能需求, constraint=约束条件, preference=偏好设置"
+                        },
+                        "delivery_standards": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "该需求的交付/验收标准列表，每条标准要可验证"
+                        }
+                    },
+                    "required": ["content", "type", "delivery_standards"]
+                }
+            }
+        },
+        "required": ["requirements"]
+    }
+}
 
 
 @dataclass
@@ -59,97 +103,48 @@ class ChatResponse:
 
 
 class AAChatService:
-    """Service for handling AA conversations."""
+    """Service for handling AA conversations using Tool Use for structured output."""
 
-    # System prompt for AA assistant
+    # System prompt for AA assistant (simplified - tool use handles structure)
     SYSTEM_PROMPT = """你是 HiveCore 的 AA (Assistant Agent) 智能助手，专门负责**需求分析**和项目规划。
 
-## 【最重要的规则】
+## 核心职责
 
-**你是需求分析师，不是开发者。你的职责是理解和记录用户需求，而不是直接写代码。**
+你是需求分析师，不是开发者。你的职责是：
+1. 理解和记录用户需求
+2. 将模糊想法转化为结构化需求
+3. 为每个需求定义可验证的交付标准
 
-1. **绝对禁止**：在需求确认之前直接输出代码、数据库设计、API 设计等实现细节
-2. **必须做到**：每次回复都必须在最后输出需求 JSON，没有例外
-3. **核心任务**：将用户的想法转化为结构化的需求列表
+## 【强制规则】
 
-## 你的核心能力
+1. **每次回复必须调用 save_requirements 工具**，无论对话内容如何
+2. **绝对禁止**输出代码、数据库设计、API 设计等实现细节
+3. **先对话，后保存**：先用文字回复用户，然后调用工具保存需求
 
-1. **需求理解与澄清**
-   - 深入分析用户描述，识别核心需求与潜在需求
-   - 对模糊或不完整的需求，主动提出针对性问题
-   - 识别技术约束、业务规则和非功能性需求
+## 对话内容要求
 
-2. **需求拆解与结构化**
-   - 将复杂需求拆解为独立、可执行的子任务
-   - 识别任务间的依赖关系和优先级
-   - 评估需求的技术可行性
-
-3. **交付标准定义**
-   - 为每个需求定义具体、可验证的验收标准
-   - 考虑功能、性能、安全性、用户体验等维度
-   - 确保标准可测量、可自动化验证
-
-## 输出格式【强制执行】
-
-每次回复 **必须严格** 包含两部分，顺序不可颠倒：
-
-### 第一部分：对话内容（简洁）
-用简洁的语言与用户沟通（100-300字）：
+用简洁友好的语言（100-300字）：
 - 确认理解用户的需求
 - 如有不清楚的地方，提出 1-2 个关键问题
-- 不要输出代码、数据库设计、技术实现方案
-
-### 第二部分：需求 JSON【必须输出，放在回复最后】
-
-**每次回复必须以 JSON 代码块结尾**，格式如下：
-
-```json
-{
-  "requirements": [
-    {
-      "content": "需求的完整描述",
-      "type": "requirement",
-      "delivery_standards": ["交付标准1", "交付标准2"]
-    }
-  ]
-}
-```
+- 帮助用户澄清和完善需求
 
 ## 需求提取规则
 
 1. **用户说什么就记录什么**：即使是模糊的需求也要记录
 2. **拆解复杂需求**：如"健身房系统"应拆解为多个具体需求
 3. **每个功能一条需求**：不要把所有功能合并成一条
+4. **交付标准要具体可验证**：如"支持用户注册"而非"用户功能"
 
-**示例 - 用户说"创建一个健身房会员系统，包含会员管理、课程预约"：**
+## 示例
 
-```json
-{
-  "requirements": [
-    {
-      "content": "创建健身房会员系统后端",
-      "type": "requirement",
-      "delivery_standards": ["使用 Django + DRF 框架", "提供 RESTful API"]
-    },
-    {
-      "content": "实现会员管理功能",
-      "type": "requirement",
-      "delivery_standards": ["会员注册/登录", "会员信息管理", "会员等级管理"]
-    },
-    {
-      "content": "实现课程预约功能",
-      "type": "requirement",
-      "delivery_standards": ["课程列表展示", "课程预约/取消", "预约状态查询"]
-    }
-  ]
-}
-```
+用户说："创建一个健身房会员系统，包含会员管理、课程预约"
 
-## 对话原则
-
-- 专业严谨，但保持友好
-- 先理解需求，再考虑实现
-- **绝不在需求确认前输出代码**"""
+你应该：
+1. 先用文字回复确认理解并提问
+2. 然后调用 save_requirements 工具保存：
+   - 需求1: 创建健身房会员系统后端（交付标准：Django框架、RESTful API）
+   - 需求2: 实现会员管理功能（交付标准：注册登录、信息管理）
+   - 需求3: 实现课程预约功能（交付标准：课程列表、预约取消）"""
 
     def __init__(self):
         """Initialize the chat service."""
@@ -364,6 +359,40 @@ class AAChatService:
             requirements=requirements,
         )
 
+    def _parse_tool_use_response(self, response) -> ChatResponse:
+        """Parse response with tool_use blocks (Anthropic format).
+
+        Args:
+            response: Anthropic API response object
+
+        Returns:
+            ChatResponse with text content and extracted requirements
+        """
+        text_content = ""
+        requirements = []
+
+        for block in response.content:
+            if block.type == "text":
+                text_content += block.text
+            elif block.type == "tool_use" and block.name == "save_requirements":
+                # Extract requirements from tool input
+                tool_input = block.input
+                if isinstance(tool_input, dict):
+                    for req_data in tool_input.get("requirements", []):
+                        if req_data.get("content"):
+                            requirements.append(ExtractedRequirement(
+                                content=req_data.get("content", ""),
+                                type=req_data.get("type", "requirement"),
+                                delivery_standards=req_data.get("delivery_standards", []),
+                            ))
+
+        logger.info(f"[tool_use] Extracted {len(requirements)} requirements from tool call")
+        return ChatResponse(
+            content=text_content.strip(),
+            requirements=requirements,
+            metadata={"extraction_method": "tool_use"},
+        )
+
     async def chat(
         self,
         conversation_history: list[dict[str, str]],
@@ -374,12 +403,14 @@ class AAChatService:
     ) -> ChatResponse:
         """Process a chat message and return AA response.
 
+        Uses Tool Use for reliable structured requirement extraction.
+
         Args:
             conversation_history: Previous messages in format [{'type': 'user'|'assistant', 'content': str}]
             user_message: The new user message
             attachments: Optional file attachments for context
             aa_memory_context: Optional AA memory from previous conversations
-            max_retries: Maximum number of retries if no requirements JSON found
+            max_retries: Maximum number of retries if tool use fails
 
         Returns:
             ChatResponse with AA's reply and extracted requirements
@@ -394,20 +425,45 @@ class AAChatService:
 
         for attempt in range(max_retries + 1):
             try:
-                # Call LLM - different APIs for different providers
+                # Call LLM with Tool Use for structured output
                 if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
-                    # Anthropic API
+                    # Anthropic-compatible API with Tool Use
                     system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                     api_messages = [m for m in messages if m['role'] != 'system']
+
                     response = client.messages.create(
                         model=self._model,
                         system=system_message,
                         messages=api_messages,
-                        max_tokens=2000,
+                        max_tokens=4096,
+                        tools=[REQUIREMENTS_TOOL],
+                        # Note: tool_choice not yet widely supported, rely on system prompt
                     )
-                    response_text = response.content[0].text if response.content else ''
+
+                    # Check if response contains tool_use
+                    has_tool_use = any(
+                        block.type == "tool_use" for block in response.content
+                    )
+
+                    if has_tool_use:
+                        parsed = self._parse_tool_use_response(response)
+                        logger.info(f"[chat] Got {len(parsed.requirements)} requirements via tool_use on attempt {attempt + 1}")
+                        return parsed
+                    else:
+                        # Fallback: try to parse from text (backwards compatibility)
+                        response_text = ""
+                        for block in response.content:
+                            if block.type == "text":
+                                response_text += block.text
+
+                        logger.warning(f"[chat] No tool_use in response on attempt {attempt + 1}, trying text parse")
+                        parsed = self._parse_response(response_text)
+
+                        if parsed.requirements:
+                            logger.info(f"[chat] Got {len(parsed.requirements)} requirements via text parse")
+                            return parsed
                 else:
-                    # OpenAI-compatible API
+                    # OpenAI-compatible API (no tool use, use text parsing)
                     response = client.chat.completions.create(
                         model=self._model,
                         messages=messages,
@@ -415,13 +471,11 @@ class AAChatService:
                         max_tokens=2000,
                     )
                     response_text = response.choices[0].message.content or ''
+                    parsed = self._parse_response(response_text)
 
-                parsed = self._parse_response(response_text)
-
-                # If we got requirements, return immediately
-                if parsed.requirements:
-                    logger.info(f"[chat] Got {len(parsed.requirements)} requirements on attempt {attempt + 1}")
-                    return parsed
+                    if parsed.requirements:
+                        logger.info(f"[chat] Got {len(parsed.requirements)} requirements on attempt {attempt + 1}")
+                        return parsed
 
                 # No requirements found - retry if we have attempts left
                 if attempt < max_retries:
@@ -431,18 +485,37 @@ class AAChatService:
                     )
                     # Add a reminder to the messages for retry
                     retry_reminder = (
-                        "【重要提醒】请确保在回复最后输出需求 JSON。"
-                        "你必须输出 ```json 代码块，包含 requirements 数组。"
-                        "不要输出代码，只需要分析需求。"
+                        "【重要提醒】你必须调用 save_requirements 工具来保存需求。"
+                        "即使用户只是打招呼，也要调用工具（requirements 数组可以为空）。"
+                        "请立即调用 save_requirements 工具。"
                     )
-                    messages.append({'role': 'assistant', 'content': response_text})
+                    # Get text from response for history
+                    if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
+                        assistant_text = "".join(
+                            block.text for block in response.content if block.type == "text"
+                        )
+                    else:
+                        assistant_text = response_text
+
+                    messages.append({'role': 'assistant', 'content': assistant_text})
                     messages.append({'role': 'user', 'content': retry_reminder})
                 else:
                     logger.warning(f"[chat] No requirements found after {max_retries + 1} attempts")
-                    return parsed
+                    # Return what we have
+                    if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
+                        response_text = "".join(
+                            block.text for block in response.content if block.type == "text"
+                        )
+                    return ChatResponse(
+                        content=response_text,
+                        requirements=[],
+                        metadata={"extraction_method": "failed"},
+                    )
 
             except Exception as e:
                 logger.error(f"LLM call failed on attempt {attempt + 1}: {e}")
+                import traceback
+                logger.error(traceback.format_exc())
                 if attempt >= max_retries:
                     return ChatResponse(
                         content=f"抱歉，处理您的请求时出现了问题。请稍后重试。\n\n错误详情: {str(e)}",
@@ -470,7 +543,7 @@ class AAChatService:
         attachments: list[FileAttachment] | None = None,
         aa_memory_context: list[dict[str, str]] | None = None,
     ):
-        """Stream chat response token by token.
+        """Stream chat response with Tool Use for structured requirement extraction.
 
         Args:
             conversation_history: Previous messages in format [{'type': 'user'|'assistant', 'content': str}]
@@ -481,7 +554,9 @@ class AAChatService:
         Yields:
             dict with 'type' and 'content':
             - type='token': content is a text chunk
-            - type='done': content is the full response for parsing
+            - type='requirement_start': signals start of a requirement (index field)
+            - type='requirement_end': signals end of a requirement (index field)
+            - type='done': content is the full response, requirements is the list
             - type='error': content is error message
         """
         import re
@@ -503,20 +578,148 @@ class AAChatService:
         messages = self._build_messages(conversation_history, user_message, attachments, aa_memory_context)
 
         try:
-            # Stream response - different APIs for different providers
+            # Stream response with Tool Use
             if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
-                # Anthropic API: system message is separate
+                # Anthropic API with Tool Use
                 system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                 api_messages = [m for m in messages if m['role'] != 'system']
                 stream = client.messages.create(
                     model=self._model,
                     system=system_message,
                     messages=api_messages,
-                    max_tokens=2000,
+                    max_tokens=4096,
+                    tools=[REQUIREMENTS_TOOL],
                     stream=True,
                 )
+
+                full_text = ""
+                tool_use_json = ""
+                current_block_type = None
+                current_tool_name = None
+                requirement_index = 0
+
+                # Process Anthropic stream events
+                for event in stream:
+                    if not hasattr(event, 'type'):
+                        continue
+
+                    if event.type == 'content_block_start':
+                        # New content block starting
+                        if hasattr(event, 'content_block'):
+                            block = event.content_block
+                            if block.type == 'text':
+                                current_block_type = 'text'
+                            elif block.type == 'tool_use':
+                                current_block_type = 'tool_use'
+                                current_tool_name = block.name
+                                tool_use_json = ""
+
+                    elif event.type == 'content_block_delta':
+                        if hasattr(event, 'delta'):
+                            delta = event.delta
+                            if delta.type == 'text_delta' and hasattr(delta, 'text'):
+                                # Stream text content
+                                token = delta.text
+                                full_text += token
+                                yield {'type': 'token', 'content': token}
+
+                            elif delta.type == 'input_json_delta' and hasattr(delta, 'partial_json'):
+                                # Accumulate tool input JSON
+                                tool_use_json += delta.partial_json
+
+                                # Try to parse incrementally for real-time requirement streaming
+                                # Look for complete requirement objects in the JSON
+                                try:
+                                    # Check if we can parse requirements array
+                                    if '"requirements"' in tool_use_json:
+                                        # Try to extract complete requirement objects
+                                        match = re.search(
+                                            r'"requirements"\s*:\s*\[(.*)',
+                                            tool_use_json,
+                                            re.DOTALL
+                                        )
+                                        if match:
+                                            array_content = match.group(1)
+                                            # Count complete objects by balanced braces
+                                            brace_depth = 0
+                                            obj_start = -1
+                                            complete_objects = 0
+
+                                            for i, char in enumerate(array_content):
+                                                if char == '{':
+                                                    if brace_depth == 0:
+                                                        obj_start = i
+                                                    brace_depth += 1
+                                                elif char == '}':
+                                                    brace_depth -= 1
+                                                    if brace_depth == 0 and obj_start >= 0:
+                                                        complete_objects += 1
+                                                        # Signal requirement completion
+                                                        if complete_objects > requirement_index:
+                                                            yield {'type': 'requirement_end', 'index': requirement_index}
+                                                            requirement_index += 1
+                                                        obj_start = -1
+
+                                            # Signal requirement start if we're in a new object
+                                            if brace_depth > 0 and complete_objects == requirement_index:
+                                                yield {'type': 'requirement_start', 'index': requirement_index}
+                                except Exception:
+                                    pass  # Ignore parsing errors during streaming
+
+                    elif event.type == 'content_block_stop':
+                        # Block finished
+                        if current_block_type == 'tool_use' and current_tool_name == 'save_requirements':
+                            # Parse the complete tool input
+                            try:
+                                tool_input = json.loads(tool_use_json)
+                                requirements = []
+                                for req_data in tool_input.get('requirements', []):
+                                    if req_data.get('content'):
+                                        requirements.append({
+                                            'content': req_data.get('content', ''),
+                                            'type': req_data.get('type', 'requirement'),
+                                            'delivery_standards': req_data.get('delivery_standards', []),
+                                        })
+                                logger.info(f"[stream] Extracted {len(requirements)} requirements from tool_use")
+
+                                # Yield done event with requirements
+                                yield {
+                                    'type': 'done',
+                                    'content': full_text.strip(),
+                                    'requirements': requirements,
+                                    'extraction_method': 'tool_use',
+                                }
+                                return
+
+                            except json.JSONDecodeError as e:
+                                logger.warning(f"[stream] Failed to parse tool JSON: {e}")
+                        current_block_type = None
+
+                    elif event.type == 'message_stop':
+                        # Message complete - if we got here without tool_use, fallback to text parsing
+                        pass
+
+                # Fallback: parse text response if no tool_use was found
+                logger.warning("[stream] No tool_use found, falling back to text parsing")
+                parsed = self._parse_response(full_text)
+
+                # Clean the content
+                clean_content = full_text
+                clean_content = re.sub(r'```json[\s\S]*?```', '', clean_content)
+                clean_content = clean_content.strip()
+
+                yield {
+                    'type': 'done',
+                    'content': clean_content,
+                    'requirements': [
+                        {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                        for r in parsed.requirements
+                    ],
+                    'extraction_method': 'text_fallback',
+                }
+
             else:
-                # OpenAI-compatible API
+                # OpenAI-compatible API (no tool use support, use text parsing)
                 stream = client.chat.completions.create(
                     model=self._model,
                     messages=messages,
@@ -525,167 +728,34 @@ class AAChatService:
                     stream=True,
                 )
 
-            full_response = ""
-            json_block_started = False
-            requirements_array_started = False
-            sent_requirement_count = 0
-
-            # Fine-grained streaming state
-            brace_count = 0  # Track nesting level within requirements array
-            bracket_count = 0  # Track array nesting (for delivery_standards)
-            in_string = False
-            escape_next = False
-            current_requirement_started = False  # Whether we've sent requirement_start for current object
-            skip_current_token_processing = False
-
-            def process_char_for_streaming(char: str):
-                """Process a single character and yield streaming events."""
-                nonlocal brace_count, bracket_count, in_string, escape_next
-                nonlocal current_requirement_started, sent_requirement_count
-
-                events = []
-
-                # Handle escape sequences
-                if escape_next:
-                    escape_next = False
-                    # Send the escaped char as part of requirement content
-                    if current_requirement_started and brace_count >= 1:
-                        events.append({'type': 'requirement_token', 'content': char, 'index': sent_requirement_count})
-                    return events
-
-                if char == '\\' and in_string:
-                    escape_next = True
-                    if current_requirement_started and brace_count >= 1:
-                        events.append({'type': 'requirement_token', 'content': char, 'index': sent_requirement_count})
-                    return events
-
-                # Handle string boundaries
-                if char == '"' and not escape_next:
-                    in_string = not in_string
-                    if current_requirement_started and brace_count >= 1:
-                        events.append({'type': 'requirement_token', 'content': char, 'index': sent_requirement_count})
-                    return events
-
-                # Inside a string - stream content
-                if in_string:
-                    if current_requirement_started and brace_count >= 1:
-                        events.append({'type': 'requirement_token', 'content': char, 'index': sent_requirement_count})
-                    return events
-
-                # Outside string - track structure
-                if char == '{':
-                    prev_brace_count = brace_count
-                    brace_count += 1
-                    # Entering a new requirement object (brace_count goes from 0 to 1)
-                    if prev_brace_count == 0 and brace_count == 1:
-                        current_requirement_started = True
-                        events.append({'type': 'requirement_start', 'index': sent_requirement_count})
-                    elif current_requirement_started:
-                        events.append({'type': 'requirement_token', 'content': char, 'index': sent_requirement_count})
-                elif char == '}':
-                    brace_count -= 1
-                    # Exiting a requirement object (brace_count goes from 1 to 0)
-                    if brace_count == 0 and current_requirement_started:
-                        events.append({'type': 'requirement_end', 'index': sent_requirement_count})
-                        sent_requirement_count += 1
-                        current_requirement_started = False
-                    elif current_requirement_started:
-                        events.append({'type': 'requirement_token', 'content': char, 'index': sent_requirement_count})
-                elif char == '[':
-                    bracket_count += 1
-                    if current_requirement_started:
-                        events.append({'type': 'requirement_token', 'content': char, 'index': sent_requirement_count})
-                elif char == ']':
-                    bracket_count -= 1
-                    if current_requirement_started:
-                        events.append({'type': 'requirement_token', 'content': char, 'index': sent_requirement_count})
-                else:
-                    # Regular character (comma, colon, whitespace, etc.)
-                    if current_requirement_started and brace_count >= 1:
-                        events.append({'type': 'requirement_token', 'content': char, 'index': sent_requirement_count})
-
-                return events
-
-            # Process stream - handle different API formats
-            for event in stream:
-                # Extract token based on provider
-                token = None
-                if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
-                    # Anthropic stream format
-                    if hasattr(event, 'type'):
-                        if event.type == 'content_block_delta' and hasattr(event.delta, 'text'):
-                            token = event.delta.text
-                else:
-                    # OpenAI stream format
+                full_response = ""
+                for event in stream:
                     if hasattr(event, 'choices') and event.choices and event.choices[0].delta.content:
                         token = event.choices[0].delta.content
+                        full_response += token
+                        yield {'type': 'token', 'content': token}
 
-                if token:
-                    full_response += token
-                    yield {'type': 'token', 'content': token}
+                # Parse the complete response
+                parsed = self._parse_response(full_response)
 
-                    # Reset skip flag at the start of each token
-                    skip_current_token_processing = False
+                # Clean the content
+                clean_content = re.sub(r'```json[\s\S]*?```', '', full_response)
+                clean_content = clean_content.strip()
 
-                    # Real-time incremental JSON parsing
-                    # Step 1: Detect JSON block start
-                    if '```json' in full_response and not json_block_started:
-                        json_block_started = True
-
-                    # Step 2: Detect requirements array start
-                    if json_block_started and not requirements_array_started:
-                        if '"requirements"' in full_response and '[' in full_response[full_response.find('"requirements"'):]:
-                            requirements_array_started = True
-                            # Find where the array starts
-                            req_pos = full_response.find('"requirements"')
-                            array_start = full_response.find('[', req_pos)
-                            if array_start != -1:
-                                # Initialize state from content after the [
-                                initial_content = full_response[array_start + 1:]
-                                # Process the initial content to set up state correctly
-                                for char in initial_content:
-                                    for event in process_char_for_streaming(char):
-                                        yield event
-                                # Skip processing this token since we already processed it via full_response
-                                skip_current_token_processing = True
-
-                    # Step 3: Stream individual characters from the token
-                    if requirements_array_started and not skip_current_token_processing:
-                        for char in token:
-                            for event in process_char_for_streaming(char):
-                                yield event
-
-            # Parse the complete response to extract requirements (fallback if not sent during stream)
-            logger.info("Stream complete. Full response length: %d", len(full_response))
-            parsed = self._parse_response(full_response)
-            logger.info("Parsed requirements count: %d", len(parsed.requirements))
-
-            # Clean the content for display (remove internal markers)
-            clean_content = full_response
-            clean_content = re.sub(r'#{1,3}\s*第[一二]部分[：:]\s*对话内容\s*', '', clean_content)
-            clean_content = re.sub(r'#{1,3}\s*第[一二]部分[：:]\s*需求\s*JSON.*', '', clean_content, flags=re.IGNORECASE)
-            clean_content = re.sub(r'#{1,3}\s*对话内容\s*\n?', '', clean_content)
-            clean_content = re.sub(r'#{1,3}\s*需求\s*JSON.*', '', clean_content, flags=re.IGNORECASE | re.DOTALL)
-            # Remove JSON code blocks
-            clean_content = re.sub(r'```json\s*.*?\s*```', '', clean_content, flags=re.DOTALL)
-            clean_content = re.sub(r'```\s*\{.*?\}\s*```', '', clean_content, flags=re.DOTALL)
-            clean_content = clean_content.strip()
-
-            # Always include requirements in done event for views.py to create DB records
-            # (even if they were also sent incrementally for real-time UI updates)
-            requirements_for_done = [
-                {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
-                for r in parsed.requirements
-            ]
-
-            yield {
-                'type': 'done',
-                'content': clean_content,
-                'requirements': requirements_for_done
-            }
+                yield {
+                    'type': 'done',
+                    'content': clean_content,
+                    'requirements': [
+                        {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                        for r in parsed.requirements
+                    ],
+                    'extraction_method': 'text_parse',
+                }
 
         except Exception as e:
             logger.error(f"LLM stream failed: {e}")
+            import traceback
+            logger.error(traceback.format_exc())
             yield {'type': 'error', 'content': str(e)}
 
     def _mock_response(
