@@ -78,10 +78,12 @@ class EmailVerificationService:
                 remaining cooldown seconds if not.
         """
         rate_limit_key = cls._get_rate_limit_key(email)
-        ttl = cache.ttl(rate_limit_key)
 
-        if ttl and ttl > 0:
-            return False, ttl
+        # Check if rate limit key exists (value doesn't matter)
+        if cache.get(rate_limit_key) is not None:
+            # Key exists, still in cooldown period
+            # Return approximate remaining time (we can't get exact TTL with standard Django cache)
+            return False, RATE_LIMIT_SECONDS
 
         return True, 0
 
