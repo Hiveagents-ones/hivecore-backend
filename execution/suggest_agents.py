@@ -4,6 +4,8 @@
 This module analyzes ALL requirements together and suggests a unified team structure,
 rather than suggesting agents per-requirement. The AA (Assistant Agent) reviews
 the complete requirement list and delivery standards to determine optimal team composition.
+
+Uses Tool Use (function calling) for reliable structured output.
 """
 
 import json
@@ -13,7 +15,83 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Team planning prompt - analyzes all requirements holistically
+# Team planning tool definition for structured output
+TEAM_PLANNING_TOOL = {
+    "name": "save_team_plan",
+    "description": """保存项目团队规划结果。分析需求后必须调用此工具保存团队结构。
+    即使需求简单，也要调用此工具返回至少一个角色。""",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "project_analysis": {
+                "type": "string",
+                "description": "项目整体分析（1-2句话概述项目范围和目标）",
+            },
+            "complexity": {
+                "type": "string",
+                "enum": ["low", "medium", "high"],
+                "description": "项目复杂度评估",
+            },
+            "team_size_recommendation": {
+                "type": "integer",
+                "description": "建议的团队规模（人数）",
+            },
+            "roles": {
+                "type": "array",
+                "description": "团队角色列表",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "role": {
+                            "type": "string",
+                            "description": "角色名称（如：前端开发、后端开发、UI设计师）",
+                        },
+                        "name": {
+                            "type": "string",
+                            "description": "角色的中文名称",
+                        },
+                        "description": {
+                            "type": "string",
+                            "description": "该角色在本项目中的具体职责",
+                        },
+                        "skills": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "该角色需要的技能列表",
+                        },
+                        "domains": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "该角色涉及的领域",
+                        },
+                        "assigned_requirements": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "description": "分配给该角色的需求序号（1-based），如 [1, 2] 表示负责第1和第2条需求",
+                        },
+                        "priority": {
+                            "type": "string",
+                            "enum": ["high", "medium", "low"],
+                            "description": "角色优先级",
+                        },
+                        "search_query": {
+                            "type": "string",
+                            "description": "用于构建该角色知识库的搜索查询",
+                        },
+                    },
+                    "required": ["role", "name", "description", "skills", "assigned_requirements", "priority"],
+                },
+            },
+            "reasoning": {
+                "type": "string",
+                "description": "团队结构设计的理由",
+            },
+        },
+        "required": ["project_analysis", "complexity", "roles", "reasoning"],
+    },
+}
+
+# Simplified prompt - Tool Use handles the structure
 TEAM_PLANNING_PROMPT = """你是一个专业的项目团队规划专家。请分析以下项目需求列表，规划一个最优的团队结构。
 
 ## 项目需求列表
@@ -25,37 +103,14 @@ TEAM_PLANNING_PROMPT = """你是一个专业的项目团队规划专家。请分
 3. 为每个角色定义职责、技能要求和工作范围
 4. 为每个角色生成一个用于构建知识库的搜索查询
 
-## 输出格式
-请以 JSON 格式输出团队规划，格式如下：
-```json
-{{
-  "project_analysis": "项目整体分析（1-2句话）",
-  "complexity": "low/medium/high",
-  "team_size_recommendation": "建议团队规模（数字）",
-  "roles": [
-    {{
-      "role": "角色名称（如：前端开发、后端开发、UI设计师等）",
-      "name": "角色的中文名称",
-      "description": "该角色在本项目中的具体职责",
-      "skills": ["技能1", "技能2"],
-      "domains": ["领域1", "领域2"],
-      "assigned_requirements": [1, 2],
-      "priority": "high/medium/low",
-      "search_query": "用于构建该角色知识库的搜索查询（如：Vue3 TypeScript 商城前端开发最佳实践）"
-    }}
-  ],
-  "reasoning": "团队结构设计的理由"
-}}
-```
-
 ## 注意事项
 - 角色数量应该合理（通常3-8个），不要为每个需求创建一个角色
 - 相关的需求应该分配给同一个角色
 - 考虑角色之间的协作关系
 - search_query 应该包含角色的技术栈和具体职责，用于搜索相关技术文档
-- **assigned_requirements 必须使用需求的序号（整数），如 [1, 2] 表示负责第1和第2条需求**
-- 只输出 JSON，不要有其他内容
-"""
+- assigned_requirements 必须使用需求的序号（整数），如 [1, 2] 表示负责第1和第2条需求
+
+请调用 save_team_plan 工具保存你的团队规划结果。"""
 
 
 def _compute_metaso_estimated_score(spec: dict[str, Any]) -> float:
@@ -249,7 +304,7 @@ def _format_requirements_for_prompt(requirements: list[dict[str, Any]]) -> str:
 
 
 def _parse_llm_response(response_text: str) -> dict[str, Any] | None:
-    """Parse LLM response to extract JSON."""
+    """Parse LLM response to extract JSON (fallback for non-tool-use responses)."""
     # Try to extract JSON from response
     text = response_text.strip()
 
@@ -272,15 +327,33 @@ def _parse_llm_response(response_text: str) -> dict[str, Any] | None:
         return None
 
 
+def _parse_tool_use_response(response) -> dict[str, Any] | None:
+    """Parse tool_use response from Anthropic API.
+
+    Args:
+        response: Anthropic API response object.
+
+    Returns:
+        Parsed team plan dict or None if no tool_use found.
+    """
+    content = getattr(response, 'content', None)
+    if not content:
+        return None
+
+    for block in content:
+        if getattr(block, 'type', None) == 'tool_use':
+            if getattr(block, 'name', None) == 'save_team_plan':
+                return getattr(block, 'input', None)
+
+    return None
+
+
 def suggest_agents_for_requirements(
     requirements: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Suggest agents by analyzing ALL requirements holistically.
 
-    Instead of suggesting one agent per requirement, this function:
-    1. Combines all requirements into a comprehensive overview
-    2. Asks LLM to analyze the entire project scope
-    3. Returns a unified team structure with roles that cover multiple requirements
+    Uses Tool Use (function calling) for reliable structured output.
 
     Args:
         requirements: List of requirement dicts with 'id', 'content', and optional 'skills'.
@@ -288,103 +361,102 @@ def suggest_agents_for_requirements(
     Returns:
         Dict with 'suggestions' (team roles), 'reasoning', 'complexity'.
     """
-    import asyncio
-    from agentscope.scripts._llm_utils import initialize_llm
+    from agentscope.scripts._llm_config import get_agent_llm_config
 
     if not requirements:
         raise ValueError("Requirements list cannot be empty")
 
-    # Initialize LLM
-    llm, provider = initialize_llm("auto")
-    logger.info("LLM initialized for holistic team planning: %s", provider)
+    # Initialize LLM client
+    cfg = get_agent_llm_config()
+    provider = cfg["provider"]
+    api_key = cfg["api_key"]
+    base_url = cfg["base_url"]
+    model = cfg["model"]
+
+    if not api_key or not provider:
+        raise ValueError("AGENT_LLM_PROVIDER or AGENT_LLM_API_KEY not configured")
+
+    logger.info("LLM initialized for holistic team planning: provider=%s, model=%s", provider, model)
 
     # Format all requirements into a single prompt
     requirements_text = _format_requirements_for_prompt(requirements)
     prompt = TEAM_PLANNING_PROMPT.format(requirements_text=requirements_text)
-
-    # Single LLM call for holistic analysis (handle async if needed)
-    logger.info("Calling LLM for holistic team planning with %d requirements", len(requirements))
-
-    # Format as messages for LLM
     messages = [{"role": "user", "content": prompt}]
 
-    # Call LLM - handle both sync and async cases
-    result = llm(messages)
-    if asyncio.iscoroutine(result):
-        # LLM is async, need to run it
-        try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                # Already in async context, create task
-                import concurrent.futures
-                with concurrent.futures.ThreadPoolExecutor() as pool:
-                    response = pool.submit(asyncio.run, result).result()
-            else:
-                response = loop.run_until_complete(result)
-        except RuntimeError:
-            # No event loop, create one
-            response = asyncio.run(result)
-    else:
-        response = result
+    logger.info("Calling LLM for holistic team planning with %d requirements", len(requirements))
 
-    # Extract response text - use try/except to handle various response types
-    response_text = None
-    if isinstance(response, str):
-        response_text = response
-    elif isinstance(response, list):
-        # List of content blocks (e.g., from Anthropic API)
-        text_parts = []
-        for item in response:
-            if isinstance(item, str):
-                text_parts.append(item)
-            elif isinstance(item, dict):
-                text_parts.append(item.get('text', ''))
-            elif hasattr(item, 'text'):
-                text_parts.append(item.text)
-        response_text = ''.join(text_parts)
-    elif isinstance(response, dict):
-        # Dict-like response (e.g., from some LLM APIs)
-        content = response.get('text') or response.get('content')
-        if isinstance(content, list):
-            # content is a list of blocks
-            text_parts = []
-            for item in content:
-                if isinstance(item, str):
-                    text_parts.append(item)
-                elif isinstance(item, dict):
-                    text_parts.append(item.get('text', ''))
-            response_text = ''.join(text_parts)
-        else:
-            response_text = content or str(response)
-    else:
-        # Object with attributes
-        try:
-            response_text = getattr(response, 'text', None)
-        except (KeyError, TypeError):
-            pass
-        if response_text is None:
-            try:
-                content = getattr(response, 'content', None)
-                if isinstance(content, list):
-                    # content is a list of blocks
-                    text_parts = []
-                    for item in content:
-                        if isinstance(item, str):
-                            text_parts.append(item)
-                        elif isinstance(item, dict):
-                            text_parts.append(item.get('text', ''))
-                        elif hasattr(item, 'text'):
-                            text_parts.append(item.text)
-                    response_text = ''.join(text_parts)
-                else:
-                    response_text = content
-            except (KeyError, TypeError):
-                pass
-        if response_text is None:
-            response_text = str(response)
+    parsed = None
 
-    # Parse LLM response
-    parsed = _parse_llm_response(response_text)
+    # Use Tool Use for Anthropic-compatible providers
+    if provider in ("zhipu-anthropic", "minimax", "anthropic"):
+        from anthropic import Anthropic
+
+        extra_kwargs = {}
+        if provider == "zhipu-anthropic":
+            extra_kwargs["default_headers"] = {"Authorization": f"Bearer {api_key}"}
+
+        client = Anthropic(api_key=api_key, base_url=base_url, **extra_kwargs)
+
+        response = client.messages.create(
+            model=model,
+            system="你是一个专业的项目团队规划专家。",
+            messages=messages,
+            max_tokens=4000,
+            tools=[TEAM_PLANNING_TOOL],
+        )
+
+        # Parse tool_use response
+        parsed = _parse_tool_use_response(response)
+
+        # Fallback to text parsing if no tool_use
+        if not parsed:
+            response_text = ""
+            for block in getattr(response, 'content', []):
+                if getattr(block, 'type', None) == 'text':
+                    response_text += getattr(block, 'text', '')
+            if response_text:
+                parsed = _parse_llm_response(response_text)
+
+    elif provider in ("siliconflow", "openai"):
+        # OpenAI-compatible API with function calling
+        from openai import OpenAI
+
+        client = OpenAI(api_key=api_key, base_url=base_url)
+
+        # Convert Anthropic tool format to OpenAI function format
+        openai_tools = [{
+            "type": "function",
+            "function": {
+                "name": TEAM_PLANNING_TOOL["name"],
+                "description": TEAM_PLANNING_TOOL["description"],
+                "parameters": TEAM_PLANNING_TOOL["input_schema"],
+            }
+        }]
+
+        response = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            max_tokens=4000,
+            tools=openai_tools,
+        )
+
+        # Parse function call response
+        choice = response.choices[0] if response.choices else None
+        if choice and choice.message.tool_calls:
+            tool_call = choice.message.tool_calls[0]
+            if tool_call.function.name == "save_team_plan":
+                try:
+                    parsed = json.loads(tool_call.function.arguments)
+                except json.JSONDecodeError:
+                    logger.warning("Failed to parse OpenAI function arguments")
+
+        # Fallback to text parsing
+        if not parsed and choice and choice.message.content:
+            parsed = _parse_llm_response(choice.message.content)
+
+    else:
+        raise ValueError(f"Unknown provider: {provider}")
+
     if not parsed:
         logger.error("Failed to parse LLM response, returning empty suggestions")
         return {

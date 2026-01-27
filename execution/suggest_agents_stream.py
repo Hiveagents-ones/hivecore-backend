@@ -5,11 +5,12 @@ This module provides a streaming version of the agent suggestion service,
 delivering incremental results via Server-Sent Events (SSE) as the LLM
 generates role planning and agent matching progresses.
 
+Uses Tool Use (function calling) for reliable structured output.
+
 SSE Event Types:
 - planning_start: LLM planning begins
-- role_start: A new role begins streaming
-- role_token: Incremental content for a role
-- role_end: A role is fully parsed
+- planning_progress: Incremental JSON content during tool_use streaming
+- role_parsed: A role has been parsed from tool_use input
 - matching_start: Agent matching phase begins
 - agent_matched: A role has been matched with an agent
 - done: All processing complete
@@ -23,6 +24,7 @@ from typing import Any, Generator
 
 from .suggest_agents import (
     TEAM_PLANNING_PROMPT,
+    TEAM_PLANNING_TOOL,
     _find_best_library_agent_for_role,
     _compute_metaso_estimated_score,
     _format_requirements_for_prompt,
@@ -39,9 +41,9 @@ def _format_sse_event(event_type: str, data: dict[str, Any]) -> str:
 def suggest_agents_stream(
     requirements: list[dict[str, Any]],
 ) -> Generator[str, None, None]:
-    """Stream agent suggestions using SSE format.
+    """Stream agent suggestions using SSE format with Tool Use.
 
-    Phase 1: LLM streams role planning (role_start/role_token/role_end)
+    Phase 1: LLM streams tool_use for team planning
     Phase 2: Match each role with library agents (agent_matched)
 
     Args:
@@ -61,13 +63,13 @@ def suggest_agents_stream(
         yield _format_sse_event("error", {"error": "Requirements list cannot be empty", "phase": "init"})
         return
 
-    # --- Phase 1: LLM Streaming Role Planning ---
+    # --- Phase 1: LLM Streaming Role Planning with Tool Use ---
     yield _format_sse_event("planning_start", {
         "totalRequirements": len(requirements),
         "message": "AI is analyzing requirements and planning team structure...",
     })
 
-    # Initialize sync LLM client directly (like chat_service.py)
+    # Initialize LLM client
     try:
         cfg = get_agent_llm_config()
         provider = cfg["provider"]
@@ -77,19 +79,6 @@ def suggest_agents_stream(
 
         if not api_key or not provider:
             raise ValueError("AGENT_LLM_PROVIDER or AGENT_LLM_API_KEY not configured")
-
-        if provider in ("zhipu-anthropic", "minimax", "anthropic"):
-            from anthropic import Anthropic
-            extra_kwargs = {}
-            if provider == "zhipu-anthropic":
-                # Zhipu uses Bearer token auth instead of standard x-api-key
-                extra_kwargs["default_headers"] = {"Authorization": f"Bearer {api_key}"}
-            client = Anthropic(api_key=api_key, base_url=base_url, **extra_kwargs)
-        elif provider in ("siliconflow", "openai"):
-            from openai import OpenAI
-            client = OpenAI(api_key=api_key, base_url=base_url)
-        else:
-            raise ValueError(f"Unknown provider: {provider}")
 
         logger.info("[suggest_agents_stream] Using provider=%s, model=%s", provider, model)
     except Exception as e:
@@ -101,187 +90,160 @@ def suggest_agents_stream(
     prompt = TEAM_PLANNING_PROMPT.format(requirements_text=requirements_text)
     messages = [{"role": "user", "content": prompt}]
 
-    try:
-        # Create streaming LLM call
-        if provider in ("zhipu-anthropic", "minimax", "anthropic"):
-            system_message = ""
-            api_messages = messages
+    parsed_plan = None
+
+    # Use Tool Use for Anthropic-compatible providers
+    if provider in ("zhipu-anthropic", "minimax", "anthropic"):
+        from anthropic import Anthropic
+
+        extra_kwargs = {}
+        if provider == "zhipu-anthropic":
+            extra_kwargs["default_headers"] = {"Authorization": f"Bearer {api_key}"}
+
+        client = Anthropic(api_key=api_key, base_url=base_url, **extra_kwargs)
+
+        try:
             stream = client.messages.create(
                 model=model,
-                system=system_message,
-                messages=api_messages,
+                system="你是一个专业的项目团队规划专家。",
+                messages=messages,
                 max_tokens=4000,
+                tools=[TEAM_PLANNING_TOOL],
                 stream=True,
             )
-        else:
-            # OpenAI-compatible API
+        except Exception as e:
+            logger.error("Failed to create LLM stream: %s", e)
+            yield _format_sse_event("error", {"error": f"LLM stream creation failed: {str(e)}", "phase": "planning"})
+            return
+
+        # Process streaming tool_use events
+        tool_use_started = False
+        tool_use_json = ""
+
+        try:
+            for event in stream:
+                event_type = getattr(event, 'type', None)
+
+                if event_type == 'content_block_start':
+                    block = getattr(event, 'content_block', None)
+                    if block and getattr(block, 'type', None) == 'tool_use':
+                        tool_name = getattr(block, 'name', None)
+                        if tool_name == 'save_team_plan':
+                            tool_use_started = True
+                            tool_use_json = ""
+                            yield _format_sse_event("planning_progress", {
+                                "message": "Generating team structure...",
+                            })
+
+                elif event_type == 'content_block_delta':
+                    delta = getattr(event, 'delta', None)
+                    if delta and tool_use_started:
+                        # input_json_delta contains incremental JSON
+                        json_delta = getattr(delta, 'partial_json', None)
+                        if json_delta:
+                            tool_use_json += json_delta
+                            # Send progress event periodically
+                            if len(tool_use_json) % 200 == 0:
+                                yield _format_sse_event("planning_progress", {
+                                    "bytesReceived": len(tool_use_json),
+                                })
+
+                elif event_type == 'content_block_stop':
+                    if tool_use_started:
+                        # Parse the complete tool_use JSON
+                        try:
+                            parsed_plan = json.loads(tool_use_json)
+                            logger.info("[suggest_agents_stream] Parsed tool_use: %d roles", len(parsed_plan.get('roles', [])))
+                        except json.JSONDecodeError as e:
+                            logger.error("Failed to parse tool_use JSON: %s", e)
+
+                        tool_use_started = False
+
+        except Exception as e:
+            logger.error("Error during LLM streaming: %s", e)
+            yield _format_sse_event("error", {"error": f"LLM streaming error: {str(e)}", "phase": "planning"})
+            return
+
+    elif provider in ("siliconflow", "openai"):
+        # OpenAI-compatible API with function calling
+        from openai import OpenAI
+
+        client = OpenAI(api_key=api_key, base_url=base_url)
+
+        # Convert Anthropic tool format to OpenAI function format
+        openai_tools = [{
+            "type": "function",
+            "function": {
+                "name": TEAM_PLANNING_TOOL["name"],
+                "description": TEAM_PLANNING_TOOL["description"],
+                "parameters": TEAM_PLANNING_TOOL["input_schema"],
+            }
+        }]
+
+        try:
             stream = client.chat.completions.create(
                 model=model,
                 messages=messages,
-                temperature=0.7,
                 max_tokens=4000,
+                tools=openai_tools,
                 stream=True,
             )
-    except Exception as e:
-        logger.error("Failed to create LLM stream: %s", e)
-        yield _format_sse_event("error", {"error": f"LLM stream creation failed: {str(e)}", "phase": "planning"})
-        return
+        except Exception as e:
+            logger.error("Failed to create LLM stream: %s", e)
+            yield _format_sse_event("error", {"error": f"LLM stream creation failed: {str(e)}", "phase": "planning"})
+            return
 
-    # Character-level JSON incremental parsing state
-    full_response = ""
-    json_block_started = False
-    roles_array_started = False
-    brace_count = 0
-    bracket_count = 0
-    in_string = False
-    escape_next = False
-    current_role_started = False
-    current_role_buffer = ""
-    sent_role_count = 0
+        # Process streaming function call events
+        function_call_json = ""
 
-    def process_char(char: str) -> list[dict[str, Any]]:
-        """Process a single character and generate streaming events."""
-        nonlocal brace_count, bracket_count, in_string, escape_next
-        nonlocal current_role_started, current_role_buffer, sent_role_count
-
-        events = []
-
-        if escape_next:
-            escape_next = False
-            if current_role_started and brace_count >= 1:
-                current_role_buffer += char
-                events.append({"type": "role_token", "data": {"index": sent_role_count, "content": char}})
-            return events
-
-        if char == '\\' and in_string:
-            escape_next = True
-            if current_role_started and brace_count >= 1:
-                current_role_buffer += char
-                events.append({"type": "role_token", "data": {"index": sent_role_count, "content": char}})
-            return events
-
-        if char == '"' and not escape_next:
-            in_string = not in_string
-            if current_role_started and brace_count >= 1:
-                current_role_buffer += char
-                events.append({"type": "role_token", "data": {"index": sent_role_count, "content": char}})
-            return events
-
-        if in_string:
-            if current_role_started and brace_count >= 1:
-                current_role_buffer += char
-                events.append({"type": "role_token", "data": {"index": sent_role_count, "content": char}})
-            return events
-
-        # Outside string - track structure
-        if char == '{':
-            prev_brace = brace_count
-            brace_count += 1
-            if prev_brace == 0 and brace_count == 1:
-                # New role object starts
-                current_role_started = True
-                current_role_buffer = "{"
-                events.append({"type": "role_start", "data": {"index": sent_role_count}})
-            elif current_role_started:
-                current_role_buffer += char
-                events.append({"type": "role_token", "data": {"index": sent_role_count, "content": char}})
-        elif char == '}':
-            brace_count -= 1
-            if brace_count == 0 and current_role_started:
-                # Role object complete
-                current_role_buffer += "}"
-                # Try to parse the complete role JSON
-                role_data = None
-                try:
-                    role_data = json.loads(current_role_buffer)
-                except json.JSONDecodeError:
-                    logger.warning("Failed to parse role JSON: %s", current_role_buffer[:100])
-
-                events.append({"type": "role_end", "data": {
-                    "index": sent_role_count,
-                    "role": role_data,
-                }})
-                sent_role_count += 1
-                current_role_started = False
-                current_role_buffer = ""
-            elif current_role_started:
-                current_role_buffer += char
-                events.append({"type": "role_token", "data": {"index": sent_role_count, "content": char}})
-        elif char == '[':
-            bracket_count += 1
-            if current_role_started:
-                current_role_buffer += char
-                events.append({"type": "role_token", "data": {"index": sent_role_count, "content": char}})
-        elif char == ']':
-            bracket_count -= 1
-            if current_role_started:
-                current_role_buffer += char
-                events.append({"type": "role_token", "data": {"index": sent_role_count, "content": char}})
-        else:
-            if current_role_started and brace_count >= 1:
-                current_role_buffer += char
-                events.append({"type": "role_token", "data": {"index": sent_role_count, "content": char}})
-
-        return events
-
-    try:
-        for event in stream:
-            token = None
-            if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
-                if hasattr(event, 'type'):
-                    if event.type == 'content_block_delta' and hasattr(event.delta, 'text'):
-                        token = event.delta.text
-            else:
+        try:
+            for event in stream:
                 if hasattr(event, 'choices') and event.choices:
                     delta = event.choices[0].delta
-                    if hasattr(delta, 'content') and delta.content:
-                        token = delta.content
+                    if hasattr(delta, 'tool_calls') and delta.tool_calls:
+                        tool_call = delta.tool_calls[0]
+                        if hasattr(tool_call, 'function') and tool_call.function:
+                            args_delta = getattr(tool_call.function, 'arguments', '')
+                            if args_delta:
+                                function_call_json += args_delta
+                                if len(function_call_json) % 200 == 0:
+                                    yield _format_sse_event("planning_progress", {
+                                        "bytesReceived": len(function_call_json),
+                                    })
 
-            if not token:
-                continue
+            # Parse the complete function call JSON
+            if function_call_json:
+                try:
+                    parsed_plan = json.loads(function_call_json)
+                    logger.info("[suggest_agents_stream] Parsed function call: %d roles", len(parsed_plan.get('roles', [])))
+                except json.JSONDecodeError as e:
+                    logger.error("Failed to parse function call JSON: %s", e)
 
-            full_response += token
+        except Exception as e:
+            logger.error("Error during LLM streaming: %s", e)
+            yield _format_sse_event("error", {"error": f"LLM streaming error: {str(e)}", "phase": "planning"})
+            return
 
-            # Detect JSON block start
-            if not json_block_started:
-                if '```json' in full_response or ('{' in full_response and '"roles"' in full_response):
-                    json_block_started = True
-
-            # Detect roles array start
-            if json_block_started and not roles_array_started:
-                if '"roles"' in full_response:
-                    # Find the '[' after "roles"
-                    roles_pos = full_response.find('"roles"')
-                    array_start = full_response.find('[', roles_pos)
-                    if array_start != -1:
-                        roles_array_started = True
-                        # Process already buffered content after '['
-                        initial_content = full_response[array_start + 1:]
-                        for char in initial_content:
-                            for evt in process_char(char):
-                                yield _format_sse_event(evt["type"], evt["data"])
-                        continue
-
-            # Stream characters from current token
-            if roles_array_started:
-                for char in token:
-                    for evt in process_char(char):
-                        yield _format_sse_event(evt["type"], evt["data"])
-
-    except Exception as e:
-        logger.error("Error during LLM streaming: %s", e)
-        yield _format_sse_event("error", {"error": f"LLM streaming error: {str(e)}", "phase": "planning"})
+    else:
+        yield _format_sse_event("error", {"error": f"Unknown provider: {provider}", "phase": "init"})
         return
 
-    # --- Parse full response as fallback ---
-    parsed_roles = _parse_roles_from_response(full_response)
-    if not parsed_roles and sent_role_count == 0:
-        yield _format_sse_event("error", {"error": "Failed to parse any roles from LLM response", "phase": "planning"})
+    # Check if we got valid roles
+    if not parsed_plan or not parsed_plan.get('roles'):
+        yield _format_sse_event("error", {"error": "Failed to parse team plan from LLM response", "phase": "planning"})
         return
+
+    roles_to_match = parsed_plan.get('roles', [])
+
+    # Send role_parsed events for each role
+    for i, role in enumerate(roles_to_match):
+        yield _format_sse_event("role_parsed", {
+            "index": i,
+            "role": role,
+        })
 
     # --- Phase 2: Agent Matching ---
-    roles_to_match = parsed_roles if parsed_roles else []
-    total_roles = len(roles_to_match) if roles_to_match else sent_role_count
+    total_roles = len(roles_to_match)
 
     yield _format_sse_event("matching_start", {
         "totalRoles": total_roles,
@@ -361,24 +323,17 @@ def suggest_agents_stream(
         })
 
     # --- Done ---
-    # Extract reasoning and complexity from full response
-    parsed_full = _parse_full_response(full_response)
-    reasoning = parsed_full.get("reasoning", "") if parsed_full else ""
-    complexity = parsed_full.get("complexity", "medium") if parsed_full else "medium"
+    # Extract reasoning and complexity from parsed_plan
+    reasoning = parsed_plan.get("reasoning", "") if parsed_plan else ""
+    complexity = parsed_plan.get("complexity", "medium") if parsed_plan else "medium"
+    project_analysis = parsed_plan.get("project_analysis", "") if parsed_plan else ""
 
     yield _format_sse_event("done", {
         "suggestions": suggestions,
         "reasoning": reasoning,
         "complexity": complexity,
+        "projectAnalysis": project_analysis,
     })
-
-
-def _parse_roles_from_response(response_text: str) -> list[dict[str, Any]]:
-    """Parse roles array from LLM response text."""
-    parsed = _parse_full_response(response_text)
-    if parsed:
-        return parsed.get("roles", [])
-    return []
 
 
 def _compute_parent_requirement_indices(
@@ -452,39 +407,3 @@ def _compute_parent_requirement_indices(
     return sorted(set(indices)) if indices else list(range(len(requirements)))
 
 
-def _parse_full_response(response_text: str) -> dict[str, Any] | None:
-    """Parse the full JSON response from LLM output."""
-    text = response_text.strip()
-
-    # Remove markdown code blocks if present
-    if "```json" in text:
-        start = text.find("```json") + 7
-        end = text.find("```", start)
-        if end > start:
-            text = text[start:end].strip()
-    elif "```" in text:
-        start = text.find("```") + 3
-        end = text.find("```", start)
-        if end > start:
-            text = text[start:end].strip()
-
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        # Try to find JSON object in text
-        brace_start = text.find('{')
-        if brace_start != -1:
-            # Find matching closing brace
-            depth = 0
-            for i in range(brace_start, len(text)):
-                if text[i] == '{':
-                    depth += 1
-                elif text[i] == '}':
-                    depth -= 1
-                    if depth == 0:
-                        try:
-                            return json.loads(text[brace_start:i + 1])
-                        except json.JSONDecodeError:
-                            break
-        logger.warning("Failed to parse full LLM response as JSON")
-        return None
