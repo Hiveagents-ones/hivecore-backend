@@ -278,18 +278,33 @@ def _collect_project_mcp_configs(project) -> dict:
                 if name in mcp_servers:
                     continue
 
-                # Build Claude Code MCP server config
-                server_config = {
-                    'command': config.get('command', ''),
-                    'args': config.get('args', []),
-                }
-                if config.get('env'):
-                    server_config['env'] = config.get('env')
+                # Build Claude Code MCP server config based on transport type
+                transport = config.get('transport', 'stdio')
 
-                if server_config['command']:
+                if transport == 'websocket' or config.get('url'):
+                    # WebSocket MCP server
+                    url = config.get('url', '')
+                    if url:
+                        server_config = {
+                            'transport': 'websocket',
+                            'url': url,
+                        }
+                        mcp_servers[name] = server_config
+                        logger.debug(
+                            f"[_collect_project_mcp_configs] Added WebSocket MCP: {name} "
+                            f"(from agent {tm.agent.name})"
+                        )
+                elif config.get('command'):
+                    # Stdio MCP server
+                    server_config = {
+                        'command': config.get('command', ''),
+                        'args': config.get('args', []),
+                    }
+                    if config.get('env'):
+                        server_config['env'] = config.get('env')
                     mcp_servers[name] = server_config
                     logger.debug(
-                        f"[_collect_project_mcp_configs] Added MCP: {name} "
+                        f"[_collect_project_mcp_configs] Added Stdio MCP: {name} "
                         f"(from agent {tm.agent.name})"
                     )
 

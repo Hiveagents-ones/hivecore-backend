@@ -294,7 +294,8 @@ def search_and_get_mcp_configs(
     *,
     max_results: int = 5,
     api_key: str | None = None,
-    stdio_only: bool = True,
+    stdio_only: bool = False,
+    prefer_stdio: bool = True,
 ) -> list[dict[str, Any]]:
     """Search Smithery and return ready-to-use MCP configurations.
 
@@ -304,32 +305,47 @@ def search_and_get_mcp_configs(
         query: Search query for MCP servers.
         max_results: Maximum number of results to return.
         api_key: Optional API key (defaults to env var).
-        stdio_only: If True (default), only return stdio-based servers
-                   that can be run locally with command/args.
-                   Set to False to include WebSocket remote servers.
+        stdio_only: If True, only return stdio-based servers.
+                   Default is False to include all types.
+        prefer_stdio: If True (default), sort results to put stdio
+                     servers first, before websocket servers.
 
     Returns:
         List of MCP configuration dicts ready for MCPServerConfig.
+        Each dict has either:
+        - stdio: {"name", "command", "args", "transport": "stdio"}
+        - websocket: {"name", "url", "transport": "websocket"}
     """
     client = SmitheryRegistryClient(api_key)
     if not client.is_available:
         return []
 
+    # Search without filtering to get all types
     servers = client.search_servers(
         query,
-        page_size=max_results * 2,
-        stdio_only=stdio_only,
+        page_size=max_results * 3,
+        stdio_only=False,  # Get all, filter later
     )
-    configs = []
 
-    for server in servers[:max_results * 2]:
+    stdio_configs = []
+    websocket_configs = []
+
+    for server in servers:
         config = client.get_mcp_server_config(server.qualified_name)
         if config:
-            # For stdio_only mode, verify the config has command
-            if stdio_only and not config.get("command"):
-                continue
-            configs.append(config)
-            if len(configs) >= max_results:
-                break
+            # Add transport type for clarity
+            if config.get("command"):
+                config["transport"] = "stdio"
+                stdio_configs.append(config)
+            elif config.get("url") or config.get("transport") == "websocket":
+                config["transport"] = "websocket"
+                if not stdio_only:
+                    websocket_configs.append(config)
 
-    return configs
+    # Combine results, preferring stdio if requested
+    if prefer_stdio:
+        configs = stdio_configs + websocket_configs
+    else:
+        configs = websocket_configs + stdio_configs
+
+    return configs[:max_results]
