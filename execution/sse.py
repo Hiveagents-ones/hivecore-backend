@@ -267,10 +267,18 @@ class ExecutionSSEView(APIView):
             except Exception:
                 pass  # Fallback to model fields if query fails
 
+        # Get total rounds for this project
+        total_rounds = 1
+        if execution_round.project_id:
+            total_rounds = ExecutionRound.objects.filter(
+                project_id=execution_round.project_id
+            ).count()
+
         state = {
             'execution_round_id': str(execution_round.id),
             'status': execution_round.status,
             'round_number': execution_round.round_number,
+            'total_rounds': total_rounds,
             'started_at': execution_round.started_at.isoformat() if execution_round.started_at else None,
             'completed_at': execution_round.completed_at.isoformat() if execution_round.completed_at else None,
             # Use UsageRecord stats as fallback when model fields are 0
@@ -306,6 +314,12 @@ class ExecutionSSEView(APIView):
             }
         except ExecutionProgress.DoesNotExist:
             state['progress'] = None
+
+        # Add acceptance results (for monitoring panel)
+        state['acceptance_map'] = execution_round.acceptance_map
+        state['total_requirements'] = execution_round.total_requirements
+        state['passed_requirements'] = execution_round.passed_requirements
+        state['failed_requirements'] = execution_round.failed_requirements
 
         # Add summary/error for completed executions
         if execution_round.status in ['completed', 'failed']:
