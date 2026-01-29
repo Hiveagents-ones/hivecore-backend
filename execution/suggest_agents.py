@@ -15,6 +15,89 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+
+# ---------------------------------------------------------------------------
+# MCP Discovery via Smithery
+# ---------------------------------------------------------------------------
+# Role to MCP search query mapping
+ROLE_MCP_QUERIES: dict[str, list[str]] = {
+    "前端": ["browser automation", "web testing"],
+    "frontend": ["browser automation", "web testing"],
+    "后端": ["database", "api"],
+    "backend": ["database", "api"],
+    "测试": ["browser automation", "testing"],
+    "qa": ["browser automation", "testing"],
+    "设计": ["figma", "design"],
+    "design": ["figma", "design"],
+    "数据": ["database", "sql"],
+    "database": ["database", "sql"],
+}
+
+
+def _search_mcp_for_role(
+    role: str,
+    skills: list[str],
+    max_results: int = 2,
+) -> list[dict[str, Any]]:
+    """Search Smithery for MCP servers relevant to a role.
+
+    Args:
+        role: The role name (e.g., "前端开发", "backend").
+        skills: List of skills for this role.
+        max_results: Maximum number of MCP configs to return.
+
+    Returns:
+        List of MCP configuration dicts ready for use.
+    """
+    try:
+        from agentscope.ones import search_and_get_mcp_configs
+    except ImportError:
+        logger.warning("[MCP] agentscope.ones not available, skipping MCP search")
+        return []
+
+    # Build search queries based on role and skills
+    queries: list[str] = []
+
+    # Check role-based queries
+    role_lower = role.lower()
+    for key, role_queries in ROLE_MCP_QUERIES.items():
+        if key in role_lower:
+            queries.extend(role_queries)
+            break
+
+    # Add skill-based queries (top 3 skills)
+    for skill in skills[:3]:
+        skill_lower = skill.lower()
+        # Skip generic skills
+        if skill_lower not in ("python", "javascript", "typescript", "java", "go"):
+            queries.append(skill_lower)
+
+    if not queries:
+        return []
+
+    # Search and collect unique configs
+    configs: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+
+    for query in queries[:3]:  # Limit to 3 queries
+        try:
+            results = search_and_get_mcp_configs(query, max_results=2)
+            for config in results:
+                name = config.get("name", "")
+                if name and name not in seen_names:
+                    seen_names.add(name)
+                    configs.append(config)
+                    if len(configs) >= max_results:
+                        break
+        except Exception as e:
+            logger.warning(f"[MCP] Smithery search failed for '{query}': {e}")
+
+        if len(configs) >= max_results:
+            break
+
+    logger.info(f"[MCP] Found {len(configs)} MCP configs for role '{role}'")
+    return configs
+
 # Team planning tool definition for structured output
 TEAM_PLANNING_TOOL = {
     "name": "save_team_plan",
@@ -502,6 +585,9 @@ def suggest_agents_for_requirements(
             # Create default search query from skills and role
             search_query = f"{role_name} {' '.join(skills[:3])} 最佳实践"
 
+        # Search for relevant MCP servers via Smithery
+        mcp_configs = _search_mcp_for_role(role_name, skills, max_results=2)
+
         suggestion = {
             "role": role_name,
             "metaso_agent": {
@@ -517,6 +603,7 @@ def suggest_agents_for_requirements(
                 "assigned_requirements": role_spec.get("assigned_requirements", []),
                 "priority": role_spec.get("priority", "medium"),
                 "search_query": search_query,
+                "mcp_configs": mcp_configs,  # MCP servers for this role
             },
             "library_agent": library_agent,
             "default_is_metaso": default_is_metaso,

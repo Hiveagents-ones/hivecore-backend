@@ -95,6 +95,78 @@ def _publish_status_change(execution_round, status: str, message: str = '', extr
     )
 
 
+def _load_agent_mcp_clients(agent_id: str) -> list:
+    """Load MCP clients from Agent's profile_json.mcp_configs.
+
+    Args:
+        agent_id: The agent ID (e.g., "metaso_frontend_abc123").
+
+    Returns:
+        List of initialized MCP clients, or empty list if none configured.
+    """
+    from api.models import Agent
+    from asgiref.sync import async_to_sync
+
+    # Find agent by runtime_agent_id or agent_no
+    agent = None
+    try:
+        # Try runtime_agent_id first
+        agent = Agent.objects.filter(runtime_agent_id=agent_id).first()
+        if not agent:
+            # Try agent_no
+            agent = Agent.objects.filter(agent_no=agent_id).first()
+        if not agent:
+            # Try matching partial ID in agent_no
+            agent = Agent.objects.filter(agent_no__icontains=agent_id.split('_')[-1]).first()
+    except Exception as e:
+        logger.warning(f"[_load_agent_mcp_clients] Failed to find agent {agent_id}: {e}")
+        return []
+
+    if not agent:
+        logger.debug(f"[_load_agent_mcp_clients] Agent {agent_id} not found in database")
+        return []
+
+    # Get MCP configs from profile_json
+    profile = agent.profile_json or {}
+    mcp_configs = profile.get('mcp_configs', [])
+
+    if not mcp_configs:
+        logger.debug(f"[_load_agent_mcp_clients] No MCP configs for agent {agent_id}")
+        return []
+
+    # Initialize MCP clients
+    clients = []
+    try:
+        from agentscope.mcp import StdIOStatefulClient
+
+        for config in mcp_configs:
+            name = config.get('name', 'unknown')
+            command = config.get('command', '')
+            args = config.get('args', [])
+
+            if not command:
+                logger.warning(f"[_load_agent_mcp_clients] Skipping MCP {name}: no command")
+                continue
+
+            try:
+                client = StdIOStatefulClient(
+                    name=name,
+                    command=command,
+                    args=args,
+                )
+                # Connect synchronously
+                async_to_sync(client.connect)()
+                clients.append(client)
+                logger.info(f"[_load_agent_mcp_clients] Connected MCP: {name}")
+            except Exception as e:
+                logger.warning(f"[_load_agent_mcp_clients] Failed to connect MCP {name}: {e}")
+
+    except ImportError:
+        logger.warning("[_load_agent_mcp_clients] agentscope.mcp not available")
+
+    return clients
+
+
 def _save_claude_code_usage(result, execution_round, checkpoint, tool_call):
     """Save ClaudeCode token usage to UsageRecord table.
 
@@ -1265,9 +1337,18 @@ def execute_tool_task(
         )
         logger.info(f"[execute_tool_task] SSE context set: execution_round_id={execution_round_id}")
 
+        # ⭐ 从 Agent 的 profile_json 加载 MCP 配置
+        mcp_clients = []
+        try:
+            mcp_clients = _load_agent_mcp_clients(checkpoint.agent_id)
+            if mcp_clients:
+                logger.info(f"[execute_tool_task] Loaded {len(mcp_clients)} MCP clients for agent {checkpoint.agent_id}")
+        except Exception as e:
+            logger.warning(f"[execute_tool_task] Failed to load MCP clients: {e}")
+
         # Execute the tool
         from agentscope.scripts.hive_toolkit import HiveToolkitManager
-        toolkit_manager = HiveToolkitManager()
+        toolkit_manager = HiveToolkitManager(mcp_clients=mcp_clients if mcp_clients else None)
         toolkit = toolkit_manager.build_toolkit()
 
         # ⭐ 记录工具执行开始时间

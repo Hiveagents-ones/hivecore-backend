@@ -927,7 +927,7 @@ class CreateMetasoAgentView(APIView):
         import uuid
         agent_no = f"metaso_{uuid.uuid4().hex[:8]}"
 
-        # Create the agent (Agent is a system-level resource, no tenant field)
+        # Create the agent with full spec data for matching
         agent = Agent.objects.create(
             name=spec['name'],
             agent_no=agent_no,
@@ -936,6 +936,12 @@ class CreateMetasoAgentView(APIView):
             preview='',
             avatar='',
             cost_per_min=0.0,
+            # Store skills/domains for agent matching/reuse
+            skills=spec.get('skills', []),
+            domains=spec.get('domains', []),
+            profile_json=spec,
+            source_type=Agent.SourceType.METASO,
+            tenant=tenant,
         )
 
         # Return created agent
@@ -994,7 +1000,7 @@ class BatchCreateMetasoAgentView(APIView):
                 # Generate a unique agent_no
                 agent_no = f"metaso_{uuid.uuid4().hex[:8]}"
 
-                # Create the agent
+                # Create the agent with full spec data for matching
                 agent = Agent.objects.create(
                     name=spec['name'],
                     agent_no=agent_no,
@@ -1003,6 +1009,12 @@ class BatchCreateMetasoAgentView(APIView):
                     preview='',
                     avatar='',
                     cost_per_min=0.0,
+                    # Store skills/domains for agent matching/reuse
+                    skills=spec.get('skills', []),
+                    domains=spec.get('domains', []),
+                    profile_json=spec,
+                    source_type=Agent.SourceType.METASO,
+                    tenant=tenant,
                 )
 
                 results.append({
