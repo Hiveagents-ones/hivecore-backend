@@ -458,8 +458,10 @@ class HiveCoreRunner:
         """从 ECS 容器同步生成的文件到数据库 artifacts。
 
         在执行完成后、容器停止之前调用此方法，
-        从 ECS workspace 中提取所有生成的文件，
+        从 ECS workspace 的 delivery/ 目录中提取最终交付文件，
         并保存为 ExecutionArtifact 记录。
+
+        只同步 delivery/ 目录下的文件，排除 working/ 等中间目录。
 
         Args:
             execution_round: 执行轮次实例
@@ -472,22 +474,33 @@ class HiveCoreRunner:
             await self._update_progress_async("syncing_files", "", "Syncing generated files", 92)
 
             # 1. 列出工作区中的所有文件
-            files = await self._runtime_workspace.list_files_async(max_files=50)
-            if not files:
+            all_files = await self._runtime_workspace.list_files_async(max_files=100)
+            if not all_files:
                 logger.info("[HiveCoreRunner] No files to sync from workspace")
                 return
 
-            logger.info(f"[HiveCoreRunner] Found {len(files)} files to sync: {files}")
+            # 2. 只保留 delivery/ 目录下的文件（最终交付产物）
+            # 排除 working/, .git/ 等中间目录
+            delivery_files = [
+                f for f in all_files
+                if f.startswith("delivery/") and not f.startswith("delivery/.git")
+            ]
 
-            # 2. 读取文件内容
-            file_contents = await self._runtime_workspace.read_files_async(files, max_files=20)
+            if not delivery_files:
+                logger.info("[HiveCoreRunner] No delivery files to sync (no delivery/ directory)")
+                return
+
+            logger.info(f"[HiveCoreRunner] Found {len(delivery_files)} delivery files to sync: {delivery_files}")
+
+            # 3. 读取文件内容
+            file_contents = await self._runtime_workspace.read_files_async(delivery_files, max_files=50)
             if not file_contents:
                 logger.warning("[HiveCoreRunner] Failed to read file contents")
                 return
 
             logger.info(f"[HiveCoreRunner] Read {len(file_contents)} files")
 
-            # 3. 保存每个文件为 ExecutionArtifact
+            # 4. 保存每个文件为 ExecutionArtifact
             from execution.models import ExecutionArtifact
             from execution.storage import store_artifact_content
             import os
@@ -496,8 +509,14 @@ class HiveCoreRunner:
                 if not content:
                     continue
 
+                # 移除 delivery/ 前缀，使文件路径更简洁
+                # delivery/src/App.js -> src/App.js
+                clean_path = file_path
+                if file_path.startswith("delivery/"):
+                    clean_path = file_path[len("delivery/"):]
+
                 # 确定 artifact 类型和语言
-                ext = os.path.splitext(file_path)[1].lower()
+                ext = os.path.splitext(clean_path)[1].lower()
                 artifact_type = 'code'
                 language = ''
                 content_type = 'text/plain'
@@ -524,7 +543,7 @@ class HiveCoreRunner:
                     # 存储 artifact 内容（自动决定存储在 DB 还是 S3）
                     content_for_db, content_hash, size_bytes, s3_key = store_artifact_content(
                         execution_round_id=str(execution_round.id),
-                        file_path=file_path,
+                        file_path=clean_path,
                         content=content,
                         content_type=content_type,
                     )
@@ -533,11 +552,11 @@ class HiveCoreRunner:
                     def _create_artifact():
                         artifact, created = ExecutionArtifact.objects.update_or_create(
                             execution_round=execution_round,
-                            file_path=file_path,
+                            file_path=clean_path,
                             defaults={
                                 'tenant': execution_round.tenant,
                                 'artifact_type': artifact_type,
-                                'file_name': os.path.basename(file_path),
+                                'file_name': os.path.basename(clean_path),
                                 'language': language,
                                 'content': content_for_db,
                                 'content_hash': content_hash,
@@ -559,7 +578,7 @@ class HiveCoreRunner:
                         }
                         File.objects.update_or_create(
                             project=execution_round.project,
-                            name=os.path.basename(file_path),
+                            name=os.path.basename(clean_path),
                             defaults={
                                 'file_type': file_type_map.get(artifact_type, File.FileType.OTHER),
                                 'size': size_bytes,
@@ -572,11 +591,11 @@ class HiveCoreRunner:
 
                     logger.info(
                         f"[HiveCoreRunner] Artifact {'created' if created else 'updated'}: "
-                        f"{file_path} ({size_bytes} bytes)"
+                        f"{clean_path} ({size_bytes} bytes)"
                     )
 
                 except Exception as e:
-                    logger.warning(f"[HiveCoreRunner] Failed to save artifact {file_path}: {e}")
+                    logger.warning(f"[HiveCoreRunner] Failed to save artifact {clean_path}: {e}")
 
             await self._update_progress_async("syncing_files", "", "Files synced successfully", 95)
             logger.info(f"[HiveCoreRunner] Synced {len(file_contents)} artifacts to database")
