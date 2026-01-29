@@ -458,6 +458,12 @@ class MetasoAgentSerializer(serializers.Serializer):
         allow_blank=True,
         help_text='Search query for building knowledge base',
     )
+    mcp_configs = serializers.ListField(
+        child=serializers.DictField(),
+        required=False,
+        default=list,
+        help_text='MCP server configurations for this agent (from Smithery)',
+    )
 
 
 class LibraryAgentSerializer(serializers.Serializer):
