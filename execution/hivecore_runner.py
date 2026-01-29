@@ -1198,7 +1198,10 @@ class HiveCoreRunner:
 
             # 4. 同步 ProjectMemory
             await self._update_progress_async("syncing_memory", "", "Syncing project memory", 30)
-            project_memory = ProjectMemoryAdapter.from_project(self.project)
+            project_memory = ProjectMemoryAdapter.from_project(
+                self.project,
+                workspace_dir=str(self.workspace_dir),
+            )
             # 设置到 execution loop
             self._execution_loop._project_memories[str(self.project.id)] = project_memory
 

@@ -14,11 +14,15 @@ class ProjectMemoryAdapter:
     """ProjectMemory 适配器。"""
 
     @staticmethod
-    def from_project(project: "Project") -> "ProjectMemory":
+    def from_project(
+        project: "Project",
+        workspace_dir: str | None = None,
+    ) -> "ProjectMemory":
         """从 Project 构建 ProjectMemory。
 
         Args:
             project: Django Project 模型实例
+            workspace_dir: 工作目录路径，用于持久化 ProjectMemory
 
         Returns:
             HiveCore ProjectMemory 实例
@@ -28,9 +32,15 @@ class ProjectMemoryAdapter:
         from agentscope.ones import ProjectMemory
 
         # 创建基础 ProjectMemory
-        # 注意: 不添加假数据，只使用实际字段
+        # 传入 workspace_dir 以启用持久化功能
         memory = ProjectMemory(
             project_id=str(project.id),
+            workspace_dir=workspace_dir,
+        )
+
+        logger.info(
+            f"[ProjectMemoryAdapter] Created ProjectMemory for project {project.id}, "
+            f"workspace_dir={workspace_dir}"
         )
 
         # TODO: 从实际数据源同步决策记录
