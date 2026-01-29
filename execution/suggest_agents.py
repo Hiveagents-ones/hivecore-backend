@@ -613,6 +613,7 @@ def suggest_agents_for_requirements(
                 "assigned_requirements": role_spec.get("assigned_requirements", []),
                 "priority": role_spec.get("priority", "medium"),
                 "search_query": search_query,
+                "mcp_search_queries": mcp_search_queries,  # LLM-generated MCP search keywords
                 "mcp_configs": mcp_configs,  # MCP servers for this role
             },
             "library_agent": library_agent,
