@@ -17,219 +17,71 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# MCP Discovery - Built-in + Smithery
+# MCP Discovery - Dynamic search via Smithery Registry
 # ---------------------------------------------------------------------------
 
-# Built-in stdio MCP servers that can be run locally with npx
-# These are reliable and don't require Smithery's websocket proxy
-BUILTIN_STDIO_MCP: dict[str, dict[str, Any]] = {
-    # Browser/Testing
-    "playwright": {
-        "name": "Playwright",
-        "command": "npx",
-        "args": ["-y", "@playwright/mcp@latest"],
-        "transport": "stdio",
-        "description": "Browser automation and testing",
-        "roles": ["前端", "frontend", "测试", "qa", "test"],
-    },
-    # Filesystem
-    "filesystem": {
-        "name": "Filesystem",
-        "command": "npx",
-        "args": ["-y", "@anthropic/mcp-server-filesystem", "/workspace"],
-        "transport": "stdio",
-        "description": "Local filesystem access",
-        "roles": ["后端", "backend", "全栈", "fullstack"],
-    },
-    # Git
-    "git": {
-        "name": "Git",
-        "command": "npx",
-        "args": ["-y", "@anthropic/mcp-server-git"],
-        "transport": "stdio",
-        "description": "Git repository operations",
-        "roles": ["后端", "backend", "前端", "frontend", "全栈", "fullstack"],
-    },
-    # GitHub
-    "github": {
-        "name": "GitHub",
-        "command": "npx",
-        "args": ["-y", "@anthropic/mcp-server-github"],
-        "transport": "stdio",
-        "description": "GitHub API access",
-        "roles": ["后端", "backend", "全栈", "fullstack"],
-    },
-    # PostgreSQL
-    "postgres": {
-        "name": "PostgreSQL",
-        "command": "npx",
-        "args": ["-y", "@anthropic/mcp-server-postgres"],
-        "transport": "stdio",
-        "description": "PostgreSQL database access",
-        "roles": ["后端", "backend", "数据", "database", "dba"],
-    },
-    # SQLite
-    "sqlite": {
-        "name": "SQLite",
-        "command": "npx",
-        "args": ["-y", "@anthropic/mcp-server-sqlite"],
-        "transport": "stdio",
-        "description": "SQLite database access",
-        "roles": ["后端", "backend", "数据", "database"],
-    },
-    # Fetch (HTTP requests)
-    "fetch": {
-        "name": "Fetch",
-        "command": "npx",
-        "args": ["-y", "@anthropic/mcp-server-fetch"],
-        "transport": "stdio",
-        "description": "HTTP requests and web fetching",
-        "roles": ["后端", "backend", "全栈", "fullstack", "api"],
-    },
-    # Memory (knowledge graph)
-    "memory": {
-        "name": "Memory",
-        "command": "npx",
-        "args": ["-y", "@anthropic/mcp-server-memory"],
-        "transport": "stdio",
-        "description": "Persistent memory and knowledge graph",
-        "roles": ["后端", "backend", "ai", "agent"],
-    },
-    # Puppeteer
-    "puppeteer": {
-        "name": "Puppeteer",
-        "command": "npx",
-        "args": ["-y", "@anthropic/mcp-server-puppeteer"],
-        "transport": "stdio",
-        "description": "Headless browser automation",
-        "roles": ["前端", "frontend", "测试", "qa", "test"],
-    },
-}
 
-# Role to MCP search query mapping (for Smithery fallback)
-ROLE_MCP_QUERIES: dict[str, list[str]] = {
-    "前端": ["browser automation", "web testing"],
-    "frontend": ["browser automation", "web testing"],
-    "后端": ["database", "api"],
-    "backend": ["database", "api"],
-    "测试": ["browser automation", "testing"],
-    "qa": ["browser automation", "testing"],
-    "设计": ["figma", "design"],
-    "design": ["figma", "design"],
-    "数据": ["database", "sql"],
-    "database": ["database", "sql"],
-}
-
-
-def _get_builtin_mcp_for_role(role: str, skills: list[str]) -> list[dict[str, Any]]:
-    """Get built-in stdio MCP configs matching a role.
-
-    Args:
-        role: The role name (e.g., "前端开发", "backend").
-        skills: List of skills for this role.
-
-    Returns:
-        List of matching built-in MCP configs.
-    """
-    role_lower = role.lower()
-    skills_lower = [s.lower() for s in skills]
-
-    matches = []
-    for mcp_key, mcp_config in BUILTIN_STDIO_MCP.items():
-        mcp_roles = mcp_config.get("roles", [])
-
-        # Check if role matches
-        role_match = any(r in role_lower for r in mcp_roles)
-
-        # Check if any skill matches the MCP key or description
-        skill_match = any(
-            mcp_key in skill or skill in mcp_config.get("description", "").lower()
-            for skill in skills_lower
-        )
-
-        if role_match or skill_match:
-            # Return clean config without internal fields
-            matches.append({
-                "name": mcp_config["name"],
-                "command": mcp_config["command"],
-                "args": mcp_config["args"],
-                "transport": "stdio",
-            })
-
-    return matches
-
-
-def _search_mcp_for_role(
-    role: str,
-    skills: list[str],
-    max_results: int = 2,
+def _search_mcp_by_queries(
+    queries: list[str],
+    max_results: int = 3,
 ) -> list[dict[str, Any]]:
-    """Get MCP servers relevant to a role.
+    """Search MCP servers from Smithery Registry using provided queries.
 
-    First checks built-in stdio MCPs, then searches Smithery for additional ones.
+    This is the core MCP discovery function. It searches Smithery Registry
+    based on the queries provided by the LLM (derived from user requirements).
 
     Args:
-        role: The role name (e.g., "前端开发", "backend").
-        skills: List of skills for this role.
+        queries: List of search queries (e.g., ["playwright", "postgresql", "notion"]).
         max_results: Maximum number of MCP configs to return.
 
     Returns:
         List of MCP configuration dicts ready for use.
     """
+    if not queries:
+        logger.info("[MCP] No search queries provided, skipping MCP search")
+        return []
+
+    try:
+        from agentscope.ones import search_and_get_mcp_configs
+    except ImportError:
+        logger.warning("[MCP] agentscope.ones not available")
+        return []
+
     configs: list[dict[str, Any]] = []
     seen_names: set[str] = set()
 
-    # 1. First, get matching built-in stdio MCPs (most reliable)
-    builtin_configs = _get_builtin_mcp_for_role(role, skills)
-    for config in builtin_configs:
-        name = config.get("name", "")
-        if name and name not in seen_names:
-            seen_names.add(name)
-            configs.append(config)
-            if len(configs) >= max_results:
-                break
+    # Search Smithery for each query
+    for query in queries:
+        if len(configs) >= max_results:
+            break
 
-    # 2. If we need more, search Smithery
-    if len(configs) < max_results:
+        query = query.strip()
+        if not query:
+            continue
+
         try:
-            from agentscope.ones import search_and_get_mcp_configs
-        except ImportError:
-            logger.warning("[MCP] agentscope.ones not available")
-            return configs
+            # Search Smithery - prefer stdio but allow websocket
+            results = search_and_get_mcp_configs(
+                query,
+                max_results=2,
+                stdio_only=False,  # Allow all types
+                prefer_stdio=True,  # But prefer stdio when available
+            )
+            for config in results:
+                name = config.get("name", "")
+                if name and name not in seen_names:
+                    seen_names.add(name)
+                    configs.append(config)
+                    logger.info(
+                        f"[MCP] Found '{name}' for query '{query}' "
+                        f"[{config.get('transport', 'unknown')}]"
+                    )
+                    if len(configs) >= max_results:
+                        break
+        except Exception as e:
+            logger.warning(f"[MCP] Smithery search failed for '{query}': {e}")
 
-        # Build search queries based on role and skills
-        queries: list[str] = []
-        role_lower = role.lower()
-        for key, role_queries in ROLE_MCP_QUERIES.items():
-            if key in role_lower:
-                queries.extend(role_queries)
-                break
-
-        # Add skill-based queries
-        for skill in skills[:3]:
-            skill_lower = skill.lower()
-            if skill_lower not in ("python", "javascript", "typescript", "java", "go"):
-                queries.append(skill_lower)
-
-        # Search Smithery
-        for query in queries[:2]:
-            if len(configs) >= max_results:
-                break
-            try:
-                results = search_and_get_mcp_configs(
-                    query, max_results=2, stdio_only=True
-                )
-                for config in results:
-                    name = config.get("name", "")
-                    if name and name not in seen_names:
-                        seen_names.add(name)
-                        configs.append(config)
-                        if len(configs) >= max_results:
-                            break
-            except Exception as e:
-                logger.warning(f"[MCP] Smithery search failed for '{query}': {e}")
-
-    logger.info(f"[MCP] Found {len(configs)} MCP configs for role '{role}'")
+    logger.info(f"[MCP] Total {len(configs)} MCP configs found")
     return configs
 
 # Team planning tool definition for structured output
@@ -295,8 +147,20 @@ TEAM_PLANNING_TOOL = {
                             "type": "string",
                             "description": "用于构建该角色知识库的搜索查询",
                         },
+                        "mcp_search_queries": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": """用于搜索 MCP 服务器的关键词列表。根据该角色需要的具体技术能力生成。
+示例：
+- 前端开发可能需要: ["playwright", "puppeteer", "browser"]
+- 后端开发可能需要: ["postgresql", "mysql", "redis", "github"]
+- 数据分析可能需要: ["bigquery", "pandas", "jupyter"]
+- 项目管理可能需要: ["notion", "jira", "linear", "slack"]
+- 设计师可能需要: ["figma", "sketch"]
+关键词应该是具体的工具或服务名称，而不是泛泛的技术领域。""",
+                        },
                     },
-                    "required": ["role", "name", "description", "skills", "assigned_requirements", "priority"],
+                    "required": ["role", "name", "description", "skills", "assigned_requirements", "priority", "mcp_search_queries"],
                 },
             },
             "reasoning": {
@@ -319,6 +183,7 @@ TEAM_PLANNING_PROMPT = """你是一个专业的项目团队规划专家。请分
 2. 确定完成这些需求需要哪些专业角色（不是每个需求一个角色，而是整个项目需要的角色）
 3. 为每个角色定义职责、技能要求和工作范围
 4. 为每个角色生成一个用于构建知识库的搜索查询
+5. 为每个角色生成 MCP 搜索关键词（基于需求中涉及的具体工具和服务）
 
 ## 注意事项
 - 角色数量应该合理（通常3-8个），不要为每个需求创建一个角色
@@ -326,6 +191,15 @@ TEAM_PLANNING_PROMPT = """你是一个专业的项目团队规划专家。请分
 - 考虑角色之间的协作关系
 - search_query 应该包含角色的技术栈和具体职责，用于搜索相关技术文档
 - assigned_requirements 必须使用需求的序号（整数），如 [1, 2] 表示负责第1和第2条需求
+
+## MCP 搜索关键词说明
+mcp_search_queries 用于搜索 MCP (Model Context Protocol) 服务器，帮助 Agent 获得特定工具能力。
+请根据需求中提到的**具体工具、数据库、服务、平台**生成关键词：
+- 如果需求涉及数据库操作 → ["postgresql", "mysql", "mongodb"] 等
+- 如果需求涉及浏览器自动化 → ["playwright", "puppeteer"]
+- 如果需求涉及第三方平台 → 使用平台名称如 ["notion", "slack", "github", "figma"]
+- 如果需求涉及云服务 → ["aws", "gcp", "azure"] 等
+- 关键词应该是具体的工具/服务名称，而不是泛泛的 "database" 或 "frontend"
 
 请调用 save_team_plan 工具保存你的团队规划结果。"""
 
@@ -719,8 +593,10 @@ def suggest_agents_for_requirements(
             # Create default search query from skills and role
             search_query = f"{role_name} {' '.join(skills[:3])} 最佳实践"
 
-        # Search for relevant MCP servers via Smithery
-        mcp_configs = _search_mcp_for_role(role_name, skills, max_results=2)
+        # Search for relevant MCP servers via Smithery using LLM-generated queries
+        mcp_search_queries = role_spec.get("mcp_search_queries", [])
+        logger.info(f"[MCP] Role '{role_name}' MCP search queries: {mcp_search_queries}")
+        mcp_configs = _search_mcp_by_queries(mcp_search_queries, max_results=3)
 
         suggestion = {
             "role": role_name,
