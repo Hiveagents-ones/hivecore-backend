@@ -35,6 +35,7 @@ ExecutionEventType = Literal[
     'execution_completed',
     'execution_failed',
     'execution_cancelled',
+    'round_completed',  # Single round finished with acceptance results
     'agent_started',
     'agent_completed',
     'agent_error',
@@ -918,6 +919,52 @@ def _save_agent_collaboration(
             )
     except Exception as e:
         logger.debug("[Observability] Failed to save AgentCollaboration: %s", e)
+
+
+def publish_round_completed(
+    execution_round_id: str,
+    tenant_id: str,
+    *,
+    round_number: int = 1,
+    status: str = 'completed',
+    total_requirements: int = 0,
+    passed_requirements: int = 0,
+    failed_requirements: int = 0,
+    summary: str = '',
+) -> bool:
+    """Publish round completion event with acceptance results.
+
+    This event is sent when a single execution round finishes its acceptance
+    validation. Frontend can use this to update the requirements status display
+    without polling the full acceptance_map.
+
+    Args:
+        execution_round_id: The execution round UUID.
+        tenant_id: Tenant UUID string.
+        round_number: The round number (1-based).
+        status: Final status ('completed' or 'failed').
+        total_requirements: Total number of requirements validated.
+        passed_requirements: Number of requirements that passed.
+        failed_requirements: Number of requirements that failed.
+        summary: Human-readable summary of the round result.
+
+    Returns:
+        bool: True if published successfully.
+    """
+    return publish_event(
+        tenant_id=tenant_id,
+        event_type='round_completed',
+        data={
+            'execution_round_id': execution_round_id,
+            'round_number': round_number,
+            'status': status,
+            'total_requirements': total_requirements,
+            'passed_requirements': passed_requirements,
+            'failed_requirements': failed_requirements,
+            'summary': summary,
+        },
+        execution_round_id=execution_round_id,
+    )
 
 
 def publish_artifact_event(

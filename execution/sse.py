@@ -316,7 +316,8 @@ class ExecutionSSEView(APIView):
             state['progress'] = None
 
         # Add acceptance results (for monitoring panel)
-        state['acceptance_map'] = execution_round.acceptance_map
+        # Note: acceptance_map is not included here to reduce SSE payload size.
+        # Frontend should fetch it via GET /execution/rounds/{id}/ when needed.
         state['total_requirements'] = execution_round.total_requirements
         state['passed_requirements'] = execution_round.passed_requirements
         state['failed_requirements'] = execution_round.failed_requirements

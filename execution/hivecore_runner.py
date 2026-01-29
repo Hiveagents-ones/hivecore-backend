@@ -1319,6 +1319,29 @@ class HiveCoreRunner:
             save_round = sync_to_async(lambda r: r.save(), thread_sensitive=True)
             await save_round(execution_round)
 
+            # ============ 发送轮次完成事件 ============
+            # 通知前端该轮次的验收结果（不包含 acceptance_map，只有统计数据）
+            try:
+                from observability.pubsub import publish_round_completed
+                tenant_id = str(execution_round.tenant_id) if execution_round.tenant_id else ''
+                if tenant_id:
+                    publish_round_completed(
+                        execution_round_id=str(execution_round.id),
+                        tenant_id=tenant_id,
+                        round_number=execution_round.round_number,
+                        status=execution_round.status,
+                        total_requirements=execution_round.total_requirements,
+                        passed_requirements=execution_round.passed_requirements,
+                        failed_requirements=execution_round.failed_requirements,
+                        summary=execution_round.summary or '',
+                    )
+                    logger.info(
+                        f"[HiveCoreRunner] Published round_completed event: round={execution_round.round_number}, "
+                        f"passed={execution_round.passed_requirements}/{execution_round.total_requirements}"
+                    )
+            except Exception as e:
+                logger.warning(f"[HiveCoreRunner] Failed to publish round_completed event: {e}")
+
             # ============ 保存执行数据快照到项目 ============
             # 在执行完成时，将执行数据保存到项目的 execution_snapshot 字段
             # 这样交付页面可以直接从项目数据中获取执行信息
