@@ -239,6 +239,139 @@ def _save_claude_code_usage(result, execution_round, checkpoint, tool_call):
         logger.warning(f"[_save_claude_code_usage] Failed to save usage: {e}")
 
 
+def _collect_project_mcp_configs(project) -> dict:
+    """Collect MCP configurations from all Agents in a project.
+
+    Iterates through project's TeamMembers and collects MCP configs
+    from each Agent's profile_json.mcp_configs field.
+
+    Args:
+        project: Django Project instance
+
+    Returns:
+        Dict in Claude Code format: {"mcpServers": {...}}
+    """
+    from api.models import TeamMember
+
+    mcp_servers = {}
+
+    try:
+        # Get all TeamMembers with their Agents
+        team_members = TeamMember.objects.filter(
+            project=project
+        ).select_related('agent').prefetch_related('agent')
+
+        for tm in team_members:
+            if not tm.agent:
+                continue
+
+            # Get MCP configs from Agent's profile_json
+            profile = tm.agent.profile_json or {}
+            agent_mcp_configs = profile.get('mcp_configs', [])
+
+            for config in agent_mcp_configs:
+                name = config.get('name', '')
+                if not name:
+                    continue
+
+                # Skip if already collected (dedup by name)
+                if name in mcp_servers:
+                    continue
+
+                # Build Claude Code MCP server config
+                server_config = {
+                    'command': config.get('command', ''),
+                    'args': config.get('args', []),
+                }
+                if config.get('env'):
+                    server_config['env'] = config.get('env')
+
+                if server_config['command']:
+                    mcp_servers[name] = server_config
+                    logger.debug(
+                        f"[_collect_project_mcp_configs] Added MCP: {name} "
+                        f"(from agent {tm.agent.name})"
+                    )
+
+        logger.info(
+            f"[_collect_project_mcp_configs] Collected {len(mcp_servers)} MCP servers "
+            f"for project {project.id}"
+        )
+
+    except Exception as e:
+        logger.warning(f"[_collect_project_mcp_configs] Failed to collect MCP configs: {e}")
+
+    return {"mcpServers": mcp_servers} if mcp_servers else {}
+
+
+def _install_mcp_to_ecs_container(workspace, mcp_config: dict) -> bool:
+    """Install MCP configuration to ECS container for Claude Code.
+
+    Creates the Claude Code settings file with MCP server configurations
+    so that Claude Code running in the container can use the MCP tools.
+
+    Args:
+        workspace: AWSRuntimeWorkspace instance (must be attached)
+        mcp_config: MCP config dict in Claude Code format {"mcpServers": {...}}
+
+    Returns:
+        bool: True if installation succeeded
+    """
+    import json
+
+    if not mcp_config.get('mcpServers'):
+        logger.info("[_install_mcp_to_ecs_container] No MCP servers to install")
+        return True
+
+    try:
+        # Claude Code reads MCP config from ~/.claude/settings.local.json
+        # We create this file in the container
+        config_json = json.dumps(mcp_config, indent=2)
+
+        # Escape single quotes and special characters for shell
+        escaped_json = config_json.replace("'", "'\\''")
+
+        # Create the .claude directory and write settings
+        commands = [
+            "mkdir -p /home/node/.claude",
+            f"cat > /home/node/.claude/settings.local.json << 'MCPEOF'\n{config_json}\nMCPEOF",
+            "chown -R node:node /home/node/.claude",
+        ]
+
+        for cmd in commands:
+            result = workspace.execute_command(cmd, timeout=30)
+            if not result.get('success'):
+                logger.warning(
+                    f"[_install_mcp_to_ecs_container] Command failed: {cmd[:50]}... "
+                    f"error={result.get('error', 'unknown')}"
+                )
+                # Continue anyway - the file might still be created
+
+        # Verify the config was written
+        verify_result = workspace.execute_command(
+            "cat /home/node/.claude/settings.local.json 2>/dev/null | head -5",
+            timeout=10,
+        )
+
+        if verify_result.get('success') and 'mcpServers' in verify_result.get('output', ''):
+            mcp_count = len(mcp_config.get('mcpServers', {}))
+            logger.info(
+                f"[_install_mcp_to_ecs_container] Successfully installed {mcp_count} MCP servers "
+                f"to /home/node/.claude/settings.local.json"
+            )
+            return True
+        else:
+            logger.warning(
+                f"[_install_mcp_to_ecs_container] Config file verification failed: "
+                f"{verify_result.get('output', '')[:100]}"
+            )
+            return False
+
+    except Exception as e:
+        logger.error(f"[_install_mcp_to_ecs_container] Installation failed: {e}")
+        return False
+
+
 async def _consume_tool_generator(toolkit, tool_call):
     """Consume an async generator from toolkit.call_tool_function.
 
@@ -2746,6 +2879,25 @@ def execute_project_task_v2(self, execution_round_id: str):
             logger.info(f"[execute_project_task_v2] Git repo initialized successfully")
         else:
             logger.warning(f"[execute_project_task_v2] Git repo init failed, worktree may not work")
+
+        # ⭐ Collect and install MCP configs for all project Agents
+        # This enables Claude Code in the ECS container to use MCP tools
+        logger.info(f"[execute_project_task_v2] Collecting MCP configs for project agents...")
+        mcp_config = _collect_project_mcp_configs(execution_round.project)
+        if mcp_config.get('mcpServers'):
+            mcp_install_success = _install_mcp_to_ecs_container(workspace, mcp_config)
+            if mcp_install_success:
+                logger.info(
+                    f"[execute_project_task_v2] MCP configs installed: "
+                    f"{list(mcp_config['mcpServers'].keys())}"
+                )
+            else:
+                logger.warning(
+                    f"[execute_project_task_v2] MCP installation failed, "
+                    f"Claude Code may not have access to MCP tools"
+                )
+        else:
+            logger.info(f"[execute_project_task_v2] No MCP configs found for project agents")
 
         # Set global ECS context
         logger.info(f"[execute_project_task_v2] Setting global ECS context...")

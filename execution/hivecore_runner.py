@@ -356,6 +356,36 @@ class HiveCoreRunner:
             except Exception as e:
                 logger.warning(f"[HiveCoreRunner] Failed to save ecs_context: {e}")
 
+            # ⭐ Collect and install MCP configs for all project Agents
+            # This enables Claude Code in the ECS container to use MCP tools
+            try:
+                from execution.tasks import (
+                    _collect_project_mcp_configs,
+                    _install_mcp_to_ecs_container,
+                )
+
+                logger.info("[HiveCoreRunner] Collecting MCP configs for project agents...")
+                mcp_config = _collect_project_mcp_configs(self.project)
+
+                if mcp_config.get('mcpServers'):
+                    mcp_install_success = _install_mcp_to_ecs_container(
+                        self._runtime_workspace, mcp_config
+                    )
+                    if mcp_install_success:
+                        logger.info(
+                            f"[HiveCoreRunner] MCP configs installed: "
+                            f"{list(mcp_config['mcpServers'].keys())}"
+                        )
+                    else:
+                        logger.warning(
+                            "[HiveCoreRunner] MCP installation failed, "
+                            "Claude Code may not have access to MCP tools"
+                        )
+                else:
+                    logger.info("[HiveCoreRunner] No MCP configs found for project agents")
+            except Exception as e:
+                logger.warning(f"[HiveCoreRunner] Failed to install MCP configs: {e}")
+
             logger.info("[HiveCoreRunner] ECS context and SSE context set for claude_code_edit")
 
         except Exception as e:
