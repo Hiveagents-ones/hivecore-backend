@@ -295,7 +295,7 @@ class AnthropicChatModel(ChatModelBase):
                         metadata = content_block.input
 
         usage = None
-        # 诊断日志：检查 GLM-4.7 是否返回 usage 数据
+        # 诊断日志：检查 Anthropic-compatible API 是否返回 usage 数据
         logger.info(
             f"[Anthropic] Response usage check: "
             f"has_usage={hasattr(response, 'usage')}, "

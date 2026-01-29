@@ -63,7 +63,7 @@ class HiveToolkitManager:
         """注册文件操作工具到 toolkit.
 
         [已升级] 使用 Claude Code CLI 替代原有的文件操作工具。
-        Claude Code 通过智谱清言 GLM-4.7 提供更强大的代码编辑能力。
+        Claude Code 通过 MiniMax M2.1 提供更强大的代码编辑能力。
 
         Args:
             toolkit: The toolkit to register tools to.
@@ -116,7 +116,7 @@ class HiveToolkitManager:
         if "claude_code" not in toolkit.groups:
             toolkit.create_tool_group(
                 "claude_code",
-                description="Claude Code 代码编辑工具（基于 GLM-4.7）",
+                description="Claude Code 代码编辑工具（基于 MiniMax M2.1）",
                 active=True,
                 notes="""【Claude Code 工具使用指南】
 

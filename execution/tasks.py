@@ -195,6 +195,13 @@ def _save_claude_code_usage(result, execution_round, checkpoint, tool_call):
         if input_tokens == 0 and output_tokens == 0:
             return
 
+        # Fallback: calculate cost if not provided
+        # ClaudeCode uses MiniMax M2.1: $0.0003/1K input, $0.0012/1K output
+        if total_cost_usd == 0 and (input_tokens > 0 or output_tokens > 0):
+            total_cost_usd = (
+                input_tokens * 0.0003 / 1000 + output_tokens * 0.0012 / 1000
+            )
+
         from django.utils import timezone
         from observability.models import UsageRecord
 
@@ -206,7 +213,7 @@ def _save_claude_code_usage(result, execution_round, checkpoint, tool_call):
             agentscope_project_id=str(execution_round.project_id),
             agentscope_agent_id=f"claude_code_{checkpoint.agent_id}",
             agent_name=f"ClaudeCode ({checkpoint.agent_id})",
-            model_name="GLM-4",  # ClaudeCode uses GLM via Zhipu API
+            model_name="minimax-m2.1",  # ClaudeCode uses MiniMax M2.1
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             total_tokens=input_tokens + output_tokens,
