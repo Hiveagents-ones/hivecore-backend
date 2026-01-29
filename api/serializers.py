@@ -273,7 +273,7 @@ class ProjectStatsSerializer(serializers.Serializer):
     member_count = serializers.IntegerField()
     run_time = serializers.CharField()
     credits_usage = serializers.IntegerField()
-    total_cost = serializers.DecimalField(max_digits=10, decimal_places=2)
+    total_cost = serializers.DecimalField(max_digits=10, decimal_places=6)
     progress = serializers.IntegerField()
     progress_total = serializers.IntegerField()
 
