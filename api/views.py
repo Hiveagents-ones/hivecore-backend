@@ -145,10 +145,10 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                 latest_round = project.execution_rounds.order_by('-created_at').first()
             if latest_round and latest_round.duration_seconds:
                 duration_seconds = int(latest_round.duration_seconds)
-                total_minutes = max(duration_seconds // 60, 0)
-                hours = total_minutes // 60
-                minutes = total_minutes % 60
-                run_time = f"{hours}h{minutes}mins"
+                hours = duration_seconds // 3600
+                minutes = (duration_seconds % 3600) // 60
+                seconds = duration_seconds % 60
+                run_time = f"{hours}h{minutes}m{seconds}s"
 
         # 从 UsageRecord 聚合 token 和 cost 数据（通过 observability 推送的实际使用数据）
         usage_stats = project.usage_records.aggregate(
