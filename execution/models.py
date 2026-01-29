@@ -81,6 +81,13 @@ class ExecutionRound(TenantModelMixin):
     parsed_spec = models.JSONField(null=True, blank=True, help_text='Parsed requirement specification')
     acceptance_map = models.JSONField(null=True, blank=True, help_text='Acceptance criteria map')
 
+    # ============ 信息收集阶段新增字段 ============
+    # 三阶段架构（信息收集-决策-执行）中存储收集到的信息
+    gathered_information = models.JSONField(
+        null=True, blank=True,
+        help_text='信息收集阶段通过 MCP 获取的信息，供 Agent 决策时使用'
+    )
+
     # 汇总统计
     total_requirements = models.IntegerField(default=0, help_text='Total number of requirements')
     passed_requirements = models.IntegerField(default=0, help_text='Number of passed requirements')

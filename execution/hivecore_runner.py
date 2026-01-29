@@ -1950,17 +1950,25 @@ def create_agent_for_task(
     node_id: str,
     task_graph_state: dict,
     workspace_dir: str = "/workspace",
+    gathered_information: dict | None = None,
+    agent_context: dict | None = None,
 ) -> Any:
     """为 Celery 任务创建 Agent 实例.
 
     这个函数在 agent_reasoning_task 中调用，用于创建一个可以执行任务的 Agent。
     它使用简化的初始化流程，只配置执行所需的最小组件。
 
+    三阶段架构优化：
+    - 支持注入 gathered_information（信息收集阶段的结果）
+    - 支持注入 agent_context（Agent 的专业背景知识）
+
     Args:
         agent_id: Agent 标识符
         node_id: TaskGraph 节点 ID
         task_graph_state: TaskGraph 状态字典
         workspace_dir: 工作目录路径
+        gathered_information: 信息收集阶段通过 MCP 获取的信息（可选）
+        agent_context: Agent 的专业背景知识和角色定义（可选）
 
     Returns:
         Agent 实例 (ModularAgent 或 ReActAgent)
@@ -2000,11 +2008,65 @@ def create_agent_for_task(
 
     # 4. 构建 Agent 的 system prompt
     requirement_text = node_data.get('requirement', '')
-    system_prompt = f"""你是一个软件开发 Agent。你必须立即使用工具完成任务，不要询问确认。
 
+    # ============ 三阶段架构: 整合专业背景和收集的信息 ============
+
+    # 4.1 构建 Agent 专业背景部分
+    agent_context_section = ""
+    if agent_context:
+        role = agent_context.get('role', '')
+        expertise = agent_context.get('expertise', '')
+        system_prompt_ext = agent_context.get('system_prompt', '')
+
+        if role or expertise or system_prompt_ext:
+            agent_context_section = f"""
+## 你的专业背景
+- **角色**: {role or '软件开发工程师'}
+- **专长**: {expertise or '全栈开发'}
+{f'- **额外指导**: {system_prompt_ext}' if system_prompt_ext else ''}
+"""
+
+    # 4.2 构建收集的信息部分
+    gathered_info_section = ""
+    if gathered_information and gathered_information.get('status') == 'completed':
+        collected_items = gathered_information.get('collected_items', [])
+        summary = gathered_information.get('summary', '')
+        recommendations = gathered_information.get('recommendations', [])
+
+        if collected_items or summary:
+            gathered_info_section = """
+## 已收集的相关信息（供决策参考）
+"""
+            if summary:
+                gathered_info_section += f"""
+### 信息摘要
+{summary}
+"""
+            if collected_items:
+                gathered_info_section += """
+### 详细信息
+"""
+                for i, item in enumerate(collected_items[:5], 1):  # 最多显示 5 条
+                    category = item.get('category', '未分类')
+                    title = item.get('title', '无标题')
+                    content = item.get('content', '')[:300]  # 限制长度
+                    gathered_info_section += f"""
+**{i}. [{category}] {title}**
+{content}
+"""
+            if recommendations:
+                gathered_info_section += """
+### 建议
+"""
+                for rec in recommendations[:3]:  # 最多显示 3 条建议
+                    gathered_info_section += f"- {rec}\n"
+
+    # 4.3 组装完整的 system prompt
+    system_prompt = f"""你是一个软件开发 Agent。你必须立即使用工具完成任务，不要询问确认。
+{agent_context_section}
 ## 任务（立即执行）
 {requirement_text}
-
+{gathered_info_section}
 ## 执行要求
 你**必须**调用 claude_code_edit 工具来完成此任务。不要只是描述或确认任务，直接调用工具。
 
@@ -2030,7 +2092,11 @@ def create_agent_for_task(
         workspace_dir=workspace_dir,
     )
 
-    logger.info(f"[create_agent_for_task] Created agent {agent_id} for node {node_id}")
+    logger.info(
+        f"[create_agent_for_task] Created agent {agent_id} for node {node_id}, "
+        f"with gathered_info={'yes' if gathered_information else 'no'}, "
+        f"agent_context={'yes' if agent_context else 'no'}"
+    )
     return agent
 
 

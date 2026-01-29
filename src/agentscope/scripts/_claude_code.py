@@ -340,17 +340,71 @@ def _build_workspace_constraint_prompt(workspace: str) -> str:
 """
 
 
+def _build_agent_context_prompt(agent_context: dict | None) -> str:
+    """Build a prompt section from agent context for enhanced execution.
+
+    三阶段架构：将 Agent 的专业背景知识注入执行层，
+    使 Claude Code 能够在执行时携带决策上下文。
+
+    Args:
+        agent_context: Agent's professional context dict with keys:
+            - role: Agent's role (e.g., "Frontend Developer")
+            - expertise: Agent's expertise areas
+            - system_prompt: Additional system instructions
+            - gathered_info_summary: Summary of gathered information
+
+    Returns:
+        A context prompt to prepend to user prompts, or empty string if no context.
+    """
+    if not agent_context:
+        return ""
+
+    sections = []
+
+    role = agent_context.get('role', '')
+    expertise = agent_context.get('expertise', '')
+    system_prompt = agent_context.get('system_prompt', '')
+    gathered_info = agent_context.get('gathered_info_summary', '')
+
+    if role or expertise:
+        sections.append("【执行者背景】")
+        if role:
+            sections.append(f"角色: {role}")
+        if expertise:
+            sections.append(f"专长: {expertise}")
+        sections.append("")
+
+    if system_prompt:
+        sections.append("【专业指导】")
+        sections.append(system_prompt)
+        sections.append("")
+
+    if gathered_info:
+        sections.append("【参考信息】")
+        sections.append(gathered_info)
+        sections.append("")
+
+    if sections:
+        sections.append("---\n")
+
+    return "\n".join(sections)
+
+
 async def claude_code_edit(
     prompt: str,
     workspace: str | None = None,
     api_key: str | None = None,
     timeout: int = 480,
     agent_id: str | None = None,
+    agent_context: dict | None = None,
 ) -> ToolResponse:
     """Execute a code editing task using Claude Code CLI.
 
     This function invokes the Claude Code CLI with the given prompt,
     using Zhipu GLM-4.7 as the backend model.
+
+    三阶段架构优化：支持注入 agent_context，将 Agent 的专业背景知识
+    传递给执行层，使 Claude Code 能够在执行时携带决策上下文。
 
     Execution modes:
     - If container context is set (via set_container_context), runs inside container
@@ -370,6 +424,9 @@ async def claude_code_edit(
             centralized config (AWS Secret or CLAUDE_CODE_API_KEY env).
         timeout (`int`, optional):
             Timeout in seconds. Defaults to 480 (8 minutes).
+        agent_context (`dict | None`, optional):
+            Agent's professional context for enhanced execution.
+            Keys: role, expertise, system_prompt, gathered_info_summary.
 
     Returns:
         `ToolResponse`:
@@ -410,9 +467,14 @@ async def claude_code_edit(
             except ImportError as e:
                 logger.warning("[claude_code_edit] Failed to import observability: %s", e)
 
+        # ============ 三阶段架构: 构建增强的 prompt ============
+        # 将 agent_context 注入到 prompt 中，使执行层携带决策上下文
+        agent_context_prompt = _build_agent_context_prompt(agent_context)
+        enhanced_prompt = agent_context_prompt + prompt
+
         if is_ecs_mode:
             # ECS Fargate mode - execute in remote ECS container
-            constrained_prompt = _build_workspace_constraint_prompt(container_workspace) + prompt
+            constrained_prompt = _build_workspace_constraint_prompt(container_workspace) + enhanced_prompt
             return await _claude_code_edit_in_ecs(
                 prompt=constrained_prompt,
                 task_arn=container_id,  # task_arn stored in container_id
@@ -424,7 +486,7 @@ async def claude_code_edit(
         elif container_id:
             # [PR-MODE] Inject workspace constraint to prevent cross-directory operations
             # This is critical for multi-agent isolation in PR mode
-            constrained_prompt = _build_workspace_constraint_prompt(container_workspace) + prompt
+            constrained_prompt = _build_workspace_constraint_prompt(container_workspace) + enhanced_prompt
 
             return await _claude_code_edit_in_container(
                 prompt=constrained_prompt,
@@ -438,7 +500,7 @@ async def claude_code_edit(
             # Use global default workspace if workspace parameter is not provided
             effective_workspace = workspace or get_default_workspace()
             return await _claude_code_edit_local(
-                prompt=prompt,
+                prompt=enhanced_prompt,  # Use enhanced prompt for local mode too
                 workspace=effective_workspace,
                 api_key=api_key,
                 timeout=timeout,

@@ -1737,11 +1737,41 @@ def agent_reasoning_task(
         options = execution_round.options or {}
         max_iterations = options.get('max_iterations', 20)
 
+        # ============ 三阶段架构: 获取收集的信息和 Agent 专业背景 ============
+        # 1. 获取信息收集阶段的结果
+        gathered_information = execution_round.gathered_information
+
+        # 2. 获取 Agent 的专业背景 (从数据库 Agent profile 加载)
+        agent_context = None
+        try:
+            from api.models import Agent as DBAgent
+            # 通过 agent_id 查找数据库中的 Agent
+            db_agent = DBAgent.objects.filter(
+                agent_no=agent_id
+            ).first() or DBAgent.objects.filter(
+                runtime_agent_id=agent_id
+            ).first()
+
+            if db_agent:
+                profile = db_agent.profile_json or {}
+                agent_context = {
+                    'role': profile.get('role', db_agent.name),
+                    'expertise': profile.get('expertise', ''),
+                    'system_prompt': profile.get('system_prompt', ''),
+                }
+                logger.info(
+                    f"[agent_reasoning_task] Loaded agent context for {agent_id}: role={agent_context.get('role')}"
+                )
+        except Exception as e:
+            logger.warning(f"[agent_reasoning_task] Failed to load agent context: {e}")
+
         agent = create_agent_for_task(
             agent_id=agent_id,
             node_id=node_id,
             task_graph_state=task_graph_state,
             workspace_dir=workspace_path,
+            gathered_information=gathered_information,
+            agent_context=agent_context,
         )
 
         # Create SteppedReActExecutor
@@ -2788,6 +2818,273 @@ def round_orchestrator_task(
         return {'status': 'error', 'error': error_msg}
 
 
+# ============================================================================
+# Information Gathering Phase (三阶段架构: 信息收集-决策-执行)
+# ============================================================================
+
+def _build_information_gathering_prompt(execution_round, mcp_tools: list[str]) -> str:
+    """构建信息收集阶段的 prompt。
+
+    Args:
+        execution_round: ExecutionRound 实例
+        mcp_tools: 可用的 MCP 工具列表
+
+    Returns:
+        信息收集 prompt 字符串
+    """
+    requirement = execution_round.requirement_text or "项目需求未指定"
+    mcp_tools_str = '\n'.join(f'- {tool}' for tool in mcp_tools) if mcp_tools else '- 无可用 MCP 工具'
+
+    return f"""你是一个信息收集专家。在执行任务之前，你需要收集相关信息供后续决策使用。
+
+## 用户需求
+{requirement}
+
+## 可用的 MCP 工具
+{mcp_tools_str}
+
+## 信息收集任务
+
+请分析上述需求，判断需要收集哪些信息来帮助后续的开发工作。你应该：
+
+1. **分析需求**：识别需求中提到的技术栈、框架、API、数据源等
+2. **判断信息需求**：确定哪些外部信息对完成任务有帮助
+3. **使用 MCP 工具**：调用可用的 MCP 工具获取相关信息
+4. **整理信息**：将收集到的信息整理成结构化格式
+
+## 收集重点（根据需求选择性收集）
+
+- **技术文档**：相关框架、库的官方文档或最佳实践
+- **API 信息**：需要调用的外部 API 的接口文档
+- **项目上下文**：从项目管理工具获取的任务详情、设计稿等
+- **代码参考**：类似功能的实现参考（如有 GitHub MCP）
+- **数据信息**：数据库结构、数据格式等（如有数据库 MCP）
+
+## 约束
+
+- **只读操作**：只能读取信息，禁止修改任何数据
+- **聚焦相关**：只收集与当前需求相关的信息
+- **限制范围**：每类信息最多收集 3 条关键内容
+
+## 输出格式
+
+请以 JSON 格式输出收集到的信息：
+
+```json
+{{
+  "analysis": "对需求的简要分析，说明需要哪些信息",
+  "collected_items": [
+    {{
+      "category": "分类（如 technical_docs, api_info, project_context）",
+      "source": "信息来源（MCP 工具名或 URL）",
+      "title": "信息标题",
+      "content": "具体内容（限 500 字）",
+      "relevance": "与任务的关联说明"
+    }}
+  ],
+  "summary": "收集到的关键信息摘要，供决策阶段使用",
+  "recommendations": ["给开发者的建议1", "建议2"]
+}}
+```
+
+请开始收集信息。如果没有可用的 MCP 工具或不需要收集外部信息，请输出空的 collected_items 并说明原因。
+"""
+
+
+def _parse_gathered_information(result_data: dict) -> dict:
+    """从 Claude Code 输出中解析收集到的信息。
+
+    Args:
+        result_data: 工具执行结果（序列化后的 ToolResponse）
+
+    Returns:
+        收集到的信息字典
+    """
+    import re
+    import json
+
+    # 获取输出文本
+    text = ""
+    if isinstance(result_data, dict) and 'content' in result_data:
+        for block in result_data['content']:
+            if isinstance(block, dict) and 'text' in block:
+                text += block['text']
+    elif isinstance(result_data, str):
+        text = result_data
+    else:
+        text = str(result_data)
+
+    # 尝试提取 JSON 块
+    json_patterns = [
+        r'```json\s*(\{.*?\})\s*```',
+        r'```\s*(\{[^`]*"collected_items"[^`]*\})\s*```',
+        r'(\{[^{}]*"collected_items"\s*:\s*\[[^\]]*\][^{}]*\})',
+    ]
+
+    for pattern in json_patterns:
+        matches = re.findall(pattern, text, re.DOTALL | re.IGNORECASE)
+        for match in matches:
+            try:
+                result = json.loads(match)
+                if 'collected_items' in result or 'analysis' in result:
+                    return {
+                        'analysis': result.get('analysis', ''),
+                        'collected_items': result.get('collected_items', []),
+                        'summary': result.get('summary', ''),
+                        'recommendations': result.get('recommendations', []),
+                        'raw_text': text[:1000] if len(text) > 1000 else text,
+                    }
+            except json.JSONDecodeError:
+                continue
+
+    # 回退：返回原始文本
+    return {
+        'analysis': '未能解析结构化信息',
+        'collected_items': [],
+        'summary': text[:500] if len(text) > 500 else text,
+        'recommendations': [],
+        'raw_text': text[:1000] if len(text) > 1000 else text,
+    }
+
+
+@shared_task(bind=True, max_retries=1, time_limit=600, soft_time_limit=580)
+def information_gathering_task(self, execution_round_id: str):
+    """信息收集阶段任务。
+
+    三阶段架构（信息收集-决策-执行）的第一阶段。
+    使用 MCP 工具收集与任务相关的外部信息，供 Agent 决策时使用。
+
+    Args:
+        execution_round_id: ExecutionRound UUID
+
+    Returns:
+        dict: {status, gathered_information}
+    """
+    from asgiref.sync import async_to_sync
+    from execution.models import ExecutionRound, ExecutionProgress
+
+    logger.info(f"[information_gathering_task] Starting for {execution_round_id}")
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant'
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"[information_gathering_task] ExecutionRound {execution_round_id} not found")
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    # Update progress
+    try:
+        progress = execution_round.progress
+        progress.update_phase('information_gathering', '', 'Gathering information via MCP')
+        _publish_progress(execution_round, 'information_gathering', 'Collecting relevant information', 8)
+    except Exception:
+        pass
+
+    # Check if ECS context is available
+    ecs_context = execution_round.ecs_context or {}
+    if not ecs_context.get('task_arn'):
+        logger.warning(f"[information_gathering_task] No ECS context, skipping information gathering")
+        # 没有 ECS 容器，直接触发下一阶段
+        round_orchestrator_task.delay(execution_round_id, round_number=1)
+        return {'status': 'skipped', 'reason': 'No ECS container'}
+
+    # Collect available MCP tools from project agents
+    mcp_tools = []
+    try:
+        mcp_config = _collect_project_mcp_configs(execution_round.project)
+        mcp_servers = mcp_config.get('mcpServers', {})
+        for server_name, config in mcp_servers.items():
+            mcp_tools.append(f"{server_name}: {config.get('command', config.get('url', 'unknown'))}")
+    except Exception as e:
+        logger.warning(f"[information_gathering_task] Failed to collect MCP tools: {e}")
+
+    # If no MCP tools available, skip information gathering
+    if not mcp_tools:
+        logger.info(f"[information_gathering_task] No MCP tools available, skipping")
+        execution_round.gathered_information = {
+            'status': 'skipped',
+            'reason': 'No MCP tools configured',
+            'collected_items': [],
+        }
+        execution_round.save(update_fields=['gathered_information', 'updated_at'])
+
+        # Trigger next phase
+        round_orchestrator_task.delay(execution_round_id, round_number=1)
+        return {'status': 'skipped', 'reason': 'No MCP tools'}
+
+    try:
+        # Build prompt for information gathering
+        prompt = _build_information_gathering_prompt(execution_round, mcp_tools)
+
+        # Set ECS context for Claude Code execution
+        from agentscope.scripts._claude_code import set_ecs_context, set_sse_context
+
+        task_arn = ecs_context.get('task_arn')
+        set_ecs_context(
+            task_arn=task_arn,
+            cluster=ecs_context.get('cluster', 'hivecore-cluster'),
+            region=ecs_context.get('region', 'ap-northeast-1'),
+            container_name=ecs_context.get('container_name', 'sandbox'),
+            workspace=ecs_context.get('workspace', '/workspace'),
+        )
+        set_sse_context(
+            execution_round_id=execution_round_id,
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
+        )
+
+        # Execute information gathering via Claude Code
+        from agentscope.scripts._claude_code import claude_code_edit
+
+        result = async_to_sync(claude_code_edit)(
+            prompt=prompt,
+            workspace='/workspace',
+            timeout=300,  # 5 minutes for information gathering
+        )
+
+        # Parse result
+        result_data = _serialize_tool_result(result)
+        gathered_info = _parse_gathered_information(result_data)
+
+        # Save gathered information
+        execution_round.gathered_information = {
+            'status': 'completed',
+            'mcp_tools_used': mcp_tools,
+            **gathered_info,
+        }
+        execution_round.save(update_fields=['gathered_information', 'updated_at'])
+
+        logger.info(
+            f"[information_gathering_task] Completed, collected {len(gathered_info.get('collected_items', []))} items"
+        )
+
+        # Update progress and trigger next phase
+        _publish_progress(execution_round, 'executing', 'Information gathered, starting execution', 10)
+        round_orchestrator_task.delay(execution_round_id, round_number=1)
+
+        return {
+            'status': 'completed',
+            'items_collected': len(gathered_info.get('collected_items', [])),
+        }
+
+    except Exception as e:
+        error_msg = f"{type(e).__name__}: {str(e)}"
+        logger.error(f"[information_gathering_task] Failed: {error_msg}")
+
+        # Save error but continue to next phase
+        execution_round.gathered_information = {
+            'status': 'error',
+            'error': error_msg,
+            'collected_items': [],
+        }
+        execution_round.save(update_fields=['gathered_information', 'updated_at'])
+
+        # Still trigger next phase (information gathering failure shouldn't block execution)
+        round_orchestrator_task.delay(execution_round_id, round_number=1)
+
+        return {'status': 'error', 'error': error_msg}
+
+
 @shared_task(bind=True, max_retries=0, time_limit=600, soft_time_limit=580)
 def execute_project_task_v2(self, execution_round_id: str):
     """Per-Tool-Call version of execute_project_task.
@@ -2932,10 +3229,32 @@ def execute_project_task_v2(self, execution_round_id: str):
         progress.update_phase('executing', '', 'Triggering round orchestrator')
         _publish_progress(execution_round, 'executing', 'Starting execution', 10)
 
-        # Trigger round orchestrator
-        logger.info(f"[execute_project_task_v2] Triggering round_orchestrator_task...")
-        round_orchestrator_task.delay(execution_round_id, round_number=1)
-        logger.info(f"[execute_project_task_v2] round_orchestrator_task triggered")
+        # ============ 三阶段架构: 信息收集阶段 ============
+        # 根据 options.enable_information_gathering 控制是否启用信息收集
+        options = execution_round.options or {}
+        enable_info_gathering = options.get('enable_information_gathering', False)
+
+        # 默认启用条件: 有 MCP 配置时自动启用（除非显式禁用）
+        if enable_info_gathering is None:
+            enable_info_gathering = bool(mcp_config.get('mcpServers'))
+
+        if enable_info_gathering:
+            logger.info(f"[execute_project_task_v2] Information gathering enabled, triggering...")
+            _publish_progress(
+                execution_round,
+                'information_gathering',
+                'Collecting relevant information via MCP',
+                8
+            )
+            # 信息收集任务完成后会自动触发 round_orchestrator_task
+            information_gathering_task.delay(execution_round_id)
+            logger.info(f"[execute_project_task_v2] information_gathering_task triggered")
+        else:
+            # 直接触发 round orchestrator（跳过信息收集）
+            logger.info(f"[execute_project_task_v2] Information gathering disabled, skipping...")
+            logger.info(f"[execute_project_task_v2] Triggering round_orchestrator_task...")
+            round_orchestrator_task.delay(execution_round_id, round_number=1)
+            logger.info(f"[execute_project_task_v2] round_orchestrator_task triggered")
 
         return {
             'status': 'triggered',
