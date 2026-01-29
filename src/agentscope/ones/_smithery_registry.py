@@ -123,6 +123,7 @@ class SmitheryRegistryClient:
         page_size: int = 10,
         verified_only: bool = False,
         remote_only: bool = False,
+        stdio_only: bool = False,
     ) -> list[SmitheryServerInfo]:
         """Search for MCP servers in the registry.
 
@@ -136,6 +137,7 @@ class SmitheryRegistryClient:
             page_size: Results per page.
             verified_only: If True, add "is:verified" filter.
             remote_only: If True, only return remote-capable servers.
+            stdio_only: If True, only return local stdio servers (not remote).
 
         Returns:
             List of SmitheryServerInfo objects.
@@ -176,14 +178,18 @@ class SmitheryRegistryClient:
 
         servers = []
         for item in data.get("servers", []):
-            if remote_only and not item.get("remote", False):
+            is_remote = item.get("remote", False)
+            if remote_only and not is_remote:
+                continue
+            if stdio_only and is_remote:
+                # Skip remote servers when stdio_only is requested
                 continue
             servers.append(
                 SmitheryServerInfo(
                     qualified_name=item.get("qualifiedName", ""),
                     display_name=item.get("displayName", ""),
                     description=item.get("description", ""),
-                    remote=item.get("remote", False),
+                    remote=is_remote,
                     verified=item.get("verified", False),
                     use_count=item.get("useCount", 0),
                     icon_url=item.get("iconUrl", ""),
@@ -288,6 +294,7 @@ def search_and_get_mcp_configs(
     *,
     max_results: int = 5,
     api_key: str | None = None,
+    stdio_only: bool = True,
 ) -> list[dict[str, Any]]:
     """Search Smithery and return ready-to-use MCP configurations.
 
@@ -297,6 +304,9 @@ def search_and_get_mcp_configs(
         query: Search query for MCP servers.
         max_results: Maximum number of results to return.
         api_key: Optional API key (defaults to env var).
+        stdio_only: If True (default), only return stdio-based servers
+                   that can be run locally with command/args.
+                   Set to False to include WebSocket remote servers.
 
     Returns:
         List of MCP configuration dicts ready for MCPServerConfig.
@@ -305,12 +315,19 @@ def search_and_get_mcp_configs(
     if not client.is_available:
         return []
 
-    servers = client.search_servers(query, page_size=max_results * 2)
+    servers = client.search_servers(
+        query,
+        page_size=max_results * 2,
+        stdio_only=stdio_only,
+    )
     configs = []
 
     for server in servers[:max_results * 2]:
         config = client.get_mcp_server_config(server.qualified_name)
         if config:
+            # For stdio_only mode, verify the config has command
+            if stdio_only and not config.get("command"):
+                continue
             configs.append(config)
             if len(configs) >= max_results:
                 break
