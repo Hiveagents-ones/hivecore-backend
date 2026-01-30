@@ -107,3 +107,97 @@ class SocialAccount(models.Model):
 
     def __str__(self):
         return f"{self.user.username} - {self.get_provider_display()}"
+
+
+class InvitationCode(models.Model):
+    """Invitation code for user registration.
+
+    Tracks invitation codes and their usage limits.
+
+    Attributes:
+        id (`UUID`):
+            Primary key using UUID.
+        code (`str`):
+            The invitation code string.
+        max_uses (`int`):
+            Maximum number of times this code can be used.
+        used_count (`int`):
+            Number of times this code has been used.
+        is_active (`bool`):
+            Whether the code is currently active.
+        created_at (`datetime`):
+            When the code was created.
+        expires_at (`datetime`, optional):
+            When the code expires (null = never expires).
+    """
+
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False
+    )
+    code = models.CharField(
+        max_length=50,
+        unique=True,
+        verbose_name='Invitation Code'
+    )
+    max_uses = models.PositiveIntegerField(
+        default=100,
+        verbose_name='Maximum Uses'
+    )
+    used_count = models.PositiveIntegerField(
+        default=0,
+        verbose_name='Used Count'
+    )
+    is_active = models.BooleanField(
+        default=True,
+        verbose_name='Is Active'
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(
+        blank=True,
+        null=True,
+        verbose_name='Expires At'
+    )
+
+    class Meta:
+        verbose_name = 'Invitation Code'
+        verbose_name_plural = 'Invitation Codes'
+        indexes = [
+            models.Index(fields=['code']),
+            models.Index(fields=['is_active']),
+        ]
+
+    def __str__(self):
+        return f"{self.code} ({self.used_count}/{self.max_uses})"
+
+    @property
+    def is_valid(self) -> bool:
+        """Check if the code is still valid for use.
+
+        Returns:
+            `bool`:
+                True if the code can be used, False otherwise.
+        """
+        from django.utils import timezone
+
+        if not self.is_active:
+            return False
+        if self.used_count >= self.max_uses:
+            return False
+        if self.expires_at and timezone.now() > self.expires_at:
+            return False
+        return True
+
+    def use(self) -> bool:
+        """Increment the used count if valid.
+
+        Returns:
+            `bool`:
+                True if successfully used, False if invalid.
+        """
+        if not self.is_valid:
+            return False
+        self.used_count += 1
+        self.save(update_fields=['used_count'])
+        return True

@@ -720,12 +720,22 @@ class PhoneLoginView(APIView):
             username = f'phone_{phone}'
             user_exists = User.objects.filter(username=username).exists()
 
-            # Validate invitation code only for new users (temporary: hardcoded as "ONES")
-            if not user_exists and invitation_code != 'ONES':
-                return Response(
-                    {'error': '邀请码无效，请输入正确的邀请码'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
+            # Validate invitation code only for new users
+            invitation_code_obj = None
+            if not user_exists:
+                from .models import InvitationCode
+                try:
+                    invitation_code_obj = InvitationCode.objects.get(code=invitation_code)
+                    if not invitation_code_obj.is_valid:
+                        return Response(
+                            {'error': '邀请码已失效或已达到使用上限'},
+                            status=status.HTTP_400_BAD_REQUEST
+                        )
+                except InvitationCode.DoesNotExist:
+                    return Response(
+                        {'error': '邀请码无效，请输入正确的邀请码'},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
 
             # Get or create user by phone
             user, is_new = User.objects.get_or_create(
@@ -734,6 +744,10 @@ class PhoneLoginView(APIView):
                     'first_name': phone[-4:],  # 用手机号后4位作为昵称
                 }
             )
+
+            # Increment invitation code usage for new users
+            if is_new and invitation_code_obj:
+                invitation_code_obj.use()
 
             # Create tenant and project for new user
             if is_new:
@@ -928,16 +942,26 @@ class EmailLoginView(APIView):
             )
 
         # Check if user with this email already exists
+        invitation_code_obj = None
         try:
             user = User.objects.get(email=email)
             is_new = False
         except User.DoesNotExist:
-            # Validate invitation code only for new users (temporary: hardcoded as "ONES")
-            if invitation_code != 'ONES':
+            # Validate invitation code only for new users
+            from .models import InvitationCode
+            try:
+                invitation_code_obj = InvitationCode.objects.get(code=invitation_code)
+                if not invitation_code_obj.is_valid:
+                    return Response(
+                        {'error': '邀请码已失效或已达到使用上限'},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+            except InvitationCode.DoesNotExist:
                 return Response(
                     {'error': '邀请码无效，请输入正确的邀请码'},
                     status=status.HTTP_400_BAD_REQUEST
                 )
+
             # Generate username from email prefix
             base_username = email.split('@')[0][:30]
             username = base_username
@@ -954,8 +978,10 @@ class EmailLoginView(APIView):
             )
             is_new = True
 
-        # Create tenant and project for new user
+        # Increment invitation code usage and create tenant for new user
         if is_new:
+            if invitation_code_obj:
+                invitation_code_obj.use()
             with transaction.atomic():
                 # Generate unique slug
                 base_slug = f'email-{email.replace("@", "-at-").replace(".", "-")}'[:50]
