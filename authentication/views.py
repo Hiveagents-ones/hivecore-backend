@@ -705,6 +705,13 @@ class PhoneLoginView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        # Validate invitation code (temporary: hardcoded as "ONES")
+        if invitation_code != 'ONES':
+            return Response(
+                {'error': '邀请码无效，请输入正确的邀请码'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
         # Validate phone format (Chinese mobile)
         import re
         if not re.match(r'^1[3-9]\d{9}$', phone):
@@ -898,6 +905,13 @@ class EmailLoginView(APIView):
         if not email or not verification_code:
             return Response(
                 {'error': '请填写邮箱和验证码'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # Validate invitation code (temporary: hardcoded as "ONES")
+        if invitation_code != 'ONES':
+            return Response(
+                {'error': '邀请码无效，请输入正确的邀请码'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
