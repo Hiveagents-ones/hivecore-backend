@@ -204,9 +204,25 @@ mcp_search_queries 用于搜索 MCP (Model Context Protocol) 服务器，帮助 
 请调用 save_team_plan 工具保存你的团队规划结果。"""
 
 
+# ---------------------------------------------------------------------------
+# Scoring Constants - Tuned to favor library agent reuse
+# ---------------------------------------------------------------------------
+
+# New agent base score (lowered from 0.50 to encourage library reuse)
+METASO_BASE_SCORE = 0.30
+
+# Bonus for reusing an existing library agent (if match score >= threshold)
+LIBRARY_REUSE_BONUS = 0.15
+LIBRARY_REUSE_THRESHOLD = 0.25  # Minimum match score to get reuse bonus
+
+
 def _compute_metaso_estimated_score(spec: dict[str, Any]) -> float:
-    """Compute estimated score for a Metaso-generated agent spec."""
-    return 0.50  # Base score for Metaso agent with cold start bonus
+    """Compute estimated score for a Metaso-generated agent spec.
+
+    Returns a lower base score to encourage reuse of existing library agents
+    over creating new ones.
+    """
+    return METASO_BASE_SCORE
 
 
 def _find_best_library_agent_for_role(
@@ -214,20 +230,32 @@ def _find_best_library_agent_for_role(
     skills: list[str],
     domains: list[str],
 ) -> dict[str, Any] | None:
-    """Find the best matching agent from the library for a given role."""
+    """Find the best matching agent from the library for a given role.
+
+    Applies a reuse bonus to encourage using existing agents over creating new ones.
+    """
     from api.models import Agent
 
     agents = Agent.objects.all()
     best_agent = None
-    best_score = 0.0
+    best_raw_score = 0.0
 
     for agent in agents:
         score = _compute_library_agent_score(agent, role, skills, domains)
-        if score > best_score:
-            best_score = score
+        if score > best_raw_score:
+            best_raw_score = score
             best_agent = agent
 
-    if best_agent and best_score >= 0.10:
+    if best_agent and best_raw_score >= 0.10:
+        # Apply reuse bonus if match score meets threshold
+        final_score = best_raw_score
+        if best_raw_score >= LIBRARY_REUSE_THRESHOLD:
+            final_score += LIBRARY_REUSE_BONUS
+            logger.debug(
+                f"[Agent Reuse] '{best_agent.name}' gets reuse bonus: "
+                f"{best_raw_score:.3f} + {LIBRARY_REUSE_BONUS} = {final_score:.3f}"
+            )
+
         return {
             "agent_id": best_agent.id,
             "name": best_agent.name,
@@ -235,7 +263,8 @@ def _find_best_library_agent_for_role(
             "duty": best_agent.duty,
             "detail": best_agent.detail,
             "cost_per_min": float(best_agent.cost_per_min),
-            "score": best_score,
+            "score": final_score,
+            "raw_score": best_raw_score,  # Original score without bonus
         }
     return None
 
