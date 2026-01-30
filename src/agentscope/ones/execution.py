@@ -1616,6 +1616,40 @@ class ExecutionLoop:
                                 await workspace.init_git_repo()
 
                             agent_dir = await workspace.get_agent_working_dir(agent_id)
+
+                            # ============ 实时同步 delivery 更新 ============
+                            # 在 Agent 执行前，检查并同步其他 Agent 的改动
+                            if hasattr(workspace, "has_delivery_updates"):
+                                try:
+                                    has_updates = await workspace.has_delivery_updates(agent_id)
+                                    if has_updates:
+                                        _log_execution(
+                                            f"[{node_id}] 🔄 {agent_id} 检测到 delivery 有更新，正在同步...",
+                                        )
+                                        merge_result = await workspace.merge_delivery_to_worktree(agent_id)
+                                        if merge_result.success:
+                                            _log_execution(
+                                                f"[{node_id}] ✓ {agent_id} 已同步 delivery 最新代码",
+                                            )
+                                        elif merge_result.conflicts:
+                                            # 冲突时强制用 delivery 版本覆盖
+                                            _log_execution(
+                                                f"[{node_id}] ⚠️ 合并冲突，使用 delivery 版本覆盖: {merge_result.conflicts}",
+                                                level="warning",
+                                            )
+                                            await workspace.sync_delivery_to_agent_worktree(agent_id)
+                                        else:
+                                            _log_execution(
+                                                f"[{node_id}] ⚠️ 同步失败: {merge_result.message}",
+                                                level="warning",
+                                            )
+                                except Exception as e:
+                                    _log_execution(
+                                        f"[{node_id}] ⚠️ delivery 同步检查失败: {e}",
+                                        level="warning",
+                                    )
+                            # ============ 同步结束 ============
+
                             # Set container workspace to agent's worktree directory
                             from agentscope.scripts._claude_code import set_container_context
                             container_id = getattr(workspace, "container_id", None)
