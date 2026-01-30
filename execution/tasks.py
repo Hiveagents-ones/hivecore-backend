@@ -246,6 +246,104 @@ def _save_claude_code_usage(result, execution_round, checkpoint, tool_call):
         logger.warning(f"[_save_claude_code_usage] Failed to save usage: {e}")
 
 
+def _collect_project_assets(project) -> list[dict]:
+    """Collect all uploaded files from project's conversations.
+
+    Retrieves files that users have uploaded in chat messages,
+    which can be used as reference materials for agents.
+
+    Args:
+        project: Django Project instance
+
+    Returns:
+        List of dicts with 'url', 'filename', and 'file_id' keys
+    """
+    from api.models import MessageAttachment, File
+    from api.services.s3_upload import get_file_url
+
+    assets = []
+    seen_file_ids = set()
+
+    try:
+        # Get all conversations for this project
+        conversations = project.conversations.all()
+
+        for conversation in conversations:
+            # Get all messages with attachments
+            messages = conversation.messages.prefetch_related(
+                'attachments__file'
+            ).all()
+
+            for message in messages:
+                for attachment in message.attachments.all():
+                    file_obj = attachment.file
+                    if not file_obj or file_obj.id in seen_file_ids:
+                        continue
+
+                    seen_file_ids.add(file_obj.id)
+
+                    # Get download URL (file.url contains S3 key or CloudFront URL)
+                    file_url = file_obj.url
+                    if not file_url:
+                        continue
+
+                    # If url is an S3 key (not full URL), generate presigned URL
+                    if not file_url.startswith('http'):
+                        file_url = get_file_url(file_url)
+
+                    if file_url:
+                        assets.append({
+                            'url': file_url,
+                            'filename': file_obj.name,
+                            'file_id': file_obj.id,
+                        })
+
+        logger.info(
+            f"[_collect_project_assets] Collected {len(assets)} assets "
+            f"from {len(seen_file_ids)} unique files for project {project.id}"
+        )
+
+    except Exception as e:
+        logger.warning(f"[_collect_project_assets] Failed to collect assets: {e}")
+
+    return assets
+
+
+def _download_assets_to_ecs(workspace, assets: list[dict]) -> bool:
+    """Download collected assets to ECS container's assets directory.
+
+    Args:
+        workspace: AWSRuntimeWorkspace instance
+        assets: List of asset dicts with 'url' and 'filename'
+
+    Returns:
+        True if all downloads succeeded
+    """
+    from asgiref.sync import async_to_sync
+
+    if not assets:
+        logger.info("[_download_assets_to_ecs] No assets to download")
+        return True
+
+    try:
+        result = async_to_sync(workspace.download_assets_from_s3)(assets)
+
+        if result['success']:
+            logger.info(
+                f"[_download_assets_to_ecs] Downloaded {len(result['downloaded'])} assets"
+            )
+        else:
+            logger.warning(
+                f"[_download_assets_to_ecs] Some downloads failed: {result['errors']}"
+            )
+
+        return result['success']
+
+    except Exception as e:
+        logger.error(f"[_download_assets_to_ecs] Failed to download assets: {e}")
+        return False
+
+
 def _collect_project_mcp_configs(project) -> dict:
     """Collect MCP configurations from all Agents in a project.
 
@@ -3217,6 +3315,26 @@ def execute_project_task_v2(self, execution_round_id: str):
                 )
         else:
             logger.info(f"[execute_project_task_v2] No MCP configs found for project agents")
+
+        # ⭐ Download user-uploaded assets to ECS container
+        # This allows agents to reference files uploaded during conversation
+        logger.info(f"[execute_project_task_v2] Collecting project assets...")
+        assets = _collect_project_assets(execution_round.project)
+        if assets:
+            _publish_progress(execution_round, 'initializing', f'Downloading {len(assets)} assets', 8)
+            assets_success = _download_assets_to_ecs(workspace, assets)
+            if assets_success:
+                logger.info(
+                    f"[execute_project_task_v2] Assets downloaded: "
+                    f"{[a['filename'] for a in assets]}"
+                )
+            else:
+                logger.warning(
+                    f"[execute_project_task_v2] Some assets failed to download, "
+                    f"agents may not have access to all reference files"
+                )
+        else:
+            logger.info(f"[execute_project_task_v2] No assets found for project")
 
         # Set global ECS context
         logger.info(f"[execute_project_task_v2] Setting global ECS context...")

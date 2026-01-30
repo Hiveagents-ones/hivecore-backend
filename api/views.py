@@ -1340,6 +1340,200 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         serializer = self.get_serializer(files, many=True)
         return Response(serializer.data)
 
+    @extend_schema(
+        summary="Get presigned URL for file upload",
+        tags=["Files"],
+        request={
+            "application/json": {
+                "type": "object",
+                "properties": {
+                    "filename": {"type": "string", "description": "Original filename"},
+                    "content_type": {"type": "string", "description": "MIME type"},
+                    "size": {"type": "integer", "description": "File size in bytes"},
+                    "conversation_id": {"type": "integer", "description": "Conversation ID"},
+                },
+                "required": ["filename", "content_type", "size", "conversation_id"],
+            }
+        },
+        responses={
+            200: {
+                "type": "object",
+                "properties": {
+                    "file_id": {"type": "integer"},
+                    "upload_url": {"type": "string"},
+                    "s3_key": {"type": "string"},
+                },
+            }
+        },
+    )
+    @action(detail=False, methods=["post"], url_path="presigned-upload")
+    def presigned_upload(self, request):
+        """Get presigned URL for uploading file to S3.
+
+        Creates a pending File record and returns presigned PUT URL.
+        After upload completes, call confirm-upload to finalize.
+        """
+        from .services.s3_upload import (
+            generate_upload_key,
+            generate_presigned_upload_url,
+            MAX_FILE_SIZE,
+        )
+
+        filename = request.data.get("filename")
+        content_type = request.data.get("content_type", "application/octet-stream")
+        size = request.data.get("size", 0)
+        conversation_id = request.data.get("conversation_id")
+
+        if not filename:
+            return Response(
+                {"error": "filename is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not conversation_id:
+            return Response(
+                {"error": "conversation_id is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if size > MAX_FILE_SIZE:
+            return Response(
+                {"error": f"File too large. Max size is {MAX_FILE_SIZE // (1024*1024)}MB"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Get conversation to find project
+        try:
+            conversation = Conversation.objects.get(id=conversation_id)
+        except Conversation.DoesNotExist:
+            return Response(
+                {"error": "Conversation not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Generate S3 key
+        s3_key = generate_upload_key(conversation_id, filename)
+
+        # Generate presigned URL
+        upload_url = generate_presigned_upload_url(s3_key, content_type)
+        if not upload_url:
+            return Response(
+                {"error": "Failed to generate upload URL. S3 may not be configured."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        # Determine file type from extension/mime
+        file_type = self._detect_file_type(filename, content_type)
+
+        # Create pending File record (url empty = pending)
+        file_obj = File.objects.create(
+            project=conversation.project,
+            name=filename,
+            file_type=file_type,
+            size=size,
+            mime_type=content_type,
+            url="",  # Empty = pending upload
+            description=s3_key,  # Temporarily store s3_key in description
+        )
+
+        return Response({
+            "file_id": file_obj.id,
+            "upload_url": upload_url,
+            "s3_key": s3_key,
+        })
+
+    @extend_schema(
+        summary="Confirm file upload completed",
+        tags=["Files"],
+        responses={200: FileSerializer},
+    )
+    @action(detail=True, methods=["post"], url_path="confirm-upload")
+    def confirm_upload(self, request, pk=None):
+        """Confirm that file upload to S3 has completed.
+
+        Updates the File record with the final URL.
+        """
+        from .services.s3_upload import check_file_exists, get_file_url
+
+        try:
+            file_obj = File.objects.get(pk=pk)
+        except File.DoesNotExist:
+            return Response(
+                {"error": "File not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Get s3_key from description (where we stored it temporarily)
+        s3_key = file_obj.description
+
+        if not s3_key or not s3_key.startswith("uploads/"):
+            return Response(
+                {"error": "Invalid file state"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Verify file exists in S3
+        if not check_file_exists(s3_key):
+            return Response(
+                {"error": "File not found in S3. Upload may have failed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Update file with final URL
+        file_url = get_file_url(s3_key)
+        file_obj.url = file_url or s3_key
+        file_obj.description = ""  # Clear temporary s3_key storage
+        file_obj.save(update_fields=["url", "description", "updated_at"])
+
+        serializer = self.get_serializer(file_obj)
+        return Response(serializer.data)
+
+    def _detect_file_type(self, filename: str, mime_type: str) -> str:
+        """Detect file type from filename and mime type.
+
+        Args:
+            filename (`str`):
+                Original filename
+            mime_type (`str`):
+                MIME type
+
+        Returns:
+            `str`:
+                File type choice value
+        """
+        ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+
+        # Check by extension first
+        doc_exts = {"pdf", "doc", "docx", "txt", "md", "rtf"}
+        image_exts = {"jpg", "jpeg", "png", "gif", "webp", "svg", "bmp"}
+        video_exts = {"mp4", "mov", "avi", "mkv", "webm"}
+        spreadsheet_exts = {"xls", "xlsx", "csv"}
+        presentation_exts = {"ppt", "pptx"}
+        code_exts = {"py", "js", "ts", "jsx", "tsx", "java", "c", "cpp", "h", "go", "rs", "rb", "php"}
+
+        if ext in doc_exts:
+            return File.FileType.DOCUMENT
+        if ext in image_exts:
+            return File.FileType.IMAGE
+        if ext in video_exts:
+            return File.FileType.VIDEO
+        if ext in spreadsheet_exts:
+            return File.FileType.SPREADSHEET
+        if ext in presentation_exts:
+            return File.FileType.PRESENTATION
+        if ext in code_exts:
+            return File.FileType.CODE
+
+        # Fallback to mime type
+        if mime_type.startswith("image/"):
+            return File.FileType.IMAGE
+        if mime_type.startswith("video/"):
+            return File.FileType.VIDEO
+        if mime_type.startswith("text/"):
+            return File.FileType.DOCUMENT
+
+        return File.FileType.OTHER
+
 
 # ============ Combined Endpoints ============
 

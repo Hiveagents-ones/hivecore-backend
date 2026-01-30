@@ -292,10 +292,10 @@ class ECSRuntimeWorkspace(BaseRuntimeWorkspaceAbs):
 
             # Create directories
             if self._config.enable_pr_mode:
-                await self.exec(f"mkdir -p {self.delivery_dir} {self.working_dir}")
+                await self.exec(f"mkdir -p {self.delivery_dir} {self.working_dir} {self.assets_dir}")
                 logger.info(
                     f"Started ECS task PR mode: {self.sandbox_id} "
-                    f"(delivery={self.delivery_dir}, working={self.working_dir})"
+                    f"(delivery={self.delivery_dir}, working={self.working_dir}, assets={self.assets_dir})"
                 )
             else:
                 await self.exec(f"mkdir -p {self._config.base_workspace_dir}")

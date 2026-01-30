@@ -112,6 +112,7 @@ class BaseRuntimeWorkspace(ABC):
         self.sandbox_id: str | None = None
         self.delivery_dir: str = f"{config.base_workspace_dir}/delivery"
         self.working_dir: str = f"{config.base_workspace_dir}/working"
+        self.assets_dir: str = f"{config.base_workspace_dir}/assets"
 
         # For backward compatibility
         self.workspace_dir: str = (
@@ -310,6 +311,92 @@ class BaseRuntimeWorkspace(ABC):
             "success": True,
             "message": f"Successfully merged {req_id}",
         }
+
+    # -------------------------------------------------------------------------
+    # Assets management
+    # -------------------------------------------------------------------------
+
+    async def download_asset(self, url: str, filename: str) -> dict[str, Any]:
+        """Download a file from URL to the assets directory.
+
+        Args:
+            url (`str`):
+                URL to download from (S3 presigned URL or CloudFront URL)
+            filename (`str`):
+                Target filename in assets directory
+
+        Returns:
+            `dict[str, Any]`:
+                Result with success status and file path
+        """
+        target_path = f"{self.assets_dir}/{filename}"
+
+        # Use curl to download (available in most containers)
+        result = await self.exec(
+            f'curl -fsSL -o "{target_path}" "{url}"'
+        )
+
+        if result["success"]:
+            return {
+                "success": True,
+                "path": target_path,
+                "message": f"Downloaded {filename} to assets",
+            }
+        else:
+            return {
+                "success": False,
+                "message": f"Failed to download {filename}: {result.get('error', 'Unknown error')}",
+            }
+
+    async def download_assets_from_s3(
+        self, files: list[dict[str, str]]
+    ) -> dict[str, Any]:
+        """Download multiple files from S3 to assets directory.
+
+        Args:
+            files (`list[dict[str, str]]`):
+                List of files with 'url' and 'filename' keys
+
+        Returns:
+            `dict[str, Any]`:
+                Result with success count and any errors
+        """
+        results = []
+        errors = []
+
+        for file_info in files:
+            url = file_info.get("url")
+            filename = file_info.get("filename")
+
+            if not url or not filename:
+                errors.append(f"Invalid file info: {file_info}")
+                continue
+
+            result = await self.download_asset(url, filename)
+            if result["success"]:
+                results.append(result["path"])
+            else:
+                errors.append(result["message"])
+
+        return {
+            "success": len(errors) == 0,
+            "downloaded": results,
+            "errors": errors,
+            "message": f"Downloaded {len(results)}/{len(files)} files",
+        }
+
+    async def list_assets(self) -> list[str]:
+        """List files in the assets directory.
+
+        Returns:
+            `list[str]`:
+                List of filenames in assets directory
+        """
+        result = await self.exec(f"ls -1 {self.assets_dir} 2>/dev/null || true")
+
+        if result["success"] and result.get("output"):
+            return [f.strip() for f in result["output"].split("\n") if f.strip()]
+        return []
 
     # -------------------------------------------------------------------------
     # Context manager support

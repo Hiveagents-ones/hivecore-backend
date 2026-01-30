@@ -245,10 +245,10 @@ class DockerRuntimeWorkspace(GitWorktreeMixin, BaseRuntimeWorkspaceAbs):
                     )
                     await self.exec(f"rm -rf {self._config.base_workspace_dir}/.git")
 
-                # Create both delivery and working directories
-                await self.exec(f"mkdir -p {self.delivery_dir} {self.working_dir}")
+                # Create delivery, working, and assets directories
+                await self.exec(f"mkdir -p {self.delivery_dir} {self.working_dir} {self.assets_dir}")
                 # Fix ownership for node user (Claude Code runs as node)
-                await self.exec(f"chown -R node:node {self.delivery_dir} {self.working_dir}")
+                await self.exec(f"chown -R node:node {self.delivery_dir} {self.working_dir} {self.assets_dir}")
 
                 # Initialize git repo if enabled
                 if self._config.enable_git:
