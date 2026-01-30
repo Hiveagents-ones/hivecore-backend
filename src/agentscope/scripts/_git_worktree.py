@@ -1566,6 +1566,149 @@ build/
             logger.warn(f"[RuntimeWorkspace] Sync failed: {exc}")
             return False
 
+    async def has_delivery_updates(self, agent_id: str) -> bool:
+        """Check if delivery branch has new commits since agent's worktree was created.
+
+        This is used to detect if other agents have merged their changes
+        to delivery, so current agent should sync before continuing work.
+
+        Args:
+            agent_id (`str`):
+                The agent identifier.
+
+        Returns:
+            `bool`: True if delivery has new commits that agent doesn't have.
+        """
+        if not self.container_id:
+            return False
+
+        from ._observability import get_logger
+
+        logger = get_logger()
+
+        agent_dir = f"{self.working_dir}/{agent_id}"
+
+        try:
+            # Get the merge-base (common ancestor) between agent branch and delivery
+            # Then check if delivery has commits beyond that point
+            result = await self.exec(
+                f"cd {agent_dir} && "
+                f"git fetch origin delivery 2>/dev/null || true && "
+                f"MERGE_BASE=$(git merge-base HEAD origin/delivery 2>/dev/null || git merge-base HEAD delivery 2>/dev/null) && "
+                f"DELIVERY_HEAD=$(cd {self.delivery_dir} && git rev-parse HEAD) && "
+                f'[ "$MERGE_BASE" != "$DELIVERY_HEAD" ] && echo "HAS_UPDATES" || echo "NO_UPDATES"'
+            )
+
+            if result.get("success"):
+                output = result.get("output", "").strip()
+                has_updates = "HAS_UPDATES" in output
+                if has_updates:
+                    logger.info(
+                        f"[RuntimeWorkspace] Delivery has updates for {agent_id}"
+                    )
+                return has_updates
+
+            return False
+
+        except Exception as exc:
+            logger.warn(f"[RuntimeWorkspace] Check delivery updates failed: {exc}")
+            return False
+
+    async def merge_delivery_to_worktree(self, agent_id: str) -> MergeResult:
+        """Merge delivery branch changes into agent's worktree.
+
+        This allows agents to work on the latest code that includes
+        other agents' merged changes. Uses git merge to preserve
+        agent's work while incorporating delivery updates.
+
+        Args:
+            agent_id (`str`):
+                The agent identifier.
+
+        Returns:
+            `MergeResult`: Result of the merge operation.
+        """
+        if not self.container_id:
+            return MergeResult(
+                success=False,
+                message="Container not started",
+            )
+
+        from ._observability import get_logger
+
+        logger = get_logger()
+
+        agent_dir = f"{self.working_dir}/{agent_id}"
+
+        try:
+            # First, commit any uncommitted changes in agent's worktree
+            await self.exec(
+                f"cd {agent_dir} && "
+                f"git add -A && "
+                f"git diff --cached --quiet || "
+                f"git commit -m 'WIP: Auto-commit before merge from delivery'"
+            )
+
+            # Get delivery branch name (could be 'delivery' or 'origin/delivery')
+            delivery_ref_result = await self.exec(
+                f"cd {self.delivery_dir} && git rev-parse --abbrev-ref HEAD"
+            )
+            delivery_branch = delivery_ref_result.get("output", "delivery").strip()
+
+            # Merge delivery into agent's worktree
+            result = await self.exec(
+                f"cd {agent_dir} && "
+                f"git merge {delivery_branch} -m 'Merge delivery updates' --no-edit"
+            )
+
+            if result.get("success"):
+                logger.info(
+                    f"[RuntimeWorkspace] Merged delivery to {agent_id} worktree"
+                )
+                return MergeResult(
+                    success=True,
+                    message=f"Successfully merged delivery to {agent_id}",
+                )
+
+            # Check for merge conflicts
+            error = result.get("error", "")
+            if "CONFLICT" in error or "conflict" in error.lower():
+                # Get list of conflicted files
+                conflict_result = await self.exec(
+                    f"cd {agent_dir} && git diff --name-only --diff-filter=U"
+                )
+                conflicts = [
+                    f.strip()
+                    for f in conflict_result.get("output", "").split("\n")
+                    if f.strip()
+                ]
+
+                logger.warn(
+                    f"[RuntimeWorkspace] Merge conflicts for {agent_id}: {conflicts}"
+                )
+
+                # Abort the merge to keep worktree clean
+                await self.exec(f"cd {agent_dir} && git merge --abort")
+
+                return MergeResult(
+                    success=False,
+                    message=f"Merge conflicts: {conflicts}",
+                    conflicts=conflicts,
+                )
+
+            logger.warn(f"[RuntimeWorkspace] Merge failed: {error}")
+            return MergeResult(
+                success=False,
+                message=f"Merge failed: {error}",
+            )
+
+        except Exception as exc:
+            logger.warn(f"[RuntimeWorkspace] Merge failed: {exc}")
+            return MergeResult(
+                success=False,
+                message=str(exc),
+            )
+
     async def finalize_delivery_to_main(self) -> MergeResult:
         """Finalize delivery branch by fast-forward merging to main.
 

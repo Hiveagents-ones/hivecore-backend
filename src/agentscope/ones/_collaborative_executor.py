@@ -214,6 +214,39 @@ class CollaborativeExecutor:
             for agent_id in agent_ids:
                 agent_dir = await self.workspace.get_agent_working_dir(agent_id)
 
+                # ============ 实时同步 delivery 更新 ============
+                # 检查 delivery 分支是否有其他 Agent 合并的新代码
+                # 如果有，先 merge 到当前 Agent 的 worktree，确保基于最新代码工作
+                if hasattr(self.workspace, "has_delivery_updates"):
+                    try:
+                        has_updates = await self.workspace.has_delivery_updates(agent_id)
+                        if has_updates:
+                            _log_collaborative(
+                                f"[{node_id}] 🔄 {agent_id} 检测到 delivery 有更新，正在同步...",
+                            )
+                            merge_result = await self.workspace.merge_delivery_to_worktree(agent_id)
+                            if merge_result.success:
+                                _log_collaborative(
+                                    f"[{node_id}] ✓ {agent_id} 已同步 delivery 最新代码",
+                                )
+                            elif merge_result.conflicts:
+                                # 有冲突，使用 rsync 方式同步（保留 Agent 工作，覆盖冲突文件）
+                                _log_collaborative(
+                                    f"[{node_id}] ⚠️ {agent_id} merge 有冲突，使用文件同步: {merge_result.conflicts}",
+                                    level="warning",
+                                )
+                                await self.workspace.sync_delivery_to_agent_worktree(agent_id)
+                            else:
+                                _log_collaborative(
+                                    f"[{node_id}] ⚠️ {agent_id} 同步失败: {merge_result.message}",
+                                    level="warning",
+                                )
+                    except Exception as sync_err:
+                        _log_collaborative(
+                            f"[{node_id}] ⚠️ {agent_id} 同步检查异常: {sync_err}",
+                            level="warning",
+                        )
+
                 # Set container workspace to agent's worktree directory
                 try:
                     from agentscope.scripts._claude_code import set_container_context
