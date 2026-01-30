@@ -605,6 +605,156 @@ class QQCallbackView(OAuthBaseView):
             )
 
 
+class UserProfileView(APIView):
+    """Get and update current user profile.
+
+    GET /api/v1/auth/oauth/me/
+    PATCH /api/v1/auth/oauth/me/
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        """Get current user profile.
+
+        Returns:
+            User profile information including avatar URL.
+        """
+        user = request.user
+
+        # Check for custom uploaded avatar first (stored in last_name field)
+        avatar_url = None
+        if user.last_name and user.last_name.startswith('http'):
+            avatar_url = user.last_name
+
+        # If no custom avatar, try to get from social account
+        if not avatar_url:
+            social_accounts = SocialAccount.objects.filter(user=user)
+            for account in social_accounts:
+                extra_data = account.extra_data or {}
+                # Try different avatar fields based on provider
+                if account.provider == SocialAccount.Provider.GITHUB:
+                    avatar_url = extra_data.get('avatar_url')
+                elif account.provider == SocialAccount.Provider.WECHAT:
+                    avatar_url = extra_data.get('headimgurl')
+                elif account.provider == SocialAccount.Provider.QQ:
+                    avatar_url = extra_data.get('figureurl_qq_2') or extra_data.get('figureurl_qq_1')
+                if avatar_url:
+                    break
+
+        # Get phone from social account or username pattern
+        phone = None
+        if user.username.startswith('phone_'):
+            phone = user.username.replace('phone_', '')
+
+        return Response({
+            'id': user.id,
+            'username': user.username,
+            'email': user.email or None,
+            'phone': phone,
+            'nickname': user.first_name or user.username,
+            'avatar': avatar_url,
+            'dateJoined': user.date_joined.isoformat(),
+        })
+
+    def patch(self, request):
+        """Update current user profile.
+
+        Args:
+            nickname: New nickname (stored in first_name)
+            avatar: New avatar URL (after S3 upload)
+
+        Returns:
+            Updated user profile.
+        """
+        user = request.user
+        updated = False
+
+        # Update nickname
+        nickname = request.data.get('nickname')
+        if nickname is not None:
+            user.first_name = nickname[:30]  # Django first_name max length is 30
+            updated = True
+
+        # Update avatar URL (stored in a custom way - we'll use last_name field temporarily)
+        # In production, you'd want a proper UserProfile model
+        avatar = request.data.get('avatar')
+        if avatar is not None:
+            user.last_name = avatar[:150]  # Store avatar URL in last_name (max 150)
+            updated = True
+
+        if updated:
+            user.save()
+            logger.info(f"Updated user profile: user_id={user.id}")
+
+        # Return updated profile
+        return self.get(request)
+
+
+class AvatarUploadView(APIView):
+    """Generate presigned URL for avatar upload.
+
+    POST /api/v1/auth/oauth/avatar/
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        """Generate presigned URL for uploading avatar to S3.
+
+        Args:
+            filename: Original filename
+            contentType: MIME type (e.g., image/jpeg, image/png)
+
+        Returns:
+            uploadUrl: Presigned URL for PUT request
+            avatarUrl: Final avatar URL after upload
+            key: S3 key for the file
+        """
+        from api.services.s3_upload import (
+            generate_avatar_key,
+            generate_presigned_upload_url,
+            get_file_url,
+            _is_s3_enabled,
+        )
+
+        filename = request.data.get('filename', 'avatar.jpg')
+        content_type = request.data.get('contentType', 'image/jpeg')
+
+        # Validate content type
+        allowed_types = ['image/jpeg', 'image/png', 'image/gif', 'image/webp']
+        if content_type not in allowed_types:
+            return Response(
+                {'error': f'不支持的图片格式，允许: {", ".join(allowed_types)}'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if not _is_s3_enabled():
+            return Response(
+                {'error': 'S3存储未启用'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE
+            )
+
+        # Generate S3 key and presigned URL
+        s3_key = generate_avatar_key(request.user.id, filename)
+        upload_url = generate_presigned_upload_url(s3_key, content_type)
+
+        if not upload_url:
+            return Response(
+                {'error': '生成上传URL失败'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+        # Get the final URL for the avatar
+        avatar_url = get_file_url(s3_key)
+
+        return Response({
+            'uploadUrl': upload_url,
+            'avatarUrl': avatar_url,
+            'key': s3_key,
+        })
+
+
 class SocialAccountListView(APIView):
     """List user's bound social accounts."""
 

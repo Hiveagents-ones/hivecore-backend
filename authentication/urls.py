@@ -43,6 +43,20 @@ urlpatterns = [
         name='github-callback'
     ),
 
+    # User profile
+    path(
+        'me/',
+        views.UserProfileView.as_view(),
+        name='user-profile'
+    ),
+
+    # Avatar upload
+    path(
+        'avatar/',
+        views.AvatarUploadView.as_view(),
+        name='avatar-upload'
+    ),
+
     # Social account management
     path(
         'accounts/',

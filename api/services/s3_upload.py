@@ -15,6 +15,9 @@ logger = logging.getLogger(__name__)
 # S3 key prefix for user uploads
 UPLOAD_PREFIX = "uploads"
 
+# S3 key prefix for user avatars
+AVATAR_PREFIX = "avatars"
+
 # Presigned URL expiration (1 hour)
 PRESIGNED_URL_EXPIRES = 3600
 
@@ -91,6 +94,33 @@ def generate_upload_key(
     safe_filename = filename.replace('/', '_').replace('\\', '_')
 
     return f"{UPLOAD_PREFIX}/conversations/{conversation_id}/{unique_id}_{safe_filename}"
+
+
+def generate_avatar_key(
+    user_id: int,
+    filename: str,
+) -> str:
+    """Generate unique S3 key for user avatar.
+
+    Format: avatars/{user_id}/{uuid}_{filename}
+
+    Args:
+        user_id (`int`):
+            ID of the user
+        filename (`str`):
+            Original filename
+
+    Returns:
+        `str`:
+            S3 key path
+    """
+    # Generate unique prefix to avoid collisions
+    unique_id = uuid.uuid4().hex[:8]
+
+    # Sanitize filename and extract extension
+    safe_filename = filename.replace('/', '_').replace('\\', '_')
+
+    return f"{AVATAR_PREFIX}/{user_id}/{unique_id}_{safe_filename}"
 
 
 def generate_presigned_upload_url(
