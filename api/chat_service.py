@@ -130,13 +130,47 @@ REQUIREMENTS_TOOL = {
                         "items": {"type": "string"},
                         "description": "缺失的关键信息列表"
                     },
-                    "suggested_questions": {
+                    "clarification_questions": {
                         "type": "array",
-                        "items": {"type": "string"},
-                        "description": "建议向用户追问的问题（最多3个最重要的）"
+                        "description": "需要用户回答的澄清问题，以问卷形式呈现（最多2个问题）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {
+                                    "type": "string",
+                                    "description": "问题唯一标识，如 q1, q2"
+                                },
+                                "question": {
+                                    "type": "string",
+                                    "description": "问题内容"
+                                },
+                                "type": {
+                                    "type": "string",
+                                    "enum": ["single", "multiple"],
+                                    "description": "single=单选, multiple=多选"
+                                },
+                                "options": {
+                                    "type": "array",
+                                    "description": "选项列表（3-5个选项）",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "id": {"type": "string", "description": "选项标识，如 a, b, c"},
+                                            "label": {"type": "string", "description": "选项文本"}
+                                        },
+                                        "required": ["id", "label"]
+                                    }
+                                },
+                                "allow_other": {
+                                    "type": "boolean",
+                                    "description": "是否允许用户填写'其他'选项，默认true"
+                                }
+                            },
+                            "required": ["id", "question", "type", "options"]
+                        }
                     }
                 },
-                "required": ["overall_score", "ready_to_proceed", "dimensions", "missing_info", "suggested_questions"]
+                "required": ["overall_score", "ready_to_proceed", "dimensions", "missing_info", "clarification_questions"]
             }
         },
         "required": ["requirements", "completeness_assessment"]
@@ -185,13 +219,55 @@ class DimensionScore:
 
 
 @dataclass
+class QuestionOption:
+    """Option for a clarification question."""
+    id: str  # e.g., 'a', 'b', 'c'
+    label: str  # Display text
+
+
+@dataclass
+class ClarificationQuestion:
+    """A clarification question with options for the user to answer."""
+    id: str  # e.g., 'q1', 'q2'
+    question: str  # The question text
+    type: str  # 'single' or 'multiple'
+    options: list[QuestionOption]
+    allow_other: bool = True  # Whether to show "Other" option with text input
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to JSON-serializable dict."""
+        return {
+            "id": self.id,
+            "question": self.question,
+            "type": self.type,
+            "options": [{"id": opt.id, "label": opt.label} for opt in self.options],
+            "allow_other": self.allow_other,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ClarificationQuestion":
+        """Create from JSON dict."""
+        options = [
+            QuestionOption(id=opt.get("id", ""), label=opt.get("label", ""))
+            for opt in data.get("options", [])
+        ]
+        return cls(
+            id=data.get("id", ""),
+            question=data.get("question", ""),
+            type=data.get("type", "single"),
+            options=options,
+            allow_other=data.get("allow_other", True),
+        )
+
+
+@dataclass
 class CompletenessAssessment:
     """Assessment of requirement completeness."""
     overall_score: int  # 0-100
     ready_to_proceed: bool
     dimensions: dict[str, DimensionScore]  # goal_clarity, scope_definition, etc.
     missing_info: list[str]
-    suggested_questions: list[str]
+    clarification_questions: list[ClarificationQuestion]  # Questions for user to answer
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to JSON-serializable dict."""
@@ -203,7 +279,7 @@ class CompletenessAssessment:
                 for name, dim in self.dimensions.items()
             },
             "missing_info": self.missing_info,
-            "suggested_questions": self.suggested_questions,
+            "clarification_questions": [q.to_dict() for q in self.clarification_questions],
         }
 
     @classmethod
@@ -216,12 +292,16 @@ class CompletenessAssessment:
                 status=dim_data.get("status", "insufficient"),
                 note=dim_data.get("note", ""),
             )
+        clarification_questions = [
+            ClarificationQuestion.from_dict(q)
+            for q in data.get("clarification_questions", [])
+        ]
         return cls(
             overall_score=data.get("overall_score", 0),
             ready_to_proceed=data.get("ready_to_proceed", False),
             dimensions=dimensions,
             missing_info=data.get("missing_info", []),
-            suggested_questions=data.get("suggested_questions", []),
+            clarification_questions=clarification_questions,
         )
 
     @classmethod
@@ -239,7 +319,20 @@ class CompletenessAssessment:
                 "acceptance_criteria": empty_dim,
             },
             missing_info=["请描述您的需求"],
-            suggested_questions=["您想要完成什么任务？"],
+            clarification_questions=[
+                ClarificationQuestion(
+                    id="q1",
+                    question="您想要完成什么类型的任务？",
+                    type="single",
+                    options=[
+                        QuestionOption(id="a", label="软件/应用开发"),
+                        QuestionOption(id="b", label="网站建设"),
+                        QuestionOption(id="c", label="数据分析/处理"),
+                        QuestionOption(id="d", label="内容创作/设计"),
+                    ],
+                    allow_other=True,
+                )
+            ],
         )
 
 
@@ -329,7 +422,46 @@ class AAChatService:
 - overall_score: 五个维度的加权平均（目标和交付物权重更高）
 - ready_to_proceed: 建议 overall_score >= 70 且没有 insufficient 维度时为 true
 - missing_info: 列出缺失的关键信息（最多5条）
-- suggested_questions: 最重要的追问问题（最多3个）
+
+## 澄清问题规则【重要】
+
+当需求不完善时（ready_to_proceed=false），必须生成 clarification_questions 帮助用户补充信息。
+
+### clarification_questions 生成规则
+
+1. **问卷形式**：每个问题提供 3-5 个选项，让用户选择而不是打字
+2. **问题数量**：最多 2 个问题，聚焦最关键的缺失信息
+3. **选项设计**：
+   - 选项要覆盖常见情况
+   - 选项文字简洁明了（不超过15字）
+   - 最后可以有"其他"选项让用户自定义
+4. **问题类型**：
+   - single: 单选题，选项互斥
+   - multiple: 多选题，可以选多个
+5. **当 ready_to_proceed=true 时**：clarification_questions 应为空数组
+
+### 常见问题模板
+
+**目标用户相关**:
+- 问题: "这个系统主要面向哪些用户？"
+- 选项: ["企业内部员工", "外部客户/消费者", "两者都有", "其他"]
+
+**平台/端相关**:
+- 问题: "需要支持哪些平台？"
+- 类型: multiple
+- 选项: ["Web 网页", "iOS App", "Android App", "微信小程序", "仅后端 API"]
+
+**规模相关**:
+- 问题: "预计同时在线用户数量？"
+- 选项: ["100人以内", "100-1000人", "1000-10000人", "1万以上", "不确定"]
+
+**时间相关**:
+- 问题: "期望的完成时间？"
+- 选项: ["1周内", "2-4周", "1-3个月", "3个月以上", "无明确要求"]
+
+**风格/类型相关（设计类）**:
+- 问题: "希望什么设计风格？"
+- 选项: ["简约现代", "商务专业", "活泼创意", "科技感", "其他"]
 
 ## 示例
 
@@ -345,7 +477,32 @@ class AAChatService:
 - constraints_completeness: {score: 20, status: "insufficient", note: "未提及时间和预算"}
 - acceptance_criteria: {score: 20, status: "insufficient", note: "无验收标准"}
 - missing_info: ["网站用途", "目标用户", "核心功能", "页面数量", "上线时间"]
-- suggested_questions: ["这个网站是用来做什么的？", "主要面向哪些用户？", "需要哪些核心功能？"]
+- clarification_questions: [
+    {
+      id: "q1",
+      question: "这个网站主要用来做什么？",
+      type: "single",
+      options: [
+        {id: "a", label: "企业官网/品牌展示"},
+        {id: "b", label: "电商/在线销售"},
+        {id: "c", label: "内容/博客/资讯"},
+        {id: "d", label: "在线服务/SaaS平台"}
+      ],
+      allow_other: true
+    },
+    {
+      id: "q2",
+      question: "网站主要面向哪些用户？",
+      type: "single",
+      options: [
+        {id: "a", label: "企业客户 (B2B)"},
+        {id: "b", label: "个人消费者 (B2C)"},
+        {id: "c", label: "内部员工"},
+        {id: "d", label: "所有人/公开访问"}
+      ],
+      allow_other: true
+    }
+  ]
 
 ### 示例2：较完善需求
 用户说："做一个健身房会员管理系统，包含会员注册、课程预约、支付功能，用 Django 开发，两周内完成"
@@ -359,7 +516,28 @@ class AAChatService:
 - constraints_completeness: {score: 75, status: "sufficient", note: "时间和技术栈已明确"}
 - acceptance_criteria: {score: 65, status: "needs_clarification", note: "具体验收标准可进一步细化"}
 - missing_info: ["是否需要前端界面", "预期用户量"]
-- suggested_questions: ["需要配套的前端界面吗，还是只要后端API？"]"""
+- clarification_questions: []  # ready_to_proceed=true 时为空
+
+### 示例3：需要少量补充
+用户说："做一个健身房会员管理系统，有注册和预约功能"
+
+完善度评估：
+- overall_score: 55
+- ready_to_proceed: false
+- clarification_questions: [
+    {
+      id: "q1",
+      question: "需要支持哪些平台？",
+      type: "multiple",
+      options: [
+        {id: "a", label: "Web 网页端"},
+        {id: "b", label: "微信小程序"},
+        {id: "c", label: "手机 App"},
+        {id: "d", label: "仅后端 API"}
+      ],
+      allow_other: false
+    }
+  ]"""
 
     def __init__(self):
         """Initialize the chat service."""
@@ -1103,7 +1281,31 @@ class AAChatService:
                     "acceptance_criteria": DimensionScore(score=50, status="needs_clarification", note="验收标准可进一步细化"),
                 },
                 missing_info=["具体功能范围", "时间要求", "目标用户"],
-                suggested_questions=["您希望什么时候完成？", "主要面向哪些用户？"],
+                clarification_questions=[
+                    ClarificationQuestion(
+                        id="q1",
+                        question="这个项目主要面向哪些用户？",
+                        type="single",
+                        options=[
+                            QuestionOption(id="a", label="企业内部员工"),
+                            QuestionOption(id="b", label="外部客户/消费者"),
+                            QuestionOption(id="c", label="两者都有"),
+                        ],
+                        allow_other=True,
+                    ),
+                    ClarificationQuestion(
+                        id="q2",
+                        question="期望的完成时间？",
+                        type="single",
+                        options=[
+                            QuestionOption(id="a", label="1周内"),
+                            QuestionOption(id="b", label="2-4周"),
+                            QuestionOption(id="c", label="1-3个月"),
+                            QuestionOption(id="d", label="无明确要求"),
+                        ],
+                        allow_other=False,
+                    ),
+                ],
             )
         else:
             mock_assessment = CompletenessAssessment.empty()
