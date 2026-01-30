@@ -1221,10 +1221,20 @@ class AAChatService:
                                     except Exception as e:
                                         logger.warning(f"[stream] Failed to parse completeness assessment: {e}")
 
+                                # Generate fallback content if AI didn't output any text
+                                content = full_text.strip()
+                                if not content:
+                                    # AI only called tool without text, generate default response
+                                    if completeness_assessment and completeness_assessment.get('ready_to_proceed'):
+                                        content = "好的，需求已更新完毕。您可以点击「需求确认」按钮进入下一步。"
+                                    else:
+                                        content = "收到，我已经整理了您的需求。"
+                                    logger.info(f"[stream] Generated fallback content: {content}")
+
                                 # Yield done event with requirements and assessment
                                 yield {
                                     'type': 'done',
-                                    'content': full_text.strip(),
+                                    'content': content,
                                     'requirements': requirements,
                                     'completeness_assessment': completeness_assessment,
                                     'extraction_method': 'tool_use',
