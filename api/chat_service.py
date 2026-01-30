@@ -1011,6 +1011,39 @@ class AAChatService:
             conversation_history, user_message, attachments, aa_memory_context, existing_requirements
         ))
 
+    def _has_questionnaire_answer(self, conversation_history: list[dict[str, str]], user_message: str) -> bool:
+        """Check if user has already answered a questionnaire in this conversation.
+
+        Detects patterns like "回答：xxx" which indicates questionnaire submission.
+        """
+        # Check current user message
+        if "回答：" in user_message or "回答:" in user_message:
+            return True
+
+        # Check conversation history
+        for msg in conversation_history:
+            content = msg.get('content', '')
+            if "回答：" in content or "回答:" in content:
+                return True
+
+        return False
+
+    def _apply_questionnaire_guard(self, completeness_assessment: dict | None, has_answered: bool) -> dict | None:
+        """Apply questionnaire guard to prevent infinite loops.
+
+        If user has already answered a questionnaire, force ready_to_proceed=true
+        and clear clarification_questions.
+        """
+        if completeness_assessment is None:
+            return None
+
+        if has_answered:
+            logger.info("[questionnaire_guard] User has answered questionnaire, forcing ready_to_proceed=true")
+            completeness_assessment['ready_to_proceed'] = True
+            completeness_assessment['clarification_questions'] = []
+
+        return completeness_assessment
+
     def chat_stream(
         self,
         conversation_history: list[dict[str, str]],
@@ -1038,6 +1071,9 @@ class AAChatService:
         """
         import re
 
+        # Check if user has already answered a questionnaire (for loop prevention)
+        has_answered_questionnaire = self._has_questionnaire_answer(conversation_history, user_message)
+
         client, provider = self._get_llm()
 
         if client is None:
@@ -1046,6 +1082,8 @@ class AAChatService:
             # Simulate streaming by yielding chunks
             for char in mock_resp.content:
                 yield {'type': 'token', 'content': char}
+            mock_assessment = mock_resp.completeness_assessment.to_dict() if mock_resp.completeness_assessment else None
+            mock_assessment = self._apply_questionnaire_guard(mock_assessment, has_answered_questionnaire)
             yield {
                 'type': 'done',
                 'content': mock_resp.content,
@@ -1053,7 +1091,7 @@ class AAChatService:
                     {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
                     for r in mock_resp.requirements
                 ],
-                'completeness_assessment': mock_resp.completeness_assessment.to_dict() if mock_resp.completeness_assessment else None,
+                'completeness_assessment': mock_assessment,
             }
             return
 
@@ -1176,6 +1214,9 @@ class AAChatService:
                                     except Exception as e:
                                         logger.warning(f"[stream] Failed to parse completeness assessment: {e}")
 
+                                # Apply questionnaire guard to prevent infinite loops
+                                completeness_assessment = self._apply_questionnaire_guard(completeness_assessment, has_answered_questionnaire)
+
                                 # Yield done event with requirements and assessment
                                 yield {
                                     'type': 'done',
@@ -1203,6 +1244,10 @@ class AAChatService:
                 clean_content = re.sub(r'```json[\s\S]*?```', '', clean_content)
                 clean_content = clean_content.strip()
 
+                # Apply questionnaire guard
+                fallback_assessment = parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None
+                fallback_assessment = self._apply_questionnaire_guard(fallback_assessment, has_answered_questionnaire)
+
                 yield {
                     'type': 'done',
                     'content': clean_content,
@@ -1210,7 +1255,7 @@ class AAChatService:
                         {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
                         for r in parsed.requirements
                     ],
-                    'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
+                    'completeness_assessment': fallback_assessment,
                     'extraction_method': 'text_fallback',
                 }
 
@@ -1238,6 +1283,10 @@ class AAChatService:
                 clean_content = re.sub(r'```json[\s\S]*?```', '', full_response)
                 clean_content = clean_content.strip()
 
+                # Apply questionnaire guard
+                openai_assessment = parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None
+                openai_assessment = self._apply_questionnaire_guard(openai_assessment, has_answered_questionnaire)
+
                 yield {
                     'type': 'done',
                     'content': clean_content,
@@ -1245,7 +1294,7 @@ class AAChatService:
                         {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
                         for r in parsed.requirements
                     ],
-                    'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
+                    'completeness_assessment': openai_assessment,
                     'extraction_method': 'text_parse',
                 }
 
