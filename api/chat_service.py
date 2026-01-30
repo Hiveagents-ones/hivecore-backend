@@ -622,8 +622,18 @@ class AAChatService:
 
         # Add AA memory context (previous conversation history)
         if aa_memory_context:
-            memory_summary = "\n\n## 用户历史对话记忆\n\n"
-            memory_summary += "以下是用户在之前对话中讨论过的内容，请参考这些信息来提供更好的服务：\n\n"
+            memory_summary = "\n\n## 用户历史对话记忆（来自之前的对话，非当前对话）\n\n"
+            memory_summary += """以下是用户在**之前的对话**中讨论过的内容。
+
+【重要】使用历史记忆的规则：
+1. 这些是**历史记忆**，不是用户在当前对话中说的话
+2. 如果要引用历史记忆中的信息，必须明确说明："根据您之前提到过的..."或"您之前表示想做..."
+3. **绝对禁止**把历史记忆当成当前对话的内容，不能说"好的，企业官网..."除非用户在当前对话中明确说了
+4. 如果当前对话是新对话且用户需求模糊，应该从头询问，而不是直接使用历史记忆
+
+历史记忆内容：
+
+"""
             for msg in aa_memory_context[-20:]:  # Limit to last 20 messages
                 role_label = "用户" if msg['role'] == 'user' else "助手"
                 content = msg['content'][:500] + "..." if len(msg['content']) > 500 else msg['content']
