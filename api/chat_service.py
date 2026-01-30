@@ -429,25 +429,31 @@ class AAChatService:
 
 ### 评分规则
 - overall_score: 五个维度的加权平均（目标和交付物权重更高）
-- ready_to_proceed: 建议 overall_score >= 70 且没有 insufficient 维度时为 true
-- missing_info: 列出缺失的关键信息（最多5条）
+- ready_to_proceed: 建议 overall_score >= 50 时为 true（降低阈值，避免过度询问）
+- missing_info: 列出缺失的关键信息（最多3条）
 
 ## 澄清问题规则【重要】
 
-当需求不完善时（ready_to_proceed=false），必须生成 clarification_questions 帮助用户补充信息。
+### 【防止循环询问】核心原则
+
+1. **最多问 1 轮问卷**：如果用户已经回答过问卷（对话历史中有"回答："格式的内容），就**不要再生成新问卷**
+2. **基本信息足够就停止**：只要知道了"做什么"和"给谁用"，就设置 ready_to_proceed=true
+3. **宁可早点开始，不要反复询问**：用户可以在后续对话中补充细节
+
+### 判断是否应该 ready_to_proceed=true
+
+满足以下任一条件即可设为 true：
+- 用户已经回答过一轮问卷
+- 已知项目类型（如：网站、App、系统）和基本用途
+- overall_score >= 50
 
 ### clarification_questions 生成规则
 
-1. **问卷形式**：每个问题提供 3-5 个选项，让用户选择而不是打字
-2. **问题数量**：最多 2 个问题，聚焦最关键的缺失信息
-3. **选项设计**：
-   - 选项要覆盖常见情况
-   - 选项文字简洁明了（不超过15字）
-   - 最后可以有"其他"选项让用户自定义
-4. **问题类型**：
-   - single: 单选题，选项互斥
-   - multiple: 多选题，可以选多个
-5. **当 ready_to_proceed=true 时**：clarification_questions 应为空数组
+1. **问卷形式**：每个问题提供 3-5 个选项
+2. **问题数量**：最多 2 个问题
+3. **【重要】不要重复问已回答的问题**：检查对话历史，已经回答过的问题不要再问
+4. **当用户已回答过问卷时**：clarification_questions 必须为空数组
+5. **当 ready_to_proceed=true 时**：clarification_questions 必须为空数组
 
 ### 常见问题模板
 
