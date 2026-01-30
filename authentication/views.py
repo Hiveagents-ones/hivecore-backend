@@ -705,13 +705,6 @@ class PhoneLoginView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # Validate invitation code (temporary: hardcoded as "ONES")
-        if invitation_code != 'ONES':
-            return Response(
-                {'error': '邀请码无效，请输入正确的邀请码'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
         # Validate phone format (Chinese mobile)
         import re
         if not re.match(r'^1[3-9]\d{9}$', phone):
@@ -723,8 +716,18 @@ class PhoneLoginView(APIView):
         # 测试阶段：138开头手机号 + 验证码202601 直接通过
         # TODO: 正式环境需要对接短信验证码服务
         if phone.startswith('138') and verification_code == '202601':
-            # Get or create user by phone
+            # Check if user already exists
             username = f'phone_{phone}'
+            user_exists = User.objects.filter(username=username).exists()
+
+            # Validate invitation code only for new users (temporary: hardcoded as "ONES")
+            if not user_exists and invitation_code != 'ONES':
+                return Response(
+                    {'error': '邀请码无效，请输入正确的邀请码'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            # Get or create user by phone
             user, is_new = User.objects.get_or_create(
                 username=username,
                 defaults={
@@ -908,13 +911,6 @@ class EmailLoginView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # Validate invitation code (temporary: hardcoded as "ONES")
-        if invitation_code != 'ONES':
-            return Response(
-                {'error': '邀请码无效，请输入正确的邀请码'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
         # Validate email format
         import re
         email_pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
@@ -936,6 +932,12 @@ class EmailLoginView(APIView):
             user = User.objects.get(email=email)
             is_new = False
         except User.DoesNotExist:
+            # Validate invitation code only for new users (temporary: hardcoded as "ONES")
+            if invitation_code != 'ONES':
+                return Response(
+                    {'error': '邀请码无效，请输入正确的邀请码'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
             # Generate username from email prefix
             base_username = email.split('@')[0][:30]
             username = base_username
