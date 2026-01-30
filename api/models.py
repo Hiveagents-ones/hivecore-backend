@@ -261,6 +261,12 @@ class Conversation(models.Model):
     first_user_message = models.TextField(
         blank=True, verbose_name="First user message (for quick display)"
     )
+    completeness_assessment = models.JSONField(
+        null=True,
+        blank=True,
+        verbose_name="Requirement completeness assessment",
+        help_text="Latest assessment of requirement completeness from AA",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

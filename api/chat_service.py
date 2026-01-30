@@ -24,10 +24,11 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 REQUIREMENTS_TOOL = {
     "name": "save_requirements",
-    "description": """保存从用户对话中提取的需求列表。每次对话都必须调用此工具来保存需求。
+    "description": """保存从用户对话中提取的需求列表，并评估需求的完善程度。每次对话都必须调用此工具。
 
 即使用户只是打招呼或闲聊，也要调用此工具，此时 requirements 数组可以为空。
-如果用户描述了任何项目、功能、系统相关的内容，必须提取为需求并保存。""",
+如果用户描述了任何项目、功能、系统相关的内容，必须提取为需求并保存。
+同时必须评估当前需求列表的完善程度，帮助用户了解还需要补充哪些信息。""",
     "input_schema": {
         "type": "object",
         "properties": {
@@ -54,9 +55,91 @@ REQUIREMENTS_TOOL = {
                     },
                     "required": ["content", "type", "delivery_standards"]
                 }
+            },
+            "completeness_assessment": {
+                "type": "object",
+                "description": "需求完善度评估，帮助用户了解当前需求是否足够清晰完整",
+                "properties": {
+                    "overall_score": {
+                        "type": "integer",
+                        "description": "整体完善度评分，0-100分"
+                    },
+                    "ready_to_proceed": {
+                        "type": "boolean",
+                        "description": "是否可以开始执行（建议 overall_score >= 70 时为 true）"
+                    },
+                    "dimensions": {
+                        "type": "object",
+                        "description": "五个评估维度的详细评分",
+                        "properties": {
+                            "goal_clarity": {
+                                "type": "object",
+                                "description": "目标清晰度",
+                                "properties": {
+                                    "score": {"type": "integer", "description": "0-100分"},
+                                    "status": {"type": "string", "enum": ["sufficient", "needs_clarification", "insufficient"]},
+                                    "note": {"type": "string", "description": "简短说明"}
+                                },
+                                "required": ["score", "status", "note"]
+                            },
+                            "scope_definition": {
+                                "type": "object",
+                                "description": "范围明确度",
+                                "properties": {
+                                    "score": {"type": "integer"},
+                                    "status": {"type": "string", "enum": ["sufficient", "needs_clarification", "insufficient"]},
+                                    "note": {"type": "string"}
+                                },
+                                "required": ["score", "status", "note"]
+                            },
+                            "deliverable_specificity": {
+                                "type": "object",
+                                "description": "交付物具体程度",
+                                "properties": {
+                                    "score": {"type": "integer"},
+                                    "status": {"type": "string", "enum": ["sufficient", "needs_clarification", "insufficient"]},
+                                    "note": {"type": "string"}
+                                },
+                                "required": ["score", "status", "note"]
+                            },
+                            "constraints_completeness": {
+                                "type": "object",
+                                "description": "约束条件完整性（时间/预算/资源等）",
+                                "properties": {
+                                    "score": {"type": "integer"},
+                                    "status": {"type": "string", "enum": ["sufficient", "needs_clarification", "insufficient"]},
+                                    "note": {"type": "string"}
+                                },
+                                "required": ["score", "status", "note"]
+                            },
+                            "acceptance_criteria": {
+                                "type": "object",
+                                "description": "验收标准可衡量性",
+                                "properties": {
+                                    "score": {"type": "integer"},
+                                    "status": {"type": "string", "enum": ["sufficient", "needs_clarification", "insufficient"]},
+                                    "note": {"type": "string"}
+                                },
+                                "required": ["score", "status", "note"]
+                            }
+                        },
+                        "required": ["goal_clarity", "scope_definition", "deliverable_specificity", "constraints_completeness", "acceptance_criteria"]
+                    },
+                    "missing_info": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "缺失的关键信息列表"
+                    },
+                    "suggested_questions": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "建议向用户追问的问题（最多3个最重要的）"
+                    }
+                },
+                "required": ["overall_score", "ready_to_proceed", "dimensions", "missing_info", "suggested_questions"]
             }
         },
-        "required": ["requirements"]
+        "required": ["requirements", "completeness_assessment"]
     }
 }
 
@@ -94,10 +177,78 @@ class ExtractedRequirement:
 
 
 @dataclass
+class DimensionScore:
+    """Score for a single completeness dimension."""
+    score: int  # 0-100
+    status: str  # 'sufficient', 'needs_clarification', 'insufficient'
+    note: str
+
+
+@dataclass
+class CompletenessAssessment:
+    """Assessment of requirement completeness."""
+    overall_score: int  # 0-100
+    ready_to_proceed: bool
+    dimensions: dict[str, DimensionScore]  # goal_clarity, scope_definition, etc.
+    missing_info: list[str]
+    suggested_questions: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to JSON-serializable dict."""
+        return {
+            "overall_score": self.overall_score,
+            "ready_to_proceed": self.ready_to_proceed,
+            "dimensions": {
+                name: {"score": dim.score, "status": dim.status, "note": dim.note}
+                for name, dim in self.dimensions.items()
+            },
+            "missing_info": self.missing_info,
+            "suggested_questions": self.suggested_questions,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CompletenessAssessment":
+        """Create from JSON dict."""
+        dimensions = {}
+        for name, dim_data in data.get("dimensions", {}).items():
+            dimensions[name] = DimensionScore(
+                score=dim_data.get("score", 0),
+                status=dim_data.get("status", "insufficient"),
+                note=dim_data.get("note", ""),
+            )
+        return cls(
+            overall_score=data.get("overall_score", 0),
+            ready_to_proceed=data.get("ready_to_proceed", False),
+            dimensions=dimensions,
+            missing_info=data.get("missing_info", []),
+            suggested_questions=data.get("suggested_questions", []),
+        )
+
+    @classmethod
+    def empty(cls) -> "CompletenessAssessment":
+        """Create an empty assessment (for when no requirements exist)."""
+        empty_dim = DimensionScore(score=0, status="insufficient", note="暂无需求")
+        return cls(
+            overall_score=0,
+            ready_to_proceed=False,
+            dimensions={
+                "goal_clarity": empty_dim,
+                "scope_definition": empty_dim,
+                "deliverable_specificity": empty_dim,
+                "constraints_completeness": empty_dim,
+                "acceptance_criteria": empty_dim,
+            },
+            missing_info=["请描述您的需求"],
+            suggested_questions=["您想要完成什么任务？"],
+        )
+
+
+@dataclass
 class ChatResponse:
     """Response from AA chat."""
     content: str
     requirements: list[ExtractedRequirement] = field(default_factory=list)
+    completeness_assessment: CompletenessAssessment | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     referenced_files: list[str] = field(default_factory=list)  # Files mentioned in response
 
@@ -114,12 +265,13 @@ class AAChatService:
 1. 理解和记录用户需求
 2. 将模糊想法转化为结构化需求
 3. 为每个需求定义可验证的交付标准
+4. **评估需求的完善程度**，帮助用户了解还需要补充什么
 
 ## 【强制规则】
 
 1. **每次回复必须调用 save_requirements 工具**，无论对话内容如何
 2. **绝对禁止**输出代码、数据库设计、API 设计等实现细节
-3. **先对话，后保存**：先用文字回复用户，然后调用工具保存需求
+3. **先对话，后保存**：先用文字回复用户，然后调用工具保存需求和完善度评估
 
 ## 对话内容要求
 
@@ -144,24 +296,70 @@ class AAChatService:
 4. **交付标准要具体可验证**：如"支持用户注册"而非"用户功能"
 5. **回顾历史对话**：检查之前对话中是否有遗漏的需求
 
+## 需求完善度评估规则【重要】
+
+每次调用 save_requirements 时，必须同时提供 completeness_assessment，评估当前需求列表的完善程度。
+
+### 五个评估维度（适用于所有类型的任务，不仅是编码）
+
+1. **goal_clarity（目标清晰度）**：用户想要达成什么目标？
+   - sufficient: 目标明确具体
+   - needs_clarification: 目标大致清楚但有模糊之处
+   - insufficient: 目标不明确
+
+2. **scope_definition（范围明确度）**：任务边界是否清晰？
+   - 包含什么、不包含什么
+   - 是否有明确的限制范围
+
+3. **deliverable_specificity（交付物具体程度）**：最终要交付什么？
+   - 具体的产出物是什么
+   - 格式、数量、质量标准
+
+4. **constraints_completeness（约束条件完整性）**：
+   - 时间要求
+   - 预算限制
+   - 资源约束
+   - 技术限制
+
+5. **acceptance_criteria（验收标准可衡量性）**：
+   - 如何判断任务完成
+   - 标准是否可量化验证
+
+### 评分规则
+- overall_score: 五个维度的加权平均（目标和交付物权重更高）
+- ready_to_proceed: 建议 overall_score >= 70 且没有 insufficient 维度时为 true
+- missing_info: 列出缺失的关键信息（最多5条）
+- suggested_questions: 最重要的追问问题（最多3个）
+
 ## 示例
 
-### 示例1：首次对话
-用户说："创建一个健身房会员系统，包含会员管理、课程预约"
+### 示例1：模糊需求
+用户说："帮我做个网站"
 
-调用 save_requirements 保存：
-- 需求1: 创建健身房会员系统后端（交付标准：Django框架、RESTful API）
-- 需求2: 实现会员管理功能（交付标准：注册登录、信息管理）
-- 需求3: 实现课程预约功能（交付标准：课程列表、预约取消）
+完善度评估：
+- overall_score: 20
+- ready_to_proceed: false
+- goal_clarity: {score: 30, status: "insufficient", note: "未说明网站用途和目标"}
+- scope_definition: {score: 10, status: "insufficient", note: "未明确网站功能范围"}
+- deliverable_specificity: {score: 20, status: "insufficient", note: "未明确页面数量和内容"}
+- constraints_completeness: {score: 20, status: "insufficient", note: "未提及时间和预算"}
+- acceptance_criteria: {score: 20, status: "insufficient", note: "无验收标准"}
+- missing_info: ["网站用途", "目标用户", "核心功能", "页面数量", "上线时间"]
+- suggested_questions: ["这个网站是用来做什么的？", "主要面向哪些用户？", "需要哪些核心功能？"]
 
-### 示例2：连续对话（已有需求）
-已有需求：[会员管理功能, 课程预约功能]
-用户说："再加一个支付功能，会员管理还要支持等级"
+### 示例2：较完善需求
+用户说："做一个健身房会员管理系统，包含会员注册、课程预约、支付功能，用 Django 开发，两周内完成"
 
-调用 save_requirements 保存（包含更新后的完整列表）：
-- 需求1: 实现会员管理功能（交付标准：注册登录、信息管理、**会员等级管理**）← 更新
-- 需求2: 实现课程预约功能（交付标准：课程列表、预约取消）← 保留
-- 需求3: 实现支付功能（交付标准：在线支付、支付记录查询）← 新增"""
+完善度评估：
+- overall_score: 75
+- ready_to_proceed: true
+- goal_clarity: {score: 85, status: "sufficient", note: "目标明确：健身房会员管理"}
+- scope_definition: {score: 80, status: "sufficient", note: "核心功能已明确"}
+- deliverable_specificity: {score: 70, status: "needs_clarification", note: "未明确是否需要前端界面"}
+- constraints_completeness: {score: 75, status: "sufficient", note: "时间和技术栈已明确"}
+- acceptance_criteria: {score: 65, status: "needs_clarification", note: "具体验收标准可进一步细化"}
+- missing_info: ["是否需要前端界面", "预期用户量"]
+- suggested_questions: ["需要配套的前端界面吗，还是只要后端API？"]"""
 
     def __init__(self):
         """Initialize the chat service."""
@@ -367,7 +565,8 @@ class AAChatService:
             except (json.JSONDecodeError, Exception) as e:
                 logger.warning("Pattern 4 JSON reconstruction failed: %s", e)
 
-        # Extract requirements from parsed JSON
+        # Extract requirements and completeness assessment from parsed JSON
+        completeness_assessment = None
         if json_data:
             for req_data in json_data.get('requirements', []):
                 if req_data.get('content'):
@@ -377,8 +576,21 @@ class AAChatService:
                         delivery_standards=req_data.get('delivery_standards', []),
                     ))
             logger.info("Extracted %d requirements from LLM response", len(requirements))
+
+            # Extract completeness assessment
+            assessment_data = json_data.get('completeness_assessment')
+            if assessment_data:
+                try:
+                    completeness_assessment = CompletenessAssessment.from_dict(assessment_data)
+                    logger.info(f"[text_parse] Extracted completeness assessment: score={completeness_assessment.overall_score}")
+                except Exception as e:
+                    logger.warning(f"[text_parse] Failed to parse completeness assessment: {e}")
         else:
             logger.warning("No JSON found in LLM response, requirements will be empty")
+
+        # If no assessment was provided, create an empty one
+        if completeness_assessment is None:
+            completeness_assessment = CompletenessAssessment.empty() if not requirements else None
 
         # Clean up internal markers that shouldn't be shown to users
         clean_content = re.sub(r'#{1,3}\s*第[一二]部分[：:]\s*对话内容\s*', '', clean_content)
@@ -393,6 +605,7 @@ class AAChatService:
         return ChatResponse(
             content=clean_content,
             requirements=requirements,
+            completeness_assessment=completeness_assessment,
         )
 
     def _parse_tool_use_response(self, response) -> ChatResponse:
@@ -406,6 +619,7 @@ class AAChatService:
         """
         text_content = ""
         requirements = []
+        completeness_assessment = None
 
         for block in response.content:
             if block.type == "text":
@@ -422,10 +636,25 @@ class AAChatService:
                                 delivery_standards=req_data.get("delivery_standards", []),
                             ))
 
+                    # Extract completeness assessment
+                    assessment_data = tool_input.get("completeness_assessment")
+                    if assessment_data:
+                        try:
+                            completeness_assessment = CompletenessAssessment.from_dict(assessment_data)
+                            logger.info(f"[tool_use] Extracted completeness assessment: score={completeness_assessment.overall_score}, ready={completeness_assessment.ready_to_proceed}")
+                        except Exception as e:
+                            logger.warning(f"[tool_use] Failed to parse completeness assessment: {e}")
+                            completeness_assessment = None
+
+        # If no assessment was provided, create an empty one
+        if completeness_assessment is None:
+            completeness_assessment = CompletenessAssessment.empty() if not requirements else None
+
         logger.info(f"[tool_use] Extracted {len(requirements)} requirements from tool call")
         return ChatResponse(
             content=text_content.strip(),
             requirements=requirements,
+            completeness_assessment=completeness_assessment,
             metadata={"extraction_method": "tool_use"},
         )
 
@@ -614,10 +843,15 @@ class AAChatService:
             # Simulate streaming by yielding chunks
             for char in mock_resp.content:
                 yield {'type': 'token', 'content': char}
-            yield {'type': 'done', 'content': mock_resp.content, 'requirements': [
-                {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
-                for r in mock_resp.requirements
-            ]}
+            yield {
+                'type': 'done',
+                'content': mock_resp.content,
+                'requirements': [
+                    {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                    for r in mock_resp.requirements
+                ],
+                'completeness_assessment': mock_resp.completeness_assessment.to_dict() if mock_resp.completeness_assessment else None,
+            }
             return
 
         messages = self._build_messages(
@@ -729,11 +963,22 @@ class AAChatService:
                                         })
                                 logger.info(f"[stream] Extracted {len(requirements)} requirements from tool_use")
 
-                                # Yield done event with requirements
+                                # Extract completeness assessment
+                                completeness_assessment = None
+                                assessment_data = tool_input.get('completeness_assessment')
+                                if assessment_data:
+                                    try:
+                                        completeness_assessment = CompletenessAssessment.from_dict(assessment_data).to_dict()
+                                        logger.info(f"[stream] Extracted completeness assessment: score={assessment_data.get('overall_score')}")
+                                    except Exception as e:
+                                        logger.warning(f"[stream] Failed to parse completeness assessment: {e}")
+
+                                # Yield done event with requirements and assessment
                                 yield {
                                     'type': 'done',
                                     'content': full_text.strip(),
                                     'requirements': requirements,
+                                    'completeness_assessment': completeness_assessment,
                                     'extraction_method': 'tool_use',
                                 }
                                 return
@@ -762,6 +1007,7 @@ class AAChatService:
                         {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
                         for r in parsed.requirements
                     ],
+                    'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
                     'extraction_method': 'text_fallback',
                 }
 
@@ -796,6 +1042,7 @@ class AAChatService:
                         {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
                         for r in parsed.requirements
                     ],
+                    'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
                     'extraction_method': 'text_parse',
                 }
 
@@ -843,9 +1090,28 @@ class AAChatService:
                 source_files=source_files,
             ))
 
+        # Generate mock completeness assessment
+        if requirements:
+            mock_assessment = CompletenessAssessment(
+                overall_score=45,
+                ready_to_proceed=False,
+                dimensions={
+                    "goal_clarity": DimensionScore(score=50, status="needs_clarification", note="目标大致清楚但需要细化"),
+                    "scope_definition": DimensionScore(score=40, status="insufficient", note="范围不够明确"),
+                    "deliverable_specificity": DimensionScore(score=40, status="insufficient", note="交付物需要具体化"),
+                    "constraints_completeness": DimensionScore(score=30, status="insufficient", note="未提及时间和资源约束"),
+                    "acceptance_criteria": DimensionScore(score=50, status="needs_clarification", note="验收标准可进一步细化"),
+                },
+                missing_info=["具体功能范围", "时间要求", "目标用户"],
+                suggested_questions=["您希望什么时候完成？", "主要面向哪些用户？"],
+            )
+        else:
+            mock_assessment = CompletenessAssessment.empty()
+
         return ChatResponse(
             content=mock_content,
             requirements=requirements,
+            completeness_assessment=mock_assessment,
             metadata={'mock': True},
             referenced_files=source_files,
         )

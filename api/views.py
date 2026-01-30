@@ -790,6 +790,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     elif event['type'] == 'done':
                         full_content = event['content']
                         requirements_data = event.get('requirements', [])
+                        completeness_assessment = event.get('completeness_assessment')
                         # Create assistant message with clean content
                         assistant_message = Message.objects.create(
                             conversation=conversation,
@@ -832,10 +833,16 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                                     ],
                                 })
 
+                        # Save completeness assessment to conversation
+                        if completeness_assessment:
+                            conversation.completeness_assessment = completeness_assessment
+                            conversation.save(update_fields=['completeness_assessment', 'updated_at'])
+
                         done_data = {
                             'user_message': {'id': user_message.id, 'type': 'user', 'content': user_content},
                             'assistant_message': {'id': assistant_message.id, 'type': 'assistant', 'content': full_content},
                             'requirements_created': requirements_created,
+                            'completeness_assessment': completeness_assessment,
                         }
                         yield f"event: done\ndata: {json.dumps(done_data)}\n\n"
                     elif event['type'] == 'error':

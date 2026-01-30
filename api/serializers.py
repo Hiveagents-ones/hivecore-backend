@@ -122,10 +122,11 @@ class ConversationSerializer(serializers.ModelSerializer):
             "first_user_message",
             "messages",
             "requirements",
+            "completeness_assessment",
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "created_at", "updated_at"]
+        read_only_fields = ["id", "created_at", "updated_at", "completeness_assessment"]
 
 
 class ConversationListSerializer(serializers.ModelSerializer):
@@ -141,6 +142,7 @@ class ConversationListSerializer(serializers.ModelSerializer):
             "title",
             "source_type",
             "first_user_message",
+            "completeness_assessment",
             "message_count",
             "created_at",
         ]
