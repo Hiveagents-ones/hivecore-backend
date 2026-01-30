@@ -432,72 +432,58 @@ class AAChatService:
 - ready_to_proceed: 建议 overall_score >= 50 时为 true（降低阈值，避免过度询问）
 - missing_info: 列出缺失的关键信息（最多3条）
 
-## 问卷回答识别与处理【最重要】
+## 问卷与需求完善【核心流程】
+
+### 问卷的目的
+
+问卷（clarification_questions）是帮助用户完善需求的工具，目标是让需求足够清晰可执行。不限制问卷的轮数，一切以需求完善为准。
 
 ### 问卷回答的格式
 
-用户通过问卷提交的回答会以以下格式出现在对话中：
+用户通过问卷提交的回答会以以下格式出现：
 ```
 问题文本
 回答：选项1、选项2
 ```
 
-例如：
-```
-这个网站主要用来做什么？
-回答：企业官网/品牌展示
+### 每轮对话的核心任务
 
-网站主要面向哪些用户？
-回答：个人消费者 (B2C)
-```
+无论用户发送什么消息（普通对话或问卷回答），每轮都必须：
 
-### 【核心规则】收到问卷回答后的处理
-
-当你在对话历史或当前消息中看到"回答："格式的内容时，这意味着用户已经通过问卷提供了信息：
-
-1. **提取并整合信息**：将问卷回答中的信息整合到需求列表中
-2. **更新评估分数**：用户回答过的维度应该标记为 `sufficient`，评分应显著提高
-3. **设置 ready_to_proceed=true**：用户已回答问卷，说明基本信息已足够
-4. **clarification_questions 必须为空数组**：不要再生成新问卷
-5. **文字回复确认收到**：简单确认收到用户的回答，开始整理需求
-
-### 示例：用户回答问卷后
-
-用户消息：
-```
-这个网站主要用来做什么？
-回答：企业官网/品牌展示
-
-网站主要面向哪些用户？
-回答：所有人/公开访问
-```
-
-正确的处理：
-- overall_score: 65（因为已知用途和用户群体）
-- ready_to_proceed: true
-- goal_clarity: {score: 80, status: "sufficient", note: "用户明确了企业官网用途"}
-- clarification_questions: []（空数组，不再问问题）
-
-错误的处理：
-- 继续生成新的 clarification_questions
-- overall_score 仍然很低
-- ready_to_proceed: false
-
-## 澄清问题规则
-
-### 何时生成问卷
-
-仅在以下情况生成 clarification_questions：
-1. 这是用户的**第一条消息**
-2. 对话历史中**没有**"回答："格式的内容
-3. 需求确实非常模糊（如只说"帮我做个东西"）
+1. **更新需求列表**：根据新信息添加、修改或细化需求
+2. **更新交付标准**：为每个需求补充可验证的交付标准
+3. **重新评估完善度**：根据当前已有的全部信息评分
+4. **决定是否需要更多信息**：如果需求仍有重要缺失，生成针对性问卷
 
 ### clarification_questions 生成规则
 
-1. **问卷形式**：每个问题提供 3-5 个选项
-2. **问题数量**：最多 2 个问题，聚焦最关键的信息
-3. **用户已回答过问卷时**：clarification_questions **必须为空数组**
-4. **当 ready_to_proceed=true 时**：clarification_questions **必须为空数组**
+1. **不限制轮数**：只要需求还需要完善，就可以继续生成问卷
+2. **不重复已回答的问题**：检查对话历史，已回答过的问题不要再问
+3. **问题要有递进性**：每轮问卷应该基于已有信息，深入挖掘更细节的需求
+4. **每轮最多 2-3 个问题**：聚焦当前最关键的缺失信息
+5. **当 ready_to_proceed=true 时**：clarification_questions 应为空数组
+
+### 问题递进示例
+
+第1轮（用户说"帮我做个网站"）：
+- 问题1：这个网站主要用来做什么？（了解用途）
+- 问题2：网站主要面向哪些用户？（了解目标群体）
+
+第2轮（用户回答了用途和用户群体）：
+- 问题1：网站需要包含哪些页面/功能？（了解范围）
+- 问题2：有没有参考网站或设计风格偏好？（了解风格）
+
+第3轮（如果还需要）：
+- 问题1：预计上线时间？（了解时间约束）
+- 问题2：有没有预算范围？（了解资源约束）
+
+### ready_to_proceed 的判断
+
+设为 true 的条件（满足大部分即可）：
+- 知道要做什么（项目类型和核心目标）
+- 知道给谁用（目标用户群体）
+- 知道包含什么（核心功能/页面范围）
+- overall_score >= 60
 
 ### 常见问题模板
 
@@ -1055,39 +1041,6 @@ class AAChatService:
             conversation_history, user_message, attachments, aa_memory_context, existing_requirements
         ))
 
-    def _has_questionnaire_answer(self, conversation_history: list[dict[str, str]], user_message: str) -> bool:
-        """Check if user has already answered a questionnaire in this conversation.
-
-        Detects patterns like "回答：xxx" which indicates questionnaire submission.
-        """
-        # Check current user message
-        if "回答：" in user_message or "回答:" in user_message:
-            return True
-
-        # Check conversation history
-        for msg in conversation_history:
-            content = msg.get('content', '')
-            if "回答：" in content or "回答:" in content:
-                return True
-
-        return False
-
-    def _apply_questionnaire_guard(self, completeness_assessment: dict | None, has_answered: bool) -> dict | None:
-        """Apply questionnaire guard to prevent infinite loops.
-
-        If user has already answered a questionnaire, force ready_to_proceed=true
-        and clear clarification_questions.
-        """
-        if completeness_assessment is None:
-            return None
-
-        if has_answered:
-            logger.info("[questionnaire_guard] User has answered questionnaire, forcing ready_to_proceed=true")
-            completeness_assessment['ready_to_proceed'] = True
-            completeness_assessment['clarification_questions'] = []
-
-        return completeness_assessment
-
     def chat_stream(
         self,
         conversation_history: list[dict[str, str]],
@@ -1115,9 +1068,6 @@ class AAChatService:
         """
         import re
 
-        # Check if user has already answered a questionnaire (for loop prevention)
-        has_answered_questionnaire = self._has_questionnaire_answer(conversation_history, user_message)
-
         client, provider = self._get_llm()
 
         if client is None:
@@ -1126,8 +1076,6 @@ class AAChatService:
             # Simulate streaming by yielding chunks
             for char in mock_resp.content:
                 yield {'type': 'token', 'content': char}
-            mock_assessment = mock_resp.completeness_assessment.to_dict() if mock_resp.completeness_assessment else None
-            mock_assessment = self._apply_questionnaire_guard(mock_assessment, has_answered_questionnaire)
             yield {
                 'type': 'done',
                 'content': mock_resp.content,
@@ -1135,7 +1083,7 @@ class AAChatService:
                     {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
                     for r in mock_resp.requirements
                 ],
-                'completeness_assessment': mock_assessment,
+                'completeness_assessment': mock_resp.completeness_assessment.to_dict() if mock_resp.completeness_assessment else None,
             }
             return
 
@@ -1258,9 +1206,6 @@ class AAChatService:
                                     except Exception as e:
                                         logger.warning(f"[stream] Failed to parse completeness assessment: {e}")
 
-                                # Apply questionnaire guard to prevent infinite loops
-                                completeness_assessment = self._apply_questionnaire_guard(completeness_assessment, has_answered_questionnaire)
-
                                 # Yield done event with requirements and assessment
                                 yield {
                                     'type': 'done',
@@ -1288,9 +1233,7 @@ class AAChatService:
                 clean_content = re.sub(r'```json[\s\S]*?```', '', clean_content)
                 clean_content = clean_content.strip()
 
-                # Apply questionnaire guard
                 fallback_assessment = parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None
-                fallback_assessment = self._apply_questionnaire_guard(fallback_assessment, has_answered_questionnaire)
 
                 yield {
                     'type': 'done',
@@ -1327,9 +1270,7 @@ class AAChatService:
                 clean_content = re.sub(r'```json[\s\S]*?```', '', full_response)
                 clean_content = clean_content.strip()
 
-                # Apply questionnaire guard
                 openai_assessment = parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None
-                openai_assessment = self._apply_questionnaire_guard(openai_assessment, has_answered_questionnaire)
 
                 yield {
                     'type': 'done',
