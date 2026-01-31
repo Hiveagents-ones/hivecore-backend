@@ -109,6 +109,7 @@ def suggest_agents_stream(
                 messages=messages,
                 max_tokens=4000,
                 tools=[TEAM_PLANNING_TOOL],
+                tool_choice={"type": "any"},  # Force model to use tool
                 stream=True,
             )
         except Exception as e:

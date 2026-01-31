@@ -957,7 +957,7 @@ class AAChatService:
                         messages=api_messages,
                         max_tokens=4096,
                         tools=[REQUIREMENTS_TOOL],
-                        # Note: tool_choice not yet widely supported, rely on system prompt
+                        tool_choice={"type": "any"},  # Force model to use tool
                     )
 
                     # Check if response contains tool_use
@@ -1121,6 +1121,7 @@ class AAChatService:
                     messages=api_messages,
                     max_tokens=4096,
                     tools=[REQUIREMENTS_TOOL],
+                    tool_choice={"type": "any"},  # Force model to use tool
                     stream=True,
                 )
 
@@ -1254,6 +1255,7 @@ class AAChatService:
 
                 # Fallback: parse text response if no tool_use was found
                 logger.warning("[stream] No tool_use found, falling back to text parsing")
+                logger.warning(f"[stream] Fallback raw text: {full_text[:500]}")  # Log actual content
                 parsed = self._parse_response(full_text)
 
                 # Clean the content
