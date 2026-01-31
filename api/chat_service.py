@@ -951,13 +951,15 @@ class AAChatService:
                     system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                     api_messages = [m for m in messages if m['role'] != 'system']
 
+                    # 使用 {"type": "tool", "name": "..."} 强制调用特定工具
+                    # 注意：{"type": "any"} 与 MiniMax 的 thinking 模式不兼容
                     response = client.messages.create(
                         model=self._model,
                         system=system_message,
                         messages=api_messages,
                         max_tokens=4096,
                         tools=[REQUIREMENTS_TOOL],
-                        tool_choice={"type": "any"},  # Force model to use tool
+                        tool_choice={"type": "tool", "name": "save_requirements"},
                     )
 
                     # Check if response contains tool_use
@@ -1145,13 +1147,15 @@ class AAChatService:
                 # Anthropic API with Tool Use
                 system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                 api_messages = [m for m in messages if m['role'] != 'system']
+                # 使用 {"type": "tool", "name": "..."} 强制调用特定工具
+                # 注意：{"type": "any"} 与 MiniMax 的 thinking 模式不兼容
                 stream = client.messages.create(
                     model=self._model,
                     system=system_message,
                     messages=api_messages,
                     max_tokens=4096,
                     tools=[REQUIREMENTS_TOOL],
-                    tool_choice={"type": "any"},  # Force model to use tool
+                    tool_choice={"type": "tool", "name": "save_requirements"},
                     stream=True,
                 )
 
