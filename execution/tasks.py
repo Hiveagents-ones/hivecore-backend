@@ -1447,11 +1447,16 @@ def execute_tool_task_async(
         'agent_id': agent_id,
     }
 
-    # 发送到 Redis 队列
+    # 发送到 Redis 队列（使用 task_arn_suffix 确保路由到正确的 ECS 容器）
     try:
         redis_url = getattr(settings, 'CELERY_BROKER_URL', 'redis://localhost:6379/0')
         redis_client = redis.from_url(redis_url)
-        queue_name = f"claudecode:tasks:{project_id}"
+
+        # 从 ecs_context 获取 task_arn 并提取后缀
+        task_arn = ecs_context.get('task_arn', '')
+        # task_arn 格式: arn:aws:ecs:ap-northeast-1:123456789:task/hivecore-cluster/abc123def456
+        task_arn_suffix = task_arn.split('/')[-1] if task_arn else ''
+        queue_name = f"claudecode:tasks:{project_id}:{task_arn_suffix}" if task_arn_suffix else f"claudecode:tasks:{project_id}"
 
         redis_client.lpush(queue_name, json.dumps(task_request))
         logger.info(
