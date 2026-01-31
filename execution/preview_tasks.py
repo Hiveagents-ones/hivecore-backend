@@ -204,6 +204,7 @@ def start_preview_in_container(
         # Update session
         session.status = "running"
         session.container_ip = result["container_ip"]
+        session.exposed_port = result["port"]  # Actual port exposed (Nginx port)
         session.target_group_arn = tg_arn
         session.listener_rule_arn = rule_arn
         session.started_at = timezone.now()

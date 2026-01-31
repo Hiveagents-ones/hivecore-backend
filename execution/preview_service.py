@@ -365,7 +365,18 @@ class PreviewStartupService:
 
     Uses the existing ECS container from execution (not creating new ones).
     Starts the preview service using execute_command.
+
+    Architecture:
+        ALB -> Nginx (port 80) -> Actual Service (dynamic port)
+
+    Nginx handles path rewriting:
+        /preview/{hash}/... -> /...
+
+    This approach is framework-agnostic and works with any dev server.
     """
+
+    # Nginx listening port (ALB forwards to this)
+    NGINX_PORT = 80
 
     def __init__(self):
         """Initialize the preview startup service."""
@@ -378,6 +389,14 @@ class PreviewStartupService:
         config: PreviewConfig,
     ) -> dict[str, Any]:
         """Start preview service in the existing ECS container.
+
+        Flow:
+        1. Install dependencies (if needed)
+        2. Build project (if needed)
+        3. Start the actual dev server in project directory
+        4. Detect the actual listening port
+        5. Start Nginx as reverse proxy with path rewriting
+        6. Return Nginx port for ALB registration
 
         Args:
             session: PreviewSession model instance
@@ -397,6 +416,8 @@ class PreviewStartupService:
 
             if not await workspace.attach(ecs_context["task_arn"]):
                 raise RuntimeError(f"Could not attach to container: {ecs_context['task_arn']}")
+
+            preview_hash = session.preview_hash
 
             # Helper to append log asynchronously (ORM calls must use sync_to_async)
             async def append_log(msg: str):
@@ -428,98 +449,316 @@ class PreviewStartupService:
                 if not result.get("success"):
                     await append_log(f"[Build] Warning: {result.get('error', 'Unknown error')}")
 
-            # Step 3: Set up directory structure for URL path matching
-            # ALB forwards full path /preview/{hash}/ so we need matching directory structure
-            # We use /tmp/preview_root as the server root to avoid circular symlinks
-            preview_hash = session.preview_hash
-            await append_log(f"[Setup] Creating directory structure for /preview/{preview_hash}/")
+            # Step 3: Determine content/project directory
+            content_dir = await self._find_content_directory(workspace, append_log)
 
-            # Check where the content files are located
-            check_delivery = workspace.execute_command(
-                "ls /workspace/delivery/*.html /workspace/delivery/index.* 2>/dev/null | head -1",
-                timeout=5,
-            )
-            delivery_output = check_delivery.get("output", "").strip()
+            # Step 4: Start the actual preview service in project directory
+            await append_log(f"[Start] Starting service: {config.start_command}")
+            await append_log(f"[Start] Working directory: {content_dir}")
 
-            if delivery_output:
-                content_dir = "/workspace/delivery"
-                await append_log(f"[Setup] Content found in /workspace/delivery")
-            else:
-                # Check root workspace
-                check_root = workspace.execute_command(
-                    "ls /workspace/*.html /workspace/index.* 2>/dev/null | head -1",
-                    timeout=5,
-                )
-                root_output = check_root.get("output", "").strip()
-                if root_output:
-                    content_dir = "/workspace"
-                    await append_log(f"[Setup] Content found in /workspace")
-                else:
-                    # Default to /workspace/delivery even if empty
-                    content_dir = "/workspace/delivery"
-                    await append_log(f"[Setup] No content found, defaulting to /workspace/delivery")
-
-            # Create /tmp/preview_root/preview/{hash}/ -> content_dir symlink
-            # This creates the path structure: /tmp/preview_root/preview/{hash}/
-            # Server runs from /tmp/preview_root and serves /preview/{hash}/ path correctly
-            setup_result = workspace.execute_command(
-                f"mkdir -p /tmp/preview_root/preview && rm -f /tmp/preview_root/preview/{preview_hash} && "
-                f"ln -sfn {content_dir} /tmp/preview_root/preview/{preview_hash}",
-                timeout=5,
-            )
-            if setup_result.get("success"):
-                await append_log(f"[Setup] Created symlink /tmp/preview_root/preview/{preview_hash} -> {content_dir}")
-            else:
-                await append_log(f"[Setup] Warning: {setup_result.get('error', 'Unknown error')}")
-
-            # Verify symlink
-            verify_result = workspace.execute_command(
-                f"ls -la /tmp/preview_root/preview/{preview_hash}/ 2>&1 | head -3",
-                timeout=5,
-            )
-            await append_log(f"[Setup] Verify: {verify_result.get('output', '')[:200]}")
-
-            # Step 4: Start the preview service in background
-            # Use setsid to properly detach the process (works better with ECS execute_command)
-            # Server runs from /tmp/preview_root to serve /preview/{hash}/ paths correctly
-            script_content = f'''#!/bin/bash
-cd /tmp/preview_root
-{config.start_command} > /tmp/preview.log 2>&1
+            # Create startup script that runs in project directory
+            # Use nohup + setsid for proper background execution
+            startup_script = f'''#!/bin/bash
+cd {content_dir}
+export HOME=/tmp
+{config.start_command} > /tmp/preview_app.log 2>&1
 '''
             workspace.execute_command(
-                f"echo '{script_content}' > /tmp/start_preview.sh && chmod +x /tmp/start_preview.sh",
+                f"cat > /tmp/start_app.sh << 'SCRIPT_EOF'\n{startup_script}\nSCRIPT_EOF",
                 timeout=5,
             )
-            await append_log(f"[Start] Starting: {config.start_command}")
+            workspace.execute_command("chmod +x /tmp/start_app.sh", timeout=5)
 
-            # Use setsid to run in a new session (detached from terminal)
-            result = workspace.execute_command(
-                "setsid /tmp/start_preview.sh > /dev/null 2>&1 < /dev/null",
+            # Launch in background
+            workspace.execute_command(
+                "setsid /tmp/start_app.sh > /dev/null 2>&1 < /dev/null &",
                 timeout=10,
             )
-            await append_log(f"[Start] Launched preview service")
+            await append_log("[Start] Launched application service in background")
 
-            # Step 5: Wait for service to be ready
-            # Use the full path including preview prefix for health check
-            healthcheck_path = f"/preview/{preview_hash}{config.healthcheck_path}"
-            await self._wait_for_service_ready(
+            # Step 5: Detect actual listening port
+            expected_port = config.port
+            actual_port = await self._detect_listening_port(
+                workspace, expected_port, append_log
+            )
+            await append_log(f"[Port] Detected service on port {actual_port}")
+
+            # Step 6: Wait for the actual service to be ready (on root path)
+            await append_log(f"[Health] Waiting for service on port {actual_port}...")
+            service_ready = await self._wait_for_service_ready(
                 workspace,
-                config.port,
-                healthcheck_path,
+                actual_port,
+                config.healthcheck_path,  # Use root path for actual service
+            )
+            if not service_ready:
+                await append_log("[Health] Warning: Service may not be fully ready")
+
+            # Step 7: Generate and start Nginx reverse proxy
+            await append_log(f"[Nginx] Setting up reverse proxy for /preview/{preview_hash}/")
+            await self._setup_nginx_proxy(
+                workspace, preview_hash, actual_port, append_log
             )
 
-            # Step 6: Get container IPs (private for ALB, public for display)
+            # Step 8: Wait for Nginx to be ready
+            nginx_health_path = f"/preview/{preview_hash}{config.healthcheck_path}"
+            await append_log(f"[Nginx] Checking proxy at {nginx_health_path}")
+            nginx_ready = await self._wait_for_service_ready(
+                workspace,
+                self.NGINX_PORT,
+                nginx_health_path,
+            )
+            if nginx_ready:
+                await append_log("[Nginx] Reverse proxy is ready")
+            else:
+                await append_log("[Nginx] Warning: Proxy health check failed, but continuing")
+
+            # Step 9: Get container IPs
             ips = await self._get_container_ips(ecs_context["task_arn"])
 
             return {
                 "container_ip": ips["public_ip"] or ips["private_ip"],  # For display
                 "private_ip": ips["private_ip"],  # For ALB registration
-                "port": config.port,
+                "port": self.NGINX_PORT,  # ALB connects to Nginx port
             }
 
         except Exception as e:
             logger.error(f"[PreviewStartup] Failed to start preview: {e}")
             raise
+
+    async def _find_content_directory(self, workspace, append_log) -> str:
+        """Find the directory containing project content.
+
+        Checks for common project indicators (package.json, index.html, etc.)
+
+        Args:
+            workspace: AWSRuntimeWorkspace instance
+            append_log: Async log function
+
+        Returns:
+            str: Path to content directory
+        """
+        # Check /workspace/delivery first (default output directory)
+        check_delivery = workspace.execute_command(
+            "ls /workspace/delivery/package.json /workspace/delivery/index.html "
+            "/workspace/delivery/requirements.txt /workspace/delivery/main.py "
+            "/workspace/delivery/app.py 2>/dev/null | head -1",
+            timeout=5,
+        )
+        if check_delivery.get("output", "").strip():
+            await append_log("[Setup] Project found in /workspace/delivery")
+            return "/workspace/delivery"
+
+        # Check /workspace root
+        check_root = workspace.execute_command(
+            "ls /workspace/package.json /workspace/index.html "
+            "/workspace/requirements.txt /workspace/main.py "
+            "/workspace/app.py 2>/dev/null | head -1",
+            timeout=5,
+        )
+        if check_root.get("output", "").strip():
+            await append_log("[Setup] Project found in /workspace")
+            return "/workspace"
+
+        # Default to /workspace/delivery
+        await append_log("[Setup] No project files found, defaulting to /workspace/delivery")
+        return "/workspace/delivery"
+
+    async def _detect_listening_port(
+        self, workspace, expected_port: int, append_log, max_wait: int = 30
+    ) -> int:
+        """Detect the actual port the service is listening on.
+
+        Some dev servers (e.g., Vite) may use a different port if expected is busy.
+
+        Args:
+            workspace: AWSRuntimeWorkspace instance
+            expected_port: The port we expect the service to use
+            append_log: Async log function
+            max_wait: Maximum seconds to wait for port detection
+
+        Returns:
+            int: Detected port number
+        """
+        # Common dev server ports to check
+        ports_to_check = [expected_port]
+        common_ports = [3000, 5173, 5174, 8000, 8080, 4000, 4200, 3001]
+        for p in common_ports:
+            if p not in ports_to_check:
+                ports_to_check.append(p)
+
+        for _ in range(max_wait // 2):
+            # Check which ports have listeners
+            result = workspace.execute_command(
+                "ss -tlnp 2>/dev/null | grep LISTEN | awk '{print $4}' | grep -oE '[0-9]+$' | sort -u",
+                timeout=5,
+            )
+            if result.get("success") and result.get("output"):
+                listening_ports = set()
+                for line in result["output"].strip().split("\n"):
+                    try:
+                        listening_ports.add(int(line.strip()))
+                    except ValueError:
+                        continue
+
+                # Check expected port first
+                if expected_port in listening_ports:
+                    return expected_port
+
+                # Check other common ports
+                for port in ports_to_check:
+                    if port in listening_ports:
+                        await append_log(
+                            f"[Port] Service not on {expected_port}, found on {port}"
+                        )
+                        return port
+
+            await asyncio.sleep(2)
+
+        # Fallback to expected port
+        await append_log(f"[Port] Could not detect port, using expected: {expected_port}")
+        return expected_port
+
+    async def _setup_nginx_proxy(
+        self, workspace, preview_hash: str, upstream_port: int, append_log
+    ) -> None:
+        """Set up Nginx as reverse proxy with path rewriting.
+
+        Nginx config:
+        - Listen on port 80
+        - Location /preview/{hash}/ -> rewrite to / -> proxy to localhost:{upstream_port}
+
+        Args:
+            workspace: AWSRuntimeWorkspace instance
+            preview_hash: Unique preview identifier
+            upstream_port: Port of the actual service
+            append_log: Async log function
+        """
+        # Check if nginx is installed, install if needed
+        check_nginx = workspace.execute_command(
+            "which nginx || command -v nginx",
+            timeout=5,
+        )
+        if not check_nginx.get("output", "").strip():
+            await append_log("[Nginx] Nginx not found, attempting to install...")
+            # Try different package managers
+            install_result = workspace.execute_command(
+                "(apt-get update && apt-get install -y nginx) || "
+                "(yum install -y nginx) || "
+                "(apk add --no-cache nginx) 2>&1",
+                timeout=120,
+            )
+            if not install_result.get("success"):
+                await append_log(f"[Nginx] Install warning: {install_result.get('output', '')[:500]}")
+            else:
+                await append_log("[Nginx] Installed successfully")
+
+        # Generate nginx config
+        nginx_config = f'''
+worker_processes 1;
+error_log /tmp/nginx_error.log warn;
+pid /tmp/nginx.pid;
+
+events {{
+    worker_connections 1024;
+}}
+
+http {{
+    access_log /tmp/nginx_access.log;
+
+    # Temp paths (container may not have /var/lib/nginx)
+    client_body_temp_path /tmp/nginx_client_body;
+    proxy_temp_path /tmp/nginx_proxy;
+    fastcgi_temp_path /tmp/nginx_fastcgi;
+    uwsgi_temp_path /tmp/nginx_uwsgi;
+    scgi_temp_path /tmp/nginx_scgi;
+
+    upstream app_server {{
+        server 127.0.0.1:{upstream_port};
+    }}
+
+    server {{
+        listen {self.NGINX_PORT};
+        server_name _;
+
+        # Handle /preview/{{hash}}/ and /preview/{{hash}} paths
+        location /preview/{preview_hash}/ {{
+            # Rewrite: remove /preview/{{hash}} prefix, keep the rest
+            rewrite ^/preview/{preview_hash}(/.*)?$ $1 break;
+            rewrite ^/preview/{preview_hash}$ / break;
+
+            proxy_pass http://app_server;
+            proxy_http_version 1.1;
+
+            # WebSocket support (for HMR)
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection "upgrade";
+
+            # Standard proxy headers
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+
+            # Timeouts for dev servers
+            proxy_connect_timeout 60s;
+            proxy_send_timeout 60s;
+            proxy_read_timeout 60s;
+        }}
+
+        # Redirect /preview/{{hash}} to /preview/{{hash}}/
+        location = /preview/{preview_hash} {{
+            return 301 /preview/{preview_hash}/;
+        }}
+
+        # Health check endpoint
+        location /health {{
+            return 200 "OK";
+        }}
+    }}
+}}
+'''
+        # Write nginx config
+        workspace.execute_command(
+            f"cat > /tmp/nginx.conf << 'NGINX_EOF'\n{nginx_config}\nNGINX_EOF",
+            timeout=5,
+        )
+        await append_log("[Nginx] Generated nginx.conf")
+
+        # Create temp directories
+        workspace.execute_command(
+            "mkdir -p /tmp/nginx_client_body /tmp/nginx_proxy "
+            "/tmp/nginx_fastcgi /tmp/nginx_uwsgi /tmp/nginx_scgi",
+            timeout=5,
+        )
+
+        # Stop any existing nginx
+        workspace.execute_command("pkill nginx 2>/dev/null || true", timeout=5)
+
+        # Start nginx
+        result = workspace.execute_command(
+            "nginx -c /tmp/nginx.conf -g 'daemon off;' > /tmp/nginx_stdout.log 2>&1 &",
+            timeout=10,
+        )
+        await append_log("[Nginx] Started reverse proxy")
+
+        # Give nginx a moment to start
+        await asyncio.sleep(1)
+
+        # Verify nginx is running
+        verify = workspace.execute_command(
+            "pgrep nginx > /dev/null && echo 'running' || echo 'not running'",
+            timeout=5,
+        )
+        if "running" in verify.get("output", ""):
+            await append_log("[Nginx] Verified nginx is running")
+        else:
+            # Check error log
+            error_log = workspace.execute_command(
+                "cat /tmp/nginx_error.log 2>/dev/null | tail -10",
+                timeout=5,
+            )
+            await append_log(f"[Nginx] Error: {error_log.get('output', 'Unknown')[:500]}")
+            raise RuntimeError("Failed to start nginx")
 
     async def _wait_for_service_ready(
         self,
@@ -682,7 +921,7 @@ class ALBRouteManager:
                 Port=port,
                 VpcId=self.vpc_id,
                 TargetType="ip",
-                HealthCheckPath="/",
+                HealthCheckPath="/health",  # Nginx health endpoint
                 HealthCheckIntervalSeconds=30,
                 HealthCheckTimeoutSeconds=5,
                 HealthyThresholdCount=2,
