@@ -584,7 +584,8 @@ class ExecutionLoop:
             try:
                 from agentscope.scripts._claude_code import get_container_context
 
-                container_id, container_workspace = get_container_context()
+                # get_container_context returns (container_id, workspace, is_ecs_mode)
+                container_id, container_workspace, _is_ecs = get_container_context()
             except ImportError:
                 pass
 
