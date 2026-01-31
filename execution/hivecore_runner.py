@@ -473,35 +473,8 @@ class HiveCoreRunner:
         try:
             await self._update_progress_async("syncing_files", "", "Syncing generated files", 92)
 
-            # 0. 尝试将所有 agent 的代码 cherry-pick 到 delivery 目录
-            # 当 enable_task_validation=False 时，cherry-pick 流程不会在任务执行期间触发
-            # 我们需要在同步文件之前手动执行这个操作
-            if hasattr(self._runtime_workspace, 'cherry_pick_all_agents_to_delivery'):
-                logger.info("[HiveCoreRunner] Cherry-picking all agents to delivery...")
-                await self._runtime_workspace.cherry_pick_all_agents_to_delivery()
-            elif hasattr(self._runtime_workspace, 'list_agent_worktrees'):
-                # 手动遍历所有 agent 并 cherry-pick
-                logger.info("[HiveCoreRunner] Manually cherry-picking agents to delivery...")
-                try:
-                    agents = await self._runtime_workspace.list_agent_worktrees()
-                    for agent_id in agents:
-                        try:
-                            # 先提交 agent 的更改
-                            if hasattr(self._runtime_workspace, 'commit_agent_changes'):
-                                await self._runtime_workspace.commit_agent_changes(
-                                    agent_id, f"Final commit from {agent_id}"
-                                )
-                            # 然后 cherry-pick 到 delivery
-                            if hasattr(self._runtime_workspace, 'cherry_pick_to_delivery'):
-                                result = await self._runtime_workspace.cherry_pick_to_delivery(agent_id)
-                                if result.success:
-                                    logger.info(f"[HiveCoreRunner] Cherry-picked {agent_id} to delivery")
-                                else:
-                                    logger.warning(f"[HiveCoreRunner] Cherry-pick failed for {agent_id}: {result.message}")
-                        except Exception as e:
-                            logger.warning(f"[HiveCoreRunner] Error cherry-picking {agent_id}: {e}")
-                except Exception as e:
-                    logger.warning(f"[HiveCoreRunner] Error getting agents: {e}")
+            # 注意：当 enable_task_validation=True 时，cherry-pick 在任务验证期间自动执行
+            # 代码已经被合并到 delivery 目录，这里只需要同步文件
 
             # 1. 列出工作区中的所有文件
             all_files = await self._runtime_workspace.list_files_async(max_files=100)
@@ -1191,7 +1164,7 @@ class HiveCoreRunner:
             enable_project_context=True,
             enable_parallel_execution=self.use_parallel,
             enable_agent_msghub=True,  # 启用 MsgHub 进行 Agent 通信
-            enable_task_validation=False,  # 暂不启用任务级验证
+            enable_task_validation=True,  # 启用任务级验证和 cherry-pick 到 delivery
             on_agent_execute=_create_agent_event_callback(),  # 添加 agent 执行事件回调
             # SSE context for publishing task board events to frontend
             sse_execution_round_id=self.execution_round_id,
