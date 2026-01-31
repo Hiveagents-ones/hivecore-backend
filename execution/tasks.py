@@ -2282,6 +2282,18 @@ def agent_completion_handler(
     except Exception as pub_err:
         logger.warning(f"[agent_completion_handler] Failed to publish progress: {pub_err}")
 
+    # 防止在 acceptance 阶段重复触发
+    if execution_round.execution_phase in ('acceptance', 'finalizing', 'completed'):
+        logger.info(
+            f"[agent_completion_handler] Already in {execution_round.execution_phase} phase, "
+            f"not triggering acceptance again"
+        )
+        return {
+            'status': 'skipped',
+            'reason': f'Already in {execution_round.execution_phase} phase',
+            'completed_count': len(completed_nodes),
+        }
+
     # Check if all agents are done
     if all_nodes_completed(task_graph_state):
         logger.info("[agent_completion_handler] All agents completed, triggering acceptance")
@@ -2361,6 +2373,17 @@ def acceptance_task(
             error_message='No ECS context for acceptance validation',
         )
         return {'status': 'error', 'error': 'No ECS context'}
+
+    # 快速路径：如果已经有 acceptance_map，说明验收已完成
+    if execution_round.acceptance_map:
+        logger.info(
+            f"[acceptance_task] Acceptance already completed: "
+            f"passed={execution_round.acceptance_map.get('passed')}, skipping"
+        )
+        return {
+            'status': 'already_completed',
+            'acceptance_map': execution_round.acceptance_map,
+        }
 
     # Update phase
     execution_round.execution_phase = 'acceptance'

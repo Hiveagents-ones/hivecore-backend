@@ -1221,6 +1221,19 @@ class ToolCallbackView(APIView):
 
         # 检查是否所有工具都完成
         if checkpoint.all_tools_completed():
+            # 刷新获取最新状态
+            execution_round.refresh_from_db()
+
+            # 如果已经进入 acceptance 或 completed 阶段，忽略非 acceptance 回调
+            if execution_round.execution_phase in ('acceptance', 'finalizing', 'completed'):
+                is_acceptance = request.data.get('is_acceptance', False)
+                if not is_acceptance:
+                    logger.info(
+                        f"[ToolCallback] Ignoring late callback in {execution_round.execution_phase} phase, "
+                        f"checkpoint={checkpoint_id}, agent={checkpoint.agent_id}"
+                    )
+                    return Response({'status': 'ignored', 'reason': 'late_callback'})
+
             # is_acceptance 从请求数据中获取
             is_acceptance = request.data.get('is_acceptance', False)
 
