@@ -1216,10 +1216,15 @@ class HiveCoreRunner:
             )
 
             # 4. 同步 ProjectMemory
+            # NOTE: 在 ECS 模式下不传入 workspace_dir，因为：
+            # - self.workspace_dir 指向 ECS 容器内路径 (/workspace)
+            # - 但 ProjectMemory 在 Celery Worker (服务器) 上执行
+            # - 服务器上没有这个路径，会导致 PermissionError
+            # 因此在 ECS 模式下只使用内存存储，不持久化到磁盘
             await self._update_progress_async("syncing_memory", "", "Syncing project memory", 30)
             project_memory = ProjectMemoryAdapter.from_project(
                 self.project,
-                workspace_dir=str(self.workspace_dir),
+                workspace_dir=None,  # ECS 模式下不使用本地持久化
             )
             # 设置到 execution loop
             self._execution_loop._project_memories[str(self.project.id)] = project_memory
