@@ -238,8 +238,14 @@ class PreviewDecisionService:
 
 注意：
 - static 类型不需要预览服务
-- 对于 Node.js 项目，通常用 `npm install && npm run dev` 或 `npm start`
-- 对于 Python 项目，通常用 `pip install -r requirements.txt && python app.py`
+- **重要**：start_command 必须确保服务绑定到 0.0.0.0（允许外部访问），而不是 localhost
+  - Vite 项目：使用 `npm run dev -- --host` 或 `npx vite --host`
+  - Next.js 项目：使用 `npm run dev -- -H 0.0.0.0`
+  - Python Flask：使用 `flask run --host=0.0.0.0`
+  - Python Django：使用 `python manage.py runserver 0.0.0.0:8000`
+  - 其他框架请查找对应的 host 绑定参数
+- 对于 Node.js 项目，通常用 `npm install` 安装依赖
+- 对于 Python 项目，通常用 `pip install -r requirements.txt` 安装依赖
 - port 默认 3000（前端）或 8000（后端）
 - healthcheck_path 默认 "/"
 """
