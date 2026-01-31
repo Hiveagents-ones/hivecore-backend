@@ -458,86 +458,82 @@ async def claude_code_edit(
         `ToolResponse`:
             The result of the Claude Code execution.
     """
-    # Rate limit API calls to prevent 429 errors
-    from ._api_scheduler import zhipu_rate_limit
+    # Check if we should run in container mode
+    container_id, container_workspace, is_ecs_mode = get_container_context()
+    logger.info(
+        "[claude_code_edit] Container context: id=%s, workspace=%s, is_ecs_mode=%s",
+        container_id[:30] if container_id else None,
+        container_workspace,
+        is_ecs_mode,
+    )
 
-    async with zhipu_rate_limit("claude_code"):
-        # Check if we should run in container mode
-        container_id, container_workspace, is_ecs_mode = get_container_context()
-        logger.info(
-            "[claude_code_edit] Container context: id=%s, workspace=%s, is_ecs_mode=%s",
-            container_id[:30] if container_id else None,
-            container_workspace,
-            is_ecs_mode,
+    # Use global agent_id if not provided as argument
+    effective_agent_id = agent_id or get_current_agent_id()
+    effective_agent_name = get_current_agent_name()
+
+    # Get SSE context for tool event publishing
+    execution_round_id, tenant_id = get_sse_context()
+    logger.info(
+        "[claude_code_edit] SSE context: execution_round_id=%s, tenant_id=%s, agent_id=%s",
+        execution_round_id, tenant_id, effective_agent_id
+    )
+
+    # Create observer for real-time logging and SSE event publishing
+    on_progress_callback = None
+    if effective_agent_id or execution_round_id:
+        try:
+            from ._observability import get_claude_code_observer
+            observer = get_claude_code_observer()
+            observer.set_agent(effective_agent_id or "unknown", effective_agent_name)
+            # Set SSE context for tool event publishing
+            observer.set_sse_context(execution_round_id, tenant_id)
+            on_progress_callback = observer.on_progress
+            logger.info(
+                "[claude_code_edit] Observer created, on_progress_callback=%s",
+                "set" if on_progress_callback else "None"
+            )
+        except ImportError as e:
+            logger.warning("[claude_code_edit] Failed to import observability: %s", e)
+
+    # ============ 三阶段架构: 构建增强的 prompt ============
+    # 将 agent_context 注入到 prompt 中，使执行层携带决策上下文
+    agent_context_prompt = _build_agent_context_prompt(agent_context)
+    enhanced_prompt = agent_context_prompt + prompt
+
+    if is_ecs_mode:
+        # ECS Fargate mode - execute in remote ECS container
+        constrained_prompt = _build_workspace_constraint_prompt(container_workspace) + enhanced_prompt
+        return await _claude_code_edit_in_ecs(
+            prompt=constrained_prompt,
+            task_arn=container_id,  # task_arn stored in container_id
+            container_workspace=container_workspace,
+            api_key=api_key,
+            timeout=timeout,
+            on_progress=on_progress_callback,
         )
+    elif container_id:
+        # [PR-MODE] Inject workspace constraint to prevent cross-directory operations
+        # This is critical for multi-agent isolation in PR mode
+        constrained_prompt = _build_workspace_constraint_prompt(container_workspace) + enhanced_prompt
 
-        # Use global agent_id if not provided as argument
-        effective_agent_id = agent_id or get_current_agent_id()
-        effective_agent_name = get_current_agent_name()
-
-        # Get SSE context for tool event publishing
-        execution_round_id, tenant_id = get_sse_context()
-        logger.info(
-            "[claude_code_edit] SSE context: execution_round_id=%s, tenant_id=%s, agent_id=%s",
-            execution_round_id, tenant_id, effective_agent_id
+        return await _claude_code_edit_in_container(
+            prompt=constrained_prompt,
+            container_id=container_id,
+            container_workspace=container_workspace,
+            api_key=api_key,
+            timeout=timeout,
+            on_progress=on_progress_callback,
         )
-
-        # Create observer for real-time logging and SSE event publishing
-        on_progress_callback = None
-        if effective_agent_id or execution_round_id:
-            try:
-                from ._observability import get_claude_code_observer
-                observer = get_claude_code_observer()
-                observer.set_agent(effective_agent_id or "unknown", effective_agent_name)
-                # Set SSE context for tool event publishing
-                observer.set_sse_context(execution_round_id, tenant_id)
-                on_progress_callback = observer.on_progress
-                logger.info(
-                    "[claude_code_edit] Observer created, on_progress_callback=%s",
-                    "set" if on_progress_callback else "None"
-                )
-            except ImportError as e:
-                logger.warning("[claude_code_edit] Failed to import observability: %s", e)
-
-        # ============ 三阶段架构: 构建增强的 prompt ============
-        # 将 agent_context 注入到 prompt 中，使执行层携带决策上下文
-        agent_context_prompt = _build_agent_context_prompt(agent_context)
-        enhanced_prompt = agent_context_prompt + prompt
-
-        if is_ecs_mode:
-            # ECS Fargate mode - execute in remote ECS container
-            constrained_prompt = _build_workspace_constraint_prompt(container_workspace) + enhanced_prompt
-            return await _claude_code_edit_in_ecs(
-                prompt=constrained_prompt,
-                task_arn=container_id,  # task_arn stored in container_id
-                container_workspace=container_workspace,
-                api_key=api_key,
-                timeout=timeout,
-                on_progress=on_progress_callback,
-            )
-        elif container_id:
-            # [PR-MODE] Inject workspace constraint to prevent cross-directory operations
-            # This is critical for multi-agent isolation in PR mode
-            constrained_prompt = _build_workspace_constraint_prompt(container_workspace) + enhanced_prompt
-
-            return await _claude_code_edit_in_container(
-                prompt=constrained_prompt,
-                container_id=container_id,
-                container_workspace=container_workspace,
-                api_key=api_key,
-                timeout=timeout,
-                on_progress=on_progress_callback,
-            )
-        else:
-            # Use global default workspace if workspace parameter is not provided
-            effective_workspace = workspace or get_default_workspace()
-            return await _claude_code_edit_local(
-                prompt=enhanced_prompt,  # Use enhanced prompt for local mode too
-                workspace=effective_workspace,
-                api_key=api_key,
-                timeout=timeout,
-                on_progress=on_progress_callback,
-            )
+    else:
+        # Use global default workspace if workspace parameter is not provided
+        effective_workspace = workspace or get_default_workspace()
+        return await _claude_code_edit_local(
+            prompt=enhanced_prompt,  # Use enhanced prompt for local mode too
+            workspace=effective_workspace,
+            api_key=api_key,
+            timeout=timeout,
+            on_progress=on_progress_callback,
+        )
 
 
 async def _claude_code_edit_in_ecs(
