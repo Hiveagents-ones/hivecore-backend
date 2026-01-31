@@ -1026,10 +1026,40 @@ class AAChatService:
                         response_text = "".join(
                             block.text for block in response.content if block.type == "text"
                         )
+
+                    # 关键修复：保留 existing_requirements 而不是返回空数组
+                    final_requirements = []
+                    final_assessment = None
+                    if existing_requirements:
+                        logger.info(f"[chat] Preserving {len(existing_requirements)} existing requirements")
+                        final_requirements = [
+                            ExtractedRequirement(
+                                content=r.get('content', ''),
+                                type=r.get('type', 'requirement'),
+                                delivery_standards=r.get('delivery_standards', []),
+                            )
+                            for r in existing_requirements
+                        ]
+                        # 创建一个保守的 assessment，允许继续而不是循环
+                        final_assessment = CompletenessAssessment(
+                            overall_score=60,
+                            ready_to_proceed=True,  # 允许继续
+                            dimensions={
+                                'goal_clarity': DimensionScore(60, 'needs_clarification', '已有需求，待确认'),
+                                'scope_definition': DimensionScore(60, 'needs_clarification', '已有需求，待确认'),
+                                'deliverable_specificity': DimensionScore(60, 'needs_clarification', '已有需求，待确认'),
+                                'constraints_completeness': DimensionScore(60, 'needs_clarification', '已有需求，待确认'),
+                                'acceptance_criteria': DimensionScore(60, 'needs_clarification', '已有需求，待确认'),
+                            },
+                            missing_info=[],
+                            clarification_questions=[],  # 不生成新问卷
+                        )
+
                     return ChatResponse(
                         content=response_text,
-                        requirements=[],
-                        metadata={"extraction_method": "failed"},
+                        requirements=final_requirements,
+                        completeness_assessment=final_assessment,
+                        metadata={"extraction_method": "failed_with_preservation"},
                     )
 
             except Exception as e:
@@ -1263,15 +1293,43 @@ class AAChatService:
                 clean_content = re.sub(r'```json[\s\S]*?```', '', clean_content)
                 clean_content = clean_content.strip()
 
-                fallback_assessment = parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None
+                # 关键修复：如果 fallback 解析没有提取到 requirements，但已有 existing_requirements，
+                # 应该保留 existing_requirements，而不是返回空数组导致前端显示默认问卷
+                final_requirements = [
+                    {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                    for r in parsed.requirements
+                ]
+
+                # 如果没有提取到新需求，保留已有需求
+                if not final_requirements and existing_requirements:
+                    logger.info(f"[stream] No new requirements extracted, preserving {len(existing_requirements)} existing requirements")
+                    final_requirements = existing_requirements
+
+                # 如果有需求但没有 assessment，创建一个基于现有需求的 assessment（而不是 empty）
+                fallback_assessment = None
+                if parsed.completeness_assessment:
+                    fallback_assessment = parsed.completeness_assessment.to_dict()
+                elif final_requirements:
+                    # 有需求但没有 assessment，创建一个"待评估"状态，而不是 empty() 的默认问卷
+                    logger.info("[stream] Creating preserving assessment for existing requirements")
+                    fallback_assessment = {
+                        'overall_score': 60,  # 假设已有需求的基础分
+                        'ready_to_proceed': True,  # 允许继续，避免循环
+                        'dimensions': {
+                            'goal_clarity': {'score': 60, 'status': 'needs_clarification', 'note': '已有需求，待确认'},
+                            'scope_definition': {'score': 60, 'status': 'needs_clarification', 'note': '已有需求，待确认'},
+                            'deliverable_specificity': {'score': 60, 'status': 'needs_clarification', 'note': '已有需求，待确认'},
+                            'constraints_completeness': {'score': 60, 'status': 'needs_clarification', 'note': '已有需求，待确认'},
+                            'acceptance_criteria': {'score': 60, 'status': 'needs_clarification', 'note': '已有需求，待确认'},
+                        },
+                        'missing_info': [],
+                        'clarification_questions': [],  # 不生成新问卷，避免循环
+                    }
 
                 yield {
                     'type': 'done',
                     'content': clean_content,
-                    'requirements': [
-                        {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
-                        for r in parsed.requirements
-                    ],
+                    'requirements': final_requirements,
                     'completeness_assessment': fallback_assessment,
                     'extraction_method': 'text_fallback',
                 }
