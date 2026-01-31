@@ -1378,9 +1378,18 @@ def execute_tool_task_async(
     agent_id = checkpoint.agent_id
 
     # 构建 worktree_dir（如果启用了并行执行）
+    # 验收任务使用 delivery 目录（包含所有 agent 合并后的代码）
     # STRICT MODE: 并行执行必须成功创建 worktree，否则报错
     parallel_enabled = ecs_context.get('parallel_execution', False)
-    if parallel_enabled and agent_id:
+
+    if is_acceptance:
+        # 验收任务：使用 /workspace/delivery 目录（包含所有 agent 合并后的代码）
+        worktree_dir = "/workspace/delivery"
+        logger.info(
+            f"[execute_tool_task_async] Acceptance task, "
+            f"using delivery directory: {worktree_dir}"
+        )
+    elif parallel_enabled and agent_id:
         worktree_dir = f"/workspace/working/{agent_id}"
         logger.info(
             f"[execute_tool_task_async] Parallel mode enabled (STRICT), "
