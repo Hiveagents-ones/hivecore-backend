@@ -209,6 +209,12 @@ def set_ecs_context(
     _ecs_container_name = container_name
     _container_workspace = workspace
     _ecs_mode = True
+    logger.info(
+        "[set_ecs_context] Set ECS mode: task_arn=%s, workspace=%s, _ecs_mode=%s",
+        task_arn[:50] if task_arn else None,
+        workspace,
+        _ecs_mode,
+    )
 
 
 def clear_container_context() -> None:
@@ -438,6 +444,12 @@ async def claude_code_edit(
     async with zhipu_rate_limit("claude_code"):
         # Check if we should run in container mode
         container_id, container_workspace, is_ecs_mode = get_container_context()
+        logger.info(
+            "[claude_code_edit] Container context: id=%s, workspace=%s, is_ecs_mode=%s",
+            container_id[:30] if container_id else None,
+            container_workspace,
+            is_ecs_mode,
+        )
 
         # Use global agent_id if not provided as argument
         effective_agent_id = agent_id or get_current_agent_id()
