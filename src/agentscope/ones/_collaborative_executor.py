@@ -247,12 +247,12 @@ class CollaborativeExecutor:
                             level="warning",
                         )
 
-                # Set container workspace to agent's worktree directory
+                # Set workspace to agent's worktree directory
+                # Use set_agent_workspace to preserve ECS mode
                 try:
-                    from agentscope.scripts._claude_code import set_container_context
-                    container_id = getattr(self.workspace, "container_id", None)
-                    if container_id:
-                        set_container_context(container_id, agent_dir)
+                    from agentscope.scripts._claude_code import set_agent_workspace
+                    if agent_dir:
+                        set_agent_workspace(agent_dir)
                         _log_collaborative(
                             f"[{node_id}] 📁 {agent_id} 工作目录: {agent_dir}",
                         )

@@ -180,6 +180,26 @@ def set_container_context(
     _container_id = container_id
     _container_workspace = container_workspace
     _ecs_mode = False
+    logger.info(
+        "[set_container_context] Set Docker mode: container_id=%s, workspace=%s",
+        container_id[:30] if container_id else None,
+        container_workspace,
+    )
+
+
+def set_agent_workspace(workspace: str) -> None:
+    """Set the agent's workspace directory without changing container/ECS mode.
+
+    This function only updates the workspace path, preserving the current
+    execution mode (local, Docker, or ECS). Use this when you want to update
+    the agent's working directory during execution.
+
+    Args:
+        workspace: The workspace directory path.
+    """
+    global _container_workspace
+    _container_workspace = workspace
+    logger.info("[set_agent_workspace] Updated workspace: %s", workspace)
 
 
 def set_ecs_context(

@@ -1650,11 +1650,11 @@ class ExecutionLoop:
                                     )
                             # ============ 同步结束 ============
 
-                            # Set container workspace to agent's worktree directory
-                            from agentscope.scripts._claude_code import set_container_context
-                            container_id = getattr(workspace, "container_id", None)
-                            if container_id and agent_dir:
-                                set_container_context(container_id, agent_dir)
+                            # Set workspace to agent's worktree directory
+                            # Use set_agent_workspace to preserve ECS mode
+                            from agentscope.scripts._claude_code import set_agent_workspace
+                            if agent_dir:
+                                set_agent_workspace(agent_dir)
                                 _log_execution(
                                     f"[{node_id}] 📁 {agent_id} 工作目录: {agent_dir}",
                                 )
