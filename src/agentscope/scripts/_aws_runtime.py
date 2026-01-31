@@ -218,12 +218,21 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
         backend_url = os.getenv("BACKEND_URL", "https://mainapi.yisuitec.com")
         env_vars.append({"name": "BACKEND_URL", "value": backend_url})
 
-        # Anthropic API credentials (for ClaudeCode)
-        anthropic_key = os.getenv("ANTHROPIC_API_KEY")
+        # Claude Code API credentials (from AWS Secret hivecore/claude-code-llm)
+        # Priority: Secret > CLAUDE_CODE_* env > ANTHROPIC_* env (fallback)
+        try:
+            from ._llm_config import get_claude_code_config
+            claude_code_cfg = get_claude_code_config()
+            anthropic_key = claude_code_cfg.get("api_key") or os.getenv("ANTHROPIC_API_KEY")
+            anthropic_base = claude_code_cfg.get("base_url") or os.getenv("ANTHROPIC_BASE_URL")
+        except Exception:
+            # Fallback to environment variables
+            anthropic_key = os.getenv("ANTHROPIC_API_KEY")
+            anthropic_base = os.getenv("ANTHROPIC_BASE_URL")
+
         if anthropic_key:
             env_vars.append({"name": "ANTHROPIC_API_KEY", "value": anthropic_key})
 
-        anthropic_base = os.getenv("ANTHROPIC_BASE_URL")
         if anthropic_base:
             env_vars.append({"name": "ANTHROPIC_BASE_URL", "value": anthropic_base})
 
