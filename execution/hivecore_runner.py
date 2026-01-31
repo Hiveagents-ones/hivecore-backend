@@ -486,9 +486,24 @@ class HiveCoreRunner:
                 if f.startswith("delivery/") and not f.startswith("delivery/.git")
             ]
 
+            # 如果 delivery 目录为空，回退到 working 目录
+            # 这是因为当 enable_task_validation=False 时，cherry-pick 流程不会执行
+            # 代码只会在 working 目录中，不会被复制到 delivery 目录
             if not delivery_files:
-                logger.info("[HiveCoreRunner] No delivery files to sync (no delivery/ directory)")
-                return
+                logger.info("[HiveCoreRunner] No delivery files, falling back to working directory")
+                # 查找 working 目录中的文件，但排除 .git 和 venv 等目录
+                working_files = [
+                    f for f in all_files
+                    if f.startswith("working/") and not any(
+                        exclude in f for exclude in [".git", "venv/", "node_modules/", "__pycache__/"]
+                    )
+                ]
+                if not working_files:
+                    logger.info("[HiveCoreRunner] No working files to sync either")
+                    return
+                # 将 working/ 文件作为要同步的文件
+                delivery_files = working_files
+                logger.info(f"[HiveCoreRunner] Found {len(working_files)} working files to sync")
 
             logger.info(f"[HiveCoreRunner] Found {len(delivery_files)} delivery files to sync: {delivery_files}")
 
@@ -509,11 +524,20 @@ class HiveCoreRunner:
                 if not content:
                     continue
 
-                # 移除 delivery/ 前缀，使文件路径更简洁
+                # 移除 delivery/ 或 working/agent-id/ 前缀，使文件路径更简洁
                 # delivery/src/App.js -> src/App.js
+                # working/general-project-developer/src/App.js -> src/App.js
                 clean_path = file_path
                 if file_path.startswith("delivery/"):
                     clean_path = file_path[len("delivery/"):]
+                elif file_path.startswith("working/"):
+                    # 移除 working/agent-id/ 前缀
+                    # 格式: working/<agent-id>/actual/path
+                    parts = file_path.split("/", 2)  # ['working', 'agent-id', 'actual/path']
+                    if len(parts) >= 3:
+                        clean_path = parts[2]  # 取 actual/path 部分
+                    else:
+                        clean_path = file_path[len("working/"):]
 
                 # 确定 artifact 类型和语言
                 ext = os.path.splitext(clean_path)[1].lower()
