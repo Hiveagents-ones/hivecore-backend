@@ -131,7 +131,7 @@ def start_preview_in_container(
     """
     from django.utils import timezone
     from execution.models import ExecutionRound, PreviewSession
-    from execution.preview_service import PreviewStartupService, PreviewConfig, ALBRouteManager
+    from execution.preview_service import PreviewStartupService, PreviewConfig
 
     logger.info(f"[StartPreview] Starting preview for {execution_round_id}")
 
@@ -191,22 +191,10 @@ def start_preview_in_container(
             )
         )
 
-        # Register with ALB (use private IP for ALB, which requires VPC IP)
-        alb_manager = ALBRouteManager()
-        tg_arn, rule_arn = _run_async(
-            alb_manager.register_preview(
-                preview_hash=session.preview_hash,
-                container_ip=result["private_ip"],  # ALB requires private/VPC IP
-                port=result["port"],
-            )
-        )
-
-        # Update session
+        # Update session with direct public IP access (no ALB)
         session.status = "running"
-        session.container_ip = result["container_ip"]
-        session.exposed_port = result["port"]  # Actual port exposed (Nginx port)
-        session.target_group_arn = tg_arn
-        session.listener_rule_arn = rule_arn
+        session.container_ip = result["public_ip"]
+        session.exposed_port = result["port"]
         session.started_at = timezone.now()
         session.save()
 
@@ -246,18 +234,14 @@ def stop_preview_task(self, session_id: str) -> dict:
         dict: Result with status
     """
     from execution.models import PreviewSession
-    from execution.preview_service import ALBRouteManager, stop_ecs_container
+    from execution.preview_service import stop_ecs_container
 
     logger.info(f"[StopPreview] Stopping preview session {session_id}")
 
     try:
         session = PreviewSession.objects.select_related("execution_round").get(id=session_id)
 
-        # Clean up ALB routes
-        alb_manager = ALBRouteManager()
-        _run_async(alb_manager.unregister_preview(session))
-
-        # Stop ECS container
+        # Stop ECS container (no ALB cleanup needed - direct IP access)
         task_arn = session.ecs_task_arn
         if task_arn:
             _run_async(stop_ecs_container(task_arn, "Preview session stopped"))

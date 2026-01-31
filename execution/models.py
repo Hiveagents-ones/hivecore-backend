@@ -685,6 +685,9 @@ class PreviewSession(TenantModelMixin):
     that needs to be previewed (e.g., frontend/backend applications).
     The session reuses the existing ECS container from execution.
 
+    Architecture: Direct ECS public IP access (no ALB).
+    URL format: http://{public_ip}:{port}/
+
     Attributes:
         execution_round: The execution round this preview belongs to
         status: Current preview status (pending/building/running/stopped/error)
@@ -692,8 +695,7 @@ class PreviewSession(TenantModelMixin):
         preview_config: AI-generated configuration for the preview
         container_ip: Public IP of the ECS container
         exposed_port: Port the preview service is running on
-        preview_hash: Unique hash for the preview URL
-        preview_url: Full preview URL (bit.yisuitec.com/preview/{hash}/)
+        preview_hash: Unique hash for identification
         expires_at: When the preview session expires (24 hours by default)
     """
 
@@ -743,13 +745,12 @@ class PreviewSession(TenantModelMixin):
     container_ip = models.GenericIPAddressField(null=True, blank=True)
     exposed_port = models.IntegerField(default=3000)
 
-    # ALB routing info
-    target_group_arn = models.CharField(max_length=500, blank=True)
-    listener_rule_arn = models.CharField(max_length=500, blank=True)
-
     # Access info
     preview_hash = models.CharField(max_length=12, unique=True, db_index=True)
-    preview_url = models.URLField(blank=True)
+
+    # NOTE: preview_url is now a computed property, not a model field
+    # Legacy field kept for migration compatibility
+    _preview_url_legacy = models.URLField(blank=True, db_column='preview_url')
 
     # Timing
     created_at = models.DateTimeField(auto_now_add=True)
@@ -780,11 +781,17 @@ class PreviewSession(TenantModelMixin):
         if not self.expires_at:
             self.expires_at = timezone.now() + timedelta(hours=24)
 
-        # Generate preview_url if not set
-        if not self.preview_url:
-            self.preview_url = f"https://bit.yisuitec.com/preview/{self.preview_hash}/"
-
         super().save(*args, **kwargs)
+
+    @property
+    def preview_url(self) -> str:
+        """Generate preview URL from container IP and port.
+
+        Returns direct HTTP access URL (no ALB).
+        """
+        if self.container_ip and self.exposed_port:
+            return f"http://{self.container_ip}:{self.exposed_port}/"
+        return ""
 
     @property
     def ecs_task_arn(self) -> str | None:

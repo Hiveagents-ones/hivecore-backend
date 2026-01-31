@@ -366,17 +366,11 @@ class PreviewStartupService:
     Uses the existing ECS container from execution (not creating new ones).
     Starts the preview service using execute_command.
 
-    Architecture:
-        ALB -> Nginx (port 80) -> Actual Service (dynamic port)
+    Architecture (Simplified - Direct Public IP):
+        User -> http://{ECS_PUBLIC_IP}:{PORT}/
 
-    Nginx handles path rewriting:
-        /preview/{hash}/... -> /...
-
-    This approach is framework-agnostic and works with any dev server.
+    No ALB, no Nginx reverse proxy. Direct access to the service.
     """
-
-    # Nginx listening port (ALB forwards to this)
-    NGINX_PORT = 80
 
     def __init__(self):
         """Initialize the preview startup service."""
@@ -390,13 +384,12 @@ class PreviewStartupService:
     ) -> dict[str, Any]:
         """Start preview service in the existing ECS container.
 
-        Flow:
+        Simplified flow (no ALB, no Nginx):
         1. Install dependencies (if needed)
         2. Build project (if needed)
-        3. Start the actual dev server in project directory
+        3. Start the service directly
         4. Detect the actual listening port
-        5. Start Nginx as reverse proxy with path rewriting
-        6. Return Nginx port for ALB registration
+        5. Return public IP and port for direct access
 
         Args:
             session: PreviewSession model instance
@@ -404,7 +397,7 @@ class PreviewStartupService:
             config: Preview configuration from AI analysis
 
         Returns:
-            dict: Result with container_ip and port
+            dict: Result with public_ip and port
         """
         try:
             from agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
@@ -416,8 +409,6 @@ class PreviewStartupService:
 
             if not await workspace.attach(ecs_context["task_arn"]):
                 raise RuntimeError(f"Could not attach to container: {ecs_context['task_arn']}")
-
-            preview_hash = session.preview_hash
 
             # Helper to append log asynchronously (ORM calls must use sync_to_async)
             async def append_log(msg: str):
@@ -452,15 +443,17 @@ class PreviewStartupService:
             # Step 3: Determine content/project directory
             content_dir = await self._find_content_directory(workspace, append_log)
 
-            # Step 4: Start the actual preview service in project directory
+            # Step 4: Start the preview service
             await append_log(f"[Start] Starting service: {config.start_command}")
             await append_log(f"[Start] Working directory: {content_dir}")
 
             # Create startup script that runs in project directory
-            # Use nohup + setsid for proper background execution
+            # Use setsid for proper background execution
+            # Bind to 0.0.0.0 to allow external access
             startup_script = f'''#!/bin/bash
 cd {content_dir}
 export HOME=/tmp
+export HOST=0.0.0.0
 {config.start_command} > /tmp/preview_app.log 2>&1
 '''
             workspace.execute_command(
@@ -483,42 +476,32 @@ export HOME=/tmp
             )
             await append_log(f"[Port] Detected service on port {actual_port}")
 
-            # Step 6: Wait for the actual service to be ready (on root path)
+            # Step 6: Wait for the service to be ready
             await append_log(f"[Health] Waiting for service on port {actual_port}...")
             service_ready = await self._wait_for_service_ready(
                 workspace,
                 actual_port,
-                config.healthcheck_path,  # Use root path for actual service
+                config.healthcheck_path,
             )
             if not service_ready:
                 await append_log("[Health] Warning: Service may not be fully ready")
-
-            # Step 7: Generate and start Nginx reverse proxy
-            await append_log(f"[Nginx] Setting up reverse proxy for /preview/{preview_hash}/")
-            await self._setup_nginx_proxy(
-                workspace, preview_hash, actual_port, append_log
-            )
-
-            # Step 8: Wait for Nginx to be ready
-            nginx_health_path = f"/preview/{preview_hash}{config.healthcheck_path}"
-            await append_log(f"[Nginx] Checking proxy at {nginx_health_path}")
-            nginx_ready = await self._wait_for_service_ready(
-                workspace,
-                self.NGINX_PORT,
-                nginx_health_path,
-            )
-            if nginx_ready:
-                await append_log("[Nginx] Reverse proxy is ready")
             else:
-                await append_log("[Nginx] Warning: Proxy health check failed, but continuing")
+                await append_log("[Health] Service is ready")
 
-            # Step 9: Get container IPs
+            # Step 7: Get container IPs
             ips = await self._get_container_ips(ecs_context["task_arn"])
+            public_ip = ips.get("public_ip")
+
+            if not public_ip:
+                await append_log("[Warning] No public IP found, using private IP")
+                public_ip = ips["private_ip"]
+
+            await append_log(f"[Done] Preview available at http://{public_ip}:{actual_port}/")
 
             return {
-                "container_ip": ips["public_ip"] or ips["private_ip"],  # For display
-                "private_ip": ips["private_ip"],  # For ALB registration
-                "port": self.NGINX_PORT,  # ALB connects to Nginx port
+                "public_ip": public_ip,
+                "private_ip": ips["private_ip"],
+                "port": actual_port,
             }
 
         except Exception as e:
@@ -617,148 +600,6 @@ export HOME=/tmp
         # Fallback to expected port
         await append_log(f"[Port] Could not detect port, using expected: {expected_port}")
         return expected_port
-
-    async def _setup_nginx_proxy(
-        self, workspace, preview_hash: str, upstream_port: int, append_log
-    ) -> None:
-        """Set up Nginx as reverse proxy with path rewriting.
-
-        Nginx config:
-        - Listen on port 80
-        - Location /preview/{hash}/ -> rewrite to / -> proxy to localhost:{upstream_port}
-
-        Args:
-            workspace: AWSRuntimeWorkspace instance
-            preview_hash: Unique preview identifier
-            upstream_port: Port of the actual service
-            append_log: Async log function
-        """
-        # Check if nginx is installed, install if needed
-        check_nginx = workspace.execute_command(
-            "which nginx || command -v nginx",
-            timeout=5,
-        )
-        if not check_nginx.get("output", "").strip():
-            await append_log("[Nginx] Nginx not found, attempting to install...")
-            # Try different package managers
-            install_result = workspace.execute_command(
-                "(apt-get update && apt-get install -y nginx) || "
-                "(yum install -y nginx) || "
-                "(apk add --no-cache nginx) 2>&1",
-                timeout=120,
-            )
-            if not install_result.get("success"):
-                await append_log(f"[Nginx] Install warning: {install_result.get('output', '')[:500]}")
-            else:
-                await append_log("[Nginx] Installed successfully")
-
-        # Generate nginx config
-        nginx_config = f'''
-worker_processes 1;
-error_log /tmp/nginx_error.log warn;
-pid /tmp/nginx.pid;
-
-events {{
-    worker_connections 1024;
-}}
-
-http {{
-    access_log /tmp/nginx_access.log;
-
-    # Temp paths (container may not have /var/lib/nginx)
-    client_body_temp_path /tmp/nginx_client_body;
-    proxy_temp_path /tmp/nginx_proxy;
-    fastcgi_temp_path /tmp/nginx_fastcgi;
-    uwsgi_temp_path /tmp/nginx_uwsgi;
-    scgi_temp_path /tmp/nginx_scgi;
-
-    upstream app_server {{
-        server 127.0.0.1:{upstream_port};
-    }}
-
-    server {{
-        listen {self.NGINX_PORT};
-        server_name _;
-
-        # Handle /preview/{{hash}}/ and /preview/{{hash}} paths
-        location /preview/{preview_hash}/ {{
-            # Rewrite: remove /preview/{{hash}} prefix, keep the rest
-            rewrite ^/preview/{preview_hash}(/.*)?$ $1 break;
-            rewrite ^/preview/{preview_hash}$ / break;
-
-            proxy_pass http://app_server;
-            proxy_http_version 1.1;
-
-            # WebSocket support (for HMR)
-            proxy_set_header Upgrade $http_upgrade;
-            proxy_set_header Connection "upgrade";
-
-            # Standard proxy headers
-            proxy_set_header Host $host;
-            proxy_set_header X-Real-IP $remote_addr;
-            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto $scheme;
-
-            # Timeouts for dev servers
-            proxy_connect_timeout 60s;
-            proxy_send_timeout 60s;
-            proxy_read_timeout 60s;
-        }}
-
-        # Redirect /preview/{{hash}} to /preview/{{hash}}/
-        location = /preview/{preview_hash} {{
-            return 301 /preview/{preview_hash}/;
-        }}
-
-        # Health check endpoint
-        location /health {{
-            return 200 "OK";
-        }}
-    }}
-}}
-'''
-        # Write nginx config
-        workspace.execute_command(
-            f"cat > /tmp/nginx.conf << 'NGINX_EOF'\n{nginx_config}\nNGINX_EOF",
-            timeout=5,
-        )
-        await append_log("[Nginx] Generated nginx.conf")
-
-        # Create temp directories
-        workspace.execute_command(
-            "mkdir -p /tmp/nginx_client_body /tmp/nginx_proxy "
-            "/tmp/nginx_fastcgi /tmp/nginx_uwsgi /tmp/nginx_scgi",
-            timeout=5,
-        )
-
-        # Stop any existing nginx
-        workspace.execute_command("pkill nginx 2>/dev/null || true", timeout=5)
-
-        # Start nginx
-        result = workspace.execute_command(
-            "nginx -c /tmp/nginx.conf -g 'daemon off;' > /tmp/nginx_stdout.log 2>&1 &",
-            timeout=10,
-        )
-        await append_log("[Nginx] Started reverse proxy")
-
-        # Give nginx a moment to start
-        await asyncio.sleep(1)
-
-        # Verify nginx is running
-        verify = workspace.execute_command(
-            "pgrep nginx > /dev/null && echo 'running' || echo 'not running'",
-            timeout=5,
-        )
-        if "running" in verify.get("output", ""):
-            await append_log("[Nginx] Verified nginx is running")
-        else:
-            # Check error log
-            error_log = workspace.execute_command(
-                "cat /tmp/nginx_error.log 2>/dev/null | tail -10",
-                timeout=5,
-            )
-            await append_log(f"[Nginx] Error: {error_log.get('output', 'Unknown')[:500]}")
-            raise RuntimeError("Failed to start nginx")
 
     async def _wait_for_service_ready(
         self,
@@ -867,162 +708,6 @@ http {{
         except Exception as e:
             logger.error(f"[PreviewStartup] Failed to get container IPs: {e}")
             raise
-
-
-class ALBRouteManager:
-    """Manages ALB routing for preview services.
-
-    Creates and removes Target Groups and Listener Rules
-    to route preview traffic to containers.
-    """
-
-    def __init__(self):
-        """Initialize the ALB route manager."""
-        self._elbv2_client = None
-        self.preview_alb_listener_arn = os.getenv("PREVIEW_ALB_LISTENER_ARN", "")
-        self.vpc_id = os.getenv("VPC_ID", "")
-
-    @property
-    def elbv2_client(self) -> Any:
-        """Lazy-initialized ELBv2 client."""
-        if self._elbv2_client is None:
-            import boto3
-            self._elbv2_client = boto3.client("elbv2", region_name="ap-northeast-1")
-        return self._elbv2_client
-
-    async def register_preview(
-        self,
-        preview_hash: str,
-        container_ip: str,
-        port: int,
-    ) -> tuple[str, str]:
-        """Register a preview service with the ALB.
-
-        Creates a Target Group and Listener Rule for the preview.
-
-        Args:
-            preview_hash: Unique preview hash (used in URL path)
-            container_ip: Container's public IP address
-            port: Service port
-
-        Returns:
-            tuple: (target_group_arn, listener_rule_arn)
-        """
-        if not self.preview_alb_listener_arn or not self.vpc_id:
-            logger.warning("[ALBRoute] ALB config not set, skipping registration")
-            return "", ""
-
-        try:
-            # Create Target Group
-            tg_name = f"pv-{preview_hash}"[:32]  # ALB name limit is 32 chars
-            tg_response = self.elbv2_client.create_target_group(
-                Name=tg_name,
-                Protocol="HTTP",
-                Port=port,
-                VpcId=self.vpc_id,
-                TargetType="ip",
-                HealthCheckPath="/health",  # Nginx health endpoint
-                HealthCheckIntervalSeconds=30,
-                HealthCheckTimeoutSeconds=5,
-                HealthyThresholdCount=2,
-                UnhealthyThresholdCount=3,
-            )
-            target_group_arn = tg_response["TargetGroups"][0]["TargetGroupArn"]
-            logger.info(f"[ALBRoute] Created Target Group: {tg_name}")
-
-            # Register container IP
-            self.elbv2_client.register_targets(
-                TargetGroupArn=target_group_arn,
-                Targets=[{"Id": container_ip, "Port": port}],
-            )
-            logger.info(f"[ALBRoute] Registered target: {container_ip}:{port}")
-
-            # Create Listener Rule
-            priority = self._get_next_priority()
-            rule_response = self.elbv2_client.create_rule(
-                ListenerArn=self.preview_alb_listener_arn,
-                Conditions=[
-                    {
-                        "Field": "path-pattern",
-                        "Values": [f"/preview/{preview_hash}", f"/preview/{preview_hash}/*"],
-                    }
-                ],
-                Priority=priority,
-                Actions=[
-                    {
-                        "Type": "forward",
-                        "TargetGroupArn": target_group_arn,
-                    }
-                ],
-            )
-            listener_rule_arn = rule_response["Rules"][0]["RuleArn"]
-            logger.info(f"[ALBRoute] Created Listener Rule with priority {priority}")
-
-            return target_group_arn, listener_rule_arn
-
-        except Exception as e:
-            logger.error(f"[ALBRoute] Failed to register preview: {e}")
-            return "", ""
-
-    async def unregister_preview(self, session) -> bool:
-        """Remove ALB routing for a preview session.
-
-        Args:
-            session: PreviewSession model instance
-
-        Returns:
-            bool: True if cleanup succeeded
-        """
-        try:
-            # Delete Listener Rule
-            if session.listener_rule_arn:
-                try:
-                    self.elbv2_client.delete_rule(RuleArn=session.listener_rule_arn)
-                    logger.info(f"[ALBRoute] Deleted Listener Rule: {session.listener_rule_arn}")
-                except Exception as e:
-                    logger.warning(f"[ALBRoute] Failed to delete rule: {e}")
-
-            # Delete Target Group
-            if session.target_group_arn:
-                try:
-                    self.elbv2_client.delete_target_group(TargetGroupArn=session.target_group_arn)
-                    logger.info(f"[ALBRoute] Deleted Target Group: {session.target_group_arn}")
-                except Exception as e:
-                    logger.warning(f"[ALBRoute] Failed to delete target group: {e}")
-
-            return True
-
-        except Exception as e:
-            logger.error(f"[ALBRoute] Failed to unregister preview: {e}")
-            return False
-
-    def _get_next_priority(self) -> int:
-        """Get the next available listener rule priority.
-
-        Returns:
-            int: Available priority number
-        """
-        try:
-            rules = self.elbv2_client.describe_rules(
-                ListenerArn=self.preview_alb_listener_arn,
-            )
-
-            used_priorities = {
-                int(rule["Priority"])
-                for rule in rules.get("Rules", [])
-                if rule["Priority"] != "default"
-            }
-
-            # Find next available priority starting from 100
-            priority = 100
-            while priority in used_priorities:
-                priority += 1
-
-            return priority
-
-        except Exception as e:
-            logger.warning(f"[ALBRoute] Could not get priorities: {e}")
-            return 100  # Default
 
 
 async def stop_ecs_container(task_arn: str, reason: str = "Preview session ended") -> bool:
