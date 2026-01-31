@@ -130,17 +130,31 @@ class ProjectMemory:
                 pass  # Start fresh if corrupted
 
     def _save(self) -> None:
-        """Persist memory to disk."""
+        """Persist memory to disk.
+
+        Note: This may fail if workspace_dir points to a remote path (e.g., ECS container).
+        In such cases, the error is logged but doesn't break execution.
+        """
         path = self._get_memory_path()
         if path:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            data = {
-                "project_id": self.project_id,
-                "decisions": {k: v.to_dict() for k, v in self._decisions.items()},
-                "file_registry": self._file_registry,
-            }
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                data = {
+                    "project_id": self.project_id,
+                    "decisions": {k: v.to_dict() for k, v in self._decisions.items()},
+                    "file_registry": self._file_registry,
+                }
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+            except PermissionError:
+                # workspace_dir may point to ECS container path, skip local save
+                pass
+            except OSError as e:
+                # Log but don't fail - memory will be kept in-memory only
+                import logging
+                logging.getLogger(__name__).warning(
+                    f"[ProjectMemory] Failed to save to {path}: {e}"
+                )
 
     def record_decision(
         self,
