@@ -1310,16 +1310,21 @@ class AAChatService:
                     logger.info(f"[stream] No new requirements extracted, preserving {len(existing_requirements)} existing requirements")
                     final_requirements = existing_requirements
 
-                # 如果有需求但没有 assessment，创建一个基于现有需求的 assessment（而不是 empty）
+                # 关键修复：检查是否需要覆盖 assessment
+                # 如果 parsed.requirements 为空（说明 LLM 没有正确返回 tool_use），
+                # 但我们有 existing_requirements，则应该创建保守的 assessment 而不是使用默认问卷
                 fallback_assessment = None
-                if parsed.completeness_assessment:
-                    fallback_assessment = parsed.completeness_assessment.to_dict()
-                elif final_requirements:
-                    # 有需求但没有 assessment，创建一个"待评估"状态，而不是 empty() 的默认问卷
-                    logger.info("[stream] Creating preserving assessment for existing requirements")
+                use_preserving_assessment = (
+                    not parsed.requirements and  # LLM 没有返回新需求
+                    final_requirements  # 但我们有保留的需求
+                )
+
+                if use_preserving_assessment:
+                    # 创建保守的 assessment，避免显示默认问卷导致循环
+                    logger.info("[stream] Creating preserving assessment (LLM failed but has existing requirements)")
                     fallback_assessment = {
-                        'overall_score': 60,  # 假设已有需求的基础分
-                        'ready_to_proceed': True,  # 允许继续，避免循环
+                        'overall_score': 60,
+                        'ready_to_proceed': True,  # 允许继续
                         'dimensions': {
                             'goal_clarity': {'score': 60, 'status': 'needs_clarification', 'note': '已有需求，待确认'},
                             'scope_definition': {'score': 60, 'status': 'needs_clarification', 'note': '已有需求，待确认'},
@@ -1330,6 +1335,8 @@ class AAChatService:
                         'missing_info': [],
                         'clarification_questions': [],  # 不生成新问卷，避免循环
                     }
+                elif parsed.completeness_assessment:
+                    fallback_assessment = parsed.completeness_assessment.to_dict()
 
                 yield {
                     'type': 'done',
