@@ -24,6 +24,12 @@ from asgiref.sync import sync_to_async
 
 logger = logging.getLogger(__name__)
 
+# Available ports for preview services
+# 8080: Caddy reverse proxy entry point (fixed)
+# 8081-8085: Reserved service ports for application use
+CADDY_PORT = 8080
+AVAILABLE_SERVICE_PORTS = [8081, 8082, 8083, 8084, 8085]
+
 
 @dataclass
 class PreviewConfig:
@@ -239,14 +245,17 @@ class PreviewDecisionService:
 注意：
 - static 类型不需要预览服务
 - **重要**：start_command 必须确保服务绑定到 0.0.0.0（允许外部访问），而不是 localhost
-  - Vite 项目：使用 `npm run dev -- --host` 或 `npx vite --host`
-  - Next.js 项目：使用 `npm run dev -- -H 0.0.0.0`
-  - Python Flask：使用 `flask run --host=0.0.0.0`
-  - Python Django：使用 `python manage.py runserver 0.0.0.0:8000`
-  - 其他框架请查找对应的 host 绑定参数
+  - Vite 项目：使用 `npm run dev -- --host --port 8081` 或 `npx vite --host --port 8081`
+  - Next.js 项目：使用 `npm run dev -- -H 0.0.0.0 -p 8081`
+  - Python Flask：使用 `flask run --host=0.0.0.0 --port=8081`
+  - Python Django：使用 `python manage.py runserver 0.0.0.0:8081`
+  - 其他框架请查找对应的 host 和 port 绑定参数
 - 对于 Node.js 项目，通常用 `npm install` 安装依赖
 - 对于 Python 项目，通常用 `pip install -r requirements.txt` 安装依赖
-- port 默认 3000（前端）或 8000（后端）
+- **可用端口**：8081, 8082, 8083, 8084, 8085（由 Caddy 反向代理到 8080 对外）
+  - 前端服务优先使用 8081
+  - 后端 API 优先使用 8082
+  - 其他服务依次使用 8083-8085
 - healthcheck_path 默认 "/"
 """
 
@@ -369,18 +378,208 @@ class PreviewDecisionService:
 class PreviewStartupService:
     """Service to start preview services in ECS containers.
 
-    Uses the existing ECS container from execution (not creating new ones).
-    Starts the preview service using execute_command.
+    Uses ClaudeCode in container to execute preview startup tasks asynchronously.
+    This avoids blocking Django workers during long-running operations like
+    npm install, build, etc.
 
-    Architecture (Simplified - Direct Public IP):
-        User -> http://{ECS_PUBLIC_IP}:{PORT}/
+    Architecture:
+        1. Submit preview task to Redis queue
+        2. Task Agent in container executes via ClaudeCode
+        3. ClaudeCode starts services and Caddy reverse proxy
+        4. Callback notifies completion with preview URL
 
-    No ALB, no Nginx reverse proxy. Direct access to the service.
+    Port mapping:
+        - 8080: Caddy reverse proxy (external entry point)
+        - 8081-8085: Reserved service ports
     """
 
     def __init__(self):
         """Initialize the preview startup service."""
         pass
+
+    def _build_preview_prompt(self, config: PreviewConfig) -> str:
+        """Build the prompt for ClaudeCode to start preview services.
+
+        Args:
+            config: Preview configuration from AI analysis
+
+        Returns:
+            str: Prompt for ClaudeCode execution
+        """
+        ports_str = ", ".join(str(p) for p in AVAILABLE_SERVICE_PORTS)
+
+        prompt = f"""你需要启动预览服务。请按以下步骤操作：
+
+## 环境信息
+- 工作目录: /workspace/delivery
+- Caddy 对外端口: {CADDY_PORT}
+- 可用服务端口: {ports_str}
+- 服务必须绑定到 0.0.0.0（允许外部访问）
+
+## 步骤
+
+### 1. 安装依赖
+"""
+        if config.install_command:
+            prompt += f"""执行: `{config.install_command}`
+在 /workspace/delivery 目录下运行。
+"""
+        else:
+            prompt += "（无需安装依赖）\n"
+
+        prompt += "\n### 2. 构建项目\n"
+        if config.build_command:
+            prompt += f"""执行: `{config.build_command}`
+在 /workspace/delivery 目录下运行。
+"""
+        else:
+            prompt += "（无需构建）\n"
+
+        prompt += f"""
+### 3. 启动应用服务
+执行: `{config.start_command}`
+- 在 /workspace/delivery 目录下运行
+- 使用后台方式启动（nohup 或 &）
+- 确保绑定到 0.0.0.0
+- 预期端口: {config.port}（如果被占用，使用 {ports_str} 中的可用端口）
+
+### 4. 检测服务端口
+使用 `ss -tlnp` 或 `netstat -tlnp` 检测服务实际监听的端口。
+
+### 5. 配置 Caddy 反向代理
+创建 /tmp/Caddyfile:
+```
+:8080 {{
+    handle /health {{
+        respond "OK" 200
+    }}
+    handle {{
+        reverse_proxy localhost:{{实际端口}}
+    }}
+}}
+```
+
+### 6. 启动 Caddy
+```bash
+# 停止原有健康检查服务
+pkill -f 'python3 -c.*HealthHandler' || true
+
+# 停止旧 Caddy
+pkill caddy || true
+
+# 启动 Caddy
+caddy start --config /tmp/Caddyfile --adapter caddyfile
+```
+
+### 7. 验证服务
+使用 `curl -s http://localhost:8080/` 验证服务可访问。
+
+## 输出要求
+完成后，输出以下 JSON 格式的结果（用 ```json 包裹）：
+```json
+{{
+    "success": true,
+    "service_port": 实际服务端口号,
+    "caddy_port": 8080,
+    "message": "预览服务启动成功"
+}}
+```
+
+如果失败：
+```json
+{{
+    "success": false,
+    "error": "错误描述"
+}}
+```
+"""
+        return prompt
+
+    async def start_preview_async(
+        self,
+        session,  # PreviewSession model
+        ecs_context: dict,
+        config: PreviewConfig,
+        project_id: str,
+    ) -> dict[str, Any]:
+        """Start preview service asynchronously via ClaudeCode.
+
+        Submits task to Redis queue and returns immediately.
+        The actual execution happens in the container's Task Agent.
+
+        Args:
+            session: PreviewSession model instance
+            ecs_context: ECS container context with task_arn
+            config: Preview configuration from AI analysis
+            project_id: Project ID for queue routing
+
+        Returns:
+            dict: Task submission result with task_id
+        """
+        import uuid
+        import redis
+        from django.conf import settings
+
+        task_id = str(uuid.uuid4())
+        session_id = str(session.id)
+
+        # Build prompt for ClaudeCode
+        prompt = self._build_preview_prompt(config)
+
+        # Build callback URL
+        backend_url = getattr(settings, 'BACKEND_URL', 'https://mainapi.yisuitec.com')
+        callback_url = f"{backend_url}/api/v1/execution/preview/callback/"
+
+        # Build task request
+        task_request = {
+            'task_id': task_id,
+            'checkpoint_id': session_id,  # Use session_id as checkpoint_id
+            'execution_round_id': session_id,  # Reuse for routing
+            'tool_call': {
+                'id': f"preview-{task_id}",
+                'name': 'preview_startup',
+                'input': {'prompt': prompt},
+            },
+            'callback_url': callback_url,
+            'timeout': 600,  # 10 minutes for preview startup
+            'is_preview': True,  # Flag for preview task
+            'session_id': session_id,
+        }
+
+        # Submit to Redis queue
+        try:
+            redis_url = getattr(settings, 'CELERY_BROKER_URL', 'redis://localhost:6379/0')
+            redis_client = redis.from_url(redis_url)
+
+            # Get task_arn suffix for queue routing
+            task_arn = ecs_context.get('task_arn', '')
+            task_arn_suffix = task_arn.split('/')[-1] if task_arn else ''
+            queue_name = (
+                f"claudecode:tasks:{project_id}:{task_arn_suffix}"
+                if task_arn_suffix
+                else f"claudecode:tasks:{project_id}"
+            )
+
+            redis_client.lpush(queue_name, json.dumps(task_request))
+            logger.info(
+                f"[PreviewStartup] Task {task_id} submitted to queue {queue_name}"
+            )
+
+            # Update session status
+            await sync_to_async(session.append_log)(
+                f"[Preview] Task submitted, waiting for ClaudeCode execution..."
+            )
+
+            return {
+                'status': 'submitted',
+                'task_id': task_id,
+                'queue': queue_name,
+                'mode': 'async',
+            }
+
+        except Exception as e:
+            logger.error(f"[PreviewStartup] Failed to submit task: {e}")
+            raise
 
     async def start_preview(
         self,
@@ -390,12 +589,8 @@ class PreviewStartupService:
     ) -> dict[str, Any]:
         """Start preview service in the existing ECS container.
 
-        Simplified flow (no ALB, no Nginx):
-        1. Install dependencies (if needed)
-        2. Build project (if needed)
-        3. Start the service directly
-        4. Detect the actual listening port
-        5. Return public IP and port for direct access
+        This is a wrapper that calls start_preview_async and waits for result.
+        For truly async operation, use start_preview_async directly.
 
         Args:
             session: PreviewSession model instance
@@ -405,248 +600,37 @@ class PreviewStartupService:
         Returns:
             dict: Result with public_ip and port
         """
+        # Extract project_id from ecs_context or session
+        project_id = ecs_context.get('project_id', str(session.id))
+
+        # Submit async task
+        result = await self.start_preview_async(session, ecs_context, config, project_id)
+
+        if result.get('status') != 'submitted':
+            raise RuntimeError(f"Failed to submit preview task: {result}")
+
+        # For backward compatibility, get container IPs immediately
+        # The actual preview URL will be updated via callback
         try:
-            from agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
-
-            workspace = AWSRuntimeWorkspace(
-                execution_id=ecs_context.get("execution_id", "preview"),
-                tenant_id=ecs_context.get("tenant_id", "default"),
-            )
-
-            if not await workspace.attach(ecs_context["task_arn"]):
-                raise RuntimeError(f"Could not attach to container: {ecs_context['task_arn']}")
-
-            # Helper to append log asynchronously (ORM calls must use sync_to_async)
-            async def append_log(msg: str):
-                await sync_to_async(session.append_log)(msg)
-
-            # Step 1: Install dependencies if needed
-            if config.install_command:
-                await append_log(f"[Install] Running: {config.install_command}")
-                result = workspace.execute_command(
-                    config.install_command,
-                    working_dir="/workspace/delivery",
-                    timeout=300,
-                )
-                await append_log(f"[Install] Output: {result.get('output', '')[:2000]}")
-
-                if not result.get("success"):
-                    await append_log(f"[Install] Warning: {result.get('error', 'Unknown error')}")
-
-            # Step 2: Build if needed
-            if config.build_command:
-                await append_log(f"[Build] Running: {config.build_command}")
-                result = workspace.execute_command(
-                    config.build_command,
-                    working_dir="/workspace/delivery",
-                    timeout=300,
-                )
-                await append_log(f"[Build] Output: {result.get('output', '')[:2000]}")
-
-                if not result.get("success"):
-                    await append_log(f"[Build] Warning: {result.get('error', 'Unknown error')}")
-
-            # Step 3: Determine content/project directory
-            content_dir = await self._find_content_directory(workspace, append_log)
-
-            # Step 4: Start the preview service
-            await append_log(f"[Start] Starting service: {config.start_command}")
-            await append_log(f"[Start] Working directory: {content_dir}")
-
-            # Create startup script that runs in project directory
-            # Use setsid for proper background execution
-            # Bind to 0.0.0.0 to allow external access
-            startup_script = f'''#!/bin/bash
-cd {content_dir}
-export HOME=/tmp
-export HOST=0.0.0.0
-{config.start_command} > /tmp/preview_app.log 2>&1
-'''
-            workspace.execute_command(
-                f"cat > /tmp/start_app.sh << 'SCRIPT_EOF'\n{startup_script}\nSCRIPT_EOF",
-                timeout=5,
-            )
-            workspace.execute_command("chmod +x /tmp/start_app.sh", timeout=5)
-
-            # Launch in background
-            workspace.execute_command(
-                "setsid /tmp/start_app.sh > /dev/null 2>&1 < /dev/null &",
-                timeout=10,
-            )
-            await append_log("[Start] Launched application service in background")
-
-            # Step 5: Detect actual listening port
-            expected_port = config.port
-            actual_port = await self._detect_listening_port(
-                workspace, expected_port, append_log
-            )
-            await append_log(f"[Port] Detected service on port {actual_port}")
-
-            # Step 6: Wait for the service to be ready
-            await append_log(f"[Health] Waiting for service on port {actual_port}...")
-            service_ready = await self._wait_for_service_ready(
-                workspace,
-                actual_port,
-                config.healthcheck_path,
-            )
-            if not service_ready:
-                await append_log("[Health] Warning: Service may not be fully ready")
-            else:
-                await append_log("[Health] Service is ready")
-
-            # Step 7: Get container IPs
             ips = await self._get_container_ips(ecs_context["task_arn"])
-            public_ip = ips.get("public_ip")
-
-            if not public_ip:
-                await append_log("[Warning] No public IP found, using private IP")
-                public_ip = ips["private_ip"]
-
-            await append_log(f"[Done] Preview available at http://{public_ip}:{actual_port}/")
+            public_ip = ips.get("public_ip") or ips["private_ip"]
 
             return {
+                "status": "starting",
+                "task_id": result.get("task_id"),
                 "public_ip": public_ip,
                 "private_ip": ips["private_ip"],
-                "port": actual_port,
+                "port": CADDY_PORT,
+                "message": "Preview starting, please wait...",
             }
-
         except Exception as e:
-            logger.error(f"[PreviewStartup] Failed to start preview: {e}")
-            raise
-
-    async def _find_content_directory(self, workspace, append_log) -> str:
-        """Find the directory containing project content.
-
-        Checks for common project indicators (package.json, index.html, etc.)
-
-        Args:
-            workspace: AWSRuntimeWorkspace instance
-            append_log: Async log function
-
-        Returns:
-            str: Path to content directory
-        """
-        # Check /workspace/delivery first (default output directory)
-        check_delivery = workspace.execute_command(
-            "ls /workspace/delivery/package.json /workspace/delivery/index.html "
-            "/workspace/delivery/requirements.txt /workspace/delivery/main.py "
-            "/workspace/delivery/app.py 2>/dev/null | head -1",
-            timeout=5,
-        )
-        if check_delivery.get("output", "").strip():
-            await append_log("[Setup] Project found in /workspace/delivery")
-            return "/workspace/delivery"
-
-        # Check /workspace root
-        check_root = workspace.execute_command(
-            "ls /workspace/package.json /workspace/index.html "
-            "/workspace/requirements.txt /workspace/main.py "
-            "/workspace/app.py 2>/dev/null | head -1",
-            timeout=5,
-        )
-        if check_root.get("output", "").strip():
-            await append_log("[Setup] Project found in /workspace")
-            return "/workspace"
-
-        # Default to /workspace/delivery
-        await append_log("[Setup] No project files found, defaulting to /workspace/delivery")
-        return "/workspace/delivery"
-
-    async def _detect_listening_port(
-        self, workspace, expected_port: int, append_log, max_wait: int = 30
-    ) -> int:
-        """Detect the actual port the service is listening on.
-
-        Some dev servers (e.g., Vite) may use a different port if expected is busy.
-
-        Args:
-            workspace: AWSRuntimeWorkspace instance
-            expected_port: The port we expect the service to use
-            append_log: Async log function
-            max_wait: Maximum seconds to wait for port detection
-
-        Returns:
-            int: Detected port number
-        """
-        # Common dev server ports to check
-        ports_to_check = [expected_port]
-        common_ports = [3000, 5173, 5174, 8000, 8080, 4000, 4200, 3001]
-        for p in common_ports:
-            if p not in ports_to_check:
-                ports_to_check.append(p)
-
-        for _ in range(max_wait // 2):
-            # Check which ports have listeners
-            result = workspace.execute_command(
-                "ss -tlnp 2>/dev/null | grep LISTEN | awk '{print $4}' | grep -oE '[0-9]+$' | sort -u",
-                timeout=5,
-            )
-            if result.get("success") and result.get("output"):
-                listening_ports = set()
-                for line in result["output"].strip().split("\n"):
-                    try:
-                        listening_ports.add(int(line.strip()))
-                    except ValueError:
-                        continue
-
-                # Check expected port first
-                if expected_port in listening_ports:
-                    return expected_port
-
-                # Check other common ports
-                for port in ports_to_check:
-                    if port in listening_ports:
-                        await append_log(
-                            f"[Port] Service not on {expected_port}, found on {port}"
-                        )
-                        return port
-
-            await asyncio.sleep(2)
-
-        # Fallback to expected port
-        await append_log(f"[Port] Could not detect port, using expected: {expected_port}")
-        return expected_port
-
-    async def _wait_for_service_ready(
-        self,
-        workspace,
-        port: int,
-        healthcheck_path: str,
-        max_retries: int = 30,
-        retry_interval: float = 2.0,
-    ) -> bool:
-        """Wait for the preview service to be ready.
-
-        Args:
-            workspace: AWSRuntimeWorkspace instance
-            port: Service port
-            healthcheck_path: Path to check
-            max_retries: Maximum retry attempts
-            retry_interval: Seconds between retries
-
-        Returns:
-            bool: True if service is ready
-        """
-        for i in range(max_retries):
-            try:
-                result = workspace.execute_command(
-                    f"curl -s -o /dev/null -w '%{{http_code}}' http://localhost:{port}{healthcheck_path}",
-                    timeout=5,
-                )
-
-                if result.get("success"):
-                    status_code = result.get("output", "").strip()
-                    if status_code.startswith("2") or status_code.startswith("3"):
-                        logger.info(f"[PreviewStartup] Service ready on port {port}")
-                        return True
-
-            except Exception as e:
-                logger.debug(f"[PreviewStartup] Health check failed: {e}")
-
-            await asyncio.sleep(retry_interval)
-
-        logger.warning(f"[PreviewStartup] Service not ready after {max_retries} retries")
-        return False
+            logger.warning(f"[PreviewStartup] Could not get container IPs: {e}")
+            return {
+                "status": "starting",
+                "task_id": result.get("task_id"),
+                "port": CADDY_PORT,
+                "message": "Preview starting, please wait...",
+            }
 
     async def _get_container_ips(self, task_arn: str) -> dict[str, str]:
         """Get both public and private IPs of an ECS task.

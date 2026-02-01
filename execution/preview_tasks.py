@@ -119,7 +119,11 @@ def start_preview_in_container(
     config: dict,
     preview_type: str,
 ) -> dict:
-    """Start preview service in the existing ECS container.
+    """Start preview service in the existing ECS container via ClaudeCode.
+
+    This task submits a preview startup task to the Redis queue and returns
+    immediately. The actual startup is handled by ClaudeCode in the container,
+    and completion is notified via callback.
 
     Args:
         execution_round_id: UUID of the execution round
@@ -127,9 +131,8 @@ def start_preview_in_container(
         preview_type: Type of preview (frontend, backend, fullstack)
 
     Returns:
-        dict: Result with status and preview_url
+        dict: Result with status (submitted) and task_id
     """
-    from django.utils import timezone
     from execution.models import ExecutionRound, PreviewSession
     from execution.preview_service import PreviewStartupService, PreviewConfig
 
@@ -172,6 +175,18 @@ def start_preview_in_container(
             )
             logger.info(f"[StartPreview] Created session: {session.preview_hash}")
 
+        # Pre-fill container IP for immediate preview URL generation
+        ecs_context = execution_round.ecs_context or {}
+        if ecs_context.get("task_arn"):
+            try:
+                startup_service = PreviewStartupService()
+                ips = _run_async(startup_service._get_container_ips(ecs_context["task_arn"]))
+                session.container_ip = ips.get("public_ip") or ips.get("private_ip")
+                session.save(update_fields=["container_ip"])
+                logger.info(f"[StartPreview] Pre-filled container IP: {session.container_ip}")
+            except Exception as e:
+                logger.warning(f"[StartPreview] Could not pre-fill container IP: {e}")
+
         # Build PreviewConfig
         preview_config = PreviewConfig(
             install_command=config.get("install_command"),
@@ -181,29 +196,28 @@ def start_preview_in_container(
             healthcheck_path=config.get("healthcheck_path", "/"),
         )
 
-        # Start preview service
+        # Submit async preview task (returns immediately, does not block)
         startup_service = PreviewStartupService()
         result = _run_async(
-            startup_service.start_preview(
+            startup_service.start_preview_async(
                 session=session,
-                ecs_context=execution_round.ecs_context,
+                ecs_context=ecs_context,
                 config=preview_config,
+                project_id=str(execution_round.project_id),
             )
         )
 
-        # Update session with direct public IP access (no ALB)
-        session.status = "running"
-        session.container_ip = result["public_ip"]
-        session.exposed_port = result["port"]
-        session.started_at = timezone.now()
-        session.save()
+        logger.info(
+            f"[StartPreview] Task submitted: {result.get('task_id')}, "
+            f"queue: {result.get('queue')}"
+        )
 
-        logger.info(f"[StartPreview] Preview running at {session.preview_url}")
-
+        # Worker released immediately, actual startup happens in container
         return {
-            "status": "running",
-            "preview_url": session.preview_url,
+            "status": "submitted",
+            "task_id": result.get("task_id"),
             "preview_hash": session.preview_hash,
+            "message": "Preview startup task submitted to container",
         }
 
     except ExecutionRound.DoesNotExist:

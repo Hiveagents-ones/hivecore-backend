@@ -304,3 +304,153 @@ class PreviewListView(TenantQuerySetMixin, APIView):
             "count": len(results),
             "results": results,
         })
+
+
+class PreviewCallbackView(APIView):
+    """Handle callback from ClaudeCode preview startup task.
+
+    POST /api/v1/preview/callback/
+
+    This is an internal API called by the Task Agent in ECS container
+    after ClaudeCode completes the preview startup task.
+    """
+
+    # Internal callback, no user authentication required
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        """Process preview startup completion callback.
+
+        Expected payload:
+        {
+            "task_id": "uuid",
+            "session_id": "uuid",
+            "success": true/false,
+            "result": {...},  # ClaudeCode output
+            "error": "error message if failed",
+            "duration_ms": 12345
+        }
+        """
+        import json
+        import re
+
+        data = request.data
+        task_id = data.get('task_id')
+        session_id = data.get('session_id') or data.get('checkpoint_id')
+        success = data.get('success', False)
+        result = data.get('result')
+        error = data.get('error')
+        duration_ms = data.get('duration_ms', 0)
+
+        logger.info(
+            f"[PreviewCallback] Received: task_id={task_id}, "
+            f"session_id={session_id}, success={success}"
+        )
+
+        if not session_id:
+            return Response(
+                {'error': 'Missing session_id'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            session = PreviewSession.objects.get(id=session_id)
+        except PreviewSession.DoesNotExist:
+            logger.error(f"[PreviewCallback] Session not found: {session_id}")
+            return Response(
+                {'error': 'Session not found'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        if success:
+            # Parse ClaudeCode output to extract preview info
+            preview_result = self._parse_preview_result(result)
+
+            if preview_result.get('success'):
+                # Update session with preview URL
+                session.status = 'running'
+                session.started_at = timezone.now()
+                session.exposed_port = preview_result.get('caddy_port', 8080)
+                session.append_log(
+                    f"[Preview] Started successfully on port {session.exposed_port}"
+                )
+
+                # Build preview URL if we have container IP
+                if session.container_ip:
+                    session.preview_url = f"http://{session.container_ip}:{session.exposed_port}/"
+
+                session.save()
+                logger.info(
+                    f"[PreviewCallback] Preview started: {session.preview_url}"
+                )
+            else:
+                # ClaudeCode reported failure
+                session.status = 'error'
+                session.status_message = preview_result.get('error', 'Unknown error')
+                session.append_log(f"[Preview] Failed: {session.status_message}")
+                session.save()
+                logger.error(
+                    f"[PreviewCallback] Preview failed: {session.status_message}"
+                )
+        else:
+            # Task execution failed
+            session.status = 'error'
+            session.status_message = error or 'Task execution failed'
+            session.append_log(f"[Preview] Error: {session.status_message}")
+            session.save()
+            logger.error(f"[PreviewCallback] Task failed: {error}")
+
+        return Response({'status': 'ok'})
+
+    def _parse_preview_result(self, result) -> dict:
+        """Parse ClaudeCode output to extract preview result JSON.
+
+        Args:
+            result: ClaudeCode output (could be dict or string)
+
+        Returns:
+            dict: Parsed preview result
+        """
+        import json
+        import re
+
+        if not result:
+            return {'success': False, 'error': 'No result'}
+
+        # If result is already a dict with 'result' key, extract it
+        if isinstance(result, dict):
+            inner = result.get('result', result)
+            if isinstance(inner, str):
+                result_text = inner
+            elif isinstance(inner, dict):
+                # Check if it already has the expected structure
+                if 'success' in inner:
+                    return inner
+                result_text = str(inner)
+            else:
+                result_text = str(result)
+        else:
+            result_text = str(result)
+
+        # Try to find JSON block in the output
+        json_match = re.search(r'```json\s*(\{[\s\S]*?\})\s*```', result_text)
+        if json_match:
+            try:
+                return json.loads(json_match.group(1))
+            except json.JSONDecodeError:
+                pass
+
+        # Try to find raw JSON
+        json_match = re.search(r'\{[^{}]*"success"\s*:\s*(true|false)[^{}]*\}', result_text)
+        if json_match:
+            try:
+                return json.loads(json_match.group(0))
+            except json.JSONDecodeError:
+                pass
+
+        # Fallback: check if output indicates success
+        if 'success' in result_text.lower() and 'error' not in result_text.lower():
+            return {'success': True, 'caddy_port': 8080}
+
+        return {'success': False, 'error': 'Could not parse result'}
