@@ -113,7 +113,7 @@ TEAM_PLANNING_TOOL = {
                     "properties": {
                         "role": {
                             "type": "string",
-                            "description": "角色名称（如：前端开发、后端开发、UI设计师）",
+                            "description": "角色名称，可以是任意角色（如：前端开发、后端开发、活动策划师、旅行顾问、内容创作者）",
                         },
                         "name": {
                             "type": "string",
@@ -189,17 +189,31 @@ TEAM_PLANNING_PROMPT = """你是一个专业的项目团队规划专家。请分
 - 角色数量应该合理（通常3-8个），不要为每个需求创建一个角色
 - 相关的需求应该分配给同一个角色
 - 考虑角色之间的协作关系
-- search_query 应该包含角色的技术栈和具体职责，用于搜索相关技术文档
+- search_query 应该包含角色的专业领域和具体职责，用于搜索相关知识和文档
 - assigned_requirements 必须使用需求的序号（整数），如 [1, 2] 表示负责第1和第2条需求
+- **你可以创建任意类型的角色**，不局限于软件开发（如活动策划师、旅行顾问、内容创作者等）
 
 ## MCP 搜索关键词说明
 mcp_search_queries 用于搜索 MCP (Model Context Protocol) 服务器，帮助 Agent 获得特定工具能力。
 请根据需求中提到的**具体工具、数据库、服务、平台**生成关键词：
-- 如果需求涉及数据库操作 → ["postgresql", "mysql", "mongodb"] 等
-- 如果需求涉及浏览器自动化 → ["playwright", "puppeteer"]
-- 如果需求涉及第三方平台 → 使用平台名称如 ["notion", "slack", "github", "figma"]
-- 如果需求涉及云服务 → ["aws", "gcp", "azure"] 等
-- 关键词应该是具体的工具/服务名称，而不是泛泛的 "database" 或 "frontend"
+
+### 技术类示例
+- 数据库操作 → ["postgresql", "mysql", "mongodb"]
+- 浏览器自动化 → ["playwright", "puppeteer"]
+- 代码托管 → ["github", "gitlab"]
+- 云服务 → ["aws", "gcp", "azure"]
+- 设计工具 → ["figma", "sketch"]
+
+### 非技术类示例（活动、旅行、日程等）
+- 日程管理 → ["google-calendar", "outlook", "calendly"]
+- 地图/导航 → ["google-maps", "mapbox", "baidu-maps"]
+- 天气查询 → ["weather", "openweathermap"]
+- 活动管理 → ["eventbrite", "meetup"]
+- 协作办公 → ["notion", "slack", "trello", "asana"]
+- 旅行相关 → ["tripadvisor", "booking", "flight"]
+- 邮件/通讯 → ["gmail", "sendgrid", "twilio"]
+
+关键词应该是具体的工具/服务名称，而不是泛泛的 "database" 或 "frontend"
 
 请调用 save_team_plan 工具保存你的团队规划结果。"""
 

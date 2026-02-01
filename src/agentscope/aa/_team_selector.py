@@ -256,7 +256,7 @@ class TeamTemplate:
 
 
 # Prompt template for LLM team analysis (with tool support)
-TEAM_ANALYSIS_PROMPT_WITH_TOOLS = """You are an expert software project manager. Analyze the following requirement and decide how to staff it.
+TEAM_ANALYSIS_PROMPT_WITH_TOOLS = """You are an expert project manager. Analyze the following requirement and decide how to staff it.
 
 ## Requirement
 ID: {requirement_id}
@@ -269,7 +269,10 @@ Type/Category: {task_type}
 2. **Then**, decide the team composition based on your findings
 3. If no suitable agent exists for a required role, specify a new agent to be created
 
-## Available Roles
+## Role Definition Guidelines
+你可以定义**任意角色**来完成用户的需求，不局限于软件开发。以下是一些常见角色示例：
+
+### 技术类角色（示例）
 - product_manager: 需求分析、验收把控
 - architect: 系统设计、技术方案
 - frontend_dev: 前端开发
@@ -279,9 +282,18 @@ Type/Category: {task_type}
 - ux_designer: 用户体验设计
 - ui_designer: 视觉设计
 - qa: 测试质量保证
-- code_reviewer: 代码审查
 - devops: 部署运维
-- tech_writer: 技术文档
+
+### 非技术类角色（示例）
+- event_planner: 活动策划、场地协调
+- travel_consultant: 行程规划、交通住宿
+- content_writer: 文案撰写、内容创作
+- marketing_specialist: 市场推广、品牌运营
+- researcher: 信息调研、数据收集
+- coordinator: 项目协调、资源调度
+- analyst: 数据分析、报告撰写
+
+**重要：你可以根据具体需求创建上述列表之外的任何角色。**
 
 ## Decision Guidelines
 1. Simple tasks (CRUD, simple fixes) → Single agent is enough
@@ -317,7 +329,7 @@ When ready to respond, output JSON in this format:
 ```"""
 
 # Fallback prompt without tools (for when tool calling is not supported)
-TEAM_ANALYSIS_PROMPT = """You are an expert software project manager. Analyze the following requirement and decide how to staff it.
+TEAM_ANALYSIS_PROMPT = """You are an expert project manager. Analyze the following requirement and decide how to staff it.
 
 ## Requirement
 ID: {requirement_id}
@@ -328,7 +340,10 @@ Type/Category: {task_type}
 ## Available Agents
 {agent_list}
 
-## Available Roles
+## Role Definition Guidelines
+你可以定义**任意角色**来完成用户的需求，不局限于软件开发。以下是一些常见角色示例：
+
+### 技术类角色（示例）
 - product_manager: 需求分析、验收把控
 - architect: 系统设计、技术方案
 - frontend_dev: 前端开发
@@ -338,14 +353,23 @@ Type/Category: {task_type}
 - ux_designer: 用户体验设计
 - ui_designer: 视觉设计
 - qa: 测试质量保证
-- code_reviewer: 代码审查
 - devops: 部署运维
-- tech_writer: 技术文档
+
+### 非技术类角色（示例）
+- event_planner: 活动策划、场地协调
+- travel_consultant: 行程规划、交通住宿
+- content_writer: 文案撰写、内容创作
+- marketing_specialist: 市场推广、品牌运营
+- researcher: 信息调研、数据收集
+- coordinator: 项目协调、资源调度
+- analyst: 数据分析、报告撰写
+
+**重要：你可以根据具体需求创建上述列表之外的任何角色。**
 
 ## Decision Guidelines
-1. Simple tasks (CRUD, simple fixes, single feature) → Single agent is enough
-2. Medium tasks (feature with multiple components) → Consider 2 agents
-3. Complex tasks (system design, cross-cutting concerns) → May need 3+ agents
+1. Simple tasks → Single agent is enough
+2. Medium tasks (multiple components) → Consider 2 agents
+3. Complex tasks (cross-cutting concerns) → May need 3+ agents
 4. Don't over-staff: only add roles that provide real value
 5. Product manager is NOT always needed - only for requirements that need clarification or acceptance validation
 
