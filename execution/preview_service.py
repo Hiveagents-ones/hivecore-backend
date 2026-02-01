@@ -475,7 +475,7 @@ caddy start --config /tmp/Caddyfile --adapter caddyfile
 使用 `curl -s http://localhost:8080/` 验证服务可访问。
 
 ## 输出要求
-完成后，输出以下 JSON 格式的结果（用 ```json 包裹）：
+完成后，**立即**输出以下 JSON 格式的结果（用 ```json 包裹），然后**停止执行**：
 ```json
 {{
     "success": true,
@@ -492,6 +492,12 @@ caddy start --config /tmp/Caddyfile --adapter caddyfile
     "error": "错误描述"
 }}
 ```
+
+## 重要提醒
+- 服务启动后**立即输出 JSON 结果**，不要执行额外操作
+- 使用 `nohup ... &` 或 `... > /dev/null 2>&1 &` 后台启动服务
+- 不要等待服务运行完毕，只需确认服务已启动
+- 输出 JSON 后任务即完成，不需要继续监控
 """
         return prompt
 
@@ -541,9 +547,10 @@ caddy start --config /tmp/Caddyfile --adapter caddyfile
                 'input': {'prompt': prompt},
             },
             'callback_url': callback_url,
-            'timeout': 600,  # 10 minutes for preview startup
+            'timeout': 900,  # 15 minutes for preview startup (npm install + build takes time)
             'is_preview': True,  # Flag for preview task
             'session_id': session_id,
+            'worktree_dir': '/workspace/delivery',  # Execute in delivery directory
         }
 
         # Submit to Redis queue
