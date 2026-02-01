@@ -371,7 +371,7 @@ class PreviewCallbackView(APIView):
                 # Update session with preview URL
                 session.status = 'running'
                 session.started_at = timezone.now()
-                session.exposed_port = preview_result.get('caddy_port', 8080)
+                session.exposed_port = preview_result.get('service_port', 8081)
                 session.append_log(
                     f"[Preview] Started successfully on port {session.exposed_port}"
                 )

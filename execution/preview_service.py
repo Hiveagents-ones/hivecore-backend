@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 # Available ports for preview services
 # 8080: Caddy reverse proxy entry point (fixed)
 # 8081-8085: Reserved service ports for application use
-CADDY_PORT = 8080
+# 8080 is reserved for health check, application uses 8081-8085
+DEFAULT_SERVICE_PORT = 8081
 AVAILABLE_SERVICE_PORTS = [8081, 8082, 8083, 8084, 8085]
 
 
@@ -412,67 +413,40 @@ class PreviewStartupService:
 
 ## 环境信息
 - 工作目录: /workspace/delivery
-- Caddy 对外端口: {CADDY_PORT}
-- 可用服务端口: {ports_str}
+- 可用服务端口: {ports_str}（8080 被健康检查占用，不要使用）
 - 服务必须绑定到 0.0.0.0（允许外部访问）
 
 ## 步骤
 
-### 1. 安装依赖
+### 1. 进入工作目录
+```bash
+cd /workspace/delivery
+```
+
+### 2. 安装依赖
 """
         if config.install_command:
             prompt += f"""执行: `{config.install_command}`
-在 /workspace/delivery 目录下运行。
 """
         else:
             prompt += "（无需安装依赖）\n"
 
-        prompt += "\n### 2. 构建项目\n"
+        prompt += "\n### 3. 构建项目\n"
         if config.build_command:
             prompt += f"""执行: `{config.build_command}`
-在 /workspace/delivery 目录下运行。
 """
         else:
             prompt += "（无需构建）\n"
 
         prompt += f"""
-### 3. 启动应用服务
+### 4. 启动应用服务
 执行: `{config.start_command}`
-- 在 /workspace/delivery 目录下运行
 - 使用后台方式启动（nohup 或 &）
 - 确保绑定到 0.0.0.0
-- 预期端口: {config.port}（如果被占用，使用 {ports_str} 中的可用端口）
+- 使用端口 {config.port}（如果被占用，依次尝试 {ports_str}）
 
-### 4. 检测服务端口
-使用 `ss -tlnp` 或 `netstat -tlnp` 检测服务实际监听的端口。
-
-### 5. 配置 Caddy 反向代理
-创建 /tmp/Caddyfile:
-```
-:8080 {{
-    handle /health {{
-        respond "OK" 200
-    }}
-    handle {{
-        reverse_proxy localhost:{{实际端口}}
-    }}
-}}
-```
-
-### 6. 启动 Caddy
-```bash
-# 停止原有健康检查服务
-pkill -f 'python3 -c.*HealthHandler' || true
-
-# 停止旧 Caddy
-pkill caddy || true
-
-# 启动 Caddy
-caddy start --config /tmp/Caddyfile --adapter caddyfile
-```
-
-### 7. 验证服务
-使用 `curl -s http://localhost:8080/` 验证服务可访问。
+### 5. 验证服务
+使用 curl 验证服务可访问。
 
 ## 输出要求
 完成后，**立即**输出以下 JSON 格式的结果（用 ```json 包裹），然后**停止执行**：
@@ -480,7 +454,6 @@ caddy start --config /tmp/Caddyfile --adapter caddyfile
 {{
     "success": true,
     "service_port": 实际服务端口号,
-    "caddy_port": 8080,
     "message": "预览服务启动成功"
 }}
 ```
@@ -627,7 +600,7 @@ caddy start --config /tmp/Caddyfile --adapter caddyfile
                 "task_id": result.get("task_id"),
                 "public_ip": public_ip,
                 "private_ip": ips["private_ip"],
-                "port": CADDY_PORT,
+                "port": DEFAULT_SERVICE_PORT,
                 "message": "Preview starting, please wait...",
             }
         except Exception as e:
@@ -635,7 +608,7 @@ caddy start --config /tmp/Caddyfile --adapter caddyfile
             return {
                 "status": "starting",
                 "task_id": result.get("task_id"),
-                "port": CADDY_PORT,
+                "port": DEFAULT_SERVICE_PORT,
                 "message": "Preview starting, please wait...",
             }
 
