@@ -466,6 +466,26 @@ FIREBASE_PRIVATE_KEY = os.environ.get('FIREBASE_PRIVATE_KEY', '')
 AWS_SES_REGION = os.environ.get('AWS_SES_REGION', 'ap-northeast-1')
 SES_SENDER_EMAIL = os.environ.get('SES_SENDER_EMAIL', 'noreply@yisuitec.com')
 
+# Tencent Cloud SMS Configuration for phone verification
+# Credentials are stored in AWS Secrets Manager (hivecore/tencent-sms)
+if USE_AWS:
+    _tencent_sms_secret = _get_aws_secret("hivecore/tencent-sms")
+    TENCENT_SMS_SDK_APP_ID = _tencent_sms_secret.get('sdk_app_id', '')
+    TENCENT_SMS_APP_KEY = _tencent_sms_secret.get('app_key', '')
+    TENCENT_SMS_SIGN_NAME = _tencent_sms_secret.get('sign_name', '')
+    TENCENT_SMS_TEMPLATE_ID = _tencent_sms_secret.get('template_id', '')
+    # Optional: API Key auth (SecretId/SecretKey) for new SDK
+    TENCENT_SMS_SECRET_ID = _tencent_sms_secret.get('secret_id', '')
+    TENCENT_SMS_SECRET_KEY = _tencent_sms_secret.get('secret_key', '')
+else:
+    # Local development fallback
+    TENCENT_SMS_SDK_APP_ID = os.environ.get('TENCENT_SMS_SDK_APP_ID', '')
+    TENCENT_SMS_APP_KEY = os.environ.get('TENCENT_SMS_APP_KEY', '')
+    TENCENT_SMS_SIGN_NAME = os.environ.get('TENCENT_SMS_SIGN_NAME', '')
+    TENCENT_SMS_TEMPLATE_ID = os.environ.get('TENCENT_SMS_TEMPLATE_ID', '')
+    TENCENT_SMS_SECRET_ID = os.environ.get('TENCENT_SMS_SECRET_ID', '')
+    TENCENT_SMS_SECRET_KEY = os.environ.get('TENCENT_SMS_SECRET_KEY', '')
+
 
 # Logging Configuration
 LOGGING = {

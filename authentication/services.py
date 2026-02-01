@@ -1,11 +1,14 @@
 """
-Email verification service for authentication.
+Verification services for authentication.
 
-Provides email verification code generation, storage, and sending via AWS SES.
+Provides verification code generation, storage, and sending via:
+- AWS SES for email
+- Tencent Cloud SMS for phone
 """
 import random
 import string
 import logging
+import json
 
 from django.conf import settings
 from django.core.cache import cache
@@ -257,4 +260,223 @@ If you did not request this code, please ignore this email.
             return False
         except Exception as e:
             logger.exception(f"Unexpected error sending email to {email[:3]}***: {e}")
+            return False
+
+
+class SmsVerificationService:
+    """Service for SMS verification code management.
+
+    Handles generation, storage, validation and sending of SMS verification codes.
+    Uses Tencent Cloud SMS for production and logs codes for development.
+    """
+
+    @staticmethod
+    def _get_code_key(phone: str) -> str:
+        """Get cache key for verification code.
+
+        Args:
+            phone (`str`):
+                The phone number.
+
+        Returns:
+            `str`:
+                Cache key for the verification code.
+        """
+        return f"sms_verification_code:{phone}"
+
+    @staticmethod
+    def _get_rate_limit_key(phone: str) -> str:
+        """Get cache key for rate limiting.
+
+        Args:
+            phone (`str`):
+                The phone number.
+
+        Returns:
+            `str`:
+                Cache key for rate limiting.
+        """
+        return f"sms_verification_rate_limit:{phone}"
+
+    @classmethod
+    def generate_code(cls) -> str:
+        """Generate a 6-digit verification code.
+
+        Returns:
+            `str`:
+                A 6-digit verification code.
+        """
+        return ''.join(random.choices(string.digits, k=6))
+
+    @classmethod
+    def can_send_code(cls, phone: str) -> tuple[bool, int]:
+        """Check if a verification code can be sent to the phone.
+
+        Args:
+            phone (`str`):
+                The phone number.
+
+        Returns:
+            `tuple[bool, int]`:
+                (can_send, remaining_seconds) - whether code can be sent and
+                remaining cooldown seconds if not.
+        """
+        rate_limit_key = cls._get_rate_limit_key(phone)
+
+        if cache.get(rate_limit_key) is not None:
+            return False, RATE_LIMIT_SECONDS
+
+        return True, 0
+
+    @classmethod
+    def store_code(cls, phone: str, code: str) -> None:
+        """Store verification code in cache.
+
+        Args:
+            phone (`str`):
+                The phone number.
+            code (`str`):
+                The verification code.
+        """
+        code_key = cls._get_code_key(phone)
+        rate_limit_key = cls._get_rate_limit_key(phone)
+
+        cache.set(code_key, code, CODE_EXPIRATION)
+        cache.set(rate_limit_key, "1", RATE_LIMIT_SECONDS)
+
+        logger.info(f"Stored verification code for phone: {phone[:3]}***{phone[-4:]}")
+
+    @classmethod
+    def verify_code(cls, phone: str, code: str) -> bool:
+        """Verify the provided code against the stored code.
+
+        Args:
+            phone (`str`):
+                The phone number.
+            code (`str`):
+                The verification code to verify.
+
+        Returns:
+            `bool`:
+                True if the code is valid, False otherwise.
+        """
+        code_key = cls._get_code_key(phone)
+        stored_code = cache.get(code_key)
+
+        if stored_code and stored_code == code:
+            cache.delete(code_key)
+            logger.info(f"Verification code validated for phone: {phone[:3]}***{phone[-4:]}")
+            return True
+
+        logger.warning(f"Invalid verification code for phone: {phone[:3]}***{phone[-4:]}")
+        return False
+
+    @classmethod
+    def send_verification_sms(cls, phone: str, code: str) -> bool:
+        """Send verification code via SMS.
+
+        Uses Tencent Cloud SMS in production environment, logs code in development.
+
+        Args:
+            phone (`str`):
+                The recipient phone number.
+            code (`str`):
+                The verification code.
+
+        Returns:
+            `bool`:
+                True if SMS was sent successfully.
+        """
+        use_tencent_sms = bool(
+            getattr(settings, 'TENCENT_SMS_SECRET_ID', '') and
+            getattr(settings, 'TENCENT_SMS_SECRET_KEY', '') and
+            getattr(settings, 'TENCENT_SMS_SDK_APP_ID', '')
+        )
+
+        if use_tencent_sms:
+            return cls._send_via_tencent(phone, code)
+        else:
+            logger.info(f"[DEV] SMS verification code for {phone[:3]}***{phone[-4:]}: {code}")
+            return True
+
+    @classmethod
+    def _send_via_tencent(cls, phone: str, code: str) -> bool:
+        """Send SMS via Tencent Cloud SMS.
+
+        Args:
+            phone (`str`):
+                The recipient phone number (Chinese format, e.g., 13812345678).
+            code (`str`):
+                The verification code.
+
+        Returns:
+            `bool`:
+                True if SMS was sent successfully.
+        """
+        try:
+            from tencentcloud.common import credential
+            from tencentcloud.common.profile.client_profile import ClientProfile
+            from tencentcloud.common.profile.http_profile import HttpProfile
+            from tencentcloud.sms.v20210111 import sms_client, models
+            from tencentcloud.common.exception.tencent_cloud_sdk_exception import (
+                TencentCloudSDKException,
+            )
+
+            secret_id = settings.TENCENT_SMS_SECRET_ID
+            secret_key = settings.TENCENT_SMS_SECRET_KEY
+            sdk_app_id = settings.TENCENT_SMS_SDK_APP_ID
+            sign_name = settings.TENCENT_SMS_SIGN_NAME
+            template_id = settings.TENCENT_SMS_TEMPLATE_ID
+            region = getattr(settings, 'TENCENT_SMS_REGION', 'ap-guangzhou')
+
+            cred = credential.Credential(secret_id, secret_key)
+
+            http_profile = HttpProfile()
+            http_profile.endpoint = "sms.tencentcloudapi.com"
+
+            client_profile = ClientProfile()
+            client_profile.httpProfile = http_profile
+
+            client = sms_client.SmsClient(cred, region, client_profile)
+
+            req = models.SendSmsRequest()
+            params = {
+                "PhoneNumberSet": [f"+86{phone}"],
+                "SmsSdkAppId": sdk_app_id,
+                "SignName": sign_name,
+                "TemplateId": template_id,
+                "TemplateParamSet": [code, "5"],  # 验证码, 有效期(分钟)
+            }
+            req.from_json_string(json.dumps(params))
+
+            resp = client.SendSms(req)
+            result = json.loads(resp.to_json_string())
+
+            send_status_set = result.get("SendStatusSet", [])
+            if send_status_set:
+                status = send_status_set[0]
+                if status.get("Code") == "Ok":
+                    logger.info(
+                        f"Sent verification SMS to {phone[:3]}***{phone[-4:]}, "
+                        f"SerialNo: {status.get('SerialNo')}"
+                    )
+                    return True
+                else:
+                    logger.error(
+                        f"Failed to send SMS to {phone[:3]}***{phone[-4:]}: "
+                        f"Code={status.get('Code')}, Message={status.get('Message')}"
+                    )
+                    return False
+
+            logger.error(f"Empty SendStatusSet in response for {phone[:3]}***{phone[-4:]}")
+            return False
+
+        except TencentCloudSDKException as e:
+            logger.error(
+                f"Tencent Cloud SMS error for {phone[:3]}***{phone[-4:]}: "
+                f"Code={e.code}, Message={e.message}"
+            )
+            return False
+        except Exception as e:
+            logger.exception(f"Unexpected error sending SMS to {phone[:3]}***{phone[-4:]}: {e}")
             return False

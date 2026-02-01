@@ -839,6 +839,8 @@ class PhoneLoginView(APIView):
         Returns:
             JWT tokens and user info on success.
         """
+        from .services import SmsVerificationService
+
         phone = request.data.get('phone', '').strip()
         # 支持前端发送的 verificationCode 参数
         verification_code = request.data.get('verificationCode', '').strip()
@@ -863,95 +865,94 @@ class PhoneLoginView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # 测试阶段：138开头手机号 + 验证码202601 直接通过
-        # TODO: 正式环境需要对接短信验证码服务
-        if phone.startswith('138') and verification_code == '202601':
-            # Check if user already exists
-            username = f'phone_{phone}'
-            user_exists = User.objects.filter(username=username).exists()
-
-            # Validate invitation code only for new users
-            invitation_code_obj = None
-            if not user_exists:
-                from .models import InvitationCode
-                try:
-                    invitation_code_obj = InvitationCode.objects.get(code=invitation_code)
-                    if not invitation_code_obj.is_valid:
-                        return Response(
-                            {'error': '邀请码已失效或已达到使用上限'},
-                            status=status.HTTP_400_BAD_REQUEST
-                        )
-                except InvitationCode.DoesNotExist:
-                    return Response(
-                        {'error': '邀请码无效，请输入正确的邀请码'},
-                        status=status.HTTP_400_BAD_REQUEST
-                    )
-
-            # Get or create user by phone
-            user, is_new = User.objects.get_or_create(
-                username=username,
-                defaults={
-                    'first_name': phone[-4:],  # 用手机号后4位作为昵称
-                }
-            )
-
-            # Increment invitation code usage for new users
-            if is_new and invitation_code_obj:
-                invitation_code_obj.use()
-
-            # Create tenant and project for new user
-            if is_new:
-                with transaction.atomic():
-                    # 生成唯一的 slug
-                    base_slug = f'phone-{phone}'
-                    slug = base_slug
-                    counter = 1
-                    while Tenant.objects.filter(slug=slug).exists():
-                        slug = f'{base_slug}-{counter}'
-                        counter += 1
-
-                    tenant = Tenant.objects.create(
-                        name=f'{phone}的工作空间',
-                        slug=slug,
-                    )
-                    TenantUser.objects.create(
-                        tenant=tenant,
-                        user=user,
-                        role=TenantUser.Role.OWNER,
-                    )
-
-                    # Initialize wallet for new tenant
-                    from tenants.wallet import initialize_wallet_for_tenant
-                    initialize_wallet_for_tenant(tenant)
-
-                    Project.objects.create(
-                        tenant=tenant,
-                        name='默认项目',
-                        description='自动创建的默认项目',
-                    )
-                logger.info(f"Created new user via phone login: {phone}")
-
-            # Generate JWT tokens
-            refresh = RefreshToken.for_user(user)
-            tokens = {
-                'access': str(refresh.access_token),
-                'refresh': str(refresh),
-            }
-
-            return Response({
-                'tokens': tokens,
-                'user': {
-                    'id': user.id,
-                    'username': user.username,
-                    'phone': phone,
-                },
-                'is_new_user': is_new,
-            })
-        else:
+        # Verify code
+        if not SmsVerificationService.verify_code(phone, verification_code):
             return Response(
-                {'error': '验证码错误'},
+                {'error': '验证码错误或已过期'},
                 status=status.HTTP_401_UNAUTHORIZED
             )
+
+        # Check if user already exists
+        username = f'phone_{phone}'
+        user_exists = User.objects.filter(username=username).exists()
+
+        # Validate invitation code only for new users
+        invitation_code_obj = None
+        if not user_exists:
+            from .models import InvitationCode
+            try:
+                invitation_code_obj = InvitationCode.objects.get(code=invitation_code)
+                if not invitation_code_obj.is_valid:
+                    return Response(
+                        {'error': '邀请码已失效或已达到使用上限'},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+            except InvitationCode.DoesNotExist:
+                return Response(
+                    {'error': '邀请码无效，请输入正确的邀请码'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+        # Get or create user by phone
+        user, is_new = User.objects.get_or_create(
+            username=username,
+            defaults={
+                'first_name': phone[-4:],  # 用手机号后4位作为昵称
+            }
+        )
+
+        # Increment invitation code usage for new users
+        if is_new and invitation_code_obj:
+            invitation_code_obj.use()
+
+        # Create tenant and project for new user
+        if is_new:
+            with transaction.atomic():
+                # 生成唯一的 slug
+                base_slug = f'phone-{phone}'
+                slug = base_slug
+                counter = 1
+                while Tenant.objects.filter(slug=slug).exists():
+                    slug = f'{base_slug}-{counter}'
+                    counter += 1
+
+                tenant = Tenant.objects.create(
+                    name=f'{phone}的工作空间',
+                    slug=slug,
+                )
+                TenantUser.objects.create(
+                    tenant=tenant,
+                    user=user,
+                    role=TenantUser.Role.OWNER,
+                )
+
+                # Initialize wallet for new tenant
+                from tenants.wallet import initialize_wallet_for_tenant
+                initialize_wallet_for_tenant(tenant)
+
+                Project.objects.create(
+                    tenant=tenant,
+                    name='默认项目',
+                    description='自动创建的默认项目',
+                )
+            logger.info(f"Created new user via phone login: {phone[:3]}***{phone[-4:]}")
+
+        # Generate JWT tokens
+        refresh = RefreshToken.for_user(user)
+        tokens = {
+            'access': str(refresh.access_token),
+            'refresh': str(refresh),
+        }
+
+        return Response({
+            'tokens': tokens,
+            'user': {
+                'id': user.id,
+                'username': user.username,
+                'phone': phone,
+            },
+            'is_new_user': is_new,
+        })
 
 
 class SendVerificationCodeView(APIView):
@@ -971,6 +972,8 @@ class SendVerificationCodeView(APIView):
         Returns:
             Success message.
         """
+        from .services import SmsVerificationService
+
         phone = request.data.get('phone', '').strip()
 
         # Validate phone format
@@ -981,15 +984,22 @@ class SendVerificationCodeView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # 测试阶段：不实际发送验证码
-        # TODO: 正式环境需要对接短信服务
-        logger.info(f"[TEST] Verification code for {phone}: 202601")
+        # Check rate limit
+        can_send, remaining = SmsVerificationService.can_send_code(phone)
+        if not can_send:
+            return Response(
+                {'error': f'请等待 {remaining} 秒后再发送'},
+                status=status.HTTP_429_TOO_MANY_REQUESTS
+            )
 
-        return Response({
-            'message': '验证码已发送',
-            # 测试阶段返回提示
-            'hint': '测试阶段：138开头手机号使用验证码 202601',
-        })
+        # Generate and store code
+        code = SmsVerificationService.generate_code()
+        SmsVerificationService.store_code(phone, code)
+
+        # Send SMS (best effort - code is already stored)
+        SmsVerificationService.send_verification_sms(phone, code)
+
+        return Response({'message': '验证码已发送到您的手机'})
 
 
 class SendEmailCodeView(APIView):
