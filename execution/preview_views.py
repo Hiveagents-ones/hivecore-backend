@@ -376,10 +376,8 @@ class PreviewCallbackView(APIView):
                     f"[Preview] Started successfully on port {session.exposed_port}"
                 )
 
-                # Build preview URL if we have container IP
-                if session.container_ip:
-                    session.preview_url = f"http://{session.container_ip}:{session.exposed_port}/"
-
+                # preview_url is a computed property based on container_ip and exposed_port
+                # No need to set it explicitly
                 session.save()
                 logger.info(
                     f"[PreviewCallback] Preview started: {session.preview_url}"
