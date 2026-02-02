@@ -6,7 +6,7 @@ bind = "0.0.0.0:8000"
 
 # Worker 配置（自动根据 CPU 核心数计算）
 workers = int(os.environ.get("GUNICORN_WORKERS", multiprocessing.cpu_count() * 2 + 1))
-worker_class = "gevent"  # 使用 gevent 替代 sync，适合 IO 密集型 API
+worker_class = "sync"  # 使用 gevent 替代 sync，适合 IO 密集型 API
 worker_connections = 1000
 threads = 4
 
