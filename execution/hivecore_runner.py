@@ -451,93 +451,186 @@ class HiveCoreRunner:
             except ImportError:
                 pass
 
+    def _generate_presigned_upload_urls(
+        self,
+        file_paths: list[str],
+        s3_bucket: str,
+        s3_prefix: str,
+        expires_in: int = 3600,
+    ) -> dict[str, dict]:
+        """为文件列表生成预签名 PUT URL。
+
+        通过预签名 URL，Agent 可以使用 curl 命令直接上传文件到 S3，
+        无需在容器内配置 AWS 凭证，也不依赖 ECS exec 的稳定性。
+
+        Args:
+            file_paths: 文件路径列表（相对于 delivery 目录）
+            s3_bucket: S3 桶名
+            s3_prefix: S3 前缀
+            expires_in: URL 有效期（秒），默认 1 小时
+
+        Returns:
+            dict: {file_path: {"url": presigned_url, "s3_key": s3_key, "content_type": content_type}}
+        """
+        import boto3
+        import os
+
+        s3_client = boto3.client('s3', region_name='ap-northeast-1')
+        result = {}
+
+        # Content-Type 映射
+        content_type_map = {
+            '.html': 'text/html; charset=utf-8',
+            '.css': 'text/css; charset=utf-8',
+            '.js': 'text/javascript; charset=utf-8',
+            '.json': 'application/json; charset=utf-8',
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.gif': 'image/gif',
+            '.svg': 'image/svg+xml',
+            '.ico': 'image/x-icon',
+            '.webp': 'image/webp',
+            '.woff': 'font/woff',
+            '.woff2': 'font/woff2',
+            '.ttf': 'font/ttf',
+            '.eot': 'application/vnd.ms-fontobject',
+            '.md': 'text/markdown; charset=utf-8',
+            '.txt': 'text/plain; charset=utf-8',
+            '.xml': 'application/xml; charset=utf-8',
+            '.py': 'text/x-python; charset=utf-8',
+            '.ts': 'text/typescript; charset=utf-8',
+            '.tsx': 'text/typescript; charset=utf-8',
+            '.jsx': 'text/javascript; charset=utf-8',
+        }
+
+        for file_path in file_paths:
+            ext = os.path.splitext(file_path)[1].lower()
+            content_type = content_type_map.get(ext, 'application/octet-stream')
+
+            s3_key = f"{s3_prefix}/delivery/{file_path}"
+
+            try:
+                url = s3_client.generate_presigned_url(
+                    'put_object',
+                    Params={
+                        'Bucket': s3_bucket,
+                        'Key': s3_key,
+                        'ContentType': content_type,
+                    },
+                    ExpiresIn=expires_in,
+                )
+
+                result[file_path] = {
+                    'url': url,
+                    's3_key': s3_key,
+                    'content_type': content_type,
+                }
+                logger.debug(f"[HiveCoreRunner] Generated presigned URL for {file_path}")
+
+            except Exception as e:
+                logger.warning(f"[HiveCoreRunner] Failed to generate presigned URL for {file_path}: {e}")
+
+        logger.info(f"[HiveCoreRunner] Generated {len(result)} presigned upload URLs")
+        return result
+
     async def _sync_workspace_files_to_artifacts(
         self,
         execution_round: ExecutionRound,
     ) -> None:
-        """从 ECS 容器同步生成的文件到数据库 artifacts。
+        """从 S3 列出已上传的文件并创建 artifact 记录。
 
-        在执行完成后、容器停止之前调用此方法，
-        从 ECS workspace 的 delivery/ 目录中提取最终交付文件，
-        并保存为 ExecutionArtifact 记录。
+        文件已由 Agent 通过预签名 URL 直接上传到 S3。
+        此方法从 S3 列出已上传的文件，并创建 ExecutionArtifact 记录。
 
-        只同步 delivery/ 目录下的文件，排除 working/ 等中间目录。
+        如果预签名 URL 上传失败，则回退到从 ECS 容器同步文件。
 
         Args:
             execution_round: 执行轮次实例
         """
-        if not self._runtime_workspace:
-            logger.warning("[HiveCoreRunner] No runtime workspace to sync files from")
-            return
+        import boto3
+        import os
 
         try:
             await self._update_progress_async("syncing_files", "", "Syncing generated files", 92)
 
-            # 注意：当 enable_task_validation=True 时，cherry-pick 在任务验证期间自动执行
-            # 代码已经被合并到 delivery 目录，这里只需要同步文件
-
-            # 1. 列出工作区中的所有文件
-            all_files = await self._runtime_workspace.list_files_async(max_files=100)
-            if not all_files:
-                logger.info("[HiveCoreRunner] No files to sync from workspace")
-                return
-
-            # 2. 只保留 delivery/ 目录下的文件（最终交付产物）
-            # 排除 working/, .git/ 等中间目录
-            delivery_files = [
-                f for f in all_files
-                if f.startswith("delivery/") and not f.startswith("delivery/.git")
-            ]
-
-            # 如果 delivery 目录仍为空，尝试从 working 目录同步
-            # 这是 cherry-pick 失败时的后备方案
-            if not delivery_files:
-                logger.info("[HiveCoreRunner] No delivery files after cherry-pick, falling back to working directory")
-                # 查找 working 目录中的文件，但排除 .git 和 venv 等目录
-                working_files = [
-                    f for f in all_files
-                    if f.startswith("working/") and not any(
-                        exclude in f for exclude in [".git", "venv/", "node_modules/", "__pycache__/"]
-                    )
-                ]
-                if not working_files:
-                    logger.info("[HiveCoreRunner] No working files to sync either")
-                    return
-                # 将 working/ 文件作为要同步的文件
-                delivery_files = working_files
-                logger.info(f"[HiveCoreRunner] Found {len(working_files)} working files to sync")
-
-            logger.info(f"[HiveCoreRunner] Found {len(delivery_files)} delivery files to sync: {delivery_files}")
-
-            # 3. 构建 S3 路径前缀（多租户层级结构）
+            # 构建 S3 路径前缀（多租户层级结构）
             tenant_id = str(execution_round.tenant_id) if execution_round.tenant_id else None
             project_id = execution_round.project_id
             s3_bucket = getattr(settings, 'AWS_STORAGE_BUCKET_NAME', 'hivecore-media')
 
             if tenant_id and project_id:
-                s3_prefix = f"tenants/{tenant_id}/projects/{project_id}/executions/{execution_round.id}"
+                s3_prefix = f"tenants/{tenant_id}/projects/{project_id}/executions/{execution_round.id}/delivery"
             elif tenant_id:
-                s3_prefix = f"tenants/{tenant_id}/executions/{execution_round.id}"
+                s3_prefix = f"tenants/{tenant_id}/executions/{execution_round.id}/delivery"
             else:
-                s3_prefix = f"artifacts/{execution_round.id}"
+                s3_prefix = f"artifacts/{execution_round.id}/delivery"
 
-            # 4. 直接从 ECS 容器上传到 S3（避免 ECS exec 读取文件的不稳定性）
-            uploaded_files = await self._runtime_workspace.sync_files_to_s3_async(
-                files=delivery_files,
-                s3_bucket=s3_bucket,
-                s3_prefix=s3_prefix,
-                max_files=50,
-            )
+            # 优先使用预签名 URL 上传记录的文件
+            uploaded_files = {}
+            if self._execution_loop and hasattr(self._execution_loop, '_uploaded_delivery_files'):
+                uploaded_files = self._execution_loop._uploaded_delivery_files or {}
+                logger.info(f"[HiveCoreRunner] Found {len(uploaded_files)} files uploaded via presigned URLs")
+
+            # 如果没有预签名 URL 上传的记录，从 S3 列出文件
+            if not uploaded_files:
+                logger.info(f"[HiveCoreRunner] No presigned URL uploads recorded, listing S3: {s3_prefix}")
+
+                try:
+                    s3_client = boto3.client('s3', region_name='ap-northeast-1')
+
+                    response = s3_client.list_objects_v2(
+                        Bucket=s3_bucket,
+                        Prefix=s3_prefix,
+                        MaxKeys=100,
+                    )
+
+                    if 'Contents' in response:
+                        for obj in response['Contents']:
+                            s3_key = obj['Key']
+                            # 从 s3_key 提取相对文件路径
+                            file_path = s3_key.replace(f"{s3_prefix}/", "")
+                            if file_path and not file_path.startswith('.git'):
+                                uploaded_files[f"delivery/{file_path}"] = s3_key
+
+                        logger.info(f"[HiveCoreRunner] Found {len(uploaded_files)} files in S3")
+                    else:
+                        logger.info(f"[HiveCoreRunner] No files found in S3 prefix: {s3_prefix}")
+
+                except Exception as s3_err:
+                    logger.warning(f"[HiveCoreRunner] Failed to list S3 files: {s3_err}")
+
+            # 如果仍然没有文件，尝试从 ECS 容器同步（回退方案）
+            if not uploaded_files and self._runtime_workspace:
+                logger.info("[HiveCoreRunner] No S3 files found, falling back to ECS sync...")
+
+                all_files = await self._runtime_workspace.list_files_async(max_files=100)
+                delivery_files = [
+                    f for f in all_files
+                    if f.startswith("delivery/") and not f.startswith("delivery/.git")
+                ]
+
+                if delivery_files:
+                    # 构建不含 /delivery 后缀的 S3 prefix
+                    base_prefix = s3_prefix.replace("/delivery", "")
+
+                    new_uploaded = await self._runtime_workspace.sync_files_to_s3_async(
+                        files=delivery_files,
+                        s3_bucket=s3_bucket,
+                        s3_prefix=base_prefix,
+                        max_files=50,
+                    )
+                    uploaded_files = new_uploaded
+                    logger.info(f"[HiveCoreRunner] Fallback sync uploaded {len(new_uploaded)} files")
 
             if not uploaded_files:
-                logger.warning("[HiveCoreRunner] Failed to upload any files to S3")
+                logger.warning("[HiveCoreRunner] No files to create artifacts for")
                 return
 
-            logger.info(f"[HiveCoreRunner] Uploaded {len(uploaded_files)} files to S3")
+            logger.info(f"[HiveCoreRunner] Creating artifacts for {len(uploaded_files)} files")
 
-            # 5. 为成功上传的文件创建 ExecutionArtifact 记录
+            # 为上传的文件创建 ExecutionArtifact 记录
             from execution.models import ExecutionArtifact
-            import os
 
             # 语言映射
             lang_map = {
@@ -556,16 +649,10 @@ class HiveCoreRunner:
             }
 
             for file_path, s3_key in uploaded_files.items():
-                # 移除 delivery/ 或 working/agent-id/ 前缀
+                # 移除 delivery/ 前缀
                 clean_path = file_path
                 if file_path.startswith("delivery/"):
                     clean_path = file_path[len("delivery/"):]
-                elif file_path.startswith("working/"):
-                    parts = file_path.split("/", 2)
-                    if len(parts) >= 3:
-                        clean_path = parts[2]
-                    else:
-                        clean_path = file_path[len("working/"):]
 
                 # 确定 artifact 类型和语言
                 ext = os.path.splitext(clean_path)[1].lower()
@@ -627,7 +714,7 @@ class HiveCoreRunner:
                     logger.warning(f"[HiveCoreRunner] Failed to save artifact {clean_path}: {e}")
 
             await self._update_progress_async("syncing_files", "", "Files synced successfully", 95)
-            logger.info(f"[HiveCoreRunner] Synced {len(uploaded_files)} artifacts to S3")
+            logger.info(f"[HiveCoreRunner] Created {len(uploaded_files)} artifact records")
 
         except Exception as e:
             logger.exception(f"[HiveCoreRunner] Error syncing workspace files: {e}")
@@ -1175,6 +1262,25 @@ class HiveCoreRunner:
         )
         self._execution_loop._project_id = str(self.project.id)
         self._execution_loop._observability_hub = getattr(self, "_observability_hub", None)
+
+        # === Set S3 config for immediate delivery sync after cherry-pick ===
+        # This allows ExecutionLoop to sync delivery files to S3 right after validation passes
+        s3_bucket = getattr(settings, 'AWS_STORAGE_BUCKET_NAME', 'hivecore-media')
+        tenant_id = self.tenant_id
+        project_id = self.project.id if self.project else None
+        execution_round_id = self.execution_round_id
+
+        if tenant_id and project_id:
+            s3_prefix = f"tenants/{tenant_id}/projects/{project_id}/executions/{execution_round_id}"
+        elif tenant_id:
+            s3_prefix = f"tenants/{tenant_id}/executions/{execution_round_id}"
+        else:
+            s3_prefix = f"artifacts/{execution_round_id}"
+
+        self._execution_loop._s3_bucket = s3_bucket
+        self._execution_loop._s3_prefix = s3_prefix
+        self._execution_loop._presigned_url_generator = self._generate_presigned_upload_urls
+        logger.info(f"[HiveCoreRunner] S3 sync config: bucket={s3_bucket}, prefix={s3_prefix}")
 
         # 设置 LLM 到 orchestrator 的 team_selector
         self._orchestrator.set_team_selector_model(llm)

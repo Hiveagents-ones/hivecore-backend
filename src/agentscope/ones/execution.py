@@ -1992,6 +1992,88 @@ class ExecutionLoop:
                 _log_execution(
                     f"[{node_id}] ✓ 验收通过",
                 )
+
+                # === Upload delivery files to S3 via presigned URLs ===
+                # Instead of using ECS exec to upload, we generate presigned URLs
+                # and let the agent use curl to upload files directly.
+                # This is more stable than relying on ECS exec for long operations.
+                try:
+                    presigned_url_generator = getattr(self, '_presigned_url_generator', None)
+                    s3_bucket = getattr(self, '_s3_bucket', None)
+                    s3_prefix = getattr(self, '_s3_prefix', None)
+
+                    if presigned_url_generator and s3_bucket and s3_prefix:
+                        # List delivery files
+                        all_files = await workspace.list_files_async(max_files=100)
+                        delivery_files = [
+                            f.replace("delivery/", "") for f in all_files
+                            if f.startswith("delivery/") and not f.startswith("delivery/.git")
+                        ]
+
+                        if delivery_files:
+                            _log_execution(f"[{node_id}] 📦 Generating presigned URLs for {len(delivery_files)} files...")
+
+                            # Generate presigned URLs
+                            presigned_urls = presigned_url_generator(
+                                file_paths=delivery_files,
+                                s3_bucket=s3_bucket,
+                                s3_prefix=s3_prefix,
+                            )
+
+                            # Build curl upload commands
+                            upload_commands = []
+                            for file_path, info in presigned_urls.items():
+                                url = info['url']
+                                content_type = info.get('content_type', 'application/octet-stream')
+                                # Escape quotes in URL for shell safety
+                                safe_url = url.replace('"', '\\"')
+                                upload_commands.append(
+                                    f'curl -s -X PUT -H "Content-Type: {content_type}" '
+                                    f'-T "/workspace/delivery/{file_path}" "{safe_url}" && echo "✓ {file_path}"'
+                                )
+
+                            upload_prompt = f"""## 任务完成 - 请上传文件到 S3
+
+你的任务已验收通过。请执行以下命令将文件上传到 S3：
+
+```bash
+{chr(10).join(upload_commands)}
+```
+
+**重要**: 请依次执行每个命令。如果某个文件不存在可以跳过。上传成功后会显示 ✓ 标记。
+"""
+                            try:
+                                _log_execution(f"[{node_id}] 📤 Requesting agent to upload {len(presigned_urls)} files to S3...")
+                                await self._invoke_agent_async(
+                                    agent_id,
+                                    upload_prompt,
+                                    context=context,
+                                    node_id=f"{node_id}_s3_upload",
+                                )
+                                _log_execution(f"[{node_id}] ✓ S3 upload request sent to agent")
+
+                                # Store uploaded file paths for artifact creation
+                                if not hasattr(self, '_uploaded_delivery_files'):
+                                    self._uploaded_delivery_files = {}
+                                for file_path, info in presigned_urls.items():
+                                    self._uploaded_delivery_files[f"delivery/{file_path}"] = info['s3_key']
+
+                            except Exception as upload_err:
+                                _log_execution(
+                                    f"[{node_id}] ⚠️ S3 upload request failed: {upload_err}",
+                                    level="warning",
+                                )
+                    else:
+                        _log_execution(
+                            f"[{node_id}] ⚠️ Presigned URL generator not configured, skipping S3 upload",
+                            level="warning",
+                        )
+                except Exception as sync_err:
+                    _log_execution(
+                        f"[{node_id}] ⚠️ Delivery upload failed: {sync_err}",
+                        level="warning",
+                    )
+
                 return validation
 
             # Step 5: Validation failed - reset delivery and let agent fix
