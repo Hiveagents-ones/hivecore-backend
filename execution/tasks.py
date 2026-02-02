@@ -1254,6 +1254,8 @@ def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', 
     This is a SYNC function that internally calls async methods via async_to_sync.
     This avoids Django ORM "async context" errors when called from Celery tasks.
 
+    Uses direct S3 upload from ECS container to avoid ECS exec truncation issues.
+
     Args:
         execution_round: ExecutionRound instance
         workspace: AWSRuntimeWorkspace instance
@@ -1261,12 +1263,14 @@ def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', 
         tool_name: Name of the tool that was executed
     """
     from asgiref.sync import async_to_sync
+    from django.conf import settings
     from django.utils import timezone
     from execution.models import ExecutionArtifact
     from observability.pubsub import publish_filetree_updated
     import os
 
     tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
+    project_id = execution_round.project_id
 
     try:
         # List files in workspace (with limit to avoid overwhelming)
@@ -1281,10 +1285,29 @@ def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', 
         # Find new/modified files
         new_files = [f for f in files if f not in existing_paths]
 
-        # Read and save new files (limit batch size)
+        # Upload new files directly to S3 from container (avoids ECS exec truncation)
         if new_files:
-            contents = async_to_sync(workspace.read_files_async)(new_files[:20], max_files=20)
-            for path, content in contents.items():
+            # Build S3 prefix
+            s3_bucket = getattr(settings, 'AWS_STORAGE_BUCKET_NAME', 'hivecore-media')
+            if tenant_id and project_id:
+                s3_prefix = f"tenants/{tenant_id}/projects/{project_id}/executions/{execution_round.id}"
+            elif tenant_id:
+                s3_prefix = f"tenants/{tenant_id}/executions/{execution_round.id}"
+            else:
+                s3_prefix = f"artifacts/{execution_round.id}"
+
+            # Try direct S3 upload first (more reliable)
+            uploaded = {}
+            if hasattr(workspace, 'sync_files_to_s3_async'):
+                uploaded = async_to_sync(workspace.sync_files_to_s3_async)(
+                    files=new_files[:20],
+                    s3_bucket=s3_bucket,
+                    s3_prefix=s3_prefix,
+                    max_files=20,
+                )
+
+            # For files that were uploaded to S3, create artifact records
+            for path, s3_key in uploaded.items():
                 ExecutionArtifact.objects.update_or_create(
                     execution_round=execution_round,
                     file_path=path,
@@ -1292,11 +1315,35 @@ def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', 
                         'tenant': execution_round.tenant,
                         'artifact_type': 'code',
                         'file_name': os.path.basename(path),
-                        'content': content[:100000] if content else '',  # Limit size
-                        'size_bytes': len(content) if content else 0,
+                        'content': '',  # Content is in S3
+                        's3_key': s3_key,
+                        'size_bytes': 0,  # Will be updated later
                         'updated_at': timezone.now(),
                     }
                 )
+
+            # Fallback: for files not uploaded to S3, use read_files_async
+            failed_files = [f for f in new_files[:20] if f not in uploaded]
+            if failed_files:
+                contents = async_to_sync(workspace.read_files_async)(failed_files, max_files=20)
+                for path, content in contents.items():
+                    ExecutionArtifact.objects.update_or_create(
+                        execution_round=execution_round,
+                        file_path=path,
+                        defaults={
+                            'tenant': execution_round.tenant,
+                            'artifact_type': 'code',
+                            'file_name': os.path.basename(path),
+                            'content': content[:100000] if content else '',
+                            'size_bytes': len(content) if content else 0,
+                            'updated_at': timezone.now(),
+                        }
+                    )
+
+            logger.info(
+                f"[sync_filetree] Uploaded {len(uploaded)} to S3, "
+                f"read {len(failed_files)} via exec for round {execution_round.id}"
+            )
 
         # Publish SSE event to notify frontend
         if tenant_id:
