@@ -63,6 +63,21 @@ def _filter_ecs_exec_output(output: str) -> str:
     Returns:
         Filtered output with only the actual command result
     """
+    # First, check if the output contains a fatal session error
+    # If so, the content is likely corrupted/truncated
+    if "Cannot perform start session" in output:
+        # Try to extract content before the error
+        error_markers = [
+            "Cannot perform start session",
+            "The Session Manager plugin was installed",
+        ]
+        for marker in error_markers:
+            if marker in output:
+                # Get content before the error marker
+                idx = output.find(marker)
+                output = output[:idx]
+                break
+
     lines = []
     for line in output.split("\n"):
         stripped = line.strip()
@@ -73,6 +88,7 @@ def _filter_ecs_exec_output(output: str) -> str:
             stripped.startswith("Starting session with") or
             stripped.startswith("Exiting session with") or
             stripped.startswith("Cannot perform start session") or
+            "Cannot perform start session" in stripped or
             "SessionId:" in stripped or
             "session with SessionId:" in stripped.lower()):
             continue
@@ -665,6 +681,12 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
                     continue
 
                 if process.returncode == 0:
+                    # Check for session errors in raw output
+                    if "Cannot perform start session" in stdout:
+                        logger.warning(
+                            f"[AWSRuntime] ECS session error while reading {file_path}, "
+                            f"content may be truncated"
+                        )
                     # Filter out ECS session messages
                     content = _filter_ecs_exec_output(stdout)
                     result[file_path] = content
