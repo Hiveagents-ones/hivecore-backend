@@ -642,12 +642,24 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         # For backwards compatibility, track updates
         requirements_updated = []  # All are now in created since we replace the whole list
 
+        # Update project name if AI generated one
+        project_name = chat_response.project_name
+        if project_name and conversation.project:
+            # Only update if current name is a temporary placeholder
+            current_name = conversation.project.name
+            if current_name.startswith('项目 ') or not current_name:
+                conversation.project.name = project_name
+                conversation.project.save(update_fields=['name'])
+                import logging
+                logging.getLogger(__name__).info(f"Updated project name to: {project_name}")
+
         # Build response with attachments
         response_data = {
             'user_message': MessageWithAttachmentsSerializer(user_message).data,
             'assistant_message': MessageSerializer(assistant_message).data,
             'requirements_created': RequirementSerializer(requirements_created, many=True).data,
             'requirements_updated': RequirementSerializer(requirements_updated, many=True).data,
+            'project_name': project_name,  # AI-generated project name
         }
 
         return Response(response_data, status=status.HTTP_201_CREATED)
@@ -838,11 +850,21 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                             conversation.completeness_assessment = completeness_assessment
                             conversation.save(update_fields=['completeness_assessment', 'updated_at'])
 
+                        # Update project name if AI generated one
+                        project_name = event.get('project_name')
+                        if project_name and conversation.project:
+                            current_name = conversation.project.name
+                            if current_name.startswith('项目 ') or not current_name:
+                                conversation.project.name = project_name
+                                conversation.project.save(update_fields=['name'])
+                                logging.getLogger(__name__).info(f"Updated project name to: {project_name}")
+
                         done_data = {
                             'user_message': {'id': user_message.id, 'type': 'user', 'content': user_content},
                             'assistant_message': {'id': assistant_message.id, 'type': 'assistant', 'content': full_content},
                             'requirements_created': requirements_created,
                             'completeness_assessment': completeness_assessment,
+                            'project_name': project_name,
                         }
                         yield f"event: done\ndata: {json.dumps(done_data)}\n\n"
                     elif event['type'] == 'error':

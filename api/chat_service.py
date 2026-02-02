@@ -28,10 +28,15 @@ REQUIREMENTS_TOOL = {
 
 即使用户只是打招呼或闲聊，也要调用此工具，此时 requirements 数组可以为空。
 如果用户描述了任何项目、功能、系统相关的内容，必须提取为需求并保存。
-同时必须评估当前需求列表的完善程度，帮助用户了解还需要补充哪些信息。""",
+同时必须评估当前需求列表的完善程度，帮助用户了解还需要补充哪些信息。
+当有明确需求时，必须生成一个简短有意义的项目名称。""",
     "input_schema": {
         "type": "object",
         "properties": {
+            "project_name": {
+                "type": "string",
+                "description": "根据需求生成的简短项目名称（4-15个字），要体现项目核心特征。例如：'健身房会员系统'、'旅行规划助手'、'团建活动策划'。如果需求不明确，可以暂时为空。"
+            },
             "requirements": {
                 "type": "array",
                 "description": "提取的需求列表，每个需求包含内容描述、类型和交付标准",
@@ -342,6 +347,7 @@ class ChatResponse:
     content: str
     requirements: list[ExtractedRequirement] = field(default_factory=list)
     completeness_assessment: CompletenessAssessment | None = None
+    project_name: str | None = None  # AI-generated project name based on requirements
     metadata: dict[str, Any] = field(default_factory=dict)
     referenced_files: list[str] = field(default_factory=list)  # Files mentioned in response
 
@@ -830,6 +836,7 @@ class AAChatService:
         text_content = ""
         requirements = []
         completeness_assessment = None
+        project_name = None
 
         for block in response.content:
             if block.type == "text":
@@ -838,6 +845,11 @@ class AAChatService:
                 # Extract requirements from tool input
                 tool_input = block.input
                 if isinstance(tool_input, dict):
+                    # Extract project name
+                    project_name = tool_input.get("project_name")
+                    if project_name:
+                        logger.info(f"[tool_use] Extracted project name: {project_name}")
+
                     for req_data in tool_input.get("requirements", []):
                         if req_data.get("content"):
                             requirements.append(ExtractedRequirement(
@@ -865,6 +877,7 @@ class AAChatService:
             content=text_content.strip(),
             requirements=requirements,
             completeness_assessment=completeness_assessment,
+            project_name=project_name,
             metadata={"extraction_method": "tool_use"},
         )
 
@@ -1094,6 +1107,7 @@ class AAChatService:
                     for r in mock_resp.requirements
                 ],
                 'completeness_assessment': mock_resp.completeness_assessment.to_dict() if mock_resp.completeness_assessment else None,
+                'project_name': mock_resp.project_name,
             }
             return
 
@@ -1229,12 +1243,18 @@ class AAChatService:
                                         content = "收到，我已经整理了您的需求。"
                                     logger.info(f"[stream] Generated fallback content: {content}")
 
+                                # Extract project name
+                                project_name = tool_input.get('project_name')
+                                if project_name:
+                                    logger.info(f"[stream] Extracted project name: {project_name}")
+
                                 # Yield done event with requirements and assessment
                                 yield {
                                     'type': 'done',
                                     'content': content,
                                     'requirements': requirements,
                                     'completeness_assessment': completeness_assessment,
+                                    'project_name': project_name,
                                     'extraction_method': 'tool_use',
                                 }
                                 return
@@ -1302,6 +1322,7 @@ class AAChatService:
                     'content': clean_content,
                     'requirements': final_requirements,
                     'completeness_assessment': fallback_assessment,
+                    'project_name': parsed.project_name if parsed else None,
                     'extraction_method': 'text_fallback',
                 }
 
@@ -1339,6 +1360,7 @@ class AAChatService:
                         for r in parsed.requirements
                     ],
                     'completeness_assessment': openai_assessment,
+                    'project_name': parsed.project_name,
                     'extraction_method': 'text_parse',
                 }
 
