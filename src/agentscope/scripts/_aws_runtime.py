@@ -703,6 +703,7 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
     def _generate_presigned_put_url(
         self,
         s3_key: str,
+        s3_bucket: str | None = None,
         content_type: str = "application/octet-stream",
         expires_in: int = 3600,
     ) -> str:
@@ -710,16 +711,18 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
 
         Args:
             s3_key: S3 object key.
+            s3_bucket: Target S3 bucket. Defaults to self.s3_bucket.
             content_type: Content-Type for the upload.
             expires_in: URL expiration time in seconds.
 
         Returns:
             `str`: Presigned PUT URL.
         """
+        bucket = s3_bucket or self.s3_bucket
         return self.s3_client.generate_presigned_url(
             "put_object",
             Params={
-                "Bucket": self.s3_bucket,
+                "Bucket": bucket,
                 "Key": s3_key,
                 "ContentType": content_type,
             },
@@ -813,9 +816,9 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
 
                 s3_key = f"{s3_prefix}/{file_path}"
 
-                # Generate presigned PUT URL
+                # Generate presigned PUT URL (use passed s3_bucket, not self.s3_bucket)
                 presigned_url = self._generate_presigned_put_url(
-                    s3_key, content_type, expires_in=300
+                    s3_key, s3_bucket=s3_bucket, content_type=content_type, expires_in=300
                 )
 
                 # Upload file using curl from inside the container
