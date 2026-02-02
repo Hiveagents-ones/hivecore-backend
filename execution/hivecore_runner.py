@@ -509,35 +509,61 @@ class HiveCoreRunner:
 
             logger.info(f"[HiveCoreRunner] Found {len(delivery_files)} delivery files to sync: {delivery_files}")
 
-            # 3. 读取文件内容
-            file_contents = await self._runtime_workspace.read_files_async(delivery_files, max_files=50)
-            if not file_contents:
-                logger.warning("[HiveCoreRunner] Failed to read file contents")
+            # 3. 构建 S3 路径前缀（多租户层级结构）
+            tenant_id = str(execution_round.tenant_id) if execution_round.tenant_id else None
+            project_id = execution_round.project_id
+            s3_bucket = getattr(settings, 'AWS_STORAGE_BUCKET_NAME', 'hivecore-media')
+
+            if tenant_id and project_id:
+                s3_prefix = f"tenants/{tenant_id}/projects/{project_id}/executions/{execution_round.id}"
+            elif tenant_id:
+                s3_prefix = f"tenants/{tenant_id}/executions/{execution_round.id}"
+            else:
+                s3_prefix = f"artifacts/{execution_round.id}"
+
+            # 4. 直接从 ECS 容器上传到 S3（避免 ECS exec 读取文件的不稳定性）
+            uploaded_files = await self._runtime_workspace.sync_files_to_s3_async(
+                files=delivery_files,
+                s3_bucket=s3_bucket,
+                s3_prefix=s3_prefix,
+                max_files=50,
+            )
+
+            if not uploaded_files:
+                logger.warning("[HiveCoreRunner] Failed to upload any files to S3")
                 return
 
-            logger.info(f"[HiveCoreRunner] Read {len(file_contents)} files")
+            logger.info(f"[HiveCoreRunner] Uploaded {len(uploaded_files)} files to S3")
 
-            # 4. 保存每个文件为 ExecutionArtifact
+            # 5. 为成功上传的文件创建 ExecutionArtifact 记录
             from execution.models import ExecutionArtifact
-            from execution.storage import store_artifact_content
             import os
 
-            for file_path, content in file_contents.items():
-                if not content:
-                    continue
+            # 语言映射
+            lang_map = {
+                '.py': ('python', 'text/x-python'),
+                '.js': ('javascript', 'text/javascript'),
+                '.ts': ('typescript', 'text/typescript'),
+                '.tsx': ('typescript', 'text/typescript-jsx'),
+                '.jsx': ('javascript', 'text/javascript-jsx'),
+                '.json': ('json', 'application/json'),
+                '.yaml': ('yaml', 'text/yaml'),
+                '.yml': ('yaml', 'text/yaml'),
+                '.md': ('markdown', 'text/markdown'),
+                '.html': ('html', 'text/html'),
+                '.css': ('css', 'text/css'),
+                '.sql': ('sql', 'text/x-sql'),
+            }
 
-                # 移除 delivery/ 或 working/agent-id/ 前缀，使文件路径更简洁
-                # delivery/src/App.js -> src/App.js
-                # working/general-project-developer/src/App.js -> src/App.js
+            for file_path, s3_key in uploaded_files.items():
+                # 移除 delivery/ 或 working/agent-id/ 前缀
                 clean_path = file_path
                 if file_path.startswith("delivery/"):
                     clean_path = file_path[len("delivery/"):]
                 elif file_path.startswith("working/"):
-                    # 移除 working/agent-id/ 前缀
-                    # 格式: working/<agent-id>/actual/path
-                    parts = file_path.split("/", 2)  # ['working', 'agent-id', 'actual/path']
+                    parts = file_path.split("/", 2)
                     if len(parts) >= 3:
-                        clean_path = parts[2]  # 取 actual/path 部分
+                        clean_path = parts[2]
                     else:
                         clean_path = file_path[len("working/"):]
 
@@ -545,39 +571,14 @@ class HiveCoreRunner:
                 ext = os.path.splitext(clean_path)[1].lower()
                 artifact_type = 'code'
                 language = ''
-                content_type = 'text/plain'
 
-                # 语言映射
-                lang_map = {
-                    '.py': ('python', 'text/x-python'),
-                    '.js': ('javascript', 'text/javascript'),
-                    '.ts': ('typescript', 'text/typescript'),
-                    '.tsx': ('typescript', 'text/typescript-jsx'),
-                    '.jsx': ('javascript', 'text/javascript-jsx'),
-                    '.json': ('json', 'application/json'),
-                    '.yaml': ('yaml', 'text/yaml'),
-                    '.yml': ('yaml', 'text/yaml'),
-                    '.md': ('markdown', 'text/markdown'),
-                    '.html': ('html', 'text/html'),
-                    '.css': ('css', 'text/css'),
-                    '.sql': ('sql', 'text/x-sql'),
-                }
                 if ext in lang_map:
-                    language, content_type = lang_map[ext]
+                    language, _ = lang_map[ext]
 
                 try:
-                    # 存储 artifact 内容到 S3（多租户层级结构）
-                    content_for_db, content_hash, size_bytes, s3_key = store_artifact_content(
-                        execution_round_id=str(execution_round.id),
-                        file_path=clean_path,
-                        content=content,
-                        content_type=content_type,
-                        tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
-                        project_id=execution_round.project_id,
-                    )
-
                     # 使用 sync_to_async 包装 ORM 操作
                     def _create_artifact():
+                        # 注意：文件内容直接存在 S3，不存在数据库
                         artifact, created = ExecutionArtifact.objects.update_or_create(
                             execution_round=execution_round,
                             file_path=clean_path,
@@ -586,14 +587,14 @@ class HiveCoreRunner:
                                 'artifact_type': artifact_type,
                                 'file_name': os.path.basename(clean_path),
                                 'language': language,
-                                'content': content_for_db,
-                                'content_hash': content_hash,
-                                'size_bytes': size_bytes,
+                                'content': '',  # 内容在 S3
+                                'content_hash': '',  # 可以后续计算
+                                'size_bytes': 0,  # 可以从 S3 获取
                                 's3_key': s3_key,
                             }
                         )
 
-                        # 同时创建/更新 File 记录，以便 file-tree API 能够返回执行生成的文件
+                        # 同时创建/更新 File 记录
                         from api.models import File
                         file_type_map = {
                             'code': File.FileType.CODE,
@@ -609,7 +610,7 @@ class HiveCoreRunner:
                             name=os.path.basename(clean_path),
                             defaults={
                                 'file_type': file_type_map.get(artifact_type, File.FileType.OTHER),
-                                'size': size_bytes,
+                                'size': 0,
                                 'description': f'Generated from execution round {execution_round.id}',
                             }
                         )
@@ -619,14 +620,14 @@ class HiveCoreRunner:
 
                     logger.info(
                         f"[HiveCoreRunner] Artifact {'created' if created else 'updated'}: "
-                        f"{clean_path} ({size_bytes} bytes)"
+                        f"{clean_path} -> s3://{s3_bucket}/{s3_key}"
                     )
 
                 except Exception as e:
                     logger.warning(f"[HiveCoreRunner] Failed to save artifact {clean_path}: {e}")
 
             await self._update_progress_async("syncing_files", "", "Files synced successfully", 95)
-            logger.info(f"[HiveCoreRunner] Synced {len(file_contents)} artifacts to database")
+            logger.info(f"[HiveCoreRunner] Synced {len(uploaded_files)} artifacts to S3")
 
         except Exception as e:
             logger.exception(f"[HiveCoreRunner] Error syncing workspace files: {e}")

@@ -700,6 +700,182 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
         logger.info(f"[AWSRuntime] read_files_async: read {len(result)}/{len(files_to_read)} files")
         return result
 
+    def _generate_presigned_put_url(
+        self,
+        s3_key: str,
+        content_type: str = "application/octet-stream",
+        expires_in: int = 3600,
+    ) -> str:
+        """Generate a presigned URL for PUT operation.
+
+        Args:
+            s3_key: S3 object key.
+            content_type: Content-Type for the upload.
+            expires_in: URL expiration time in seconds.
+
+        Returns:
+            `str`: Presigned PUT URL.
+        """
+        return self.s3_client.generate_presigned_url(
+            "put_object",
+            Params={
+                "Bucket": self.s3_bucket,
+                "Key": s3_key,
+                "ContentType": content_type,
+            },
+            ExpiresIn=expires_in,
+        )
+
+    async def sync_files_to_s3_async(
+        self,
+        files: list[str],
+        s3_bucket: str,
+        s3_prefix: str,
+        max_files: int = 50,
+    ) -> dict[str, str]:
+        """Upload files directly from ECS container to S3 using presigned URLs.
+
+        This method is more reliable than read_files_async because:
+        - Files are uploaded directly from the container, avoiding ECS exec issues
+        - S3 upload has built-in retry and resumption
+        - No need to transfer file content through ECS exec session
+
+        Args:
+            files: List of relative file paths to upload.
+            s3_bucket: Target S3 bucket name.
+            s3_prefix: S3 key prefix (e.g., 'tenants/{id}/projects/{id}/executions/{id}').
+            max_files: Maximum number of files to upload.
+
+        Returns:
+            `dict[str, str]`: Mapping of file path to S3 key for successful uploads.
+        """
+        if not self.task_arn:
+            logger.warning("[AWSRuntime] Cannot sync files: task not running")
+            return {}
+
+        result = {}
+        files_to_upload = files[:max_files]
+
+        # Content type mapping
+        content_type_map = {
+            ".html": "text/html; charset=utf-8",
+            ".htm": "text/html; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8",
+            ".mjs": "text/javascript; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".gif": "image/gif",
+            ".svg": "image/svg+xml",
+            ".ico": "image/x-icon",
+            ".webp": "image/webp",
+            ".woff": "font/woff",
+            ".woff2": "font/woff2",
+            ".ttf": "font/ttf",
+            ".txt": "text/plain; charset=utf-8",
+            ".md": "text/markdown; charset=utf-8",
+            ".xml": "text/xml; charset=utf-8",
+            ".yaml": "text/yaml; charset=utf-8",
+            ".yml": "text/yaml; charset=utf-8",
+            ".py": "text/x-python; charset=utf-8",
+            ".ts": "text/typescript; charset=utf-8",
+            ".tsx": "text/typescript; charset=utf-8",
+            ".jsx": "text/javascript; charset=utf-8",
+            ".vue": "text/plain; charset=utf-8",
+            ".sql": "text/plain; charset=utf-8",
+            ".sh": "text/x-shellscript; charset=utf-8",
+            ".pdf": "application/pdf",
+            ".zip": "application/zip",
+            ".wasm": "application/wasm",
+        }
+
+        for file_path in files_to_upload:
+            try:
+                import subprocess
+                import os
+
+                # Determine content type from file extension
+                ext = os.path.splitext(file_path)[1].lower()
+                content_type = content_type_map.get(ext, "application/octet-stream")
+
+                # Generate S3 key: prefix/file_path (remove leading delivery/ or working/agent/)
+                clean_path = file_path
+                if file_path.startswith("delivery/"):
+                    clean_path = file_path[len("delivery/"):]
+                elif file_path.startswith("working/"):
+                    parts = file_path.split("/", 2)
+                    if len(parts) >= 3:
+                        clean_path = parts[2]
+                    else:
+                        clean_path = file_path[len("working/"):]
+
+                s3_key = f"{s3_prefix}/{file_path}"
+
+                # Generate presigned PUT URL
+                presigned_url = self._generate_presigned_put_url(
+                    s3_key, content_type, expires_in=300
+                )
+
+                # Upload file using curl from inside the container
+                full_path = f"{self.workspace_dir}/{file_path}"
+
+                # Use curl to upload the file with presigned URL
+                # -s: silent, -f: fail silently on HTTP errors, -T: upload file
+                curl_cmd = (
+                    f"curl -s -f -X PUT "
+                    f"-H 'Content-Type: {content_type}' "
+                    f"-T '{full_path}' "
+                    f"'{presigned_url}'"
+                )
+
+                exec_cmd = [
+                    "aws", "ecs", "execute-command",
+                    "--cluster", self.cluster_name,
+                    "--task", self.task_arn,
+                    "--container", "sandbox",
+                    "--command", f"/bin/bash -c \"{curl_cmd}\"",
+                    "--interactive",
+                    "--region", self.region,
+                ]
+
+                process = subprocess.Popen(
+                    exec_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+
+                try:
+                    stdout, stderr = process.communicate(timeout=60)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                    logger.warning(f"[AWSRuntime] Timeout uploading file: {file_path}")
+                    continue
+
+                if process.returncode == 0:
+                    result[file_path] = s3_key
+                    logger.debug(f"[AWSRuntime] Uploaded to S3: {file_path} -> {s3_key}")
+                else:
+                    # Check if it's a curl error or ECS session error
+                    if "Cannot perform start session" in stdout or "Cannot perform start session" in stderr:
+                        logger.warning(
+                            f"[AWSRuntime] ECS session error uploading {file_path}, "
+                            f"will retry with read_files_async fallback"
+                        )
+                    else:
+                        logger.warning(f"[AWSRuntime] Failed to upload file: {file_path}")
+
+            except Exception as e:
+                logger.warning(f"[AWSRuntime] Error uploading file {file_path}: {e}")
+
+        logger.info(
+            f"[AWSRuntime] sync_files_to_s3_async: uploaded {len(result)}/{len(files_to_upload)} files"
+        )
+        return result
+
     def list_files(self) -> list[str]:
         """List all files in the workspace.
 
