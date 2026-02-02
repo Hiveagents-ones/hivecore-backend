@@ -17,8 +17,10 @@ from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
-# Threshold for storing content in S3 vs database (100KB)
-S3_THRESHOLD_BYTES = 100 * 1024
+# Threshold for storing content in S3 vs database
+# Set to 0 to always use S3 (recommended for production)
+# Code files should always be stored in S3, not in database
+S3_THRESHOLD_BYTES = 0
 
 # Max content size for direct download (10MB)
 MAX_DIRECT_DOWNLOAD_BYTES = 10 * 1024 * 1024
@@ -104,10 +106,18 @@ def generate_s3_key(
     execution_round_id: str,
     file_path: str,
     content_hash: str,
+    tenant_id: str = None,
+    project_id: int = None,
 ) -> str:
-    """Generate S3 key for an artifact.
+    """Generate S3 key for an artifact with multi-tenant hierarchy.
 
-    Format: artifacts/{execution_round_id}/{content_hash[:8]}/{file_path}
+    Format: tenants/{tenant_id}/projects/{project_id}/executions/{execution_round_id}/{file_path}
+
+    This hierarchy supports:
+    - Multi-tenant isolation at the top level
+    - Project-level organization within each tenant
+    - Execution round grouping for versioning
+    - Clean file paths for static hosting compatibility
 
     Args:
         execution_round_id (`str`):
@@ -115,7 +125,11 @@ def generate_s3_key(
         file_path (`str`):
             Relative file path
         content_hash (`str`):
-            SHA256 hash of content
+            SHA256 hash of content (used for deduplication, not in path)
+        tenant_id (`str`, optional):
+            Tenant UUID for multi-tenant isolation
+        project_id (`int`, optional):
+            Project ID for project-level organization
 
     Returns:
         `str`:
@@ -124,7 +138,14 @@ def generate_s3_key(
     # Sanitize file path
     clean_path = file_path.lstrip('/')
 
-    return f"artifacts/{execution_round_id}/{content_hash[:8]}/{clean_path}"
+    # Build hierarchical path
+    if tenant_id and project_id:
+        return f"tenants/{tenant_id}/projects/{project_id}/executions/{execution_round_id}/{clean_path}"
+    elif tenant_id:
+        return f"tenants/{tenant_id}/executions/{execution_round_id}/{clean_path}"
+    else:
+        # Fallback for backward compatibility
+        return f"artifacts/{execution_round_id}/{content_hash[:8]}/{clean_path}"
 
 
 def upload_to_s3(
@@ -310,10 +331,15 @@ def store_artifact_content(
     file_path: str,
     content: bytes | str,
     content_type: str = 'application/octet-stream',
+    tenant_id: str = None,
+    project_id: int = None,
 ) -> Tuple[str, str, int, str]:
-    """Store artifact content with automatic S3/DB decision.
+    """Store artifact content in S3 with multi-tenant hierarchy.
 
-    Stores small files in database, large files in S3.
+    All artifacts are stored in S3 for:
+    - Better scalability (database stays lightweight)
+    - Static hosting compatibility (CloudFront can serve directly)
+    - Multi-tenant isolation via path hierarchy
 
     Args:
         execution_round_id (`str`):
@@ -324,14 +350,18 @@ def store_artifact_content(
             File content
         content_type (`str`, optional):
             MIME content type
+        tenant_id (`str`, optional):
+            Tenant UUID for multi-tenant isolation
+        project_id (`int`, optional):
+            Project ID for project-level organization
 
     Returns:
         `tuple[str, str, int, str]`:
             Tuple of (content_for_db, content_hash, size_bytes, s3_key)
-            - content_for_db: Content to store in DB (empty if S3)
+            - content_for_db: Always empty (content in S3)
             - content_hash: SHA256 hash
             - size_bytes: Content size
-            - s3_key: S3 key if stored in S3, else empty string
+            - s3_key: S3 key where content is stored
     """
     # Convert to bytes for consistent handling
     if isinstance(content, str):
@@ -348,8 +378,14 @@ def store_artifact_content(
     content_hash = compute_content_hash(content_bytes)
 
     if should_use_s3(size_bytes):
-        # Store in S3
-        s3_key = generate_s3_key(execution_round_id, file_path, content_hash)
+        # Store in S3 with multi-tenant hierarchy
+        s3_key = generate_s3_key(
+            execution_round_id,
+            file_path,
+            content_hash,
+            tenant_id=tenant_id,
+            project_id=project_id,
+        )
 
         if upload_to_s3(content_bytes, s3_key, content_type):
             # Content stored in S3, don't duplicate in DB
@@ -359,7 +395,7 @@ def store_artifact_content(
             logger.warning(f"S3 upload failed, storing in DB: {file_path}")
             return content_str, content_hash, size_bytes, ''
     else:
-        # Store in database
+        # S3 not enabled, store in database
         return content_str, content_hash, size_bytes, ''
 
 
@@ -391,9 +427,9 @@ def get_artifact_content(artifact) -> Optional[str | bytes]:
 
 
 def migrate_artifact_to_s3(artifact) -> bool:
-    """Migrate an artifact from DB to S3.
+    """Migrate an artifact from DB to S3 with multi-tenant hierarchy.
 
-    Useful for batch migration of large artifacts.
+    Useful for batch migration of existing artifacts stored in database.
 
     Args:
         artifact (`ExecutionArtifact`):
@@ -412,11 +448,18 @@ def migrate_artifact_to_s3(artifact) -> bool:
 
     content_bytes = artifact.content.encode('utf-8')
 
-    # Generate S3 key
+    # Get tenant and project info from execution round
+    execution_round = artifact.execution_round
+    tenant_id = str(execution_round.tenant_id) if execution_round.tenant_id else None
+    project_id = execution_round.project_id
+
+    # Generate S3 key with multi-tenant hierarchy
     s3_key = generate_s3_key(
         str(artifact.execution_round_id),
         artifact.file_path,
         artifact.content_hash or compute_content_hash(content_bytes),
+        tenant_id=tenant_id,
+        project_id=project_id,
     )
 
     # Upload to S3

@@ -566,12 +566,14 @@ class HiveCoreRunner:
                     language, content_type = lang_map[ext]
 
                 try:
-                    # 存储 artifact 内容（自动决定存储在 DB 还是 S3）
+                    # 存储 artifact 内容到 S3（多租户层级结构）
                     content_for_db, content_hash, size_bytes, s3_key = store_artifact_content(
                         execution_round_id=str(execution_round.id),
                         file_path=clean_path,
                         content=content,
                         content_type=content_type,
+                        tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
+                        project_id=execution_round.project_id,
                     )
 
                     # 使用 sync_to_async 包装 ORM 操作

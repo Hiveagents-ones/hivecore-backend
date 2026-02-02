@@ -1070,12 +1070,14 @@ def sync_artifact_from_workspace(
     }
     content_type = content_type_map.get(ext, 'text/plain')
 
-    # Store content with automatic S3/DB decision
+    # Store content to S3 with multi-tenant hierarchy
     content_for_db, content_hash, size_bytes, s3_key = store_artifact_content(
         execution_round_id=execution_round_id,
         file_path=file_path,
         content=content,
         content_type=content_type,
+        tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
+        project_id=execution_round.project_id,
     )
 
     # Create or update artifact record
