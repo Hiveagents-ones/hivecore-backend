@@ -70,6 +70,67 @@ def _is_s3_enabled() -> bool:
     return getattr(settings, 'USE_AWS', False)
 
 
+def get_content_type_for_file(file_path: str) -> str:
+    """Get appropriate Content-Type based on file extension.
+
+    Args:
+        file_path (`str`):
+            File path to determine content type from
+
+    Returns:
+        `str`:
+            MIME content type
+    """
+    import os
+    ext = os.path.splitext(file_path)[1].lower()
+
+    content_type_map = {
+        # HTML
+        '.html': 'text/html; charset=utf-8',
+        '.htm': 'text/html; charset=utf-8',
+        # CSS
+        '.css': 'text/css; charset=utf-8',
+        # JavaScript
+        '.js': 'text/javascript; charset=utf-8',
+        '.mjs': 'text/javascript; charset=utf-8',
+        # JSON
+        '.json': 'application/json; charset=utf-8',
+        # Images
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.gif': 'image/gif',
+        '.svg': 'image/svg+xml',
+        '.ico': 'image/x-icon',
+        '.webp': 'image/webp',
+        # Fonts
+        '.woff': 'font/woff',
+        '.woff2': 'font/woff2',
+        '.ttf': 'font/ttf',
+        '.eot': 'application/vnd.ms-fontobject',
+        # Text
+        '.txt': 'text/plain; charset=utf-8',
+        '.md': 'text/markdown; charset=utf-8',
+        '.xml': 'text/xml; charset=utf-8',
+        '.yaml': 'text/yaml; charset=utf-8',
+        '.yml': 'text/yaml; charset=utf-8',
+        # Code (text)
+        '.py': 'text/x-python; charset=utf-8',
+        '.ts': 'text/typescript; charset=utf-8',
+        '.tsx': 'text/typescript; charset=utf-8',
+        '.jsx': 'text/javascript; charset=utf-8',
+        '.vue': 'text/plain; charset=utf-8',
+        '.sql': 'text/plain; charset=utf-8',
+        '.sh': 'text/x-shellscript; charset=utf-8',
+        # Other
+        '.pdf': 'application/pdf',
+        '.zip': 'application/zip',
+        '.wasm': 'application/wasm',
+    }
+
+    return content_type_map.get(ext, 'application/octet-stream')
+
+
 def compute_content_hash(content: bytes | str) -> str:
     """Compute SHA256 hash of content.
 
@@ -462,8 +523,11 @@ def migrate_artifact_to_s3(artifact) -> bool:
         project_id=project_id,
     )
 
-    # Upload to S3
-    if upload_to_s3(content_bytes, s3_key):
+    # Determine content type from file path
+    content_type = get_content_type_for_file(artifact.file_path)
+
+    # Upload to S3 with correct content type
+    if upload_to_s3(content_bytes, s3_key, content_type=content_type):
         # Update artifact
         artifact.s3_key = s3_key
         artifact.content = ''  # Clear DB content
