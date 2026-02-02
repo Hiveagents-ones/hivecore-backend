@@ -221,7 +221,7 @@ class PreviewDecisionService:
 {key_files_content}
 
 ## 判断标准
-1. 如果只是静态 HTML/CSS/JS 文件（没有需要构建的框架），无需预览服务，可直接展示
+1. 如果只是静态 HTML/CSS/JS 文件（没有需要构建的框架），需要预览服务，使用简单HTTP服务器
 2. 如果包含前端框架项目（React, Vue, Next.js, Vite 等），需要预览服务
 3. 如果包含后端项目（Python, Node.js, Go 等），需要预览服务
 4. 如果包含前后端，属于全栈项目，需要预览服务
@@ -244,8 +244,9 @@ class PreviewDecisionService:
 ```
 
 注意：
-- static 类型不需要预览服务
+- **所有项目都需要预览服务**，包括静态HTML
 - **重要**：start_command 必须确保服务绑定到 0.0.0.0（允许外部访问），而不是 localhost
+  - 静态HTML：使用 `python -m http.server 8081 --bind 0.0.0.0`
   - Vite 项目：使用 `npm run dev -- --host --port 8081` 或 `npx vite --host --port 8081`
   - Next.js 项目：使用 `npm run dev -- -H 0.0.0.0 -p 8081`
   - Python Flask：使用 `flask run --host=0.0.0.0 --port=8081`
@@ -362,11 +363,15 @@ class PreviewDecisionService:
 
         # Check for static files only
         if "index.html" in artifact_summary.lower():
-            # Pure static site
+            # Pure static site - serve with simple HTTP server
             return PreviewDecision(
-                needs_preview=False,
-                reason="Static HTML site, no preview service needed",
+                needs_preview=True,
+                reason="Static HTML site, using simple HTTP server",
                 preview_type="static",
+                config=PreviewConfig(
+                    start_command="python -m http.server 8081 --bind 0.0.0.0",
+                    port=8081,
+                ),
             )
 
         # Default: no preview
