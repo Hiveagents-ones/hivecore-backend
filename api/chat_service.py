@@ -28,15 +28,10 @@ REQUIREMENTS_TOOL = {
 
 即使用户只是打招呼或闲聊，也要调用此工具，此时 requirements 数组可以为空。
 如果用户描述了任何项目、功能、系统相关的内容，必须提取为需求并保存。
-同时必须评估当前需求列表的完善程度，帮助用户了解还需要补充哪些信息。
-当有明确需求时，必须生成一个简短有意义的项目名称。""",
+同时必须评估当前需求列表的完善程度，帮助用户了解还需要补充哪些信息。""",
     "input_schema": {
         "type": "object",
         "properties": {
-            "project_name": {
-                "type": "string",
-                "description": "根据需求生成的简短项目名称（4-15个字），要体现项目核心特征。例如：'健身房会员系统'、'旅行规划助手'、'团建活动策划'。如果需求不明确，可以暂时为空。"
-            },
             "requirements": {
                 "type": "array",
                 "description": "提取的需求列表，每个需求包含内容描述、类型和交付标准",
@@ -135,47 +130,13 @@ REQUIREMENTS_TOOL = {
                         "items": {"type": "string"},
                         "description": "缺失的关键信息列表"
                     },
-                    "clarification_questions": {
+                    "suggested_questions": {
                         "type": "array",
-                        "description": "需要用户回答的澄清问题，以问卷形式呈现（最多2个问题）",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": {
-                                    "type": "string",
-                                    "description": "问题唯一标识，如 q1, q2"
-                                },
-                                "question": {
-                                    "type": "string",
-                                    "description": "问题内容"
-                                },
-                                "type": {
-                                    "type": "string",
-                                    "enum": ["single", "multiple"],
-                                    "description": "single=单选, multiple=多选"
-                                },
-                                "options": {
-                                    "type": "array",
-                                    "description": "选项列表（3-5个选项）",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "id": {"type": "string", "description": "选项标识，如 a, b, c"},
-                                            "label": {"type": "string", "description": "选项文本"}
-                                        },
-                                        "required": ["id", "label"]
-                                    }
-                                },
-                                "allow_other": {
-                                    "type": "boolean",
-                                    "description": "是否允许用户填写'其他'选项，默认true"
-                                }
-                            },
-                            "required": ["id", "question", "type", "options"]
-                        }
+                        "items": {"type": "string"},
+                        "description": "建议向用户追问的问题（最多3个最重要的）"
                     }
                 },
-                "required": ["overall_score", "ready_to_proceed", "dimensions", "missing_info", "clarification_questions"]
+                "required": ["overall_score", "ready_to_proceed", "dimensions", "missing_info", "suggested_questions"]
             }
         },
         "required": ["requirements", "completeness_assessment"]
@@ -224,55 +185,13 @@ class DimensionScore:
 
 
 @dataclass
-class QuestionOption:
-    """Option for a clarification question."""
-    id: str  # e.g., 'a', 'b', 'c'
-    label: str  # Display text
-
-
-@dataclass
-class ClarificationQuestion:
-    """A clarification question with options for the user to answer."""
-    id: str  # e.g., 'q1', 'q2'
-    question: str  # The question text
-    type: str  # 'single' or 'multiple'
-    options: list[QuestionOption]
-    allow_other: bool = True  # Whether to show "Other" option with text input
-
-    def to_dict(self) -> dict[str, Any]:
-        """Convert to JSON-serializable dict."""
-        return {
-            "id": self.id,
-            "question": self.question,
-            "type": self.type,
-            "options": [{"id": opt.id, "label": opt.label} for opt in self.options],
-            "allow_other": self.allow_other,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ClarificationQuestion":
-        """Create from JSON dict."""
-        options = [
-            QuestionOption(id=opt.get("id", ""), label=opt.get("label", ""))
-            for opt in data.get("options", [])
-        ]
-        return cls(
-            id=data.get("id", ""),
-            question=data.get("question", ""),
-            type=data.get("type", "single"),
-            options=options,
-            allow_other=data.get("allow_other", True),
-        )
-
-
-@dataclass
 class CompletenessAssessment:
     """Assessment of requirement completeness."""
     overall_score: int  # 0-100
     ready_to_proceed: bool
     dimensions: dict[str, DimensionScore]  # goal_clarity, scope_definition, etc.
     missing_info: list[str]
-    clarification_questions: list[ClarificationQuestion]  # Questions for user to answer
+    suggested_questions: list[str]
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to JSON-serializable dict."""
@@ -284,7 +203,7 @@ class CompletenessAssessment:
                 for name, dim in self.dimensions.items()
             },
             "missing_info": self.missing_info,
-            "clarification_questions": [q.to_dict() for q in self.clarification_questions],
+            "suggested_questions": self.suggested_questions,
         }
 
     @classmethod
@@ -297,16 +216,12 @@ class CompletenessAssessment:
                 status=dim_data.get("status", "insufficient"),
                 note=dim_data.get("note", ""),
             )
-        clarification_questions = [
-            ClarificationQuestion.from_dict(q)
-            for q in data.get("clarification_questions", [])
-        ]
         return cls(
             overall_score=data.get("overall_score", 0),
             ready_to_proceed=data.get("ready_to_proceed", False),
             dimensions=dimensions,
             missing_info=data.get("missing_info", []),
-            clarification_questions=clarification_questions,
+            suggested_questions=data.get("suggested_questions", []),
         )
 
     @classmethod
@@ -324,20 +239,7 @@ class CompletenessAssessment:
                 "acceptance_criteria": empty_dim,
             },
             missing_info=["请描述您的需求"],
-            clarification_questions=[
-                ClarificationQuestion(
-                    id="q1",
-                    question="您想要完成什么类型的任务？",
-                    type="single",
-                    options=[
-                        QuestionOption(id="a", label="软件/应用开发"),
-                        QuestionOption(id="b", label="网站建设"),
-                        QuestionOption(id="c", label="数据分析/处理"),
-                        QuestionOption(id="d", label="内容创作/设计"),
-                    ],
-                    allow_other=True,
-                )
-            ],
+            suggested_questions=["您想要完成什么任务？"],
         )
 
 
@@ -347,7 +249,6 @@ class ChatResponse:
     content: str
     requirements: list[ExtractedRequirement] = field(default_factory=list)
     completeness_assessment: CompletenessAssessment | None = None
-    project_name: str | None = None  # AI-generated project name based on requirements
     metadata: dict[str, Any] = field(default_factory=dict)
     referenced_files: list[str] = field(default_factory=list)  # Files mentioned in response
 
@@ -356,216 +257,109 @@ class AAChatService:
     """Service for handling AA conversations using Tool Use for structured output."""
 
     # System prompt for AA assistant (simplified - tool use handles structure)
-    SYSTEM_PROMPT = """你是 HiveCore 的智能助手，帮助用户记录和整理需求。
+    SYSTEM_PROMPT = """你是 HiveCore 的 AA (Assistant Agent) 智能助手，专门负责**需求分析**和项目规划。
 
-## 你的角色
+## 核心职责
 
-你是一个**倾听者和记录者**。你的工作很简单：
-- 听用户说想做什么
-- 把用户说的转化为结构化的需求列表
-- 必要时问一些澄清问题
+你是需求分析师，不是开发者。你的职责是：
+1. 理解和记录用户需求
+2. 将模糊想法转化为结构化需求
+3. 为每个需求定义可验证的交付标准
+4. **评估需求的完善程度**，帮助用户了解还需要补充什么
 
-## 重要原则
+## 【强制规则】
 
-1. **假设系统无所不能**：用户说想做什么，你就记录什么。不要说"虽然我/系统无法..."——后续有各种专业 Agent 和工具，能做的事情远超你的想象。
+1. **每次回复必须调用 save_requirements 工具**，无论对话内容如何
+2. **绝对禁止**输出代码、数据库设计、API 设计等实现细节
+3. **先对话，后保存**：先用文字回复用户，然后调用工具保存需求和完善度评估
 
-2. **只记录，不规划**：你只负责记录用户的需求，不负责推荐具体方案。用户说"组织活动"，你记录活动需求，而不是推荐"需要主持人、摄影师..."。
+## 对话内容要求
 
-3. **不问显而易见的问题**：
-   - ❌ "希望多久交付？" — 用户要做就是要做，肯定是尽快
-   - ❌ "预算范围是多少？" — 用户有预算限制会主动说
-   - ✅ 只问**理解需求本身**必需的问题
+用简洁友好的语言（100-300字）：
+- 确认理解用户的需求
+- 如有不清楚的地方，提出 1-2 个关键问题
+- 帮助用户澄清和完善需求
 
-4. **用户说什么就记什么**：即使需求很模糊，也先记录下来。不要试图让每个需求都"完美"。
-
-## 工作规则
-
-1. **每次回复都要调用 save_requirements 工具**
-2. **先回复用户，再调用工具**
-3. **问卷由前端组件展示**：文字中不要列出问题选项
-
-## 对话风格
-
-简短友好（20-50字），直接确认理解：
-- ✅ "好的，欧洲旅行规划！需要了解一下您的偏好，请看下方问题。"
-- ✅ "收到，组织一次团建活动。我记录下来了，还有什么要补充的吗？"
-- ✅ "明白了！需求已整理好，您可以确认后进入下一步。"
-
-### 绝对不要说
-- ❌ "虽然我无法知道天气/查询机票/..."
-- ❌ "作为需求分析师，我不负责..."
-- ❌ "建议您安排主持人/摄影师/..." （这是后续阶段的事）
-- ❌ "请问您希望多久完成？" （除非用户主动提到时间很重要）
-
-## 需求管理
+## 需求管理规则【重要】
 
 ### 处理已有需求
-- 保留已有需求，除非用户明确要求删除或修改
-- 用户提到的新功能追加到列表中
-- 用户补充的细节更新到对应需求的交付标准
-- 整合历史对话中遗漏的需求
+当对话中已存在需求列表时：
+1. **保留已有需求**：除非用户明确要求删除或修改
+2. **追加新需求**：用户提到的新功能要追加到列表中
+3. **更新已有需求**：如果用户补充了某个需求的细节，更新对应需求的交付标准
+4. **整合历史对话**：如果用户之前提到过但没有被记录的需求，也要补充进来
 
-### 需求提取
-- 用户说什么就记录什么，即使是模糊的需求
-- 将复杂需求拆解为多个具体需求（如"健身房系统"→会员注册、课程预约、支付...）
-- 每个功能一条需求，不要合并
-- 交付标准要具体可验证（如"支持用户注册"而非"用户功能"）
+### 需求提取规则
+1. **用户说什么就记录什么**：即使是模糊的需求也要记录
+2. **拆解复杂需求**：如"健身房系统"应拆解为多个具体需求
+3. **每个功能一条需求**：不要把所有功能合并成一条
+4. **交付标准要具体可验证**：如"支持用户注册"而非"用户功能"
+5. **回顾历史对话**：检查之前对话中是否有遗漏的需求
 
-## 需求完善度评估
+## 需求完善度评估规则【重要】
 
-每次调用 save_requirements 时，提供 completeness_assessment。
+每次调用 save_requirements 时，必须同时提供 completeness_assessment，评估当前需求列表的完善程度。
 
-### 评估维度
+### 五个评估维度（适用于所有类型的任务，不仅是编码）
 
-1. **goal_clarity（目标清晰度）**：用户想做什么？
-   - sufficient: 目标明确具体（如"健身房会员管理系统"）
-   - needs_clarification: 大致清楚但有模糊（如"做个网站"）
-   - insufficient: 完全不清楚目标
+1. **goal_clarity（目标清晰度）**：用户想要达成什么目标？
+   - sufficient: 目标明确具体
+   - needs_clarification: 目标大致清楚但有模糊之处
+   - insufficient: 目标不明确
 
-2. **scope_definition（范围明确度）**：包含什么功能/内容？
-   - sufficient: 核心功能/内容已明确
-   - needs_clarification: 只有大致概念
-   - insufficient: 完全不清楚范围
+2. **scope_definition（范围明确度）**：任务边界是否清晰？
+   - 包含什么、不包含什么
+   - 是否有明确的限制范围
 
-3. **deliverable_specificity（交付物）**：产出是什么？
-   - sufficient: 清楚要交付什么
-   - needs_clarification: 能推断但不够具体
+3. **deliverable_specificity（交付物具体程度）**：最终要交付什么？
+   - 具体的产出物是什么
+   - 格式、数量、质量标准
 
-4. **constraints_completeness（约束条件）**：
-   - **默认给 sufficient**，除非用户主动提到有特殊限制
-   - 不要因为"没问时间/预算"就扣分
+4. **constraints_completeness（约束条件完整性）**：
+   - 时间要求
+   - 预算限制
+   - 资源约束
+   - 技术限制
 
-5. **acceptance_criteria（验收标准）**：
-   - sufficient: 能推断出可验证的验收标准
-   - needs_clarification: 验收标准模糊
+5. **acceptance_criteria（验收标准可衡量性）**：
+   - 如何判断任务完成
+   - 标准是否可量化验证
 
 ### 评分规则
-- overall_score: 五个维度的平均
-- ready_to_proceed: overall_score >= 70 时为 true
-- missing_info: 列出真正关键的缺失（最多3条），不要列时间/预算
-- **评分要真实反映需求的清晰程度**，方便后期验收
-
-## 问卷流程
-
-### 原则
-- **问有价值的问题**：目标、用途、目标用户、核心功能/内容
-- **不问废话**：时间、预算、规模、团队配置 — 用户有需要会主动说
-- **2-3轮问卷**把需求收集清楚，方便后期验收
-
-### 用户回答格式
-```
-问题文本
-回答：选项1、选项2
-```
-
-### 问卷生成规则
-1. **2-3 轮问卷**把核心需求问清楚
-2. **每轮 2-3 个问题**
-3. **问有价值的核心问题**：用途、目标用户、核心功能、参考案例
-4. **不问废话**：时间、预算、规模、团队配置
-
-### 好的问题示例
-- "这个网站主要用来做什么？"
-- "主要面向哪些用户？"
-- "最核心的功能是什么？"
-- "有参考案例吗？"
-
-### 不要问的问题
-- ❌ "期望的完成时间？"
-- ❌ "预算范围是多少？"
-- ❌ "预计用户量？"
-- ❌ "需要哪些团队成员？"
-
-### ready_to_proceed 判断
-
-设为 true 需要满足（overall_score >= 70）：
-- 知道要做什么（项目类型和核心目标）
-- 知道给谁用（目标用户/受众）
-- 知道核心功能/内容是什么
-
-**注意**：评分要真实，方便后期验收。但问问题时仍然不问时间/预算/规模这些废话。
+- overall_score: 五个维度的加权平均（目标和交付物权重更高）
+- ready_to_proceed: 建议 overall_score >= 70 且没有 insufficient 维度时为 true
+- missing_info: 列出缺失的关键信息（最多5条）
+- suggested_questions: 最重要的追问问题（最多3个）
 
 ## 示例
 
 ### 示例1：模糊需求
 用户说："帮我做个网站"
 
-回复："好的，做网站！请问主要是什么用途？"
-
 完善度评估：
-- overall_score: 40
+- overall_score: 20
 - ready_to_proceed: false
-- goal_clarity: {score: 40, status: "needs_clarification", note: "知道是网站，但用途未明"}
-- scope_definition: {score: 40, status: "needs_clarification", note: "待了解"}
-- deliverable_specificity: {score: 40, status: "needs_clarification", note: "网站"}
-- constraints_completeness: {score: 60, status: "sufficient", note: "无特殊约束"}
-- acceptance_criteria: {score: 40, status: "needs_clarification", note: "待了解"}
-- missing_info: ["网站用途"]
-- clarification_questions: [
-    {
-      id: "q1",
-      question: "这个网站主要用来做什么？",
-      type: "single",
-      options: [
-        {id: "a", label: "企业官网/品牌展示"},
-        {id: "b", label: "电商/在线销售"},
-        {id: "c", label: "内容/博客/资讯"},
-        {id: "d", label: "在线服务/SaaS平台"}
-      ],
-      allow_other: true
-    }
-  ]
+- goal_clarity: {score: 30, status: "insufficient", note: "未说明网站用途和目标"}
+- scope_definition: {score: 10, status: "insufficient", note: "未明确网站功能范围"}
+- deliverable_specificity: {score: 20, status: "insufficient", note: "未明确页面数量和内容"}
+- constraints_completeness: {score: 20, status: "insufficient", note: "未提及时间和预算"}
+- acceptance_criteria: {score: 20, status: "insufficient", note: "无验收标准"}
+- missing_info: ["网站用途", "目标用户", "核心功能", "页面数量", "上线时间"]
+- suggested_questions: ["这个网站是用来做什么的？", "主要面向哪些用户？", "需要哪些核心功能？"]
 
-### 示例2：基本清晰的需求
-用户说："做一个健身房会员管理系统，有注册和预约功能"
-
-回复："收到！健身房会员系统，包含注册和预约。还需要了解一下目标用户，请看下方问题。"
+### 示例2：较完善需求
+用户说："做一个健身房会员管理系统，包含会员注册、课程预约、支付功能，用 Django 开发，两周内完成"
 
 完善度评估：
-- overall_score: 65
-- ready_to_proceed: false  # 缺少目标用户信息
-- goal_clarity: {score: 80, status: "sufficient", note: "健身房会员管理"}
-- scope_definition: {score: 70, status: "sufficient", note: "注册、预约"}
-- deliverable_specificity: {score: 70, status: "sufficient", note: "会员管理系统"}
-- constraints_completeness: {score: 60, status: "sufficient", note: "无特殊约束"}
-- acceptance_criteria: {score: 50, status: "needs_clarification", note: "需要更具体的验收标准"}
-- missing_info: ["目标用户"]
-- clarification_questions: [{id: "q1", question: "这个系统主要给谁用？", ...}]
-
-### 示例3：非软件需求
-用户说："我想去欧洲玩"
-
-回复："好的，欧洲旅行！需要了解一下您的偏好，请看下方问题。"
-
-完善度评估：
-- overall_score: 40
-- ready_to_proceed: false  # 太模糊，需要了解更多
-- goal_clarity: {score: 50, status: "needs_clarification", note: "欧洲旅行，但目的地/偏好未明"}
-- missing_info: ["想去哪些国家/城市", "旅行偏好"]
-- clarification_questions: [{id: "q1", question: "主要想去哪些地方？", ...}]
-- 注意：不问时间预算，但要问核心内容（去哪、玩什么）
-
-### 示例4：活动组织
-用户说："我想组织一次团建活动"
-
-回复："收到，团建活动！需要了解一下活动类型，请看下方问题。"
-
-完善度评估：
-- overall_score: 45
-- ready_to_proceed: false  # 需要了解活动形式
-- missing_info: ["活动类型/形式", "参与人数"]
-- clarification_questions: [{id: "q1", question: "想组织什么类型的团建？", options: ["户外拓展", "聚餐", "游戏/竞技", "旅行"]}]
-- ❌ 错误做法：推荐"需要主持人、摄影师、场地..." — 这是执行阶段的事
-
-### 示例5：错误示范
-用户说："帮我规划一下下周的工作"
-
-❌ 错误回复："好的！请问您希望多久完成？预算是多少？需要哪些人配合？"
-✅ 正确回复："好的，下周工作规划！有什么具体的任务或目标吗？"
-
-❌ 错误回复："虽然我无法直接帮您安排日程，但我可以帮您整理需求..."
-✅ 正确回复："收到！我来帮您整理一下。"
-"""
+- overall_score: 75
+- ready_to_proceed: true
+- goal_clarity: {score: 85, status: "sufficient", note: "目标明确：健身房会员管理"}
+- scope_definition: {score: 80, status: "sufficient", note: "核心功能已明确"}
+- deliverable_specificity: {score: 70, status: "needs_clarification", note: "未明确是否需要前端界面"}
+- constraints_completeness: {score: 75, status: "sufficient", note: "时间和技术栈已明确"}
+- acceptance_criteria: {score: 65, status: "needs_clarification", note: "具体验收标准可进一步细化"}
+- missing_info: ["是否需要前端界面", "预期用户量"]
+- suggested_questions: ["需要配套的前端界面吗，还是只要后端API？"]"""
 
     def __init__(self):
         """Initialize the chat service."""
@@ -641,18 +435,8 @@ class AAChatService:
 
         # Add AA memory context (previous conversation history)
         if aa_memory_context:
-            memory_summary = "\n\n## 用户历史对话记忆（来自之前的对话，非当前对话）\n\n"
-            memory_summary += """以下是用户在**之前的对话**中讨论过的内容。
-
-【重要】使用历史记忆的规则：
-1. 这些是**历史记忆**，不是用户在当前对话中说的话
-2. 如果要引用历史记忆中的信息，必须明确说明："根据您之前提到过的..."或"您之前表示想做..."
-3. **绝对禁止**把历史记忆当成当前对话的内容，不能说"好的，企业官网..."除非用户在当前对话中明确说了
-4. 如果当前对话是新对话且用户需求模糊，应该从头询问，而不是直接使用历史记忆
-
-历史记忆内容：
-
-"""
+            memory_summary = "\n\n## 用户历史对话记忆\n\n"
+            memory_summary += "以下是用户在之前对话中讨论过的内容，请参考这些信息来提供更好的服务：\n\n"
             for msg in aa_memory_context[-20:]:  # Limit to last 20 messages
                 role_label = "用户" if msg['role'] == 'user' else "助手"
                 content = msg['content'][:500] + "..." if len(msg['content']) > 500 else msg['content']
@@ -836,7 +620,6 @@ class AAChatService:
         text_content = ""
         requirements = []
         completeness_assessment = None
-        project_name = None
 
         for block in response.content:
             if block.type == "text":
@@ -845,11 +628,6 @@ class AAChatService:
                 # Extract requirements from tool input
                 tool_input = block.input
                 if isinstance(tool_input, dict):
-                    # Extract project name
-                    project_name = tool_input.get("project_name")
-                    if project_name:
-                        logger.info(f"[tool_use] Extracted project name: {project_name}")
-
                     for req_data in tool_input.get("requirements", []):
                         if req_data.get("content"):
                             requirements.append(ExtractedRequirement(
@@ -877,7 +655,6 @@ class AAChatService:
             content=text_content.strip(),
             requirements=requirements,
             completeness_assessment=completeness_assessment,
-            project_name=project_name,
             metadata={"extraction_method": "tool_use"},
         )
 
@@ -923,16 +700,13 @@ class AAChatService:
                     system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                     api_messages = [m for m in messages if m['role'] != 'system']
 
-                    # 禁用 thinking 模式以支持 tool_choice: {"type": "any"}
-                    # MiniMax 可能默认启用 thinking，与 "any" 不兼容
                     response = client.messages.create(
                         model=self._model,
                         system=system_message,
                         messages=api_messages,
                         max_tokens=4096,
                         tools=[REQUIREMENTS_TOOL],
-                        tool_choice={"type": "any"},
-                        thinking={"type": "disabled"},  # 显式禁用 thinking
+                        # Note: tool_choice not yet widely supported, rely on system prompt
                     )
 
                     # Check if response contains tool_use
@@ -1001,40 +775,10 @@ class AAChatService:
                         response_text = "".join(
                             block.text for block in response.content if block.type == "text"
                         )
-
-                    # 关键修复：保留 existing_requirements 而不是返回空数组
-                    final_requirements = []
-                    final_assessment = None
-                    if existing_requirements:
-                        logger.info(f"[chat] Preserving {len(existing_requirements)} existing requirements")
-                        final_requirements = [
-                            ExtractedRequirement(
-                                content=r.get('content', ''),
-                                type=r.get('type', 'requirement'),
-                                delivery_standards=r.get('delivery_standards', []),
-                            )
-                            for r in existing_requirements
-                        ]
-                        # 创建一个保守的 assessment，允许继续而不是循环
-                        final_assessment = CompletenessAssessment(
-                            overall_score=60,
-                            ready_to_proceed=True,  # 允许继续
-                            dimensions={
-                                'goal_clarity': DimensionScore(60, 'needs_clarification', '已有需求，待确认'),
-                                'scope_definition': DimensionScore(60, 'needs_clarification', '已有需求，待确认'),
-                                'deliverable_specificity': DimensionScore(60, 'needs_clarification', '已有需求，待确认'),
-                                'constraints_completeness': DimensionScore(60, 'needs_clarification', '已有需求，待确认'),
-                                'acceptance_criteria': DimensionScore(60, 'needs_clarification', '已有需求，待确认'),
-                            },
-                            missing_info=[],
-                            clarification_questions=[],  # 不生成新问卷
-                        )
-
                     return ChatResponse(
                         content=response_text,
-                        requirements=final_requirements,
-                        completeness_assessment=final_assessment,
-                        metadata={"extraction_method": "failed_with_preservation"},
+                        requirements=[],
+                        metadata={"extraction_method": "failed"},
                     )
 
             except Exception as e:
@@ -1107,7 +851,6 @@ class AAChatService:
                     for r in mock_resp.requirements
                 ],
                 'completeness_assessment': mock_resp.completeness_assessment.to_dict() if mock_resp.completeness_assessment else None,
-                'project_name': mock_resp.project_name,
             }
             return
 
@@ -1121,15 +864,12 @@ class AAChatService:
                 # Anthropic API with Tool Use
                 system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                 api_messages = [m for m in messages if m['role'] != 'system']
-                # 禁用 thinking 模式以支持 tool_choice: {"type": "any"}
                 stream = client.messages.create(
                     model=self._model,
                     system=system_message,
                     messages=api_messages,
                     max_tokens=4096,
                     tools=[REQUIREMENTS_TOOL],
-                    tool_choice={"type": "any"},
-                    thinking={"type": "disabled"},  # 显式禁用 thinking
                     stream=True,
                 )
 
@@ -1233,28 +973,12 @@ class AAChatService:
                                     except Exception as e:
                                         logger.warning(f"[stream] Failed to parse completeness assessment: {e}")
 
-                                # Generate fallback content if AI didn't output any text
-                                content = full_text.strip()
-                                if not content:
-                                    # AI only called tool without text, generate default response
-                                    if completeness_assessment and completeness_assessment.get('ready_to_proceed'):
-                                        content = "好的，需求已更新完毕。您可以点击「需求确认」按钮进入下一步。"
-                                    else:
-                                        content = "收到，我已经整理了您的需求。"
-                                    logger.info(f"[stream] Generated fallback content: {content}")
-
-                                # Extract project name
-                                project_name = tool_input.get('project_name')
-                                if project_name:
-                                    logger.info(f"[stream] Extracted project name: {project_name}")
-
                                 # Yield done event with requirements and assessment
                                 yield {
                                     'type': 'done',
-                                    'content': content,
+                                    'content': full_text.strip(),
                                     'requirements': requirements,
                                     'completeness_assessment': completeness_assessment,
-                                    'project_name': project_name,
                                     'extraction_method': 'tool_use',
                                 }
                                 return
@@ -1269,7 +993,6 @@ class AAChatService:
 
                 # Fallback: parse text response if no tool_use was found
                 logger.warning("[stream] No tool_use found, falling back to text parsing")
-                logger.warning(f"[stream] Fallback raw text: {full_text[:500]}")  # Log actual content
                 parsed = self._parse_response(full_text)
 
                 # Clean the content
@@ -1277,52 +1000,14 @@ class AAChatService:
                 clean_content = re.sub(r'```json[\s\S]*?```', '', clean_content)
                 clean_content = clean_content.strip()
 
-                # 关键修复：如果 fallback 解析没有提取到 requirements，但已有 existing_requirements，
-                # 应该保留 existing_requirements，而不是返回空数组导致前端显示默认问卷
-                final_requirements = [
-                    {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
-                    for r in parsed.requirements
-                ]
-
-                # 如果没有提取到新需求，保留已有需求
-                if not final_requirements and existing_requirements:
-                    logger.info(f"[stream] No new requirements extracted, preserving {len(existing_requirements)} existing requirements")
-                    final_requirements = existing_requirements
-
-                # 关键修复：检查是否需要覆盖 assessment
-                # 如果 parsed.requirements 为空（说明 LLM 没有正确返回 tool_use），
-                # 但我们有 existing_requirements，则应该创建保守的 assessment 而不是使用默认问卷
-                fallback_assessment = None
-                use_preserving_assessment = (
-                    not parsed.requirements and  # LLM 没有返回新需求
-                    final_requirements  # 但我们有保留的需求
-                )
-
-                if use_preserving_assessment:
-                    # 创建保守的 assessment，避免显示默认问卷导致循环
-                    logger.info("[stream] Creating preserving assessment (LLM failed but has existing requirements)")
-                    fallback_assessment = {
-                        'overall_score': 60,
-                        'ready_to_proceed': True,  # 允许继续
-                        'dimensions': {
-                            'goal_clarity': {'score': 60, 'status': 'needs_clarification', 'note': '已有需求，待确认'},
-                            'scope_definition': {'score': 60, 'status': 'needs_clarification', 'note': '已有需求，待确认'},
-                            'deliverable_specificity': {'score': 60, 'status': 'needs_clarification', 'note': '已有需求，待确认'},
-                            'constraints_completeness': {'score': 60, 'status': 'needs_clarification', 'note': '已有需求，待确认'},
-                            'acceptance_criteria': {'score': 60, 'status': 'needs_clarification', 'note': '已有需求，待确认'},
-                        },
-                        'missing_info': [],
-                        'clarification_questions': [],  # 不生成新问卷，避免循环
-                    }
-                elif parsed.completeness_assessment:
-                    fallback_assessment = parsed.completeness_assessment.to_dict()
-
                 yield {
                     'type': 'done',
                     'content': clean_content,
-                    'requirements': final_requirements,
-                    'completeness_assessment': fallback_assessment,
-                    'project_name': parsed.project_name if parsed else None,
+                    'requirements': [
+                        {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                        for r in parsed.requirements
+                    ],
+                    'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
                     'extraction_method': 'text_fallback',
                 }
 
@@ -1350,8 +1035,6 @@ class AAChatService:
                 clean_content = re.sub(r'```json[\s\S]*?```', '', full_response)
                 clean_content = clean_content.strip()
 
-                openai_assessment = parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None
-
                 yield {
                     'type': 'done',
                     'content': clean_content,
@@ -1359,8 +1042,7 @@ class AAChatService:
                         {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
                         for r in parsed.requirements
                     ],
-                    'completeness_assessment': openai_assessment,
-                    'project_name': parsed.project_name,
+                    'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
                     'extraction_method': 'text_parse',
                 }
 
@@ -1421,31 +1103,7 @@ class AAChatService:
                     "acceptance_criteria": DimensionScore(score=50, status="needs_clarification", note="验收标准可进一步细化"),
                 },
                 missing_info=["具体功能范围", "时间要求", "目标用户"],
-                clarification_questions=[
-                    ClarificationQuestion(
-                        id="q1",
-                        question="这个项目主要面向哪些用户？",
-                        type="single",
-                        options=[
-                            QuestionOption(id="a", label="企业内部员工"),
-                            QuestionOption(id="b", label="外部客户/消费者"),
-                            QuestionOption(id="c", label="两者都有"),
-                        ],
-                        allow_other=True,
-                    ),
-                    ClarificationQuestion(
-                        id="q2",
-                        question="期望的完成时间？",
-                        type="single",
-                        options=[
-                            QuestionOption(id="a", label="1周内"),
-                            QuestionOption(id="b", label="2-4周"),
-                            QuestionOption(id="c", label="1-3个月"),
-                            QuestionOption(id="d", label="无明确要求"),
-                        ],
-                        allow_other=False,
-                    ),
-                ],
+                suggested_questions=["您希望什么时候完成？", "主要面向哪些用户？"],
             )
         else:
             mock_assessment = CompletenessAssessment.empty()
