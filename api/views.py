@@ -327,6 +327,9 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     system_prompt = metaso_spec.get("system_prompt", "")
                     search_query = metaso_spec.get("search_query", "")
 
+                    # Extract MCP configs if provided
+                    mcp_configs = metaso_spec.get("mcp_configs", [])
+
                     # Create Agent record (knowledge_initialized=False)
                     agent = Agent.objects.create(
                         name=name,
@@ -344,6 +347,7 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                             "search_query": search_query,
                             "assigned_requirements": metaso_spec.get("assigned_requirements", []),
                             "priority": metaso_spec.get("priority", "medium"),
+                            "mcp_configs": mcp_configs,  # MCP configs from suggest-agents
                         },
                         skills=skills,
                         domains=domains,
