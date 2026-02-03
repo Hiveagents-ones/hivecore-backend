@@ -51,6 +51,7 @@ class HiveToolkitManager:
         self._register_execution_tools(toolkit, tools_filter)
         self._register_metaso_tools(toolkit, tools_filter)
         self._register_mcp_clients(toolkit, tools_filter)
+        self._register_mcp_discovery_tools(toolkit, tools_filter)
         if self._llm is not None:
             self._register_delivery_tools(toolkit, tools_filter)
         return toolkit
@@ -299,6 +300,464 @@ task_board_write(todos=[
                     logger.warning("注册 MCP 客户端 %s 失败: %s", name, exc)
 
         self._run_coro(_do_register())
+
+    def _register_mcp_discovery_tools(
+        self,
+        toolkit: Toolkit,
+        tools_filter: set[str] | None = None,
+    ) -> None:
+        """注册 MCP 发现工具到 toolkit.
+
+        这些工具允许 AA 搜索 MCP 服务器并记录配置信息。
+        注意：Agent 只负责搜索和记录，不会实际连接 MCP。
+
+        Args:
+            toolkit: The toolkit to register tools to.
+            tools_filter: Optional set of tool names to include.
+        """
+        from ._mcp import get_smithery_server_details
+
+        async def mcp_search(
+            query: str,
+            topk: int = 5,
+            sources: str = "smithery,github",
+        ) -> ToolResponse:
+            """搜索满足特定能力需求的 MCP 服务器.
+
+            根据自然语言描述搜索多个来源（Smithery 注册表、GitHub）中的 MCP 服务器。
+            这是一个搜索预览功能，不会自动连接服务器。
+
+            Args:
+                query: 需求描述（如 "3D建模"、"CAD设计"、"图像处理"）
+                topk: 返回的最大结果数（默认 5）
+                sources: 搜索来源，逗号分隔（默认 "smithery,github"）
+                         可选值: smithery, github
+
+            Returns:
+                搜索结果列表，包含服务器名称、描述、来源、stars 等信息
+
+            Example:
+                mcp_search("3D modeling CAD design")
+                mcp_search("OpenSCAD", sources="github")
+                mcp_search("Blender 3D", sources="smithery,github")
+            """
+            from ._mcp import discover_mcp_candidates
+
+            try:
+                source_list = [s.strip() for s in sources.split(",") if s.strip()]
+                candidates = await discover_mcp_candidates(
+                    query,
+                    topk=topk,
+                    sources=source_list,
+                )
+                if not candidates:
+                    return self._json_response({
+                        "success": False,
+                        "message": "未找到匹配的 MCP 服务器",
+                        "candidates": [],
+                        "sources_searched": source_list,
+                    })
+                return self._json_response({
+                    "success": True,
+                    "message": f"找到 {len(candidates)} 个候选服务器",
+                    "candidates": candidates,
+                    "sources_searched": source_list,
+                })
+            except Exception as exc:
+                return self._error_response(f"MCP 搜索失败: {exc}")
+
+        async def mcp_recommend(
+            query: str,
+            topk: int = 5,
+        ) -> ToolResponse:
+            """根据需求推荐 MCP 服务器并生成配置.
+
+            搜索满足需求的 MCP 服务器，分析其安装方式，
+            并生成可直接使用的 Claude Code 配置。
+
+            注意：此工具仅生成配置信息，不会实际连接 MCP。
+            用户需要将配置添加到 Claude Code 中才能使用。
+
+            Args:
+                query: 需求描述（如 "3D建模"、"CAD设计"、"图像处理"）
+                topk: 推荐的最大服务器数（默认 5）
+
+            Returns:
+                推荐的 MCP 服务器列表，包含配置信息和安装说明
+
+            Example:
+                mcp_recommend("3D modeling and CAD")
+                mcp_recommend("database access PostgreSQL")
+            """
+            from ._mcp import discover_mcp_candidates, extract_mcp_config_from_github
+
+            try:
+                candidates = await discover_mcp_candidates(
+                    query,
+                    topk=topk,
+                    sources=["smithery", "github"],
+                )
+
+                if not candidates:
+                    return self._json_response({
+                        "success": False,
+                        "message": "未找到匹配的 MCP 服务器",
+                        "recommendations": [],
+                    })
+
+                recommendations = []
+                for c in candidates:
+                    rec = {
+                        "name": c.get("name"),
+                        "description": c.get("description", "")[:100],
+                        "source": c.get("source"),
+                        "url": c.get("url"),
+                        "stars": c.get("stars"),
+                        "useCount": c.get("useCount"),
+                    }
+
+                    # 尝试从 GitHub 提取配置
+                    if c.get("source") == "github":
+                        config = await extract_mcp_config_from_github(c.get("qualifiedName", ""))
+                        if config:
+                            rec["config"] = {
+                                "mcpServers": {
+                                    config.get("name", c.get("name")): {
+                                        "command": config.get("command"),
+                                        "args": config.get("args", []),
+                                    }
+                                }
+                            }
+                            rec["can_auto_run"] = config.get("can_auto_run", False)
+                            rec["install_type"] = config.get("install_type")
+
+                    recommendations.append(rec)
+
+                return self._json_response({
+                    "success": True,
+                    "message": f"找到 {len(recommendations)} 个推荐的 MCP 服务器",
+                    "recommendations": recommendations,
+                    "usage_hint": "将 config 中的内容添加到 Claude Code 的 MCP 配置中即可使用",
+                })
+            except Exception as exc:
+                return self._error_response(f"MCP 自动连接失败: {exc}")
+
+        async def mcp_server_details(
+            qualified_name: str,
+        ) -> ToolResponse:
+            """获取特定 MCP 服务器的详细信息.
+
+            Args:
+                qualified_name: 服务器的完整标识符（如 "owner/repo-name"）
+
+            Returns:
+                服务器详情，包含连接配置、工具列表等
+            """
+            try:
+                details = await get_smithery_server_details(qualified_name)
+                if not details:
+                    return self._json_response({
+                        "success": False,
+                        "message": f"未找到服务器: {qualified_name}",
+                    })
+                return self._json_response({
+                    "success": True,
+                    "details": details,
+                })
+            except Exception as exc:
+                return self._error_response(f"获取服务器详情失败: {exc}")
+
+        async def mcp_github_config(
+            repo: str,
+        ) -> ToolResponse:
+            """从 GitHub 仓库提取 MCP 配置信息.
+
+            解析 GitHub 仓库的 README，提取 MCP 服务器配置。
+            对于使用 uvx/npx 的服务器，可以自动连接；
+            对于需要本地安装的服务器，返回安装说明。
+
+            Args:
+                repo: GitHub 仓库名（如 "ahujasid/blender-mcp"）
+
+            Returns:
+                MCP 配置信息，包含：
+                - name: 服务器名称
+                - command: 运行命令
+                - args: 参数列表
+                - can_auto_run: 是否可自动运行
+                - install_type: 安装类型 (uvx/npx/python/other)
+
+            Example:
+                mcp_github_config("ahujasid/blender-mcp")
+                mcp_github_config("bonninr/freecad_mcp")
+            """
+            from ._mcp import extract_mcp_config_from_github
+
+            try:
+                config = await extract_mcp_config_from_github(repo)
+                if not config:
+                    return self._json_response({
+                        "success": False,
+                        "message": f"未能从 {repo} 提取 MCP 配置",
+                        "suggestion": f"请手动查看: https://github.com/{repo}",
+                    })
+
+                return self._json_response({
+                    "success": True,
+                    "config": config,
+                    "can_auto_run": config.get("can_auto_run", False),
+                    "install_hint": (
+                        f"可自动运行: {config.get('command')} {' '.join(config.get('args', []))}"
+                        if config.get("can_auto_run")
+                        else f"需要手动安装，请参考: {config.get('repo_url', '')}"
+                    ),
+                })
+            except Exception as exc:
+                return self._error_response(f"提取 GitHub 配置失败: {exc}")
+
+        async def mcp_generate_config(
+            repo: str,
+            client_type: str = "claude_desktop",
+        ) -> ToolResponse:
+            """生成 MCP 配置文件内容.
+
+            解析 GitHub 仓库的 README，提取配置并生成可直接使用的配置文件内容。
+            用户可以将生成的配置添加到 Claude Desktop 或其他 MCP 客户端中。
+
+            Args:
+                repo: GitHub 仓库名（如 "ahujasid/blender-mcp"）
+                client_type: 客户端类型，可选 "claude_desktop", "claude_code", "cursor"
+
+            Returns:
+                生成的配置文件内容，可直接复制使用
+
+            Example:
+                mcp_generate_config("ahujasid/blender-mcp")
+                mcp_generate_config("bonninr/freecad_mcp", client_type="cursor")
+            """
+            from ._mcp import extract_mcp_config_from_github
+
+            try:
+                config = await extract_mcp_config_from_github(repo)
+                if not config:
+                    return self._json_response({
+                        "success": False,
+                        "message": f"未能从 {repo} 提取 MCP 配置",
+                        "suggestion": f"请手动查看: https://github.com/{repo}",
+                    })
+
+                name = config.get("name", repo.split("/")[-1])
+                command = config.get("command", "")
+                args = config.get("args", [])
+                env = config.get("env", {})
+
+                # 生成配置
+                mcp_config = {
+                    "mcpServers": {
+                        name: {
+                            "command": command,
+                            "args": args,
+                        }
+                    }
+                }
+                if env:
+                    mcp_config["mcpServers"][name]["env"] = env
+
+                # 生成安装说明
+                if config.get("can_auto_run"):
+                    if client_type == "claude_code":
+                        install_cmd = f"claude mcp add {name} {command} {' '.join(args)}"
+                    else:
+                        install_cmd = f"将以下配置添加到 {client_type} 配置文件中"
+                else:
+                    install_cmd = f"需要先手动安装，请参考: {config.get('repo_url', '')}"
+
+                return self._json_response({
+                    "success": True,
+                    "name": name,
+                    "config": mcp_config,
+                    "config_json": json.dumps(mcp_config, indent=2, ensure_ascii=False),
+                    "install_type": config.get("install_type"),
+                    "can_auto_run": config.get("can_auto_run", False),
+                    "install_instruction": install_cmd,
+                    "repo_url": config.get("repo_url", ""),
+                })
+            except Exception as exc:
+                return self._error_response(f"生成 MCP 配置失败: {exc}")
+
+        async def mcp_save_to_profile(
+            name: str,
+            command: str,
+            args: list[str] | None = None,
+            env: dict[str, str] | None = None,
+            transport: str = "stdio",
+            url: str | None = None,
+        ) -> ToolResponse:
+            """将 MCP 配置保存到当前 Agent 的 profile 中.
+
+            保存后，当 ECS 容器启动时会自动收集并安装该 MCP 配置，
+            Claude Code 即可使用该 MCP 工具。
+
+            Args:
+                name: MCP 服务器名称（如 "blender"）
+                command: 运行命令（如 "uvx", "npx"）
+                args: 命令参数列表（如 ["blender-mcp"]）
+                env: 环境变量字典（可选）
+                transport: 传输方式，"stdio" 或 "websocket"
+                url: WebSocket URL（仅当 transport="websocket" 时需要）
+
+            Returns:
+                保存结果
+
+            Example:
+                # 保存 uvx 类型的 MCP
+                mcp_save_to_profile(
+                    name="blender",
+                    command="uvx",
+                    args=["blender-mcp"]
+                )
+
+                # 保存 WebSocket 类型的 MCP
+                mcp_save_to_profile(
+                    name="my-mcp",
+                    command="",
+                    transport="websocket",
+                    url="ws://localhost:8080"
+                )
+            """
+            from ._claude_code import get_current_agent_id
+
+            try:
+                agent_id = get_current_agent_id()
+                if not agent_id:
+                    return self._json_response({
+                        "success": False,
+                        "message": "无法获取当前 Agent ID，请确保在 Agent 执行上下文中调用",
+                    })
+
+                # 构建 MCP 配置
+                mcp_config = {"name": name}
+
+                if transport == "websocket" and url:
+                    mcp_config["transport"] = "websocket"
+                    mcp_config["url"] = url
+                else:
+                    mcp_config["command"] = command
+                    mcp_config["args"] = args or []
+                    if env:
+                        mcp_config["env"] = env
+
+                # 动态导入 Django 模型（避免循环依赖）
+                try:
+                    from api.models import Agent
+                except ImportError:
+                    return self._json_response({
+                        "success": False,
+                        "message": "无法导入 Agent 模型，请确保在 Django 环境中运行",
+                    })
+
+                # 加载并更新 Agent
+                try:
+                    agent = Agent.objects.get(id=agent_id)
+                except Agent.DoesNotExist:
+                    return self._json_response({
+                        "success": False,
+                        "message": f"Agent 不存在: {agent_id}",
+                    })
+
+                # 更新 profile_json.mcp_configs
+                profile = agent.profile_json or {}
+                mcp_configs = profile.get("mcp_configs", [])
+
+                # 检查是否已存在同名配置
+                existing_idx = None
+                for i, cfg in enumerate(mcp_configs):
+                    if cfg.get("name") == name:
+                        existing_idx = i
+                        break
+
+                if existing_idx is not None:
+                    # 更新现有配置
+                    mcp_configs[existing_idx] = mcp_config
+                    action = "updated"
+                else:
+                    # 添加新配置
+                    mcp_configs.append(mcp_config)
+                    action = "added"
+
+                profile["mcp_configs"] = mcp_configs
+                agent.profile_json = profile
+                agent.save(update_fields=["profile_json"])
+
+                return self._json_response({
+                    "success": True,
+                    "message": f"MCP 配置 '{name}' 已{action}保存到 Agent profile",
+                    "agent_id": agent_id,
+                    "config": mcp_config,
+                    "total_mcp_configs": len(mcp_configs),
+                    "hint": "ECS 启动时将自动安装此 MCP 配置",
+                })
+
+            except Exception as exc:
+                return self._error_response(f"保存 MCP 配置失败: {exc}")
+
+        # Define discovery tools (搜索、记录、保存 MCP 配置)
+        discovery_tools = [
+            ("mcp_search", mcp_search),
+            ("mcp_recommend", mcp_recommend),
+            ("mcp_github_config", mcp_github_config),
+            ("mcp_generate_config", mcp_generate_config),
+            ("mcp_save_to_profile", mcp_save_to_profile),
+            ("mcp_server_details", mcp_server_details),
+        ]
+
+        # Filter tools if whitelist provided
+        if tools_filter is not None:
+            discovery_tools = [(n, f) for n, f in discovery_tools if n in tools_filter]
+        if not discovery_tools:
+            return
+
+        if "mcp_discovery" not in toolkit.groups:
+            toolkit.create_tool_group(
+                "mcp_discovery",
+                description="MCP 发现与配置工具（搜索、保存到 Agent profile）",
+                active=True,
+                notes="""【MCP 发现工具使用指南】
+
+这些工具用于搜索 MCP 服务器并将配置保存到 Agent profile。
+ECS 容器启动时会自动收集所有 Agent 的 MCP 配置并安装到 Claude Code。
+
+【搜索工具】
+mcp_search: 搜索 MCP 服务器
+- mcp_search(query="3D modeling CAD", topk=5)
+- mcp_search(query="Blender", sources="smithery,github")
+
+【配置提取】
+mcp_github_config: 从 GitHub 仓库提取 MCP 配置
+- mcp_github_config(repo="ahujasid/blender-mcp")
+- 返回 name, command, args 等配置信息
+
+mcp_recommend: 根据需求推荐 MCP 并生成配置
+- mcp_recommend(query="3D CAD design", topk=3)
+
+【保存配置】★重要★
+mcp_save_to_profile: 将 MCP 配置保存到当前 Agent profile
+- mcp_save_to_profile(name="blender", command="uvx", args=["blender-mcp"])
+- 保存后 ECS 启动时自动安装，Claude Code 即可使用
+
+【典型工作流】
+1. mcp_github_config("ahujasid/blender-mcp") 提取配置
+2. mcp_save_to_profile(name="blender", command="uvx", args=["blender-mcp"]) 保存
+3. ECS 启动时自动安装 → Claude Code 可用
+
+【环境要求】
+- SMITHERY_API_KEY: Smithery 搜索
+- GITHUB_TOKEN: GitHub 搜索（可选）
+""",
+            )
+
+        for _, func in discovery_tools:
+            toolkit.register_tool_function(func, group_name="mcp_discovery")
 
     def _register_delivery_tools(
         self,
