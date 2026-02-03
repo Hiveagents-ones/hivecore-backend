@@ -64,7 +64,7 @@ EXPOSE 8000
 
 # 健康检查（30秒间隔，5秒启动宽限，3次重试）
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health/')" || exit 1
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health/')" || exit 1
 
 # 使用 Gunicorn 配置文件启动（避免长命令行）
 CMD ["gunicorn", "backend.wsgi:application"]
