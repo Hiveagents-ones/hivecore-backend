@@ -476,12 +476,68 @@ class AAChatService:
 
         messages = [{'role': 'system', 'content': system_content}]
 
-        # Add conversation history
-        for msg in conversation_history:
-            messages.append({
-                'role': 'user' if msg['type'] == 'user' else 'assistant',
-                'content': msg['content'],
-            })
+        # Add conversation history with proper tool_use/tool_result handling
+        # For Anthropic API, if assistant used a tool, we need to include:
+        # 1. assistant message with tool_use block
+        # 2. user message with tool_result block
+        for i, msg in enumerate(conversation_history):
+            if msg['type'] == 'user':
+                messages.append({
+                    'role': 'user',
+                    'content': msg['content'],
+                })
+            else:  # assistant
+                tool_use_id = msg.get('tool_use_id', '')
+                tool_use_input = msg.get('tool_use_input')
+
+                if tool_use_id and tool_use_input:
+                    # Assistant message with tool_use block
+                    content_blocks = []
+                    if msg['content']:
+                        content_blocks.append({
+                            'type': 'text',
+                            'text': msg['content'],
+                        })
+                    content_blocks.append({
+                        'type': 'tool_use',
+                        'id': tool_use_id,
+                        'name': 'save_requirements',
+                        'input': tool_use_input,
+                    })
+                    messages.append({
+                        'role': 'assistant',
+                        'content': content_blocks,
+                    })
+
+                    # Add tool_result in next user message
+                    # Check if there's a following user message
+                    if i + 1 < len(conversation_history) and conversation_history[i + 1]['type'] == 'user':
+                        # Will be handled in next iteration with tool_result prepended
+                        # For now, add a synthetic tool_result
+                        messages.append({
+                            'role': 'user',
+                            'content': [{
+                                'type': 'tool_result',
+                                'tool_use_id': tool_use_id,
+                                'content': '已保存需求',
+                            }],
+                        })
+                    else:
+                        # No following user message, still need tool_result
+                        messages.append({
+                            'role': 'user',
+                            'content': [{
+                                'type': 'tool_result',
+                                'tool_use_id': tool_use_id,
+                                'content': '已保存需求',
+                            }],
+                        })
+                else:
+                    # Plain text assistant message (no tool use)
+                    messages.append({
+                        'role': 'assistant',
+                        'content': msg['content'],
+                    })
 
         # Build user message with attachments
         if attachments:
@@ -889,6 +945,7 @@ class AAChatService:
 
                 full_text = ""
                 tool_use_json = ""
+                tool_use_id = ""  # Capture tool_use ID for message history
                 current_block_type = None
                 current_tool_name = None
                 requirement_index = 0
@@ -907,6 +964,7 @@ class AAChatService:
                             elif block.type == 'tool_use':
                                 current_block_type = 'tool_use'
                                 current_tool_name = block.name
+                                tool_use_id = getattr(block, 'id', '')  # Capture tool_use ID
                                 tool_use_json = ""
 
                     elif event.type == 'content_block_delta':
@@ -994,6 +1052,8 @@ class AAChatService:
                                     'requirements': requirements,
                                     'completeness_assessment': completeness_assessment,
                                     'extraction_method': 'tool_use',
+                                    'tool_use_id': tool_use_id,
+                                    'tool_use_input': tool_input,
                                 }
                                 return
 

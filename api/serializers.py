@@ -61,7 +61,7 @@ class MessageSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Message
-        fields = ["id", "type", "content", "created_at"]
+        fields = ["id", "type", "content", "tool_use_id", "tool_use_input", "created_at"]
         read_only_fields = ["id", "created_at"]
 
 

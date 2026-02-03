@@ -517,9 +517,14 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         user_content = serializer.validated_data['content']
         file_ids = serializer.validated_data.get('file_ids', [])
 
-        # Get conversation history
+        # Get conversation history with tool_use data for proper API message reconstruction
         history = [
-            {'type': msg.type, 'content': msg.content}
+            {
+                'type': msg.type,
+                'content': msg.content,
+                'tool_use_id': msg.tool_use_id,
+                'tool_use_input': msg.tool_use_input,
+            }
             for msg in conversation.messages.order_by('created_at')
         ]
 
@@ -703,9 +708,14 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         user_content = serializer.validated_data['content']
         file_ids = serializer.validated_data.get('file_ids', [])
 
-        # Get conversation history
+        # Get conversation history with tool_use data for proper API message reconstruction
         history = [
-            {'type': msg.type, 'content': msg.content}
+            {
+                'type': msg.type,
+                'content': msg.content,
+                'tool_use_id': msg.tool_use_id,
+                'tool_use_input': msg.tool_use_input,
+            }
             for msg in conversation.messages.order_by('created_at')
         ]
 
@@ -803,11 +813,15 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                         full_content = event['content']
                         requirements_data = event.get('requirements', [])
                         completeness_assessment = event.get('completeness_assessment')
-                        # Create assistant message with clean content
+                        tool_use_id = event.get('tool_use_id', '')
+                        tool_use_input = event.get('tool_use_input')
+                        # Create assistant message with clean content and tool_use data
                         assistant_message = Message.objects.create(
                             conversation=conversation,
                             type='assistant',
                             content=full_content,
+                            tool_use_id=tool_use_id,
+                            tool_use_input=tool_use_input,
                         )
                         # Save assistant message to AA memory
                         try:

@@ -280,7 +280,12 @@ class Conversation(models.Model):
 
 
 class Message(models.Model):
-    """Chat message model."""
+    """Chat message model.
+
+    For Anthropic Tool Use API, assistant messages may contain tool_use blocks.
+    We store tool_use_id and tool_use_input to reconstruct the full message
+    history for multi-turn conversations.
+    """
 
     class MessageType(models.TextChoices):
         USER = "user", "User"
@@ -291,6 +296,19 @@ class Message(models.Model):
     )
     type = models.CharField(max_length=20, choices=MessageType.choices)
     content = models.TextField(verbose_name="Message content")
+    # Tool use fields for Anthropic API compatibility
+    tool_use_id = models.CharField(
+        max_length=100,
+        blank=True,
+        verbose_name="Tool use ID",
+        help_text="ID of the tool_use block from assistant response",
+    )
+    tool_use_input = models.JSONField(
+        null=True,
+        blank=True,
+        verbose_name="Tool use input",
+        help_text="JSON input passed to the tool (e.g., save_requirements)",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
