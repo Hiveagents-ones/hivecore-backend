@@ -162,22 +162,31 @@ async def design_prototype_tool(
         user_prompt = get_create_prompt(instructions)
 
     try:
+        # Buffer for accumulating partial JSON lines
+        buffer = ""
+
         # Stream LLM response
         async for chunk in _stream_llm_design(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             llm_client=llm_client,
         ):
-            # Parse JSON Lines
-            for line in chunk.split("\n"):
+            # Accumulate chunk in buffer
+            buffer += chunk
+
+            # Process complete lines (split by newline)
+            while "\n" in buffer:
+                line, buffer = buffer.split("\n", 1)
                 line = line.strip()
-                if not line:
+
+                # Skip empty lines and markdown code block markers
+                if not line or line.startswith("```"):
                     continue
 
                 try:
                     op = json.loads(line)
                 except json.JSONDecodeError:
-                    logger.warning(f"Failed to parse design operation: {line}")
+                    # Not a valid JSON line, skip silently
                     continue
 
                 # Apply operation
@@ -206,6 +215,27 @@ async def design_prototype_tool(
                 # Check if done
                 if op.get("event") == "done":
                     break
+
+        # Process any remaining content in buffer
+        if buffer.strip() and not buffer.strip().startswith("```"):
+            try:
+                op = json.loads(buffer.strip())
+                result = state_manager.apply_operation(op)
+                if result.success:
+                    publish_design_operation(
+                        design_session_id=str(session.id),
+                        tenant_id=tenant_id,
+                        operation=op,
+                        version=session.version,
+                        project_id=str(project_id),
+                    )
+                    yield ToolResponse(
+                        content=json.dumps(op, ensure_ascii=False),
+                        is_streaming=True,
+                        is_last=False,
+                    )
+            except json.JSONDecodeError:
+                pass  # Ignore incomplete JSON at end
 
         # Save final state
         await sync_to_async(state_manager.save)()
