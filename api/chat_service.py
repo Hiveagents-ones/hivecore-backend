@@ -6,9 +6,9 @@ This service provides:
 2. Requirement extraction via Tool Use (structured output)
 3. Delivery standard extraction
 4. File attachment handling for context
-5. Design prototype generation via design_prototype tool
+5. Feature decisions (prototype generation, etc.) via feature_decisions tool
 
-Uses MiniMax M2.1 Tool Use for reliable structured output.
+Uses Anthropic-compatible API with Tool Use for reliable structured output.
 """
 import json
 import logging
@@ -19,20 +19,21 @@ from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
-# Import design tool definition
-try:
-    from api.services.design.tools import DESIGN_PROTOTYPE_TOOL
-except ImportError:
-    DESIGN_PROTOTYPE_TOOL = None
-    logger.warning("Design tools not available")
-
 
 # =============================================================================
 # Tool Definition for Structured Requirement Extraction
 # =============================================================================
-REQUIREMENTS_TOOL = {
-    "name": "save_requirements",
-    "description": """保存需求列表并评估完善程度。每次对话都必须调用此工具。
+# =============================================================================
+# Tool Definition for Feature Decisions (合并需求保存和功能决策)
+# =============================================================================
+FEATURE_DECISIONS_TOOL = {
+    "name": "feature_decisions",
+    "description": """分析用户需求并做出功能决策。每次对话必须调用此工具。
+
+【职责】
+1. 保存和管理需求列表
+2. 评估需求完善程度
+3. 决策是否触发特定功能（原型生成/图片生成等）
 
 【重要】需求管理规则：
 - 保留旧需求：返回时必须带上原来的 id 字段
@@ -40,7 +41,8 @@ REQUIREMENTS_TOOL = {
 - 新增需求：id 填 null 或不填
 - 删除需求：仅当用户明确要求删除时，才不包含该需求
 
-即使用户只是闲聊，也要调用此工具。如果没有变化，返回所有已有需求（带原ID）即可。""",
+【重要】你只需输出决策 (true/false)，不需要重新组织用户需求。
+后端会直接使用用户原始消息作为设计指令。""",
     "input_schema": {
         "type": "object",
         "properties": {
@@ -153,11 +155,36 @@ REQUIREMENTS_TOOL = {
                     }
                 },
                 "required": ["overall_score", "ready_to_proceed", "dimensions", "missing_info", "suggested_questions"]
+            },
+            "decisions": {
+                "type": "object",
+                "description": "功能决策，决定是否触发特定功能",
+                "properties": {
+                    "generate_prototype": {
+                        "type": "boolean",
+                        "description": "是否需要生成/更新 UI 原型设计"
+                    },
+                    "prototype_action": {
+                        "type": "string",
+                        "enum": ["create", "modify"],
+                        "description": "create=首次创建新设计, modify=更新修改现有设计"
+                    },
+                    "generate_image": {
+                        "type": "boolean",
+                        "description": "是否需要生成图片（预留）"
+                    },
+                    "trigger_reason": {
+                        "type": "string",
+                        "description": "触发原因说明（调试用）"
+                    }
+                },
+                "required": ["generate_prototype"]
             }
         },
-        "required": ["requirements", "completeness_assessment"]
+        "required": ["requirements", "completeness_assessment", "decisions"]
     }
 }
+
 
 
 @dataclass
@@ -293,11 +320,12 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
 2. 将模糊想法转化为结构化的任务描述
 3. 为每个任务定义可验证的完成标准
 4. **评估需求的完善程度**，告诉用户还需要补充什么才能开始执行
+5. **做出功能决策**，判断是否需要触发原型生成等功能
 
 ## 【强制规则】
 
 1. **必须先输出文字回复，再调用工具**：回复中必须包含对话内容，不能只调用工具
-2. **每次回复必须调用 save_requirements 工具**，无论对话内容如何
+2. **每次回复必须调用 feature_decisions 工具**，无论对话内容如何
 3. **专注于需求梳理**：不要直接执行任务，而是帮用户理清要做什么
 4. **不要问用户怎么执行**：用户不需要关心执行方式，平台会安排
 
@@ -340,7 +368,7 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
 
 ## 需求完善度评估规则【重要】
 
-每次调用 save_requirements 时，必须同时提供 completeness_assessment，评估当前需求列表的完善程度。
+每次调用 feature_decisions 时，必须同时提供 completeness_assessment，评估当前需求列表的完善程度。
 
 ### 五个评估维度（适用于所有类型的任务）
 
@@ -373,10 +401,65 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
 - missing_info: 列出缺失的关键信息（最多5条）
 - suggested_questions: 最重要的追问问题（最多3个）
 
+## 功能决策规则【重要】
+
+### decisions.generate_prototype 触发条件
+
+**场景 1: 首次设计请求** → generate_prototype = true, prototype_action = "create"
+当用户消息明确请求设计时：
+- 原型、原型图、原型设计、UI、UI设计
+- 界面、界面设计、页面设计
+- 登录页、首页、详情页、落地页
+- 设计稿、视觉设计、wireframe
+
+**场景 2: 需求变更影响设计** → generate_prototype = true, prototype_action = "modify"
+当用户补充/修改的需求会影响已有设计的视觉呈现时：
+- "加上微信登录" → 需要在登录页加入微信登录入口
+- "把按钮改成红色" → 需要修改现有元素
+- "删除那个图片" → 需要删除元素
+- "加一个返回按钮" → 需要添加新元素
+
+**场景 3: 纯需求补充** → generate_prototype = false
+当需求变更不影响当前设计视觉时：
+- "后端用 Python" → 技术选型，不影响设计
+- "需要支持 1000 并发" → 性能需求，不影响设计
+- "数据库用 MySQL" → 技术实现，不影响设计
+
+### 重要：你只做决策
+- 输出 decisions.generate_prototype = true/false
+- 输出 decisions.prototype_action = "create" 或 "modify"
+- **不需要** 重新组织用户的设计需求
+- **不需要** 生成 instructions 字段
+- 后端会直接使用用户原始消息作为设计指令
+
+### 决策示例
+
+用户: "帮我设计一个登录页面"
+→ generate_prototype = true
+→ prototype_action = "create"
+→ trigger_reason = "用户明确请求设计登录页面"
+
+用户: "需求加上支持微信登录"
+→ generate_prototype = true
+→ prototype_action = "modify"
+→ trigger_reason = "微信登录需要在界面上加入入口"
+
+用户: "后端用 Java 实现"
+→ generate_prototype = false
+→ trigger_reason = "技术选型不影响界面设计"
+
+用户: "把提交按钮改成蓝色"
+→ generate_prototype = true
+→ prototype_action = "modify"
+→ trigger_reason = "按钮颜色是视觉修改"
+
 ## 示例
 
 ### 示例1：模糊的写作需求
 用户说："帮我写篇文章"
+
+decisions:
+- generate_prototype: false（写作需求不涉及 UI 设计）
 
 完善度评估：
 - overall_score: 15
@@ -389,59 +472,37 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
 - missing_info: ["文章主题", "目标读者", "字数要求", "截止时间", "发布平台"]
 - suggested_questions: ["这篇文章是关于什么主题的？", "大概需要多少字？", "文章是给谁看的？"]
 
-### 示例2：较完善的研究需求
-用户说："调研一下国内新能源汽车市场，整理成PPT，下周三汇报用，大概15页"
+### 示例2：设计需求
+用户说："帮我设计一个登录页面，要简约现代风格"
+
+decisions:
+- generate_prototype: true
+- prototype_action: "create"
+- trigger_reason: "用户明确请求设计登录页面"
 
 完善度评估：
-- overall_score: 72
+- overall_score: 65
 - ready_to_proceed: true
-- goal_clarity: {score: 80, status: "sufficient", note: "目标明确：新能源汽车市场调研"}
-- scope_definition: {score: 70, status: "needs_clarification", note: "可进一步明确调研维度"}
-- deliverable_specificity: {score: 75, status: "sufficient", note: "PPT格式和页数已明确"}
-- constraints_completeness: {score: 75, status: "sufficient", note: "时间节点明确"}
-- acceptance_criteria: {score: 60, status: "needs_clarification", note: "汇报对象和关注点可细化"}
-- missing_info: ["汇报对象是谁", "重点关注哪些品牌或细分市场"]
-- suggested_questions: ["汇报对象主要关注哪些方面？"]
+- goal_clarity: {score: 80, status: "sufficient", note: "目标明确：登录页面设计"}
+- scope_definition: {score: 70, status: "sufficient", note: "风格要求明确"}
+- ...
 
-### 示例3：软件开发需求
-用户说："做一个健身房会员管理系统，包含会员注册、课程预约、支付功能，两周内完成"
+### 示例3：需求补充影响设计
+用户说："加上支持微信登录"（在已有登录页设计的对话中）
 
-完善度评估：
-- overall_score: 70
-- ready_to_proceed: true
-- goal_clarity: {score: 85, status: "sufficient", note: "目标明确：健身房会员管理"}
-- scope_definition: {score: 80, status: "sufficient", note: "核心功能已明确"}
-- deliverable_specificity: {score: 60, status: "needs_clarification", note: "未明确是Web/App/小程序"}
-- constraints_completeness: {score: 70, status: "sufficient", note: "时间已明确，技术栈待定"}
-- acceptance_criteria: {score: 55, status: "needs_clarification", note: "具体验收标准可进一步细化"}
-- missing_info: ["产品形态（Web/App/小程序）", "技术偏好", "预期用户量"]
-- suggested_questions: ["这个系统是做成网页、App还是小程序？"]
+decisions:
+- generate_prototype: true
+- prototype_action: "modify"
+- trigger_reason: "需要在登录页添加微信登录入口"
 
-## 设计原型工具【强制要求】
+### 示例4：需求补充不影响设计
+用户说："后端用 Spring Boot 实现"
 
-当用户的需求涉及**设计、原型、UI、界面、页面**时，你**必须立即**调用 `design_prototype` 工具。
+decisions:
+- generate_prototype: false
+- trigger_reason: "技术栈选择不影响界面设计"
 
-### 【关键词触发】当用户消息包含以下任一关键词时，必须调用 design_prototype：
-- 原型、原型图、原型设计
-- UI、UI设计、界面、界面设计
-- 页面设计、登录页、首页、详情页、落地页
-- 设计稿、视觉设计
-
-### 调用方式
-当检测到上述关键词时：
-1. **先调用 design_prototype** 工具开始生成设计
-2. 再调用 save_requirements 保存需求
-
-### 调用示例
-用户说："帮我设计一个登录页面原型"
-→ **必须调用** design_prototype 工具，action="create"，instructions="设计一个登录页面"
-
-用户说："只需要手机验证码登录，简约现代风格"
-→ 如果对话上下文涉及设计原型，**必须调用** design_prototype 工具
-
-### 【强制规则】
-- 涉及设计需求时，**必须调用 design_prototype 工具**，不能只回复文字
-- design_prototype 工具会自动生成设计并展示给用户"""
+完善度评估正常进行，不触发设计生成。"""
 
     def __init__(self):
         """Initialize the chat service."""
@@ -540,7 +601,7 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                 if delivery_standards:
                     req_context += f"- **交付标准**: {', '.join(delivery_standards)}\n"
                 req_context += "\n"
-            req_context += """【重要】调用 save_requirements 时的规则：
+            req_context += """【重要】调用 feature_decisions 时的规则：
 1. **保留旧需求**：必须在返回的需求中带上原来的 id 字段
 2. **更新旧需求**：带上原来的 id，可以修改 content 或 delivery_standards
 3. **新增需求**：id 填 null 或不填
@@ -576,7 +637,7 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                     content_blocks.append({
                         'type': 'tool_use',
                         'id': tool_use_id,
-                        'name': 'save_requirements',
+                        'name': 'feature_decisions',
                         'input': tool_use_input,
                     })
                     messages.append({
@@ -777,7 +838,7 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
         for block in response.content:
             if block.type == "text":
                 text_content += block.text
-            elif block.type == "tool_use" and block.name == "save_requirements":
+            elif block.type == "tool_use" and block.name == "feature_decisions":
                 # Extract requirements from tool input
                 tool_input = block.input
                 if isinstance(tool_input, dict):
@@ -861,10 +922,8 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                     system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                     api_messages = [m for m in messages if m['role'] != 'system']
 
-                    # Build tools list
-                    tools = [REQUIREMENTS_TOOL]
-                    if DESIGN_PROTOTYPE_TOOL:
-                        tools.append(DESIGN_PROTOTYPE_TOOL)
+                    # Build tools list - 使用新的 feature_decisions 工具
+                    tools = [FEATURE_DECISIONS_TOOL]
 
                     response = client.messages.create(
                         model=self._model,
@@ -920,9 +979,9 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                     )
                     # Add a reminder to the messages for retry
                     retry_reminder = (
-                        "【重要提醒】你必须调用 save_requirements 工具来保存需求。"
-                        "即使用户只是打招呼，也要调用工具（requirements 数组可以为空）。"
-                        "请立即调用 save_requirements 工具。"
+                        "【重要提醒】你必须调用 feature_decisions 工具来保存需求和做出功能决策。"
+                        "即使用户只是打招呼，也要调用工具（requirements 数组可以为空，decisions.generate_prototype 设为 false）。"
+                        "请立即调用 feature_decisions 工具。"
                     )
                     # Get text from response for history
                     if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
@@ -1031,10 +1090,8 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                 system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                 api_messages = [m for m in messages if m['role'] != 'system']
 
-                # Build tools list
-                tools = [REQUIREMENTS_TOOL]
-                if DESIGN_PROTOTYPE_TOOL:
-                    tools.append(DESIGN_PROTOTYPE_TOOL)
+                # Build tools list - 使用新的 feature_decisions 工具
+                tools = [FEATURE_DECISIONS_TOOL]
 
                 stream = client.messages.create(
                     model=self._model,
@@ -1057,6 +1114,7 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                 collected_tool_use_id = ""
                 collected_tool_use_input = None
                 collected_completeness_assessment = None
+                collected_decisions = None  # 新增：收集功能决策
 
                 # Process Anthropic stream events
                 for event in stream:
@@ -1129,7 +1187,7 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
 
                     elif event.type == 'content_block_stop':
                         # Block finished - collect tool results without returning early
-                        if current_block_type == 'tool_use' and current_tool_name == 'save_requirements':
+                        if current_block_type == 'tool_use' and current_tool_name == 'feature_decisions':
                             # Parse the complete tool input
                             try:
                                 tool_input = json.loads(tool_use_json)
@@ -1149,7 +1207,7 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                                             'type': req_data.get('type', 'requirement'),
                                             'delivery_standards': req_data.get('delivery_standards', []),
                                         })
-                                logger.info(f"[stream] Extracted {len(pending_requirements)} requirements from tool_use")
+                                logger.info(f"[stream] Extracted {len(pending_requirements)} requirements from {current_tool_name}")
 
                                 # Store for later - don't yield done yet
                                 collected_requirements = pending_requirements
@@ -1166,28 +1224,23 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                                     except Exception as e:
                                         logger.warning(f"[stream] Failed to parse completeness assessment: {e}")
 
+                                # Extract decisions (新架构的功能决策)
+                                decisions_data = tool_input.get('decisions')
+                                if decisions_data:
+                                    collected_decisions = decisions_data
+                                    logger.info(f"[stream] Extracted decisions: generate_prototype={decisions_data.get('generate_prototype')}, action={decisions_data.get('prototype_action')}")
+
+                                    # 如果决策需要生成原型，yield feature_decisions 事件
+                                    # 注意：这里不再 yield design_tool_call，改为 feature_decisions
+                                    # views.py 会根据决策分发任务
+                                    yield {
+                                        'type': 'feature_decisions',
+                                        'decisions': decisions_data,
+                                        'content': full_text.strip(),
+                                    }
+
                             except json.JSONDecodeError as e:
                                 logger.warning(f"[stream] Failed to parse tool JSON: {e}")
-                        elif current_block_type == 'tool_use' and current_tool_name == 'design_prototype':
-                            # Parse design_prototype tool call
-                            try:
-                                tool_input = json.loads(tool_use_json)
-                                logger.info(f"[stream] Detected design_prototype tool call: {tool_input}")
-
-                                # Yield design tool call event for views to handle
-                                yield {
-                                    'type': 'design_tool_call',
-                                    'content': full_text.strip(),
-                                    'tool_use_id': tool_use_id,
-                                    'tool_input': tool_input,
-                                    'action': tool_input.get('action', 'create'),
-                                    'instructions': tool_input.get('instructions', ''),
-                                    'session_id': tool_input.get('session_id'),
-                                }
-                                # Don't return yet - there may be more tool calls (save_requirements)
-
-                            except json.JSONDecodeError as e:
-                                logger.warning(f"[stream] Failed to parse design_prototype tool JSON: {e}")
                         current_block_type = None
 
                     elif event.type == 'message_stop':
@@ -1198,6 +1251,7 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                                 'content': full_text.strip(),
                                 'requirements': collected_requirements,
                                 'completeness_assessment': collected_completeness_assessment,
+                                'decisions': collected_decisions,  # 包含功能决策
                                 'extraction_method': 'tool_use',
                                 'tool_use_id': collected_tool_use_id,
                                 'tool_use_input': collected_tool_use_input,

@@ -950,82 +950,96 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                             'project_name': project_name,
                         }
                         yield f"event: done\ndata: {json.dumps(done_data)}\n\n"
-                    elif event['type'] == 'design_tool_call':
-                        # Design prototype tool was called by LLM
-                        # Execute the design generation
-                        try:
-                            from api.services.design.tools import design_prototype_tool
-                            import asyncio
+                    elif event['type'] == 'feature_decisions':
+                        # 新架构：功能决策事件
+                        # AA 只做决策，后端根据决策分发任务
+                        decisions = event.get('decisions', {})
 
-                            action = event.get('action', 'create')
-                            instructions = event.get('instructions', '')
-                            session_id = event.get('session_id')
+                        # 1. 通知前端决策结果
+                        yield f"event: feature_decisions\ndata: {json.dumps({'decisions': decisions})}\n\n"
 
-                            logging.getLogger(__name__).info(f"[design_tool_call] action={action}, instructions={instructions[:50]}...")
+                        # 2. 根据决策分发任务
+                        if decisions.get('generate_prototype'):
+                            # 使用用户原始消息作为设计指令（核心改动！）
+                            instructions = user_content  # 直接使用用户输入，不用 AA 重组
+                            action = decisions.get('prototype_action', 'create')
+                            session_id = None  # 如果是 modify，后续可从 conversation 获取
 
-                            # Get project and tenant info, create if needed
-                            project = conversation.project
-                            tenant = getattr(request, 'tenant', None)
-                            if not project:
-                                # Auto-create project for design
-                                logging.getLogger(__name__).info("[design_tool_call] Creating project for conversation")
-                                project = Project.objects.create(
-                                    name=f"设计项目 {conversation.id}",
-                                    description="自动创建的设计项目",
-                                    tenant=tenant,
-                                )
-                                conversation.project = project
-                                conversation.save(update_fields=['project'])
-                                logging.getLogger(__name__).info(f"[design_tool_call] Created project {project.id}")
-
-                            tenant_id = str(project.tenant_id) if project.tenant_id else (str(tenant.id) if tenant else None)
-                            project_id = str(project.id)
-
-                            # Notify frontend that design is starting
-                            yield f"event: design_start\ndata: {json.dumps({'action': action, 'instructions': instructions})}\n\n"
-
-                            # Execute design tool asynchronously
-                            async def run_design_tool():
-                                results = []
-                                async for response in design_prototype_tool(
-                                    action=action,
-                                    instructions=instructions,
-                                    conversation_id=str(conversation.id),
-                                    project_id=project_id,
-                                    tenant_id=tenant_id,
-                                    session_id=session_id,
-                                ):
-                                    results.append(response)
-                                return results
-
-                            # Run in async context
-                            loop = asyncio.new_event_loop()
-                            asyncio.set_event_loop(loop)
                             try:
-                                results = loop.run_until_complete(run_design_tool())
-                            finally:
-                                loop.close()
+                                from api.services.design.tools import design_prototype_tool
+                                import asyncio
 
-                            # Process results
-                            for response in results:
-                                if response.is_last:
-                                    # Design completed
-                                    design_data = {
-                                        'content': response.content,
-                                        'session_id': response.metadata.get('session_id') if response.metadata else None,
-                                        'epgz_url': response.metadata.get('epgz_url') if response.metadata else None,
-                                    }
-                                    yield f"event: design_done\ndata: {json.dumps(design_data)}\n\n"
-                                else:
-                                    # Streaming design operation
-                                    yield f"event: design_operation\ndata: {json.dumps({'operation': response.content})}\n\n"
+                                logging.getLogger(__name__).info(f"[feature_decisions] Triggering design: action={action}, instructions={instructions[:50]}...")
 
-                        except ImportError as e:
-                            logging.getLogger(__name__).warning(f"[design_tool_call] Design tools not available: {e}")
-                            yield f"event: design_error\ndata: {json.dumps({'error': 'Design tools not available'})}\n\n"
-                        except Exception as e:
-                            logging.getLogger(__name__).exception(f"[design_tool_call] Error executing design tool")
-                            yield f"event: design_error\ndata: {json.dumps({'error': str(e)})}\n\n"
+                                # Get project and tenant info, create if needed
+                                project = conversation.project
+                                tenant = getattr(request, 'tenant', None)
+                                if not project:
+                                    # Auto-create project for design
+                                    logging.getLogger(__name__).info("[feature_decisions] Creating project for conversation")
+                                    project = Project.objects.create(
+                                        name=f"设计项目 {conversation.id}",
+                                        description="自动创建的设计项目",
+                                        tenant=tenant,
+                                    )
+                                    conversation.project = project
+                                    conversation.save(update_fields=['project'])
+                                    logging.getLogger(__name__).info(f"[feature_decisions] Created project {project.id}")
+
+                                tenant_id = str(project.tenant_id) if project.tenant_id else (str(tenant.id) if tenant else None)
+                                project_id = str(project.id)
+
+                                # Notify frontend that design is starting
+                                yield f"event: design_start\ndata: {json.dumps({'action': action, 'instructions': instructions})}\n\n"
+
+                                # Execute design tool asynchronously
+                                async def run_design_tool():
+                                    results = []
+                                    async for response in design_prototype_tool(
+                                        action=action,
+                                        instructions=instructions,
+                                        conversation_id=str(conversation.id),
+                                        project_id=project_id,
+                                        tenant_id=tenant_id,
+                                        session_id=session_id,
+                                    ):
+                                        results.append(response)
+                                    return results
+
+                                # Run in async context
+                                loop = asyncio.new_event_loop()
+                                asyncio.set_event_loop(loop)
+                                try:
+                                    results = loop.run_until_complete(run_design_tool())
+                                finally:
+                                    loop.close()
+
+                                # Process results
+                                for response in results:
+                                    if response.is_last:
+                                        # Design completed
+                                        design_data = {
+                                            'content': response.content,
+                                            'session_id': response.metadata.get('session_id') if response.metadata else None,
+                                            'epgz_url': response.metadata.get('epgz_url') if response.metadata else None,
+                                        }
+                                        yield f"event: design_done\ndata: {json.dumps(design_data)}\n\n"
+                                    else:
+                                        # Streaming design operation
+                                        yield f"event: design_operation\ndata: {json.dumps({'operation': response.content})}\n\n"
+
+                            except ImportError as e:
+                                logging.getLogger(__name__).warning(f"[feature_decisions] Design tools not available: {e}")
+                                yield f"event: design_error\ndata: {json.dumps({'error': 'Design tools not available'})}\n\n"
+                            except Exception as e:
+                                logging.getLogger(__name__).exception("[feature_decisions] Error executing design tool")
+                                yield f"event: design_error\ndata: {json.dumps({'error': str(e)})}\n\n"
+
+                        # 预留：处理 generate_image
+                        if decisions.get('generate_image'):
+                            # TODO: 调用生图服务
+                            logging.getLogger(__name__).info("[feature_decisions] generate_image=true (not implemented yet)")
+
                     elif event['type'] == 'error':
                         yield f"event: error\ndata: {json.dumps({'error': event['content']})}\n\n"
             except Exception as e:
