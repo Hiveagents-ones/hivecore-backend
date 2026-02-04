@@ -1048,6 +1048,12 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                 current_tool_name = None
                 requirement_index = 0
 
+                # Variables to collect results from multiple tool calls
+                collected_requirements = []
+                collected_tool_use_id = ""
+                collected_tool_use_input = None
+                collected_completeness_assessment = None
+
                 # Process Anthropic stream events
                 for event in stream:
                     if not hasattr(event, 'type'):
@@ -1118,12 +1124,12 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                                     pass  # Ignore parsing errors during streaming
 
                     elif event.type == 'content_block_stop':
-                        # Block finished
+                        # Block finished - collect tool results without returning early
                         if current_block_type == 'tool_use' and current_tool_name == 'save_requirements':
                             # Parse the complete tool input
                             try:
                                 tool_input = json.loads(tool_use_json)
-                                requirements = []
+                                pending_requirements = []
                                 for req_data in tool_input.get('requirements', []):
                                     if req_data.get('content'):
                                         # 解析 id 字段
@@ -1133,35 +1139,28 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                                                 req_id = int(req_id)
                                             except (ValueError, TypeError):
                                                 req_id = None
-                                        requirements.append({
+                                        pending_requirements.append({
                                             'id': req_id,
                                             'content': req_data.get('content', ''),
                                             'type': req_data.get('type', 'requirement'),
                                             'delivery_standards': req_data.get('delivery_standards', []),
                                         })
-                                logger.info(f"[stream] Extracted {len(requirements)} requirements from tool_use")
+                                logger.info(f"[stream] Extracted {len(pending_requirements)} requirements from tool_use")
+
+                                # Store for later - don't yield done yet
+                                collected_requirements = pending_requirements
+                                collected_tool_use_id = tool_use_id
+                                collected_tool_use_input = tool_input
 
                                 # Extract completeness assessment
-                                completeness_assessment = None
+                                collected_completeness_assessment = None
                                 assessment_data = tool_input.get('completeness_assessment')
                                 if assessment_data:
                                     try:
-                                        completeness_assessment = CompletenessAssessment.from_dict(assessment_data).to_dict()
+                                        collected_completeness_assessment = CompletenessAssessment.from_dict(assessment_data).to_dict()
                                         logger.info(f"[stream] Extracted completeness assessment: score={assessment_data.get('overall_score')}")
                                     except Exception as e:
                                         logger.warning(f"[stream] Failed to parse completeness assessment: {e}")
-
-                                # Yield done event with requirements and assessment
-                                yield {
-                                    'type': 'done',
-                                    'content': full_text.strip(),
-                                    'requirements': requirements,
-                                    'completeness_assessment': completeness_assessment,
-                                    'extraction_method': 'tool_use',
-                                    'tool_use_id': tool_use_id,
-                                    'tool_use_input': tool_input,
-                                }
-                                return
 
                             except json.JSONDecodeError as e:
                                 logger.warning(f"[stream] Failed to parse tool JSON: {e}")
@@ -1188,28 +1187,39 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                         current_block_type = None
 
                     elif event.type == 'message_stop':
-                        # Message complete - if we got here without tool_use, fallback to text parsing
-                        pass
+                        # Message complete - yield collected requirements if any
+                        if collected_requirements or collected_tool_use_input:
+                            yield {
+                                'type': 'done',
+                                'content': full_text.strip(),
+                                'requirements': collected_requirements,
+                                'completeness_assessment': collected_completeness_assessment,
+                                'extraction_method': 'tool_use',
+                                'tool_use_id': collected_tool_use_id,
+                                'tool_use_input': collected_tool_use_input,
+                            }
+                            return
 
                 # Fallback: parse text response if no tool_use was found
-                logger.warning("[stream] No tool_use found, falling back to text parsing")
-                parsed = self._parse_response(full_text)
+                if not collected_requirements and not collected_tool_use_input:
+                    logger.warning("[stream] No tool_use found, falling back to text parsing")
+                    parsed = self._parse_response(full_text)
 
-                # Clean the content
-                clean_content = full_text
-                clean_content = re.sub(r'```json[\s\S]*?```', '', clean_content)
-                clean_content = clean_content.strip()
+                    # Clean the content
+                    clean_content = full_text
+                    clean_content = re.sub(r'```json[\s\S]*?```', '', clean_content)
+                    clean_content = clean_content.strip()
 
-                yield {
-                    'type': 'done',
-                    'content': clean_content,
-                    'requirements': [
-                        {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
-                        for r in parsed.requirements
-                    ],
-                    'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
-                    'extraction_method': 'text_fallback',
-                }
+                    yield {
+                        'type': 'done',
+                        'content': clean_content,
+                        'requirements': [
+                            {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                            for r in parsed.requirements
+                        ],
+                        'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
+                        'extraction_method': 'text_fallback',
+                    }
 
             else:
                 # OpenAI-compatible API (no tool use support, use text parsing)
