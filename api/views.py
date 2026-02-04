@@ -963,9 +963,23 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
                             logging.getLogger(__name__).info(f"[design_tool_call] action={action}, instructions={instructions[:50]}...")
 
-                            # Get project and tenant info
+                            # Get project and tenant info, create if needed
                             project = conversation.project
-                            tenant_id = str(project.tenant_id) if project.tenant_id else None
+                            tenant = getattr(request, 'tenant', None)
+                            if not project:
+                                # Auto-create project for design
+                                logging.getLogger(__name__).info("[design_tool_call] Creating project for conversation")
+                                project = Project.objects.create(
+                                    name=f"设计项目 {conversation.id}",
+                                    description="自动创建的设计项目",
+                                    tenant=tenant,
+                                )
+                                conversation.project = project
+                                conversation.save(update_fields=['project'])
+                                logging.getLogger(__name__).info(f"[design_tool_call] Created project {project.id}")
+
+                            tenant_id = str(project.tenant_id) if project.tenant_id else (str(tenant.id) if tenant else None)
+                            project_id = str(project.id)
 
                             # Notify frontend that design is starting
                             yield f"event: design_start\ndata: {json.dumps({'action': action, 'instructions': instructions})}\n\n"
@@ -977,7 +991,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                                     action=action,
                                     instructions=instructions,
                                     conversation_id=str(conversation.id),
-                                    project_id=str(project.id),
+                                    project_id=project_id,
                                     tenant_id=tenant_id,
                                     session_id=session_id,
                                 ):
