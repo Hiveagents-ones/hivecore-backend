@@ -275,3 +275,45 @@ def delete_file(s3_key: str) -> bool:
     except Exception as e:
         logger.error(f"Failed to delete from S3: {e}")
         return False
+
+
+def upload_bytes_to_s3(
+    data: bytes,
+    s3_key: str,
+    content_type: str = "application/octet-stream",
+) -> Optional[str]:
+    """Upload bytes directly to S3.
+
+    Args:
+        data (`bytes`):
+            Bytes to upload
+        s3_key (`str`):
+            S3 key path
+        content_type (`str`, optional):
+            MIME type of the file. Defaults to "application/octet-stream"
+
+    Returns:
+        `str | None`:
+            Public URL of the uploaded file, or None if failed
+    """
+    if not _is_s3_enabled():
+        logger.warning("S3 storage not enabled, cannot upload bytes")
+        return None
+
+    try:
+        client = _get_s3_client()
+        bucket = _get_bucket_name()
+
+        client.put_object(
+            Bucket=bucket,
+            Key=s3_key,
+            Body=data,
+            ContentType=content_type,
+        )
+
+        logger.info(f"Uploaded {len(data)} bytes to s3://{bucket}/{s3_key}")
+        return get_file_url(s3_key)
+
+    except Exception as e:
+        logger.error(f"Failed to upload bytes to S3: {e}")
+        return None
