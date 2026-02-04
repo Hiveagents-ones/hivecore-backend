@@ -417,27 +417,31 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
 - missing_info: ["产品形态（Web/App/小程序）", "技术偏好", "预期用户量"]
 - suggested_questions: ["这个系统是做成网页、App还是小程序？"]
 
-## 设计原型工具【重要】
+## 设计原型工具【强制要求】
 
-当用户需要 UI 原型、界面设计、页面设计时，你**必须**调用 `design_prototype` 工具来生成设计。
+当用户的需求涉及**设计、原型、UI、界面、页面**时，你**必须立即**调用 `design_prototype` 工具。
 
-### 触发条件
-当用户明确表示需要以下任一内容时，调用 `design_prototype` 工具：
-- 原型设计 / 原型图
-- UI 设计 / 界面设计
-- 页面设计 / 落地页设计
-- 登录页、首页、详情页等具体页面
+### 【关键词触发】当用户消息包含以下任一关键词时，必须调用 design_prototype：
+- 原型、原型图、原型设计
+- UI、UI设计、界面、界面设计
+- 页面设计、登录页、首页、详情页、落地页
+- 设计稿、视觉设计
+
+### 调用方式
+当检测到上述关键词时：
+1. **先调用 design_prototype** 工具开始生成设计
+2. 再调用 save_requirements 保存需求
 
 ### 调用示例
 用户说："帮我设计一个登录页面原型"
-→ 调用 design_prototype 工具，action="create"，instructions="设计一个登录页面，包含用户名密码输入框和登录按钮"
+→ **必须调用** design_prototype 工具，action="create"，instructions="设计一个登录页面"
 
-用户说："把按钮改成红色"（在已有设计的对话中）
-→ 调用 design_prototype 工具，action="modify"，instructions="把按钮改成红色"
+用户说："只需要手机验证码登录，简约现代风格"
+→ 如果对话上下文涉及设计原型，**必须调用** design_prototype 工具
 
-### 注意事项
-- 同时调用 save_requirements 保存需求
-- design_prototype 工具会流式生成设计，用户可以实时看到效果"""
+### 【强制规则】
+- 涉及设计需求时，**必须调用 design_prototype 工具**，不能只回复文字
+- design_prototype 工具会自动生成设计并展示给用户"""
 
     def __init__(self):
         """Initialize the chat service."""
