@@ -681,10 +681,18 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
         if json_data:
             for req_data in json_data.get('requirements', []):
                 if req_data.get('content'):
+                    # 解析 id 字段，与 tool_use 路径保持一致
+                    req_id = req_data.get('id')
+                    if req_id is not None:
+                        try:
+                            req_id = int(req_id)
+                        except (ValueError, TypeError):
+                            req_id = None
                     requirements.append(ExtractedRequirement(
                         content=req_data.get('content', ''),
                         type=req_data.get('type', 'requirement'),
                         delivery_standards=req_data.get('delivery_standards', []),
+                        id=req_id,
                     ))
             logger.info("Extracted %d requirements from LLM response", len(requirements))
 
