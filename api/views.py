@@ -1023,6 +1023,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                                             'session_id': response.metadata.get('session_id') if response.metadata else None,
                                             'epgz_url': response.metadata.get('epgz_url') if response.metadata else None,
                                         }
+                                        logging.getLogger(__name__).info(f"[design_done] session_id={design_data.get('session_id')}, epgz_url={design_data.get('epgz_url')[:50] if design_data.get('epgz_url') else None}")
                                         yield f"event: design_done\ndata: {json.dumps(design_data)}\n\n"
                                     else:
                                         # Streaming design operation
