@@ -20,6 +20,7 @@ from .models import (
     AssistantMemoryEntry,
     Conversation,
     DeliveryStandard,
+    DesignSession,
     File,
     Folder,
     Message,
@@ -46,6 +47,10 @@ from .serializers import (
     ConversationListSerializer,
     ConversationSerializer,
     DeliveryStandardSerializer,
+    DesignOperationSerializer,
+    DesignSessionCreateSerializer,
+    DesignSessionListSerializer,
+    DesignSessionSerializer,
     FileSerializer,
     FileTreeSerializer,
     FolderListSerializer,
@@ -2110,3 +2115,211 @@ class UserAssistantMemoryView(APIView):
 
         deleted_count, _ = queryset.delete()
         return Response({'deleted_count': deleted_count})
+
+
+# ============ Design Session Endpoints ============
+
+
+@extend_schema_view(
+    list=extend_schema(summary="List design sessions", tags=["Design"]),
+    retrieve=extend_schema(summary="Get design session details", tags=["Design"]),
+    create=extend_schema(summary="Create a design session", tags=["Design"]),
+    update=extend_schema(summary="Update a design session", tags=["Design"]),
+    partial_update=extend_schema(
+        summary="Partially update a design session", tags=["Design"]
+    ),
+    destroy=extend_schema(summary="Delete a design session", tags=["Design"]),
+)
+class DesignSessionViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
+    """ViewSet for DesignSession CRUD operations.
+
+    Tenant-isolated through tenant relationship.
+
+    Endpoints:
+        GET /api/v1/design/sessions/                    - List sessions
+        GET /api/v1/design/sessions/{id}/               - Get session details
+        POST /api/v1/design/sessions/                   - Create session
+        GET /api/v1/design/sessions/{id}/stream/        - SSE stream (via sse_view)
+        POST /api/v1/design/sessions/{id}/apply-op/     - Apply single operation
+    """
+
+    queryset = DesignSession.objects.all()
+    permission_classes = [permissions.IsAuthenticated]
+    filterset_fields = ["project", "conversation", "status"]
+
+    def get_serializer_class(self):
+        if self.action == "list":
+            return DesignSessionListSerializer
+        if self.action == "create":
+            return DesignSessionCreateSerializer
+        return DesignSessionSerializer
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+
+        # Filter by tenant
+        tenant = getattr(self.request, "tenant", None)
+        if tenant:
+            qs = qs.filter(tenant=tenant)
+        else:
+            qs = qs.none()
+
+        return qs.select_related("conversation", "project")
+
+    def perform_create(self, serializer):
+        """Set tenant on create."""
+        tenant = getattr(self.request, "tenant", None)
+        serializer.save(tenant=tenant)
+
+    @extend_schema(
+        summary="Apply design operation",
+        description="""
+        Apply a single design operation to the session.
+
+        Operations are in JSON Lines format:
+        - page_start: {"event":"page_start","page":{"id":"p1","name":"Page",...}}
+        - element add: {"event":"element","op":"add","element":{...}}
+        - element update: {"event":"element","op":"update","elementId":"e1","changes":{...}}
+        - element delete: {"event":"element","op":"delete","elementId":"e1"}
+        - page_end: {"event":"page_end","pageId":"p1"}
+        - done: {"event":"done"}
+        """,
+        tags=["Design"],
+        request=DesignOperationSerializer,
+        responses={
+            200: {
+                "type": "object",
+                "properties": {
+                    "success": {"type": "boolean"},
+                    "version": {"type": "integer"},
+                    "error": {"type": "string"},
+                },
+            }
+        },
+    )
+    @action(detail=True, methods=["post"], url_path="apply-op")
+    def apply_operation(self, request, pk=None):
+        """Apply a single design operation."""
+        from .services.design.state_manager import DesignStateManager
+
+        session = self.get_object()
+
+        # Validate operation
+        serializer = DesignOperationSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        # Apply operation
+        manager = DesignStateManager(session)
+        result = manager.apply_operation(request.data)
+
+        if not result.success:
+            return Response(
+                {"success": False, "error": result.error, "version": session.version},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Save state
+        manager.save()
+
+        # Publish SSE event
+        from observability.pubsub import publish_design_operation
+
+        tenant = getattr(request, "tenant", None)
+        if tenant:
+            publish_design_operation(
+                design_session_id=str(session.id),
+                tenant_id=str(tenant.id),
+                operation=request.data,
+                version=session.version,
+                project_id=str(session.project_id) if session.project_id else None,
+            )
+
+        return Response({"success": True, "version": session.version})
+
+    @extend_schema(
+        summary="Get current design state",
+        description="Get the current design state JSON for the session.",
+        tags=["Design"],
+        responses={
+            200: {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string"},
+                    "version": {"type": "integer"},
+                    "state": {
+                        "type": "object",
+                        "properties": {
+                            "pages": {"type": "array"},
+                            "elements": {"type": "object"},
+                        },
+                    },
+                },
+            }
+        },
+    )
+    @action(detail=True, methods=["get"], url_path="state")
+    def get_state(self, request, pk=None):
+        """Get the current design state."""
+        session = self.get_object()
+        return Response(
+            {
+                "session_id": str(session.id),
+                "version": session.version,
+                "state": session.current_state or {"pages": [], "elements": {}},
+            }
+        )
+
+    @extend_schema(
+        summary="Generate EPGZ file",
+        description="Generate the Pencil EPGZ file from current design state.",
+        tags=["Design"],
+        responses={
+            200: {
+                "type": "object",
+                "properties": {
+                    "success": {"type": "boolean"},
+                    "epgz_url": {"type": "string"},
+                    "error": {"type": "string"},
+                },
+            }
+        },
+    )
+    @action(detail=True, methods=["post"], url_path="generate-epgz")
+    def generate_epgz(self, request, pk=None):
+        """Generate EPGZ file and upload to S3."""
+        from .services.design.pencil_generator import PencilGenerator
+        from .services.s3_upload import upload_bytes_to_s3
+
+        session = self.get_object()
+
+        try:
+            # Generate EPGZ
+            generator = PencilGenerator()
+            epgz_bytes = generator.generate_epgz(session.current_state or {})
+
+            # Upload to S3
+            s3_key = f"designs/{session.project_id}/{session.id}.epgz"
+            url = upload_bytes_to_s3(
+                epgz_bytes,
+                s3_key,
+                content_type="application/gzip",
+            )
+
+            if url:
+                session.epgz_s3_key = s3_key
+                session.epgz_url = url
+                session.save(update_fields=["epgz_s3_key", "epgz_url", "updated_at"])
+
+                return Response({"success": True, "epgz_url": url})
+            else:
+                return Response(
+                    {"success": False, "error": "Failed to upload to S3"},
+                    status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+
+        except Exception as e:
+            return Response(
+                {"success": False, "error": str(e)},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )

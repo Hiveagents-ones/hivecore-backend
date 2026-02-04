@@ -14,6 +14,7 @@ from .views import (
     AgentViewSetExtended,
     ConversationViewSet,
     DeliveryStandardViewSet,
+    DesignSessionViewSet,
     FileViewSet,
     FolderViewSet,
     MessageViewSet,
@@ -27,6 +28,7 @@ from .views import (
     UserAssistantMemoryView,
     UserAssistantView,
 )
+from .services.design.sse_view import DesignSSEView
 
 router = DefaultRouter()
 # Core resources
@@ -56,6 +58,9 @@ router.register(r"files", FileViewSet, basename="file")
 router.register(r"decisions", ProjectDecisionViewSet, basename="decision")
 router.register(r"file-registry", ProjectFileRegistryViewSet, basename="file-registry")
 
+# Design sessions
+router.register(r"design/sessions", DesignSessionViewSet, basename="design-session")
+
 urlpatterns = [
     path("", include(router.urls)),
     # Project context endpoint (for agent prompts)
@@ -63,4 +68,6 @@ urlpatterns = [
     # User Assistant endpoints
     path("assistant/", UserAssistantView.as_view(), name="user-assistant"),
     path("assistant/memory/", UserAssistantMemoryView.as_view(), name="user-assistant-memory"),
+    # Design session SSE stream
+    path("design/sessions/<uuid:pk>/stream/", DesignSSEView.as_view(), name="design-session-stream"),
 ]

@@ -1131,3 +1131,201 @@ def publish_filetree_updated(
         },
         execution_round_id=execution_round_id,
     )
+
+
+# ============ Design Session Events ============
+
+
+DesignEventType = Literal[
+    'design_connected',      # Initial connection with current state
+    'design_operation',      # Single design operation (add/update/delete element)
+    'design_page_start',     # New page started
+    'design_page_end',       # Page completed
+    'design_completed',      # Design generation completed
+    'design_error',          # Error during design generation
+]
+
+
+def publish_design_event(
+    design_session_id: str,
+    tenant_id: str,
+    event_type: str,
+    data: dict[str, Any],
+    *,
+    project_id: str | None = None,
+) -> bool:
+    """Publish design event to Redis pub/sub.
+
+    Args:
+        design_session_id: The design session UUID.
+        tenant_id: Tenant UUID string.
+        event_type: Type of design event (see DesignEventType).
+        data: Event data payload.
+        project_id: Optional project ID for filtering.
+
+    Returns:
+        bool: True if published successfully, False otherwise.
+    """
+    client = _get_redis_client()
+    if not client:
+        return False
+
+    try:
+        message = {
+            'type': event_type,
+            'data': data,
+            'timestamp': datetime.now().isoformat(),
+            'design_session_id': design_session_id,
+        }
+        if project_id:
+            message['project_id'] = project_id
+
+        # Publish to design session channel
+        channel = f"design:{design_session_id}"
+        client.publish(channel, json.dumps(message))
+
+        # Also publish to tenant channel for monitoring
+        tenant_channel = f"sse:{tenant_id}"
+        client.publish(tenant_channel, json.dumps(message))
+
+        return True
+
+    except Exception as e:
+        logger.warning(f"Failed to publish design event: {e}")
+        return False
+
+
+def publish_design_operation(
+    design_session_id: str,
+    tenant_id: str,
+    operation: dict[str, Any],
+    *,
+    version: int = 0,
+    project_id: str | None = None,
+) -> bool:
+    """Publish a design operation event.
+
+    Convenience function for publishing design operations from LLM streaming.
+
+    Args:
+        design_session_id: The design session UUID.
+        tenant_id: Tenant UUID string.
+        operation: The operation dictionary (event, op, element, etc.).
+        version: Current state version.
+        project_id: Optional project ID.
+
+    Returns:
+        bool: True if published successfully.
+    """
+    data = {
+        'design_session_id': design_session_id,
+        'operation': operation,
+        'version': version,
+    }
+
+    event_type = operation.get('event', 'element')
+    if event_type == 'page_start':
+        sse_event_type = 'design_page_start'
+    elif event_type == 'page_end':
+        sse_event_type = 'design_page_end'
+    elif event_type == 'done':
+        sse_event_type = 'design_completed'
+    else:
+        sse_event_type = 'design_operation'
+
+    return publish_design_event(
+        design_session_id=design_session_id,
+        tenant_id=tenant_id,
+        event_type=sse_event_type,
+        data=data,
+        project_id=project_id,
+    )
+
+
+def publish_design_completed(
+    design_session_id: str,
+    tenant_id: str,
+    *,
+    version: int = 0,
+    epgz_url: str = '',
+    page_count: int = 0,
+    element_count: int = 0,
+    project_id: str | None = None,
+) -> bool:
+    """Publish design completed event.
+
+    Args:
+        design_session_id: The design session UUID.
+        tenant_id: Tenant UUID string.
+        version: Final state version.
+        epgz_url: Presigned URL for the generated .epgz file.
+        page_count: Number of pages in the design.
+        element_count: Number of elements in the design.
+        project_id: Optional project ID.
+
+    Returns:
+        bool: True if published successfully.
+    """
+    return publish_design_event(
+        design_session_id=design_session_id,
+        tenant_id=tenant_id,
+        event_type='design_completed',
+        data={
+            'design_session_id': design_session_id,
+            'version': version,
+            'epgz_url': epgz_url,
+            'page_count': page_count,
+            'element_count': element_count,
+        },
+        project_id=project_id,
+    )
+
+
+def subscribe_design_session(
+    design_session_id: str,
+    timeout: float = 15.0,
+) -> Generator[dict[str, Any] | None, None, None]:
+    """Subscribe to events for a specific design session.
+
+    Args:
+        design_session_id: Design session UUID string.
+        timeout: Timeout in seconds for get_message. When timeout occurs,
+                 yields None to allow caller to send heartbeat. Default 15s.
+
+    Yields:
+        dict | None: Event messages with 'type' and 'data' keys,
+                     or None on timeout (for heartbeat).
+    """
+    client = _get_redis_client()
+    if not client:
+        return
+
+    try:
+        pubsub = client.pubsub()
+        pubsub.subscribe(f"design:{design_session_id}")
+
+        while True:
+            # Use get_message with timeout instead of blocking listen()
+            message = pubsub.get_message(timeout=timeout)
+
+            if message is None:
+                # Timeout - yield None to signal heartbeat needed
+                yield None
+                continue
+
+            if message['type'] == 'message':
+                try:
+                    yield json.loads(message['data'])
+                except json.JSONDecodeError:
+                    pass
+            # Ignore subscribe/unsubscribe confirmation messages
+
+    except GeneratorExit:
+        # Client disconnected, clean up
+        try:
+            pubsub.unsubscribe()
+            pubsub.close()
+        except Exception:
+            pass
+    except Exception as e:
+        logger.warning(f"Error in subscribe_design_session: {e}")

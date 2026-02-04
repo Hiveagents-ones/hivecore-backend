@@ -14,6 +14,7 @@ from .models import (
     AssistantMemoryEntry,
     Conversation,
     DeliveryStandard,
+    DesignSession,
     File,
     Folder,
     Message,
@@ -710,3 +711,139 @@ class AssistantMemoryListSerializer(serializers.Serializer):
 
     total_count = serializers.IntegerField(help_text="Total number of entries")
     entries = AssistantMemoryEntrySerializer(many=True, help_text="Memory entries")
+
+
+# ============ Design Session Serializers ============
+
+
+class DesignSessionSerializer(serializers.ModelSerializer):
+    """Serializer for DesignSession model."""
+
+    state_summary = serializers.SerializerMethodField(
+        help_text="Summary of the design state"
+    )
+    conversation_id = serializers.UUIDField(
+        source='conversation.id',
+        read_only=True,
+    )
+
+    class Meta:
+        model = DesignSession
+        fields = [
+            'id',
+            'conversation',
+            'conversation_id',
+            'project',
+            'current_state',
+            'version',
+            'epgz_s3_key',
+            'epgz_url',
+            'status',
+            'is_streaming',
+            'state_summary',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = [
+            'id',
+            'version',
+            'epgz_s3_key',
+            'epgz_url',
+            'is_streaming',
+            'state_summary',
+            'created_at',
+            'updated_at',
+        ]
+
+    def get_state_summary(self, obj):
+        """Get summary of the design state.
+
+        Args:
+            obj: DesignSession instance.
+
+        Returns:
+            dict: Summary with page and element counts.
+        """
+        return obj.get_state_summary()
+
+
+class DesignSessionListSerializer(serializers.ModelSerializer):
+    """Simplified serializer for DesignSession list view."""
+
+    state_summary = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DesignSession
+        fields = [
+            'id',
+            'conversation',
+            'project',
+            'version',
+            'status',
+            'is_streaming',
+            'state_summary',
+            'created_at',
+            'updated_at',
+        ]
+
+    def get_state_summary(self, obj):
+        """Get summary of the design state."""
+        return obj.get_state_summary()
+
+
+class DesignSessionCreateSerializer(serializers.ModelSerializer):
+    """Serializer for creating DesignSession."""
+
+    class Meta:
+        model = DesignSession
+        fields = [
+            'conversation',
+            'project',
+            'current_state',
+        ]
+
+    def create(self, validated_data):
+        """Create design session with tenant from request."""
+        request = self.context.get('request')
+        if request and hasattr(request, 'tenant'):
+            validated_data['tenant'] = request.tenant
+
+        # Set default state if not provided
+        if 'current_state' not in validated_data:
+            validated_data['current_state'] = {"pages": [], "elements": {}}
+
+        return super().create(validated_data)
+
+
+class DesignOperationSerializer(serializers.Serializer):
+    """Serializer for design operations."""
+
+    event = serializers.ChoiceField(
+        choices=['page_start', 'page_end', 'element', 'done'],
+        help_text="Operation event type",
+    )
+    op = serializers.ChoiceField(
+        choices=['add', 'update', 'delete'],
+        required=False,
+        help_text="Element operation type (for element events)",
+    )
+    page = serializers.JSONField(
+        required=False,
+        help_text="Page definition (for page_start events)",
+    )
+    pageId = serializers.CharField(
+        required=False,
+        help_text="Page ID (for page_end events)",
+    )
+    element = serializers.JSONField(
+        required=False,
+        help_text="Element definition (for add operations)",
+    )
+    elementId = serializers.CharField(
+        required=False,
+        help_text="Element ID (for update/delete operations)",
+    )
+    changes = serializers.JSONField(
+        required=False,
+        help_text="Element changes (for update operations)",
+    )

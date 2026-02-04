@@ -975,3 +975,129 @@ class AssistantMemoryEntry(models.Model):
 
     def __str__(self):
         return f"{self.role}: {self.content[:50]}..."
+
+
+class DesignSession(models.Model):
+    """Design session model for Pencil prototype generation.
+
+    Tracks the design state for a conversation, supporting:
+    - Streaming generation from LLM
+    - Multi-round editing (modify, add, delete elements)
+    - Persistent storage and EPGZ file generation
+
+    Example design state:
+    {
+        "pages": [{"id": "p1", "name": "登录页", "width": 1440, "height": 900}],
+        "elements": {
+            "e1": {"type": "rect", "pageId": "p1", "x": 100, "y": 100, ...}
+        }
+    }
+    """
+
+    class Status(models.TextChoices):
+        ACTIVE = "active", "Active"
+        COMPLETED = "completed", "Completed"
+        ARCHIVED = "archived", "Archived"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+
+    # Core relationships
+    conversation = models.OneToOneField(
+        Conversation,
+        on_delete=models.CASCADE,
+        related_name="design_session",
+        verbose_name="Associated conversation",
+    )
+    project = models.ForeignKey(
+        Project,
+        on_delete=models.CASCADE,
+        related_name="design_sessions",
+        verbose_name="Project",
+    )
+    tenant = models.ForeignKey(
+        'tenants.Tenant',
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='design_sessions',
+        verbose_name="Tenant",
+    )
+
+    # Design state (JSON)
+    current_state = models.JSONField(
+        default=dict,
+        blank=True,
+        verbose_name="Current design state",
+        help_text="JSON containing pages and elements",
+    )
+    version = models.IntegerField(
+        default=1,
+        verbose_name="State version",
+        help_text="Incremented on each state update",
+    )
+
+    # Generated file
+    epgz_s3_key = models.CharField(
+        max_length=500,
+        blank=True,
+        verbose_name="EPGZ S3 key",
+        help_text="S3 object key for the generated .epgz file",
+    )
+    epgz_url = models.URLField(
+        blank=True,
+        verbose_name="EPGZ presigned URL",
+        help_text="Presigned URL for downloading the .epgz file",
+    )
+
+    # Status tracking
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.ACTIVE,
+        verbose_name="Session status",
+    )
+    is_streaming = models.BooleanField(
+        default=False,
+        verbose_name="Is currently streaming",
+        help_text="True while LLM is generating design",
+    )
+
+    # Timestamps
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Design Session"
+        verbose_name_plural = "Design Sessions"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["project", "status"]),
+            models.Index(fields=["tenant", "status"]),
+        ]
+
+    def __str__(self):
+        return f"DesignSession {self.id} (v{self.version})"
+
+    def get_state_summary(self) -> dict:
+        """Get a summary of the current design state.
+
+        Returns:
+            dict: Summary with page count and element count.
+        """
+        pages = self.current_state.get("pages", [])
+        elements = self.current_state.get("elements", {})
+        return {
+            "page_count": len(pages),
+            "element_count": len(elements),
+            "pages": [{"id": p.get("id"), "name": p.get("name")} for p in pages],
+        }
+
+    def increment_version(self) -> int:
+        """Increment and return the new version number.
+
+        Returns:
+            int: The new version number.
+        """
+        self.version += 1
+        self.save(update_fields=["version", "updated_at"])
+        return self.version
