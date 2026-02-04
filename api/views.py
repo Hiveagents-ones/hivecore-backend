@@ -950,6 +950,68 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                             'project_name': project_name,
                         }
                         yield f"event: done\ndata: {json.dumps(done_data)}\n\n"
+                    elif event['type'] == 'design_tool_call':
+                        # Design prototype tool was called by LLM
+                        # Execute the design generation
+                        try:
+                            from api.services.design.tools import design_prototype_tool
+                            import asyncio
+
+                            action = event.get('action', 'create')
+                            instructions = event.get('instructions', '')
+                            session_id = event.get('session_id')
+
+                            logging.getLogger(__name__).info(f"[design_tool_call] action={action}, instructions={instructions[:50]}...")
+
+                            # Get project and tenant info
+                            project = conversation.project
+                            tenant_id = str(project.tenant_id) if project.tenant_id else None
+
+                            # Notify frontend that design is starting
+                            yield f"event: design_start\ndata: {json.dumps({'action': action, 'instructions': instructions})}\n\n"
+
+                            # Execute design tool asynchronously
+                            async def run_design_tool():
+                                results = []
+                                async for response in design_prototype_tool(
+                                    action=action,
+                                    instructions=instructions,
+                                    conversation_id=str(conversation.id),
+                                    project_id=str(project.id),
+                                    tenant_id=tenant_id,
+                                    session_id=session_id,
+                                ):
+                                    results.append(response)
+                                return results
+
+                            # Run in async context
+                            loop = asyncio.new_event_loop()
+                            asyncio.set_event_loop(loop)
+                            try:
+                                results = loop.run_until_complete(run_design_tool())
+                            finally:
+                                loop.close()
+
+                            # Process results
+                            for response in results:
+                                if response.is_last:
+                                    # Design completed
+                                    design_data = {
+                                        'content': response.content,
+                                        'session_id': response.metadata.get('session_id') if response.metadata else None,
+                                        'epgz_url': response.metadata.get('epgz_url') if response.metadata else None,
+                                    }
+                                    yield f"event: design_done\ndata: {json.dumps(design_data)}\n\n"
+                                else:
+                                    # Streaming design operation
+                                    yield f"event: design_operation\ndata: {json.dumps({'operation': response.content})}\n\n"
+
+                        except ImportError as e:
+                            logging.getLogger(__name__).warning(f"[design_tool_call] Design tools not available: {e}")
+                            yield f"event: design_error\ndata: {json.dumps({'error': 'Design tools not available'})}\n\n"
+                        except Exception as e:
+                            logging.getLogger(__name__).exception(f"[design_tool_call] Error executing design tool")
+                            yield f"event: design_error\ndata: {json.dumps({'error': str(e)})}\n\n"
                     elif event['type'] == 'error':
                         yield f"event: error\ndata: {json.dumps({'error': event['content']})}\n\n"
             except Exception as e:

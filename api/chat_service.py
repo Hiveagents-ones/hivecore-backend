@@ -6,6 +6,7 @@ This service provides:
 2. Requirement extraction via Tool Use (structured output)
 3. Delivery standard extraction
 4. File attachment handling for context
+5. Design prototype generation via design_prototype tool
 
 Uses MiniMax M2.1 Tool Use for reliable structured output.
 """
@@ -17,6 +18,13 @@ from typing import Any
 from django.conf import settings
 
 logger = logging.getLogger(__name__)
+
+# Import design tool definition
+try:
+    from api.services.design.tools import DESIGN_PROTOTYPE_TOOL
+except ImportError:
+    DESIGN_PROTOTYPE_TOOL = None
+    logger.warning("Design tools not available")
 
 
 # =============================================================================
@@ -407,7 +415,29 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
 - constraints_completeness: {score: 70, status: "sufficient", note: "时间已明确，技术栈待定"}
 - acceptance_criteria: {score: 55, status: "needs_clarification", note: "具体验收标准可进一步细化"}
 - missing_info: ["产品形态（Web/App/小程序）", "技术偏好", "预期用户量"]
-- suggested_questions: ["这个系统是做成网页、App还是小程序？"]"""
+- suggested_questions: ["这个系统是做成网页、App还是小程序？"]
+
+## 设计原型工具【重要】
+
+当用户需要 UI 原型、界面设计、页面设计时，你**必须**调用 `design_prototype` 工具来生成设计。
+
+### 触发条件
+当用户明确表示需要以下任一内容时，调用 `design_prototype` 工具：
+- 原型设计 / 原型图
+- UI 设计 / 界面设计
+- 页面设计 / 落地页设计
+- 登录页、首页、详情页等具体页面
+
+### 调用示例
+用户说："帮我设计一个登录页面原型"
+→ 调用 design_prototype 工具，action="create"，instructions="设计一个登录页面，包含用户名密码输入框和登录按钮"
+
+用户说："把按钮改成红色"（在已有设计的对话中）
+→ 调用 design_prototype 工具，action="modify"，instructions="把按钮改成红色"
+
+### 注意事项
+- 同时调用 save_requirements 保存需求
+- design_prototype 工具会流式生成设计，用户可以实时看到效果"""
 
     def __init__(self):
         """Initialize the chat service."""
@@ -827,12 +857,17 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                     system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                     api_messages = [m for m in messages if m['role'] != 'system']
 
+                    # Build tools list
+                    tools = [REQUIREMENTS_TOOL]
+                    if DESIGN_PROTOTYPE_TOOL:
+                        tools.append(DESIGN_PROTOTYPE_TOOL)
+
                     response = client.messages.create(
                         model=self._model,
                         system=system_message,
                         messages=api_messages,
                         max_tokens=4096,
-                        tools=[REQUIREMENTS_TOOL],
+                        tools=tools,
                         # Note: tool_choice not yet widely supported, rely on system prompt
                     )
 
@@ -991,12 +1026,18 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                 # Anthropic API with Tool Use
                 system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                 api_messages = [m for m in messages if m['role'] != 'system']
+
+                # Build tools list
+                tools = [REQUIREMENTS_TOOL]
+                if DESIGN_PROTOTYPE_TOOL:
+                    tools.append(DESIGN_PROTOTYPE_TOOL)
+
                 stream = client.messages.create(
                     model=self._model,
                     system=system_message,
                     messages=api_messages,
                     max_tokens=4096,
-                    tools=[REQUIREMENTS_TOOL],
+                    tools=tools,
                     stream=True,
                 )
 
@@ -1124,6 +1165,26 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
 
                             except json.JSONDecodeError as e:
                                 logger.warning(f"[stream] Failed to parse tool JSON: {e}")
+                        elif current_block_type == 'tool_use' and current_tool_name == 'design_prototype':
+                            # Parse design_prototype tool call
+                            try:
+                                tool_input = json.loads(tool_use_json)
+                                logger.info(f"[stream] Detected design_prototype tool call: {tool_input}")
+
+                                # Yield design tool call event for views to handle
+                                yield {
+                                    'type': 'design_tool_call',
+                                    'content': full_text.strip(),
+                                    'tool_use_id': tool_use_id,
+                                    'tool_input': tool_input,
+                                    'action': tool_input.get('action', 'create'),
+                                    'instructions': tool_input.get('instructions', ''),
+                                    'session_id': tool_input.get('session_id'),
+                                }
+                                # Don't return yet - there may be more tool calls (save_requirements)
+
+                            except json.JSONDecodeError as e:
+                                logger.warning(f"[stream] Failed to parse design_prototype tool JSON: {e}")
                         current_block_type = None
 
                     elif event.type == 'message_stop':
