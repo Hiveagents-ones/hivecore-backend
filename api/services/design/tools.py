@@ -297,7 +297,8 @@ async def _stream_llm_design(
         except Exception as e:
             logger.warning(f"Failed to stream from default LLM: {e}")
             # Fallback to mock response for testing
-            yield from _mock_design_response()
+            for line in _mock_design_response():
+                yield line
     else:
         # Use provided client
         async for chunk in llm_client.stream(system_prompt, user_prompt):
