@@ -1227,6 +1227,15 @@ decisions:
                                 # Extract decisions (新架构的功能决策)
                                 decisions_data = tool_input.get('decisions')
                                 if decisions_data:
+                                    # 确保 decisions_data 是字典
+                                    if isinstance(decisions_data, str):
+                                        try:
+                                            decisions_data = json.loads(decisions_data)
+                                        except json.JSONDecodeError:
+                                            logger.warning(f"[stream] decisions_data is a string but not valid JSON: {decisions_data[:100]}")
+                                            decisions_data = None
+
+                                if decisions_data and isinstance(decisions_data, dict):
                                     collected_decisions = decisions_data
                                     logger.info(f"[stream] Extracted decisions: generate_prototype={decisions_data.get('generate_prototype')}, action={decisions_data.get('prototype_action')}")
 
