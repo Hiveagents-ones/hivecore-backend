@@ -804,10 +804,20 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 'delivery_standards': [ds.content for ds in req.delivery_standards.all()],
             })
 
+        # Design keywords for auto-triggering design tool
+        DESIGN_KEYWORDS = ['原型', '设计', 'UI', '界面', '页面', '登录页', '首页', '落地页', '设计稿']
+
+        def should_auto_trigger_design(user_msg: str) -> bool:
+            """Check if user message contains design-related keywords."""
+            return any(kw in user_msg for kw in DESIGN_KEYWORDS)
+
         def event_stream():
             chat_service = get_chat_service()
             full_content = ""
             requirements_data = []
+
+            # Check if we should auto-trigger design tool
+            auto_design = should_auto_trigger_design(user_content)
 
             try:
                 for event in chat_service.chat_stream(
@@ -950,6 +960,70 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                             'project_name': project_name,
                         }
                         yield f"event: done\ndata: {json.dumps(done_data)}\n\n"
+
+                        # Auto-trigger design tool if user asked for design
+                        if auto_design and (requirements_created or requirements_updated):
+                            logging.getLogger(__name__).info(f"[auto_design] Detected design request, auto-triggering design tool")
+                            try:
+                                from api.services.design.tools import design_prototype_tool
+                                import asyncio
+
+                                # Build instructions from requirements
+                                all_reqs = requirements_created + requirements_updated
+                                design_instructions = "; ".join([r.get('content', '') for r in all_reqs if r.get('content')])
+
+                                # Get project and tenant info, create if needed
+                                project = conversation.project
+                                tenant = getattr(request, 'tenant', None)
+                                if not project:
+                                    project = Project.objects.create(
+                                        name=f"设计项目 {conversation.id}",
+                                        description="自动创建的设计项目",
+                                        tenant=tenant,
+                                    )
+                                    conversation.project = project
+                                    conversation.save(update_fields=['project'])
+
+                                tenant_id = str(project.tenant_id) if project.tenant_id else (str(tenant.id) if tenant else None)
+                                project_id = str(project.id)
+
+                                yield f"event: design_start\ndata: {json.dumps({'action': 'create', 'instructions': design_instructions[:100]})}\n\n"
+
+                                async def run_auto_design():
+                                    results = []
+                                    async for response in design_prototype_tool(
+                                        action='create',
+                                        instructions=design_instructions,
+                                        conversation_id=str(conversation.id),
+                                        project_id=project_id,
+                                        tenant_id=tenant_id,
+                                        session_id=None,
+                                    ):
+                                        results.append(response)
+                                    return results
+
+                                loop = asyncio.new_event_loop()
+                                asyncio.set_event_loop(loop)
+                                try:
+                                    results = loop.run_until_complete(run_auto_design())
+                                finally:
+                                    loop.close()
+
+                                for response in results:
+                                    if response.is_last:
+                                        design_data = {
+                                            'content': response.content,
+                                            'session_id': response.metadata.get('session_id') if response.metadata else None,
+                                            'epgz_url': response.metadata.get('epgz_url') if response.metadata else None,
+                                        }
+                                        yield f"event: design_done\ndata: {json.dumps(design_data)}\n\n"
+                                    else:
+                                        yield f"event: design_operation\ndata: {json.dumps({'operation': response.content})}\n\n"
+
+                            except Exception as e:
+                                logging.getLogger(__name__).exception("[auto_design] Error in auto design")
+                                yield f"event: design_error\ndata: {json.dumps({'error': str(e)})}\n\n"
+
                     elif event['type'] == 'design_tool_call':
                         # Design prototype tool was called by LLM
                         # Execute the design generation
