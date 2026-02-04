@@ -581,10 +581,11 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             import logging
             logging.getLogger(__name__).warning(f"Failed to load AA memory context: {e}")
 
-        # Get existing requirements for this conversation
+        # Get existing requirements for this conversation (include ID for incremental updates)
         existing_requirements = []
         for req in conversation.requirements.prefetch_related('delivery_standards').all():
             existing_requirements.append({
+                'id': req.id,
                 'content': req.content,
                 'type': req.type,
                 'delivery_standards': [ds.content for ds in req.delivery_standards.all()],
@@ -622,34 +623,56 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             import logging
             logging.getLogger(__name__).warning(f"Failed to save assistant message to AA memory: {e}")
 
-        # Process extracted requirements
-        # Since LLM returns complete updated list, replace all requirements
+        # Process extracted requirements - incremental update based on ID
         requirements_created = []
-        old_count = conversation.requirements.count()
+        requirements_updated = []
+        returned_ids = set()
 
         if chat_response.requirements:
-            # Clear old requirements and create new ones from LLM's complete list
-            conversation.requirements.all().delete()
-
             for extracted in chat_response.requirements:
                 if not extracted.content:
                     continue
 
-                requirement = Requirement.objects.create(
-                    conversation=conversation,
-                    content=extracted.content,
-                    type=extracted.type,
-                )
-                for idx, ds_content in enumerate(extracted.delivery_standards):
-                    DeliveryStandard.objects.create(
-                        requirement=requirement,
-                        content=ds_content,
-                        order=idx,
-                    )
-                requirements_created.append(requirement)
+                req_id = extracted.id  # 从 ExtractedRequirement 获取 ID
 
-        # For backwards compatibility, track updates
-        requirements_updated = []  # All are now in created since we replace the whole list
+                if req_id:
+                    # 更新已有需求
+                    returned_ids.add(req_id)
+                    try:
+                        requirement = Requirement.objects.get(id=req_id, conversation=conversation)
+                        requirement.content = extracted.content
+                        requirement.type = extracted.type
+                        requirement.save()
+                        # 更新交付标准：先删除旧的，再创建新的
+                        requirement.delivery_standards.all().delete()
+                        for idx, ds_content in enumerate(extracted.delivery_standards):
+                            DeliveryStandard.objects.create(
+                                requirement=requirement,
+                                content=ds_content,
+                                order=idx,
+                            )
+                        requirements_updated.append(requirement)
+                    except Requirement.DoesNotExist:
+                        # ID 无效，当作新需求处理
+                        req_id = None
+
+                if not req_id:
+                    # 新增需求
+                    requirement = Requirement.objects.create(
+                        conversation=conversation,
+                        content=extracted.content,
+                        type=extracted.type,
+                    )
+                    for idx, ds_content in enumerate(extracted.delivery_standards):
+                        DeliveryStandard.objects.create(
+                            requirement=requirement,
+                            content=ds_content,
+                            order=idx,
+                        )
+                    requirements_created.append(requirement)
+
+        # 注意：不删除未返回的需求（防止丢失）
+        # 如果需要支持删除，可以让 LLM 显式标记要删除的需求
 
         # Update project name if AI generated one
         project_name = chat_response.project_name
@@ -766,10 +789,11 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         except Exception as e:
             logging.getLogger(__name__).warning(f"Failed to load AA memory context: {e}")
 
-        # Get existing requirements for this conversation
+        # Get existing requirements for this conversation (include ID for incremental updates)
         existing_requirements = []
         for req in conversation.requirements.prefetch_related('delivery_standards').all():
             existing_requirements.append({
+                'id': req.id,
                 'content': req.content,
                 'type': req.type,
                 'delivery_standards': [ds.content for ds in req.delivery_standards.all()],
@@ -832,36 +856,71 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                             memory_store.append(user_id, 'assistant', full_content)
                         except Exception as e:
                             logging.getLogger(__name__).warning(f"Failed to save assistant message to AA memory: {e}")
-                        # Process requirements - replace all with LLM's complete updated list
+                        # Process requirements - incremental update based on ID
                         requirements_created = []
-                        if requirements_data:
-                            # Clear old requirements first
-                            conversation.requirements.all().delete()
+                        requirements_updated = []
+                        returned_ids = set()
 
+                        if requirements_data:
                             for req in requirements_data:
                                 if not req.get('content'):
                                     continue
-                                requirement = Requirement.objects.create(
-                                    conversation=conversation,
-                                    content=req['content'],
-                                    type=req.get('type', 'requirement'),
-                                )
-                                for idx, ds_content in enumerate(req.get('delivery_standards', [])):
-                                    DeliveryStandard.objects.create(
-                                        requirement=requirement,
-                                        content=ds_content,
-                                        order=idx,
+
+                                req_id = req.get('id')  # 从 LLM 返回的数据获取 ID
+
+                                if req_id:
+                                    # 更新已有需求
+                                    returned_ids.add(req_id)
+                                    try:
+                                        requirement = Requirement.objects.get(id=req_id, conversation=conversation)
+                                        requirement.content = req['content']
+                                        requirement.type = req.get('type', 'requirement')
+                                        requirement.save()
+                                        # 更新交付标准：先删除旧的，再创建新的
+                                        requirement.delivery_standards.all().delete()
+                                        for idx, ds_content in enumerate(req.get('delivery_standards', [])):
+                                            DeliveryStandard.objects.create(
+                                                requirement=requirement,
+                                                content=ds_content,
+                                                order=idx,
+                                            )
+                                        requirements_updated.append({
+                                            'id': requirement.id,
+                                            'content': requirement.content,
+                                            'type': requirement.type,
+                                            'delivery_standards': [
+                                                {'id': ds.id, 'content': ds.content, 'order': ds.order}
+                                                for ds in requirement.delivery_standards.all()
+                                            ],
+                                        })
+                                    except Requirement.DoesNotExist:
+                                        # ID 无效，当作新需求处理
+                                        req_id = None
+
+                                if not req_id:
+                                    # 新增需求
+                                    requirement = Requirement.objects.create(
+                                        conversation=conversation,
+                                        content=req['content'],
+                                        type=req.get('type', 'requirement'),
                                     )
-                                # Add serialized requirement with delivery standards
-                                requirements_created.append({
-                                    'id': requirement.id,
-                                    'content': requirement.content,
-                                    'type': requirement.type,
-                                    'delivery_standards': [
-                                        {'id': ds.id, 'content': ds.content, 'order': ds.order}
-                                        for ds in requirement.delivery_standards.all()
-                                    ],
-                                })
+                                    for idx, ds_content in enumerate(req.get('delivery_standards', [])):
+                                        DeliveryStandard.objects.create(
+                                            requirement=requirement,
+                                            content=ds_content,
+                                            order=idx,
+                                        )
+                                    requirements_created.append({
+                                        'id': requirement.id,
+                                        'content': requirement.content,
+                                        'type': requirement.type,
+                                        'delivery_standards': [
+                                            {'id': ds.id, 'content': ds.content, 'order': ds.order}
+                                            for ds in requirement.delivery_standards.all()
+                                        ],
+                                    })
+
+                        # 注意：不删除未返回的需求（防止丢失）
 
                         # Save completeness assessment to conversation
                         if completeness_assessment:
@@ -881,6 +940,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                             'user_message': {'id': user_message.id, 'type': 'user', 'content': user_content},
                             'assistant_message': {'id': assistant_message.id, 'type': 'assistant', 'content': full_content},
                             'requirements_created': requirements_created,
+                            'requirements_updated': requirements_updated,
                             'completeness_assessment': completeness_assessment,
                             'project_name': project_name,
                         }

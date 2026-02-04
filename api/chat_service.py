@@ -24,20 +24,28 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 REQUIREMENTS_TOOL = {
     "name": "save_requirements",
-    "description": """保存从用户对话中提取的需求列表，并评估需求的完善程度。每次对话都必须调用此工具。
+    "description": """保存需求列表并评估完善程度。每次对话都必须调用此工具。
 
-即使用户只是打招呼或闲聊，也要调用此工具，此时 requirements 数组可以为空。
-如果用户描述了任何项目、功能、系统相关的内容，必须提取为需求并保存。
-同时必须评估当前需求列表的完善程度，帮助用户了解还需要补充哪些信息。""",
+【重要】需求管理规则：
+- 保留旧需求：返回时必须带上原来的 id 字段
+- 更新旧需求：带上原来的 id，修改 content 或 delivery_standards
+- 新增需求：id 填 null 或不填
+- 删除需求：仅当用户明确要求删除时，才不包含该需求
+
+即使用户只是闲聊，也要调用此工具。如果没有变化，返回所有已有需求（带原ID）即可。""",
     "input_schema": {
         "type": "object",
         "properties": {
             "requirements": {
                 "type": "array",
-                "description": "提取的需求列表，每个需求包含内容描述、类型和交付标准",
+                "description": "完整的需求列表（包括保留的旧需求和新增的需求）",
                 "items": {
                     "type": "object",
                     "properties": {
+                        "id": {
+                            "type": ["integer", "null"],
+                            "description": "已有需求的ID。保留或更新旧需求时必须填写原ID；新增需求时填null或不填"
+                        },
                         "content": {
                             "type": "string",
                             "description": "需求的完整描述，要具体明确"
@@ -174,6 +182,7 @@ class ExtractedRequirement:
     type: str = 'requirement'  # 'requirement' or 'delivery_standard'
     delivery_standards: list[str] = field(default_factory=list)
     source_files: list[str] = field(default_factory=list)  # Referenced file names
+    id: int | None = None  # 已有需求的数据库 ID，新增需求为 None
 
 
 @dataclass
@@ -482,21 +491,28 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                 memory_summary += f"**{role_label}**: {content}\n\n"
             system_content += memory_summary
 
-        # Add existing requirements context
+        # Add existing requirements context with IDs for incremental updates
         if existing_requirements:
             req_context = "\n\n## 当前对话已有的需求列表\n\n"
-            req_context += "以下是本次对话中已经提取的需求，请在此基础上进行更新（保留、修改或新增）：\n\n"
+            req_context += "以下是本次对话中已有的需求，每个需求都有唯一的 ID：\n\n"
             for i, req in enumerate(existing_requirements, 1):
+                req_id = req.get('id')
                 req_content = req.get('content', '')
                 req_type = req.get('type', 'requirement')
                 delivery_standards = req.get('delivery_standards', [])
-                req_context += f"### 需求 {i}\n"
+                req_context += f"### 需求 {i} (ID: {req_id})\n"
                 req_context += f"- **内容**: {req_content}\n"
                 req_context += f"- **类型**: {req_type}\n"
                 if delivery_standards:
                     req_context += f"- **交付标准**: {', '.join(delivery_standards)}\n"
                 req_context += "\n"
-            req_context += "【注意】请在 save_requirements 工具中输出**完整的更新后需求列表**，包括保留的旧需求和新增的需求。\n"
+            req_context += """【重要】调用 save_requirements 时的规则：
+1. **保留旧需求**：必须在返回的需求中带上原来的 id 字段
+2. **更新旧需求**：带上原来的 id，可以修改 content 或 delivery_standards
+3. **新增需求**：id 填 null 或不填
+4. **删除需求**：仅当用户明确要求删除某个需求时，才不包含该需求
+5. 如果用户没有提新需求，返回所有已有需求（带原 ID）即可
+"""
             system_content += req_context
 
         messages = [{'role': 'system', 'content': system_content}]
@@ -725,10 +741,18 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                 if isinstance(tool_input, dict):
                     for req_data in tool_input.get("requirements", []):
                         if req_data.get("content"):
+                            # 解析 id 字段，可能是 int、None 或不存在
+                            req_id = req_data.get("id")
+                            if req_id is not None:
+                                try:
+                                    req_id = int(req_id)
+                                except (ValueError, TypeError):
+                                    req_id = None
                             requirements.append(ExtractedRequirement(
                                 content=req_data.get("content", ""),
                                 type=req_data.get("type", "requirement"),
                                 delivery_standards=req_data.get("delivery_standards", []),
+                                id=req_id,
                             ))
 
                     # Extract completeness assessment
@@ -942,7 +966,7 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                 'type': 'done',
                 'content': mock_resp.content,
                 'requirements': [
-                    {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                    {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
                     for r in mock_resp.requirements
                 ],
                 'completeness_assessment': mock_resp.completeness_assessment.to_dict() if mock_resp.completeness_assessment else None,
@@ -1053,7 +1077,15 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                                 requirements = []
                                 for req_data in tool_input.get('requirements', []):
                                     if req_data.get('content'):
+                                        # 解析 id 字段
+                                        req_id = req_data.get('id')
+                                        if req_id is not None:
+                                            try:
+                                                req_id = int(req_id)
+                                            except (ValueError, TypeError):
+                                                req_id = None
                                         requirements.append({
+                                            'id': req_id,
                                             'content': req_data.get('content', ''),
                                             'type': req_data.get('type', 'requirement'),
                                             'delivery_standards': req_data.get('delivery_standards', []),
@@ -1103,7 +1135,7 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                     'type': 'done',
                     'content': clean_content,
                     'requirements': [
-                        {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                        {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
                         for r in parsed.requirements
                     ],
                     'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
@@ -1138,7 +1170,7 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
                     'type': 'done',
                     'content': clean_content,
                     'requirements': [
-                        {'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                        {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
                         for r in parsed.requirements
                     ],
                     'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
