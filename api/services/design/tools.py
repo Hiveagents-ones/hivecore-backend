@@ -277,26 +277,61 @@ async def _stream_llm_design(
         str: Chunks of LLM response text.
     """
     if llm_client is None:
-        # Use default LLM client
-        # This is a placeholder - actual implementation depends on the LLM setup
-        from agentscope.model import get_model
-
+        # Use centralized LLM config (same as chat_service)
         try:
-            model = get_model()
-            response = model.stream(
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ]
-            )
-            async for chunk in response:
-                if hasattr(chunk, "text"):
-                    yield chunk.text
-                elif isinstance(chunk, str):
-                    yield chunk
+            from agentscope.scripts._llm_config import get_agent_llm_config
+
+            cfg = get_agent_llm_config()
+            provider = cfg["provider"]
+            api_key = cfg["api_key"]
+            base_url = cfg["base_url"]
+            model = cfg["model"]
+
+            if not api_key:
+                logger.warning("[design] No API key configured, using mock response")
+                for line in _mock_design_response():
+                    yield line
+                return
+
+            if provider in ("zhipu-anthropic", "minimax", "anthropic"):
+                from anthropic import Anthropic
+
+                client = Anthropic(api_key=api_key, base_url=base_url)
+                with client.messages.stream(
+                    model=model,
+                    system=system_prompt,
+                    messages=[{"role": "user", "content": user_prompt}],
+                    max_tokens=4096,
+                ) as stream:
+                    for text in stream.text_stream:
+                        yield text
+            elif provider in ("siliconflow", "openai"):
+                from openai import OpenAI
+
+                client = OpenAI(api_key=api_key, base_url=base_url)
+                response = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    max_tokens=4096,
+                    stream=True,
+                )
+                for chunk in response:
+                    if chunk.choices and chunk.choices[0].delta.content:
+                        yield chunk.choices[0].delta.content
+            else:
+                logger.warning(f"[design] Unknown provider '{provider}', using mock response")
+                for line in _mock_design_response():
+                    yield line
+
+        except ImportError as e:
+            logger.warning(f"[design] Required package not available ({e}), using mock response")
+            for line in _mock_design_response():
+                yield line
         except Exception as e:
-            logger.warning(f"Failed to stream from default LLM: {e}")
-            # Fallback to mock response for testing
+            logger.warning(f"[design] Failed to stream from LLM: {e}")
             for line in _mock_design_response():
                 yield line
     else:
