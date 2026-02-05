@@ -25,6 +25,12 @@ from asgiref.sync import sync_to_async
 
 from observability.pubsub import publish_design_operation, publish_design_completed
 
+from .cache_manager import DesignCacheManager
+from .context_provider import (
+    EPGZContextProvider,
+    HierarchicalContext,
+    infer_hierarchy_from_state,
+)
 from .prompts import get_create_prompt, get_modify_prompt, get_system_prompt
 from .state_manager import DesignStateManager
 
@@ -157,7 +163,16 @@ async def design_prototype_tool(
     # Build prompt
     system_prompt = get_system_prompt()
     if action == "modify":
-        user_prompt = get_modify_prompt(state_manager.get_state(), instructions)
+        # Get hierarchical context for better element placement
+        hierarchical_context = _get_hierarchical_context(
+            session=session,
+            state_manager=state_manager,
+        )
+        user_prompt = get_modify_prompt(
+            state_manager.get_state(),
+            instructions,
+            hierarchical_context=hierarchical_context,
+        )
     else:
         user_prompt = get_create_prompt(instructions)
 
@@ -247,12 +262,25 @@ async def design_prototype_tool(
             update_fields=["is_streaming", "status", "updated_at"]
         )
 
-        # Generate EPGZ file (async)
-        epgz_url = await _generate_and_upload_epgz(session, state_manager)
+        # Generate EPGZ file, upload to S3, and cache locally
+        epgz_url, epgz_cache_path = await _generate_upload_and_cache_epgz(
+            session=session,
+            state_manager=state_manager,
+            tenant_id=tenant_id,
+            project_id=str(project_id),
+        )
 
+        # Update session with URLs/paths
+        update_fields = ["updated_at"]
         if epgz_url:
             session.epgz_url = epgz_url
-            await sync_to_async(session.save)(update_fields=["epgz_url", "updated_at"])
+            update_fields.append("epgz_url")
+        if epgz_cache_path:
+            session.pen_file_path = epgz_cache_path  # Reusing field for EPGZ cache
+            update_fields.append("pen_file_path")
+
+        if len(update_fields) > 1:
+            await sync_to_async(session.save)(update_fields=update_fields)
 
         # Publish completion event
         state = state_manager.get_state()
@@ -385,19 +413,29 @@ def _mock_design_response() -> list[str]:
     ]
 
 
-async def _generate_and_upload_epgz(
+async def _generate_upload_and_cache_epgz(
     session: Any,
     state_manager: DesignStateManager,
-) -> str | None:
-    """Generate EPGZ file and upload to S3.
+    tenant_id: str,
+    project_id: str,
+) -> tuple[str | None, str | None]:
+    """Generate EPGZ file, upload to S3, and cache locally.
+
+    The local cache is used for hierarchical context extraction
+    in subsequent modify operations.
 
     Args:
         session: DesignSession instance.
         state_manager: DesignStateManager with current state.
+        tenant_id: Tenant UUID.
+        project_id: Project ID.
 
     Returns:
-        str | None: Presigned URL for the uploaded file, or None on failure.
+        tuple[str | None, str | None]: (S3 presigned URL, local cache path).
     """
+    epgz_url = None
+    cache_path = None
+
     try:
         from .pencil_generator import PencilGenerator
 
@@ -405,20 +443,84 @@ async def _generate_and_upload_epgz(
         epgz_bytes = generator.generate_epgz(state_manager.get_state())
 
         # Upload to S3
-        from api.services.s3_upload import upload_bytes_to_s3
+        try:
+            from api.services.s3_upload import upload_bytes_to_s3
 
-        s3_key = f"designs/{session.project_id}/{session.id}.epgz"
-        url = await sync_to_async(upload_bytes_to_s3)(
-            epgz_bytes,
-            s3_key,
-            content_type="application/gzip",
-        )
+            s3_key = f"designs/{session.project_id}/{session.id}.epgz"
+            epgz_url = await sync_to_async(upload_bytes_to_s3)(
+                epgz_bytes,
+                s3_key,
+                content_type="application/gzip",
+            )
+        except Exception as e:
+            logger.warning(f"Failed to upload EPGZ to S3: {e}")
 
-        return url
+        # Cache locally for hierarchical context
+        try:
+            cache_manager = DesignCacheManager()
+            saved_path = cache_manager.save_pen_file(
+                tenant_id=tenant_id,
+                project_id=project_id,
+                session_id=str(session.id),
+                content=epgz_bytes,
+            )
+            cache_path = str(saved_path)
+            logger.info(f"Cached EPGZ locally at: {cache_path}")
+        except Exception as e:
+            logger.warning(f"Failed to cache EPGZ locally: {e}")
+
+        return epgz_url, cache_path
 
     except Exception as e:
-        logger.warning(f"Failed to generate/upload EPGZ: {e}")
-        return None
+        logger.warning(f"Failed to generate EPGZ: {e}")
+        return None, None
+
+
+def _get_hierarchical_context(
+    session: Any,
+    state_manager: DesignStateManager,
+) -> HierarchicalContext | None:
+    """Get hierarchical context for modify operations.
+
+    Tries to parse from cached EPGZ file if it exists,
+    otherwise falls back to inferring from current state.
+
+    Args:
+        session: DesignSession instance.
+        state_manager: DesignStateManager with current state.
+
+    Returns:
+        HierarchicalContext | None: Hierarchical context or None.
+    """
+    # Try to parse from cached EPGZ file
+    epgz_cache_path = getattr(session, 'pen_file_path', None)
+    if epgz_cache_path:
+        try:
+            provider = EPGZContextProvider()
+            context = provider.get_hierarchical_context(epgz_cache_path)
+            if context.screens:
+                logger.debug(
+                    f"Got hierarchical context from EPGZ cache: "
+                    f"{len(context.screens)} screens"
+                )
+                return context
+        except Exception as e:
+            logger.warning(f"Failed to parse EPGZ cache: {e}")
+
+    # Fall back to inferring from state
+    try:
+        state = state_manager.get_state()
+        if state.get("elements"):
+            context = infer_hierarchy_from_state(state)
+            if context.screens:
+                logger.debug(
+                    f"Inferred hierarchical context: {len(context.screens)} screens"
+                )
+                return context
+    except Exception as e:
+        logger.warning(f"Failed to infer hierarchy: {e}")
+
+    return None
 
 
 def get_design_tool_definition() -> dict:

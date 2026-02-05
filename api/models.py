@@ -1049,6 +1049,15 @@ class DesignSession(models.Model):
         help_text="Presigned URL for downloading the .epgz file",
     )
 
+    # EPGZ file cache for hierarchical context extraction
+    pen_file_path = models.CharField(
+        max_length=500,
+        blank=True,
+        null=True,
+        verbose_name="EPGZ cache path",
+        help_text="Local cache path for EPGZ file (used for hierarchical context in modify)",
+    )
+
     # Status tracking
     status = models.CharField(
         max_length=20,

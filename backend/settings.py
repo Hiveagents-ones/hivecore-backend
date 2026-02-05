@@ -608,6 +608,16 @@ WALLET_TIER_CONFIG = {
 }
 
 # =============================================================================
+# Design Cache Configuration (for hierarchical context extraction)
+# =============================================================================
+# Root directory for caching EPGZ design files locally.
+# These cached files are parsed to extract hierarchical structure for
+# the modify operation prompt, helping LLM place new elements correctly.
+# Structure: {root}/{tenant_id}/{project_id}/{session_id}.pen
+DESIGN_CACHE_ROOT = os.environ.get('DESIGN_CACHE_ROOT', '/var/cache/hivecore/designs')
+
+
+# =============================================================================
 # API Keys from AWS Secrets Manager
 # =============================================================================
 # Load API keys from AWS Secrets Manager when running in AWS environment

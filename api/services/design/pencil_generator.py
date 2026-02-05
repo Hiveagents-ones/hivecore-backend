@@ -399,3 +399,315 @@ def generate_epgz_from_state(state: dict[str, Any]) -> bytes:
     """
     generator = PencilGenerator()
     return generator.generate_epgz(state)
+
+
+class EPGZParser:
+    """Parser for Pencil EPGZ files.
+
+    Extracts hierarchical structure from EPGZ files for LLM context.
+
+    Example:
+        >>> parser = EPGZParser()
+        >>> hierarchy = parser.parse_epgz(epgz_bytes)
+        >>> print(hierarchy)
+        [{'id': 'p1', 'name': 'Page 1', 'children': [...]}]
+    """
+
+    # Reverse mapping from Pencil types to internal types
+    TYPE_REVERSE_MAP = {
+        "Pencil:Rectangle": "rect",
+        "Pencil:PlainText": "text",
+        "Pencil:Button": "button",
+        "Pencil:TextBox": "input",
+        "Pencil:Image": "image",
+        "Pencil:Circle": "circle",
+        "Pencil:Line": "line",
+        "Pencil:Icon": "icon",
+        "Pencil:Group": "group",
+    }
+
+    def parse_epgz(self, epgz_bytes: bytes) -> list[dict[str, Any]]:
+        """Parse EPGZ file and extract hierarchical structure.
+
+        Args:
+            epgz_bytes: Gzip-compressed EPGZ content.
+
+        Returns:
+            list[dict]: List of page dictionaries with nested elements.
+        """
+        try:
+            # Decompress gzip
+            buffer = io.BytesIO(epgz_bytes)
+            with gzip.GzipFile(fileobj=buffer, mode="rb") as gz:
+                xml_content = gz.read().decode("utf-8")
+
+            # Parse XML
+            root = ET.fromstring(xml_content)
+
+            # Extract pages
+            pages = []
+            for page_elem in root.findall(".//{%s}Page" % PENCIL_NS):
+                page = self._parse_page(page_elem)
+                if page:
+                    pages.append(page)
+
+            # If no pages found with namespace, try without
+            if not pages:
+                for page_elem in root.findall(".//Page"):
+                    page = self._parse_page(page_elem)
+                    if page:
+                        pages.append(page)
+
+            return pages
+
+        except Exception as e:
+            logger.warning(f"Failed to parse EPGZ: {e}")
+            return []
+
+    def _parse_page(self, page_elem: ET.Element) -> dict[str, Any] | None:
+        """Parse a page element.
+
+        Args:
+            page_elem: Page XML element.
+
+        Returns:
+            dict | None: Page dictionary with elements.
+        """
+        page_id = page_elem.get("id", "")
+        page_name = page_elem.get("name", "Unnamed Page")
+
+        # Get page dimensions from properties
+        width = 1440
+        height = 900
+        props_elem = page_elem.find("Properties") or page_elem.find(
+            "{%s}Properties" % PENCIL_NS
+        )
+        if props_elem is not None:
+            width = self._get_property_value(props_elem, "width", 1440)
+            height = self._get_property_value(props_elem, "height", 900)
+
+        # Parse shapes/elements
+        elements = []
+        content_elem = page_elem.find("Content") or page_elem.find(
+            "{%s}Content" % PENCIL_NS
+        )
+        if content_elem is not None:
+            for shape_elem in content_elem:
+                if "Shape" in shape_elem.tag:
+                    elem = self._parse_shape(shape_elem)
+                    if elem:
+                        elements.append(elem)
+
+        # Build hierarchy based on containment
+        hierarchy = self._build_hierarchy(elements)
+
+        return {
+            "id": page_id,
+            "name": page_name,
+            "type": "frame",
+            "width": width,
+            "height": height,
+            "children": hierarchy,
+        }
+
+    def _parse_shape(self, shape_elem: ET.Element) -> dict[str, Any] | None:
+        """Parse a shape element.
+
+        Args:
+            shape_elem: Shape XML element.
+
+        Returns:
+            dict | None: Element dictionary.
+        """
+        elem_id = shape_elem.get("id", "")
+        pencil_type = shape_elem.get("type", "Pencil:Rectangle")
+        elem_type = self.TYPE_REVERSE_MAP.get(pencil_type, "rect")
+
+        # Parse transform for position
+        x, y = 0, 0
+        transform_elem = shape_elem.find("Transform") or shape_elem.find(
+            "{%s}Transform" % PENCIL_NS
+        )
+        if transform_elem is not None and transform_elem.text:
+            x, y = self._parse_transform(transform_elem.text)
+
+        # Parse properties for size and content
+        w, h = 100, 50
+        name = elem_id
+        props_elem = shape_elem.find("Properties") or shape_elem.find(
+            "{%s}Properties" % PENCIL_NS
+        )
+        if props_elem is not None:
+            # Get box dimensions
+            box = self._get_property_text(props_elem, "box")
+            if box and "," in box:
+                parts = box.split(",")
+                try:
+                    w = int(float(parts[0]))
+                    h = int(float(parts[1]))
+                except (ValueError, IndexError):
+                    pass
+
+            # Get text/name
+            text = self._get_property_text(props_elem, "text")
+            if text:
+                name = text
+            placeholder = self._get_property_text(props_elem, "placeholder")
+            if placeholder and not text:
+                name = placeholder
+
+        return {
+            "id": elem_id,
+            "type": elem_type,
+            "name": name,
+            "x": x,
+            "y": y,
+            "w": w,
+            "h": h,
+        }
+
+    def _parse_transform(self, transform_str: str) -> tuple[int, int]:
+        """Parse transform string to extract x, y coordinates.
+
+        Args:
+            transform_str: Transform string like "translate(100, 200)".
+
+        Returns:
+            tuple[int, int]: (x, y) coordinates.
+        """
+        import re
+
+        match = re.search(r"translate\s*\(\s*(-?\d+\.?\d*)\s*,\s*(-?\d+\.?\d*)\s*\)", transform_str)
+        if match:
+            try:
+                return int(float(match.group(1))), int(float(match.group(2)))
+            except ValueError:
+                pass
+        return 0, 0
+
+    def _get_property_value(
+        self, props_elem: ET.Element, name: str, default: int
+    ) -> int:
+        """Get integer property value.
+
+        Args:
+            props_elem: Properties XML element.
+            name: Property name.
+            default: Default value.
+
+        Returns:
+            int: Property value.
+        """
+        text = self._get_property_text(props_elem, name)
+        if text:
+            try:
+                return int(float(text))
+            except ValueError:
+                pass
+        return default
+
+    def _get_property_text(
+        self, props_elem: ET.Element, name: str
+    ) -> str | None:
+        """Get property text value.
+
+        Args:
+            props_elem: Properties XML element.
+            name: Property name.
+
+        Returns:
+            str | None: Property text or None.
+        """
+        # Try with namespace
+        for prop in props_elem.findall("{%s}Property" % PENCIL_NS):
+            if prop.get("name") == name:
+                return prop.text
+        # Try without namespace
+        for prop in props_elem.findall("Property"):
+            if prop.get("name") == name:
+                return prop.text
+        return None
+
+    def _build_hierarchy(self, elements: list[dict]) -> list[dict]:
+        """Build hierarchical structure based on element containment.
+
+        Elements that fully contain other elements become their parents.
+
+        Args:
+            elements: Flat list of elements with x, y, w, h.
+
+        Returns:
+            list[dict]: Hierarchical structure with children.
+        """
+        if not elements:
+            return []
+
+        # Sort by area (larger first = potential containers)
+        sorted_elements = sorted(
+            elements,
+            key=lambda e: e.get("w", 0) * e.get("h", 0),
+            reverse=True,
+        )
+
+        # Track which elements have been assigned as children
+        used_ids = set()
+        result = []
+
+        for elem in sorted_elements:
+            if elem["id"] in used_ids:
+                continue
+
+            # Find children (elements contained within this one)
+            children = []
+            for other in sorted_elements:
+                if other["id"] != elem["id"] and other["id"] not in used_ids:
+                    if self._is_contained(other, elem):
+                        children.append(other.copy())
+                        used_ids.add(other["id"])
+
+            # Add children recursively
+            elem_copy = elem.copy()
+            if children:
+                elem_copy["children"] = self._build_hierarchy(children)
+
+            result.append(elem_copy)
+            used_ids.add(elem["id"])
+
+        return result
+
+    def _is_contained(self, inner: dict, outer: dict) -> bool:
+        """Check if inner element is contained within outer element.
+
+        Args:
+            inner: Potential child element.
+            outer: Potential parent element.
+
+        Returns:
+            bool: True if inner is fully within outer.
+        """
+        ix, iy = inner.get("x", 0), inner.get("y", 0)
+        iw, ih = inner.get("w", 0), inner.get("h", 0)
+        ox, oy = outer.get("x", 0), outer.get("y", 0)
+        ow, oh = outer.get("w", 0), outer.get("h", 0)
+
+        # Inner must be fully within outer (with small margin)
+        margin = 2
+        return (
+            ix >= ox - margin
+            and iy >= oy - margin
+            and (ix + iw) <= (ox + ow + margin)
+            and (iy + ih) <= (oy + oh + margin)
+        )
+
+
+def parse_epgz_hierarchy(epgz_bytes: bytes) -> list[dict[str, Any]]:
+    """Convenience function to parse EPGZ and extract hierarchy.
+
+    Args:
+        epgz_bytes: Gzip-compressed EPGZ content.
+
+    Returns:
+        list[dict]: Hierarchical structure of pages and elements.
+    """
+    parser = EPGZParser()
+    return parser.parse_epgz(epgz_bytes)
