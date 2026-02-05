@@ -1249,7 +1249,81 @@ decisions:
                                     }
 
                             except json.JSONDecodeError as e:
-                                logger.warning(f"[stream] Failed to parse tool JSON: {e}")
+                                logger.warning(f"[stream] Failed to parse tool JSON: {e}, attempting non-streaming retry...")
+
+                                # 重试机制：使用非流式模式重新调用
+                                retry_success = False
+                                for retry_attempt in range(2):
+                                    try:
+                                        logger.info(f"[stream] Retry attempt {retry_attempt + 1}/2 with non-streaming mode")
+                                        retry_response = client.messages.create(
+                                            model=self._model,
+                                            system=system_message,
+                                            messages=api_messages,
+                                            max_tokens=4096,
+                                            tools=tools,
+                                            stream=False,  # 非流式模式
+                                        )
+
+                                        # 从非流式响应中提取工具调用
+                                        for content_block in retry_response.content:
+                                            if content_block.type == 'tool_use' and content_block.name == 'feature_decisions':
+                                                tool_input = content_block.input
+                                                logger.info(f"[stream] Retry successful, got tool_input type: {type(tool_input)}")
+
+                                                # 提取需求
+                                                pending_requirements = []
+                                                for req_data in tool_input.get('requirements', []):
+                                                    if req_data.get('content'):
+                                                        req_id = req_data.get('id')
+                                                        if req_id is not None:
+                                                            try:
+                                                                req_id = int(req_id)
+                                                            except (ValueError, TypeError):
+                                                                req_id = None
+                                                        pending_requirements.append({
+                                                            'id': req_id,
+                                                            'content': req_data.get('content', ''),
+                                                            'type': req_data.get('type', 'requirement'),
+                                                            'delivery_standards': req_data.get('delivery_standards', []),
+                                                        })
+
+                                                collected_requirements = pending_requirements
+                                                collected_tool_use_id = content_block.id
+                                                collected_tool_use_input = tool_input
+                                                logger.info(f"[stream] Retry extracted {len(pending_requirements)} requirements")
+
+                                                # 提取完善度评估
+                                                assessment_data = tool_input.get('completeness_assessment')
+                                                if assessment_data:
+                                                    try:
+                                                        collected_completeness_assessment = CompletenessAssessment.from_dict(assessment_data).to_dict()
+                                                    except Exception:
+                                                        pass
+
+                                                # 提取决策
+                                                decisions_data = tool_input.get('decisions')
+                                                if decisions_data and isinstance(decisions_data, dict):
+                                                    collected_decisions = decisions_data
+                                                    logger.info(f"[stream] Retry extracted decisions: generate_prototype={decisions_data.get('generate_prototype')}")
+                                                    yield {
+                                                        'type': 'feature_decisions',
+                                                        'decisions': decisions_data,
+                                                        'content': full_text.strip(),
+                                                    }
+
+                                                retry_success = True
+                                                break
+
+                                        if retry_success:
+                                            break
+
+                                    except Exception as retry_error:
+                                        logger.warning(f"[stream] Retry attempt {retry_attempt + 1} failed: {retry_error}")
+
+                                if not retry_success:
+                                    logger.error("[stream] All retry attempts failed for tool JSON parsing")
+
                         current_block_type = None
 
                     elif event.type == 'message_stop':
