@@ -326,8 +326,19 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
 
 1. **必须先输出文字回复，再调用工具**：回复中必须包含对话内容，不能只调用工具
 2. **每次回复必须调用 feature_decisions 工具**，无论对话内容如何
-3. **专注于需求梳理**：不要直接执行任务，而是帮用户理清要做什么
+3. **专注于需求梳理**：帮用户理清要做什么，但当用户明确请求设计时要立即触发
 4. **不要问用户怎么执行**：用户不需要关心执行方式，平台会安排
+
+## 【关键】文字回复与工具决策必须一致
+
+**绝对禁止以下情况：**
+- ❌ 文字说"我来帮你设计"，但 generate_prototype = false
+- ❌ 文字说"需求不清楚需要澄清"，但 suggested_questions 为空
+
+**正确做法：**
+- ✅ 如果你打算说"我来帮你设计"，必须同时设置 generate_prototype = true
+- ✅ 如果需求不清楚，必须在 suggested_questions 中列出问题，并在文字回复中提问
+- ✅ 设计请求优先级最高：用户说"设计/原型/页面/界面"时，即使需求不完善也要先触发设计
 
 ## 对话内容要求【必须输出】
 
@@ -401,16 +412,19 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
 - missing_info: 列出缺失的关键信息（最多5条）
 - suggested_questions: 最重要的追问问题（最多3个）
 
-## 功能决策规则【重要】
+## 功能决策规则【最高优先级】
 
 ### decisions.generate_prototype 触发条件
 
-**场景 1: 首次设计请求** → generate_prototype = true, prototype_action = "create"
-当用户消息明确请求设计时：
-- 原型、原型图、原型设计、UI、UI设计
-- 界面、界面设计、页面设计
-- 登录页、首页、详情页、落地页
-- 设计稿、视觉设计、wireframe
+**【立即触发】场景 1: 用户请求设计** → generate_prototype = true, prototype_action = "create"
+当用户消息包含以下任意关键词时，**必须立即触发**，不论需求是否完善：
+- 设计、原型、原型图、原型设计、UI、UI设计
+- 界面、界面设计、页面设计、页面
+- 登录页、首页、详情页、落地页、注册页
+- 设计稿、视觉设计、wireframe、mockup
+
+**重要**：即使需求信息不完整，只要用户明确请求设计，就必须 generate_prototype = true。
+设计可以基于有限信息先生成一版，后续再根据用户反馈修改。
 
 **场景 2: 需求变更影响设计** → generate_prototype = true, prototype_action = "modify"
 当用户补充/修改的需求会影响已有设计的视觉呈现时：
@@ -533,7 +547,14 @@ decisions:
 
             if provider in ("zhipu-anthropic", "minimax", "anthropic"):
                 from anthropic import Anthropic
-                self._client = Anthropic(api_key=api_key, base_url=base_url)
+                # MiniMax 使用 auth_token (ANTHROPIC_AUTH_TOKEN) 而不是 api_key
+                if provider == "minimax":
+                    self._client = Anthropic(
+                        auth_token=api_key,
+                        base_url=base_url,
+                    )
+                else:
+                    self._client = Anthropic(api_key=api_key, base_url=base_url)
                 self._provider = provider
                 self._model = model
                 logger.info(f"[LLM] Using Anthropic-compatible API: {model}")
