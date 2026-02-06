@@ -658,14 +658,14 @@ def _build_acceptance_prompt(execution_round) -> str:
     """
     requirement = execution_round.requirement_text or "项目需求未指定"
 
-    return f"""你是一个项目验收专家。请对当前工作区的项目进行验收测试。
+    return f"""你是一个严格的项目验收专家。请对当前工作区的项目进行全面验收测试。
 
 ## 用户需求
 {requirement}
 
 ## 验收步骤
 
-请按以下步骤执行验收，并记录每一步的结果：
+请按以下步骤执行验收，**每一步都必须严格对照用户需求**：
 
 ### 1. 文件检查
 - 列出工作区中的所有文件（使用 ls -la 或 find 命令）
@@ -683,10 +683,19 @@ def _build_acceptance_prompt(execution_round) -> str:
 - Python: 使用 `python -m py_compile <file>` 检查语法
 - CSS: 检查是否有明显语法错误
 
-### 4. 功能验证
+### 4. 需求匹配度验证（最重要的步骤）
+这是验收的核心步骤，权重最高。请逐条检查：
+- **逐一对照用户需求**：将用户需求拆解为具体功能点，逐条检查代码是否实现
+- **关键词匹配**：在代码中搜索用户需求的关键词（如产品名称、功能名称等），确认代码确实在实现该需求
+- **数据真实性**：如果需求涉及数据展示，检查数据是否合理（不应是明显的虚构数据、TODO 占位符或与需求无关的内容）
+- **功能完整性**：检查是否所有核心功能都已实现，而非仅有框架代码
+- **主题一致性**：确认代码实现的功能与用户需求的主题一致，没有做成完全不同的产品
+
+### 5. 功能验证
 - 检查代码是否实现了用户需求的核心功能
 - 对于 Web 项目：检查 HTML 结构、JS 逻辑、样式
 - 对于后端项目：检查 API 路由、数据处理逻辑
+- 如果可以启动服务，尝试启动并验证基本功能
 
 ## 输出要求
 
@@ -703,18 +712,23 @@ def _build_acceptance_prompt(execution_round) -> str:
   "checks": [
     {{"name": "文件检查", "passed": true或false, "output": "检查详情"}},
     {{"name": "语法检查", "passed": true或false, "output": "检查详情"}},
+    {{"name": "需求匹配度", "passed": true或false, "output": "逐条需求对照结果"}},
     {{"name": "功能验证", "passed": true或false, "output": "检查详情"}}
   ]
 }}
 ```
 
-**评分标准**:
-- 1.0: 完全满足需求，无错误
-- 0.8-0.9: 基本满足需求，有小问题
-- 0.6-0.7: 部分满足需求，有明显问题
-- 0.0-0.5: 未满足需求或有严重错误
+**评分标准（严格执行）**:
+- 1.0: 完全满足需求，所有功能点都已实现，无错误
+- 0.8-0.9: 实现了大部分核心功能，有小问题但不影响主要使用
+- 0.6-0.7: 实现了部分功能，但有明显缺失或问题
+- 0.3-0.5: 仅有框架代码，核心功能缺失严重
+- 0.0-0.2: 代码与用户需求完全不匹配，或做成了完全不同的产品
 
-**重要**: 对于简单的静态网页项目（只有 HTML/CSS/JS），只要文件存在且语法正确，就应该给予较高评分（0.8+）。
+**关键规则**:
+- 如果代码实现的产品与用户需求描述的产品**主题不一致**（例如用户要求做"央企验证系统"但代码做了"待办事项应用"），score 必须 <= 0.2，passed 必须为 false
+- 如果数据明显是虚构的占位数据（如使用"测试公司A"、"宇宙科技集团"等假数据），需求匹配度应扣分
+- 文件存在且语法正确**不等于**满足需求，必须验证实际功能
 
 请开始验收。
 """
@@ -1965,9 +1979,12 @@ def agent_reasoning_task(
         gathered_information = execution_round.gathered_information
 
         # 2. 获取 Agent 的专业背景 (从数据库 Agent profile 加载)
+        # 重要: 不使用 profile_json.system_prompt，因为该字段可能来自旧项目
+        # 的上下文（跨项目复用 Agent 时会导致上下文污染）。
+        # 改为使用 TeamMember.role（项目特定）和项目需求作为上下文。
         agent_context = None
         try:
-            from api.models import Agent as DBAgent
+            from api.models import Agent as DBAgent, TeamMember
             # 通过 agent_id 查找数据库中的 Agent
             db_agent = DBAgent.objects.filter(
                 agent_no=agent_id
@@ -1976,14 +1993,24 @@ def agent_reasoning_task(
             ).first()
 
             if db_agent:
-                profile = db_agent.profile_json or {}
+                # 优先使用 TeamMember.role（项目特定），而非 agent 的全局属性
+                team_member = TeamMember.objects.filter(
+                    agent=db_agent,
+                    project=execution_round.project,
+                ).first()
+                role = team_member.role if team_member else db_agent.name
+
                 agent_context = {
-                    'role': profile.get('role', db_agent.name),
-                    'expertise': profile.get('expertise', ''),
-                    'system_prompt': profile.get('system_prompt', ''),
+                    'role': role,
+                    'expertise': db_agent.duty or '',
+                    # 不注入旧的 system_prompt，避免跨项目上下文污染
+                    'system_prompt': '',
+                    # 注入项目级需求，确保 Agent 知道当前项目是什么
+                    'project_requirement': execution_round.requirement_text or '',
                 }
                 logger.info(
-                    f"[agent_reasoning_task] Loaded agent context for {agent_id}: role={agent_context.get('role')}"
+                    f"[agent_reasoning_task] Loaded agent context for {agent_id}: "
+                    f"role={role}, project_req={bool(execution_round.requirement_text)}"
                 )
         except Exception as e:
             logger.warning(f"[agent_reasoning_task] Failed to load agent context: {e}")

@@ -2179,18 +2179,26 @@ def create_agent_for_task(
     # ============ 三阶段架构: 整合专业背景和收集的信息 ============
 
     # 4.1 构建 Agent 专业背景部分
+    # 注意: 不使用 agent_context['system_prompt']，因为它可能来自旧项目上下文
+    # （跨项目复用 Agent 时的污染源）。改为注入 project_requirement 作为项目上下文。
     agent_context_section = ""
     if agent_context:
         role = agent_context.get('role', '')
         expertise = agent_context.get('expertise', '')
-        system_prompt_ext = agent_context.get('system_prompt', '')
+        project_requirement = agent_context.get('project_requirement', '')
 
-        if role or expertise or system_prompt_ext:
+        if role or expertise:
             agent_context_section = f"""
 ## 你的专业背景
 - **角色**: {role or '软件开发工程师'}
 - **专长**: {expertise or '全栈开发'}
-{f'- **额外指导**: {system_prompt_ext}' if system_prompt_ext else ''}
+"""
+        # 注入项目级需求上下文，确保 Agent 始终清楚自己服务的项目
+        if project_requirement:
+            agent_context_section += f"""
+## 项目概述
+本项目的整体需求是：**{project_requirement}**
+你的所有工作都必须围绕上述项目需求展开，不要偏离项目主题。
 """
 
     # 4.2 构建收集的信息部分
