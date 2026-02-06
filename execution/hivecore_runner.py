@@ -136,12 +136,14 @@ async def save_execution_snapshot_to_project(execution_round: ExecutionRound, re
             'captured_at': execution_round.completed_at.isoformat() if execution_round.completed_at else None,
         }
 
-        # 保存到项目
+        # 保存到项目，同时更新项目状态为已完成、阶段为交付
         await sync_to_async(lambda: Project.objects.filter(
             id=project.id
         ).update(
             latest_execution_round_id=str(execution_round.id),
-            execution_snapshot=snapshot
+            execution_snapshot=snapshot,
+            status=Project.Status.COMPLETED,
+            phase=Project.Phase.DELIVERY,
         ))()
 
         logger.info(f"[ExecutionSnapshot] Saved snapshot to project {project.id}, "

@@ -2833,6 +2833,16 @@ def finalize_execution_task(
         execution_round.execution_phase = 'completed'
         execution_round.save(update_fields=['execution_phase', 'updated_at'])
 
+        # Update project status and phase when execution completes successfully
+        if not failed:
+            from api.models import Project
+            Project.objects.filter(
+                id=execution_round.project_id
+            ).update(
+                status=Project.Status.COMPLETED,
+                phase=Project.Phase.DELIVERY,
+            )
+
         # Cleanup checkpoints
         deleted_count = ExecutionCheckpoint.objects.filter(
             execution_round=execution_round
