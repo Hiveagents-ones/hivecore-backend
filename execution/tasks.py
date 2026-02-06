@@ -344,6 +344,61 @@ def _download_assets_to_ecs(workspace, assets: list[dict]) -> bool:
         return False
 
 
+def _save_design_state_to_ecs(workspace, project) -> str | None:
+    """Save design state JSON to ECS container as a readable reference file.
+
+    Writes the design session's current_state (pages, elements with
+    coordinates, colors, text, etc.) as JSON to /workspace/assets/ so
+    that Claude Code can read and reference the design when implementing
+    frontend code.
+
+    Args:
+        workspace: AWSRuntimeWorkspace instance.
+        project: Django Project instance.
+
+    Returns:
+        Filename if saved successfully, None otherwise.
+    """
+    import json
+    import base64
+    from asgiref.sync import async_to_sync
+
+    try:
+        main_conv = project.main_conversation
+        if not main_conv:
+            return None
+
+        design_session = getattr(main_conv, 'design_session', None)
+        if not design_session or design_session.status != 'completed':
+            return None
+
+        state = design_session.current_state
+        if not state:
+            return None
+
+        filename = f'design_state_{design_session.id}.json'
+        json_content = json.dumps(state, ensure_ascii=False, indent=2)
+
+        # Base64 encode to avoid shell escaping issues with JSON content
+        encoded = base64.b64encode(json_content.encode('utf-8')).decode('ascii')
+
+        async_to_sync(workspace.exec)(
+            f'echo "{encoded}" | base64 -d > /workspace/assets/{filename}'
+        )
+
+        logger.info(
+            f"[_save_design_state_to_ecs] Saved design state: {filename} "
+            f"({len(json_content)} bytes, "
+            f"{len(state.get('pages', []))} pages, "
+            f"{len(state.get('elements', {}))} elements)"
+        )
+        return filename
+
+    except Exception as e:
+        logger.warning(f"[_save_design_state_to_ecs] Failed: {e}")
+        return None
+
+
 def _collect_project_mcp_configs(project) -> dict:
     """Collect MCP configurations from all Agents in a project.
 
@@ -1933,6 +1988,24 @@ def agent_reasoning_task(
         except Exception as e:
             logger.warning(f"[agent_reasoning_task] Failed to load agent context: {e}")
 
+        # 3. 获取设计原型上下文（如果项目有已完成的设计稿）
+        design_context = None
+        try:
+            main_conv = execution_round.project.main_conversation
+            if main_conv:
+                ds = getattr(main_conv, 'design_session', None)
+                if ds and ds.status == 'completed' and ds.current_state:
+                    design_context = {
+                        'session_id': str(ds.id),
+                        'filename': f'design_state_{ds.id}.json',
+                        'state_summary': ds.get_state_summary(),
+                    }
+                    logger.info(
+                        f"[agent_reasoning_task] Design context loaded: session={ds.id}"
+                    )
+        except Exception as e:
+            logger.warning(f"[agent_reasoning_task] Failed to load design context: {e}")
+
         agent = create_agent_for_task(
             agent_id=agent_id,
             node_id=node_id,
@@ -1940,6 +2013,7 @@ def agent_reasoning_task(
             workspace_dir=workspace_path,
             gathered_information=gathered_information,
             agent_context=agent_context,
+            design_context=design_context,
         )
 
         # Create SteppedReActExecutor
@@ -3421,6 +3495,14 @@ def execute_project_task_v2(self, execution_round_id: str):
                 )
         else:
             logger.info(f"[execute_project_task_v2] No assets found for project")
+
+        # ⭐ Save design state JSON to ECS container
+        # This allows agents to reference the design when implementing frontend code
+        design_filename = _save_design_state_to_ecs(workspace, execution_round.project)
+        if design_filename:
+            logger.info(
+                f"[execute_project_task_v2] Design state saved to ECS: {design_filename}"
+            )
 
         # Set global ECS context
         logger.info(f"[execute_project_task_v2] Setting global ECS context...")

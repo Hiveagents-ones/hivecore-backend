@@ -2114,6 +2114,7 @@ def create_agent_for_task(
     workspace_dir: str = "/workspace",
     gathered_information: dict | None = None,
     agent_context: dict | None = None,
+    design_context: dict | None = None,
 ) -> Any:
     """为 Celery 任务创建 Agent 实例.
 
@@ -2123,6 +2124,7 @@ def create_agent_for_task(
     三阶段架构优化：
     - 支持注入 gathered_information（信息收集阶段的结果）
     - 支持注入 agent_context（Agent 的专业背景知识）
+    - 支持注入 design_context（设计原型参考信息）
 
     Args:
         agent_id: Agent 标识符
@@ -2131,6 +2133,7 @@ def create_agent_for_task(
         workspace_dir: 工作目录路径
         gathered_information: 信息收集阶段通过 MCP 获取的信息（可选）
         agent_context: Agent 的专业背景知识和角色定义（可选）
+        design_context: 设计原型上下文信息（可选）
 
     Returns:
         Agent 实例 (ModularAgent 或 ReActAgent)
@@ -2223,9 +2226,36 @@ def create_agent_for_task(
                 for rec in recommendations[:3]:  # 最多显示 3 条建议
                     gathered_info_section += f"- {rec}\n"
 
+    # 4.2.1 构建设计原型参考部分
+    design_context_section = ""
+    if design_context:
+        filename = design_context.get('filename', 'design_state.json')
+        state_summary = design_context.get('state_summary', {})
+        page_count = state_summary.get('page_count', 0)
+        element_count = state_summary.get('element_count', 0)
+        pages_info = ", ".join(
+            p.get('name', p.get('id', ''))
+            for p in state_summary.get('pages', [])
+        )
+
+        design_context_section = f"""
+## 设计原型参考
+项目有一个已完成的设计稿 JSON 文件，位于 `/workspace/assets/{filename}`。
+- 页面数: {page_count}，元素数: {element_count}
+- 页面: {pages_info or '未命名'}
+- 文件格式: JSON，包含 pages（页面定义）和 elements（元素定义，含坐标、颜色、文字、尺寸等）
+
+如果你的任务涉及前端页面或 UI 实现，**必须先读取此设计稿**（`cat /workspace/assets/{filename}`），然后：
+1. 页面布局、组件结构与设计稿一致
+2. 颜色、字体、间距等样式尽量还原设计稿
+3. 如果设计稿中有图片占位，使用合适的 placeholder
+如果你的任务与前端 UI 无关（如纯后端 API、数据库等），可以忽略此设计稿。
+"""
+
     # 4.3 组装完整的 system prompt
     system_prompt = f"""你是一个软件开发 Agent。你必须立即使用工具完成任务，不要询问确认。
 {agent_context_section}
+{design_context_section}
 ## 任务（立即执行）
 {requirement_text}
 {gathered_info_section}
