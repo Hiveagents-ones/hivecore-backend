@@ -3140,59 +3140,41 @@ def _build_information_gathering_prompt(execution_round, mcp_tools: list[str]) -
     mcp_tools_str = '\n'.join(f'- {tool}' for tool in mcp_tools) if mcp_tools else '- 无可用 MCP 工具'
 
     # 根据是否有 MCP 工具，提供不同的搜索指导
-    web_search_section = ""
-    if not mcp_tools:
-        web_search_section = """
-## 网络搜索工具（重要！）
+    # Claude Code CLI 内置 WebSearch 和 WebFetch 工具，优先使用
+    web_search_section = """
+## 网络搜索工具（重要！你有以下工具可用）
 
-你没有 MCP 工具，但你可以使用 bash 命令进行网络搜索和数据获取：
+### 首选：Claude Code 内置工具
+你拥有以下内置网络搜索工具，**优先使用它们**：
 
-### 方法1: 使用 curl 获取网页内容
+1. **WebSearch** - 直接搜索网络，获取最新信息
+   - 用法：直接调用 WebSearch 工具搜索关键词
+   - 适合：搜索名单、列表、最新数据、官方信息等
+
+2. **WebFetch** - 获取指定 URL 的网页内容
+   - 用法：提供 URL 和提取指令，获取结构化数据
+   - 适合：访问已知的官方网页、API 接口、数据源等
+
+### 备选：Bash 命令（当内置工具不足时）
 ```bash
-# 搜索关键信息
-curl -s "https://www.baidu.com/s?wd=关键词" | head -200
+# 使用 curl 获取网页
+curl -s -L "URL" | head -500
 
-# 获取特定网页内容
-curl -s -L "https://example.com/api/data" | head -500
-```
-
-### 方法2: 使用 python 进行结构化数据获取
-```bash
+# 使用 python 获取和解析数据
 python3 -c "
-import urllib.request
-import json
-url = 'https://api.example.com/data'
-req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+import urllib.request, json
+req = urllib.request.Request('URL', headers={'User-Agent': 'Mozilla/5.0'})
 response = urllib.request.urlopen(req, timeout=10)
 print(response.read().decode('utf-8')[:2000])
 "
 ```
 
-### 方法3: 使用 python 解析搜索结果
-```bash
-python3 -c "
-import urllib.request, urllib.parse
-query = urllib.parse.quote('搜索关键词')
-url = f'https://www.baidu.com/s?wd={query}'
-req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-response = urllib.request.urlopen(req, timeout=10)
-html = response.read().decode('utf-8')
-# 提取有用信息...
-print(html[:3000])
-"
-```
-
-**你必须使用上述方法主动搜索和收集与需求相关的真实数据！不要跳过信息收集！**
+**你必须主动使用上述工具搜索和收集与需求相关的真实数据！不要跳过信息收集！**
 """
-    else:
-        web_search_section = """
-## 补充：网络搜索（当 MCP 工具不足时）
-
-除了 MCP 工具外，你还可以使用 bash 命令 (curl, python3) 进行补充搜索：
-```bash
-curl -s -L "URL" | head -500
-python3 -c "import urllib.request; ..."
-```
+    if mcp_tools:
+        web_search_section += """
+### 额外：MCP 工具
+你还有上述列出的 MCP 工具可用，可以配合使用。
 """
 
     return f"""你是一个信息收集专家。在执行任务之前，你需要收集相关信息供后续决策使用。
@@ -3212,7 +3194,7 @@ python3 -c "import urllib.request; ..."
 请分析上述需求，判断需要收集哪些信息来帮助后续的开发工作。你应该：
 
 1. **分析需求**：识别需求中涉及的实体、数据、技术栈、API、数据源等
-2. **主动搜索**：使用可用工具（MCP 或 bash）搜索获取真实数据
+2. **主动搜索**：优先使用 WebSearch/WebFetch 工具搜索获取真实数据，也可以用 bash 命令补充
 3. **验证数据**：确保收集到的数据是真实的，不是编造的
 4. **整理信息**：将收集到的信息整理成结构化格式
 
