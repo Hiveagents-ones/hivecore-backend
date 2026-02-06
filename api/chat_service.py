@@ -20,6 +20,11 @@ from django.conf import settings
 logger = logging.getLogger(__name__)
 
 
+class _MalformedToolInput(Exception):
+    """Raised when LLM returns tool_input that parses as JSON but has malformed field values."""
+    pass
+
+
 # =============================================================================
 # Tool Definition for Structured Requirement Extraction
 # =============================================================================
@@ -48,7 +53,7 @@ FEATURE_DECISIONS_TOOL = {
         "properties": {
             "requirements": {
                 "type": "array",
-                "description": "完整的需求列表（包括保留的旧需求和新增的需求）",
+                "description": "完整的需求列表（包括保留的旧需求和新增的需求）。【必须细粒度拆解】每个页面、功能模块必须单独一条需求，禁止将多个功能合并为一条。例如'电商首页含轮播图、商品展示、促销区域'应拆为3-5条独立需求。最少3条。",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -185,6 +190,44 @@ FEATURE_DECISIONS_TOOL = {
     }
 }
 
+# 精简提取工具：重试时只提取需求列表和交付标准
+_REQUIREMENTS_EXTRACTION_TOOL = {
+    "name": "save_requirements",
+    "description": "从对话内容中提取需求列表和交付标准。",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "requirements": {
+                "type": "array",
+                "description": "提取出的需求列表",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {
+                            "type": ["integer", "null"],
+                            "description": "已有需求的ID，新增填null"
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "需求描述"
+                        },
+                        "type": {
+                            "type": "string",
+                            "enum": ["requirement", "constraint", "preference"],
+                        },
+                        "delivery_standards": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "交付/验收标准"
+                        }
+                    },
+                    "required": ["content", "type", "delivery_standards"]
+                }
+            }
+        },
+        "required": ["requirements"]
+    }
+}
 
 
 @dataclass
@@ -1040,6 +1083,78 @@ decisions:
         # Should not reach here, but return empty response just in case
         return ChatResponse(content="处理请求时出现未知错误，请重试。")
 
+    def _retry_extract_requirements(
+        self,
+        client,
+        full_text: str,
+        existing_requirements: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Retry extraction of requirements from the assistant's text response.
+
+        Uses a focused prompt and simplified tool to reliably extract
+        requirements and delivery standards from the already-generated text.
+
+        Args:
+            client: The Anthropic-compatible API client.
+            full_text (`str`): The assistant's full text response.
+            existing_requirements (`list[dict]`, optional):
+                Previously saved requirements for context.
+
+        Returns:
+            `list[dict]`: Extracted requirements with delivery_standards.
+        """
+        context_parts = []
+        if existing_requirements:
+            context_parts.append("【已有需求】\n" + json.dumps(existing_requirements, ensure_ascii=False))
+        context_parts.append("【AI 回复内容】\n" + full_text)
+
+        extraction_prompt = (
+            "请从以上 AI 回复内容中提取所有需求和对应的交付标准，"
+            "调用 save_requirements 工具保存。保留已有需求的 id，新增需求 id 填 null。"
+        )
+
+        for attempt in range(2):
+            try:
+                logger.info(f"[retry_extract] Attempt {attempt + 1}/2")
+                resp = client.messages.create(
+                    model=self._model,
+                    system="你是一个需求提取助手，从对话内容中精确提取需求列表和交付标准。",
+                    messages=[
+                        {"role": "user", "content": "\n\n".join(context_parts) + "\n\n" + extraction_prompt},
+                    ],
+                    max_tokens=4096,
+                    tools=[_REQUIREMENTS_EXTRACTION_TOOL],
+                    tool_choice={"type": "tool", "name": "save_requirements"},
+                    stream=False,
+                )
+                for block in resp.content:
+                    if block.type == 'tool_use' and block.name == 'save_requirements':
+                        tool_input = block.input
+                        reqs = []
+                        for req_data in tool_input.get('requirements', []):
+                            if not req_data.get('content'):
+                                continue
+                            req_id = req_data.get('id')
+                            if req_id is not None:
+                                try:
+                                    req_id = int(req_id)
+                                except (ValueError, TypeError):
+                                    req_id = None
+                            reqs.append({
+                                'id': req_id,
+                                'content': req_data.get('content', ''),
+                                'type': req_data.get('type', 'requirement'),
+                                'delivery_standards': req_data.get('delivery_standards', []),
+                            })
+                        logger.info(f"[retry_extract] Extracted {len(reqs)} requirements on attempt {attempt + 1}")
+                        if reqs:
+                            return reqs
+            except Exception as e:
+                logger.warning(f"[retry_extract] Attempt {attempt + 1} failed: {e}")
+
+        logger.error("[retry_extract] All attempts failed")
+        return []
+
     def chat_sync(
         self,
         conversation_history: list[dict[str, str]],
@@ -1239,11 +1354,18 @@ decisions:
                                 collected_completeness_assessment = None
                                 assessment_data = tool_input.get('completeness_assessment')
                                 if assessment_data:
-                                    try:
-                                        collected_completeness_assessment = CompletenessAssessment.from_dict(assessment_data).to_dict()
-                                        logger.info(f"[stream] Extracted completeness assessment: score={assessment_data.get('overall_score')}")
-                                    except Exception as e:
-                                        logger.warning(f"[stream] Failed to parse completeness assessment: {e}")
+                                    # 兼容 LLM 返回字符串的情况
+                                    if isinstance(assessment_data, str):
+                                        try:
+                                            assessment_data = json.loads(assessment_data)
+                                        except json.JSONDecodeError:
+                                            assessment_data = None
+                                    if isinstance(assessment_data, dict):
+                                        try:
+                                            collected_completeness_assessment = CompletenessAssessment.from_dict(assessment_data).to_dict()
+                                            logger.info(f"[stream] Extracted completeness assessment: score={assessment_data.get('overall_score')}")
+                                        except Exception as e:
+                                            logger.warning(f"[stream] Failed to parse completeness assessment: {e}")
 
                                 # Extract decisions (新架构的功能决策)
                                 decisions_data = tool_input.get('decisions')
@@ -1269,90 +1391,57 @@ decisions:
                                         'content': full_text.strip(),
                                     }
 
-                            except json.JSONDecodeError as e:
-                                logger.warning(f"[stream] Failed to parse tool JSON: {e}, attempting non-streaming retry...")
+                                # 检测 tool_input 格式异常：LLM 调用了工具但 requirements 为空
+                                # 这通常是 LLM 返回了格式错误的 tool_input（如 XML 标签混入 JSON）
+                                _tool_input_malformed = (
+                                    len(pending_requirements) == 0
+                                    and collected_completeness_assessment is None
+                                    and len(tool_use_json) > 200  # tool_input 有内容但解析不出东西
+                                )
+                                if _tool_input_malformed:
+                                    logger.warning(f"[stream] Malformed tool_input detected (0 requirements, no assessment, json_len={len(tool_use_json)}), triggering retry...")
+                                    raise _MalformedToolInput()
 
-                                # 重试机制：使用非流式模式重新调用
-                                retry_success = False
-                                for retry_attempt in range(2):
-                                    try:
-                                        logger.info(f"[stream] Retry attempt {retry_attempt + 1}/2 with non-streaming mode")
-                                        retry_response = client.messages.create(
-                                            model=self._model,
-                                            system=system_message,
-                                            messages=api_messages,
-                                            max_tokens=4096,
-                                            tools=tools,
-                                            stream=False,  # 非流式模式
-                                        )
-
-                                        # 从非流式响应中提取工具调用
-                                        for content_block in retry_response.content:
-                                            if content_block.type == 'tool_use' and content_block.name == 'feature_decisions':
-                                                tool_input = content_block.input
-                                                logger.info(f"[stream] Retry successful, got tool_input type: {type(tool_input)}")
-
-                                                # 提取需求
-                                                pending_requirements = []
-                                                for req_data in tool_input.get('requirements', []):
-                                                    if req_data.get('content'):
-                                                        req_id = req_data.get('id')
-                                                        if req_id is not None:
-                                                            try:
-                                                                req_id = int(req_id)
-                                                            except (ValueError, TypeError):
-                                                                req_id = None
-                                                        pending_requirements.append({
-                                                            'id': req_id,
-                                                            'content': req_data.get('content', ''),
-                                                            'type': req_data.get('type', 'requirement'),
-                                                            'delivery_standards': req_data.get('delivery_standards', []),
-                                                        })
-
-                                                collected_requirements = pending_requirements
-                                                collected_tool_use_id = content_block.id
-                                                collected_tool_use_input = tool_input
-                                                logger.info(f"[stream] Retry extracted {len(pending_requirements)} requirements")
-
-                                                # 提取完善度评估
-                                                assessment_data = tool_input.get('completeness_assessment')
-                                                if assessment_data:
-                                                    try:
-                                                        collected_completeness_assessment = CompletenessAssessment.from_dict(assessment_data).to_dict()
-                                                    except Exception:
-                                                        pass
-
-                                                # 提取决策
-                                                decisions_data = tool_input.get('decisions')
-                                                if decisions_data and isinstance(decisions_data, dict):
-                                                    collected_decisions = decisions_data
-                                                    logger.info(f"[stream] Retry extracted decisions: generate_prototype={decisions_data.get('generate_prototype')}")
-                                                    yield {
-                                                        'type': 'feature_decisions',
-                                                        'decisions': decisions_data,
-                                                        'content': full_text.strip(),
-                                                    }
-
-                                                retry_success = True
-                                                break
-
-                                        if retry_success:
-                                            break
-
-                                    except Exception as retry_error:
-                                        logger.warning(f"[stream] Retry attempt {retry_attempt + 1} failed: {retry_error}")
-
-                                if not retry_success:
-                                    logger.error("[stream] All retry attempts failed for tool JSON parsing")
+                            except (json.JSONDecodeError, _MalformedToolInput) as e:
+                                logger.warning(f"[stream] Tool input parsing issue: {type(e).__name__}, retrying with focused extraction...")
+                                extracted = self._retry_extract_requirements(
+                                    client, full_text, existing_requirements,
+                                )
+                                if extracted:
+                                    collected_requirements = extracted
+                                    collected_tool_use_id = tool_use_id
+                                    collected_tool_use_input = {'requirements': extracted}
+                                else:
+                                    logger.error("[stream] Retry extraction also failed")
 
                         current_block_type = None
 
                     elif event.type == 'message_stop':
                         # Message complete - yield collected requirements if any
                         if collected_requirements or collected_tool_use_input:
+                            content = full_text.strip()
+                            # If LLM only called tool without producing text, generate a brief reply
+                            if not content and collected_completeness_assessment:
+                                assessment = collected_completeness_assessment
+                                parts = []
+                                parts.append("好的，我已收到您的需求。")
+                                if isinstance(assessment, dict):
+                                    missing = assessment.get('missing_info', [])
+                                    questions = assessment.get('suggested_questions', [])
+                                    if questions:
+                                        parts.append("为了更好地完善方案，想和您确认几个问题：")
+                                        for q in questions[:3]:
+                                            parts.append(f"- {q}")
+                                    elif missing:
+                                        parts.append("以下信息如果能补充会更好：")
+                                        for m in missing[:3]:
+                                            parts.append(f"- {m}")
+                                content = "\n".join(parts)
+                                # Also stream the generated text to frontend
+                                yield {'type': 'token', 'content': content}
                             yield {
                                 'type': 'done',
-                                'content': full_text.strip(),
+                                'content': content,
                                 'requirements': collected_requirements,
                                 'completeness_assessment': collected_completeness_assessment,
                                 'decisions': collected_decisions,  # 包含功能决策
@@ -1362,12 +1451,13 @@ decisions:
                             }
                             return
 
-                # Fallback: parse text response if no tool_use was found
+                # Fallback: no tool_use found, retry with focused extraction
                 if not collected_requirements and not collected_tool_use_input:
-                    logger.warning("[stream] No tool_use found, falling back to text parsing")
-                    parsed = self._parse_response(full_text)
+                    logger.warning("[stream] No tool_use found, retrying with focused extraction...")
+                    extracted = self._retry_extract_requirements(
+                        client, full_text, existing_requirements,
+                    )
 
-                    # Clean the content
                     clean_content = full_text
                     clean_content = re.sub(r'```json[\s\S]*?```', '', clean_content)
                     clean_content = clean_content.strip()
@@ -1375,12 +1465,8 @@ decisions:
                     yield {
                         'type': 'done',
                         'content': clean_content,
-                        'requirements': [
-                            {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
-                            for r in parsed.requirements
-                        ],
-                        'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
-                        'extraction_method': 'text_fallback',
+                        'requirements': extracted,
+                        'extraction_method': 'retry_extraction',
                     }
 
             else:

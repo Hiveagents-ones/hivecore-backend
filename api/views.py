@@ -424,6 +424,14 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             return ConversationListSerializer
         return ConversationSerializer
 
+    def perform_create(self, serializer):
+        """Create conversation and set as project's main_conversation if not already set."""
+        conversation = serializer.save()
+        project = conversation.project
+        if project and not project.main_conversation_id:
+            project.main_conversation = conversation
+            project.save(update_fields=['main_conversation'])
+
     @extend_schema(
         summary="Get conversation by source type",
         tags=["Conversations"],
@@ -927,6 +935,11 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
                         # 注意：不删除未返回的需求（防止丢失）
 
+                        # Ensure project.main_conversation is set
+                        if conversation.project and not conversation.project.main_conversation_id:
+                            conversation.project.main_conversation = conversation
+                            conversation.project.save(update_fields=['main_conversation'])
+
                         # Save completeness assessment to conversation
                         if completeness_assessment:
                             conversation.completeness_assessment = completeness_assessment
@@ -992,42 +1005,61 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                                 # Notify frontend that design is starting
                                 yield f"event: design_start\ndata: {json.dumps({'action': action, 'instructions': instructions})}\n\n"
 
-                                # Execute design tool asynchronously
-                                async def run_design_tool():
-                                    results = []
-                                    async for response in design_prototype_tool(
-                                        action=action,
-                                        instructions=instructions,
-                                        conversation_id=str(conversation.id),
-                                        project_id=project_id,
-                                        tenant_id=tenant_id,
-                                        session_id=session_id,
-                                    ):
-                                        results.append(response)
-                                    return results
+                                # Execute design tool in background thread with keepalive
+                                import threading
+                                import queue as queue_mod
 
-                                # Run in async context
-                                loop = asyncio.new_event_loop()
-                                asyncio.set_event_loop(loop)
-                                try:
-                                    results = loop.run_until_complete(run_design_tool())
-                                finally:
-                                    loop.close()
+                                result_queue = queue_mod.Queue()
 
-                                # Process results
-                                for response in results:
-                                    if response.is_last:
-                                        # Design completed
-                                        design_data = {
-                                            'content': response.content,
-                                            'session_id': response.metadata.get('session_id') if response.metadata else None,
-                                            'epgz_url': response.metadata.get('epgz_url') if response.metadata else None,
-                                        }
-                                        logging.getLogger(__name__).info(f"[design_done] session_id={design_data.get('session_id')}, epgz_url={design_data.get('epgz_url')[:50] if design_data.get('epgz_url') else None}")
-                                        yield f"event: design_done\ndata: {json.dumps(design_data)}\n\n"
-                                    else:
-                                        # Streaming design operation
-                                        yield f"event: design_operation\ndata: {json.dumps({'operation': response.content})}\n\n"
+                                def _run_design_thread():
+                                    try:
+                                        _loop = asyncio.new_event_loop()
+                                        asyncio.set_event_loop(_loop)
+                                        try:
+                                            async def _collect():
+                                                async for resp in design_prototype_tool(
+                                                    action=action,
+                                                    instructions=instructions,
+                                                    conversation_id=str(conversation.id),
+                                                    project_id=project_id,
+                                                    tenant_id=tenant_id,
+                                                    session_id=session_id,
+                                                ):
+                                                    result_queue.put(('result', resp))
+                                                result_queue.put(('done', None))
+                                            _loop.run_until_complete(_collect())
+                                        finally:
+                                            _loop.close()
+                                    except Exception as _e:
+                                        result_queue.put(('error', _e))
+
+                                design_thread = threading.Thread(target=_run_design_thread, daemon=True)
+                                design_thread.start()
+
+                                # Process results with keepalive heartbeats
+                                while True:
+                                    try:
+                                        item = result_queue.get(timeout=15)
+                                        msg_type, payload = item
+                                        if msg_type == 'result':
+                                            response = payload
+                                            if response.is_last:
+                                                design_data = {
+                                                    'content': response.content,
+                                                    'session_id': response.metadata.get('session_id') if response.metadata else None,
+                                                    'epgz_url': response.metadata.get('epgz_url') if response.metadata else None,
+                                                }
+                                                logging.getLogger(__name__).info(f"[design_done] session_id={design_data.get('session_id')}, epgz_url={design_data.get('epgz_url')[:50] if design_data.get('epgz_url') else None}")
+                                                yield f"event: design_done\ndata: {json.dumps(design_data)}\n\n"
+                                            else:
+                                                yield f"event: design_operation\ndata: {json.dumps({'operation': response.content})}\n\n"
+                                        elif msg_type == 'done':
+                                            break
+                                        elif msg_type == 'error':
+                                            raise payload
+                                    except queue_mod.Empty:
+                                        # Send SSE keepalive comment to prevent ALB idle timeout
+                                        yield f": keepalive\n\n"
 
                             except ImportError as e:
                                 logging.getLogger(__name__).warning(f"[feature_decisions] Design tools not available: {e}")
