@@ -2202,6 +2202,7 @@ def create_agent_for_task(
 """
 
     # 4.2 构建收集的信息部分
+    # P1 修复: 增强 gathered_info 的注入，增加数据量和强调程度
     gathered_info_section = ""
     if gathered_information and gathered_information.get('status') == 'completed':
         collected_items = gathered_information.get('collected_items', [])
@@ -2210,7 +2211,9 @@ def create_agent_for_task(
 
         if collected_items or summary:
             gathered_info_section = """
-## 已收集的相关信息（供决策参考）
+## 【重要】已收集的真实数据（必须使用）
+
+⚠️ **以下信息是通过网络搜索收集的真实数据，你必须基于这些数据进行开发，禁止编造或使用不完整的数据。**
 """
             if summary:
                 gathered_info_section += f"""
@@ -2219,22 +2222,26 @@ def create_agent_for_task(
 """
             if collected_items:
                 gathered_info_section += """
-### 详细信息
+### 详细数据
 """
-                for i, item in enumerate(collected_items[:5], 1):  # 最多显示 5 条
+                for i, item in enumerate(collected_items[:10], 1):  # 增加到最多 10 条
                     category = item.get('category', '未分类')
                     title = item.get('title', '无标题')
-                    content = item.get('content', '')[:300]  # 限制长度
+                    content = item.get('content', '')[:2000]  # 增加长度限制到 2000 字
                     gathered_info_section += f"""
 **{i}. [{category}] {title}**
 {content}
 """
             if recommendations:
                 gathered_info_section += """
-### 建议
+### 开发建议
 """
-                for rec in recommendations[:3]:  # 最多显示 3 条建议
+                for rec in recommendations[:5]:  # 增加到 5 条建议
                     gathered_info_section += f"- {rec}\n"
+
+            gathered_info_section += """
+**再次强调：上述数据是真实收集的，开发时必须使用这些数据，不要自行编造。**
+"""
 
     # 4.2.1 构建设计原型参考部分
     design_context_section = ""
@@ -2263,12 +2270,14 @@ def create_agent_for_task(
 """
 
     # 4.3 组装完整的 system prompt
+    # P1 修复: 将 gathered_info 放在任务之前，确保 agent 先看到数据再看任务
     system_prompt = f"""你是一个软件开发 Agent。你必须立即使用工具完成任务，不要询问确认。
 {agent_context_section}
+{gathered_info_section}
 {design_context_section}
 ## 任务（立即执行）
 {requirement_text}
-{gathered_info_section}
+
 ## 执行要求
 你**必须**调用 claude_code_edit 工具来完成此任务。不要只是描述或确认任务，直接调用工具。
 

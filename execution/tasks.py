@@ -3127,6 +3127,8 @@ def round_orchestrator_task(
 def _build_information_gathering_prompt(execution_round, mcp_tools: list[str]) -> str:
     """构建信息收集阶段的 prompt。
 
+    P1 修复: 增加网络搜索能力，即使没有 MCP 工具也能通过 curl/python 获取真实数据。
+
     Args:
         execution_round: ExecutionRound 实例
         mcp_tools: 可用的 MCP 工具列表
@@ -3137,59 +3139,120 @@ def _build_information_gathering_prompt(execution_round, mcp_tools: list[str]) -
     requirement = execution_round.requirement_text or "项目需求未指定"
     mcp_tools_str = '\n'.join(f'- {tool}' for tool in mcp_tools) if mcp_tools else '- 无可用 MCP 工具'
 
+    # 根据是否有 MCP 工具，提供不同的搜索指导
+    web_search_section = ""
+    if not mcp_tools:
+        web_search_section = """
+## 网络搜索工具（重要！）
+
+你没有 MCP 工具，但你可以使用 bash 命令进行网络搜索和数据获取：
+
+### 方法1: 使用 curl 获取网页内容
+```bash
+# 搜索关键信息
+curl -s "https://www.baidu.com/s?wd=关键词" | head -200
+
+# 获取特定网页内容
+curl -s -L "https://example.com/api/data" | head -500
+```
+
+### 方法2: 使用 python 进行结构化数据获取
+```bash
+python3 -c "
+import urllib.request
+import json
+url = 'https://api.example.com/data'
+req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+response = urllib.request.urlopen(req, timeout=10)
+print(response.read().decode('utf-8')[:2000])
+"
+```
+
+### 方法3: 使用 python 解析搜索结果
+```bash
+python3 -c "
+import urllib.request, urllib.parse
+query = urllib.parse.quote('搜索关键词')
+url = f'https://www.baidu.com/s?wd={query}'
+req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+response = urllib.request.urlopen(req, timeout=10)
+html = response.read().decode('utf-8')
+# 提取有用信息...
+print(html[:3000])
+"
+```
+
+**你必须使用上述方法主动搜索和收集与需求相关的真实数据！不要跳过信息收集！**
+"""
+    else:
+        web_search_section = """
+## 补充：网络搜索（当 MCP 工具不足时）
+
+除了 MCP 工具外，你还可以使用 bash 命令 (curl, python3) 进行补充搜索：
+```bash
+curl -s -L "URL" | head -500
+python3 -c "import urllib.request; ..."
+```
+"""
+
     return f"""你是一个信息收集专家。在执行任务之前，你需要收集相关信息供后续决策使用。
+
+【重要】你的核心职责是收集**真实、准确、最新的数据**。禁止编造或凭记忆杜撰数据。
+所有数据都必须来自网络搜索或 MCP 工具的实际返回结果。
 
 ## 用户需求
 {requirement}
 
 ## 可用的 MCP 工具
 {mcp_tools_str}
+{web_search_section}
 
 ## 信息收集任务
 
 请分析上述需求，判断需要收集哪些信息来帮助后续的开发工作。你应该：
 
-1. **分析需求**：识别需求中提到的技术栈、框架、API、数据源等
-2. **判断信息需求**：确定哪些外部信息对完成任务有帮助
-3. **使用 MCP 工具**：调用可用的 MCP 工具获取相关信息
+1. **分析需求**：识别需求中涉及的实体、数据、技术栈、API、数据源等
+2. **主动搜索**：使用可用工具（MCP 或 bash）搜索获取真实数据
+3. **验证数据**：确保收集到的数据是真实的，不是编造的
 4. **整理信息**：将收集到的信息整理成结构化格式
 
 ## 收集重点（根据需求选择性收集）
 
+- **核心数据**：需求中涉及的实际数据（如名单、列表、配置项等），这是最重要的
 - **技术文档**：相关框架、库的官方文档或最佳实践
 - **API 信息**：需要调用的外部 API 的接口文档
-- **项目上下文**：从项目管理工具获取的任务详情、设计稿等
-- **代码参考**：类似功能的实现参考（如有 GitHub MCP）
-- **数据信息**：数据库结构、数据格式等（如有数据库 MCP）
+- **参考实现**：类似功能的实现参考
 
 ## 约束
 
 - **只读操作**：只能读取信息，禁止修改任何数据
+- **真实数据**：必须通过网络搜索获取真实数据，禁止编造
 - **聚焦相关**：只收集与当前需求相关的信息
-- **限制范围**：每类信息最多收集 3 条关键内容
+- **限制范围**：每类信息最多收集 5 条关键内容
+- **数据完整性**：如果需求涉及某个完整列表（如企业名单），尽量收集完整
 
 ## 输出格式
 
 请以 JSON 格式输出收集到的信息：
 
 ```json
-{{
+{{{{
   "analysis": "对需求的简要分析，说明需要哪些信息",
   "collected_items": [
-    {{
-      "category": "分类（如 technical_docs, api_info, project_context）",
-      "source": "信息来源（MCP 工具名或 URL）",
+    {{{{
+      "category": "分类（如 core_data, technical_docs, api_info, reference）",
+      "source": "信息来源（URL 或 MCP 工具名）",
       "title": "信息标题",
-      "content": "具体内容（限 500 字）",
+      "content": "具体内容（限 1000 字）",
       "relevance": "与任务的关联说明"
-    }}
+    }}}}
   ],
   "summary": "收集到的关键信息摘要，供决策阶段使用",
   "recommendations": ["给开发者的建议1", "建议2"]
-}}
+}}}}
 ```
 
-请开始收集信息。如果没有可用的 MCP 工具或不需要收集外部信息，请输出空的 collected_items 并说明原因。
+请开始收集信息。**务必进行网络搜索，获取真实数据。**
 """
 
 
@@ -3234,16 +3297,16 @@ def _parse_gathered_information(result_data: dict) -> dict:
                         'collected_items': result.get('collected_items', []),
                         'summary': result.get('summary', ''),
                         'recommendations': result.get('recommendations', []),
-                        'raw_text': text[:1000] if len(text) > 1000 else text,
+                        'raw_text': text[:5000] if len(text) > 5000 else text,
                     }
             except json.JSONDecodeError:
                 continue
 
-    # 回退：返回原始文本
+    # 回退：返回原始文本作为摘要（增加长度限制以保留更多数据）
     return {
-        'analysis': '未能解析结构化信息',
+        'analysis': '未能解析结构化信息，原始文本已保存',
         'collected_items': [],
-        'summary': text[:500] if len(text) > 500 else text,
+        'summary': text[:2000] if len(text) > 2000 else text,
         'recommendations': [],
         'raw_text': text[:1000] if len(text) > 1000 else text,
     }
@@ -3301,19 +3364,9 @@ def information_gathering_task(self, execution_round_id: str):
     except Exception as e:
         logger.warning(f"[information_gathering_task] Failed to collect MCP tools: {e}")
 
-    # If no MCP tools available, skip information gathering
+    # P1 修复: 即使没有 MCP 工具也不跳过，使用 bash (curl/python) 进行网络搜索
     if not mcp_tools:
-        logger.info(f"[information_gathering_task] No MCP tools available, skipping")
-        execution_round.gathered_information = {
-            'status': 'skipped',
-            'reason': 'No MCP tools configured',
-            'collected_items': [],
-        }
-        execution_round.save(update_fields=['gathered_information', 'updated_at'])
-
-        # Trigger next phase
-        round_orchestrator_task.delay(execution_round_id, round_number=1)
-        return {'status': 'skipped', 'reason': 'No MCP tools'}
+        logger.info(f"[information_gathering_task] No MCP tools available, will use web search via bash")
 
     try:
         # Build prompt for information gathering
@@ -3341,7 +3394,7 @@ def information_gathering_task(self, execution_round_id: str):
         result = async_to_sync(claude_code_edit)(
             prompt=prompt,
             workspace='/workspace',
-            timeout=300,  # 5 minutes for information gathering
+            timeout=420,  # 7 minutes for information gathering (web search needs more time)
         )
 
         # Parse result
@@ -3560,13 +3613,10 @@ def execute_project_task_v2(self, execution_round_id: str):
         _publish_progress(execution_round, 'executing', 'Starting execution', 10)
 
         # ============ 三阶段架构: 信息收集阶段 ============
-        # 根据 options.enable_information_gathering 控制是否启用信息收集
+        # P1 修复: 默认启用信息收集（除非显式禁用 enable_information_gathering=False）
+        # 信息收集阶段让 Agent 能通过网络搜索获取真实数据，避免仅靠训练数据编造内容
         options = execution_round.options or {}
-        enable_info_gathering = options.get('enable_information_gathering', False)
-
-        # 默认启用条件: 有 MCP 配置时自动启用（除非显式禁用）
-        if enable_info_gathering is None:
-            enable_info_gathering = bool(mcp_config.get('mcpServers'))
+        enable_info_gathering = options.get('enable_information_gathering', True)
 
         if enable_info_gathering:
             logger.info(f"[execute_project_task_v2] Information gathering enabled, triggering...")
