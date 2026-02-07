@@ -3124,191 +3124,187 @@ def round_orchestrator_task(
 # Information Gathering Phase (三阶段架构: 信息收集-决策-执行)
 # ============================================================================
 
-def _build_information_gathering_prompt(execution_round, mcp_tools: list[str]) -> str:
-    """构建信息收集阶段的 prompt。
+def _get_search_provider() -> dict:
+    """Get the configured search provider.
 
-    P1 修复: 增加网络搜索能力，即使没有 MCP 工具也能通过 curl/python 获取真实数据。
+    Returns a dict with callable functions for search operations.
+    Provider is selected via SEARCH_PROVIDER env var (default: 'metaso').
 
-    Args:
-        execution_round: ExecutionRound 实例
-        mcp_tools: 可用的 MCP 工具列表
-
-    Returns:
-        信息收集 prompt 字符串
-    """
-    requirement = execution_round.requirement_text or "项目需求未指定"
-    mcp_tools_str = '\n'.join(f'- {tool}' for tool in mcp_tools) if mcp_tools else '- 无可用 MCP 工具'
-
-    # 根据是否有 MCP 工具，提供不同的搜索指导
-    # Claude Code CLI 内置 WebSearch 和 WebFetch 工具，优先使用
-    web_search_section = """
-## 网络搜索工具（重要！你有以下工具可用）
-
-### 首选：Claude Code 内置工具
-你拥有以下内置网络搜索工具，**优先使用它们**：
-
-1. **WebSearch** - 直接搜索网络，获取最新信息
-   - 用法：直接调用 WebSearch 工具搜索关键词
-   - 适合：搜索名单、列表、最新数据、官方信息等
-
-2. **WebFetch** - 获取指定 URL 的网页内容
-   - 用法：提供 URL 和提取指令，获取结构化数据
-   - 适合：访问已知的官方网页、API 接口、数据源等
-
-### 备选：Bash 命令（当内置工具不足时）
-```bash
-# 使用 curl 获取网页
-curl -s -L "URL" | head -500
-
-# 使用 python 获取和解析数据
-python3 -c "
-import urllib.request, json
-req = urllib.request.Request('URL', headers={'User-Agent': 'Mozilla/5.0'})
-response = urllib.request.urlopen(req, timeout=10)
-print(response.read().decode('utf-8')[:2000])
-"
-```
-
-**你必须主动使用上述工具搜索和收集与需求相关的真实数据！不要跳过信息收集！**
-"""
-    if mcp_tools:
-        web_search_section += """
-### 额外：MCP 工具
-你还有上述列出的 MCP 工具可用，可以配合使用。
-"""
-
-    return f"""你是一个信息收集专家。在执行任务之前，你需要收集相关信息供后续决策使用。
-
-【重要】你的核心职责是收集**真实、准确、最新的数据**。禁止编造或凭记忆杜撰数据。
-所有数据都必须来自网络搜索或 MCP 工具的实际返回结果。
-
-## 用户需求
-{requirement}
-
-## 可用的 MCP 工具
-{mcp_tools_str}
-{web_search_section}
-
-## 信息收集任务
-
-请分析上述需求，判断需要收集哪些信息来帮助后续的开发工作。你应该：
-
-1. **分析需求**：识别需求中涉及的实体、数据、技术栈、API、数据源等
-2. **主动搜索**：优先使用 WebSearch/WebFetch 工具搜索获取真实数据，也可以用 bash 命令补充
-3. **验证数据**：确保收集到的数据是真实的，不是编造的
-4. **整理信息**：将收集到的信息整理成结构化格式
-
-## 收集重点（根据需求选择性收集）
-
-- **核心数据**：需求中涉及的实际数据（如名单、列表、配置项等），这是最重要的
-- **技术文档**：相关框架、库的官方文档或最佳实践
-- **API 信息**：需要调用的外部 API 的接口文档
-- **参考实现**：类似功能的实现参考
-
-## 约束
-
-- **只读操作**：只能读取信息，禁止修改任何数据
-- **真实数据**：必须通过网络搜索获取真实数据，禁止编造
-- **聚焦相关**：只收集与当前需求相关的信息
-- **限制范围**：每类信息最多收集 5 条关键内容
-- **数据完整性**：如果需求涉及某个完整列表（如企业名单），尽量收集完整
-
-## 输出格式
-
-请以 JSON 格式输出收集到的信息：
-
-```json
-{{{{
-  "analysis": "对需求的简要分析，说明需要哪些信息",
-  "collected_items": [
-    {{{{
-      "category": "分类（如 core_data, technical_docs, api_info, reference）",
-      "source": "信息来源（URL 或 MCP 工具名）",
-      "title": "信息标题",
-      "content": "具体内容（限 1000 字）",
-      "relevance": "与任务的关联说明"
-    }}}}
-  ],
-  "summary": "收集到的关键信息摘要，供决策阶段使用",
-  "recommendations": ["给开发者的建议1", "建议2"]
-}}}}
-```
-
-请开始收集信息。**务必进行网络搜索，获取真实数据。**
-"""
-
-
-def _parse_gathered_information(result_data: dict) -> dict:
-    """从 Claude Code 输出中解析收集到的信息。
-
-    Args:
-        result_data: 工具执行结果（序列化后的 ToolResponse）
+    Supported providers:
+        - metaso: Metaso search API (default)
+        - perplexity: Perplexity API (TODO)
 
     Returns:
-        收集到的信息字典
+        `dict`:
+            Provider dict with keys:
+            - name (`str`): Provider identifier
+            - search (`callable`): (query, size) -> list[dict] with title/url/snippet
+            - read (`callable`): (url) -> str, fetch webpage content
+            - generate_queries (`callable`): (requirement) -> list[str]
     """
-    import re
-    import json
+    import os
+    provider_name = os.getenv('SEARCH_PROVIDER', 'metaso')
 
-    # 获取输出文本
-    text = ""
-    if isinstance(result_data, dict) and 'content' in result_data:
-        for block in result_data['content']:
-            if isinstance(block, dict) and 'text' in block:
-                text += block['text']
-    elif isinstance(result_data, str):
-        text = result_data
+    if provider_name == 'metaso':
+        return _build_metaso_provider()
     else:
-        text = str(result_data)
+        raise ValueError(
+            f"Unknown SEARCH_PROVIDER: {provider_name}. "
+            f"Supported: metaso"
+        )
 
-    # 尝试提取 JSON 块
-    json_patterns = [
-        r'```json\s*(\{.*?\})\s*```',
-        r'```\s*(\{[^`]*"collected_items"[^`]*\})\s*```',
-        r'(\{[^{}]*"collected_items"\s*:\s*\[[^\]]*\][^{}]*\})',
-    ]
 
-    for pattern in json_patterns:
-        matches = re.findall(pattern, text, re.DOTALL | re.IGNORECASE)
-        for match in matches:
-            try:
-                result = json.loads(match)
-                if 'collected_items' in result or 'analysis' in result:
-                    return {
-                        'analysis': result.get('analysis', ''),
-                        'collected_items': result.get('collected_items', []),
-                        'summary': result.get('summary', ''),
-                        'recommendations': result.get('recommendations', []),
-                        'raw_text': text[:5000] if len(text) > 5000 else text,
-                    }
-            except json.JSONDecodeError:
-                continue
+def _build_metaso_provider() -> dict:
+    """Build a Metaso-based search provider.
 
-    # 回退：返回原始文本作为摘要（增加长度限制以保留更多数据）
+    Returns:
+        `dict`:
+            Provider dict with search/read/generate_queries callables
+    """
+
+    def search(query: str, size: int = 5) -> list[dict]:
+        from agentscope.tool._metaso import metaso_search
+        result = metaso_search(query, size=size, include_summary=True)
+        return result.metadata.get('hits', [])
+
+    def read(url: str) -> str:
+        from agentscope.tool._metaso import metaso_read
+        return metaso_read(url)
+
+    def generate_queries(requirement: str) -> list[str]:
+        from agentscope.tool._metaso import metaso_chat
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "你是一个搜索查询生成器。根据用户的软件开发需求，生成3-5个精确的中文搜索查询词，"
+                    "用于收集开发所需的真实数据。重点关注：核心业务数据（名单、列表、规则等）、"
+                    "相关API文档、技术实现参考。每行一个查询词，不要编号，不要额外解释。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"需求：{requirement[:1000]}\n\n请生成搜索查询词：",
+            },
+        ]
+        result = metaso_chat(messages, model="fast")
+        queries = [q.strip() for q in result.strip().split('\n') if q.strip()]
+        return [q for q in queries if len(q) >= 4][:5]
+
     return {
-        'analysis': '未能解析结构化信息，原始文本已保存',
-        'collected_items': [],
-        'summary': text[:2000] if len(text) > 2000 else text,
-        'recommendations': [],
-        'raw_text': text[:1000] if len(text) > 1000 else text,
+        'name': 'metaso',
+        'search': search,
+        'read': read,
+        'generate_queries': generate_queries,
     }
 
 
-@shared_task(bind=True, max_retries=1, time_limit=600, soft_time_limit=580)
-def information_gathering_task(self, execution_round_id: str):
-    """信息收集阶段任务。
+def _gather_information(requirement: str) -> dict:
+    """Gather information using the configured search provider.
 
-    三阶段架构（信息收集-决策-执行）的第一阶段。
-    使用 MCP 工具收集与任务相关的外部信息，供 Agent 决策时使用。
+    Provider-agnostic information gathering:
+    1. Uses provider.generate_queries to create search queries
+    2. Uses provider.search for each query
+    3. Uses provider.read for top URLs to get detailed content
+    4. Returns structured data compatible with gathered_information format
 
     Args:
-        execution_round_id: ExecutionRound UUID
+        requirement (`str`):
+            The user requirement text
 
     Returns:
-        dict: {status, gathered_information}
+        `dict`:
+            Gathered information dict with keys: analysis, collected_items,
+            summary, recommendations, search_queries, provider
     """
-    from asgiref.sync import async_to_sync
-    from execution.models import ExecutionRound, ExecutionProgress
+    provider = _get_search_provider()
+    provider_name = provider['name']
+    tag = f"[_gather_information:{provider_name}]"
+
+    # Step 1: Generate search queries
+    try:
+        queries = provider['generate_queries'](requirement)
+    except Exception as e:
+        logger.warning(f"{tag} generate_queries failed: {e}, using requirement as query")
+        queries = [requirement[:100]]
+    logger.info(f"{tag} Generated {len(queries)} queries: {queries}")
+
+    # Step 2: Search for each query
+    collected_items = []
+    seen_urls = set()
+
+    for query in queries:
+        try:
+            hits = provider['search'](query, size=5)
+            for hit in hits:
+                url = hit.get('url', '')
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                collected_items.append({
+                    'category': 'search_result',
+                    'source': url or provider_name,
+                    'title': hit.get('title', ''),
+                    'content': hit.get('snippet', ''),
+                    'relevance': f'搜索查询: {query}',
+                })
+        except Exception as e:
+            logger.warning(f"{tag} Search failed for '{query}': {e}")
+
+    # Step 3: Read top URLs for detailed content (top 3)
+    top_urls = [
+        item['source'] for item in collected_items
+        if item['source'].startswith('http')
+    ][:3]
+    for url in top_urls:
+        try:
+            content = provider['read'](url)
+            if content and len(content) > 100:
+                collected_items.append({
+                    'category': 'detailed_content',
+                    'source': url,
+                    'title': f'详细内容: {url[:80]}',
+                    'content': content[:3000],
+                    'relevance': '网页详细内容抓取',
+                })
+        except Exception as e:
+            logger.warning(f"{tag} Read failed for '{url}': {e}")
+
+    # Step 4: Build summary
+    summary_parts = []
+    for item in collected_items[:15]:
+        title = item.get('title', '').strip()
+        snippet = item.get('content', '').strip()[:200]
+        if title:
+            summary_parts.append(f"- {title}: {snippet}")
+    summary = '\n'.join(summary_parts)
+
+    return {
+        'analysis': f'通过 {provider_name} 搜索收集了 {len(collected_items)} 条信息，搜索查询: {queries}',
+        'collected_items': collected_items,
+        'summary': summary[:3000],
+        'recommendations': [],
+        'search_queries': queries,
+        'provider': provider_name,
+    }
+
+
+@shared_task(bind=True, max_retries=1, time_limit=120, soft_time_limit=110)
+def information_gathering_task(self, execution_round_id: str):
+    """Information gathering phase (Phase 1 of 3).
+
+    Uses a pluggable search provider (configured via SEARCH_PROVIDER env var)
+    to collect real-world data before agent execution. No ECS dependency.
+
+    Args:
+        execution_round_id (`str`):
+            ExecutionRound UUID
+
+    Returns:
+        `dict`:
+            {status, items_collected} or {status, error}
+    """
+    from execution.models import ExecutionRound
 
     logger.info(f"[information_gathering_task] Starting for {execution_round_id}")
 
@@ -3323,86 +3319,38 @@ def information_gathering_task(self, execution_round_id: str):
     # Update progress
     try:
         progress = execution_round.progress
-        progress.update_phase('information_gathering', '', 'Gathering information via MCP')
+        progress.update_phase('information_gathering', '', 'Gathering information via search')
         _publish_progress(execution_round, 'information_gathering', 'Collecting relevant information', 8)
     except Exception:
         pass
 
-    # Check if ECS context is available
-    ecs_context = execution_round.ecs_context or {}
-    if not ecs_context.get('task_arn'):
-        logger.warning(f"[information_gathering_task] No ECS context, skipping information gathering")
-        # 没有 ECS 容器，直接触发下一阶段
+    requirement = execution_round.requirement_text or ''
+    if not requirement:
+        logger.warning("[information_gathering_task] No requirement text, skipping")
         round_orchestrator_task.delay(execution_round_id, round_number=1)
-        return {'status': 'skipped', 'reason': 'No ECS container'}
-
-    # Collect available MCP tools from project agents
-    mcp_tools = []
-    try:
-        mcp_config = _collect_project_mcp_configs(execution_round.project)
-        mcp_servers = mcp_config.get('mcpServers', {})
-        for server_name, config in mcp_servers.items():
-            mcp_tools.append(f"{server_name}: {config.get('command', config.get('url', 'unknown'))}")
-    except Exception as e:
-        logger.warning(f"[information_gathering_task] Failed to collect MCP tools: {e}")
-
-    # P1 修复: 即使没有 MCP 工具也不跳过，使用 bash (curl/python) 进行网络搜索
-    if not mcp_tools:
-        logger.info(f"[information_gathering_task] No MCP tools available, will use web search via bash")
+        return {'status': 'skipped', 'reason': 'No requirement text'}
 
     try:
-        # Build prompt for information gathering
-        prompt = _build_information_gathering_prompt(execution_round, mcp_tools)
-
-        # Set ECS context for Claude Code execution
-        from agentscope.scripts._claude_code import set_ecs_context, set_sse_context
-
-        task_arn = ecs_context.get('task_arn')
-        set_ecs_context(
-            task_arn=task_arn,
-            cluster=ecs_context.get('cluster', 'hivecore-cluster'),
-            region=ecs_context.get('region', 'ap-northeast-1'),
-            container_name=ecs_context.get('container_name', 'sandbox'),
-            workspace=ecs_context.get('workspace', '/workspace'),
-        )
-        set_sse_context(
-            execution_round_id=execution_round_id,
-            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
-        )
-
-        # Execute information gathering via Claude Code
-        from agentscope.scripts._claude_code import claude_code_edit
-
-        result = async_to_sync(claude_code_edit)(
-            prompt=prompt,
-            workspace='/workspace',
-            timeout=420,  # 7 minutes for information gathering (web search needs more time)
-        )
-
-        # Parse result
-        result_data = _serialize_tool_result(result)
-        gathered_info = _parse_gathered_information(result_data)
+        gathered_info = _gather_information(requirement)
 
         # Save gathered information
         execution_round.gathered_information = {
             'status': 'completed',
-            'mcp_tools_used': mcp_tools,
             **gathered_info,
         }
         execution_round.save(update_fields=['gathered_information', 'updated_at'])
 
+        items_count = len(gathered_info.get('collected_items', []))
         logger.info(
-            f"[information_gathering_task] Completed, collected {len(gathered_info.get('collected_items', []))} items"
+            f"[information_gathering_task] Completed via {gathered_info.get('provider', '?')}, "
+            f"collected {items_count} items"
         )
 
-        # Update progress and trigger next phase
+        # Trigger next phase
         _publish_progress(execution_round, 'executing', 'Information gathered, starting execution', 10)
         round_orchestrator_task.delay(execution_round_id, round_number=1)
 
-        return {
-            'status': 'completed',
-            'items_collected': len(gathered_info.get('collected_items', [])),
-        }
+        return {'status': 'completed', 'items_collected': items_count}
 
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}"
@@ -3416,7 +3364,7 @@ def information_gathering_task(self, execution_round_id: str):
         }
         execution_round.save(update_fields=['gathered_information', 'updated_at'])
 
-        # Still trigger next phase (information gathering failure shouldn't block execution)
+        # Information gathering failure shouldn't block execution
         round_orchestrator_task.delay(execution_round_id, round_number=1)
 
         return {'status': 'error', 'error': error_msg}
@@ -3605,7 +3553,7 @@ def execute_project_task_v2(self, execution_round_id: str):
             _publish_progress(
                 execution_round,
                 'information_gathering',
-                'Collecting relevant information via MCP',
+                'Collecting relevant information via search',
                 8
             )
             # 信息收集任务完成后会自动触发 round_orchestrator_task
