@@ -3188,8 +3188,10 @@ def _build_metaso_provider() -> dict:
             },
         ]
         result = metaso_chat(messages, model="fast")
+        logger.info(f"[generate_queries] metaso_chat raw result: {result[:300]!r}")
         queries = [q.strip() for q in result.strip().split('\n') if q.strip()]
-        return [q for q in queries if len(q) >= 4][:5]
+        queries = [q for q in queries if len(q) >= 4][:5]
+        return queries
 
     return {
         'name': 'metaso',
@@ -3225,8 +3227,12 @@ def _gather_information(requirement: str) -> dict:
     try:
         queries = provider['generate_queries'](requirement)
     except Exception as e:
-        logger.warning(f"{tag} generate_queries failed: {e}, using requirement as query")
+        logger.warning(f"{tag} generate_queries failed: {e}")
+        queries = []
+    # Fallback if no queries generated (empty result or all filtered out)
+    if not queries:
         queries = [requirement[:100]]
+        logger.info(f"{tag} Using requirement text as fallback query")
     logger.info(f"{tag} Generated {len(queries)} queries: {queries}")
 
     # Step 2: Search for each query
