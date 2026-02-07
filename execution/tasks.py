@@ -2356,127 +2356,142 @@ def agent_completion_handler(
     """Handle Agent completion and trigger next steps.
 
     Called when an Agent completes (no more tool calls).
-    Checks if there are dependent agents to trigger, or if all agents are done.
+    Uses select_for_update to prevent race conditions on task_graph_state,
+    and tracks running_nodes to avoid duplicate agent triggering.
 
     Args:
         execution_round_id: UUID of the ExecutionRound
         agent_id: Agent identifier
         node_id: Node ID in TaskGraph
     """
-    from execution.models import ExecutionRound
+    from django.db import transaction
+    from execution.models import ExecutionRound, ExecutionProgress
     from execution.hivecore_runner import (
         get_ready_nodes_from_state,
         get_node_agent_id,
         all_nodes_completed,
     )
 
-    logger.info(
-        f"[agent_completion_handler] Agent {agent_id} (node {node_id}) completed"
-    )
+    tag = "[agent_completion_handler]"
+    logger.info(f"{tag} Agent {agent_id} (node {node_id}) completed")
+
+    # 使用 select_for_update 锁定行，防止并发 handler 同时修改 task_graph_state
+    nodes_to_trigger = []
+    completed_count = 0
+    total_nodes = 0
+    all_done = False
 
     try:
-        execution_round = ExecutionRound.objects.select_related(
-            'project', 'tenant'
-        ).get(id=execution_round_id)
-    except ExecutionRound.DoesNotExist:
-        logger.error(f"ExecutionRound {execution_round_id} not found")
-        return {'status': 'error', 'error': 'ExecutionRound not found'}
+        with transaction.atomic():
+            try:
+                execution_round = ExecutionRound.objects.select_for_update().select_related(
+                    'project', 'tenant'
+                ).get(id=execution_round_id)
+            except ExecutionRound.DoesNotExist:
+                logger.error(f"ExecutionRound {execution_round_id} not found")
+                return {'status': 'error', 'error': 'ExecutionRound not found'}
 
-    # Get current task graph state
-    task_graph_state = execution_round.task_graph_state
-    if not task_graph_state:
-        logger.error(f"[agent_completion_handler] No task_graph_state for {execution_round_id}")
-        return {'status': 'error', 'error': 'No task_graph_state'}
+            task_graph_state = execution_round.task_graph_state
+            if not task_graph_state:
+                logger.error(f"{tag} No task_graph_state for {execution_round_id}")
+                return {'status': 'error', 'error': 'No task_graph_state'}
 
-    # Mark current node as completed
-    completed_nodes = task_graph_state.get('completed_nodes', [])
-    if node_id not in completed_nodes:
-        completed_nodes.append(node_id)
-        task_graph_state['completed_nodes'] = completed_nodes
-        execution_round.task_graph_state = task_graph_state
-        execution_round.save(update_fields=['task_graph_state', 'updated_at'])
+            # 防止在 acceptance 阶段重复触发
+            if execution_round.execution_phase in ('acceptance', 'finalizing', 'completed'):
+                logger.info(
+                    f"{tag} Already in {execution_round.execution_phase} phase, skipping"
+                )
+                return {
+                    'status': 'skipped',
+                    'reason': f'Already in {execution_round.execution_phase} phase',
+                }
 
-    logger.info(
-        f"[agent_completion_handler] Completed nodes: {len(completed_nodes)}/{len(task_graph_state['nodes'])}"
-    )
+            # Mark current node as completed, remove from running
+            completed_nodes = task_graph_state.get('completed_nodes', [])
+            running_nodes = task_graph_state.get('running_nodes', [])
 
-    # 动态计算进度百分比并更新 ExecutionProgress
-    total_nodes = len(task_graph_state.get('nodes', []))
-    completed_count = len(completed_nodes)
-    progress_percent = int((completed_count / total_nodes * 100)) if total_nodes > 0 else 0
+            if node_id not in completed_nodes:
+                completed_nodes.append(node_id)
+            if node_id in running_nodes:
+                running_nodes.remove(node_id)
 
-    try:
-        if hasattr(execution_round, 'progress') and execution_round.progress:
-            execution_round.progress.update_progress(
-                percent=progress_percent,
-                completed_tasks=completed_count,
-                total_tasks=total_nodes,
-            )
+            task_graph_state['completed_nodes'] = completed_nodes
+            task_graph_state['running_nodes'] = running_nodes
+
+            total_nodes = len(task_graph_state.get('nodes', []))
+            completed_count = len(completed_nodes)
+
             logger.info(
-                f"[agent_completion_handler] Updated progress: {progress_percent}% "
-                f"({completed_count}/{total_nodes})"
+                f"{tag} Completed: {completed_count}/{total_nodes}, "
+                f"running: {running_nodes}"
             )
-    except Exception as progress_err:
-        logger.warning(f"[agent_completion_handler] Failed to update progress: {progress_err}")
 
-    # 发布进度更新 SSE 事件
+            # Check if all agents are done
+            all_done = all_nodes_completed(task_graph_state)
+
+            if not all_done:
+                # Find newly ready nodes, excluding completed AND running
+                ready_nodes = get_ready_nodes_from_state(task_graph_state)
+                excluded = set(completed_nodes) | set(running_nodes)
+                new_ready_nodes = [n for n in ready_nodes if n not in excluded]
+
+                for next_node_id in new_ready_nodes:
+                    next_agent_id = get_node_agent_id(task_graph_state, next_node_id)
+                    if next_agent_id:
+                        nodes_to_trigger.append((next_node_id, next_agent_id))
+                        running_nodes.append(next_node_id)
+
+                task_graph_state['running_nodes'] = running_nodes
+
+            # Save all state changes atomically
+            execution_round.task_graph_state = task_graph_state
+            execution_round.save(update_fields=['task_graph_state', 'updated_at'])
+
+    except Exception as e:
+        logger.error(f"{tag} Transaction failed: {e}")
+        import traceback
+        logger.error(f"{tag} Traceback: {traceback.format_exc()}")
+        return {'status': 'error', 'error': str(e)}
+
+    # 更新进度（事务外，避免长时间持锁）
+    progress_percent = int((completed_count / total_nodes * 100)) if total_nodes > 0 else 0
     try:
-        tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
+        ExecutionProgress.objects.filter(
+            execution_round_id=execution_round_id
+        ).update(
+            progress_percent=progress_percent,
+            completed_tasks=completed_count,
+            total_tasks=total_nodes,
+        )
+        logger.info(f"{tag} Updated progress: {progress_percent}% ({completed_count}/{total_nodes})")
+    except Exception as progress_err:
+        logger.warning(f"{tag} Failed to update progress: {progress_err}")
+
+    # 发布进度 SSE 事件（事务外）
+    try:
         _publish_progress(
             execution_round,
-            phase='agents_running',
+            phase='executing',
             message=f'Agent {agent_id} completed ({completed_count}/{total_nodes})',
             progress_percent=progress_percent,
         )
-        logger.info(f"[agent_completion_handler] Published progress update: {progress_percent}%")
     except Exception as pub_err:
-        logger.warning(f"[agent_completion_handler] Failed to publish progress: {pub_err}")
+        logger.warning(f"{tag} Failed to publish progress: {pub_err}")
 
-    # 防止在 acceptance 阶段重复触发
-    if execution_round.execution_phase in ('acceptance', 'finalizing', 'completed'):
-        logger.info(
-            f"[agent_completion_handler] Already in {execution_round.execution_phase} phase, "
-            f"not triggering acceptance again"
-        )
-        return {
-            'status': 'skipped',
-            'reason': f'Already in {execution_round.execution_phase} phase',
-            'completed_count': len(completed_nodes),
-        }
-
-    # Check if all agents are done
-    if all_nodes_completed(task_graph_state):
-        logger.info("[agent_completion_handler] All agents completed, triggering acceptance")
+    # 触发后续任务（事务外，避免在锁内发送 Celery 消息）
+    if all_done:
+        logger.info(f"{tag} All agents completed, triggering acceptance")
         acceptance_task.delay(execution_round_id)
-        return {
-            'status': 'all_completed',
-            'completed_count': len(completed_nodes),
-        }
+        return {'status': 'all_completed', 'completed_count': completed_count}
 
-    # Find newly ready nodes (dependencies satisfied)
-    ready_nodes = get_ready_nodes_from_state(task_graph_state)
-    # Filter out already completed nodes
-    new_ready_nodes = [n for n in ready_nodes if n not in completed_nodes]
-
-    triggered_count = 0
-    for next_node_id in new_ready_nodes:
-        next_agent_id = get_node_agent_id(task_graph_state, next_node_id)
-        if next_agent_id:
-            logger.info(
-                f"[agent_completion_handler] Triggering next agent: "
-                f"node={next_node_id}, agent={next_agent_id}"
-            )
-            agent_reasoning_task.delay(
-                execution_round_id,
-                next_agent_id,
-                next_node_id,
-            )
-            triggered_count += 1
+    for next_node_id, next_agent_id in nodes_to_trigger:
+        logger.info(f"{tag} Triggering: node={next_node_id}, agent={next_agent_id}")
+        agent_reasoning_task.delay(execution_round_id, next_agent_id, next_node_id)
 
     return {
         'status': 'triggered_next',
-        'completed_count': len(completed_nodes),
-        'triggered_count': triggered_count,
+        'completed_count': completed_count,
+        'triggered_count': len(nodes_to_trigger),
     }
 
 
@@ -3080,6 +3095,12 @@ def round_orchestrator_task(
         ready_nodes = get_ready_nodes_from_state(task_graph_state)
         logger.info(f"[round_orchestrator_task] Ready nodes to trigger: {ready_nodes}")
 
+        # Initialize running_nodes tracking to prevent duplicate triggering
+        task_graph_state['running_nodes'] = list(ready_nodes)
+        task_graph_state['completed_nodes'] = []
+        execution_round.task_graph_state = task_graph_state
+        execution_round.save(update_fields=['task_graph_state', 'updated_at'])
+
         triggered_count = 0
         for node_id in ready_nodes:
             agent_id = get_node_agent_id(task_graph_state, node_id)
@@ -3450,7 +3471,12 @@ def information_gathering_task(self, execution_round_id: str):
             else:
                 logger.warning("[information_gathering_task] Failed to save research data to ECS, falling back to prompt injection")
 
-        # Trigger next phase
+        # Trigger next phase - update both DB phase and SSE event
+        try:
+            progress = execution_round.progress
+            progress.update_phase('executing', '', 'Information gathered, starting execution')
+        except Exception:
+            pass
         _publish_progress(execution_round, 'executing', 'Information gathered, starting execution', 10)
         round_orchestrator_task.delay(execution_round_id, round_number=1)
 
