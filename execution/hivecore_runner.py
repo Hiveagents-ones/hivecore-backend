@@ -2202,45 +2202,30 @@ def create_agent_for_task(
 """
 
     # 4.2 构建收集的信息部分
-    # P1 修复: 增强 gathered_info 的注入，增加数据量和强调程度
+    # 已收集的数据保存在 ECS 文件中，agents 通过读取文件获取数据
     gathered_info_section = ""
     if gathered_information and gathered_information.get('status') == 'completed':
         collected_items = gathered_information.get('collected_items', [])
         summary = gathered_information.get('summary', '')
-        recommendations = gathered_information.get('recommendations', [])
 
-        if collected_items or summary:
-            gathered_info_section = """
-## 【重要】已收集的真实数据（必须使用）
+        if collected_items:
+            gathered_info_section = f"""
+## 【重要】真实调研数据（必须使用）
 
-⚠️ **以下信息是通过网络搜索收集的真实数据，你必须基于这些数据进行开发，禁止编造或使用不完整的数据。**
+⚠️ **项目已通过网络搜索收集了 {len(collected_items)} 条真实数据，保存在 `/workspace/assets/research_data.md`。**
+
+在开始编码前，你**必须**先读取此文件获取真实数据：
+```
+cat /workspace/assets/research_data.md
+```
+
+- 禁止编造数据，必须使用文件中的真实信息
+- 如果文件不存在，请参考下方摘要
 """
             if summary:
                 gathered_info_section += f"""
-### 信息摘要
-{summary}
-"""
-            if collected_items:
-                gathered_info_section += """
-### 详细数据
-"""
-                for i, item in enumerate(collected_items[:10], 1):  # 增加到最多 10 条
-                    category = item.get('category', '未分类')
-                    title = item.get('title', '无标题')
-                    content = item.get('content', '')[:2000]  # 增加长度限制到 2000 字
-                    gathered_info_section += f"""
-**{i}. [{category}] {title}**
-{content}
-"""
-            if recommendations:
-                gathered_info_section += """
-### 开发建议
-"""
-                for rec in recommendations[:5]:  # 增加到 5 条建议
-                    gathered_info_section += f"- {rec}\n"
-
-            gathered_info_section += """
-**再次强调：上述数据是真实收集的，开发时必须使用这些数据，不要自行编造。**
+### 数据摘要（简要参考）
+{summary[:500]}
 """
 
     # 4.2.1 构建设计原型参考部分

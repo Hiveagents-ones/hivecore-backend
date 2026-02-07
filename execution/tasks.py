@@ -3303,6 +3303,88 @@ def _gather_information(requirement: str) -> dict:
     }
 
 
+def _save_gathered_info_to_ecs(execution_round, gathered_info: dict) -> bool:
+    """Write gathered information as a markdown file to ECS container.
+
+    Writes the collected data to /workspace/assets/research_data.md so
+    agents can read it as a file instead of receiving it in their prompt.
+
+    Args:
+        execution_round: ExecutionRound instance with ecs_context set.
+        gathered_info (`dict`):
+            The gathered information dict from _gather_information().
+
+    Returns:
+        `bool`:
+            True if saved successfully, False otherwise.
+    """
+    import base64
+    from asgiref.sync import async_to_sync
+
+    ecs_context = execution_round.ecs_context
+    if not ecs_context or not ecs_context.get('task_arn'):
+        logger.warning("[_save_gathered_info_to_ecs] No ECS context, skipping")
+        return False
+
+    try:
+        from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+
+        workspace = AWSRuntimeWorkspace(
+            execution_id=f"exec-{str(execution_round.id)[:8]}",
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else 'default',
+            project_id=str(execution_round.project_id),
+            cluster_name=ecs_context.get('cluster', 'hivecore-cluster'),
+            task_definition="hivecore-sandbox",
+            region=ecs_context.get('region', 'ap-northeast-1'),
+        )
+        attach_success = async_to_sync(workspace.attach)(ecs_context.get('task_arn'))
+        if not attach_success:
+            logger.error("[_save_gathered_info_to_ecs] Failed to attach to ECS container")
+            return False
+
+        # Build markdown content
+        lines = ["# 调研数据（网络搜索收集的真实信息）\n"]
+
+        summary = gathered_info.get('summary', '')
+        if summary:
+            lines.append(f"## 摘要\n{summary}\n")
+
+        collected_items = gathered_info.get('collected_items', [])
+        if collected_items:
+            lines.append(f"## 详细数据（共 {len(collected_items)} 条）\n")
+            for i, item in enumerate(collected_items, 1):
+                category = item.get('category', '未分类')
+                title = item.get('title', '无标题')
+                content = item.get('content', '')
+                lines.append(f"### {i}. [{category}] {title}\n{content}\n")
+
+        recommendations = gathered_info.get('recommendations', [])
+        if recommendations:
+            lines.append("## 开发建议\n")
+            for rec in recommendations:
+                lines.append(f"- {rec}")
+            lines.append("")
+
+        md_content = "\n".join(lines)
+
+        # Base64 encode to avoid shell escaping issues
+        encoded = base64.b64encode(md_content.encode('utf-8')).decode('ascii')
+
+        async_to_sync(workspace.exec)(
+            f'mkdir -p /workspace/assets && echo "{encoded}" | base64 -d > /workspace/assets/research_data.md'
+        )
+
+        logger.info(
+            f"[_save_gathered_info_to_ecs] Saved research_data.md "
+            f"({len(md_content)} bytes, {len(collected_items)} items)"
+        )
+        return True
+
+    except Exception as e:
+        logger.warning(f"[_save_gathered_info_to_ecs] Failed: {e}")
+        return False
+
+
 @shared_task(bind=True, max_retries=1, time_limit=120, soft_time_limit=110)
 def information_gathering_task(self, execution_round_id: str):
     """Information gathering phase (Phase 1 of 3).
@@ -3359,6 +3441,14 @@ def information_gathering_task(self, execution_round_id: str):
             f"[information_gathering_task] Completed via {gathered_info.get('provider', '?')}, "
             f"collected {items_count} items"
         )
+
+        # Write gathered data to ECS as a file (agents read file instead of prompt injection)
+        if items_count > 0:
+            ecs_saved = _save_gathered_info_to_ecs(execution_round, gathered_info)
+            if ecs_saved:
+                logger.info("[information_gathering_task] Research data saved to ECS: /workspace/assets/research_data.md")
+            else:
+                logger.warning("[information_gathering_task] Failed to save research data to ECS, falling back to prompt injection")
 
         # Trigger next phase
         _publish_progress(execution_round, 'executing', 'Information gathered, starting execution', 10)
