@@ -3466,15 +3466,19 @@ def _build_metaso_provider() -> dict:
 
     def generate_queries(requirement: str) -> list[str]:
         from agentscope.tool._metaso import metaso_chat
+        import re
+
         messages = [
             {
                 "role": "system",
                 "content": (
-                    "你是一个搜索查询生成器。根据用户的软件开发需求，生成3-5个搜索查询词。"
-                    "【最重要】优先搜索需求中涉及的核心数据本身（如完整名单、列表、数据集），"
-                    "而不是搜索平台介绍或技术方案。例如需求涉及'央企验证'，"
-                    "应搜索'央企完整名单 2024'而非'央企验证平台'。"
-                    "每行一个查询词，不要编号，不要加引用标记，不要额外解释。"
+                    "你是一个搜索查询生成器。你的任务是为软件项目搜索它需要的**原始数据**。\n\n"
+                    "请按两步思考：\n"
+                    "第一步：这个软件需要处理/展示什么数据？（如名单、价格、指标、规则等）\n"
+                    "第二步：针对每种数据，生成能直接搜到该数据的查询词。\n\n"
+                    "生成 5-7 个查询词。其中至少 4 个必须是搜索数据本身的。\n"
+                    "禁止生成搜索'如何实现'、'技术方案'、'功能介绍'类的查询词。\n"
+                    "只输出查询词，每行一个，不要编号，不要解释。"
                 ),
             },
             {
@@ -3485,14 +3489,13 @@ def _build_metaso_provider() -> dict:
         result = metaso_chat(messages, model="fast")
         logger.info(f"[generate_queries] metaso_chat raw result: {result[:300]!r}")
         # Clean up: remove citation markers like [[1]], strip whitespace
-        import re
         lines = result.strip().split('\n')
         queries = []
         for line in lines:
             q = re.sub(r'\s*\[\[\d+\]\]', '', line).strip()
             if len(q) >= 4:
                 queries.append(q)
-        return queries[:5]
+        return queries[:7]
 
     return {
         'name': 'metaso',

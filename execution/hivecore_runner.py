@@ -2174,7 +2174,11 @@ def create_agent_for_task(
         logger.warning(f"[create_agent_for_task] Toolkit has no get_json_schemas method")
 
     # 4. 构建 Agent 的 system prompt
-    requirement_text = node_data.get('requirement', '')
+    requirement_raw = node_data.get('requirement', '')
+    if isinstance(requirement_raw, dict):
+        requirement_text = requirement_raw.get('notes', '')
+    else:
+        requirement_text = str(requirement_raw) if requirement_raw else ''
 
     # ============ 三阶段架构: 整合专业背景和收集的信息 ============
 
