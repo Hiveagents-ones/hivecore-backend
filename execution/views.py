@@ -130,6 +130,22 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
 
         round_obj.cancel()
 
+        # Stop ECS container to avoid resource leak
+        ecs_context = round_obj.ecs_context
+        if ecs_context and ecs_context.get('task_arn'):
+            try:
+                from execution.preview_service import stop_ecs_container
+                from asgiref.sync import async_to_sync
+                async_to_sync(stop_ecs_container)(
+                    ecs_context['task_arn'],
+                    reason="Execution cancelled by user",
+                )
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(
+                    f"Failed to stop ECS container on cancel: {e}"
+                )
+
         return Response({
             'id': str(round_obj.id),
             'status': 'cancelled',

@@ -2254,12 +2254,48 @@ cat /workspace/assets/research_data.md
 如果你的任务与前端 UI 无关（如纯后端 API、数据库等），可以忽略此设计稿。
 """
 
-    # 4.3 组装完整的 system prompt
+    # 4.3 检测修复任务，构建修复上下文
+    fix_context_section = ""
+    node_metadata = node_data.get('metadata', {}) or {}
+    if node_metadata.get('is_fix_task'):
+        fix_feedback = node_metadata.get('fix_feedback', {})
+        fix_score = fix_feedback.get('score', 0)
+        fix_round = fix_feedback.get('round', 1)
+        fix_summary = fix_feedback.get('summary', '未知')
+        fix_checks = fix_feedback.get('failed_checks', [])
+
+        fix_items_text = ""
+        for check in fix_checks:
+            check_name = check.get('name', '未知检查')
+            check_output = check.get('output', '无详情')
+            fix_items_text += f"- **{check_name}**: {check_output}\n"
+
+        fix_context_section = f"""
+## 【重要】这是修复任务（第 {fix_round + 1} 轮）
+
+上一轮验收未通过（得分: {fix_score:.0%}）。
+验收摘要: {fix_summary}
+
+### 需要修复的问题
+{fix_items_text}
+### 修复要求
+1. **不要从零开始** — 你的工作目录已包含上轮所有代码（基于最新 delivery 的 worktree）
+2. **先用 ls/cat 检查现有代码结构和内容**，了解上一轮的成果
+3. **只修改需要修复的部分**，不要重写已经正确的代码
+4. 针对上述每个失败项，逐一修复并验证
+"""
+        logger.info(
+            f"[create_agent_for_task] Injecting fix context for agent {agent_id}: "
+            f"score={fix_score}, failed_checks={len(fix_checks)}"
+        )
+
+    # 4.4 组装完整的 system prompt
     # P1 修复: 将 gathered_info 放在任务之前，确保 agent 先看到数据再看任务
     system_prompt = f"""你是一个软件开发 Agent。你必须立即使用工具完成任务，不要询问确认。
 {agent_context_section}
 {gathered_info_section}
 {design_context_section}
+{fix_context_section}
 ## 任务（立即执行）
 {requirement_text}
 

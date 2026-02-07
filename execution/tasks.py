@@ -9,6 +9,33 @@ from backend.celery import app
 logger = logging.getLogger(__name__)
 
 
+def _is_cancelled(execution_round_id: str, task_name: str) -> bool:
+    """Check if an ExecutionRound has been cancelled.
+
+    Used at the entry of each Celery task to short-circuit execution
+    when the user has cancelled the round.
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound
+        task_name: Name of the calling task (for logging)
+
+    Returns:
+        True if execution is cancelled and the task should abort
+    """
+    from execution.models import ExecutionRound
+
+    try:
+        status = ExecutionRound.objects.filter(
+            id=execution_round_id,
+        ).values_list('status', flat=True).first()
+        if status == 'cancelled':
+            logger.info(f"[{task_name}] Execution {execution_round_id} is cancelled, aborting")
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _publish_progress(execution_round, phase: str, message: str, progress_percent: int = 0):
     """Helper to publish progress events via Redis.
 
@@ -647,18 +674,42 @@ def _serialize_tool_result(result):
         return {'error': 'Unable to serialize tool result'}
 
 
-def _build_acceptance_prompt(execution_round) -> str:
+def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = None) -> str:
     """构建验收 prompt，让 Claude Code 在容器中执行全面验收。
 
     Args:
         execution_round: ExecutionRound 实例
+        previous_feedback: 上轮验收反馈（可选，用于第 2+ 轮重点检查修复效果）
 
     Returns:
         验收 prompt 字符串
     """
     requirement = execution_round.requirement_text or "项目需求未指定"
 
+    # 构建上轮反馈提示（如果有）
+    previous_feedback_section = ""
+    if previous_feedback:
+        prev_score = previous_feedback.get('score', 0)
+        prev_summary = previous_feedback.get('summary', '无')
+        prev_checks = previous_feedback.get('failed_checks', [])
+        prev_items = ""
+        for check in prev_checks:
+            name = check.get('name', '未知')
+            output = check.get('output', '无详情')
+            prev_items += f"- **{name}**: {output}\n"
+
+        previous_feedback_section = f"""
+## ⚠️ 上轮验收反馈（请重点复查）
+
+这是第 {previous_feedback.get('round', 1) + 1} 轮验收。上轮得分: {prev_score:.0%}
+上轮摘要: {prev_summary}
+上轮失败项:
+{prev_items}
+**请重点检查上述失败项是否已被修复，同时确保修复没有引入新问题。**
+"""
+
     return f"""你是一个严格的项目验收专家。请对当前工作区的项目进行全面验收测试。
+{previous_feedback_section}
 
 ## 用户需求
 {requirement}
@@ -781,14 +832,28 @@ def _parse_acceptance_result(result_data: dict) -> dict:
 
     # 回退：从文本推断
     text_lower = text.lower()
-    passed = any(x in text_lower for x in [
+
+    # 排除条件句中的"通过"关键词（如"如果验收通过"、"建议通过"、"需要通过"）
+    conditional_prefixes = ('如果', '建议', '需要', '若', '假如', '应该')
+
+    def _is_genuine_pass(keyword: str, source: str) -> bool:
+        """检查关键词是否在非条件句上下文中出现。"""
+        idx = source.find(keyword)
+        if idx < 0:
+            return False
+        # 检查关键词前 20 个字符内是否有条件词
+        prefix_region = source[max(0, idx - 20):idx]
+        return not any(cp in prefix_region for cp in conditional_prefixes)
+
+    pass_keywords = [
         '"passed": true',
         '"passed":true',
         '验收通过',
         '全部通过',
         '验收结论: 通过',
         '验收结论：通过',
-    ])
+    ]
+    passed = any(_is_genuine_pass(kw, text_lower) for kw in pass_keywords)
 
     # 尝试从文本中提取分数
     score = 1.0 if passed else 0.0
@@ -798,6 +863,10 @@ def _parse_acceptance_result(result_data: dict) -> dict:
             score = float(score_match.group(1))
         except ValueError:
             pass
+
+    # score < 0.6 时强制 passed=False
+    if score < 0.6:
+        passed = False
 
     return {
         'passed': passed,
@@ -1465,6 +1534,10 @@ def execute_tool_task_async(
     from django.conf import settings
     from execution.models import ExecutionRound, ExecutionCheckpoint
 
+    # Early exit if cancelled
+    if _is_cancelled(execution_round_id, 'execute_tool_task_async'):
+        return {'status': 'cancelled'}
+
     logger.info(
         f"[execute_tool_task_async] Starting async tool submission for "
         f"checkpoint {checkpoint_id}, tool {tool_call.get('name')}"
@@ -1662,6 +1735,10 @@ def execute_tool_task(
     import asyncio
     from asgiref.sync import async_to_sync
     from execution.models import ExecutionRound, ExecutionCheckpoint
+
+    # Early exit if cancelled
+    if _is_cancelled(execution_round_id, 'execute_tool_task'):
+        return {'status': 'cancelled'}
 
     logger.info(
         f"[execute_tool_task] Starting tool {tool_call.get('name')} "
@@ -1880,6 +1957,10 @@ def agent_reasoning_task(
     from asgiref.sync import async_to_sync
     from execution.models import ExecutionRound, ExecutionCheckpoint
     from execution.stepped_executor import SteppedReActExecutor, StepStatus
+
+    # Early exit if cancelled
+    if _is_cancelled(execution_round_id, 'agent_reasoning_task'):
+        return {'status': 'cancelled'}
 
     logger.info(
         f"[agent_reasoning_task] Agent {agent_id} "
@@ -2373,6 +2454,11 @@ def agent_completion_handler(
     )
 
     tag = "[agent_completion_handler]"
+
+    # Early exit if cancelled
+    if _is_cancelled(execution_round_id, 'agent_completion_handler'):
+        return {'status': 'cancelled'}
+
     logger.info(f"{tag} Agent {agent_id} (node {node_id}) completed")
 
     # 使用 select_for_update 锁定行，防止并发 handler 同时修改 task_graph_state
@@ -2519,6 +2605,10 @@ def acceptance_task(
     import uuid
     from execution.models import ExecutionRound, ExecutionCheckpoint
 
+    # Early exit if cancelled
+    if _is_cancelled(execution_round_id, 'acceptance_task'):
+        return {'status': 'cancelled'}
+
     logger.info(f"[acceptance_task] Starting acceptance for {execution_round_id}")
 
     try:
@@ -2571,8 +2661,12 @@ def acceptance_task(
         }
 
     try:
-        # Build acceptance prompt
-        acceptance_prompt = _build_acceptance_prompt(execution_round)
+        # Build acceptance prompt (with previous feedback for round 2+)
+        previous_feedback = None
+        tgs = execution_round.task_graph_state or {}
+        if tgs.get('current_round', 1) > 1:
+            previous_feedback = tgs.get('last_acceptance_feedback')
+        acceptance_prompt = _build_acceptance_prompt(execution_round, previous_feedback=previous_feedback)
 
         # Create tool call for claude_code_edit
         tool_call_id = f"acceptance_{uuid.uuid4().hex[:8]}"
@@ -2655,6 +2749,10 @@ def acceptance_completion_task(
     """
     from execution.models import ExecutionRound, ExecutionCheckpoint
 
+    # Early exit if cancelled
+    if _is_cancelled(execution_round_id, 'acceptance_completion_task'):
+        return {'status': 'cancelled'}
+
     logger.info(
         f"[acceptance_completion_task] Processing acceptance result "
         f"for checkpoint {checkpoint_id}"
@@ -2702,7 +2800,31 @@ def acceptance_completion_task(
 
         # Update acceptance_map
         execution_round.acceptance_map = acceptance_result
-        execution_round.save(update_fields=['acceptance_map', 'updated_at'])
+
+        # Store acceptance feedback for next round's fix tasks
+        save_fields = ['acceptance_map', 'updated_at']
+        if not acceptance_result['passed']:
+            tgs = execution_round.task_graph_state or {}
+            tgs['last_acceptance_feedback'] = {
+                'round': (
+                    tgs.get('current_round', 1)
+                ),
+                'score': acceptance_result['score'],
+                'summary': acceptance_result['summary'],
+                'failed_checks': [
+                    c for c in acceptance_result.get('checks', [])
+                    if not c.get('passed', True)
+                ],
+            }
+            execution_round.task_graph_state = tgs
+            save_fields.append('task_graph_state')
+            logger.info(
+                f"[acceptance_completion_task] Stored acceptance feedback: "
+                f"score={acceptance_result['score']}, "
+                f"failed_checks={len(tgs['last_acceptance_feedback']['failed_checks'])}"
+            )
+
+        execution_round.save(update_fields=save_fields)
 
         # Get execution options
         options = execution_round.options or {}
@@ -2934,6 +3056,125 @@ def finalize_execution_task(
         return {'status': 'error', 'error': error_msg}
 
 
+def _cleanup_old_worktrees(execution_round):
+    """清理上一轮的 agent worktrees，使新一轮从最新 delivery 创建。
+
+    每个 Agent 在 /workspace/working/{agent_id} 的 git worktree 中工作。
+    清理后，新一轮的 create_agent_worktree 会从最新 delivery（main 分支）重新创建。
+
+    Args:
+        execution_round: ExecutionRound 实例
+    """
+    from asgiref.sync import async_to_sync
+    from agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+
+    ecs_context = execution_round.ecs_context
+    if not ecs_context or not ecs_context.get('task_arn'):
+        logger.warning("[_cleanup_old_worktrees] No ECS context, skipping worktree cleanup")
+        return
+
+    try:
+        workspace = AWSRuntimeWorkspace(
+            execution_id=str(execution_round.id),
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else '',
+            project_id=str(execution_round.project_id) if execution_round.project_id else None,
+            cluster_name=ecs_context.get('cluster', 'hivecore-cluster'),
+            region=ecs_context.get('region', 'ap-northeast-1'),
+        )
+        async_to_sync(workspace.attach)(ecs_context.get('task_arn'))
+
+        # 删除所有 agent 工作目录
+        result = async_to_sync(workspace.exec)("rm -rf /workspace/working/*")
+        logger.info(f"[_cleanup_old_worktrees] Removed working dirs: {result}")
+
+        # 清理 git worktree 引用
+        result = async_to_sync(workspace.exec)("cd /workspace/delivery && git worktree prune")
+        logger.info(f"[_cleanup_old_worktrees] Pruned worktrees: {result}")
+    except Exception as e:
+        logger.warning(f"[_cleanup_old_worktrees] Failed (non-fatal): {e}")
+
+
+def _build_fix_task_graph(execution_round, previous_state: dict, feedback: dict) -> dict | None:
+    """基于上轮验收反馈构建修复任务图。
+
+    从上轮 task_graph_state 提取 agent 列表，为失败检查点创建修复节点。
+    如果无法构建（无具体失败点），返回 None 以回退到全量重建。
+
+    Args:
+        execution_round: ExecutionRound 实例
+        previous_state: 上轮 task_graph_state
+        feedback: last_acceptance_feedback 字典
+
+    Returns:
+        修复任务图状态字典，或 None（回退到全量重建）
+    """
+    failed_checks = feedback.get('failed_checks', [])
+    if not failed_checks:
+        logger.info("[_build_fix_task_graph] No specific failed checks, falling back to full rebuild")
+        return None
+
+    # 从上轮状态提取 agent 信息
+    prev_nodes = previous_state.get('nodes', [])
+    if not prev_nodes:
+        logger.info("[_build_fix_task_graph] No previous nodes, falling back to full rebuild")
+        return None
+
+    # 使用上轮的第一个 agent 作为修复 agent（通常是主开发 agent）
+    # 多 agent 场景下，可以根据失败检查点匹配对应 agent
+    primary_agent = None
+    for node in prev_nodes:
+        if node.get('agent_id'):
+            primary_agent = {
+                'agent_id': node['agent_id'],
+                'agent_name': node.get('agent_name', node['agent_id']),
+            }
+            break
+
+    if not primary_agent:
+        logger.info("[_build_fix_task_graph] No agent found in previous state, falling back")
+        return None
+
+    # 构建修复需求描述
+    fix_items = []
+    for check in failed_checks:
+        name = check.get('name', '未知检查')
+        output = check.get('output', '无详情')
+        fix_items.append(f"- {name}: {output}")
+
+    fix_requirement = (
+        f"修复上一轮验收失败的问题（得分: {feedback.get('score', 0)}）:\n"
+        f"验收摘要: {feedback.get('summary', '无')}\n"
+        f"失败项:\n" + "\n".join(fix_items)
+    )
+
+    fix_node_id = f"fix_round_{previous_state.get('current_round', 1) + 1}"
+    fix_node = {
+        'node_id': fix_node_id,
+        'agent_id': primary_agent['agent_id'],
+        'agent_name': primary_agent['agent_name'],
+        'requirement': fix_requirement,
+        'dependencies': [],
+        'status': 'pending',
+        'metadata': {
+            'is_fix_task': True,
+            'fix_feedback': feedback,
+        },
+    }
+
+    fix_state = {
+        'nodes': [fix_node],
+        'topological_order': [fix_node_id],
+        'is_fix_round': True,
+        'last_acceptance_feedback': feedback,
+    }
+
+    logger.info(
+        f"[_build_fix_task_graph] Built fix task graph: "
+        f"agent={primary_agent['agent_id']}, failed_checks={len(failed_checks)}"
+    )
+    return fix_state
+
+
 @shared_task(bind=True, max_retries=0, time_limit=300, soft_time_limit=290)
 def round_orchestrator_task(
     self,
@@ -2965,6 +3206,10 @@ def round_orchestrator_task(
         get_node_agent_id,
     )
 
+    # Early exit if cancelled
+    if _is_cancelled(execution_round_id, 'round_orchestrator_task'):
+        return {'status': 'cancelled'}
+
     logger.info(
         f"[round_orchestrator_task] Starting round {round_number} "
         f"for execution {execution_round_id}"
@@ -2981,7 +3226,12 @@ def round_orchestrator_task(
     # Update phase
     execution_round.execution_phase = 'planning'
     execution_round.current_inner_round = round_number
-    execution_round.save(update_fields=['execution_phase', 'current_inner_round', 'updated_at'])
+    update_fields = ['execution_phase', 'current_inner_round', 'updated_at']
+    if round_number > 1:
+        execution_round.acceptance_map = None
+        update_fields.append('acceptance_map')
+        logger.info(f"[round_orchestrator_task] Cleared acceptance_map for round {round_number}")
+    execution_round.save(update_fields=update_fields)
 
     try:
         # Get execution options
@@ -3019,13 +3269,35 @@ def round_orchestrator_task(
         )
 
         # 3. Build TaskGraph
-        logger.info("[round_orchestrator_task] Building TaskGraph...")
-        task_graph_state = build_task_graph_from_requirement(
-            orchestrator=components['orchestrator'],
-            task_graph_builder=components['task_graph_builder'],
-            project=execution_round.project,
-            requirement=execution_round.requirement_text,
-        )
+        if round_number > 1:
+            # Fix round: clean up old worktrees and build targeted fix graph
+            logger.info(f"[round_orchestrator_task] Round {round_number}: cleaning worktrees and building fix graph")
+            _cleanup_old_worktrees(execution_round)
+
+            prev_tgs = execution_round.task_graph_state or {}
+            feedback = prev_tgs.get('last_acceptance_feedback', {})
+            fix_graph = _build_fix_task_graph(execution_round, prev_tgs, feedback)
+
+            if fix_graph:
+                task_graph_state = fix_graph
+                logger.info("[round_orchestrator_task] Using fix task graph")
+            else:
+                # Fallback: full rebuild
+                logger.info("[round_orchestrator_task] Falling back to full TaskGraph rebuild")
+                task_graph_state = build_task_graph_from_requirement(
+                    orchestrator=components['orchestrator'],
+                    task_graph_builder=components['task_graph_builder'],
+                    project=execution_round.project,
+                    requirement=execution_round.requirement_text,
+                )
+        else:
+            logger.info("[round_orchestrator_task] Building TaskGraph...")
+            task_graph_state = build_task_graph_from_requirement(
+                orchestrator=components['orchestrator'],
+                task_graph_builder=components['task_graph_builder'],
+                project=execution_round.project,
+                requirement=execution_round.requirement_text,
+            )
 
         # Add round number to state
         task_graph_state['current_round'] = round_number
