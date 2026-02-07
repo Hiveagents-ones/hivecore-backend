@@ -3177,9 +3177,11 @@ def _build_metaso_provider() -> dict:
             {
                 "role": "system",
                 "content": (
-                    "你是一个搜索查询生成器。根据用户的软件开发需求，生成3-5个精确的中文搜索查询词，"
-                    "用于收集开发所需的真实数据。重点关注：核心业务数据（名单、列表、规则等）、"
-                    "相关API文档、技术实现参考。每行一个查询词，不要编号，不要额外解释。"
+                    "你是一个搜索查询生成器。根据用户的软件开发需求，生成3-5个搜索查询词。"
+                    "【最重要】优先搜索需求中涉及的核心数据本身（如完整名单、列表、数据集），"
+                    "而不是搜索平台介绍或技术方案。例如需求涉及'央企验证'，"
+                    "应搜索'央企完整名单 2024'而非'央企验证平台'。"
+                    "每行一个查询词，不要编号，不要加引用标记，不要额外解释。"
                 ),
             },
             {
@@ -3189,9 +3191,15 @@ def _build_metaso_provider() -> dict:
         ]
         result = metaso_chat(messages, model="fast")
         logger.info(f"[generate_queries] metaso_chat raw result: {result[:300]!r}")
-        queries = [q.strip() for q in result.strip().split('\n') if q.strip()]
-        queries = [q for q in queries if len(q) >= 4][:5]
-        return queries
+        # Clean up: remove citation markers like [[1]], strip whitespace
+        import re
+        lines = result.strip().split('\n')
+        queries = []
+        for line in lines:
+            q = re.sub(r'\s*\[\[\d+\]\]', '', line).strip()
+            if len(q) >= 4:
+                queries.append(q)
+        return queries[:5]
 
     return {
         'name': 'metaso',
