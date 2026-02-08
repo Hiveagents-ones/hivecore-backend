@@ -2076,7 +2076,7 @@ def agent_reasoning_task(
 
         # Get execution options for max_iterations
         options = execution_round.options or {}
-        max_iterations = options.get('max_iterations', 20)
+        max_iterations = options.get('max_iterations', 5)
 
         # ============ 三阶段架构: 获取收集的信息和 Agent 专业背景 ============
         # 1. 获取信息收集阶段的结果
