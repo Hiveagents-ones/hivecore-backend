@@ -3513,22 +3513,43 @@ def _build_metaso_provider() -> dict:
         from agentscope.tool._metaso import metaso_chat
         import re
 
+        # 预处理：去除需求中的技术/项目管理后缀，聚焦业务关键词
+        # 例如 "央企验证系统-MCP完整测试" → "央企验证系统"
+        tech_suffixes = re.compile(
+            r'[-—]\s*(?:MCP|API|SDK|CI|CD|MVP|POC|Demo|测试|完整测试|'
+            r'集成测试|单元测试|压力测试|性能测试|回归测试|验收测试)\s*$',
+            re.IGNORECASE,
+        )
+        cleaned_req = tech_suffixes.sub('', requirement).strip()
+        if not cleaned_req:
+            cleaned_req = requirement
+        logger.info(
+            f"[generate_queries] Cleaned requirement: "
+            f"{cleaned_req[:100]!r} (original: {requirement[:100]!r})"
+        )
+
         messages = [
             {
                 "role": "system",
                 "content": (
-                    "你是一个搜索查询生成器。你的任务是为软件项目搜索它需要的**原始数据**。\n\n"
+                    "你是一个搜索查询生成器。你的任务是为软件项目搜索它需要的**业务领域原始数据**。\n\n"
                     "请按两步思考：\n"
-                    "第一步：这个软件需要处理/展示什么数据？（如名单、价格、指标、规则等）\n"
-                    "第二步：针对每种数据，生成能直接搜到该数据的查询词。\n\n"
-                    "生成 5-7 个查询词。其中至少 4 个必须是搜索数据本身的。\n"
-                    "禁止生成搜索'如何实现'、'技术方案'、'功能介绍'类的查询词。\n"
+                    "第一步：这个软件的**业务领域**是什么？它需要处理/展示什么**真实世界的数据**？"
+                    "（如企业名单、政府数据、商品价格、统计指标、法规条文等）\n"
+                    "第二步：针对每种业务数据，生成能直接搜到该数据的查询词。\n\n"
+                    "生成 5-7 个查询词。\n\n"
+                    "【重要规则】\n"
+                    "- 所有查询词必须搜索**业务领域的真实数据**，不是技术实现\n"
+                    "- ❌ 禁止：MCP、API、SDK、框架、测试、部署、技术方案等技术词汇\n"
+                    "- ❌ 禁止：'如何实现'、'技术架构'、'开发教程'类查询\n"
+                    "- ✅ 正确：'国务院国资委央企名单 2024'、'中央企业完整列表'、"
+                    "'统一社会信用代码查询'等业务数据查询\n\n"
                     "只输出查询词，每行一个，不要编号，不要解释。"
                 ),
             },
             {
                 "role": "user",
-                "content": f"需求：{requirement[:1000]}\n\n请生成搜索查询词：",
+                "content": f"需求：{cleaned_req[:1000]}\n\n请生成搜索查询词：",
             },
         ]
         result = metaso_chat(messages, model="fast")
@@ -3536,9 +3557,12 @@ def _build_metaso_provider() -> dict:
         # Clean up: remove citation markers like [[1]], strip whitespace
         lines = result.strip().split('\n')
         queries = []
+        tech_filter = re.compile(
+            r'^(?:MCP|API|SDK|如何|怎么|怎样)', re.IGNORECASE
+        )
         for line in lines:
             q = re.sub(r'\s*\[\[\d+\]\]', '', line).strip()
-            if len(q) >= 4:
+            if len(q) >= 4 and not tech_filter.match(q):
                 queries.append(q)
         return queries[:7]
 
