@@ -3510,130 +3510,57 @@ def _build_metaso_provider() -> dict:
         return metaso_read(url)
 
     def generate_queries(requirement: str) -> list[str]:
-        from agentscope.tool._metaso import metaso_chat
         import re
+        import asyncio
 
-        # 预处理：去除需求中的技术/项目管理后缀，聚焦业务关键词
-        # 例如 "XX系统-MCP完整测试" → "XX系统"
+        # 预处理：去除技术后缀
         tech_suffixes = re.compile(
             r'[-—]\s*(?:MCP|API|SDK|CI|CD|MVP|POC|Demo)[\w\-]*\s*$'
             r'|[-—]\s*(?:完整|集成|单元|压力|性能|回归|验收)?测试\s*$',
             re.IGNORECASE,
         )
-        cleaned_req = tech_suffixes.sub('', requirement).strip()
-        if not cleaned_req:
-            cleaned_req = requirement
+        cleaned_req = tech_suffixes.sub('', requirement).strip() or requirement
         logger.info(
             f"[generate_queries] Cleaned requirement: "
             f"{cleaned_req[:100]!r} (original: {requirement[:100]!r})"
         )
 
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "你是一个搜索查询生成器。\n\n"
-                    "用户会给你一个软件项目的需求描述。"
-                    "请你判断：这个软件需要什么**核心数据**？"
-                    "然后生成能直接搜到该数据的查询词。\n\n"
-                    "【核心原则】\n"
-                    "只关注这个软件要展示/管理/处理的核心数据本身。\n"
-                    "去掉需求中的功能动词（验证/查询/管理/展示/分析），聚焦数据主体。\n\n"
-                    "【思考步骤】\n"
-                    "1. 这个软件的核心数据是什么？（去掉 系统/平台/查询/验证 等功能词）\n"
-                    "2. 这些数据的权威来源是谁？\n"
-                    "3. 生成能搜到该权威来源数据的查询词\n\n"
-                    "【示例】\n"
-                    "需求 [央企验证系统] -> 需要央企的真实数据\n"
-                    "-> 国务院国资委 中央企业名录\n"
-                    "-> 央企 统一社会信用代码\n\n"
-                    "需求 [天气预报系统] -> 需要天气的真实数据\n"
-                    "-> 中国气象局 天气预报数据\n"
-                    "-> 全国主要城市天气实时数据\n\n"
-                    "需求 [股票分析工具] -> 需要股票的真实数据\n"
-                    "-> 上交所 深交所 股票列表\n"
-                    "-> A股 实时行情数据 接口\n\n"
-                    "【禁止】\n"
-                    "- ❌ 技术实现词汇：MCP、API、SDK、框架、如何实现\n"
-                    "- ❌ 发散联想：只搜核心数据，不要搜周边相关事物\n\n"
-                    "生成 3-5 个查询词。只输出查询词，每行一个，不要编号，不要解释。"
+        # 直接用 MiniMax 生成搜索词
+        try:
+            from execution.hivecore_runner import initialize_llm_for_task
+            from agentscope.message import Msg
+            llm = initialize_llm_for_task()
+            msg = Msg(
+                name="user", role="user",
+                content=(
+                    f"我要开发一个软件：{cleaned_req}\n\n"
+                    f"请问这个软件需要哪些真实数据？"
+                    f"请生成 3-5 个搜索引擎查询词，用于搜索这些数据的权威来源。\n"
+                    f"只输出查询词，每行一个，不要编号，不要解释。"
                 ),
-            },
-            {
-                "role": "user",
-                "content": f"需求：{cleaned_req[:1000]}\n\n请生成搜索查询词：",
-            },
-        ]
-        result = metaso_chat(messages, model="fast")
-        logger.info(f"[generate_queries] metaso_chat raw result: {result[:300]!r}")
-        # Clean up: remove citation markers like [[1]], strip whitespace
-        lines = result.strip().split('\n')
+            )
+            response = asyncio.get_event_loop().run_until_complete(
+                llm([msg])
+            )
+            raw = response.content.strip()
+            logger.info(f"[generate_queries] MiniMax raw result: {raw[:300]!r}")
+        except Exception as e:
+            logger.warning(f"[generate_queries] MiniMax failed: {e}, falling back to metaso_chat")
+            # 降级到 metaso_chat
+            from agentscope.tool._metaso import metaso_chat
+            raw = metaso_chat([
+                {"role": "user", "content": f"软件需求：{cleaned_req}，需要哪些真实数据？生成3-5个搜索查询词，每行一个。"},
+            ], model="fast")
+            logger.info(f"[generate_queries] metaso_chat fallback result: {raw[:300]!r}")
+
+        # 解析查询词
         queries = []
-        tech_filter = re.compile(
-            r'^(?:MCP|API|SDK|如何|怎么|怎样)', re.IGNORECASE
-        )
-        for line in lines:
+        tech_filter = re.compile(r'^(?:MCP|API|SDK|如何|怎么|怎样)', re.IGNORECASE)
+        for line in raw.strip().split('\n'):
             q = re.sub(r'\s*\[\[\d+\]\]', '', line).strip()
+            q = re.sub(r'^\d+[.、)\]]\s*', '', q).strip()  # 去编号
             if len(q) >= 4 and not tech_filter.match(q):
                 queries.append(q)
-
-        # 保底：确定性提取核心名词 + LLM 提取数据类型，拼接为精准查询
-        # 去掉"系统/平台/查询/验证/管理/展示"等后缀功能词
-        core_noun = re.sub(
-            r'(验证|查询|管理|监测|展示|检索|统计|分析|'
-            r'平台|系统|工具|服务|中心|网站|应用)+\s*$',
-            '', cleaned_req,
-        ).strip()
-        if core_noun and len(core_noun) >= 2:
-            # 用 MiniMax（Agent 主模型）提取数据类型关键词
-            data_type = ""
-            try:
-                from execution.hivecore_runner import initialize_llm_for_task
-                llm = initialize_llm_for_task()
-                from agentscope.message import Msg
-                dt_msg = Msg(
-                    name="user",
-                    role="user",
-                    content=(
-                        f"[{core_noun}] 这类数据的集合通常叫什么？"
-                        f"从以下选项中选一个最合适的："
-                        f"名录、名单、列表、目录、行情、预报、数据、指标。"
-                        f"只回答一个词，不要解释。"
-                    ),
-                )
-                import asyncio
-                dt_response = asyncio.get_event_loop().run_until_complete(
-                    llm([dt_msg])
-                )
-                raw_dt = dt_response.content.strip()
-                # 取第一行、去掉标点
-                data_type = re.sub(
-                    r'[。.，,、\s].*$', '', raw_dt.split('\n')[0]
-                ).strip()
-                # 必须是预设选项之一
-                valid_types = {'名录', '名单', '列表', '目录', '行情', '预报', '数据', '指标'}
-                if data_type not in valid_types:
-                    data_type = ""
-                logger.info(
-                    f"[generate_queries] MiniMax data type for "
-                    f"{core_noun!r}: {data_type!r} (raw: {raw_dt[:50]!r})"
-                )
-            except Exception as e:
-                logger.warning(
-                    f"[generate_queries] Data type extraction failed: {e}"
-                )
-
-            # 拼接：核心名词 + 数据类型 作为首条精准查询
-            if data_type:
-                primary_query = f"{core_noun} {data_type} 完整列表"
-            else:
-                primary_query = core_noun
-            if primary_query not in queries:
-                queries.insert(0, primary_query)
-                logger.info(
-                    f"[generate_queries] Prepended primary query: "
-                    f"{primary_query!r}"
-                )
 
         return queries[:5]
 
