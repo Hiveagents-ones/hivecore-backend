@@ -164,29 +164,17 @@ class PreviewDecisionService:
             if not await workspace.attach(ecs_context["task_arn"]):
                 return ""
 
-            # Read key files
-            key_files = [
-                "package.json",
-                "requirements.txt",
-                "pyproject.toml",
-                "Dockerfile",
-                "docker-compose.yml",
-                "index.html",
-            ]
-
+            # Read directory structure overview for LLM decision
             contents = []
-            for file in key_files:
-                try:
-                    result = workspace.execute_command(
-                        f"cat /workspace/delivery/{file} 2>/dev/null || cat /workspace/{file} 2>/dev/null",
-                        timeout=5,
-                    )
-                    if result.get("success") and result.get("output"):
-                        output = result["output"].strip()
-                        if output and len(output) < 5000:  # Limit file size
-                            contents.append(f"=== {file} ===\n{output}")
-                except Exception as e:
-                    logger.debug(f"[PreviewDecision] Could not read {file}: {e}")
+            try:
+                result = workspace.execute_command(
+                    "ls -la /workspace/delivery/ 2>/dev/null",
+                    timeout=5,
+                )
+                if result.get("success") and result.get("output"):
+                    contents.append(f"=== /workspace/delivery/ ===\n{result['output'].strip()}")
+            except Exception as e:
+                logger.debug(f"[PreviewDecision] Could not list delivery: {e}")
 
             return "\n\n".join(contents)
 
@@ -414,68 +402,35 @@ class PreviewStartupService:
         """
         ports_str = ", ".join(str(p) for p in AVAILABLE_SERVICE_PORTS)
 
-        prompt = f"""你需要启动预览服务。请按以下步骤操作：
+        prompt = f"""你需要在 /workspace/delivery 中启动预览服务。
 
-## 环境信息
-- 工作目录: /workspace/delivery
-- 可用服务端口: {ports_str}（8080 被健康检查占用，不要使用）
-- 服务必须绑定到 0.0.0.0（允许外部访问）
-
-## 步骤
-
-### 1. 进入工作目录
-```bash
-cd /workspace/delivery
-```
-
-### 2. 安装依赖
-"""
-        if config.install_command:
-            prompt += f"""执行: `{config.install_command}`
-"""
-        else:
-            prompt += "（无需安装依赖）\n"
-
-        prompt += "\n### 3. 构建项目\n"
-        if config.build_command:
-            prompt += f"""执行: `{config.build_command}`
-"""
-        else:
-            prompt += "（无需构建）\n"
-
-        prompt += f"""
-### 4. 启动应用服务
-执行: `{config.start_command}`
+## 约束
+- 可用端口: {ports_str}（8080 被健康检查占用，禁止使用）
+- 服务必须绑定到 0.0.0.0（允许外部访问），不能绑定 localhost
 - 使用后台方式启动（nohup 或 &）
-- 确保绑定到 0.0.0.0
-- 使用端口 {config.port}（如果被占用，依次尝试 {ports_str}）
 
-### 5. 验证服务
-使用 curl 验证服务可访问。
+## 操作
+1. 先探查 /workspace/delivery 的目录结构（ls、find），判断项目类型和布局
+2. 进入正确的目录，安装依赖、构建（如需要）、启动服务
+3. 用 curl 验证服务可访问
 
-## 输出要求
-完成后，**立即**输出以下 JSON 格式的结果（用 ```json 包裹），然后**停止执行**：
+## 输出
+完成后输出 JSON（用 ```json 包裹），然后停止：
 ```json
 {{
     "success": true,
-    "service_port": 实际服务端口号,
-    "message": "预览服务启动成功"
+    "service_port": 实际端口号,
+    "message": "描述"
 }}
 ```
-
-如果失败：
+失败时：
 ```json
 {{
     "success": false,
     "error": "错误描述"
 }}
 ```
-
-## 重要提醒
-- 服务启动后**立即输出 JSON 结果**，不要执行额外操作
-- 使用 `nohup ... &` 或 `... > /dev/null 2>&1 &` 后台启动服务
-- 不要等待服务运行完毕，只需确认服务已启动
-- 输出 JSON 后任务即完成，不需要继续监控
+输出 JSON 后立即停止，不要继续监控。
 """
         return prompt
 
