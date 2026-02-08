@@ -3528,21 +3528,28 @@ def _build_metaso_provider() -> dict:
         # 直接用 MiniMax 生成搜索词
         try:
             from execution.hivecore_runner import initialize_llm_for_task
-            from agentscope.message import Msg
             llm = initialize_llm_for_task()
-            msg = Msg(
-                name="user", role="user",
-                content=(
-                    f"我要开发一个软件：{cleaned_req}\n\n"
-                    f"请问这个软件需要哪些真实数据？"
-                    f"请生成 3-5 个搜索引擎查询词，用于搜索这些数据的权威来源。\n"
-                    f"只输出查询词，每行一个，不要编号，不要解释。"
-                ),
-            )
+            messages = [
+                {
+                    "role": "user",
+                    "content": (
+                        f"任务：{cleaned_req}\n\n"
+                        f"请生成 3-5 个搜索引擎查询词，用于为这个任务收集所需的信息和数据。\n"
+                        f"只输出查询词，每行一个，不要编号，不要解释。"
+                    ),
+                },
+            ]
             response = asyncio.get_event_loop().run_until_complete(
-                llm([msg])
+                llm(messages)
             )
-            raw = response.content.strip()
+            # ChatResponse.content 是 Sequence[ContentBlock]，提取文本
+            raw = ""
+            for block in response.content:
+                if hasattr(block, "text"):
+                    raw += block.text
+                elif isinstance(block, dict) and block.get("type") == "text":
+                    raw += block.get("text", "")
+            raw = raw.strip()
             logger.info(f"[generate_queries] MiniMax raw result: {raw[:300]!r}")
         except Exception as e:
             logger.warning(f"[generate_queries] MiniMax failed: {e}, falling back to metaso_chat")
