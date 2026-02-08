@@ -2335,25 +2335,8 @@ def create_agent_for_task(
         summary = gathered_information.get('summary', '')
 
         if collected_items:
-            # 相关性检查：同时使用子需求 + 项目级需求的关键词
-            import re as _re
-            _req_keywords = set(
-                _re.findall(r'[\u4e00-\u9fff]{2,}', requirement_text)
-            )
-            # 加入项目级需求的关键词（解决子需求是"前端/后端"但数据是业务数据的问题）
-            _project_req = (agent_context or {}).get('project_requirement', '')
-            if _project_req:
-                _req_keywords |= set(
-                    _re.findall(r'[\u4e00-\u9fff]{2,}', _project_req)
-                )
-            _data_text = summary[:2000]
-            _matched = sum(
-                1 for kw in _req_keywords if kw in _data_text
-            )
-            _data_is_relevant = _matched >= max(1, len(_req_keywords) // 3)
-
-            if _data_is_relevant:
-                gathered_info_section = f"""
+            # 数据由项目需求生成的查询词收集，无需二次判定相关性
+            gathered_info_section = f"""
 ## 【重要】真实调研数据（必须使用）
 
 ⚠️ **项目已通过网络搜索收集了 {len(collected_items)} 条真实数据，保存在 `/workspace/assets/research_data.md`。**
@@ -2368,26 +2351,7 @@ cat /workspace/assets/research_data.md
 - 在传给 claude_code_edit 的 prompt 中，必须明确写出：从 /workspace/assets/research_data.md 读取数据，不要使用 AI 记忆中的数据
 - 如果文件不存在，请参考下方摘要
 """
-            else:
-                logger.warning(
-                    f"[create_agent_for_task] Research data NOT relevant to "
-                    f"requirement (matched {_matched}/{len(_req_keywords)} keywords). "
-                    f"Injecting web search fallback."
-                )
-                gathered_info_section = f"""
-## ⚠️ 调研数据与当前任务不相关
-
-系统已搜索了 {len(collected_items)} 条数据，但内容与你的任务无关（/workspace/assets/research_data.md 中没有有用的业务数据）。
-
-**你必须在 claude_code_edit 的 prompt 中明确要求联网搜索获取真实数据。**
-
-示例 prompt 写法：
-"在开始编码前，先使用 WebSearch 工具搜索获取本任务需要的真实业务数据（如企业名单、统计数字等）。禁止使用 AI 记忆中的数据。将搜索到的真实数据写入代码文件中。如果无法联网搜索，在代码注释中标注 TODO。"
-
-- ❌ 禁止直接编造数据，即使看起来"像真的"
-- ❌ 禁止使用 AI 训练知识中"回忆"出的数据
-"""
-            if summary and _data_is_relevant:
+            if summary:
                 gathered_info_section += f"""
 ### 数据摘要（简要参考）
 {summary[:500]}
