@@ -3585,9 +3585,10 @@ def _build_metaso_provider() -> dict:
             '', cleaned_req,
         ).strip()
         if core_noun and len(core_noun) >= 2:
-            # 只用核心名词搜索，不拼接领域特定模板（如"名录""完整列表"）
-            # 搜索引擎会自动返回该主题最权威的结果
-            if not any(core_noun in q for q in queries):
+            # 始终将核心名词作为独立查询插入首位
+            # 即使 LLM 生成的查询中包含该词（如"央企 人才储备库"），
+            # 单独搜索"央企"能让搜索引擎返回该主题最权威的综合结果
+            if core_noun not in queries:
                 queries.insert(0, core_noun)
                 logger.info(
                     f"[generate_queries] Prepended core noun query: "
