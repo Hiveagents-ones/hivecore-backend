@@ -1951,11 +1951,25 @@ def build_task_graph_from_requirement(
         # 其他类型转为字符串
         return str(obj)
 
+    # 查询约束条件（constraint/preference），存入 state 供 Agent prompt 注入
+    constraints = []
+    if project.main_conversation:
+        constraint_reqs = project.main_conversation.requirements.filter(
+            type__in=['constraint', 'preference']
+        )
+        constraints = [r.content for r in constraint_reqs]
+        if constraints:
+            logger.info(
+                f"[build_task_graph_from_requirement] Collected "
+                f"{len(constraints)} constraints for agent prompt injection"
+            )
+
     return {
         'nodes': nodes_data,
         'topological_order': [n.node_id for n in topological_order],
         'completed_nodes': [],
         'node_dependencies': node_dependencies,
+        'constraints': constraints,
         'plan': serialize_object({
             'requirement_map': plan.requirement_map,
             'rankings': plan.rankings,
@@ -2293,6 +2307,17 @@ cat /workspace/assets/research_data.md
             f"score={fix_score}, failed_checks={len(fix_checks)}"
         )
 
+    # 4.3.1 构建项目约束条件部分
+    constraints_section = ""
+    constraints = task_graph_state.get('constraints', [])
+    if constraints:
+        items = "\n".join(f"- {c}" for c in constraints)
+        constraints_section = f"""
+## 项目约束条件
+以下是项目的约束和限制，你的实现必须满足这些条件：
+{items}
+"""
+
     # 4.4 组装完整的 system prompt
     # P1 修复: 将 gathered_info 放在任务之前，确保 agent 先看到数据再看任务
     system_prompt = f"""你是一个软件开发 Agent。你必须立即使用工具完成任务，不要询问确认。
@@ -2300,6 +2325,7 @@ cat /workspace/assets/research_data.md
 {gathered_info_section}
 {design_context_section}
 {fix_context_section}
+{constraints_section}
 ## 任务（立即执行）
 {requirement_text}
 

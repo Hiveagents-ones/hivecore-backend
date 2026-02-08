@@ -364,6 +364,8 @@ class Requirement(models.Model):
     class RequirementType(models.TextChoices):
         REQUIREMENT = "requirement", "Requirement"
         DELIVERY_STANDARD = "delivery_standard", "Delivery Standard"
+        CONSTRAINT = "constraint", "Constraint"
+        PREFERENCE = "preference", "Preference"
 
     conversation = models.ForeignKey(
         Conversation,

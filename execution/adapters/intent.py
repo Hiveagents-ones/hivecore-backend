@@ -144,8 +144,27 @@ class IntentRequestAdapter:
             )
 
         if db_requirements:
-            # ✅ 多需求模式：为每个数据库 Requirement 创建 HiveCore Requirement
-            for i, db_req in enumerate(db_requirements, 1):
+            # 分离：功能需求 vs 约束/偏好
+            actionable_reqs = [
+                r for r in db_requirements if r.type == 'requirement'
+            ]
+            constraint_reqs = [
+                r for r in db_requirements
+                if r.type in ('constraint', 'preference')
+            ]
+
+            # 如果过滤后没有功能需求，回退：把所有记录都当 requirement
+            if not actionable_reqs:
+                logger.warning(
+                    f"[IntentRequestAdapter] No actionable requirements "
+                    f"after filtering, falling back to use all "
+                    f"{len(db_requirements)} records"
+                )
+                actionable_reqs = db_requirements
+                constraint_reqs = []
+
+            # ✅ 只为功能需求创建 TaskNode
+            for i, db_req in enumerate(actionable_reqs, 1):
                 req_id = f"req-{i:03d}"
 
                 # 获取交付标准
@@ -178,6 +197,18 @@ class IntentRequestAdapter:
                     f"[IntentRequestAdapter] Created {req_id}: "
                     f"skills={skills}, domains={domains}, "
                     f"delivery_standards={len(delivery_standards)}"
+                )
+
+            # 约束条件追加到 utterance（作为上下文）
+            if constraint_reqs:
+                constraint_text = "\n".join(
+                    f"[约束] {r.content}" for r in constraint_reqs
+                )
+                utterance_parts.append(constraint_text)
+                logger.info(
+                    f"[IntentRequestAdapter] Filtered "
+                    f"{len(constraint_reqs)} constraints, "
+                    f"kept {len(actionable_reqs)} actionable requirements"
                 )
 
             logger.info(

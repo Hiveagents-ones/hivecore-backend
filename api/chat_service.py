@@ -68,7 +68,7 @@ FEATURE_DECISIONS_TOOL = {
                         "type": {
                             "type": "string",
                             "enum": ["requirement", "constraint", "preference"],
-                            "description": "需求类型：requirement=功能需求, constraint=约束条件, preference=偏好设置"
+                            "description": "需求类型。requirement=需要开发实现的功能需求（可独立验收的任务）；constraint=约束条件（产品形态、技术栈、数据源等限制，不需要独立开发）；preference=偏好设置（非功能性偏好）。注意：只有 requirement 类型会被分配给 Agent 执行，constraint 和 preference 作为上下文提供给所有 Agent。"
                         },
                         "delivery_standards": {
                             "type": "array",
@@ -419,6 +419,18 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
 2. **按执行阶段拆**：设计、开发、测试可以分开
 3. **可独立验收**：每条需求都能独立完成和验收
 4. **完成标准具体**：如"首页包含轮播图、品牌介绍、核心优势"而非"做一个首页"
+
+### 需求分类规则【重要】
+
+每条需求必须标记正确的 type：
+- **requirement**: 需要开发实现的功能，可独立分配给一个 Agent 完成并验收
+  - ✅ "设计并开发首页"、"实现用户登录功能"、"开发数据可视化模块"
+- **constraint**: 约束条件、技术选型、产品形态等限制信息，不是独立可执行的任务
+  - ✅ "产品形态：网页版"、"数据源：使用免费公开网站"、"技术栈：React + Node.js"、"部署环境：阿里云"
+- **preference**: 用户的非功能性偏好
+  - ✅ "风格：简洁现代"、"语言：中文界面"
+
+**判断标准**：如果这条"需求"无法分配给一个开发者独立完成并验收，它就不是 requirement。
 
 ## 需求完善度评估规则【重要】
 
