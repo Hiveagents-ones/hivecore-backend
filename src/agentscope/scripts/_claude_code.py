@@ -411,6 +411,18 @@ def _build_agent_context_prompt(agent_context: dict | None) -> str:
         sections.append(gathered_info)
         sections.append("")
 
+    # 始终添加联网搜索指引
+    sections.append("【数据获取能力 - 重要】")
+    sections.append(
+        "你拥有 WebSearch 和 WebFetch 工具，可以联网搜索和抓取真实数据。\n"
+        "当任务涉及真实世界的数据（如企业名单、政府公开数据、API 文档等）时：\n"
+        "1. **必须**使用 WebSearch 搜索获取真实数据，禁止编造或使用假数据\n"
+        "2. 使用 WebFetch 抓取官方网站的具体页面内容\n"
+        "3. 将搜索到的真实数据写入代码中（如 JSON 文件、数据库种子等）\n"
+        "4. 如果参考数据部分已有数据，优先使用；不足时主动联网补充"
+    )
+    sections.append("")
+
     if sections:
         sections.append("---\n")
 

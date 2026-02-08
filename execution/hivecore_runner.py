@@ -2332,9 +2332,13 @@ cat /workspace/assets/research_data.md
 ## 执行要求
 你**必须**调用 claude_code_edit 工具来完成此任务。不要只是描述或确认任务，直接调用工具。
 
+## 数据真实性要求【重要】
+如果任务涉及真实世界的数据（如企业名单、政府数据、公开信息等），你在 prompt 中**必须明确要求**使用 WebSearch 联网搜索获取真实数据，禁止使用假数据或占位符。
+例如：在 prompt 中写"请使用 WebSearch 搜索国务院国资委官网获取央企名单，将真实数据写入代码"。
+
 ## 工具调用格式
 调用 claude_code_edit 工具时：
-- prompt: 具体的实现指令（中文描述你要实现什么）
+- prompt: 具体的实现指令（中文描述你要实现什么，涉及真实数据时明确要求联网搜索）
 - workspace: {workspace_dir}
 
 ## 示例
