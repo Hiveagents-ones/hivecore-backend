@@ -561,9 +561,44 @@ build/
                         if f.strip()
                     ]
 
-                    # Abort the merge
-                    await self.exec(f"cd {self.delivery_dir} && git merge --abort")
+                    # Auto-resolve: accept incoming agent's version for
+                    # conflicting files. The previously merged agent's version
+                    # is preserved in git history.
+                    logger.info(
+                        f"[RuntimeWorkspace] Auto-resolving {len(conflicts)} "
+                        f"conflict(s) for {agent_id}: {conflicts}"
+                    )
+                    for cf in conflicts:
+                        await self.exec(
+                            f"cd {self.delivery_dir} && "
+                            f"git checkout --theirs -- '{cf}' && "
+                            f"git add '{cf}'"
+                        )
+                    commit_result = await self.exec(
+                        f"cd {self.delivery_dir} && "
+                        f"git commit --no-edit"
+                    )
+                    if commit_result["success"]:
+                        await self.exec(
+                            f"chown -R node:node {self.delivery_dir}/.git"
+                        )
+                        logger.info(
+                            f"[RuntimeWorkspace] Merged {agent_id} to main "
+                            f"(auto-resolved {len(conflicts)} conflict(s))"
+                        )
+                        return MergeResult(
+                            success=True,
+                            conflicts=conflicts,
+                            message=(
+                                f"Merged {agent_id} with auto-resolved "
+                                f"conflicts: {conflicts}"
+                            ),
+                        )
 
+                    # Fallback: abort if auto-resolve commit failed
+                    await self.exec(
+                        f"cd {self.delivery_dir} && git merge --abort"
+                    )
                     return MergeResult(
                         success=False,
                         conflicts=conflicts,
@@ -1067,16 +1102,47 @@ build/
                     if f.strip()
                 ]
 
-                # Abort the merge
+                # Auto-resolve: accept incoming agent's version for
+                # conflicting files. The previously merged agent's version
+                # is preserved in git history.
+                logger.info(
+                    f"[RuntimeWorkspace] Auto-resolving {len(conflicts)} "
+                    f"conflict(s) for {agent_id}: {conflicts}"
+                )
+                for cf in conflicts:
+                    await self.exec(
+                        f"cd {self.delivery_dir} && "
+                        f"git checkout --theirs -- '{cf}' && "
+                        f"git add '{cf}'"
+                    )
+                commit_result = await self.exec(
+                    f"cd {self.delivery_dir} && git commit --no-edit"
+                )
+                if commit_result["success"]:
+                    await self.exec(
+                        f"chown -R node:node {self.delivery_dir}"
+                    )
+                    logger.info(
+                        f"[RuntimeWorkspace] Merged {agent_id} "
+                        f"(auto-resolved {len(conflicts)} conflict(s))"
+                    )
+                    return MergeResult(
+                        success=True,
+                        conflicts=conflicts,
+                        message=(
+                            f"Merged {agent_id} with auto-resolved "
+                            f"conflicts: {conflicts}"
+                        ),
+                    )
+
+                # Fallback: abort if auto-resolve commit failed
                 await self.exec(
                     f"cd {self.delivery_dir} && git merge --abort"
                 )
-
                 logger.warn(
                     f"[RuntimeWorkspace] Merge conflict for {agent_id}: "
                     f"{conflicts}"
                 )
-
                 return MergeResult(
                     success=False,
                     conflicts=conflicts,
