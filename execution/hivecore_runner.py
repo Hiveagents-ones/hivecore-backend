@@ -1848,6 +1848,89 @@ async def initialize_hivecore_components_for_task(
     }
 
 
+def _assign_workspace_subdirs(nodes_data: list[dict], requirement: str) -> None:
+    """用 LLM 为多个并行节点分配不重复的工作子目录。
+
+    直接修改 nodes_data 中每个节点的 metadata，添加 workspace_subdir 字段。
+    如果 LLM 调用失败，回退到用 node_id 做目录名。
+
+    Args:
+        nodes_data: 节点数据列表（会被原地修改）
+        requirement: 项目需求文本
+    """
+    import json as _json
+
+    # 构建节点摘要供 LLM 判断
+    node_summaries = []
+    for n in nodes_data:
+        req = n.get('requirement', {})
+        desc = req.get('notes', '') if isinstance(req, dict) else str(req)
+        node_summaries.append({
+            'node_id': n['node_id'],
+            'agent_name': n.get('agent_name', ''),
+            'requirement': desc[:200],
+        })
+
+    prompt = f"""你是一个项目架构师。以下项目有 {len(nodes_data)} 个并行任务，每个任务由不同的 Agent 执行，输出代码到同一个代码仓库。
+
+项目需求：{requirement}
+
+任务列表：
+{_json.dumps(node_summaries, ensure_ascii=False, indent=2)}
+
+请为每个任务分配一个工作子目录名（英文，小写，用 - 分隔），使得：
+1. 目录名反映任务内容（如 frontend、backend、docs、data-pipeline 等）
+2. 各任务的目录名互不相同
+3. 目录结构合理，组合起来能形成一个完整可运行的项目
+
+只返回 JSON，格式：{{"node_id": "目录名", ...}}
+不要返回其他内容。"""
+
+    try:
+        llm = initialize_llm_for_task()
+        response = llm(
+            [{"role": "user", "content": prompt}],
+            stream=False,
+        )
+
+        # 解析 LLM 响应
+        text = response.text if hasattr(response, 'text') else str(response)
+        # 提取 JSON（可能被 ```json ``` 包裹）
+        text = text.strip()
+        if text.startswith('```'):
+            text = text.split('\n', 1)[-1].rsplit('```', 1)[0].strip()
+        subdir_map = _json.loads(text)
+
+        # 校验：确保所有目录名不重复
+        dirs = list(subdir_map.values())
+        if len(set(dirs)) != len(dirs):
+            logger.warning(
+                f"[_assign_workspace_subdirs] LLM returned duplicate dirs: {dirs}, "
+                "falling back to node_id"
+            )
+            subdir_map = {}
+
+        for n in nodes_data:
+            nid = n['node_id']
+            subdir = subdir_map.get(nid, nid.replace('-', '_'))
+            n.setdefault('metadata', {})['workspace_subdir'] = subdir
+
+        logger.info(
+            f"[_assign_workspace_subdirs] Assigned subdirs: "
+            f"{_json.dumps(subdir_map, ensure_ascii=False)}"
+        )
+
+    except Exception as exc:
+        logger.warning(
+            f"[_assign_workspace_subdirs] LLM call failed ({exc}), "
+            "falling back to node_id as subdir"
+        )
+        for n in nodes_data:
+            n.setdefault('metadata', {})['workspace_subdir'] = (
+                n['node_id'].replace('-', '_')
+            )
+
+
 def build_task_graph_from_requirement(
     orchestrator: Any,
     task_graph_builder: Any,
@@ -1963,6 +2046,10 @@ def build_task_graph_from_requirement(
                 f"[build_task_graph_from_requirement] Collected "
                 f"{len(constraints)} constraints for agent prompt injection"
             )
+
+    # 多节点时，用 LLM 为每个节点分配工作子目录，避免并行 Agent 文件冲突
+    if len(nodes_data) > 1:
+        _assign_workspace_subdirs(nodes_data, requirement)
 
     return {
         'nodes': nodes_data,
@@ -2194,32 +2281,12 @@ def create_agent_for_task(
     else:
         requirement_text = str(requirement_raw) if requirement_raw else ''
 
-    # 4.0 多 Agent 并行时，分配子目录避免文件冲突
+    # 4.0 多 Agent 并行时，从 node metadata 读取 LLM 分配的子目录
     total_nodes = len(task_graph_state.get('nodes', []))
     workspace_subdir_section = ""
-    if total_nodes > 1:
-        # 用角色名映射到目录名
-        role = (agent_context or {}).get('role', '')
-        _ROLE_DIR_MAP = {
-            '前端': 'frontend',
-            'frontend': 'frontend',
-            '后端': 'backend',
-            'backend': 'backend',
-            '数据': 'data',
-            'data': 'data',
-            'qa': 'qa',
-            '测试': 'qa',
-        }
-        subdir = None
-        role_lower = role.lower()
-        for keyword, dirname in _ROLE_DIR_MAP.items():
-            if keyword in role_lower:
-                subdir = dirname
-                break
-        if not subdir:
-            # 用 node_id 作为兜底目录名
-            subdir = node_id.replace('-', '_')
-
+    node_metadata = node_data.get('metadata', {}) or {}
+    subdir = node_metadata.get('workspace_subdir', '')
+    if subdir and total_nodes > 1:
         workspace_subdir_section = f"""
 ## 工作目录规范【重要】
 本项目有 {total_nodes} 个 Agent 并行开发。为避免文件冲突，你**必须**将所有代码文件创建在 `{subdir}/` 子目录下。
@@ -2228,7 +2295,7 @@ def create_agent_for_task(
 """
         logger.info(
             f"[create_agent_for_task] Multi-agent mode: {agent_id} assigned "
-            f"subdir='{subdir}' (role='{role}', total_nodes={total_nodes})"
+            f"subdir='{subdir}' (total_nodes={total_nodes})"
         )
 
     # ============ 三阶段架构: 整合专业背景和收集的信息 ============
