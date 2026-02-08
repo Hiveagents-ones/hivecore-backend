@@ -1896,7 +1896,9 @@ def _assign_workspace_subdirs(nodes_data: list[dict], requirement: str) -> None:
         )
 
         # 解析 LLM 响应
-        text = response.text if hasattr(response, 'text') else str(response)
+        # 来源: src/agentscope/scripts/_llm_utils.py:19
+        from agentscope.scripts._llm_utils import extract_text_from_response
+        text = extract_text_from_response(response)
         # 提取 JSON（可能被 ```json ``` 包裹）
         text = text.strip()
         if text.startswith('```'):
