@@ -2194,6 +2194,43 @@ def create_agent_for_task(
     else:
         requirement_text = str(requirement_raw) if requirement_raw else ''
 
+    # 4.0 多 Agent 并行时，分配子目录避免文件冲突
+    total_nodes = len(task_graph_state.get('nodes', []))
+    workspace_subdir_section = ""
+    if total_nodes > 1:
+        # 用角色名映射到目录名
+        role = (agent_context or {}).get('role', '')
+        _ROLE_DIR_MAP = {
+            '前端': 'frontend',
+            'frontend': 'frontend',
+            '后端': 'backend',
+            'backend': 'backend',
+            '数据': 'data',
+            'data': 'data',
+            'qa': 'qa',
+            '测试': 'qa',
+        }
+        subdir = None
+        role_lower = role.lower()
+        for keyword, dirname in _ROLE_DIR_MAP.items():
+            if keyword in role_lower:
+                subdir = dirname
+                break
+        if not subdir:
+            # 用 node_id 作为兜底目录名
+            subdir = node_id.replace('-', '_')
+
+        workspace_subdir_section = f"""
+## 工作目录规范【重要】
+本项目有 {total_nodes} 个 Agent 并行开发。为避免文件冲突，你**必须**将所有代码文件创建在 `{subdir}/` 子目录下。
+- ✅ 正确: `{subdir}/index.html`, `{subdir}/src/app.js`, `{subdir}/README.md`
+- ❌ 错误: `index.html`, `src/app.js`（直接放根目录会被其他 Agent 覆盖）
+"""
+        logger.info(
+            f"[create_agent_for_task] Multi-agent mode: {agent_id} assigned "
+            f"subdir='{subdir}' (role='{role}', total_nodes={total_nodes})"
+        )
+
     # ============ 三阶段架构: 整合专业背景和收集的信息 ============
 
     # 4.1 构建 Agent 专业背景部分
@@ -2322,6 +2359,7 @@ cat /workspace/assets/research_data.md
     # P1 修复: 将 gathered_info 放在任务之前，确保 agent 先看到数据再看任务
     system_prompt = f"""你是一个软件开发 Agent。你必须立即使用工具完成任务，不要询问确认。
 {agent_context_section}
+{workspace_subdir_section}
 {gathered_info_section}
 {design_context_section}
 {fix_context_section}
