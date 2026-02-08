@@ -1887,8 +1887,10 @@ def _assign_workspace_subdirs(nodes_data: list[dict], requirement: str) -> None:
 不要返回其他内容。"""
 
     try:
+        from asgiref.sync import async_to_sync
+
         llm = initialize_llm_for_task()
-        response = llm(
+        response = async_to_sync(llm)(
             [{"role": "user", "content": prompt}],
             stream=False,
         )
