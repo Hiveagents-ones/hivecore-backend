@@ -3601,7 +3601,10 @@ def _build_metaso_provider() -> dict:
                         f"只回答一个词，不要解释。"
                     ),
                 )
-                dt_response = llm([dt_msg])
+                import asyncio
+                dt_response = asyncio.get_event_loop().run_until_complete(
+                    llm([dt_msg])
+                )
                 raw_dt = dt_response.content.strip()
                 # 取第一行、去掉标点
                 data_type = re.sub(
