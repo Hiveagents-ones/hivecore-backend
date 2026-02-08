@@ -366,6 +366,12 @@ class RequirementItemSerializer(serializers.Serializer):
         default=list,
         help_text='Optional skills for this requirement',
     )
+    type = serializers.ChoiceField(
+        choices=['requirement', 'constraint', 'preference', 'delivery_standard'],
+        required=False,
+        default='requirement',
+        help_text='Requirement type: requirement, constraint, or preference',
+    )
 
 
 class SuggestAgentsRequestSerializer(serializers.Serializer):

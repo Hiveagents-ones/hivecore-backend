@@ -192,6 +192,7 @@ TEAM_PLANNING_PROMPT = """你是一个专业的项目团队规划专家。请分
 - search_query 应该包含角色的专业领域和具体职责，用于搜索相关知识和文档
 - assigned_requirements 必须使用需求的序号（整数），如 [1, 2] 表示负责第1和第2条需求
 - **你可以创建任意类型的角色**，不局限于软件开发（如活动策划师、旅行顾问、内容创作者等）
+- **约束与偏好不分配角色**：需求列表中标注为[约束]或[偏好]的条目（如产品形态、技术栈、数据源等）是项目限制条件，不是可执行任务，不要为它们创建角色或分配 assigned_requirements
 
 ## MCP 搜索关键词说明
 mcp_search_queries 用于搜索 MCP (Model Context Protocol) 服务器，帮助 Agent 获得特定工具能力。
@@ -422,19 +423,33 @@ def _format_requirements_for_prompt(requirements: list[dict[str, Any]]) -> str:
     """Format requirements list into readable text for LLM prompt.
 
     Uses simple 1-based indices for easy reference in assigned_requirements.
+    Separates actionable requirements from constraints/preferences.
     """
-    lines = []
-    for i, req in enumerate(requirements, 1):
+    req_lines = []
+    constraint_lines = []
+    req_index = 0
+
+    for req in requirements:
         content = req.get("content", "")
         skills = req.get("skills", [])
+        req_type = req.get("type", "requirement")
 
-        # Use simple index format: "1. content" for easier LLM reference
-        line = f"{i}. {content}"
-        if skills:
-            line += f" (技能要求: {', '.join(skills)})"
-        lines.append(line)
+        if req_type in ("constraint", "preference"):
+            label = "约束" if req_type == "constraint" else "偏好"
+            constraint_lines.append(f"- [{label}] {content}")
+        else:
+            req_index += 1
+            line = f"{req_index}. {content}"
+            if skills:
+                line += f" (技能要求: {', '.join(skills)})"
+            req_lines.append(line)
 
-    return "\n".join(lines)
+    result = "\n".join(req_lines)
+    if constraint_lines:
+        result += "\n\n### 项目约束与偏好（不需要分配角色，仅作参考）\n"
+        result += "\n".join(constraint_lines)
+
+    return result
 
 
 def _parse_llm_response(response_text: str) -> dict[str, Any] | None:
