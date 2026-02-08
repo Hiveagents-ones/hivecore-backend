@@ -1534,6 +1534,24 @@ def execute_tool_task_async(
     from django.conf import settings
     from execution.models import ExecutionRound, ExecutionCheckpoint
 
+    def _record_tool_failure(cp, tc, err_msg, er_id, is_acc):
+        """Record tool failure in checkpoint and trigger next step if all tools done."""
+        tool_call_id = tc.get('id', 'unknown')
+        cp.add_tool_error(tool_call_id, err_msg)
+        logger.warning(
+            f"[execute_tool_task_async] Recorded error for tool {tool_call_id} "
+            f"in checkpoint {cp.id}: {err_msg}"
+        )
+        if cp.all_tools_completed():
+            logger.info(
+                f"[execute_tool_task_async] All tools completed (with errors), "
+                f"triggering next step for checkpoint {cp.id}"
+            )
+            if is_acc:
+                acceptance_completion_task.delay(er_id, str(cp.id))
+            else:
+                agent_reasoning_task.delay(er_id, cp.agent_id, cp.node_id, str(cp.id))
+
     # Early exit if cancelled
     if _is_cancelled(execution_round_id, 'execute_tool_task_async'):
         return {'status': 'cancelled'}
@@ -1562,8 +1580,10 @@ def execute_tool_task_async(
     ecs_context = execution_round.ecs_context or {}
 
     if not ecs_context.get('task_arn'):
+        error_msg = 'ECS container not running'
         logger.error(f"[execute_tool_task_async] No ECS container for round {execution_round_id}")
-        return {'status': 'error', 'error': 'ECS container not running'}
+        _record_tool_failure(checkpoint, tool_call, error_msg, execution_round_id, is_acceptance)
+        return {'status': 'error', 'error': error_msg}
 
     # 获取 agent_id
     agent_id = checkpoint.agent_id
@@ -1605,6 +1625,7 @@ def execute_tool_task_async(
             if not attach_success:
                 error_msg = f"Failed to attach to ECS container for worktree creation (agent: {agent_id})"
                 logger.error(f"[execute_tool_task_async] {error_msg}")
+                _record_tool_failure(checkpoint, tool_call, error_msg, execution_round_id, is_acceptance)
                 return {'status': 'error', 'error': error_msg}
 
             # Create worktree for this agent (REQUIRED)
@@ -1615,6 +1636,7 @@ def execute_tool_task_async(
                     f"Multi-agent isolation requires successful worktree creation."
                 )
                 logger.error(f"[execute_tool_task_async] {error_msg}")
+                _record_tool_failure(checkpoint, tool_call, error_msg, execution_round_id, is_acceptance)
                 return {'status': 'error', 'error': error_msg}
 
             logger.info(f"[execute_tool_task_async] Successfully created worktree for {agent_id}")
@@ -1622,6 +1644,7 @@ def execute_tool_task_async(
         except Exception as e:
             error_msg = f"Worktree creation failed with exception for agent {agent_id}: {e}"
             logger.error(f"[execute_tool_task_async] {error_msg}")
+            _record_tool_failure(checkpoint, tool_call, error_msg, execution_round_id, is_acceptance)
             return {'status': 'error', 'error': error_msg}
     else:
         worktree_dir = None  # 使用默认 /workspace（单 agent 模式）
@@ -2412,6 +2435,10 @@ def agent_reasoning_task(
                 checkpoint.status = 'failed'
                 checkpoint.save()
 
+            # 触发 completion handler 以标记 node 为 failed 并推进编排
+            logger.info(f"[agent_reasoning_task] Triggering completion handler for failed agent {agent_id}")
+            agent_completion_handler.delay(execution_round_id, agent_id, node_id)
+
             return {
                 'status': 'error',
                 'agent_id': agent_id,
@@ -2424,6 +2451,13 @@ def agent_reasoning_task(
         logger.error(f"[agent_reasoning_task] Failed: {error_msg}")
         import traceback
         logger.error(f"[agent_reasoning_task] Traceback: {traceback.format_exc()}")
+
+        # 触发 completion handler 防止 node 永远卡在 running_nodes
+        try:
+            agent_completion_handler.delay(execution_round_id, agent_id, node_id)
+        except Exception:
+            logger.error(f"[agent_reasoning_task] Failed to trigger completion handler for {agent_id}")
+
         return {'status': 'error', 'error': error_msg}
 
 
