@@ -2335,12 +2335,18 @@ def create_agent_for_task(
         summary = gathered_information.get('summary', '')
 
         if collected_items:
-            # 简单相关性检查：调研数据标题/摘要中是否包含需求的业务关键词
+            # 相关性检查：同时使用子需求 + 项目级需求的关键词
             import re as _re
             _req_keywords = set(
                 _re.findall(r'[\u4e00-\u9fff]{2,}', requirement_text)
             )
-            _data_text = summary[:2000].lower()
+            # 加入项目级需求的关键词（解决子需求是"前端/后端"但数据是业务数据的问题）
+            _project_req = (agent_context or {}).get('project_requirement', '')
+            if _project_req:
+                _req_keywords |= set(
+                    _re.findall(r'[\u4e00-\u9fff]{2,}', _project_req)
+                )
+            _data_text = summary[:2000]
             _matched = sum(
                 1 for kw in _req_keywords if kw in _data_text
             )
