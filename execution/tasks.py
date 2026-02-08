@@ -3577,7 +3577,7 @@ def _build_metaso_provider() -> dict:
             if len(q) >= 4 and not tech_filter.match(q):
                 queries.append(q)
 
-        # 保底：从清洗后的需求中提取核心名词，作为兜底搜索词
+        # 保底：确定性提取核心名词 + LLM 提取数据类型，拼接为精准查询
         # 去掉"系统/平台/查询/验证/管理/展示"等后缀功能词
         core_noun = re.sub(
             r'(验证|查询|管理|监测|展示|检索|统计|分析|'
@@ -3585,14 +3585,51 @@ def _build_metaso_provider() -> dict:
             '', cleaned_req,
         ).strip()
         if core_noun and len(core_noun) >= 2:
-            # 始终将核心名词作为独立查询插入首位
-            # 即使 LLM 生成的查询中包含该词（如"央企 人才储备库"），
-            # 单独搜索"央企"能让搜索引擎返回该主题最权威的综合结果
-            if core_noun not in queries:
-                queries.insert(0, core_noun)
+            # 用 MiniMax（Agent 主模型）提取数据类型关键词
+            data_type = ""
+            try:
+                from execution.hivecore_runner import initialize_llm_for_task
+                llm = initialize_llm_for_task()
+                from agentscope.message import Msg
+                dt_msg = Msg(
+                    name="user",
+                    role="user",
+                    content=(
+                        f"[{core_noun}] 这类数据的集合通常叫什么？"
+                        f"从以下选项中选一个最合适的："
+                        f"名录、名单、列表、目录、行情、预报、数据、指标。"
+                        f"只回答一个词，不要解释。"
+                    ),
+                )
+                dt_response = llm([dt_msg])
+                raw_dt = dt_response.content.strip()
+                # 取第一行、去掉标点
+                data_type = re.sub(
+                    r'[。.，,、\s].*$', '', raw_dt.split('\n')[0]
+                ).strip()
+                # 必须是预设选项之一
+                valid_types = {'名录', '名单', '列表', '目录', '行情', '预报', '数据', '指标'}
+                if data_type not in valid_types:
+                    data_type = ""
                 logger.info(
-                    f"[generate_queries] Prepended core noun query: "
-                    f"{core_noun!r}"
+                    f"[generate_queries] MiniMax data type for "
+                    f"{core_noun!r}: {data_type!r} (raw: {raw_dt[:50]!r})"
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[generate_queries] Data type extraction failed: {e}"
+                )
+
+            # 拼接：核心名词 + 数据类型 作为首条精准查询
+            if data_type:
+                primary_query = f"{core_noun} {data_type} 完整列表"
+            else:
+                primary_query = core_noun
+            if primary_query not in queries:
+                queries.insert(0, primary_query)
+                logger.info(
+                    f"[generate_queries] Prepended primary query: "
+                    f"{primary_query!r}"
                 )
 
         return queries[:5]
