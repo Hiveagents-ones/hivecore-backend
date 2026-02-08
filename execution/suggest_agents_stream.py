@@ -28,6 +28,7 @@ from .suggest_agents import (
     _find_best_library_agent_for_role,
     _compute_metaso_estimated_score,
     _format_requirements_for_prompt,
+    _search_mcp_by_queries,
 )
 
 logger = logging.getLogger(__name__)
@@ -269,6 +270,11 @@ def suggest_agents_stream(
         metaso_agent_id = f"metaso_{role_name.replace(' ', '_')}_{uuid.uuid4().hex[:8]}"
         metaso_score = _compute_metaso_estimated_score({"skills": skills, "domains": domains})
 
+        # Search for relevant MCP servers via Smithery using LLM-generated queries
+        mcp_search_queries = role_spec.get("mcp_search_queries", [])
+        logger.info(f"[MCP] Role '{role_name}' MCP search queries: {mcp_search_queries}")
+        mcp_configs = _search_mcp_by_queries(mcp_search_queries, max_results=3)
+
         metaso_agent = {
             "agent_id": metaso_agent_id,
             "name": name,
@@ -282,6 +288,8 @@ def suggest_agents_stream(
             "assigned_requirements": assigned_requirements,
             "priority": priority,
             "search_query": search_query,
+            "mcp_search_queries": mcp_search_queries,
+            "mcp_configs": mcp_configs,
         }
 
         # Find best library agent
