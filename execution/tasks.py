@@ -1955,7 +1955,7 @@ def execute_tool_task(
         return {'status': 'error', 'error': error_msg}
 
 
-@shared_task(bind=True, max_retries=20, time_limit=180, soft_time_limit=170)
+@shared_task(bind=True, max_retries=20, time_limit=600, soft_time_limit=540)
 def agent_reasoning_task(
     self,
     execution_round_id: str,
