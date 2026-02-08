@@ -3574,7 +3574,24 @@ def _build_metaso_provider() -> dict:
             q = re.sub(r'\s*\[\[\d+\]\]', '', line).strip()
             if len(q) >= 4 and not tech_filter.match(q):
                 queries.append(q)
-        return queries[:7]
+
+        # 保底：从清洗后的需求中提取核心名词，追加直接查询
+        # 去掉"系统/平台/查询/验证/管理/展示"等后缀动词
+        core_noun = re.sub(
+            r'(验证|查询|管理|监测|展示|检索|统计|分析|'
+            r'平台|系统|工具|服务|中心|网站|应用)+\s*$',
+            '', cleaned_req,
+        ).strip()
+        if core_noun and len(core_noun) >= 2:
+            direct_query = f"{core_noun} 名录 完整列表"
+            if direct_query not in queries:
+                queries.insert(0, direct_query)
+                logger.info(
+                    f"[generate_queries] Prepended direct query: "
+                    f"{direct_query!r}"
+                )
+
+        return queries[:5]
 
     return {
         'name': 'metaso',
