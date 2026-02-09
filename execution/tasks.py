@@ -2305,7 +2305,18 @@ def agent_reasoning_task(
                 checkpoint.save()
 
             # Schedule tool execution tasks (async mode - Worker releases immediately)
+            # Auto-inject agent_context into claude_code tool calls
+            # so _build_agent_context_prompt() receives gathered_info
+            _agent_ctx = getattr(agent, '_agent_context', None)
             for tool_call in step_result.tool_calls:
+                if _agent_ctx and tool_call.name in (
+                    'claude_code_edit', 'claude_code_chat',
+                ) and 'agent_context' not in tool_call.input:
+                    tool_call.input['agent_context'] = _agent_ctx
+                    logger.info(
+                        f"[agent_reasoning_task] Injected agent_context "
+                        f"into {tool_call.name} for {agent_id}"
+                    )
                 logger.info(
                     f"[agent_reasoning_task] Scheduling execute_tool_task_async: {tool_call.name}"
                 )
