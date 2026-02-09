@@ -3662,9 +3662,13 @@ def _gather_information(requirement: str) -> dict:
                     'category': 'detailed_content',
                     'source': url,
                     'title': f'详细内容: {url[:80]}',
-                    'content': content[:3000],
+                    'content': content[:5000],
                     'relevance': '网页详细内容抓取',
                 })
+                logger.info(
+                    f"{tag} Read URL OK: {url[:80]} "
+                    f"({len(content)} chars)"
+                )
         except Exception as e:
             logger.warning(f"{tag} Read failed for '{url}': {e}")
 
@@ -3726,7 +3730,9 @@ def _gather_information(requirement: str) -> dict:
     raw_parts = []
     for item in collected_items[:15]:
         title = item.get('title', '').strip()
-        snippet = item.get('content', '').strip()[:200]
+        # detailed_content (from reader API) gets more space
+        max_len = 3000 if item.get('category') == 'detailed_content' else 200
+        snippet = item.get('content', '').strip()[:max_len]
         if title:
             raw_parts.append(f"- {title}: {snippet}")
     raw_summary = '\n'.join(raw_parts)
