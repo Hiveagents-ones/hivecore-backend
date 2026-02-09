@@ -587,7 +587,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         try:
             aa_memory_context = memory_store.get_memory_for_context(
                 user_id,
-                limit=50,
+                session_limit=10,
                 exclude_session_id=session_id,
             )
         except Exception as e:
@@ -796,7 +796,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         try:
             aa_memory_context = memory_store.get_memory_for_context(
                 user_id,
-                limit=50,
+                session_limit=10,
                 exclude_session_id=session_id,
             )
         except Exception as e:

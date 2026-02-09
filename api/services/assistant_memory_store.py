@@ -281,41 +281,80 @@ class DBAAMemoryStore:
     def get_memory_for_context(
         self,
         user_id: str,
-        limit: int = 50,
+        session_limit: int = 10,
         exclude_session_id: str | None = None,
-    ) -> list[dict[str, str]]:
-        """Get historical conversation messages for LLM context.
+    ) -> dict:
+        """Get user profile context from historical conversations.
 
-        This method retrieves messages from previous conversations to provide
-        context for the LLM, excluding the current session's messages.
+        Instead of returning raw conversation messages, this method returns
+        structured session summaries and user facts for a concise user profile.
+        This prevents the LLM from being overwhelmed by irrelevant conversation
+        details and avoids proactively referencing old topics.
 
         Args:
             user_id: User ID.
-            limit: Maximum number of messages to return.
+            session_limit: Maximum number of historical sessions to summarize.
             exclude_session_id: Session ID to exclude (typically current session).
 
         Returns:
-            List of message dictionaries with 'role' and 'content' keys.
+            Dict with 'sessions' (topic summaries) and 'facts' (user preferences).
+            Returns empty dict if no data found.
         """
+        from django.db.models import Count, Max, Min
+
         from api.models import AssistantMemoryEntry
 
         assistant = self._get_or_create_assistant(user_id)
 
-        queryset = AssistantMemoryEntry.objects.filter(
+        # --- Session topic summaries ---
+        conv_qs = AssistantMemoryEntry.objects.filter(
             user_assistant=assistant,
             entry_type=AssistantMemoryEntry.EntryType.CONVERSATION,
         )
-
         if exclude_session_id:
-            queryset = queryset.exclude(session_id=exclude_session_id)
+            conv_qs = conv_qs.exclude(session_id=exclude_session_id)
 
-        entries = queryset.order_by('-created_at')[:limit]
+        session_stats = (
+            conv_qs
+            .values('session_id')
+            .annotate(
+                first_time=Min('created_at'),
+                last_time=Max('created_at'),
+                msg_count=Count('id'),
+            )
+            .order_by('-last_time')[:session_limit]
+        )
 
-        # Reverse to get chronological order
-        return [
-            {"role": e.role, "content": e.content}
-            for e in reversed(list(entries))
-        ]
+        sessions = []
+        for stat in session_stats:
+            first_user_msg = (
+                conv_qs
+                .filter(session_id=stat['session_id'], role='user')
+                .order_by('created_at')
+                .first()
+            )
+            if first_user_msg:
+                topic = first_user_msg.content[:150]
+                if len(first_user_msg.content) > 150:
+                    topic += "..."
+                sessions.append({
+                    'topic': topic,
+                    'date': stat['last_time'].strftime('%Y-%m-%d'),
+                    'turns': stat['msg_count'],
+                })
+
+        # --- User facts / preferences ---
+        facts_qs = AssistantMemoryEntry.objects.filter(
+            user_assistant=assistant,
+            entry_type=AssistantMemoryEntry.EntryType.FACT,
+        ).order_by('-created_at')[:20]
+
+        facts = [e.content for e in facts_qs]
+
+        if not sessions and not facts:
+            return {}
+
+        return {"sessions": sessions, "facts": facts}
 
     def clear_session(self, user_id: str, session_id: str) -> int:
         """Clear all messages for a specific session.

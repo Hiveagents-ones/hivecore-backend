@@ -637,7 +637,7 @@ decisions:
         conversation_history: list[dict[str, str]],
         user_message: str,
         attachments: list[FileAttachment] | None = None,
-        aa_memory_context: list[dict[str, str]] | None = None,
+        aa_memory_context: dict | None = None,
         existing_requirements: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, str]]:
         """Build messages list for LLM call.
@@ -646,21 +646,38 @@ decisions:
             conversation_history: Previous messages in current conversation
             user_message: The new user message
             attachments: Optional file attachments for the current message
-            aa_memory_context: Optional AA memory from previous conversations
+            aa_memory_context: Optional user profile context from previous conversations
             existing_requirements: Current requirements in this conversation
         """
         # Build system prompt with AA memory context
         system_content = self.SYSTEM_PROMPT
 
-        # Add AA memory context (previous conversation history)
+        # Add AA memory context (user profile from previous conversations)
         if aa_memory_context:
-            memory_summary = "\n\n## 用户历史对话记忆\n\n"
-            memory_summary += "以下是用户在之前对话中讨论过的内容，请参考这些信息来提供更好的服务：\n\n"
-            for msg in aa_memory_context[-20:]:  # Limit to last 20 messages
-                role_label = "用户" if msg['role'] == 'user' else "助手"
-                content = msg['content'][:500] + "..." if len(msg['content']) > 500 else msg['content']
-                memory_summary += f"**{role_label}**: {content}\n\n"
-            system_content += memory_summary
+            sessions = aa_memory_context.get("sessions", [])
+            facts = aa_memory_context.get("facts", [])
+
+            if sessions or facts:
+                memory_section = "\n\n## 用户背景信息（仅供参考）\n\n"
+                memory_section += (
+                    "**重要规则**：以下信息仅作为背景了解。"
+                    "**严禁主动提及历史话题**，只有当用户自己提到相关内容时才可引用。"
+                    "每次对话都应当作全新对话对待。\n\n"
+                )
+
+                if facts:
+                    memory_section += "### 已知用户偏好\n"
+                    for fact in facts:
+                        memory_section += f"- {fact}\n"
+                    memory_section += "\n"
+
+                if sessions:
+                    memory_section += "### 历史对话主题\n"
+                    for s in sessions:
+                        memory_section += f"- [{s['date']}] {s['topic']}（{s['turns']}条消息）\n"
+                    memory_section += "\n"
+
+                system_content += memory_section
 
         # Add existing requirements context with IDs for incremental updates
         if existing_requirements:
@@ -961,7 +978,7 @@ decisions:
         conversation_history: list[dict[str, str]],
         user_message: str,
         attachments: list[FileAttachment] | None = None,
-        aa_memory_context: list[dict[str, str]] | None = None,
+        aa_memory_context: dict | None = None,
         existing_requirements: list[dict[str, Any]] | None = None,
         max_retries: int = 2,
     ) -> ChatResponse:
@@ -973,7 +990,7 @@ decisions:
             conversation_history: Previous messages in format [{'type': 'user'|'assistant', 'content': str}]
             user_message: The new user message
             attachments: Optional file attachments for context
-            aa_memory_context: Optional AA memory from previous conversations
+            aa_memory_context: Optional user profile context from previous conversations
             existing_requirements: Current requirements in this conversation (for incremental updates)
             max_retries: Maximum number of retries if tool use fails
 
@@ -1172,7 +1189,7 @@ decisions:
         conversation_history: list[dict[str, str]],
         user_message: str,
         attachments: list[FileAttachment] | None = None,
-        aa_memory_context: list[dict[str, str]] | None = None,
+        aa_memory_context: dict | None = None,
         existing_requirements: list[dict[str, Any]] | None = None,
     ) -> ChatResponse:
         """Synchronous version of chat."""
@@ -1186,7 +1203,7 @@ decisions:
         conversation_history: list[dict[str, str]],
         user_message: str,
         attachments: list[FileAttachment] | None = None,
-        aa_memory_context: list[dict[str, str]] | None = None,
+        aa_memory_context: dict | None = None,
         existing_requirements: list[dict[str, Any]] | None = None,
     ):
         """Stream chat response with Tool Use for structured requirement extraction.
@@ -1195,7 +1212,7 @@ decisions:
             conversation_history: Previous messages in format [{'type': 'user'|'assistant', 'content': str}]
             user_message: The new user message
             attachments: Optional file attachments for context
-            aa_memory_context: Optional AA memory from previous conversations
+            aa_memory_context: Optional user profile context from previous conversations
             existing_requirements: Current requirements in this conversation (for incremental updates)
 
         Yields:
