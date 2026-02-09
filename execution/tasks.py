@@ -3671,6 +3671,8 @@ def _gather_information(requirement: str) -> dict:
     # Step 3.5: LLM-based relevance filtering (generic, task-agnostic)
     if len(collected_items) > 5:
         try:
+            import asyncio
+            import re
             from execution.hivecore_runner import initialize_llm_for_task
             llm = initialize_llm_for_task()
             items_text = "\n".join(
@@ -3699,7 +3701,6 @@ def _gather_information(requirement: str) -> dict:
                 elif isinstance(block, dict) and block.get("type") == "text":
                     raw_indices += block.get("text", "")
 
-            import re
             indices = [
                 int(x) - 1
                 for x in re.findall(r'\d+', raw_indices)
