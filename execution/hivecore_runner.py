@@ -2502,10 +2502,23 @@ cat /workspace/assets/research_data.md
         workspace_dir=workspace_dir,
     )
 
+    # 将 agent_context 附加到 agent 实例，供工具调用时自动注入
+    # agent_context 包含 role, expertise, gathered_info_summary 等
+    if agent_context:
+        agent._agent_context = agent_context
+    # 将 gathered_info summary 附加到 agent_context，确保 Claude Code 能收到调研数据
+    if gathered_information and gathered_information.get('status') == 'completed':
+        if not hasattr(agent, '_agent_context') or agent._agent_context is None:
+            agent._agent_context = {}
+        summary = gathered_information.get('summary', '')
+        if summary:
+            agent._agent_context['gathered_info_summary'] = summary[:3000]
+
     logger.info(
         f"[create_agent_for_task] Created agent {agent_id} for node {node_id}, "
         f"with gathered_info={'yes' if gathered_information else 'no'}, "
-        f"agent_context={'yes' if agent_context else 'no'}"
+        f"agent_context={'yes' if agent_context else 'no'}, "
+        f"_agent_context={'yes' if getattr(agent, '_agent_context', None) else 'no'}"
     )
     return agent
 

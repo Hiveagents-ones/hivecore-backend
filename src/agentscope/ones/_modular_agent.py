@@ -923,6 +923,24 @@ class ModularAgent(AgentBase):
                                         f"value={getattr(self, 'workspace_dir', 'N/A')}"
                                     )
 
+                            # Auto-inject agent_context for claude_code tools
+                            # This activates _build_agent_context_prompt()
+                            # in _claude_code.py
+                            if "agent_context" not in tool_input:
+                                _ctx = getattr(self, "_agent_context", None)
+                                if _ctx:
+                                    tool_input = (
+                                        dict(tool_input)
+                                        if not isinstance(tool_input, dict)
+                                        else tool_input
+                                    )
+                                    tool_input["agent_context"] = _ctx
+                                    logger.warning(
+                                        f"[{self.id}] Auto-injected "
+                                        f"agent_context for "
+                                        f"tool={tool_name}"
+                                    )
+
                         # Notify observer: tool call starting
                         if observer:
                             observer.on_tool_call_start(self.id, tool_name, tool_input)

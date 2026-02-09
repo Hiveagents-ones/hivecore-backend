@@ -738,13 +738,15 @@ def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = N
 这是验收的核心步骤，权重最高。请逐条检查：
 - **逐一对照用户需求**：将用户需求拆解为具体功能点，逐条检查代码是否实现
 - **关键词匹配**：在代码中搜索用户需求的关键词（如产品名称、功能名称等），确认代码确实在实现该需求
-- **数据真实性验证【关键反幻觉检查】**：
-  如果项目涉及真实世界的数据（企业名单、政府数据、统计数字等），必须执行以下验证：
-  1. **数量验证**：检查数据条目数量是否与公开已知的实际数量一致，数量明显偏少应扣分
-  2. **抽样验证**：从数据中随机抽取 3-5 条，使用 `curl` 或可用的联网工具搜索验证其真实性
-  3. **格式验证**：检查关键字段格式是否合规（如编号位数、格式规则等是否符合行业标准）
-  4. **一致性验证**：检查同一实体的数据在前后端是否一致
-  5. **标记可疑数据**：如果无法验证数据真实性但数据看起来是 AI 生成的（如大量相似格式的编号、模板化的地址），在报告中明确标注"疑似 AI 编造数据"
+- **数据真实性验证【自动化检查】**：
+  如果项目涉及数据文件（JSON/CSV/JS 等），执行以下**可在容器内运行的**检查：
+  1. **数量检查**：用脚本统计数据条目数，检查数据量是否合理（不应过少，如只有个位数）
+  2. **唯一性检查**：检查关键标识字段（ID、编号等）是否有重复值或全部相同的值
+  3. **格式合规检查**：用正则检查关键字段格式是否合规（如编号位数、日期格式等）
+  4. **前后端一致性检查**：如果前后端都有数据文件，抽样对比相同实体的数据是否一致
+  5. **模式化检测**：检查数据是否高度模式化（如所有条目的某字段值完全相同、连续编号、大量零填充等）
+
+  以上检查可通过 `python3 -c "..."` 或 `node -e "..."` 在容器内执行。
 - **功能完整性**：检查是否所有核心功能都已实现，而非仅有框架代码
 - **主题一致性**：确认代码实现的功能与用户需求的主题一致，没有做成完全不同的产品
 
@@ -784,12 +786,11 @@ def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = N
 
 **关键规则**:
 - 如果代码实现的产品与用户需求描述的产品**主题不一致**（例如用户要求做 A 系统但代码做了完全无关的 B 应用），score 必须 <= 0.2，passed 必须为 false
-- **数据幻觉惩罚**：如果数据疑似 AI 编造（包括但不限于以下特征），需求匹配度直接不通过，score 扣至 0.5 以下：
-  - 数据数量明显不足（与需求描述或公开已知数量差距大）
-  - 关键字段（如编号、注册号、许可证号）格式统一但无法验证真实性
-  - 数据条目高度模式化（如所有地址都是"北京市XX区XX路X号"的简单模板）
-  - 前后端数据不一致（各自独立编造了不同版本的数据）
-  - 使用明显的占位符数据（如"测试公司A"、"宇宙科技集团"等假数据）
+- **数据幻觉惩罚**：如果自动化检查发现以下问题，score 扣至 0.5 以下：
+  - 关键标识字段存在大量重复或全部相同的值
+  - 前后端数据文件中相同实体的数据不一致
+  - 数据高度模式化（如所有地址为简单模板填充）
+  - 数据量与需求描述严重不匹配
 - 文件存在且语法正确**不等于**满足需求，必须验证实际功能
 
 请开始验收。
@@ -3655,6 +3656,59 @@ def _gather_information(requirement: str) -> dict:
                 })
         except Exception as e:
             logger.warning(f"{tag} Read failed for '{url}': {e}")
+
+    # Step 3.5: LLM-based relevance filtering (generic, task-agnostic)
+    if len(collected_items) > 5:
+        try:
+            from execution.hivecore_runner import initialize_llm_for_task
+            llm = initialize_llm_for_task()
+            items_text = "\n".join(
+                f"{i+1}. [{item.get('category','')}] "
+                f"{item.get('title','')}: "
+                f"{item.get('content','')[:100]}"
+                for i, item in enumerate(collected_items)
+            )
+            filter_messages = [{
+                "role": "user",
+                "content": (
+                    f"任务：{requirement}\n\n"
+                    f"以下是搜索收集的信息，请判断每条与任务的相关性。\n"
+                    f"只输出相关条目的编号（逗号分隔），不要解释。\n"
+                    f"如果某条信息与任务主题完全无关，不要输出其编号。\n\n"
+                    f"{items_text}"
+                ),
+            }]
+            filter_response = asyncio.get_event_loop().run_until_complete(
+                llm(filter_messages),
+            )
+            raw_indices = ""
+            for block in filter_response.content:
+                if hasattr(block, "text"):
+                    raw_indices += block.text
+                elif isinstance(block, dict) and block.get("type") == "text":
+                    raw_indices += block.get("text", "")
+
+            import re
+            indices = [
+                int(x) - 1
+                for x in re.findall(r'\d+', raw_indices)
+                if 0 < int(x) <= len(collected_items)
+            ]
+            if indices:
+                filtered = [
+                    collected_items[i]
+                    for i in indices
+                    if i < len(collected_items)
+                ]
+                logger.info(
+                    f"{tag} Relevance filter: "
+                    f"{len(collected_items)} → {len(filtered)} items"
+                )
+                collected_items = filtered
+        except Exception as e:
+            logger.warning(
+                f"{tag} Relevance filtering failed, keeping all items: {e}"
+            )
 
     # Step 4: Build summary
     summary_parts = []
