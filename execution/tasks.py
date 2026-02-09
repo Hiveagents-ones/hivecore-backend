@@ -3722,14 +3722,53 @@ def _gather_information(requirement: str) -> dict:
                 f"{tag} Relevance filtering failed, keeping all items: {e}"
             )
 
-    # Step 4: Build summary
-    summary_parts = []
+    # Step 4: Build summary (LLM consolidation or simple fallback)
+    raw_parts = []
     for item in collected_items[:15]:
         title = item.get('title', '').strip()
         snippet = item.get('content', '').strip()[:200]
         if title:
-            summary_parts.append(f"- {title}: {snippet}")
-    summary = '\n'.join(summary_parts)
+            raw_parts.append(f"- {title}: {snippet}")
+    raw_summary = '\n'.join(raw_parts)
+
+    # Step 4.5: LLM-based consolidation — merge duplicates, pick latest
+    summary = raw_summary
+    if len(collected_items) > 3:
+        try:
+            import asyncio
+            from execution.hivecore_runner import initialize_llm_for_task
+            _llm = initialize_llm_for_task()
+            consolidate_messages = [{
+                "role": "user",
+                "content": (
+                    f"任务：{requirement}\n\n"
+                    f"以下是搜索收集的原始信息，可能包含同一数据的不同版本：\n"
+                    f"{raw_summary}\n\n"
+                    f"请合并去重，输出一份简洁的事实摘要：\n"
+                    f"1. 如果有多个版本的同类数据，只保留最新的\n"
+                    f"2. 标注数据的时间和来源\n"
+                    f"3. 提取关键数字和具体条目\n"
+                    f"直接输出摘要，不要解释过程。"
+                ),
+            }]
+            consolidate_resp = asyncio.get_event_loop().run_until_complete(
+                _llm(consolidate_messages),
+            )
+            consolidated = ""
+            for block in consolidate_resp.content:
+                if hasattr(block, "text"):
+                    consolidated += block.text
+                elif isinstance(block, dict) and block.get("type") == "text":
+                    consolidated += block.get("text", "")
+            consolidated = consolidated.strip()
+            if consolidated and len(consolidated) > 50:
+                summary = consolidated
+                logger.info(
+                    f"{tag} Consolidated summary: "
+                    f"{len(raw_summary)} → {len(summary)} chars"
+                )
+        except Exception as e:
+            logger.warning(f"{tag} Consolidation failed, using raw: {e}")
 
     return {
         'analysis': f'通过 {provider_name} 搜索收集了 {len(collected_items)} 条信息，搜索查询: {queries}',
