@@ -2512,7 +2512,7 @@ cat /workspace/assets/research_data.md
             agent._agent_context = {}
         summary = gathered_information.get('summary', '')
         if summary:
-            agent._agent_context['gathered_info_summary'] = summary[:3000]
+            agent._agent_context['gathered_info_summary'] = summary[:5000]
 
     logger.info(
         f"[create_agent_for_task] Created agent {agent_id} for node {node_id}, "

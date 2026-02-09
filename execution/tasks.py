@@ -3779,7 +3779,7 @@ def _gather_information(requirement: str) -> dict:
     return {
         'analysis': f'通过 {provider_name} 搜索收集了 {len(collected_items)} 条信息，搜索查询: {queries}',
         'collected_items': collected_items,
-        'summary': summary[:3000],
+        'summary': summary[:5000],
         'recommendations': [],
         'search_queries': queries,
         'provider': provider_name,

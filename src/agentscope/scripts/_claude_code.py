@@ -407,7 +407,11 @@ def _build_agent_context_prompt(agent_context: dict | None) -> str:
 
     if gathered_info:
         sections.append("【重要参考数据 - 必须使用】")
-        sections.append("以下是通过网络搜索收集的真实数据，开发时必须使用，禁止编造：")
+        sections.append(
+            "以下是通过网络搜索收集的真实数据摘要，开发时必须使用，禁止编造。\n"
+            "完整数据（含详细列表）在 /workspace/assets/research_data.md 文件中，"
+            "请先读取该文件获取完整内容："
+        )
         sections.append(gathered_info)
         sections.append("")
 
