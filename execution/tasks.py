@@ -3673,7 +3673,14 @@ def _gather_information(requirement: str) -> dict:
             logger.warning(f"{tag} Read failed for '{url}': {e}")
 
     # Step 3.5: LLM-based relevance filtering (generic, task-agnostic)
-    if len(collected_items) > 5:
+    # Split: detailed_content items are always kept (already high-value)
+    detailed_items = [
+        i for i in collected_items if i.get('category') == 'detailed_content'
+    ]
+    filterable_items = [
+        i for i in collected_items if i.get('category') != 'detailed_content'
+    ]
+    if len(filterable_items) > 5:
         try:
             import asyncio
             import re
@@ -3683,7 +3690,7 @@ def _gather_information(requirement: str) -> dict:
                 f"{i+1}. [{item.get('category','')}] "
                 f"{item.get('title','')}: "
                 f"{item.get('content','')[:100]}"
-                for i, item in enumerate(collected_items)
+                for i, item in enumerate(filterable_items)
             )
             filter_messages = [{
                 "role": "user",
@@ -3708,23 +3715,29 @@ def _gather_information(requirement: str) -> dict:
             indices = [
                 int(x) - 1
                 for x in re.findall(r'\d+', raw_indices)
-                if 0 < int(x) <= len(collected_items)
+                if 0 < int(x) <= len(filterable_items)
             ]
             if indices:
                 filtered = [
-                    collected_items[i]
+                    filterable_items[i]
                     for i in indices
-                    if i < len(collected_items)
+                    if i < len(filterable_items)
                 ]
                 logger.info(
                     f"{tag} Relevance filter: "
-                    f"{len(collected_items)} → {len(filtered)} items"
+                    f"{len(filterable_items)} → {len(filtered)} items "
+                    f"(+{len(detailed_items)} detailed kept)"
                 )
-                collected_items = filtered
+                collected_items = filtered + detailed_items
+            else:
+                collected_items = filterable_items + detailed_items
         except Exception as e:
             logger.warning(
                 f"{tag} Relevance filtering failed, keeping all items: {e}"
             )
+            collected_items = filterable_items + detailed_items
+    else:
+        collected_items = filterable_items + detailed_items
 
     # Step 4: Build summary (LLM consolidation or simple fallback)
     raw_parts = []
