@@ -3728,16 +3728,16 @@ def _gather_information(requirement: str) -> dict:
                     f"{len(filterable_items)} → {len(filtered)} items "
                     f"(+{len(detailed_items)} detailed kept)"
                 )
-                collected_items = filtered + detailed_items
+                collected_items = detailed_items + filtered
             else:
-                collected_items = filterable_items + detailed_items
+                collected_items = detailed_items + filterable_items
         except Exception as e:
             logger.warning(
                 f"{tag} Relevance filtering failed, keeping all items: {e}"
             )
-            collected_items = filterable_items + detailed_items
+            collected_items = detailed_items + filterable_items
     else:
-        collected_items = filterable_items + detailed_items
+        collected_items = detailed_items + filterable_items
 
     # Step 4: Build summary (LLM consolidation or simple fallback)
     raw_parts = []
