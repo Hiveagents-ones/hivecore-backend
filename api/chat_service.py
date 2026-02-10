@@ -1338,8 +1338,22 @@ decisions:
                                                     brace_depth -= 1
                                                     if brace_depth == 0 and obj_start >= 0:
                                                         complete_objects += 1
-                                                        # Signal requirement completion
                                                         if complete_objects > requirement_index:
+                                                            # Parse the complete requirement object and send its content
+                                                            obj_text = array_content[obj_start:i + 1]
+                                                            try:
+                                                                obj_data = json.loads(obj_text)
+                                                                yield {
+                                                                    'type': 'requirement',
+                                                                    'index': requirement_index,
+                                                                    'requirement': {
+                                                                        'content': obj_data.get('content', ''),
+                                                                        'type': obj_data.get('type', 'requirement'),
+                                                                        'delivery_standards': obj_data.get('delivery_standards', []),
+                                                                    }
+                                                                }
+                                                            except (json.JSONDecodeError, ValueError):
+                                                                pass
                                                             yield {'type': 'requirement_end', 'index': requirement_index}
                                                             requirement_index += 1
                                                         obj_start = -1
