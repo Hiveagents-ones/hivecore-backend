@@ -674,6 +674,64 @@ def _serialize_tool_result(result):
         return {'error': 'Unable to serialize tool result'}
 
 
+def _get_structured_requirements(execution_round) -> list[dict] | None:
+    """从 ExecutionRound 关联的 Project 获取结构化需求列表。
+
+    Args:
+        execution_round: ExecutionRound 实例（需预加载 project）
+
+    Returns:
+        结构化需求列表，每项含 id/content/acceptance_criteria；无法获取时返回 None
+    """
+    try:
+        project = execution_round.project
+        if not project or not project.main_conversation:
+            return None
+        db_requirements = list(
+            project.main_conversation.requirements.prefetch_related(
+                "delivery_standards"
+            ).order_by("created_at")
+        )
+        if not db_requirements:
+            return None
+        result = []
+        for i, db_req in enumerate(db_requirements, 1):
+            req_id = f"req-{i:03d}"
+            acceptance_criteria = [
+                ds.content for ds in db_req.delivery_standards.order_by("order")
+            ]
+            result.append({
+                "id": req_id,
+                "content": db_req.content,
+                "acceptance_criteria": acceptance_criteria,
+            })
+        return result
+    except Exception:
+        return None
+
+
+def _is_per_requirement_format(json_obj: dict) -> bool:
+    """检测是否为按需求分组格式 (keys 为 req-001, req-002...)。
+
+    Args:
+        json_obj: 待检测的 JSON 对象
+
+    Returns:
+        True 如果符合按需求分组格式
+    """
+    import re
+
+    if not isinstance(json_obj, dict) or not json_obj:
+        return False
+    req_pattern = re.compile(r'^req-\d{3}$')
+    keys = list(json_obj.keys())
+    matching = [k for k in keys if req_pattern.match(k)]
+    if matching and len(matching) == len(keys):
+        first_val = json_obj[matching[0]]
+        return isinstance(first_val, dict) and 'is_passed' in first_val
+    return False
+
+
 def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = None) -> str:
     """构建验收 prompt，让 Claude Code 在容器中执行全面验收。
 
@@ -685,6 +743,9 @@ def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = N
         验收 prompt 字符串
     """
     requirement = execution_round.requirement_text or "项目需求未指定"
+
+    # 获取结构化需求列表（用于按需求逐一验收）
+    structured_requirements = _get_structured_requirements(execution_round)
 
     # 构建上轮反馈提示（如果有）
     previous_feedback_section = ""
@@ -708,55 +769,72 @@ def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = N
 **请重点检查上述失败项是否已被修复，同时确保修复没有引入新问题。**
 """
 
-    return f"""你是一个严格的项目验收专家。请对当前工作区的项目进行全面验收测试。
-{previous_feedback_section}
+    # 构建需求匹配度验证步骤（按需求分组 vs 整体）
+    if structured_requirements:
+        # 按需求逐一列出验收要求
+        req_details = ""
+        for req in structured_requirements:
+            req_details += f"\n#### {req['id']}: {req['content']}\n"
+            if req['acceptance_criteria']:
+                req_details += "交付标准:\n"
+                for j, criterion in enumerate(req['acceptance_criteria'], 1):
+                    req_details += f"  {j}. {criterion}\n"
+            else:
+                req_details += "（无具体交付标准，请根据需求内容自行判断）\n"
 
-## 用户需求
-{requirement}
+        requirement_check_section = f"""### 3. 需求逐条验证（最重要的步骤）
+这是验收的核心步骤，权重最高。请**逐个需求**对照交付物检查：
+{req_details}
+对于每个需求：
+- **交付物对照**：检查交付物中是否包含该需求要求的内容或功能
+- **完整性检查**：确认该需求的所有交付标准都已满足，而非仅有部分或框架性内容
+- **一致性检查**：确认交付物中该部分的内容与需求描述的主题一致
 
-## 验收步骤
+举例：如果需求是"提供竞品分析报告"，则需检查报告是否存在、是否包含了真实的竞品数据、分析是否有深度；如果需求是"实现用户登录功能"，则需检查登录相关的代码逻辑是否完整可运行。"""
 
-请按以下步骤执行验收，**每一步都必须严格对照用户需求**：
+        # 按需求分组的 JSON 输出格式
+        req_ids_example = ", ".join(
+            f'"{r["id"]}"' for r in structured_requirements[:2]
+        )
+        output_format_section = f"""## 输出要求
 
-### 1. 文件检查
-- 列出工作区中的所有文件（使用 ls -la 或 find 命令）
-- 检查关键文件是否存在（index.html, package.json, main.py, app.py 等）
-- 检查文件是否非空
+验收完成后，请输出：
 
-### 2. 依赖和构建（如适用）
-- 如果有 package.json: 检查是否能运行 `npm install`（如果 node_modules 不存在）
-- 如果有 requirements.txt: 检查是否能运行 `pip install -r requirements.txt`
-- 如果有构建脚本: 尝试运行构建命令
+1. **验收报告**（人类可读的总结）
 
-### 3. 语法检查
-- HTML: 检查基本结构是否完整（有 html, head, body 标签）
-- JavaScript: 使用 `node --check <file>` 检查语法
-- Python: 使用 `python -m py_compile <file>` 检查语法
-- CSS: 检查是否有明显语法错误
+2. **JSON 结果**（必须包含，用于系统解析）——请按需求 ID 逐一输出：
+```json
+{{
+  {req_ids_example}, ...（每个需求一个 key）
+}}
+```
 
-### 4. 需求匹配度验证（最重要的步骤）
+每个需求的格式：
+```json
+{{
+  "req-001": {{
+    "is_passed": true或false,
+    "pass_rate": 0.0到1.0之间的数字,
+    "criteria_results": [
+      {{"criterion": "交付标准原文", "passed": true或false, "reason": null或"未通过原因"}}
+    ]
+  }}
+}}
+```
+
+如果某个需求没有具体交付标准，`criteria_results` 可以只包含一条根据需求内容自行评估的结果。"""
+    else:
+        # 回退到整体格式（无结构化需求时）
+        requirement_check_section = """### 3. 需求匹配度验证（最重要的步骤）
 这是验收的核心步骤，权重最高。请逐条检查：
-- **逐一对照用户需求**：将用户需求拆解为具体功能点，逐条检查代码是否实现
-- **关键词匹配**：在代码中搜索用户需求的关键词（如产品名称、功能名称等），确认代码确实在实现该需求
-- **数据真实性验证【自动化检查】**：
-  如果项目涉及数据文件（JSON/CSV/JS 等），执行以下**可在容器内运行的**检查：
-  1. **数量检查**：用脚本统计数据条目数，检查数据量是否合理（不应过少，如只有个位数）
-  2. **唯一性检查**：检查关键标识字段（ID、编号等）是否有重复值或全部相同的值
-  3. **格式合规检查**：用正则检查关键字段格式是否合规（如编号位数、日期格式等）
-  4. **前后端一致性检查**：如果前后端都有数据文件，抽样对比相同实体的数据是否一致
-  5. **模式化检测**：检查数据是否高度模式化（如所有条目的某字段值完全相同、连续编号、大量零填充等）
+- **逐一对照用户需求**：将用户需求拆解为具体要点，逐条检查交付物是否满足
+- **交付物对照**：在交付物中搜索与需求相关的关键词或内容，确认交付物确实在满足该需求
+- **完整性检查**：检查是否所有核心要点都已覆盖，而非仅有框架性内容
+- **一致性检查**：确认交付物的实际内容与用户需求的主题一致
 
-  以上检查可通过 `python3 -c "..."` 或 `node -e "..."` 在容器内执行。
-- **功能完整性**：检查是否所有核心功能都已实现，而非仅有框架代码
-- **主题一致性**：确认代码实现的功能与用户需求的主题一致，没有做成完全不同的产品
+举例：如果需求是"编写市场调研方案"，检查方案是否涵盖了调研目标、方法、样本等要素；如果需求是"开发一个计算器应用"，检查代码是否实现了计算逻辑而非仅有空壳。"""
 
-### 5. 功能验证
-- 检查代码是否实现了用户需求的核心功能
-- 对于 Web 项目：检查 HTML 结构、JS 逻辑、样式
-- 对于后端项目：检查 API 路由、数据处理逻辑
-- 如果可以启动服务，尝试启动并验证基本功能
-
-## 输出要求
+        output_format_section = """## 输出要求
 
 验收完成后，请输出：
 
@@ -769,29 +847,51 @@ def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = N
   "score": 0.0到1.0之间的数字,
   "summary": "一句话总结验收结果",
   "checks": [
-    {{"name": "文件检查", "passed": true或false, "output": "检查详情"}},
-    {{"name": "语法检查", "passed": true或false, "output": "检查详情"}},
-    {{"name": "需求匹配度", "passed": true或false, "output": "逐条需求对照结果"}},
-    {{"name": "功能验证", "passed": true或false, "output": "检查详情"}}
+    {{"name": "检查项名称", "passed": true或false, "output": "检查详情"}}
   ]
 }}
-```
+```"""
+
+    return f"""你是一个严格的项目验收专家。请对当前工作区的项目交付物进行全面验收。
+{previous_feedback_section}
+
+## 用户需求
+{requirement}
+
+## 验收步骤
+
+请按以下步骤执行验收，**每一步都必须严格对照用户需求**：
+
+### 1. 交付物概览
+- 列出工作区中的所有文件和目录结构
+- 识别交付物的类型和组成（例如：代码项目、文档、数据文件、设计稿等）
+- 检查关键交付物是否存在且非空
+
+### 2. 交付物质量检查（根据交付物类型选择适用项）
+- **如果是代码项目**：检查语法正确性、依赖是否完整、能否正常构建或运行
+- **如果是文档/报告**：检查内容结构是否完整、是否有实质性内容而非占位符
+- **如果包含数据**：检查数据量是否合理、是否存在明显的重复或模式化填充
+- 根据交付物实际类型，选择合适的验证方式
+
+{requirement_check_section}
+
+### 4. 综合评估
+- 结合以上检查结果，评估交付物整体是否满足用户需求
+- 如果交付物存在但内容与需求主题完全不一致，应判定为不通过
+
+{output_format_section}
 
 **评分标准（严格执行）**:
-- 1.0: 完全满足需求，所有功能点都已实现，无错误
-- 0.8-0.9: 实现了大部分核心功能，有小问题但不影响主要使用
-- 0.6-0.7: 实现了部分功能，但有明显缺失或问题
-- 0.3-0.5: 仅有框架代码，核心功能缺失严重
-- 0.0-0.2: 代码与用户需求完全不匹配，或做成了完全不同的产品
+- 1.0: 完全满足需求，所有要点都已覆盖，无明显问题
+- 0.8-0.9: 覆盖了大部分核心要点，有小问题但不影响主要使用
+- 0.6-0.7: 覆盖了部分要点，但有明显缺失或问题
+- 0.3-0.5: 仅有框架性内容，核心要点缺失严重
+- 0.0-0.2: 交付物与用户需求完全不匹配
 
 **关键规则**:
-- 如果代码实现的产品与用户需求描述的产品**主题不一致**（例如用户要求做 A 系统但代码做了完全无关的 B 应用），score 必须 <= 0.2，passed 必须为 false
-- **数据幻觉惩罚**：如果自动化检查发现以下问题，score 扣至 0.5 以下：
-  - 关键标识字段存在大量重复或全部相同的值
-  - 前后端数据文件中相同实体的数据不一致
-  - 数据高度模式化（如所有地址为简单模板填充）
-  - 数据量与需求描述严重不匹配
-- 文件存在且语法正确**不等于**满足需求，必须验证实际功能
+- 如果交付物的实际内容与用户需求描述的**主题不一致**（例如用户要求做 A 但交付物是完全无关的 B），score 必须 <= 0.2，passed 必须为 false
+- **内容真实性**：如果发现交付物中存在大量占位符、虚假数据、重复填充等问题，score 应酌情下调
+- 交付物存在**不等于**满足需求，必须验证实际内容与需求的匹配度
 
 请开始验收。
 """
@@ -800,11 +900,15 @@ def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = N
 def _parse_acceptance_result(result_data: dict) -> dict:
     """从 Claude Code 输出中解析验收结果。
 
+    支持两种格式：
+    1. 按需求分组格式: {"req-001": {"is_passed": ..., "pass_rate": ..., "criteria_results": [...]}, ...}
+    2. 整体格式: {"passed": ..., "score": ..., "summary": ..., "checks": [...]}
+
     Args:
         result_data: 工具执行结果（序列化后的 ToolResponse）
 
     Returns:
-        验收结果字典: {passed, score, summary, checks}
+        验收结果字典（按需求分组格式或整体格式）
     """
     import re
     import json
@@ -822,8 +926,13 @@ def _parse_acceptance_result(result_data: dict) -> dict:
 
     # 尝试提取 JSON 块（多种模式）
     json_patterns = [
-        r'```json\s*(\{.*?\})\s*```',
-        r'```\s*(\{[^`]*"passed"[^`]*\})\s*```',
+        # 匹配 ```json ... ```（贪婪模式，可捕获嵌套对象）
+        r'```json\s*(\{.*\})\s*```',
+        # 匹配 ``` ... ``` 中含 "passed" 或 "is_passed" 的块
+        r'```\s*(\{[^`]*(?:"passed"|"is_passed")[^`]*\})\s*```',
+        # 匹配含 "req-\d{3}" 嵌套结构的独立 JSON
+        r'(\{[^`]*"req-\d{3}"[^`]*\})',
+        # 匹配浅层 "passed" JSON（无嵌套）
         r'(\{[^{}]*"passed"\s*:\s*(?:true|false)[^{}]*\})',
     ]
 
@@ -832,6 +941,10 @@ def _parse_acceptance_result(result_data: dict) -> dict:
         for match in matches:
             try:
                 result = json.loads(match)
+                # 优先检测按需求分组格式
+                if _is_per_requirement_format(result):
+                    return result
+                # 整体格式
                 if 'passed' in result:
                     return {
                         'passed': bool(result.get('passed', False)),
@@ -860,6 +973,8 @@ def _parse_acceptance_result(result_data: dict) -> dict:
     pass_keywords = [
         '"passed": true',
         '"passed":true',
+        '"is_passed": true',
+        '"is_passed":true',
         '验收通过',
         '全部通过',
         '验收结论: 通过',
@@ -886,6 +1001,92 @@ def _parse_acceptance_result(result_data: dict) -> dict:
         'summary': text[:500] if len(text) > 500 else text,
         'checks': [],
     }
+
+
+def _extract_report_text(result_data) -> str:
+    """Extract MD report text from tool execution result (removing JSON blocks).
+
+    Args:
+        result_data: Raw tool execution result (dict with content blocks, str, etc.)
+
+    Returns:
+        `str`:
+            Cleaned markdown report text with JSON blocks removed
+    """
+    import re
+
+    text = ""
+    if isinstance(result_data, dict) and 'content' in result_data:
+        for block in result_data['content']:
+            if isinstance(block, dict) and 'text' in block:
+                text += block['text']
+    elif isinstance(result_data, str):
+        text = result_data
+    else:
+        text = str(result_data)
+
+    # Remove JSON code blocks
+    text = re.sub(r'```json\s*\{.*?\}\s*```', '', text, flags=re.DOTALL)
+    text = re.sub(
+        r'```\s*\{[^`]*(?:"passed"|"is_passed"|"req-\d{3}")[^`]*\}\s*```',
+        '', text, flags=re.DOTALL,
+    )
+    return text.strip()
+
+
+def _save_acceptance_report(execution_round, report_text: str, round_number: int) -> str | None:
+    """Save acceptance report as ExecutionArtifact and upload to S3.
+
+    Args:
+        execution_round: ExecutionRound instance
+        report_text (`str`):
+            Markdown report content
+        round_number (`int`):
+            Current execution round number
+
+    Returns:
+        `str | None`:
+            Artifact ID string if saved successfully, None otherwise
+    """
+    # 来源: execution/models.py:396 (ExecutionArtifact)
+    from execution.models import ExecutionArtifact
+    # 来源: execution/storage.py:390 (store_artifact_content)
+    from execution.storage import store_artifact_content
+
+    if not report_text or len(report_text) < 20:
+        return None
+
+    file_path = f'reports/acceptance_report_round_{round_number}.md'
+    file_name = f'acceptance_report_round_{round_number}.md'
+
+    try:
+        content_for_db, content_hash, size_bytes, s3_key = store_artifact_content(
+            execution_round_id=str(execution_round.id),
+            file_path=file_path,
+            content=report_text,
+            content_type='text/markdown',
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
+            project_id=execution_round.project_id,
+        )
+
+        artifact, _created = ExecutionArtifact.objects.update_or_create(
+            execution_round=execution_round,
+            file_path=file_path,
+            defaults={
+                'tenant': execution_round.tenant,
+                'artifact_type': 'document',
+                'file_name': file_name,
+                'language': 'markdown',
+                'content': content_for_db,
+                'content_hash': content_hash,
+                'size_bytes': size_bytes,
+                's3_key': s3_key,
+            },
+        )
+        return str(artifact.id)
+    except Exception as e:
+        logger.warning(f"[_save_acceptance_report] Failed to save report: {e}")
+        return None
 
 
 @shared_task(bind=True, max_retries=0, time_limit=3600, soft_time_limit=3500)
@@ -2847,9 +3048,27 @@ def acceptance_completion_task(
             result_data = list(tool_results.values())[0]
             acceptance_result = _parse_acceptance_result(result_data)
 
+        # 判断结果格式并计算总体通过/分数
+        is_per_req = _is_per_requirement_format(acceptance_result)
+        if is_per_req:
+            overall_passed = all(
+                v.get('is_passed') for v in acceptance_result.values()
+            )
+            pass_rates = [v.get('pass_rate', 0.0) for v in acceptance_result.values()]
+            overall_score = sum(pass_rates) / len(pass_rates) if pass_rates else 0.0
+            overall_summary = (
+                '所有需求验收通过' if overall_passed
+                else f'{sum(1 for v in acceptance_result.values() if not v.get("is_passed"))}/{len(acceptance_result)} 个需求未通过'
+            )
+        else:
+            overall_passed = acceptance_result.get('passed', False)
+            overall_score = acceptance_result.get('score', 0.0)
+            overall_summary = acceptance_result.get('summary', '')
+
         logger.info(
             f"[acceptance_completion_task] Parsed result: "
-            f"passed={acceptance_result['passed']}, score={acceptance_result['score']}"
+            f"passed={overall_passed}, score={overall_score}, "
+            f"format={'per_requirement' if is_per_req else 'overall'}"
         )
 
         # Mark checkpoint as completed
@@ -2860,55 +3079,147 @@ def acceptance_completion_task(
 
         # Store acceptance feedback for next round's fix tasks
         save_fields = ['acceptance_map', 'updated_at']
-        if not acceptance_result['passed']:
+        if not overall_passed:
             tgs = execution_round.task_graph_state or {}
-            tgs['last_acceptance_feedback'] = {
-                'round': (
-                    tgs.get('current_round', 1)
-                ),
-                'score': acceptance_result['score'],
-                'summary': acceptance_result['summary'],
-                'failed_checks': [
+            if is_per_req:
+                # 从按需求格式中提取失败项作为 failed_checks
+                failed_checks = []
+                for req_id, req_result in acceptance_result.items():
+                    if not req_result.get('is_passed'):
+                        for cr in req_result.get('criteria_results', []):
+                            if not cr.get('passed', True):
+                                failed_checks.append({
+                                    'name': f"{req_id}: {cr.get('criterion', '未知')}",
+                                    'output': cr.get('reason', '未通过'),
+                                })
+                        # 如果没有 criteria_results 但整体未通过，也记录
+                        if not failed_checks or not req_result.get('criteria_results'):
+                            failed_checks.append({
+                                'name': req_id,
+                                'output': f"需求未通过 (pass_rate={req_result.get('pass_rate', 0)})",
+                            })
+            else:
+                failed_checks = [
                     c for c in acceptance_result.get('checks', [])
                     if not c.get('passed', True)
-                ],
+                ]
+
+            tgs['last_acceptance_feedback'] = {
+                'round': tgs.get('current_round', 1),
+                'score': overall_score,
+                'summary': overall_summary,
+                'failed_checks': failed_checks,
             }
             execution_round.task_graph_state = tgs
             save_fields.append('task_graph_state')
             logger.info(
                 f"[acceptance_completion_task] Stored acceptance feedback: "
-                f"score={acceptance_result['score']}, "
-                f"failed_checks={len(tgs['last_acceptance_feedback']['failed_checks'])}"
+                f"score={overall_score}, "
+                f"failed_checks={len(failed_checks)}"
             )
+
+        # 构建 parsed_spec（如果尚未设置）
+        if not execution_round.parsed_spec:
+            requirements_list = _get_structured_requirements(execution_round)
+            if requirements_list:
+                execution_round.parsed_spec = {"requirements": requirements_list}
+                save_fields.append('parsed_spec')
+
+        # 计算需求统计
+        total_reqs = len(
+            (execution_round.parsed_spec or {}).get('requirements', [])
+        )
+        execution_round.total_requirements = total_reqs
+        if is_per_req:
+            passed_count = sum(
+                1 for v in acceptance_result.values() if v.get('is_passed')
+            )
+            failed_count = len(acceptance_result) - passed_count
+        else:
+            if overall_passed:
+                passed_count, failed_count = total_reqs, 0
+            else:
+                pass_rate = overall_score
+                passed_count = int(total_reqs * pass_rate)
+                failed_count = total_reqs - passed_count
+        execution_round.passed_requirements = passed_count
+        execution_round.failed_requirements = failed_count
+        save_fields.extend([
+            'total_requirements', 'passed_requirements', 'failed_requirements',
+        ])
 
         execution_round.save(update_fields=save_fields)
 
-        # Get execution options
-        options = execution_round.options or {}
-        max_rounds = options.get('max_rounds', 3)
+        # 提前计算 current_round，后续保存报告和分支判断共用
         current_round = (
             execution_round.task_graph_state.get('current_round', 1)
             if execution_round.task_graph_state else 1
         )
 
+        # 保存 MD 格式的验收报告为 artifact
+        try:
+            if tool_results:
+                result_data_for_report = list(tool_results.values())[0]
+                report_text = _extract_report_text(result_data_for_report)
+                if report_text:
+                    artifact_id = _save_acceptance_report(
+                        execution_round, report_text, current_round,
+                    )
+                    if artifact_id:
+                        logger.info(
+                            f"[acceptance_completion_task] Saved acceptance report "
+                            f"artifact: {artifact_id}"
+                        )
+        except Exception as e:
+            logger.warning(
+                f"[acceptance_completion_task] Failed to save acceptance report: {e}"
+            )
+
+        # 发布 round_completed 事件
+        try:
+            from observability.pubsub import publish_round_completed
+
+            tenant_id = (
+                str(execution_round.tenant_id) if execution_round.tenant_id else ''
+            )
+            if tenant_id:
+                publish_round_completed(
+                    execution_round_id=str(execution_round.id),
+                    tenant_id=tenant_id,
+                    round_number=execution_round.round_number,
+                    status='completed' if overall_passed else 'failed',
+                    total_requirements=execution_round.total_requirements,
+                    passed_requirements=execution_round.passed_requirements,
+                    failed_requirements=execution_round.failed_requirements,
+                    summary=overall_summary,
+                )
+        except Exception as e:
+            logger.warning(
+                f"[acceptance_completion_task] Failed to publish round_completed: {e}"
+            )
+
+        # Get execution options
+        options = execution_round.options or {}
+        max_rounds = options.get('max_rounds', 3)
+
         # Decide next action
-        if acceptance_result['passed'] or current_round >= max_rounds:
+        if overall_passed or current_round >= max_rounds:
             # Execution complete - trigger finalization
             logger.info(
                 f"[acceptance_completion_task] Finalizing: "
-                f"passed={acceptance_result['passed']}, round={current_round}/{max_rounds}"
+                f"passed={overall_passed}, round={current_round}/{max_rounds}"
             )
             finalize_execution_task.delay(
                 execution_round_id,
-                failed=not acceptance_result['passed'],
+                failed=not overall_passed,
                 error_message=(
-                    '' if acceptance_result['passed']
-                    else acceptance_result.get('summary', 'Acceptance failed')
+                    '' if overall_passed
+                    else overall_summary or 'Acceptance failed'
                 ),
             )
             return {
-                'status': 'accepted' if acceptance_result['passed'] else 'max_rounds_reached',
-                'score': acceptance_result['score'],
+                'status': 'accepted' if overall_passed else 'max_rounds_reached',
+                'score': overall_score,
                 'round': current_round,
             }
         else:
@@ -2923,7 +3234,7 @@ def acceptance_completion_task(
             )
             return {
                 'status': 'continuing',
-                'score': acceptance_result['score'],
+                'score': overall_score,
                 'round': current_round,
                 'next_round': current_round + 1,
             }

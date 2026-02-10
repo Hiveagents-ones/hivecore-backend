@@ -69,6 +69,7 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
     total_tokens = serializers.SerializerMethodField()
     total_cost_usd = serializers.SerializerMethodField()
     total_llm_calls = serializers.SerializerMethodField()
+    acceptance_report_url = serializers.SerializerMethodField()
 
     class Meta:
         model = ExecutionRound
@@ -96,9 +97,29 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
             'total_requirements',
             'passed_requirements',
             'failed_requirements',
+            'acceptance_report_url',
             'created_at',
             'updated_at',
         ]
+
+    def get_acceptance_report_url(self, obj) -> str | None:
+        """Get acceptance report CDN URL.
+
+        Returns:
+            `str | None`:
+                CloudFront URL if stored in S3, artifact content API URL
+                as fallback, or None if no report exists
+        """
+        artifact = obj.artifacts.filter(
+            artifact_type='document',
+            file_path__startswith='reports/acceptance_report_',
+        ).order_by('-created_at').first()
+        if artifact and artifact.s3_key:
+            from .storage import get_cloudfront_url
+            return get_cloudfront_url(artifact.s3_key)
+        if artifact and artifact.content:
+            return f'/api/v1/execution/artifacts/{artifact.id}/content/'
+        return None
 
     def _get_usage_stats(self, obj):
         """Get usage stats from UsageRecord as fallback.
