@@ -35,7 +35,7 @@ class AdminMeView(APIView):
     """Admin user profile check.
 
     GET /api/admin/me/
-    Returns current user info with is_staff flag.
+    Returns current user info with is_staff flag and must_change_password.
     Used by admin frontend to verify admin access after JWT login.
     """
 
@@ -43,14 +43,66 @@ class AdminMeView(APIView):
 
     def get(self, request):
         """Return current admin user info."""
+        from .models import AdminUserProfile
+
         user = request.user
+        must_change = False
+        try:
+            must_change = user.admin_profile.must_change_password
+        except AdminUserProfile.DoesNotExist:
+            pass
         return Response({
             'id': user.id,
             'username': user.username,
             'email': user.email,
             'is_staff': user.is_staff,
             'is_active': user.is_active,
+            'must_change_password': must_change,
         })
+
+
+class ChangePasswordView(APIView):
+    """Force password change endpoint.
+
+    POST /api/admin/change-password/
+    Body: {"old_password": "...", "new_password": "..."}
+    Clears must_change_password flag after success.
+    """
+
+    permission_classes = [IsAdminUser]
+
+    def post(self, request):
+        """Change current user's password."""
+        from .models import AdminUserProfile
+
+        old_password = request.data.get('old_password', '')
+        new_password = request.data.get('new_password', '')
+
+        if not new_password or len(new_password) < 6:
+            return Response(
+                {'error': '新密码至少需要6位'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = request.user
+        if not user.check_password(old_password):
+            return Response(
+                {'error': '原密码不正确'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user.set_password(new_password)
+        user.save(update_fields=['password'])
+
+        # Clear must_change_password flag
+        try:
+            profile = user.admin_profile
+            profile.must_change_password = False
+            profile.save(update_fields=['must_change_password'])
+        except AdminUserProfile.DoesNotExist:
+            pass
+
+        return Response({'detail': '密码修改成功'})
 
 
 class DashboardView(APIView):

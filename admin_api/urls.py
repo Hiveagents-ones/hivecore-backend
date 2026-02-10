@@ -19,6 +19,7 @@ router.register(r'wallets', views.WalletTransactionViewSet, basename='admin-wall
 
 urlpatterns = [
     path('me/', views.AdminMeView.as_view(), name='admin-me'),
+    path('change-password/', views.ChangePasswordView.as_view(), name='admin-change-password'),
     path('dashboard/', views.DashboardView.as_view(), name='admin-dashboard'),
     path('', include(router.urls)),
 ]

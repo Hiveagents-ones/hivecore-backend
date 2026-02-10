@@ -4,6 +4,9 @@ Admin API serializers.
 Cross-tenant serializers for admin dashboard.
 """
 
+import secrets
+import string
+
 from django.contrib.auth.models import User
 from rest_framework import serializers
 
@@ -11,6 +14,13 @@ from api.models import Agent, Project
 from tenants.models import Tenant, TenantUser, WalletTransaction
 from execution.models import ExecutionRound
 from observability.models import UsageRecord
+from .models import AdminUserProfile
+
+
+def _generate_random_password(length=15):
+    """Generate a random password with letters, digits, and punctuation."""
+    alphabet = string.ascii_letters + string.digits + "!@#$%&*"
+    return ''.join(secrets.choice(alphabet) for _ in range(length))
 
 
 # ============ Dashboard ============
@@ -41,36 +51,31 @@ class AdminUserSerializer(serializers.ModelSerializer):
 
     tenant_name = serializers.SerializerMethodField()
     tenant_role = serializers.SerializerMethodField()
-    password = serializers.CharField(write_only=True, required=False)
+    generated_password = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = User
         fields = [
             'id', 'username', 'email', 'first_name', 'last_name',
             'is_active', 'is_staff', 'date_joined', 'last_login',
-            'tenant_name', 'tenant_role', 'password',
+            'tenant_name', 'tenant_role', 'generated_password',
         ]
         read_only_fields = ['id', 'date_joined', 'last_login']
 
     def create(self, validated_data):
-        """Create user with properly hashed password."""
-        password = validated_data.pop('password', None)
+        """Create user with auto-generated 15-char random password."""
+        password = _generate_random_password(15)
         user = User(**validated_data)
-        if password:
-            user.set_password(password)
-        else:
-            user.set_unusable_password()
+        user.set_password(password)
         user.save()
+        AdminUserProfile.objects.create(user=user, must_change_password=True)
+        # Stash password so get_generated_password can return it once
+        user._generated_password = password
         return user
 
-    def update(self, instance, validated_data):
-        """Update user, hash password if provided."""
-        password = validated_data.pop('password', None)
-        instance = super().update(instance, validated_data)
-        if password:
-            instance.set_password(password)
-            instance.save(update_fields=['password'])
-        return instance
+    def get_generated_password(self, obj):
+        """Return generated password only on creation response."""
+        return getattr(obj, '_generated_password', None)
 
     def get_tenant_name(self, obj):
         """Get tenant name from user's tenant profile."""
