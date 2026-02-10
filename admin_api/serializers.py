@@ -41,15 +41,36 @@ class AdminUserSerializer(serializers.ModelSerializer):
 
     tenant_name = serializers.SerializerMethodField()
     tenant_role = serializers.SerializerMethodField()
+    password = serializers.CharField(write_only=True, required=False)
 
     class Meta:
         model = User
         fields = [
             'id', 'username', 'email', 'first_name', 'last_name',
             'is_active', 'is_staff', 'date_joined', 'last_login',
-            'tenant_name', 'tenant_role',
+            'tenant_name', 'tenant_role', 'password',
         ]
         read_only_fields = ['id', 'date_joined', 'last_login']
+
+    def create(self, validated_data):
+        """Create user with properly hashed password."""
+        password = validated_data.pop('password', None)
+        user = User(**validated_data)
+        if password:
+            user.set_password(password)
+        else:
+            user.set_unusable_password()
+        user.save()
+        return user
+
+    def update(self, instance, validated_data):
+        """Update user, hash password if provided."""
+        password = validated_data.pop('password', None)
+        instance = super().update(instance, validated_data)
+        if password:
+            instance.set_password(password)
+            instance.save(update_fields=['password'])
+        return instance
 
     def get_tenant_name(self, obj):
         """Get tenant name from user's tenant profile."""
