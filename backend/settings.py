@@ -120,6 +120,7 @@ INSTALLED_APPS = [
     'observability',
     'execution',
     'authentication',
+    'admin_api',
 ]
 
 MIDDLEWARE = [

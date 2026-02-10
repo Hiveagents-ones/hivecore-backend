@@ -74,6 +74,8 @@ urlpatterns = [
     path('api/v1/projects/<int:project_id>/rank-agents/', RankAgentsView.as_view(), name='project-rank-agents'),
     path('api/v1/agents/create-metaso/', CreateMetasoAgentView.as_view(), name='agents-create-metaso'),
     path('api/v1/agents/batch-create-metaso/', BatchCreateMetasoAgentView.as_view(), name='agents-batch-create-metaso'),
+    # Admin API (cross-tenant, requires is_staff)
+    path('api/admin/', include('admin_api.urls')),
     # API endpoints (includes with routers)
     path('api/v1/', include('api.urls')),
     path('api/v1/tenant/', include('tenants.urls')),
