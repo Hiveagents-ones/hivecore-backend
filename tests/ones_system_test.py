@@ -40,9 +40,9 @@ def _mock_agent(agent_id: str) -> AgentProfile:
     return AgentProfile(
         agent_id=agent_id,
         name=agent_id,
-        static_score=StaticScore(performance=0.9, brand=0.8, recognition=0.85),
+        static_score=StaticScore(performance=0.9, brand_certified=0.8, recognition=0.85),
         capabilities=AgentCapabilities(
-            skills={"python", "rag"},
+            tags={"python", "rag"},
             tools={"docker"},
             domains={"infra"},
             languages={"zh"},
@@ -73,7 +73,7 @@ def test_end_to_end_cycle() -> None:
         utterance="需要部署一个RAG服务",
         project_id="proj-1",
         requirements={
-            "task-1": Requirement(skills={"python", "rag"}, tools={"docker"}),
+            "task-1": Requirement(tags={"python", "rag"}, tools={"docker"}),
         },
     )
     acceptance = AcceptanceCriteria(
@@ -130,8 +130,8 @@ def test_round_persistence_and_replan(tmp_path) -> None:
         AgentProfile(
             agent_id="dev-round",
             name="dev-round",
-            static_score=StaticScore(performance=0.8, brand=0.7, recognition=0.75),
-            capabilities=AgentCapabilities(skills={"python"}, tools={"docker"}),
+            static_score=StaticScore(performance=0.8, brand_certified=0.7, recognition=0.75),
+            capabilities=AgentCapabilities(tags={"python"}, tools={"docker"}),
         ),
     ])
 
@@ -139,7 +139,7 @@ def test_round_persistence_and_replan(tmp_path) -> None:
         user_id="u-round",
         utterance="需要多轮次交付",
         requirements={
-            "task-1": Requirement(skills={"python"}, tools={"docker"}),
+            "task-1": Requirement(tags={"python"}, tools={"docker"}),
         },
     )
     acceptance = AcceptanceCriteria(description="Quality", metrics={"quality": 0.8})

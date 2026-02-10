@@ -200,7 +200,7 @@ class RequirementFitScorer:
     """
 
     tracked_fields = (
-        "skills",
+        "tags",
         "tools",
         "domains",
         "languages",
@@ -209,7 +209,7 @@ class RequirementFitScorer:
     )
 
     # Fields that should be normalized before matching
-    normalized_fields = {"skills", "domains"}
+    normalized_fields = {"tags", "domains"}
 
     def __init__(self, config: AAScoringConfig) -> None:
         self.config = config
@@ -232,7 +232,7 @@ class RequirementFitScorer:
         Returns:
             Normalized set of values.
         """
-        if field == "skills":
+        if field == "tags":
             return normalize_skills(values)
         elif field == "domains":
             return normalize_domains(values)

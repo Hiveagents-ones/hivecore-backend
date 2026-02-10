@@ -76,7 +76,7 @@ class AgentLoader:
             - agent_id: Unique identifier
             - name: Display name
             - system_prompt: Agent's system prompt
-            - skills: List of skills
+            - tags: List of tags
             - domains: List of domains
             - knowledge_collection: Collection name in pgvector
             - knowledge_initialized: Whether KB is ready
@@ -97,7 +97,7 @@ class AgentLoader:
             "name": agent.name,
             "source_type": agent.source_type,
             "system_prompt": profile.get("system_prompt", ""),
-            "skills": agent.skills or [],
+            "tags": agent.tags or [],
             "domains": agent.domains or [],
             "knowledge_collection": agent.knowledge_collection,
             "knowledge_initialized": agent.knowledge_initialized,

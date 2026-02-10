@@ -48,7 +48,7 @@ def suggest_agents_stream(
     Phase 2: Match each role with library agents (agent_matched)
 
     Args:
-        requirements: List of requirement dicts with 'id', 'content', and optional 'skills'.
+        requirements: List of requirement dicts with 'id', 'content', and optional 'tags'.
 
     Yields:
         SSE-formatted event strings.
@@ -257,18 +257,18 @@ def suggest_agents_stream(
         role_name = role_spec.get("role", "Unknown")
         name = role_spec.get("name", role_name)
         description = role_spec.get("description", "")
-        skills = role_spec.get("skills", [])
+        tags = role_spec.get("tags", role_spec.get("skills", []))
         domains = role_spec.get("domains", [])
         assigned_requirements = role_spec.get("assigned_requirements", [])
         priority = role_spec.get("priority", "medium")
         search_query = role_spec.get("search_query", "")
 
         if not search_query:
-            search_query = f"{role_name} {' '.join(skills[:3])} best practices"
+            search_query = f"{role_name} {' '.join(tags[:3])} best practices"
 
         # Generate Metaso agent spec
         metaso_agent_id = f"metaso_{role_name.replace(' ', '_')}_{uuid.uuid4().hex[:8]}"
-        metaso_score = _compute_metaso_estimated_score({"skills": skills, "domains": domains})
+        metaso_score = _compute_metaso_estimated_score({"tags": tags, "domains": domains})
 
         # Search for relevant MCP servers via Smithery using LLM-generated queries
         mcp_search_queries = role_spec.get("mcp_search_queries", [])
@@ -279,9 +279,8 @@ def suggest_agents_stream(
             "agent_id": metaso_agent_id,
             "name": name,
             "description": description,
-            "skills": skills,
+            "tags": tags,
             "domains": domains,
-            "tags": [],
             "parent_domain": None,
             "system_prompt": f"You are {name}, responsible for {description}",
             "estimated_score": metaso_score,
@@ -295,7 +294,7 @@ def suggest_agents_stream(
         # Find best library agent
         library_agent = _find_best_library_agent_for_role(
             role=role_name,
-            skills=skills,
+            skills=tags,
             domains=domains,
         )
 

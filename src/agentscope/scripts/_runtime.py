@@ -386,7 +386,7 @@ def build_runtime_harness(
                 metaso_generated=0.0,  # 非秘塔生成
             ),
             capabilities=AgentCapabilities(
-                skills=cap_set,
+                tags=cap_set,
                 domains=domains,
                 languages={"zh", "en"},  # Default languages for better matching
                 description=description,
@@ -507,23 +507,23 @@ def build_runtime_harness(
         for req in runtime_reqs:
             rid = req.get("id", "")
             tags = set(req.get("tags", []))
-            # Map tags to skills/domains for agent matching
-            # Skills get weight 0.35, domains get 0.15, so we need both for good scores
-            skills = set()
+            # Map tags to capability tags and domains for agent matching
+            # Tags get weight 0.30, domains get 0.15, so we need both for good scores
+            cap_tags = set()
             domains = set()
             domain_tags = {"frontend", "backend", "database", "testing", "design"}
             for tag in tags:
                 if tag in domain_tags:
                     domains.add(tag)
-                    # Also add to skills for better matching score
-                    skills.add(tag)
+                    # Also add to tags for better matching score
+                    cap_tags.add(tag)
                 else:
-                    skills.add(tag)
-            # Ensure at least one skill for matching
-            if not skills and domains:
-                skills = domains.copy()
+                    cap_tags.add(tag)
+            # Ensure at least one tag for matching
+            if not cap_tags and domains:
+                cap_tags = domains.copy()
             requirements[rid] = Requirement(
-                skills=skills,
+                tags=cap_tags,
                 domains=domains,
                 notes=f"{req.get('title', '')}: {req.get('description', '')}",
             )

@@ -50,14 +50,14 @@ class _MockInteractiveAgent(AgentBase):
         return Msg(name=self.name, role="assistant", content=response)
 
 
-def _create_mock_profile(agent_id: str, skills: set[str] | None = None) -> AgentProfile:
+def _create_mock_profile(agent_id: str, tags: set[str] | None = None) -> AgentProfile:
     """Create a mock agent profile."""
     return AgentProfile(
         agent_id=agent_id,
         name=agent_id,
         static_score=StaticScore(performance=0.9, recognition=0.85, brand_certified=1.0),
         capabilities=AgentCapabilities(
-            skills=skills or {"python", "rag"},
+            tags=tags or {"python", "rag"},
             tools={"docker"},
             domains={"infra"},
             languages={"zh"},
@@ -169,8 +169,8 @@ class TestAgentContextPassing:
         agent2 = _MockInteractiveAgent("agent-2", "第二步: ")
 
         requirements = {
-            "task-1": Requirement(skills={"python"}),
-            "task-2": Requirement(skills={"python"}),
+            "task-1": Requirement(tags={"python"}),
+            "task-2": Requirement(tags={"python"}),
         }
 
         # Create orchestrator and register agents
@@ -282,9 +282,9 @@ class TestMsgHubIntegration:
         registry = SystemRegistry()
         orchestrator = AssistantOrchestrator(system_registry=registry)
 
-        # Register agents with different skills so both get selected
-        profile1 = _create_mock_profile("agent-1", skills={"strategy", "planning"})
-        profile2 = _create_mock_profile("agent-2", skills={"builder", "automation"})
+        # Register agents with different tags so both get selected
+        profile1 = _create_mock_profile("agent-1", tags={"strategy", "planning"})
+        profile2 = _create_mock_profile("agent-2", tags={"builder", "automation"})
         orchestrator.register_candidates([profile1, profile2])
         orchestrator._runtime_agents["agent-1"] = agent1
         orchestrator._runtime_agents["agent-2"] = agent2
@@ -303,8 +303,8 @@ class TestMsgHubIntegration:
             user_id="u-1",
             utterance="协作任务",
             requirements={
-                "task-1": Requirement(skills={"strategy"}),
-                "task-2": Requirement(skills={"builder"}),
+                "task-1": Requirement(tags={"strategy"}),
+                "task-2": Requirement(tags={"builder"}),
             },
         )
         acceptance = AcceptanceCriteria(
@@ -356,7 +356,7 @@ class TestAgentOutputCapture:
             user_id="u-1",
             utterance="单任务测试",
             requirements={
-                "task-1": Requirement(skills={"python"}),
+                "task-1": Requirement(tags={"python"}),
             },
         )
         acceptance = AcceptanceCriteria(
@@ -396,7 +396,7 @@ class TestBackwardCompatibility:
             utterance="需要部署一个RAG服务",
             project_id="proj-1",
             requirements={
-                "task-1": Requirement(skills={"python", "rag"}, tools={"docker"}),
+                "task-1": Requirement(tags={"python", "rag"}, tools={"docker"}),
             },
         )
         acceptance = AcceptanceCriteria(

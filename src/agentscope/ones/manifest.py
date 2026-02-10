@@ -314,7 +314,7 @@ class AgentManifest:
     version: str = "1.0.0"
 
     # Profile for AA selection
-    skills: set[str] = field(default_factory=set)
+    tags: set[str] = field(default_factory=set)
     tools: set[str] = field(default_factory=set)
     domains: set[str] = field(default_factory=set)
     languages: set[str] = field(default_factory=lambda: {"zh", "en"})
@@ -405,7 +405,7 @@ class AgentManifest:
             name=self.name,
             static_score=static_score,
             capabilities=AgentCapabilities(
-                skills=self.skills,
+                tags=self.tags,
                 tools=self.tools,
                 domains=self.domains,
                 languages=self.languages,
@@ -555,7 +555,7 @@ class AgentManifest:
             id=data.get("id", ""),
             name=data.get("name", data.get("id", "")),
             version=data.get("version", "1.0.0"),
-            skills=set(profile.get("skills", data.get("skills", []))),
+            tags=set(profile.get("skills", data.get("skills", []))) | set(profile.get("tags", data.get("tags", []))),
             tools=set(profile.get("tools", data.get("tools", []))),
             domains=set(profile.get("domains", data.get("domains", []))),
             languages=set(profile.get("languages", ["zh", "en"])),
@@ -590,7 +590,7 @@ class AgentManifest:
             "name": self.name,
             "version": self.version,
             "profile": {
-                "skills": list(self.skills),
+                "skills": list(self.tags),
                 "tools": list(self.tools),
                 "domains": list(self.domains),
                 "languages": list(self.languages),

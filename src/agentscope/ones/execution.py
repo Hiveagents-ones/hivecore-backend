@@ -1051,7 +1051,7 @@ class ExecutionLoop:
 
             # Create a generic requirement for the spawned agent
             requirement = Requirement(
-                skills={"general", "software-engineering"},
+                tags={"general", "software-engineering"},
                 tools=set(),
                 domains={"general"},
                 languages={"zh", "en"},

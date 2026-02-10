@@ -304,8 +304,8 @@ class AgentSelectionAdapter:
         duty = agent.duty or ""
         primary_capability = AgentSelectionAdapter.DUTY_TO_CAPABILITY_MAP.get(duty, "general")
 
-        # 初始化技能和领域集合
-        skills = {primary_capability}
+        # 初始化标签和领域集合
+        tags = {primary_capability}
         domains = {primary_capability}
 
         # 从 detail 字段解析次要能力
@@ -328,12 +328,12 @@ class AgentSelectionAdapter:
 
         for keyword, cap_skill in capability_keywords.items():
             if keyword.lower() in detail.lower():
-                skills.add(cap_skill)
+                tags.add(cap_skill)
                 domains.add(cap_skill)
 
         # 返回单个合并的 AgentCapabilities 对象
         return AgentCapabilities(
-            skills=skills,
+            tags=tags,
             domains=domains,
             description=f"{duty} specialist",
         )

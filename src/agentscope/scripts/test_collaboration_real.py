@@ -197,15 +197,15 @@ def create_specialist_agents(llm, formatter, *, with_file_tools: bool = False):
     return agents
 
 
-def create_agent_profile(agent_id: str, role: str, skills: set[str]) -> AgentProfile:
+def create_agent_profile(agent_id: str, role: str, tags: set[str]) -> AgentProfile:
     """创建 agent profile 用于 AA 选择"""
     return AgentProfile(
         agent_id=agent_id,
         name=f"{role}专家",
         role=role,
-        static_score=StaticScore(performance=0.9, brand=0.8, recognition=0.85),
+        static_score=StaticScore(performance=0.9, brand_certified=0.8, recognition=0.85),
         capabilities=AgentCapabilities(
-            skills=skills,
+            tags=tags,
             tools={"ai", "code"},
             domains={"web", "ai"},
             languages={"zh", "en"},
@@ -254,8 +254,8 @@ async def test_execution_loop(llm, formatter, user_request: str):
         user_id="test-user",
         utterance=user_request,
         role_requirements={
-            "task-strategy": RoleRequirement(role="Strategy", skills={"planning"}),
-            "task-product": RoleRequirement(role="Product", skills={"requirements"}),
+            "task-strategy": RoleRequirement(role="Strategy", tags={"planning"}),
+            "task-product": RoleRequirement(role="Product", tags={"requirements"}),
         },
     )
 

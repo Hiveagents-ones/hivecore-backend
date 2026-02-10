@@ -327,7 +327,7 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     runtime_id = metaso_spec.get("agent_id", f"metaso_{uuid.uuid4().hex[:8]}")
                     name = metaso_spec.get("name", "Metaso Agent")
                     description = metaso_spec.get("description", "")
-                    skills = metaso_spec.get("skills", [])
+                    tags = metaso_spec.get("tags", metaso_spec.get("skills", []))
                     domains = metaso_spec.get("domains", [])
                     system_prompt = metaso_spec.get("system_prompt", "")
                     search_query = metaso_spec.get("search_query", "")
@@ -346,7 +346,7 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                         knowledge_collection=runtime_id.replace("-", "_"),
                         knowledge_initialized=False,  # Will be built during execution
                         profile_json={
-                            "skills": skills,
+                            "tags": tags,
                             "domains": domains,
                             "system_prompt": system_prompt,
                             "search_query": search_query,
@@ -354,7 +354,7 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                             "priority": metaso_spec.get("priority", "medium"),
                             "mcp_configs": mcp_configs,  # MCP configs from suggest-agents
                         },
-                        skills=skills,
+                        tags=tags,
                         domains=domains,
                         tenant=tenant,
                     )

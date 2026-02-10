@@ -834,7 +834,7 @@ class RankAgentsView(APIView):
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
         role = serializer.validated_data['role']
-        skills = serializer.validated_data.get('skills', [])
+        tags = serializer.validated_data.get('tags', [])
         domains = serializer.validated_data.get('domains', [])
         metaso_spec = serializer.validated_data.get('metaso_spec')
         offset = serializer.validated_data.get('offset', 0)
@@ -845,7 +845,7 @@ class RankAgentsView(APIView):
         agents = Agent.objects.all()
 
         for agent in agents:
-            score = _compute_library_agent_score(agent, role, skills, domains)
+            score = _compute_library_agent_score(agent, role, tags, domains)
             if score >= 0.10:  # min_fit_threshold
                 candidates.append({
                     'agent_id': str(agent.id),
@@ -952,8 +952,8 @@ class CreateMetasoAgentView(APIView):
             preview='',
             avatar='',
             cost_per_min=0.0,
-            # Store skills/domains for agent matching/reuse
-            skills=spec.get('skills', []),
+            # Store tags/domains for agent matching/reuse
+            tags=spec.get('tags', spec.get('skills', [])),
             domains=spec.get('domains', []),
             profile_json=spec,
             source_type=Agent.SourceType.METASO,
@@ -1025,8 +1025,8 @@ class BatchCreateMetasoAgentView(APIView):
                     preview='',
                     avatar='',
                     cost_per_min=0.0,
-                    # Store skills/domains for agent matching/reuse
-                    skills=spec.get('skills', []),
+                    # Store tags/domains for agent matching/reuse
+                    tags=spec.get('tags', spec.get('skills', [])),
                     domains=spec.get('domains', []),
                     profile_json=spec,
                     source_type=Agent.SourceType.METASO,

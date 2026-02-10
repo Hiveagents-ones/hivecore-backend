@@ -135,14 +135,14 @@ class _SmartMockAgent(AgentBase):
         return Msg(name=self.name, role="assistant", content=output)
 
 
-def _create_agent_profile(agent_id: str, skills: set[str]) -> AgentProfile:
+def _create_agent_profile(agent_id: str, tags: set[str]) -> AgentProfile:
     """Create an agent profile for AA selection."""
     return AgentProfile(
         agent_id=agent_id,
         name=f"Agent-{agent_id}",
         static_score=StaticScore(performance=0.9, recognition=0.85, brand_certified=1.0),
         capabilities=AgentCapabilities(
-            skills=skills,
+            tags=tags,
             tools={"ai", "code"},
             domains={"web", "ai"},
             languages={"zh", "en"},
@@ -254,8 +254,8 @@ class TestFullCollaborativeFlow:
         ]
 
         profiles = []
-        for agent_id, skills in agents_config:
-            profile = _create_agent_profile(agent_id, skills)
+        for agent_id, agent_tags in agents_config:
+            profile = _create_agent_profile(agent_id, agent_tags)
             profiles.append(profile)
         orchestrator.register_candidates(profiles)
 
@@ -277,12 +277,12 @@ class TestFullCollaborativeFlow:
             project_id="proj-ai-site",
             artifact_type="web",
             requirements={
-                "task-strategy": Requirement(skills={"planning", "strategy"}),
-                "task-product": Requirement(skills={"requirements", "product"}),
-                "task-ux": Requirement(skills={"design", "ux"}),
-                "task-frontend": Requirement(skills={"react", "frontend"}),
-                "task-backend": Requirement(skills={"python", "backend"}),
-                "task-qa": Requirement(skills={"testing", "qa"}),
+                "task-strategy": Requirement(tags={"planning", "strategy"}),
+                "task-product": Requirement(tags={"requirements", "product"}),
+                "task-ux": Requirement(tags={"design", "ux"}),
+                "task-frontend": Requirement(tags={"react", "frontend"}),
+                "task-backend": Requirement(tags={"python", "backend"}),
+                "task-qa": Requirement(tags={"testing", "qa"}),
             },
         )
 
@@ -469,7 +469,7 @@ class TestFullCollaborativeFlow:
             user_id="u-1",
             utterance="实现功能",
             requirements={
-                "task-1": Requirement(skills={"python"}),
+                "task-1": Requirement(tags={"python"}),
             },
         )
 

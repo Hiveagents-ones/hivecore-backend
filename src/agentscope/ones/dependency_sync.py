@@ -166,13 +166,13 @@ class DependencySynchronizer:
         """
         # Determine language from manifest or parameter
         if not language:
-            # Infer from manifest skills
-            skills = self.manifest.skills
-            if "python" in skills or "fastapi" in skills or "django" in skills:
+            # Infer from manifest tags
+            tags = self.manifest.tags
+            if "python" in tags or "fastapi" in tags or "django" in tags:
                 language = "python"
-            elif "javascript" in skills or "typescript" in skills:
+            elif "javascript" in tags or "typescript" in tags:
                 language = "javascript"
-            elif "go" in skills or "golang" in skills:
+            elif "go" in tags or "golang" in tags:
                 language = "go"
             else:
                 language = "python"  # Default fallback

@@ -112,7 +112,6 @@ class AgentRegistryEntry:
     agent_id: str
     name: str
     domains: list[str] = field(default_factory=list)
-    skills: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     manifest_path: str = ""
     created_by: str = "llm"
@@ -521,7 +520,6 @@ def create_agent_registry_entry(
     name: str,
     *,
     domains: list[str] | None = None,
-    skills: list[str] | None = None,
     tags: list[str] | None = None,
     manifest_path: str = "",
     created_by: str = "llm",
@@ -532,7 +530,6 @@ def create_agent_registry_entry(
         agent_id: Unique agent ID.
         name: Display name.
         domains: Domain names (will auto-suggest if empty).
-        skills: Agent skills/capabilities.
         tags: Capability tags.
         manifest_path: Path to manifest.json.
         created_by: Creator identifier.
@@ -544,7 +541,6 @@ def create_agent_registry_entry(
         agent_id=agent_id,
         name=name,
         domains=domains or ["specialist"],
-        skills=skills or [],
         tags=tags or [],
         manifest_path=manifest_path,
         created_by=created_by,
@@ -579,36 +575,31 @@ def load_agent_profile_from_manifest(manifest_path: str | Path) -> "AgentProfile
         agent_id = data.get("id", "")
         name = data.get("name", "Unknown")
         description = data.get("description", "")
+        metadata = data.get("metadata", {})
         profile_data = data.get("profile", {})
-        raw_skills = set(profile_data.get("skills", data.get("skills", [])))
+        raw_tags = set(profile_data.get("skills", data.get("skills", []))) | set(metadata.get("tags", []))
         tools = set(profile_data.get("tools", data.get("tools", [])))
         raw_domains = set(profile_data.get("domains", data.get("domains", [])))
         languages = set(profile_data.get("languages", data.get("languages", ["zh", "en"])))
 
-        # Get tags from metadata
-        metadata = data.get("metadata", {})
-        tags = set(metadata.get("tags", []))
+        # If tags is empty, populate from domains for better matching
+        if not raw_tags:
+            raw_tags = raw_domains.copy()
 
-        # If skills is empty, populate from domains and tags for better matching
-        # This ensures agents can match requirements that use domain tags as skills
-        if not raw_skills:
-            raw_skills = raw_domains | tags
-
-        # Normalize skills and domains for consistent matching
-        skills = normalize_skills(raw_skills)
+        # Normalize tags and domains for consistent matching
+        tags = normalize_skills(raw_tags)
         domains = normalize_domains(raw_domains)
 
         # Generate default description if not provided
         if not description:
-            description = f"{name}: {', '.join(skills) if skills else '通用技能'}"
+            description = f"{name}: {', '.join(tags) if tags else '通用技能'}"
 
         # Build AgentProfile
         capabilities = AgentCapabilities(
-            skills=skills,
+            tags=tags,
             tools=tools,
             domains=domains,
             languages=languages,
-            compliance_tags=tags,  # Use compliance_tags for tags
             description=description,
         )
 

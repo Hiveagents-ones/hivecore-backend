@@ -110,7 +110,7 @@ class FaultLedger:
 class AgentCapabilities:
     """Capabilities that can be matched against runtime requirements."""
 
-    skills: set[str] = field(default_factory=set)
+    tags: set[str] = field(default_factory=set)
     tools: set[str] = field(default_factory=set)
     domains: set[str] = field(default_factory=set)
     languages: set[str] = field(default_factory=set)
@@ -163,7 +163,7 @@ class StaticScore:
 class AgentProfile:
     """Full profile describing an available Agent candidate.
 
-    Agent selection is based on `capabilities` matching (skills, tools, domains, etc.).
+    Agent selection is based on `capabilities` matching (tags, tools, domains, etc.).
 
     冷启动机制：
     - 新创建的 Agent 性能分和故障率没有数据
@@ -297,7 +297,7 @@ class RequirementHardConstraints:
 class Requirement:
     """Dynamic requirement for agent selection based on capabilities."""
 
-    skills: set[str] = field(default_factory=set)
+    tags: set[str] = field(default_factory=set)
     tools: set[str] = field(default_factory=set)
     domains: set[str] = field(default_factory=set)
     languages: set[str] = field(default_factory=set)
@@ -318,7 +318,7 @@ class Requirement:
                 fields converted to lists for JSON serialization.
         """
         return {
-            "skills": list(self.skills) if self.skills else [],
+            "tags": list(self.tags) if self.tags else [],
             "tools": list(self.tools) if self.tools else [],
             "domains": list(self.domains) if self.domains else [],
             "languages": list(self.languages) if self.languages else [],
@@ -389,7 +389,7 @@ class AAScoringConfig:
     )
     default_requirement_weights: dict[str, float] = field(
         default_factory=lambda: {
-            "skills": 0.30,
+            "tags": 0.30,
             "tools": 0.15,
             "domains": 0.15,
             "languages": 0.10,

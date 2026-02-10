@@ -62,7 +62,7 @@ class Agent(models.Model):
         default=dict,
         blank=True,
         verbose_name="Agent profile JSON",
-        help_text="Full agent configuration including skills, domains, system_prompt, search_query",
+        help_text="Full agent configuration including tags, domains, system_prompt, search_query",
     )
     manifest_path = models.CharField(
         max_length=500,
@@ -71,12 +71,12 @@ class Agent(models.Model):
         help_text="Path to manifest.json for predefined agents",
     )
 
-    # === Skills & Domains (for search/matching) ===
-    skills = models.JSONField(
+    # === Tags & Domains (for search/matching) ===
+    tags = models.JSONField(
         default=list,
         blank=True,
-        verbose_name="Agent skills",
-        help_text="List of skills (e.g., ['python', 'django', 'rest_api'])",
+        verbose_name="Agent tags",
+        help_text="List of tags describing capabilities (e.g., ['python', 'django', 'rest_api'])",
     )
     domains = models.JSONField(
         default=list,

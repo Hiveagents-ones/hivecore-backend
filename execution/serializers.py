@@ -360,11 +360,11 @@ class RequirementItemSerializer(serializers.Serializer):
 
     id = serializers.CharField(required=True, help_text='Requirement ID')
     content = serializers.CharField(required=True, help_text='Requirement content')
-    skills = serializers.ListField(
+    tags = serializers.ListField(
         child=serializers.CharField(),
         required=False,
         default=list,
-        help_text='Optional skills for this requirement',
+        help_text='Optional tags for this requirement',
     )
     type = serializers.ChoiceField(
         choices=['requirement', 'constraint', 'preference', 'delivery_standard'],
@@ -392,17 +392,13 @@ class AgentSuggestionSerializer(serializers.Serializer):
     agent_id = serializers.CharField(help_text='Unique agent identifier')
     name = serializers.CharField(help_text='Agent display name')
     description = serializers.CharField(help_text='Agent description')
-    skills = serializers.ListField(
+    tags = serializers.ListField(
         child=serializers.CharField(),
-        help_text='Agent skills',
+        help_text='Agent tags',
     )
     domains = serializers.ListField(
         child=serializers.CharField(),
         help_text='Agent domains',
-    )
-    tags = serializers.ListField(
-        child=serializers.CharField(),
-        help_text='Agent tags',
     )
     parent_domain = serializers.CharField(
         allow_null=True,
@@ -422,19 +418,15 @@ class MetasoAgentSerializer(serializers.Serializer):
     agent_id = serializers.CharField(help_text='Temporary agent ID (e.g., metaso_frontend_xxx)')
     name = serializers.CharField(help_text='Agent display name')
     description = serializers.CharField(help_text='Agent description')
-    skills = serializers.ListField(
-        child=serializers.CharField(),
-        help_text='Agent skills',
-    )
-    domains = serializers.ListField(
-        child=serializers.CharField(),
-        help_text='Agent domains',
-    )
     tags = serializers.ListField(
         child=serializers.CharField(),
         required=False,
         default=list,
         help_text='Agent tags',
+    )
+    domains = serializers.ListField(
+        child=serializers.CharField(),
+        help_text='Agent domains',
     )
     parent_domain = serializers.CharField(
         allow_null=True,
@@ -522,11 +514,11 @@ class RankAgentsRequestSerializer(serializers.Serializer):
     """Serializer for rank-agents request."""
 
     role = serializers.CharField(help_text='Role/position to find candidates for')
-    skills = serializers.ListField(
+    tags = serializers.ListField(
         child=serializers.CharField(),
         required=False,
         default=list,
-        help_text='Required skills for this role',
+        help_text='Required tags for this role',
     )
     domains = serializers.ListField(
         child=serializers.CharField(),

@@ -294,13 +294,13 @@ def _compute_library_agent_score(
 
     Scoring uses three dimensions:
     1. Role match (30%): Compare requested role with agent.duty
-    2. Skills match (40%): Compare requested skills with agent.skills (structured)
+    2. Skills match (40%): Compare requested skills with agent.tags (structured)
        and fallback to agent.detail (text)
     3. Domains match (30%): Compare requested domains with agent.domains (structured)
        and fallback to agent.detail (text)
 
     Args:
-        agent: Agent model instance with duty, detail, skills, domains fields.
+        agent: Agent model instance with duty, detail, tags, domains fields.
         role (`str`): The requested role name.
         skills (`list[str]`): The requested skill keywords.
         domains (`list[str]`): The requested domain keywords.
@@ -331,15 +331,15 @@ def _compute_library_agent_score(
 
     # --- 2. Skills matching (40% weight) ---
     if skills:
-        # Primary: match against agent.skills (structured JSON field)
-        agent_skills = [s.lower() for s in (agent.skills or [])]
+        # Primary: match against agent.tags (structured JSON field)
+        agent_tags = [s.lower() for s in (agent.tags or [])]
         # Secondary: match against agent.detail (text fallback)
         agent_detail = (agent.detail or "").lower()
 
         matched_count = 0
         for s in skills:
             s_lower = s.lower()
-            if any(_skill_match(s_lower, as_) for as_ in agent_skills):
+            if any(_skill_match(s_lower, as_) for as_ in agent_tags):
                 matched_count += 1
             elif s_lower in agent_detail:
                 matched_count += 0.5  # Half credit for text-only match
@@ -431,7 +431,7 @@ def _format_requirements_for_prompt(requirements: list[dict[str, Any]]) -> str:
 
     for req in requirements:
         content = req.get("content", "")
-        skills = req.get("skills", [])
+        tags = req.get("tags", req.get("skills", []))
         req_type = req.get("type", "requirement")
 
         if req_type in ("constraint", "preference"):
@@ -440,8 +440,8 @@ def _format_requirements_for_prompt(requirements: list[dict[str, Any]]) -> str:
         else:
             req_index += 1
             line = f"{req_index}. {content}"
-            if skills:
-                line += f" (技能要求: {', '.join(skills)})"
+            if tags:
+                line += f" (技能要求: {', '.join(tags)})"
             req_lines.append(line)
 
     result = "\n".join(req_lines)
@@ -505,7 +505,7 @@ def suggest_agents_for_requirements(
     Uses Tool Use (function calling) for reliable structured output.
 
     Args:
-        requirements: List of requirement dicts with 'id', 'content', and optional 'skills'.
+        requirements: List of requirement dicts with 'id', 'content', and optional 'tags'.
 
     Returns:
         Dict with 'suggestions' (team roles), 'reasoning', 'complexity'.
@@ -623,7 +623,7 @@ def suggest_agents_for_requirements(
         role_name = role_spec.get("role", "未知角色")
         name = role_spec.get("name", role_name)
         description = role_spec.get("description", "")
-        skills = role_spec.get("skills", [])
+        tags = role_spec.get("tags", role_spec.get("skills", []))
         domains = role_spec.get("domains", [])
 
         # Generate temporary ID for Metaso agent
@@ -631,14 +631,14 @@ def suggest_agents_for_requirements(
 
         # Compute estimated score
         metaso_score = _compute_metaso_estimated_score({
-            "skills": skills,
+            "tags": tags,
             "domains": domains,
         })
 
         # Find best library agent for this role
         library_agent = _find_best_library_agent_for_role(
             role=role_name,
-            skills=skills,
+            skills=tags,
             domains=domains,
         )
 
@@ -649,8 +649,8 @@ def suggest_agents_for_requirements(
         # Generate search_query - use LLM's suggestion or create default
         search_query = role_spec.get("search_query", "")
         if not search_query:
-            # Create default search query from skills and role
-            search_query = f"{role_name} {' '.join(skills[:3])} 最佳实践"
+            # Create default search query from tags and role
+            search_query = f"{role_name} {' '.join(tags[:3])} 最佳实践"
 
         # Search for relevant MCP servers via Smithery using LLM-generated queries
         mcp_search_queries = role_spec.get("mcp_search_queries", [])
@@ -663,9 +663,8 @@ def suggest_agents_for_requirements(
                 "agent_id": metaso_agent_id,
                 "name": name,
                 "description": description,
-                "skills": skills,
+                "tags": tags,
                 "domains": domains,
-                "tags": [],
                 "parent_domain": None,
                 "system_prompt": f"你是{name}，负责{description}",
                 "estimated_score": metaso_score,

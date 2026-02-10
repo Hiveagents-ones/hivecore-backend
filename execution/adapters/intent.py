@@ -43,32 +43,32 @@ _SKILL_KEYWORDS: dict[str, list[str]] = {
 
 
 def _infer_skills_and_domains(content: str) -> tuple[set[str], set[str]]:
-    """从需求内容推断技能和域。
+    """从需求内容推断标签和域。
 
     Args:
         content: 需求内容文本
 
     Returns:
-        (skills, domains) 元组
+        (tags, domains) 元组
 
     来源: agentscope/src/agentscope/scripts/_runtime.py:163-183
     """
     content_lower = content.lower()
-    skills: set[str] = set()
+    tags: set[str] = set()
     domains: set[str] = set()
 
     for domain, keywords in _SKILL_KEYWORDS.items():
         if any(kw in content_lower for kw in keywords):
             domains.add(domain)
-            skills.add(domain)
+            tags.add(domain)
 
     # 如果没有匹配到任何域，使用通用技能
-    if not skills:
-        skills = {"programming", "software-engineering"}
+    if not tags:
+        tags = {"programming", "software-engineering"}
     if not domains:
         domains = {"general"}
 
-    return skills, domains
+    return tags, domains
 
 
 class AcceptanceCriteriaAdapter:
@@ -173,8 +173,8 @@ class IntentRequestAdapter:
                     for ds in db_req.delivery_standards.order_by("order")
                 ]
 
-                # 从需求内容推断技能和域
-                skills, domains = _infer_skills_and_domains(db_req.content)
+                # 从需求内容推断标签和域
+                tags, domains = _infer_skills_and_domains(db_req.content)
 
                 # 构建 notes：包含需求内容和交付标准
                 notes_parts = [db_req.content]
@@ -184,7 +184,7 @@ class IntentRequestAdapter:
                         notes_parts.append(f"- {ds}")
 
                 requirements[req_id] = HiveCoreRequirement(
-                    skills=skills,
+                    tags=tags,
                     tools=set(),
                     domains=domains,
                     languages={"zh", "en"},
@@ -195,7 +195,7 @@ class IntentRequestAdapter:
 
                 logger.info(
                     f"[IntentRequestAdapter] Created {req_id}: "
-                    f"skills={skills}, domains={domains}, "
+                    f"tags={tags}, domains={domains}, "
                     f"delivery_standards={len(delivery_standards)}"
                 )
 
@@ -222,10 +222,10 @@ class IntentRequestAdapter:
                 f"for project {project.id}, using fallback"
             )
             fallback_content = project.description or "完成项目任务"
-            skills, domains = _infer_skills_and_domains(fallback_content)
+            tags, domains = _infer_skills_and_domains(fallback_content)
 
             requirements["req-001"] = HiveCoreRequirement(
-                skills=skills or {"programming", "software-engineering"},
+                tags=tags or {"programming", "software-engineering"},
                 tools=set(),
                 domains=domains or {"general"},
                 languages={"zh", "en"},
@@ -269,11 +269,11 @@ class IntentRequestAdapter:
         from agentscope.ones.intent import IntentRequest
         from agentscope.aa import Requirement
 
-        # 从需求文本推断技能和域
-        skills, domains = _infer_skills_and_domains(requirement)
+        # 从需求文本推断标签和域
+        tags, domains = _infer_skills_and_domains(requirement)
 
         default_requirement = Requirement(
-            skills=skills,
+            tags=tags,
             tools=set(),
             domains=domains,
             languages={"zh", "en"},

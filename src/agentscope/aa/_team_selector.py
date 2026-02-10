@@ -155,7 +155,6 @@ class AgentSpec:
     role: str
     agent_id: str
     name: str
-    skills: list[str] = field(default_factory=list)
     domains: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     parent_domain: str | None = None
@@ -261,7 +260,7 @@ TEAM_ANALYSIS_PROMPT_WITH_TOOLS = """You are an expert project manager. Analyze 
 ## Requirement
 ID: {requirement_id}
 Description: {description}
-Skills needed: {skills}
+Tags needed: {tags}
 Type/Category: {task_type}
 
 ## Your Task
@@ -318,7 +317,6 @@ When ready to respond, output JSON in this format:
       "role": "backend_dev",
       "agent_id": "meaningful-kebab-id",
       "name": "中文名称",
-      "skills": ["skill1", "skill2"],
       "domains": ["domain1"],
       "tags": ["tag1", "tag2"],
       "parent_domain": "backend",
@@ -334,7 +332,7 @@ TEAM_ANALYSIS_PROMPT = """You are an expert project manager. Analyze the followi
 ## Requirement
 ID: {requirement_id}
 Description: {description}
-Skills needed: {skills}
+Tags needed: {tags}
 Type/Category: {task_type}
 
 ## Available Agents
@@ -391,9 +389,8 @@ If a required role has NO suitable agent in the available list, you MUST provide
 - agent_id: A meaningful kebab-case ID based on the task (e.g., "member-crud-backend", "smart-contract-auditor")
 - name: A descriptive Chinese name (e.g., "会员管理后端专家", "智能合约审计专家")
 - description: A brief description of the agent's capabilities and what it does (1-2 sentences, for matching with task requirements)
-- skills: Specific skills needed for THIS task
 - domains: List of domains. Use core domains when applicable. For specialized tasks (e.g., blockchain, AI/ML), you MAY create a new domain
-- tags: Free-form tags for fine-grained capability matching (e.g., ["python", "solidity", "security", "audit"])
+- tags: Capability tags for matching (e.g., ["python", "solidity", "security", "audit"])
 - parent_domain: If creating a new domain, specify which core domain it belongs under (e.g., "blockchain" -> parent_domain: "backend")
 - system_prompt: A brief role description for the agent
 
@@ -411,7 +408,6 @@ If a required role has NO suitable agent in the available list, you MUST provide
       "agent_id": "smart-contract-auditor",
       "name": "智能合约审计专家",
       "description": "专注于智能合约安全审计，能够发现Solidity代码中的重入攻击、整数溢出等安全漏洞",
-      "skills": ["solidity", "security", "blockchain"],
       "domains": ["blockchain", "backend"],
       "tags": ["solidity", "ethereum", "security", "audit", "defi"],
       "parent_domain": "backend",
@@ -657,7 +653,7 @@ class TeamSelector:
         prompt = TEAM_ANALYSIS_PROMPT_WITH_TOOLS.format(
             requirement_id=requirement_id,
             description=requirement.notes or "No description",
-            skills=", ".join(requirement.skills) if requirement.skills else "Not specified",
+            tags=", ".join(requirement.tags) if requirement.tags else "Not specified",
             task_type=getattr(requirement, "type", "") or getattr(requirement, "category", "") or "general",
         )
 
@@ -735,12 +731,12 @@ class TeamSelector:
         # Build agent list description
         agent_descriptions = []
         for agent in list(candidates)[:15]:  # Limit to prevent prompt bloat
-            skills = ", ".join(sorted(agent.capabilities.skills)[:5])
+            tags_str = ", ".join(sorted(agent.capabilities.tags)[:5])
             domains = ", ".join(sorted(agent.capabilities.domains)[:3]) if agent.capabilities.domains else "general"
-            tags = ", ".join(sorted(agent.capabilities.compliance_tags)[:5]) if agent.capabilities.compliance_tags else ""
-            desc = f"- {agent.agent_id}: {agent.name} (skills: {skills}, domains: {domains})"
-            if tags:
-                desc += f" [tags: {tags}]"
+            compliance_tags = ", ".join(sorted(agent.capabilities.compliance_tags)[:5]) if agent.capabilities.compliance_tags else ""
+            desc = f"- {agent.agent_id}: {agent.name} (tags: {tags_str}, domains: {domains})"
+            if compliance_tags:
+                desc += f" [compliance: {compliance_tags}]"
             agent_descriptions.append(desc)
 
         # Get custom domains (limited)
@@ -761,7 +757,7 @@ class TeamSelector:
         prompt = TEAM_ANALYSIS_PROMPT.format(
             requirement_id=requirement_id,
             description=requirement.notes or "No description",
-            skills=", ".join(requirement.skills) if requirement.skills else "Not specified",
+            tags=", ".join(requirement.tags) if requirement.tags else "Not specified",
             task_type=getattr(requirement, "type", "") or getattr(requirement, "category", "") or "general",
             agent_list="\n".join(agent_descriptions) if agent_descriptions else "No agents available",
         )
@@ -857,9 +853,8 @@ class TeamSelector:
                         role=spec_data.get("role", ""),
                         agent_id=spec_data.get("agent_id", ""),
                         name=spec_data.get("name", ""),
-                        skills=spec_data.get("skills", []),
                         domains=spec_data.get("domains", []),
-                        tags=spec_data.get("tags", []),
+                        tags=spec_data.get("tags", spec_data.get("skills", [])),
                         parent_domain=spec_data.get("parent_domain"),
                         system_prompt=spec_data.get("system_prompt", ""),
                         description=spec_data.get("description", ""),
@@ -893,15 +888,15 @@ class TeamSelector:
         Returns:
             A new Requirement with role-specific skills.
         """
-        role_skills = ROLE_CAPABILITIES.get(role, set())
-        # Only use role_skills for matching, not combined with base_requirement.skills
-        # This prevents score dilution when base_requirement contains skills for
+        role_tags = ROLE_CAPABILITIES.get(role, set())
+        # Only use role_tags for matching, not combined with base_requirement.tags
+        # This prevents score dilution when base_requirement contains tags for
         # multiple roles (e.g., frontend + backend + database)
-        # The role-specific skills are sufficient for agent matching
-        matching_skills = role_skills if role_skills else base_requirement.skills
+        # The role-specific tags are sufficient for agent matching
+        matching_tags = role_tags if role_tags else base_requirement.tags
 
         return Requirement(
-            skills=matching_skills,
+            tags=matching_tags,
             tools=base_requirement.tools,
             domains=base_requirement.domains,
             languages=base_requirement.languages,
@@ -1194,14 +1189,14 @@ class TeamSelector:
         Returns:
             The most appropriate TeamRole.
         """
-        skills = {s.lower() for s in agent.capabilities.skills}
+        agent_tags = {s.lower() for s in agent.capabilities.tags}
 
         # Check each role's capabilities
         best_role = TeamRole.FULLSTACK_DEV
         best_overlap = 0
 
         for role, role_skills in ROLE_CAPABILITIES.items():
-            overlap = len(skills & {s.lower() for s in role_skills})
+            overlap = len(agent_tags & {s.lower() for s in role_skills})
             if overlap > best_overlap:
                 best_overlap = overlap
                 best_role = role
@@ -1257,7 +1252,7 @@ def suggest_agents_for_requirements(
 
     for req in requirements:
         requirement = Requirement(
-            skills=set(req.get("skills", [])),
+            tags=set(req.get("tags", req.get("skills", []))),
             notes=req.get("content", ""),
         )
 

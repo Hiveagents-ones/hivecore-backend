@@ -26,7 +26,6 @@ class AgentIndexEntry:
 
     agent_id: str
     name: str
-    skills: set[str] = field(default_factory=set)
     domains: set[str] = field(default_factory=set)
     tags: set[str] = field(default_factory=set)
     description: str = ""
@@ -48,7 +47,7 @@ class AgentIndexEntry:
 
         # Build searchable text corpus
         corpus = f"{self.agent_id} {self.name} {self.description}".lower()
-        all_tags = " ".join(self.skills | self.domains | self.tags).lower()
+        all_tags = " ".join(self.tags | self.domains).lower()
 
         # Direct substring match in corpus (supports Chinese)
         if kw in corpus:
@@ -60,20 +59,15 @@ class AgentIndexEntry:
             elif kw in self.description.lower():
                 score += 0.5
 
-        # Token-based match for skills/domains/tags
-        for skill in self.skills:
-            if kw in skill.lower() or skill.lower() in kw:
+        # Token-based match for tags/domains
+        for tag in self.tags:
+            if kw in tag.lower() or tag.lower() in kw:
                 score += 1.0
                 break
 
         for domain in self.domains:
             if kw in domain.lower() or domain.lower() in kw:
                 score += 0.8
-                break
-
-        for tag in self.tags:
-            if kw in tag.lower() or tag.lower() in kw:
-                score += 0.6
                 break
 
         return score
@@ -122,9 +116,8 @@ class RegistryIndex:
                 entry = AgentIndexEntry(
                     agent_id=agent_id,
                     name=data.get("name", agent_id),
-                    skills=set(data.get("skills", [])),
                     domains=set(data.get("domains", [])),
-                    tags=set(metadata.get("tags", [])),
+                    tags=set(data.get("skills", [])) | set(metadata.get("tags", [])),
                     description=data.get("description", ""),
                     manifest_path=str(manifest_path),
                 )
@@ -204,7 +197,6 @@ class RegistryIndex:
                 {
                     "agent_id": e.agent_id,
                     "name": e.name,
-                    "skills": list(e.skills)[:5],
                     "domains": list(e.domains),
                     "tags": list(e.tags)[:5],
                 }
@@ -225,7 +217,6 @@ class RegistryIndex:
             {
                 "agent_id": e.agent_id,
                 "name": e.name,
-                "skills": list(e.skills)[:5],
                 "domains": list(e.domains),
                 "tags": list(e.tags)[:5],
                 "match_score": round(score, 2),
@@ -327,7 +318,6 @@ class RegistryIndex:
         return {
             "agent_id": entry.agent_id,
             "name": entry.name,
-            "skills": list(entry.skills),
             "domains": list(entry.domains),
             "tags": list(entry.tags),
             "description": entry.description,

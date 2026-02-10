@@ -1542,7 +1542,7 @@ def spawn_modular_agent(
         # Use LLM-generated spec
         agent_id = agent_spec.agent_id or f"agent-{shortuuid.uuid()[:6]}"
         name = agent_spec.name or agent_name or "Specialist Agent"
-        spec_skills = set(agent_spec.skills) if agent_spec.skills else set()
+        spec_tags = set(agent_spec.tags) if agent_spec.tags else set()
         spec_domains = set(agent_spec.domains) if agent_spec.domains else set()
         spec_system_prompt = agent_spec.system_prompt or ""
         spec_description = getattr(agent_spec, "description", "") or ""
@@ -1550,19 +1550,19 @@ def spawn_modular_agent(
         # Fallback: generate basic identity
         agent_id = f"agent-{shortuuid.uuid()[:6]}"
         name = agent_name or "Specialist Agent"
-        spec_skills = set()
+        spec_tags = set()
         spec_domains = set()
         spec_system_prompt = ""
         spec_description = ""
 
     # Extract capabilities from requirement and merge with spec
-    # Normalize skills and domains for consistent matching
+    # Normalize tags and domains for consistent matching
     from ..aa._vocabulary import normalize_skills, normalize_domains
 
-    raw_skills = set(getattr(requirement, "skills", [])) | spec_skills
+    raw_tags = set(getattr(requirement, "tags", [])) | spec_tags
     raw_domains = set(getattr(requirement, "domains", [])) | spec_domains or {"general"}
 
-    skills = normalize_skills(raw_skills)
+    tags = normalize_skills(raw_tags)
     domains = normalize_domains(raw_domains)
     tools = set(getattr(requirement, "tools", []))
     languages = set(getattr(requirement, "languages", [])) or {"zh", "en"}
@@ -1573,12 +1573,12 @@ def spawn_modular_agent(
     elif spec_system_prompt:
         prompt = AgentPrompt(system_prompt=spec_system_prompt)
     else:
-        skills_str = ", ".join(skills) if skills else "通用技能"
+        tags_str = ", ".join(tags) if tags else "通用技能"
         tools_str = ", ".join(tools) if tools else "基础工具"
         domains_str = ", ".join(domains) if domains else "通用领域"
         prompt = AgentPrompt(
             role_description=name,
-            deliverable_expectation=f"专注于 {domains_str} 领域，运用 {skills_str} 技能",
+            deliverable_expectation=f"专注于 {domains_str} 领域，运用 {tags_str} 技能",
             collaboration_guidelines=[
                 "准确理解用户需求，提供专业解答",
                 "合理使用可用工具完成任务",
@@ -1660,11 +1660,11 @@ def spawn_modular_agent(
             metaso_generated=1.0,  # 秘塔生成
         ),
         capabilities=AgentCapabilities(
-            skills=skills,
+            tags=tags,
             tools=tools,
             domains=domains,
             languages=languages,
-            description=spec_description or f"{name}: {', '.join(skills) if skills else '通用技能'}",
+            description=spec_description or f"{name}: {', '.join(tags) if tags else '通用技能'}",
         ),
         is_cold_start=True,  # 新 Agent 需要冷启动
         metadata={
@@ -1675,20 +1675,19 @@ def spawn_modular_agent(
     )
 
     # Persist agent manifest and full state if directory specified
-    agent_description = spec_description or f"{name}: {', '.join(skills) if skills else '通用技能'}"
+    agent_description = spec_description or f"{name}: {', '.join(tags) if tags else '通用技能'}"
     if persist_to:
         _persist_agent_manifest(
             agent_id=agent_id,
             name=name,
             persist_dir=persist_to,
-            skills=skills,
+            tags=tags,
             tools=tools,
             domains=domains,
             languages=languages,
             prompt=prompt,
             utterance=utterance,
             knowledge_count=knowledge.document_count,
-            tags=list(agent_spec.tags) if agent_spec and agent_spec.tags else None,
             parent_domain=agent_spec.parent_domain if agent_spec else None,
             description=agent_description,
         )
@@ -1712,14 +1711,13 @@ def _persist_agent_manifest(
     agent_id: str,
     name: str,
     persist_dir: str,
-    skills: set[str],
+    tags: set[str],
     tools: set[str],
     domains: set[str],
     languages: set[str],
     prompt: "AgentPrompt",
     utterance: str,
     knowledge_count: int,
-    tags: list[str] | None = None,
     parent_domain: str | None = None,
     description: str | None = None,
 ) -> None:
@@ -1729,14 +1727,13 @@ def _persist_agent_manifest(
         agent_id: Agent ID.
         name: Agent display name.
         persist_dir: Base directory for agent storage.
-        skills: Agent skills.
+        tags: Agent capability tags.
         tools: Agent tools.
         domains: Agent domains.
         languages: Agent languages.
         prompt: Agent prompt configuration.
         utterance: Original user utterance.
         knowledge_count: Number of knowledge documents.
-        tags: Optional tags for fine-grained matching.
         parent_domain: Parent domain for new custom domains.
         description: Agent description for requirement matching.
     """
@@ -1759,12 +1756,12 @@ def _persist_agent_manifest(
 
         # Create manifest
         # 使用传入的 description，如果没有则生成默认描述
-        final_description = description or f"{name}: {', '.join(skills) if skills else '通用技能'}"
+        final_description = description or f"{name}: {', '.join(tags) if tags else '通用技能'}"
         manifest = AgentManifest(
             id=agent_id,
             name=name,
             version="1.0.0",
-            skills=skills,
+            tags=tags,
             tools=tools,
             domains=domains,
             languages=languages,
@@ -1775,7 +1772,6 @@ def _persist_agent_manifest(
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "utterance": utterance,
                 "knowledge_count": knowledge_count,
-                "tags": tags or [],
                 "parent_domain": parent_domain,
             },
             manifest_path=agent_dir / "manifest.json",
@@ -1808,8 +1804,7 @@ def _persist_agent_manifest(
                 agent_id=agent_id,
                 name=name,
                 domains=list(domains),
-                skills=list(skills),
-                tags=tags or [],
+                tags=list(tags),
                 manifest_path=str(agent_dir / "manifest.json"),
                 created_by="llm",
             )

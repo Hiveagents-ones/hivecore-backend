@@ -158,12 +158,12 @@ def spawn_metaso_agent(
     agent.id = agent_id  # align runtime id with profile id
 
     # Build capabilities from requirement if provided
-    skills = {"search"}
+    cap_tags = {"search"}
     tools = {"metaso"}
     domains = {"general"}
     languages = {"zh", "en"}
     if requirement:
-        skills = skills | set(requirement.skills)
+        cap_tags = cap_tags | set(requirement.tags)
         tools = tools | set(requirement.tools)
         if requirement.domains:
             domains = set(requirement.domains)
@@ -173,9 +173,9 @@ def spawn_metaso_agent(
     profile = AgentProfile(
         agent_id=agent_id,
         name="Metaso Search",
-        static_score=StaticScore(performance=0.55, brand=0.5, recognition=0.5),
+        static_score=StaticScore(performance=0.55, brand_certified=0.5, recognition=0.5),
         capabilities=AgentCapabilities(
-            skills=skills,
+            tags=cap_tags,
             tools=tools,
             domains=domains,
             languages=languages,
@@ -467,7 +467,7 @@ def spawn_metaso_kb_agent(
     )
     agent.id = agent_id
 
-    skills = set(requirement.skills) | {"search"}
+    cap_tags = set(requirement.tags) | {"search"}
     tools = set(requirement.tools) | {"metaso"}
     domains = set(requirement.domains) or {"general"}
     languages = set(requirement.languages) or {"zh", "en"}
@@ -482,7 +482,7 @@ def spawn_metaso_kb_agent(
             recognition=0.5,   # New agent, no track record yet
         ),
         capabilities=AgentCapabilities(
-            skills=skills,
+            tags=cap_tags,
             tools=tools,
             domains=domains,
             languages=languages,

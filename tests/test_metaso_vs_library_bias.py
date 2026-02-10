@@ -19,12 +19,13 @@ from execution.suggest_agents import (
 )
 
 
-def _make_agent(duty="", detail="", skills=None, domains=None):
+def _make_agent(duty="", detail="", tags=None, domains=None, skills=None):
     """Create a mock Agent object."""
     agent = MagicMock()
     agent.duty = duty
     agent.detail = detail
-    agent.skills = skills or []
+    # Accept both 'tags' and 'skills' for backward compat in tests
+    agent.tags = tags or skills or []
     agent.domains = domains or []
     return agent
 

@@ -25,9 +25,9 @@ def _mock_agent(agent_id: str) -> AgentProfile:
     return AgentProfile(
         agent_id=agent_id,
         name=agent_id,
-        static_score=StaticScore(performance=0.9, brand=0.8, recognition=0.85),
+        static_score=StaticScore(performance=0.9, brand_certified=0.8, recognition=0.85),
         capabilities=AgentCapabilities(
-            skills={"python", "rag"},
+            tags={"python", "rag"},
             tools={"docker"},
             domains={"infra"},
             languages={"zh"},
@@ -61,7 +61,7 @@ async def test_aa_agent_reply_generates_summary() -> None:
 
     def requirement_resolver(_: str) -> dict[str, Requirement]:
         return {
-            "task-1": Requirement(skills={"python"}, tools={"docker"}),
+            "task-1": Requirement(tags={"python"}, tools={"docker"}),
         }
 
     def acceptance_resolver(_: str) -> AcceptanceCriteria:
@@ -121,7 +121,7 @@ async def test_aa_agent_persists_conversation(tmp_path) -> None:
         orchestrator=orchestrator,
         execution_loop=execution_loop,
         requirement_resolver=lambda _: {
-            "task-1": Requirement(skills={"python"})
+            "task-1": Requirement(tags={"python"})
         },
         acceptance_resolver=lambda _: AcceptanceCriteria(description="q", metrics={"quality": 0.5}),
         metrics_resolver=lambda _: (100.0, 120.0, 50.0, 60.0),

@@ -16,16 +16,16 @@ def _candidate(
     performance: float,
     recognition: float,
     *,
-    skills: set[str],
+    tags: set[str],
     tools: set[str],
     domains: set[str],
 ) -> AgentProfile:
     return AgentProfile(
         agent_id=agent_id,
         name=agent_id,
-        static_score=StaticScore(performance=performance, brand=0.8, recognition=recognition),
+        static_score=StaticScore(performance=performance, brand_certified=0.8, recognition=recognition),
         capabilities=AgentCapabilities(
-            skills=skills,
+            tags=tags,
             tools=tools,
             domains=domains,
             languages={"zh"},
@@ -41,13 +41,13 @@ def test_ai_site_role_selection_prefers_best_fit() -> None:
         scoring_config=AAScoringConfig(requirement_weight=0.5),
     )
 
-    # Register agents with distinctive skills for capabilities-based matching
+    # Register agents with distinctive tags for capabilities-based matching
     orchestrator.register_candidates([
         _candidate(
             "prod-vision",
             0.9,
             0.92,
-            skills={"ai_builder", "sla", "product_design"},
+            tags={"ai_builder", "sla", "product_design"},
             tools={"figjam", "notion"},
             domains={"website"},
         ),
@@ -55,7 +55,7 @@ def test_ai_site_role_selection_prefers_best_fit() -> None:
             "prod-generic",
             0.85,
             0.85,
-            skills={"roadmap"},
+            tags={"roadmap"},
             tools={"excel"},
             domains={"generic"},
         ),
@@ -63,7 +63,7 @@ def test_ai_site_role_selection_prefers_best_fit() -> None:
             "fe-pro",
             0.9,
             0.9,
-            skills={"react", "tailwind", "ai_widget"},
+            tags={"react", "tailwind", "ai_widget"},
             tools={"storybook", "docker"},
             domains={"website"},
         ),
@@ -71,7 +71,7 @@ def test_ai_site_role_selection_prefers_best_fit() -> None:
             "fe-basic",
             0.82,
             0.88,
-            skills={"vue"},
+            tags={"vue"},
             tools={"webpack"},
             domains={"landing"},
         ),
@@ -79,7 +79,7 @@ def test_ai_site_role_selection_prefers_best_fit() -> None:
             "be-ai",
             0.9,
             0.9,
-            skills={"fastapi", "rag", "cache"},
+            tags={"fastapi", "rag", "cache"},
             tools={"redis", "pg"},
             domains={"website"},
         ),
@@ -87,7 +87,7 @@ def test_ai_site_role_selection_prefers_best_fit() -> None:
             "be-basic",
             0.83,
             0.82,
-            skills={"django"},
+            tags={"django"},
             tools={"mysql"},
             domains={"generic"},
         ),
@@ -95,17 +95,17 @@ def test_ai_site_role_selection_prefers_best_fit() -> None:
 
     requirements = {
         "product": Requirement(
-            skills={"ai_builder", "sla"},
+            tags={"ai_builder", "sla"},
             tools={"figjam"},
             domains={"website"},
         ),
         "frontend": Requirement(
-            skills={"react", "ai_widget"},
+            tags={"react", "ai_widget"},
             tools={"storybook"},
             domains={"website"},
         ),
         "backend": Requirement(
-            skills={"fastapi", "rag"},
+            tags={"fastapi", "rag"},
             tools={"redis"},
             domains={"website"},
         ),
