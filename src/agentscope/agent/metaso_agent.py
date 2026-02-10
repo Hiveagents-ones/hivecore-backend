@@ -478,7 +478,7 @@ def spawn_metaso_kb_agent(
         name=final_name,
         static_score=StaticScore(
             performance=0.7,   # Cold start default, will improve with successful tasks
-            brand=0.5,         # New agent, no reputation yet
+            brand_certified=0.5,  # New agent, no reputation yet
             recognition=0.5,   # New agent, no track record yet
         ),
         capabilities=AgentCapabilities(
