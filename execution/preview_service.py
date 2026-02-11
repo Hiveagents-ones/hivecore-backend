@@ -404,8 +404,9 @@ class PreviewStartupService:
 
         prompt = f"""你需要为 /workspace/delivery 中的项目准备预览环境。
 
-## 重要：不要启动 HTTP 服务
-系统会在你完成后自动启动静态文件服务器，你不需要运行任何 server 命令。
+## 重要：不要启动任何服务，只写启动脚本
+系统会在你完成后自动以守护进程方式运行你写的启动脚本。
+**禁止** 执行 npm run dev、python -m http.server、nohup 等任何启动服务的命令。
 
 ## 操作
 1. 探查 /workspace/delivery 的目录结构（ls、find），判断项目类型
@@ -413,23 +414,72 @@ class PreviewStartupService:
    - 安装依赖（npm install / pip install 等）
    - 执行构建（npm run build 等）
    - 确认构建输出目录存在
-3. 如果是纯静态 HTML 项目，无需任何操作
+3. 如果是纯静态 HTML 项目，无需安装或构建
+4. **必须** 在 /workspace/delivery/ 下创建 start.sh 启动脚本
+
+## start.sh 脚本要求
+- 必须写入 /workspace/delivery/start.sh
+- 必须有 #!/bin/bash 头
+- 必须用 chmod +x 设置可执行权限
+- 服务端口：使用 {config.port or DEFAULT_SERVICE_PORT}
+- 服务必须绑定 0.0.0.0（不是 localhost）
+- 脚本应该是前台运行（不要在脚本里用 nohup 或 &），守护进程由系统管理
+
+### start.sh 示例
+
+纯静态 HTML:
+```bash
+#!/bin/bash
+cd /workspace/delivery
+python3 -m http.server {config.port or DEFAULT_SERVICE_PORT} --bind 0.0.0.0
+```
+
+React/Vue (已构建):
+```bash
+#!/bin/bash
+cd /workspace/delivery
+npx serve -s build -l {config.port or DEFAULT_SERVICE_PORT}
+# 或者如果构建产物在 dist/:
+# npx serve -s dist -l {config.port or DEFAULT_SERVICE_PORT}
+```
+
+React/Vue (开发模式):
+```bash
+#!/bin/bash
+cd /workspace/delivery
+npm run dev -- --host 0.0.0.0 --port {config.port or DEFAULT_SERVICE_PORT}
+```
+
+Next.js:
+```bash
+#!/bin/bash
+cd /workspace/delivery
+npm run dev -- -H 0.0.0.0 -p {config.port or DEFAULT_SERVICE_PORT}
+```
+
+Python Flask:
+```bash
+#!/bin/bash
+cd /workspace/delivery
+flask run --host=0.0.0.0 --port={config.port or DEFAULT_SERVICE_PORT}
+```
 
 ## 输出
 完成后输出 JSON（用 ```json 包裹），然后停止：
 ```json
-{{
+{{{{
     "success": true,
-    "service_port": 8081,
+    "service_port": {config.port or DEFAULT_SERVICE_PORT},
+    "start_script": "/workspace/delivery/start.sh",
     "message": "描述"
-}}
+}}}}
 ```
 失败时：
 ```json
-{{
+{{{{
     "success": false,
     "error": "错误描述"
-}}
+}}}}
 ```
 输出 JSON 后立即停止，不要继续操作。
 """
