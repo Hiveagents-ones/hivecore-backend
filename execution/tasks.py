@@ -4192,7 +4192,7 @@ def _save_gathered_info_to_ecs(execution_round, gathered_info: dict) -> bool:
         return False
 
 
-@shared_task(bind=True, max_retries=1, time_limit=120, soft_time_limit=110)
+@shared_task(bind=True, max_retries=1, time_limit=300, soft_time_limit=280)
 def information_gathering_task(self, execution_round_id: str):
     """Information gathering phase (Phase 1 of 3).
 
