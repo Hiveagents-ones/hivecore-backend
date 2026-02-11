@@ -232,7 +232,6 @@ class AgentRegistryService:
                         name=manifest.name,
                         domains=list(manifest.domains) if manifest.domains else [],
                         tags=list(manifest.skills) if manifest.skills else [],
-                        tags=tags,
                         manifest_path=str(manifest.manifest_path),
                         created_by="system",
                         created_at=None,
