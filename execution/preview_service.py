@@ -402,24 +402,25 @@ class PreviewStartupService:
         """
         ports_str = ", ".join(str(p) for p in AVAILABLE_SERVICE_PORTS)
 
-        prompt = f"""你需要在 /workspace/delivery 中启动预览服务。
+        prompt = f"""你需要为 /workspace/delivery 中的项目准备预览环境。
 
-## 约束
-- 可用端口: {ports_str}（8080 被健康检查占用，禁止使用）
-- 服务必须绑定到 0.0.0.0（允许外部访问），不能绑定 localhost
-- 使用后台方式启动（nohup 或 &）
+## 重要：不要启动 HTTP 服务
+系统会在你完成后自动启动静态文件服务器，你不需要运行任何 server 命令。
 
 ## 操作
-1. 先探查 /workspace/delivery 的目录结构（ls、find），判断项目类型和布局
-2. 进入正确的目录，安装依赖、构建（如需要）、启动服务
-3. 用 curl 验证服务可访问
+1. 探查 /workspace/delivery 的目录结构（ls、find），判断项目类型
+2. 如果是需要构建的项目（如 React/Vue/Next.js）：
+   - 安装依赖（npm install / pip install 等）
+   - 执行构建（npm run build 等）
+   - 确认构建输出目录存在
+3. 如果是纯静态 HTML 项目，无需任何操作
 
 ## 输出
 完成后输出 JSON（用 ```json 包裹），然后停止：
 ```json
 {{
     "success": true,
-    "service_port": 实际端口号,
+    "service_port": 8081,
     "message": "描述"
 }}
 ```
@@ -430,7 +431,7 @@ class PreviewStartupService:
     "error": "错误描述"
 }}
 ```
-输出 JSON 后立即停止，不要继续监控。
+输出 JSON 后立即停止，不要继续操作。
 """
         return prompt
 
