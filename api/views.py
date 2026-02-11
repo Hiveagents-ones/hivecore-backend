@@ -911,29 +911,70 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                                         req_id = None
 
                                 if not req_id:
-                                    # 新增需求
-                                    requirement = Requirement.objects.create(
+                                    # 去重：检查该对话中是否已有相同内容的需求
+                                    existing_req = Requirement.objects.filter(
                                         conversation=conversation,
                                         content=req['content'],
-                                        type=req.get('type', 'requirement'),
-                                    )
-                                    for idx, ds_content in enumerate(req.get('delivery_standards', [])):
-                                        DeliveryStandard.objects.create(
-                                            requirement=requirement,
-                                            content=ds_content,
-                                            order=idx,
+                                    ).first()
+                                    if existing_req:
+                                        # 更新已有需求而非重复创建
+                                        existing_req.type = req.get('type', 'requirement')
+                                        existing_req.save()
+                                        existing_req.delivery_standards.all().delete()
+                                        for idx, ds_content in enumerate(req.get('delivery_standards', [])):
+                                            DeliveryStandard.objects.create(
+                                                requirement=existing_req,
+                                                content=ds_content,
+                                                order=idx,
+                                            )
+                                        requirements_updated.append({
+                                            'id': existing_req.id,
+                                            'content': existing_req.content,
+                                            'type': existing_req.type,
+                                            'delivery_standards': [
+                                                {'id': ds.id, 'content': ds.content, 'order': ds.order}
+                                                for ds in existing_req.delivery_standards.all()
+                                            ],
+                                        })
+                                    else:
+                                        # 真正的新需求，创建
+                                        requirement = Requirement.objects.create(
+                                            conversation=conversation,
+                                            content=req['content'],
+                                            type=req.get('type', 'requirement'),
                                         )
-                                    requirements_created.append({
-                                        'id': requirement.id,
-                                        'content': requirement.content,
-                                        'type': requirement.type,
-                                        'delivery_standards': [
-                                            {'id': ds.id, 'content': ds.content, 'order': ds.order}
-                                            for ds in requirement.delivery_standards.all()
-                                        ],
-                                    })
+                                        for idx, ds_content in enumerate(req.get('delivery_standards', [])):
+                                            DeliveryStandard.objects.create(
+                                                requirement=requirement,
+                                                content=ds_content,
+                                                order=idx,
+                                            )
+                                        requirements_created.append({
+                                            'id': requirement.id,
+                                            'content': requirement.content,
+                                            'type': requirement.type,
+                                            'delivery_standards': [
+                                                {'id': ds.id, 'content': ds.content, 'order': ds.order}
+                                                for ds in requirement.delivery_standards.all()
+                                            ],
+                                        })
 
                         # 注意：不删除未返回的需求（防止丢失）
+
+                        # 回填 tool_use_input 中 id=None 的需求为真实 DB ID
+                        if tool_use_input and isinstance(tool_use_input, dict) and 'requirements' in tool_use_input:
+                            id_updated = False
+                            all_processed = requirements_created + requirements_updated
+                            for req_input in tool_use_input['requirements']:
+                                if req_input.get('id') is None and req_input.get('content'):
+                                    for processed in all_processed:
+                                        if processed['content'] == req_input['content']:
+                                            req_input['id'] = processed['id']
+                                            id_updated = True
+                                            break
+                            if id_updated:
+                                assistant_message.tool_use_input = tool_use_input
+                                assistant_message.save(update_fields=['tool_use_input'])
 
                         # Ensure project.main_conversation is set
                         if conversation.project and not conversation.project.main_conversation_id:

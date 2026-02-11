@@ -1024,7 +1024,7 @@ decisions:
                         messages=api_messages,
                         max_tokens=4096,
                         tools=tools,
-                        # Note: tool_choice not yet widely supported, rely on system prompt
+                        tool_choice={"type": "any"},
                     )
 
                     # Check if response contains tool_use
@@ -1265,6 +1265,7 @@ decisions:
                     max_tokens=4096,
                     tools=tools,
                     stream=True,
+                    tool_choice={"type": "any"},
                 )
 
                 full_text = ""
