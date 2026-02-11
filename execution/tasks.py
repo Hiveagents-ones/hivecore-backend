@@ -3907,6 +3907,12 @@ def _build_metaso_provider() -> dict:
 def _gather_information(requirement: str) -> dict:
     """Gather information using the configured search provider.
 
+    .. deprecated::
+        Logic has been migrated to the per-step task chain:
+        ``info_gather_queries_task`` → ``info_gather_search_task``
+        → ``info_gather_filter_task`` → ``info_gather_finalize_task``.
+        Kept as reference code only.
+
     Provider-agnostic information gathering:
     1. Uses provider.generate_queries to create search queries
     2. Uses provider.search for each query
@@ -4192,72 +4198,444 @@ def _save_gathered_info_to_ecs(execution_round, gathered_info: dict) -> bool:
         return False
 
 
-@shared_task(bind=True, max_retries=1, time_limit=300, soft_time_limit=280)
-def information_gathering_task(self, execution_round_id: str):
-    """Information gathering phase (Phase 1 of 3).
+# ---------------------------------------------------------------------------
+# Information Gathering: per-step Celery task chain
+# ---------------------------------------------------------------------------
+# The monolithic information_gathering_task has been refactored into 4
+# independent tasks linked via .delay().  Each step reads/writes
+# execution_round.gathered_information (JSONField) and releases the worker
+# before triggering the next step.
+#
+# Chain: info_gather_queries_task → info_gather_search_task
+#        → info_gather_filter_task → info_gather_finalize_task
+#        → round_orchestrator_task
+# ---------------------------------------------------------------------------
 
-    Uses a pluggable search provider (configured via SEARCH_PROVIDER env var)
-    to collect real-world data before agent execution. No ECS dependency.
+
+def _load_execution_round(execution_round_id: str, tag: str):
+    """Load ExecutionRound with select_related for info-gather steps.
+
+    Args:
+        execution_round_id (`str`):
+            UUID string
+        tag (`str`):
+            Logging tag
+
+    Returns:
+        `ExecutionRound | None`:
+            The instance or None if not found
+    """
+    from execution.models import ExecutionRound
+
+    try:
+        return ExecutionRound.objects.select_related(
+            'project', 'tenant',
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"[{tag}] ExecutionRound {execution_round_id} not found")
+        return None
+
+
+@shared_task(bind=True, max_retries=1, time_limit=90, soft_time_limit=80)
+def info_gather_queries_task(self, execution_round_id: str):
+    """Step 1: Generate search queries via LLM.
+
+    Reads the requirement text, calls the search provider's
+    ``generate_queries`` to produce search terms, then triggers Step 2.
 
     Args:
         execution_round_id (`str`):
             ExecutionRound UUID
-
-    Returns:
-        `dict`:
-            {status, items_collected} or {status, error}
     """
-    from execution.models import ExecutionRound
+    tag = "info_gather_queries"
+    logger.info(f"[{tag}] Starting for {execution_round_id}")
 
-    logger.info(f"[information_gathering_task] Starting for {execution_round_id}")
+    if _is_cancelled(execution_round_id, tag):
+        return {'status': 'cancelled'}
 
-    try:
-        execution_round = ExecutionRound.objects.select_related(
-            'project', 'tenant'
-        ).get(id=execution_round_id)
-    except ExecutionRound.DoesNotExist:
-        logger.error(f"[information_gathering_task] ExecutionRound {execution_round_id} not found")
+    execution_round = _load_execution_round(execution_round_id, tag)
+    if not execution_round:
         return {'status': 'error', 'error': 'ExecutionRound not found'}
 
     # Update progress
     try:
         progress = execution_round.progress
         progress.update_phase('information_gathering', '', 'Gathering information via search')
-        _publish_progress(execution_round, 'information_gathering', 'Collecting relevant information', 8)
+        _publish_progress(execution_round, 'information_gathering', 'Collecting relevant information', 3)
     except Exception:
         pass
 
     requirement = execution_round.requirement_text or ''
     if not requirement:
-        logger.warning("[information_gathering_task] No requirement text, skipping")
+        logger.warning(f"[{tag}] No requirement text, skipping info gathering")
         round_orchestrator_task.delay(execution_round_id, round_number=1)
         return {'status': 'skipped', 'reason': 'No requirement text'}
 
     try:
-        gathered_info = _gather_information(requirement)
+        provider = _get_search_provider()
+        provider_name = provider['name']
 
-        # Save gathered information
-        execution_round.gathered_information = {
-            'status': 'completed',
-            **gathered_info,
+        # Generate queries
+        try:
+            queries = provider['generate_queries'](requirement)
+        except Exception as e:
+            logger.warning(f"[{tag}] generate_queries failed: {e}")
+            queries = []
+
+        if not queries:
+            queries = [requirement[:100]]
+            logger.info(f"[{tag}] Using requirement text as fallback query")
+
+        logger.info(f"[{tag}] Generated {len(queries)} queries: {queries}")
+
+        # Save intermediate state
+        gi = {
+            'status': 'step1_done',
+            'provider': provider_name,
+            'search_queries': queries,
+            'step_errors': {},
         }
+        execution_round.gathered_information = gi
         execution_round.save(update_fields=['gathered_information', 'updated_at'])
 
-        items_count = len(gathered_info.get('collected_items', []))
+        _publish_progress(
+            execution_round, 'information_gathering',
+            f'Generated {len(queries)} search queries', 5,
+        )
+        info_gather_search_task.delay(execution_round_id)
+        return {'status': 'step1_done', 'queries': len(queries)}
+
+    except Exception as e:
+        error_msg = f"{type(e).__name__}: {str(e)}"
+        logger.error(f"[{tag}] Fatal: {error_msg}")
+        gi = execution_round.gathered_information or {}
+        gi['status'] = 'error'
+        gi.setdefault('step_errors', {})[tag] = error_msg
+        execution_round.gathered_information = gi
+        execution_round.save(update_fields=['gathered_information', 'updated_at'])
+        round_orchestrator_task.delay(execution_round_id, round_number=1)
+        return {'status': 'error', 'error': error_msg}
+
+
+@shared_task(bind=True, max_retries=1, time_limit=120, soft_time_limit=110)
+def info_gather_search_task(self, execution_round_id: str):
+    """Step 2: Execute searches and read top URLs.
+
+    Reads ``search_queries`` from Step 1 output, performs searches via the
+    configured provider, reads top-3 URLs for detailed content, then
+    triggers Step 3.
+
+    Args:
+        execution_round_id (`str`):
+            ExecutionRound UUID
+    """
+    tag = "info_gather_search"
+    logger.info(f"[{tag}] Starting for {execution_round_id}")
+
+    if _is_cancelled(execution_round_id, tag):
+        return {'status': 'cancelled'}
+
+    execution_round = _load_execution_round(execution_round_id, tag)
+    if not execution_round:
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    try:
+        gi = execution_round.gathered_information or {}
+        queries = gi.get('search_queries', [])
+        provider_name = gi.get('provider', 'metaso')
+        provider = _get_search_provider()
+
+        collected_items = []
+        seen_urls = set()
+
+        # Search for each query
+        for query in queries:
+            try:
+                hits = provider['search'](query, size=5)
+                for hit in hits:
+                    url = hit.get('url', '')
+                    if url in seen_urls:
+                        continue
+                    seen_urls.add(url)
+                    collected_items.append({
+                        'category': 'search_result',
+                        'source': url or provider_name,
+                        'title': hit.get('title', ''),
+                        'content': hit.get('snippet', ''),
+                        'relevance': f'搜索查询: {query}',
+                    })
+            except Exception as e:
+                logger.warning(f"[{tag}] Search failed for '{query}': {e}")
+
+        # Read top 3 URLs for detailed content
+        top_urls = [
+            item['source'] for item in collected_items
+            if item['source'].startswith('http')
+        ][:3]
+        for url in top_urls:
+            try:
+                content = provider['read'](url)
+                if content and len(content) > 100:
+                    collected_items.append({
+                        'category': 'detailed_content',
+                        'source': url,
+                        'title': f'详细内容: {url[:80]}',
+                        'content': content[:8000],
+                        'relevance': '网页详细内容抓取',
+                    })
+                    logger.info(f"[{tag}] Read URL OK: {url[:80]} ({len(content)} chars)")
+            except Exception as e:
+                logger.warning(f"[{tag}] Read failed for '{url}': {e}")
+
+        # Save intermediate state
+        gi['collected_items'] = collected_items
+        gi['status'] = 'step2_done'
+        execution_round.gathered_information = gi
+        execution_round.save(update_fields=['gathered_information', 'updated_at'])
+
+        _publish_progress(
+            execution_round, 'information_gathering',
+            f'Collected {len(collected_items)} items', 6,
+        )
+        info_gather_filter_task.delay(execution_round_id)
+        return {'status': 'step2_done', 'items': len(collected_items)}
+
+    except Exception as e:
+        error_msg = f"{type(e).__name__}: {str(e)}"
+        logger.error(f"[{tag}] Fatal: {error_msg}")
+        gi = execution_round.gathered_information or {}
+        gi['status'] = 'error'
+        gi.setdefault('step_errors', {})[tag] = error_msg
+        execution_round.gathered_information = gi
+        execution_round.save(update_fields=['gathered_information', 'updated_at'])
+        round_orchestrator_task.delay(execution_round_id, round_number=1)
+        return {'status': 'error', 'error': error_msg}
+
+
+@shared_task(bind=True, max_retries=0, time_limit=90, soft_time_limit=80)
+def info_gather_filter_task(self, execution_round_id: str):
+    """Step 3: LLM-based relevance filtering.
+
+    Splits collected items into detailed_content (always kept) and
+    filterable items. If there are more than 5 filterable items, uses LLM
+    to judge relevance. Then triggers Step 4.
+
+    Args:
+        execution_round_id (`str`):
+            ExecutionRound UUID
+    """
+    tag = "info_gather_filter"
+    logger.info(f"[{tag}] Starting for {execution_round_id}")
+
+    if _is_cancelled(execution_round_id, tag):
+        return {'status': 'cancelled'}
+
+    execution_round = _load_execution_round(execution_round_id, tag)
+    if not execution_round:
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    try:
+        gi = execution_round.gathered_information or {}
+        collected_items = gi.get('collected_items', [])
+        requirement = execution_round.requirement_text or ''
+
+        # Split: detailed_content always kept
+        detailed_items = [
+            i for i in collected_items if i.get('category') == 'detailed_content'
+        ]
+        filterable_items = [
+            i for i in collected_items if i.get('category') != 'detailed_content'
+        ]
+
+        if len(filterable_items) > 5:
+            try:
+                import asyncio
+                import re
+                from execution.hivecore_runner import initialize_llm_for_task
+
+                llm = initialize_llm_for_task()
+                items_text = "\n".join(
+                    f"{i+1}. [{item.get('category','')}] "
+                    f"{item.get('title','')}: "
+                    f"{item.get('content','')[:100]}"
+                    for i, item in enumerate(filterable_items)
+                )
+                filter_messages = [{
+                    "role": "user",
+                    "content": (
+                        f"任务：{requirement}\n\n"
+                        f"以下是搜索收集的信息，请判断每条与任务的相关性。\n"
+                        f"只输出相关条目的编号（逗号分隔），不要解释。\n"
+                        f"如果某条信息与任务主题完全无关，不要输出其编号。\n\n"
+                        f"{items_text}"
+                    ),
+                }]
+                filter_response = asyncio.get_event_loop().run_until_complete(
+                    llm(filter_messages),
+                )
+                raw_indices = ""
+                for block in filter_response.content:
+                    if hasattr(block, "text"):
+                        raw_indices += block.text
+                    elif isinstance(block, dict) and block.get("type") == "text":
+                        raw_indices += block.get("text", "")
+
+                indices = [
+                    int(x) - 1
+                    for x in re.findall(r'\d+', raw_indices)
+                    if 0 < int(x) <= len(filterable_items)
+                ]
+                if indices:
+                    filtered = [
+                        filterable_items[i]
+                        for i in indices
+                        if i < len(filterable_items)
+                    ]
+                    logger.info(
+                        f"[{tag}] Relevance filter: "
+                        f"{len(filterable_items)} → {len(filtered)} items "
+                        f"(+{len(detailed_items)} detailed kept)"
+                    )
+                    collected_items = detailed_items + filtered
+                else:
+                    collected_items = detailed_items + filterable_items
+            except Exception as e:
+                logger.warning(
+                    f"[{tag}] Relevance filtering failed, keeping all items: {e}"
+                )
+                collected_items = detailed_items + filterable_items
+        else:
+            collected_items = detailed_items + filterable_items
+
+        # Save intermediate state
+        gi['collected_items'] = collected_items
+        gi['status'] = 'step3_done'
+        execution_round.gathered_information = gi
+        execution_round.save(update_fields=['gathered_information', 'updated_at'])
+
+        _publish_progress(
+            execution_round, 'information_gathering',
+            f'Filtered to {len(collected_items)} relevant items', 7,
+        )
+        info_gather_finalize_task.delay(execution_round_id)
+        return {'status': 'step3_done', 'items': len(collected_items)}
+
+    except Exception as e:
+        error_msg = f"{type(e).__name__}: {str(e)}"
+        logger.error(f"[{tag}] Fatal: {error_msg}")
+        gi = execution_round.gathered_information or {}
+        gi['status'] = 'error'
+        gi.setdefault('step_errors', {})[tag] = error_msg
+        execution_round.gathered_information = gi
+        execution_round.save(update_fields=['gathered_information', 'updated_at'])
+        round_orchestrator_task.delay(execution_round_id, round_number=1)
+        return {'status': 'error', 'error': error_msg}
+
+
+@shared_task(bind=True, max_retries=0, time_limit=90, soft_time_limit=80)
+def info_gather_finalize_task(self, execution_round_id: str):
+    """Step 4: LLM consolidation, save to ECS, trigger execution.
+
+    Builds a raw summary from collected items, uses LLM to merge/deduplicate,
+    saves the final gathered_information, writes research data to ECS, and
+    triggers ``round_orchestrator_task``.
+
+    Args:
+        execution_round_id (`str`):
+            ExecutionRound UUID
+    """
+    tag = "info_gather_finalize"
+    logger.info(f"[{tag}] Starting for {execution_round_id}")
+
+    if _is_cancelled(execution_round_id, tag):
+        return {'status': 'cancelled'}
+
+    execution_round = _load_execution_round(execution_round_id, tag)
+    if not execution_round:
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    try:
+        gi = execution_round.gathered_information or {}
+        collected_items = gi.get('collected_items', [])
+        queries = gi.get('search_queries', [])
+        provider_name = gi.get('provider', 'unknown')
+        requirement = execution_round.requirement_text or ''
+
+        # Build raw summary
+        raw_parts = []
+        for item in collected_items[:15]:
+            title = item.get('title', '').strip()
+            max_len = 6000 if item.get('category') == 'detailed_content' else 200
+            snippet = item.get('content', '').strip()[:max_len]
+            if title:
+                raw_parts.append(f"- {title}: {snippet}")
+        raw_summary = '\n'.join(raw_parts)
+
+        # LLM-based consolidation
+        summary = raw_summary
+        if len(collected_items) > 3:
+            try:
+                import asyncio
+                from execution.hivecore_runner import initialize_llm_for_task
+
+                _llm = initialize_llm_for_task()
+                consolidate_messages = [{
+                    "role": "user",
+                    "content": (
+                        f"任务：{requirement}\n\n"
+                        f"以下是从网上搜索到的原始信息：\n"
+                        f"{raw_summary}\n\n"
+                        f"请严格基于上面的原文内容，合并去重输出事实摘要：\n"
+                        f"- 所有数字、名称、日期必须来自原文，禁止使用你自己的知识补充\n"
+                        f"- 如有多个版本，以原文中日期最新的为准\n"
+                        f"- 列出具体条目（名称、编号等），越多越好\n"
+                        f"直接输出摘要，不要解释过程。"
+                    ),
+                }]
+                consolidate_resp = asyncio.get_event_loop().run_until_complete(
+                    _llm(consolidate_messages),
+                )
+                consolidated = ""
+                for block in consolidate_resp.content:
+                    if hasattr(block, "text"):
+                        consolidated += block.text
+                    elif isinstance(block, dict) and block.get("type") == "text":
+                        consolidated += block.get("text", "")
+                consolidated = consolidated.strip()
+                if consolidated and len(consolidated) > 50:
+                    summary = consolidated
+                    logger.info(
+                        f"[{tag}] Consolidated summary: "
+                        f"{len(raw_summary)} → {len(summary)} chars"
+                    )
+            except Exception as e:
+                logger.warning(f"[{tag}] Consolidation failed, using raw: {e}")
+
+        # Set final gathered_information
+        gi.update({
+            'status': 'completed',
+            'collected_items': collected_items,
+            'summary': summary[:5000],
+            'analysis': f'通过 {provider_name} 搜索收集了 {len(collected_items)} 条信息，搜索查询: {queries}',
+            'recommendations': [],
+        })
+        execution_round.gathered_information = gi
+        execution_round.save(update_fields=['gathered_information', 'updated_at'])
+
+        items_count = len(collected_items)
         logger.info(
-            f"[information_gathering_task] Completed via {gathered_info.get('provider', '?')}, "
-            f"collected {items_count} items"
+            f"[{tag}] Completed via {provider_name}, collected {items_count} items"
         )
 
-        # Write gathered data to ECS as a file (agents read file instead of prompt injection)
+        # Write gathered data to ECS
         if items_count > 0:
-            ecs_saved = _save_gathered_info_to_ecs(execution_round, gathered_info)
+            ecs_saved = _save_gathered_info_to_ecs(execution_round, gi)
             if ecs_saved:
-                logger.info("[information_gathering_task] Research data saved to ECS: /workspace/assets/research_data.md")
+                logger.info(f"[{tag}] Research data saved to ECS: /workspace/assets/research_data.md")
             else:
-                logger.warning("[information_gathering_task] Failed to save research data to ECS, falling back to prompt injection")
+                logger.warning(f"[{tag}] Failed to save research data to ECS, falling back to prompt injection")
 
-        # Trigger next phase - update both DB phase and SSE event
+        # Trigger next phase
         try:
             progress = execution_round.progress
             progress.update_phase('executing', '', 'Information gathered, starting execution')
@@ -4270,20 +4648,34 @@ def information_gathering_task(self, execution_round_id: str):
 
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}"
-        logger.error(f"[information_gathering_task] Failed: {error_msg}")
-
-        # Save error but continue to next phase
-        execution_round.gathered_information = {
-            'status': 'error',
-            'error': error_msg,
-            'collected_items': [],
-        }
+        logger.error(f"[{tag}] Fatal: {error_msg}")
+        gi = execution_round.gathered_information or {}
+        gi['status'] = 'error'
+        gi.setdefault('step_errors', {})[tag] = error_msg
+        execution_round.gathered_information = gi
         execution_round.save(update_fields=['gathered_information', 'updated_at'])
-
-        # Information gathering failure shouldn't block execution
         round_orchestrator_task.delay(execution_round_id, round_number=1)
-
         return {'status': 'error', 'error': error_msg}
+
+
+@shared_task(bind=True, max_retries=0, time_limit=30, soft_time_limit=25)
+def information_gathering_task(self, execution_round_id: str):
+    """Backward-compatible wrapper. Delegates to step chain.
+
+    .. deprecated::
+        Use ``info_gather_queries_task`` directly. This wrapper exists for
+        backward compatibility only.
+
+    Args:
+        execution_round_id (`str`):
+            ExecutionRound UUID
+
+    Returns:
+        `dict`:
+            {status: 'delegated'}
+    """
+    info_gather_queries_task.delay(execution_round_id)
+    return {'status': 'delegated'}
 
 
 @shared_task(bind=True, max_retries=0, time_limit=600, soft_time_limit=580)
@@ -4472,9 +4864,9 @@ def execute_project_task_v2(self, execution_round_id: str):
                 'Collecting relevant information via search',
                 8
             )
-            # 信息收集任务完成后会自动触发 round_orchestrator_task
-            information_gathering_task.delay(execution_round_id)
-            logger.info(f"[execute_project_task_v2] information_gathering_task triggered")
+            # 信息收集任务链完成后会自动触发 round_orchestrator_task
+            info_gather_queries_task.delay(execution_round_id)
+            logger.info(f"[execute_project_task_v2] info_gather_queries_task triggered")
         else:
             # 直接触发 round orchestrator（跳过信息收集）
             logger.info(f"[execute_project_task_v2] Information gathering disabled, skipping...")
