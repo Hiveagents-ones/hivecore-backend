@@ -117,7 +117,7 @@ TEAM_PLANNING_TOOL = {
                         },
                         "name": {
                             "type": "string",
-                            "description": "角色的中文名称",
+                            "description": "角色的职能名称（如'前端开发工程师'、'UI设计师'、'项目协调员'、'活动策划师'），必须是职位/职能描述，禁止使用人名",
                         },
                         "description": {
                             "type": "string",
