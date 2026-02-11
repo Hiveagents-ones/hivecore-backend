@@ -2288,8 +2288,10 @@ def agent_reasoning_task(
             raise ValueError(f"No task_graph_state found for round {execution_round_id}")
 
         # Get execution options for max_iterations
+        # 默认 20 轮，与 Celery max_retries=20 对齐。
+        # 不应设置过低的硬上限，否则会截断 Agent 执行，影响交付质量。
         options = execution_round.options or {}
-        max_iterations = options.get('max_iterations', 5)
+        max_iterations = options.get('max_iterations', 20)
 
         # ============ 三阶段架构: 获取收集的信息和 Agent 专业背景 ============
         # 1. 获取信息收集阶段的结果
@@ -2537,8 +2539,14 @@ def agent_reasoning_task(
 
         elif step_result.status in (StepStatus.COMPLETED, StepStatus.MAX_ITERATIONS):
             # Agent 完成或达到最大轮次
+            if step_result.status == StepStatus.MAX_ITERATIONS:
+                logger.warning(
+                    f"[agent_reasoning_task] Agent {agent_id} hit iteration limit "
+                    f"({step_result.current_iteration}/{max_iterations}). "
+                    f"Task may be incomplete — consider raising max_iterations."
+                )
             logger.info(
-                f"[agent_reasoning_task] Agent {agent_id} completed: "
+                f"[agent_reasoning_task] Agent {agent_id} finished: "
                 f"status={step_result.status.value}, iterations={step_result.current_iteration}"
             )
 

@@ -195,15 +195,20 @@ class SteppedReActExecutor:
             StepResult 包含执行状态和相关信息
         """
         try:
-            # 1. 检查轮次限制
+            # 1. 检查轮次限制（安全兜底，防止无限循环）
             self.current_iteration += 1
             if self.current_iteration > self.max_iterations:
                 logger.warning(
-                    f"[SteppedReActExecutor] Max iterations reached: {self.max_iterations}"
+                    f"[SteppedReActExecutor] Safety limit reached: "
+                    f"{self.current_iteration}/{self.max_iterations} iterations. "
+                    f"Agent will be stopped to prevent runaway execution."
                 )
                 return StepResult(
                     status=StepStatus.MAX_ITERATIONS,
-                    response_text="[达到最大轮次限制]",
+                    response_text=(
+                        f"[安全限制] 已执行 {self.max_iterations} 轮迭代，"
+                        f"为防止异常循环已自动停止。当前工作成果已保留。"
+                    ),
                     current_iteration=self.current_iteration,
                     agent_state=self._get_agent_state(),
                     llm_messages=self.llm_messages,
