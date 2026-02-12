@@ -1280,3 +1280,114 @@ class ToolCallbackView(APIView):
             }
 
         return {'result': str(result)}
+
+
+class InitCallbackView(APIView):
+    """Receive container init completion callback from Task Agent.
+
+    POST /api/v1/execution/init-callback/
+
+    Internal VPC API called by the ECS container Task Agent after
+    it finishes executing init commands (MCP config, assets, skills).
+    Triggers the next execution phase regardless of init success/failure
+    (all init steps are non-critical).
+    """
+
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        """Handle init completion callback."""
+        from .models import ExecutionRound, ExecutionProgress
+        from .tasks import _trigger_next_phase, _publish_progress
+
+        data = request.data
+        task_id = data.get('task_id')
+        execution_round_id = data.get('execution_round_id')
+        success = data.get('success', False)
+        result = data.get('result')
+        error = data.get('error')
+        duration_ms = data.get('duration_ms', 0)
+
+        logger.info(
+            f"[InitCallback] Received: task_id={task_id}, "
+            f"execution_round_id={execution_round_id}, "
+            f"success={success}, duration={duration_ms:.0f}ms"
+        )
+
+        if not execution_round_id:
+            return Response(
+                {'error': 'Missing execution_round_id'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            execution_round = ExecutionRound.objects.select_related(
+                'project', 'tenant',
+            ).get(id=execution_round_id)
+        except ExecutionRound.DoesNotExist:
+            logger.error(f"[InitCallback] ExecutionRound not found: {execution_round_id}")
+            return Response(
+                {'error': 'ExecutionRound not found'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Verify init_task_id matches (prevent duplicate callbacks)
+        ecs_context = execution_round.ecs_context or {}
+        expected_task_id = ecs_context.get('init_task_id')
+        if expected_task_id and task_id != expected_task_id:
+            logger.warning(
+                f"[InitCallback] Task ID mismatch: expected={expected_task_id}, "
+                f"got={task_id}. Ignoring duplicate callback."
+            )
+            return Response({'status': 'ignored', 'reason': 'task_id_mismatch'})
+
+        # Check execution round is in a valid state for this callback
+        if execution_round.status == 'cancelled':
+            logger.info(f"[InitCallback] Execution {execution_round_id} is cancelled, ignoring")
+            return Response({'status': 'ignored', 'reason': 'cancelled'})
+
+        # Log init results
+        if result and isinstance(result, dict):
+            steps = result.get('steps', [])
+            succeeded = result.get('succeeded', 0)
+            total = result.get('total', 0)
+            logger.info(
+                f"[InitCallback] Init results: {succeeded}/{total} steps succeeded"
+            )
+            for step_result in steps:
+                if not step_result.get('success') and not step_result.get('skipped'):
+                    logger.warning(
+                        f"[InitCallback] Step [{step_result.get('step')}] failed: "
+                        f"{step_result.get('error', 'unknown')}"
+                    )
+
+        # Store init result in ecs_context for debugging
+        ecs_context['init_completed'] = True
+        ecs_context['init_success'] = success
+        ecs_context['init_duration_ms'] = duration_ms
+        execution_round.ecs_context = ecs_context
+        execution_round.save(update_fields=['ecs_context', 'updated_at'])
+
+        # Publish SSE progress
+        try:
+            _publish_progress(
+                execution_round, 'executing',
+                'Container initialized, starting execution', 10,
+            )
+        except Exception as e:
+            logger.warning(f"[InitCallback] Failed to publish progress: {e}")
+
+        # Update progress tracker
+        try:
+            progress = execution_round.progress
+            progress.update_phase('executing', '', 'Triggering round orchestrator')
+        except ExecutionProgress.DoesNotExist:
+            pass
+
+        # Trigger next phase (info_gather or round_orchestrator)
+        # Always trigger regardless of init success — init steps are all non-critical
+        _trigger_next_phase(execution_round)
+
+        logger.info(f"[InitCallback] Next phase triggered for {execution_round_id}")
+        return Response({'status': 'ok'})

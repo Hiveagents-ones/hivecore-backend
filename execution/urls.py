@@ -10,6 +10,7 @@ from .views import (
     ProjectExecuteView,
     ActiveExecutionsView,
     ToolCallbackView,
+    InitCallbackView,
 )
 from .sse import ExecutionSSEView, ActiveExecutionsSSEView
 from .preview_views import (
@@ -34,6 +35,8 @@ urlpatterns = [
     path('rounds/<uuid:pk>/stream/', ExecutionSSEView.as_view(), name='execution-round-stream'),
     # Internal callback for async tool execution
     path('tool-callback/', ToolCallbackView.as_view(), name='tool-callback'),
+    # Internal callback for container init completion
+    path('init-callback/', InitCallbackView.as_view(), name='init-callback'),
     # Preview endpoints
     path('rounds/<uuid:pk>/preview/', PreviewStatusView.as_view(), name='preview-status'),
     path('rounds/<uuid:pk>/preview/stop/', PreviewStopView.as_view(), name='preview-stop'),

@@ -632,14 +632,14 @@ def _install_external_skills_to_ecs(workspace, skill_ids: list[str]) -> bool:
         cmd = f"sudo -H -u node npx skills add {repo} {skill_flags} --yes"
 
         try:
-            result = async_to_sync(workspace.exec)(cmd)
+            result = workspace.execute_command(cmd, timeout=60)
             if result.get("success", False):
                 installed += len(names)
                 logger.info(
                     f"[_install_external_skills_to_ecs] Installed {repo}: {names}"
                 )
             else:
-                errors.append(f"{repo}: {result.get('stderr', 'unknown error')}")
+                errors.append(f"{repo}: {result.get('error', result.get('stderr', 'unknown error'))}")
         except Exception as e:
             errors.append(f"{repo}: {e}")
 
@@ -650,6 +650,271 @@ def _install_external_skills_to_ecs(workspace, skill_ids: list[str]) -> bool:
         f"[_install_external_skills_to_ecs] Installed {installed}/{len(skill_ids)} skills"
     )
     return len(errors) == 0
+
+
+def _collect_design_state_data(project) -> dict | None:
+    """Extract design state data from project's design session.
+
+    Pure DB query — no ECS commands. Returns the data needed to
+    write a design_state JSON file in the container.
+
+    Args:
+        project: Django Project instance.
+
+    Returns:
+        `dict | None`:
+            Dict with ``state``, ``filename``, and ``session_id`` keys,
+            or None if no completed design session exists.
+    """
+    try:
+        main_conv = project.main_conversation
+        if not main_conv:
+            return None
+
+        design_session = getattr(main_conv, 'design_session', None)
+        if not design_session or design_session.status != 'completed':
+            return None
+
+        state = design_session.current_state
+        if not state:
+            return None
+
+        filename = f'design_state_{design_session.id}.json'
+        return {
+            'state': state,
+            'filename': filename,
+            'session_id': str(design_session.id),
+        }
+
+    except Exception as e:
+        logger.warning(f"[_collect_design_state_data] Failed: {e}")
+        return None
+
+
+def _build_init_commands(
+    project,
+    mcp_config: dict,
+    assets: list[dict],
+    design_state_data: dict | None,
+    skills: list[dict],
+    external_skill_ids: list[str],
+) -> list[dict]:
+    """Build a list of init commands to be executed by the container Task Agent.
+
+    Packages all collected data into a serializable command list that the
+    Task Agent can execute natively via subprocess / file writes.
+
+    Args:
+        project: Django Project instance.
+        mcp_config: MCP config dict from ``_collect_project_mcp_configs``.
+        assets: Asset list from ``_collect_project_assets``.
+        design_state_data: Design state from ``_collect_design_state_data``.
+        skills: Skill list from ``_collect_all_skills``.
+        external_skill_ids: External skill IDs from ``_collect_agent_skill_ids``.
+
+    Returns:
+        `list[dict]`:
+            Each dict has keys: step, command?, write_file?, timeout, critical.
+    """
+    import json
+    import re
+    from collections import defaultdict
+
+    commands = []
+
+    # 1. MCP config → write settings.local.json
+    if mcp_config.get('mcpServers'):
+        config_json = json.dumps(mcp_config, indent=2, ensure_ascii=False)
+        commands.append({
+            'step': 'mcp_config',
+            'write_file': {
+                'path': '/home/node/.claude/settings.local.json',
+                'content': config_json,
+                'encoding': 'utf-8',
+            },
+            'timeout': 10,
+            'critical': False,
+        })
+
+    # 2. Assets → mkdir + curl
+    if assets:
+        commands.append({
+            'step': 'assets_mkdir',
+            'command': 'mkdir -p /workspace/assets',
+            'timeout': 10,
+            'critical': False,
+        })
+        for asset in assets:
+            url = asset.get('url', '')
+            filename = asset.get('filename', 'unknown')
+            if url:
+                commands.append({
+                    'step': f'asset_{filename}',
+                    'command': f'curl -fsSL -o "/workspace/assets/{filename}" "{url}"',
+                    'timeout': 60,
+                    'critical': False,
+                })
+
+    # 3. Design state → write JSON file
+    if design_state_data:
+        state_json = json.dumps(
+            design_state_data['state'], ensure_ascii=False, indent=2,
+        )
+        commands.append({
+            'step': 'design_state',
+            'write_file': {
+                'path': f"/workspace/assets/{design_state_data['filename']}",
+                'content': state_json,
+                'encoding': 'utf-8',
+            },
+            'timeout': 10,
+            'critical': False,
+        })
+
+    # 4. Internal skills → mkdir + curl for each file
+    if skills:
+        # Collect all unique directories
+        dirs = set()
+        for skill in skills:
+            for f in skill.get('files', []):
+                target = f['target']
+                parent = target.rsplit('/', 1)[0]
+                dirs.add(parent)
+
+        if dirs:
+            commands.append({
+                'step': 'skills_mkdir',
+                'command': f"mkdir -p {' '.join(sorted(dirs))}",
+                'timeout': 10,
+                'critical': False,
+            })
+
+        for skill in skills:
+            for f in skill.get('files', []):
+                commands.append({
+                    'step': f"skill_{skill['name']}_{f['filename']}",
+                    'command': f'curl -fsSL -o "{f["target"]}" "{f["url"]}"',
+                    'timeout': 60,
+                    'critical': False,
+                })
+
+    # 5. External skills → npx skills add (no sudo, Task Agent runs as node)
+    if external_skill_ids:
+        pattern = re.compile(r"^([\w.\-]+/[\w.\-]+)@([\w.\-]+)$")
+        repo_skills: dict[str, list[str]] = defaultdict(list)
+
+        for sid in external_skill_ids:
+            m = pattern.match(sid)
+            if m:
+                repo_skills[m.group(1)].append(m.group(2))
+
+        for repo, names in repo_skills.items():
+            skill_flags = " ".join(f"--skill {n}" for n in names)
+            commands.append({
+                'step': f'ext_skill_{repo}',
+                'command': f'npx skills add {repo} {skill_flags} --yes',
+                'timeout': 120,
+                'critical': False,
+            })
+
+    logger.info(
+        f"[_build_init_commands] Built {len(commands)} init commands "
+        f"for project {project.id}"
+    )
+    return commands
+
+
+def _push_init_task_to_container(
+    execution_round,
+    init_commands: list[dict],
+    task_arn: str,
+) -> str:
+    """Push an init task to the container's Task Agent via Redis queue.
+
+    Follows the same pattern as ``execute_tool_task_async`` for Redis push.
+
+    Args:
+        execution_round: ExecutionRound instance.
+        init_commands: Command list from ``_build_init_commands``.
+        task_arn: ECS task ARN for queue routing.
+
+    Returns:
+        `str`:
+            The generated task_id for tracking.
+    """
+    import uuid
+    import json
+    import redis
+
+    from django.conf import settings
+
+    task_id = str(uuid.uuid4())
+    project_id = str(execution_round.project_id)
+
+    backend_url = getattr(settings, 'BACKEND_URL', 'https://mainapi.yisuitec.com')
+    callback_url = f"{backend_url}/api/v1/execution/init-callback/"
+
+    task_request = {
+        'task_id': task_id,
+        'checkpoint_id': '',
+        'execution_round_id': str(execution_round.id),
+        'tool_call': {},
+        'callback_url': callback_url,
+        'timeout': 600,
+        'task_type': 'init',
+        'init_commands': init_commands,
+    }
+
+    redis_url = getattr(settings, 'CELERY_BROKER_URL', 'redis://localhost:6379/0')
+    redis_client = redis.from_url(redis_url)
+
+    # Route to the correct ECS container queue
+    task_arn_suffix = task_arn.split('/')[-1] if task_arn else ''
+    queue_name = (
+        f"claudecode:tasks:{project_id}:{task_arn_suffix}"
+        if task_arn_suffix
+        else f"claudecode:tasks:{project_id}"
+    )
+
+    redis_client.lpush(queue_name, json.dumps(task_request))
+    logger.info(
+        f"[_push_init_task_to_container] Init task {task_id} pushed to {queue_name} "
+        f"({len(init_commands)} commands)"
+    )
+    return task_id
+
+
+def _trigger_next_phase(execution_round):
+    """Trigger the next execution phase (info gathering or round orchestrator).
+
+    Shared by ``execute_project_task_v2`` (when no init commands)
+    and ``InitCallbackView`` (after init completes).
+
+    Args:
+        execution_round: ExecutionRound instance.
+    """
+    options = execution_round.options or {}
+    enable_info_gathering = options.get('enable_information_gathering', True)
+    execution_round_id = str(execution_round.id)
+
+    if enable_info_gathering:
+        logger.info(
+            f"[_trigger_next_phase] Information gathering enabled, "
+            f"triggering info_gather_queries_task for {execution_round_id}"
+        )
+        _publish_progress(
+            execution_round,
+            'information_gathering',
+            'Collecting relevant information via search',
+            8,
+        )
+        info_gather_queries_task.delay(execution_round_id)
+    else:
+        logger.info(
+            f"[_trigger_next_phase] Information gathering disabled, "
+            f"triggering round_orchestrator_task for {execution_round_id}"
+        )
+        round_orchestrator_task.delay(execution_round_id, round_number=1)
 
 
 def _collect_project_mcp_configs(project) -> dict:
@@ -4912,18 +5177,19 @@ def information_gathering_task(self, execution_round_id: str):
     return {'status': 'delegated'}
 
 
-@shared_task(bind=True, max_retries=0, time_limit=600, soft_time_limit=580)
+@shared_task(bind=True, max_retries=0, time_limit=300, soft_time_limit=280)
 def execute_project_task_v2(self, execution_round_id: str):
     """Per-Tool-Call version of execute_project_task.
 
     This is the new entry point for project execution using the
     Per-Tool-Call architecture. It:
-    1. Starts ECS container
-    2. Saves ecs_context to database
-    3. Triggers round_orchestrator_task
+    1. Starts ECS container (~60s)
+    2. Collects init data from DB/S3 (~5s)
+    3. Pushes init commands to container Task Agent via Redis
+    4. Returns immediately (worker freed in ~70s total)
 
-    Note: Use this for new executions to benefit from improved concurrency.
-    The original execute_project_task is still available for compatibility.
+    The container Task Agent executes init natively and calls back
+    ``InitCallbackView`` which triggers the next phase.
 
     Args:
         execution_round_id: UUID of the ExecutionRound to execute
@@ -4975,11 +5241,6 @@ def execute_project_task_v2(self, execution_round_id: str):
     try:
         # Start ECS container
         from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
-        from agentscope.scripts._claude_code import (
-            set_ecs_context, clear_container_context, set_sse_context
-        )
-
-        clear_container_context()
 
         workspace = AWSRuntimeWorkspace(
             execution_id=f"exec-{execution_round_id[:8]}",
@@ -4998,152 +5259,74 @@ def execute_project_task_v2(self, execution_round_id: str):
         logger.info(f"[execute_project_task_v2] ECS started: {workspace.task_arn}")
 
         # Save ECS context
-        logger.info(f"[execute_project_task_v2] Saving ECS context...")
         execution_round.ecs_context = {
             'task_arn': workspace.task_arn,
             'cluster': 'hivecore-cluster',
             'region': 'ap-northeast-1',
             'container_name': 'sandbox',
             'workspace': '/workspace',
-            'parallel_execution': True,  # Enable git worktree isolation per agent
+            'parallel_execution': True,
         }
         execution_round.execution_phase = 'ecs_started'
         execution_round.save(update_fields=['ecs_context', 'execution_phase', 'updated_at'])
         logger.info(f"[execute_project_task_v2] ECS context saved")
 
-        # Initialize git repo for worktree support (parallel execution)
-        logger.info(f"[execute_project_task_v2] Initializing git repo for worktree support...")
-        git_init_success = async_to_sync(workspace.init_git_repo)()
-        if git_init_success:
-            logger.info(f"[execute_project_task_v2] Git repo initialized successfully")
-        else:
-            logger.warning(f"[execute_project_task_v2] Git repo init failed, worktree may not work")
+        # ============ Pure data collection (DB/S3 only, no ECS Exec) ============
+        _publish_progress(execution_round, 'initializing', 'Collecting project data', 7)
 
-        # ⭐ Collect and install MCP configs for all project Agents
-        # This enables Claude Code in the ECS container to use MCP tools
-        logger.info(f"[execute_project_task_v2] Collecting MCP configs for project agents...")
-        mcp_config = _collect_project_mcp_configs(execution_round.project)
-        if mcp_config.get('mcpServers'):
-            mcp_install_success = _install_mcp_to_ecs_container(workspace, mcp_config)
-            if mcp_install_success:
-                logger.info(
-                    f"[execute_project_task_v2] MCP configs installed: "
-                    f"{list(mcp_config['mcpServers'].keys())}"
-                )
-            else:
-                logger.warning(
-                    f"[execute_project_task_v2] MCP installation failed, "
-                    f"Claude Code may not have access to MCP tools"
-                )
-        else:
-            logger.info(f"[execute_project_task_v2] No MCP configs found for project agents")
+        project = execution_round.project
 
-        # ⭐ Download user-uploaded assets to ECS container
-        # This allows agents to reference files uploaded during conversation
-        logger.info(f"[execute_project_task_v2] Collecting project assets...")
-        assets = _collect_project_assets(execution_round.project)
-        if assets:
-            _publish_progress(execution_round, 'initializing', f'Downloading {len(assets)} assets', 8)
-            assets_success = _download_assets_to_ecs(workspace, assets)
-            if assets_success:
-                logger.info(
-                    f"[execute_project_task_v2] Assets downloaded: "
-                    f"{[a['filename'] for a in assets]}"
-                )
-            else:
-                logger.warning(
-                    f"[execute_project_task_v2] Some assets failed to download, "
-                    f"agents may not have access to all reference files"
-                )
-        else:
-            logger.info(f"[execute_project_task_v2] No assets found for project")
-
-        # ⭐ Save design state JSON to ECS container
-        # This allows agents to reference the design when implementing frontend code
-        design_filename = _save_design_state_to_ecs(workspace, execution_round.project)
-        if design_filename:
-            logger.info(
-                f"[execute_project_task_v2] Design state saved to ECS: {design_filename}"
-            )
-
-        # ⭐ Sync Agent Skills to ECS container
-        # Skills land in /workspace/.claude/skills/ for Claude Code native discovery
+        mcp_config = _collect_project_mcp_configs(project)
+        assets = _collect_project_assets(project)
+        design_state_data = _collect_design_state_data(project)
         skills = _collect_all_skills()
-        if skills:
-            skills_success = _sync_skills_to_ecs(workspace, skills)
-            if skills_success:
-                logger.info(
-                    f"[execute_project_task_v2] Skills synced: "
-                    f"{[s['name'] for s in skills]}"
-                )
-            else:
-                logger.warning(
-                    f"[execute_project_task_v2] Skills sync failed, "
-                    f"Claude Code may not have access to skill guides"
-                )
-        else:
-            logger.info(f"[execute_project_task_v2] No skills found to sync")
+        external_skill_ids = _collect_agent_skill_ids(project)
 
-        # ⭐ Install external Agent Skills (from skills.sh, per-agent)
-        external_skill_ids = _collect_agent_skill_ids(execution_round.project)
-        if external_skill_ids:
-            ext_success = _install_external_skills_to_ecs(workspace, external_skill_ids)
-            if ext_success:
-                logger.info(
-                    f"[execute_project_task_v2] External skills installed: "
-                    f"{external_skill_ids}"
-                )
-            else:
-                logger.warning(
-                    f"[execute_project_task_v2] Some external skills failed to install"
-                )
-
-        # Set global ECS context
-        logger.info(f"[execute_project_task_v2] Setting global ECS context...")
-        set_ecs_context(
-            task_arn=workspace.task_arn,
-            cluster="hivecore-cluster",
-            region="ap-northeast-1",
-            container_name="sandbox",
-            workspace="/workspace",
+        logger.info(
+            f"[execute_project_task_v2] Data collected: "
+            f"mcp={len(mcp_config.get('mcpServers', {}))}, "
+            f"assets={len(assets)}, "
+            f"design={'yes' if design_state_data else 'no'}, "
+            f"skills={len(skills)}, "
+            f"ext_skills={len(external_skill_ids)}"
         )
-        set_sse_context(
-            execution_round_id=execution_round_id,
-            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
+
+        # Build init commands for container Task Agent
+        init_commands = _build_init_commands(
+            project, mcp_config, assets, design_state_data, skills, external_skill_ids,
         )
-        logger.info(f"[execute_project_task_v2] Global context set")
 
-        progress.update_phase('executing', '', 'Triggering round orchestrator')
-        _publish_progress(execution_round, 'executing', 'Starting execution', 10)
-
-        # ============ 三阶段架构: 信息收集阶段 ============
-        # P1 修复: 默认启用信息收集（除非显式禁用 enable_information_gathering=False）
-        # 信息收集阶段让 Agent 能通过网络搜索获取真实数据，避免仅靠训练数据编造内容
-        options = execution_round.options or {}
-        enable_info_gathering = options.get('enable_information_gathering', True)
-
-        if enable_info_gathering:
-            logger.info(f"[execute_project_task_v2] Information gathering enabled, triggering...")
+        if init_commands:
+            # Push to container Task Agent via Redis
+            execution_round.execution_phase = 'container_init'
+            execution_round.save(update_fields=['execution_phase', 'updated_at'])
             _publish_progress(
-                execution_round,
-                'information_gathering',
-                'Collecting relevant information via search',
-                8
+                execution_round, 'initializing',
+                f'Initializing container ({len(init_commands)} steps)', 8,
             )
-            # 信息收集任务链完成后会自动触发 round_orchestrator_task
-            info_gather_queries_task.delay(execution_round_id)
-            logger.info(f"[execute_project_task_v2] info_gather_queries_task triggered")
+
+            init_task_id = _push_init_task_to_container(
+                execution_round, init_commands, workspace.task_arn,
+            )
+            execution_round.ecs_context['init_task_id'] = init_task_id
+            execution_round.save(update_fields=['ecs_context', 'updated_at'])
+
+            logger.info(
+                f"[execute_project_task_v2] Init task pushed, worker releasing. "
+                f"init_task_id={init_task_id}"
+            )
         else:
-            # 直接触发 round orchestrator（跳过信息收集）
-            logger.info(f"[execute_project_task_v2] Information gathering disabled, skipping...")
-            logger.info(f"[execute_project_task_v2] Triggering round_orchestrator_task...")
-            round_orchestrator_task.delay(execution_round_id, round_number=1)
-            logger.info(f"[execute_project_task_v2] round_orchestrator_task triggered")
+            # No init needed, trigger next phase directly
+            logger.info(f"[execute_project_task_v2] No init commands, triggering next phase directly")
+            progress.update_phase('executing', '', 'Triggering round orchestrator')
+            _publish_progress(execution_round, 'executing', 'Starting execution', 10)
+            _trigger_next_phase(execution_round)
 
         return {
-            'status': 'triggered',
+            'status': 'init_pushed' if init_commands else 'triggered',
             'execution_round_id': execution_round_id,
             'ecs_task_arn': workspace.task_arn,
+            'init_commands_count': len(init_commands),
         }
 
     except Exception as e:
