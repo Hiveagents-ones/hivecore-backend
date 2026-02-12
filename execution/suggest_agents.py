@@ -17,40 +17,110 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# MCP Discovery - Dynamic search via Smithery Registry
+# MCP Discovery - Official Registry (fast) + Smithery (fallback)
 # ---------------------------------------------------------------------------
+
+
+def _search_mcp_official_registry(
+    query: str,
+    max_results: int = 3,
+) -> list[dict[str, Any]]:
+    """Search official MCP Registry and return configs.
+
+    Uses registry.modelcontextprotocol.io which returns complete
+    package info in a single request (no N+1 problem, ~0.5s/query).
+
+    Args:
+        query (`str`):
+            Search keyword (e.g. ``"playwright"``).
+        max_results (`int`, optional):
+            Maximum configs to return. Defaults to 3.
+
+    Returns:
+        `list[dict[str, Any]]`:
+            MCP configuration dicts ready for downstream consumption.
+    """
+    import requests
+
+    url = "https://registry.modelcontextprotocol.io/v0.1/servers"
+    params = {"search": query, "limit": str(max_results), "version": "latest"}
+
+    resp = requests.get(url, params=params, timeout=10)
+    resp.raise_for_status()
+    data = resp.json()
+
+    configs: list[dict[str, Any]] = []
+    for entry in data.get("servers", []):
+        server = entry.get("server", {})
+        qualified_name = server.get("name", "")
+        display_name = (
+            qualified_name.split("/")[-1]
+            if "/" in qualified_name
+            else qualified_name
+        )
+
+        # Prefer stdio (npm packages)
+        found_stdio = False
+        for pkg in server.get("packages", []):
+            if (
+                pkg.get("registryType") == "npm"
+                and pkg.get("transport", {}).get("type") == "stdio"
+            ):
+                configs.append({
+                    "name": display_name,
+                    "command": "npx",
+                    "args": ["-y", pkg["identifier"]],
+                    "env": {},
+                    "transport": "stdio",
+                    "source": "official-registry",
+                    "qualified_name": qualified_name,
+                })
+                found_stdio = True
+                break  # One package per server
+
+        if not found_stdio:
+            # Fall back to remotes
+            for remote in server.get("remotes", []):
+                remote_url = remote.get("url", "")
+                if remote_url:
+                    configs.append({
+                        "name": display_name,
+                        "transport": "websocket",
+                        "url": remote_url,
+                        "source": "official-registry",
+                        "qualified_name": qualified_name,
+                    })
+                    break
+
+    return configs[:max_results]
 
 
 def _search_mcp_by_queries(
     queries: list[str],
     max_results: int = 3,
 ) -> list[dict[str, Any]]:
-    """Search MCP servers from Smithery Registry using provided queries.
+    """Search MCP servers using dual-source strategy.
 
-    This is the core MCP discovery function. It searches Smithery Registry
-    based on the queries provided by the LLM (derived from user requirements).
+    For each query, tries the official MCP Registry first (~0.5s, no N+1),
+    then falls back to Smithery if official registry returns no results.
 
     Args:
-        queries: List of search queries (e.g., ["playwright", "postgresql", "notion"]).
-        max_results: Maximum number of MCP configs to return.
+        queries (`list[str]`):
+            Search queries (e.g. ``["playwright", "postgresql", "notion"]``).
+        max_results (`int`, optional):
+            Maximum MCP configs to return. Defaults to 3.
 
     Returns:
-        List of MCP configuration dicts ready for use.
+        `list[dict[str, Any]]`:
+            MCP configuration dicts ready for use.
     """
     if not queries:
         logger.info("[MCP] No search queries provided, skipping MCP search")
         return []
 
-    try:
-        from agentscope.ones import search_and_get_mcp_configs
-    except ImportError:
-        logger.warning("[MCP] agentscope.ones not available")
-        return []
-
     configs: list[dict[str, Any]] = []
     seen_names: set[str] = set()
 
-    # Search Smithery for each query
     for query in queries:
         if len(configs) >= max_results:
             break
@@ -59,13 +129,36 @@ def _search_mcp_by_queries(
         if not query:
             continue
 
+        # 1) Try official MCP Registry first (fast, ~0.5s)
         try:
-            # Search Smithery - prefer stdio but allow websocket
+            results = _search_mcp_official_registry(query, max_results=2)
+            for config in results:
+                name = config.get("name", "")
+                if name and name not in seen_names:
+                    seen_names.add(name)
+                    configs.append(config)
+                    logger.info(
+                        f"[MCP] Found '{name}' for query '{query}' "
+                        f"[official-registry, {config.get('transport', 'unknown')}]"
+                    )
+                    if len(configs) >= max_results:
+                        break
+            if results:
+                continue  # Official registry had results, skip Smithery
+        except Exception as e:
+            logger.warning(
+                f"[MCP] Official registry failed for '{query}': {e}"
+            )
+
+        # 2) Fallback to Smithery (slower but broader coverage)
+        try:
+            from agentscope.ones import search_and_get_mcp_configs
+
             results = search_and_get_mcp_configs(
                 query,
                 max_results=2,
-                stdio_only=False,  # Allow all types
-                prefer_stdio=True,  # But prefer stdio when available
+                stdio_only=False,
+                prefer_stdio=True,
             )
             for config in results:
                 name = config.get("name", "")
@@ -74,7 +167,7 @@ def _search_mcp_by_queries(
                     configs.append(config)
                     logger.info(
                         f"[MCP] Found '{name}' for query '{query}' "
-                        f"[{config.get('transport', 'unknown')}]"
+                        f"[smithery, {config.get('transport', 'unknown')}]"
                     )
                     if len(configs) >= max_results:
                         break
