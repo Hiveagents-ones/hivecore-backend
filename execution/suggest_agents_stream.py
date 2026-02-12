@@ -271,14 +271,26 @@ def suggest_agents_stream(
         metaso_agent_id = f"metaso_{role_name.replace(' ', '_')}_{uuid.uuid4().hex[:8]}"
         metaso_score = _compute_metaso_estimated_score({"tags": tags, "domains": domains})
 
-        # Search for relevant MCP servers via Smithery using LLM-generated queries
+        # Search for relevant MCP servers using LLM-generated queries
         mcp_search_queries = role_spec.get("mcp_search_queries", [])
         logger.info(f"[MCP] Role '{role_name}' MCP search queries: {mcp_search_queries}")
+        yield _format_sse_event("matching_progress", {
+            "index": i,
+            "role": role_name,
+            "phase": "mcp_search",
+            "message": f"Searching MCP servers for {role_name}...",
+        })
         mcp_configs = _search_mcp_by_queries(mcp_search_queries, max_results=3)
 
         # Search for relevant external Agent Skills
         skills_search_queries = role_spec.get("skills_search_queries", [])
         logger.info(f"[Skills] Role '{role_name}' skills search queries: {skills_search_queries}")
+        yield _format_sse_event("matching_progress", {
+            "index": i,
+            "role": role_name,
+            "phase": "skills_search",
+            "message": f"Searching Agent Skills for {role_name}...",
+        })
         skill_ids = _search_skills_by_queries(skills_search_queries, max_results=5)
 
         metaso_agent = {

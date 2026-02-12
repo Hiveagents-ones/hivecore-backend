@@ -189,7 +189,8 @@ def _search_skills_by_queries(
 ) -> list[str]:
     """Search skills.sh registry and return skill IDs.
 
-    Follows the same pattern as ``_search_mcp_by_queries``.
+    Runs all queries in parallel using ThreadPoolExecutor to avoid
+    serial subprocess overhead (~20s/query → ~20s total).
 
     Args:
         queries (`list[str]`):
@@ -205,19 +206,31 @@ def _search_skills_by_queries(
         logger.info("[Skills] No search queries provided, skipping skills search")
         return []
 
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     from execution.services.skill_loader import search_skills
 
+    # Clean queries
+    clean_queries = [q.strip() for q in queries if q.strip()]
+    if not clean_queries:
+        return []
+
+    def _do_search(query: str) -> tuple[str, list[dict]]:
+        """Run a single skills search (for use in thread pool)."""
+        try:
+            return query, search_skills(query, limit=3)
+        except Exception as e:
+            logger.warning(f"[Skills] Search failed for '{query}': {e}")
+            return query, []
+
+    # Run all queries in parallel
     all_ids: list[str] = []
     seen: set[str] = set()
 
-    for query in queries:
-        if len(all_ids) >= max_results:
-            break
-        query = query.strip()
-        if not query:
-            continue
-        try:
-            results = search_skills(query, limit=3)
+    with ThreadPoolExecutor(max_workers=min(len(clean_queries), 4)) as pool:
+        futures = {pool.submit(_do_search, q): q for q in clean_queries}
+        for future in as_completed(futures):
+            query, results = future.result()
             for r in results:
                 sid = r["id"]
                 if sid not in seen:
@@ -226,11 +239,11 @@ def _search_skills_by_queries(
                     logger.info(f"[Skills] Found '{sid}' for query '{query}'")
                     if len(all_ids) >= max_results:
                         break
-        except Exception as e:
-            logger.warning(f"[Skills] Search failed for '{query}': {e}")
+            if len(all_ids) >= max_results:
+                break
 
     logger.info(f"[Skills] Total {len(all_ids)} skill IDs found")
-    return all_ids
+    return all_ids[:max_results]
 
 
 # Team planning tool definition for structured output
