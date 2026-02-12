@@ -632,7 +632,7 @@ def _install_external_skills_to_ecs(workspace, skill_ids: list[str]) -> bool:
         cmd = f"sudo -H -u node npx skills add {repo} {skill_flags} --yes"
 
         try:
-            result = async_to_sync(workspace.exec)(cmd, timeout=60)
+            result = async_to_sync(workspace.exec)(cmd)
             if result.get("success", False):
                 installed += len(names)
                 logger.info(
