@@ -84,6 +84,62 @@ def _search_mcp_by_queries(
     logger.info(f"[MCP] Total {len(configs)} MCP configs found")
     return configs
 
+
+# ---------------------------------------------------------------------------
+# Skills Discovery - Search skills.sh registry
+# ---------------------------------------------------------------------------
+
+
+def _search_skills_by_queries(
+    queries: list[str],
+    max_results: int = 5,
+) -> list[str]:
+    """Search skills.sh registry and return skill IDs.
+
+    Follows the same pattern as ``_search_mcp_by_queries``.
+
+    Args:
+        queries (`list[str]`):
+            Search keywords (e.g. ``["react", "nextjs"]``).
+        max_results (`int`, optional):
+            Max skill IDs to return. Defaults to 5.
+
+    Returns:
+        `list[str]`:
+            Deduplicated skill IDs (format ``"owner/repo@skill-name"``).
+    """
+    if not queries:
+        logger.info("[Skills] No search queries provided, skipping skills search")
+        return []
+
+    from execution.services.skill_loader import search_skills
+
+    all_ids: list[str] = []
+    seen: set[str] = set()
+
+    for query in queries:
+        if len(all_ids) >= max_results:
+            break
+        query = query.strip()
+        if not query:
+            continue
+        try:
+            results = search_skills(query, limit=3)
+            for r in results:
+                sid = r["id"]
+                if sid not in seen:
+                    seen.add(sid)
+                    all_ids.append(sid)
+                    logger.info(f"[Skills] Found '{sid}' for query '{query}'")
+                    if len(all_ids) >= max_results:
+                        break
+        except Exception as e:
+            logger.warning(f"[Skills] Search failed for '{query}': {e}")
+
+    logger.info(f"[Skills] Total {len(all_ids)} skill IDs found")
+    return all_ids
+
+
 # Team planning tool definition for structured output
 TEAM_PLANNING_TOOL = {
     "name": "save_team_plan",
@@ -159,8 +215,20 @@ TEAM_PLANNING_TOOL = {
 - 设计师可能需要: ["figma", "sketch"]
 关键词应该是具体的工具或服务名称，而不是泛泛的技术领域。""",
                         },
+                        "skills_search_queries": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": """用于搜索 skills.sh 外部 Agent Skills 的关键词列表。
+Skills 是 Claude Code 可发现的知识目录（SKILL.md），提供最佳实践指南。
+根据该角色需要的具体技术栈生成关键词。
+示例：
+- 前端开发: ["react", "nextjs", "typescript", "tailwind"]
+- 后端开发: ["django", "fastapi", "postgresql", "docker"]
+- 全栈开发: ["nextjs", "prisma", "vercel"]
+关键词应该是具体的框架或技术名称。""",
+                        },
                     },
-                    "required": ["role", "name", "description", "skills", "assigned_requirements", "priority", "mcp_search_queries"],
+                    "required": ["role", "name", "description", "skills", "assigned_requirements", "priority", "mcp_search_queries", "skills_search_queries"],
                 },
             },
             "reasoning": {
@@ -184,6 +252,7 @@ TEAM_PLANNING_PROMPT = """你是一个专业的项目团队规划专家。请分
 3. 为每个角色定义职责、技能要求和工作范围
 4. 为每个角色生成一个用于构建知识库的搜索查询
 5. 为每个角色生成 MCP 搜索关键词（基于需求中涉及的具体工具和服务）
+6. 为每个角色生成 Skills 搜索关键词（基于需求中涉及的具体框架和技术栈）
 
 ## 注意事项
 - 角色数量应该合理（通常3-8个），不要为每个需求创建一个角色
@@ -215,6 +284,15 @@ mcp_search_queries 用于搜索 MCP (Model Context Protocol) 服务器，帮助 
 - 邮件/通讯 → ["gmail", "sendgrid", "twilio"]
 
 关键词应该是具体的工具/服务名称，而不是泛泛的 "database" 或 "frontend"
+
+## Skills 搜索关键词说明
+skills_search_queries 用于搜索 skills.sh 外部 Agent Skills，帮助 Agent 获得特定技术栈的最佳实践知识。
+请根据需求中涉及的**具体框架、库、技术栈**生成关键词：
+- 前端开发 → ["react", "nextjs", "typescript", "tailwind", "vue"]
+- 后端开发 → ["django", "fastapi", "express", "postgresql", "docker"]
+- 移动开发 → ["react-native", "flutter", "swift", "kotlin"]
+- DevOps → ["kubernetes", "terraform", "github-actions", "docker"]
+关键词应该是具体的框架或技术名称
 
 请调用 save_team_plan 工具保存你的团队规划结果。"""
 
@@ -657,6 +735,11 @@ def suggest_agents_for_requirements(
         logger.info(f"[MCP] Role '{role_name}' MCP search queries: {mcp_search_queries}")
         mcp_configs = _search_mcp_by_queries(mcp_search_queries, max_results=3)
 
+        # Search for relevant external Agent Skills
+        skills_search_queries = role_spec.get("skills_search_queries", [])
+        logger.info(f"[Skills] Role '{role_name}' skills search queries: {skills_search_queries}")
+        skill_ids = _search_skills_by_queries(skills_search_queries, max_results=5)
+
         suggestion = {
             "role": role_name,
             "metaso_agent": {
@@ -673,6 +756,8 @@ def suggest_agents_for_requirements(
                 "search_query": search_query,
                 "mcp_search_queries": mcp_search_queries,  # LLM-generated MCP search keywords
                 "mcp_configs": mcp_configs,  # MCP servers for this role
+                "skills_search_queries": skills_search_queries,  # LLM-generated skills keywords
+                "skill_ids": skill_ids,  # External Agent Skills for this role
             },
             "library_agent": library_agent,
             "default_is_metaso": default_is_metaso,

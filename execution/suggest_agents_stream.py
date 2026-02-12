@@ -29,6 +29,7 @@ from .suggest_agents import (
     _compute_metaso_estimated_score,
     _format_requirements_for_prompt,
     _search_mcp_by_queries,
+    _search_skills_by_queries,
 )
 
 logger = logging.getLogger(__name__)
@@ -275,6 +276,11 @@ def suggest_agents_stream(
         logger.info(f"[MCP] Role '{role_name}' MCP search queries: {mcp_search_queries}")
         mcp_configs = _search_mcp_by_queries(mcp_search_queries, max_results=3)
 
+        # Search for relevant external Agent Skills
+        skills_search_queries = role_spec.get("skills_search_queries", [])
+        logger.info(f"[Skills] Role '{role_name}' skills search queries: {skills_search_queries}")
+        skill_ids = _search_skills_by_queries(skills_search_queries, max_results=5)
+
         metaso_agent = {
             "agent_id": metaso_agent_id,
             "name": name,
@@ -289,6 +295,8 @@ def suggest_agents_stream(
             "search_query": search_query,
             "mcp_search_queries": mcp_search_queries,
             "mcp_configs": mcp_configs,
+            "skills_search_queries": skills_search_queries,
+            "skill_ids": skill_ids,
         }
 
         # Find best library agent
