@@ -426,6 +426,232 @@ def _save_design_state_to_ecs(workspace, project) -> str | None:
         return None
 
 
+def _collect_all_skills() -> list[dict]:
+    """Collect all Agent Skills, upload to S3, and return download metadata.
+
+    Scans ``backend/skills/*/SKILL.md``, uploads each file to S3 under
+    the ``skills/`` prefix, and returns a list of dicts with presigned
+    download URLs — following the same pattern as ``_collect_project_assets``.
+
+    Target path uses ``.claude/skills/`` so that Claude Code discovers
+    them natively via its built-in Skills mechanism (frontmatter scan at
+    startup, on-demand SKILL.md loading when relevant).
+
+    Returns:
+        `list[dict]`:
+            Each dict has keys ``name`` (str), ``files`` (list of
+            ``{url, filename, target}`` for each file to download).
+    """
+    from execution.services.skill_loader import list_available_skills
+    from api.services.s3_upload import upload_bytes_to_s3, generate_presigned_download_url
+
+    skills = list_available_skills()
+    result = []
+
+    for skill in skills:
+        files = []
+
+        # Upload SKILL.md
+        skill_md = skill.dir / "SKILL.md"
+        content = skill_md.read_bytes()
+        s3_key = f"skills/{skill.name}/SKILL.md"
+        upload_bytes_to_s3(content, s3_key, content_type="text/markdown")
+        url = generate_presigned_download_url(s3_key)
+        if url:
+            files.append({
+                "url": url,
+                "filename": "SKILL.md",
+                "target": f"/workspace/.claude/skills/{skill.name}/SKILL.md",
+            })
+
+        # Upload helper files (non-SKILL.md)
+        for f in skill.dir.iterdir():
+            if f.is_file() and f.name != "SKILL.md":
+                try:
+                    helper_bytes = f.read_bytes()
+                    helper_s3_key = f"skills/{skill.name}/{f.name}"
+                    upload_bytes_to_s3(helper_bytes, helper_s3_key, content_type="text/plain")
+                    helper_url = generate_presigned_download_url(helper_s3_key)
+                    if helper_url:
+                        files.append({
+                            "url": helper_url,
+                            "filename": f.name,
+                            "target": f"/workspace/.claude/skills/{skill.name}/{f.name}",
+                        })
+                except Exception:
+                    pass  # skip binary or unreadable files
+
+        result.append({"name": skill.name, "files": files})
+
+    logger.info(
+        f"[_collect_all_skills] Collected and uploaded {len(skills)} skills to S3"
+    )
+    return result
+
+
+def _sync_skills_to_ecs(workspace, skills: list[dict]) -> bool:
+    """Download Agent Skills from S3 to ECS container at /workspace/.claude/skills/.
+
+    Uses presigned URLs + curl to download files, following the same
+    pattern as ``_download_assets_to_ecs``.  Files land in the Claude Code
+    native skills directory so they are auto-discovered at startup.
+
+    Args:
+        workspace: AWSRuntimeWorkspace instance.
+        skills (`list[dict]`):
+            Output from ``_collect_all_skills()``.
+
+    Returns:
+        `bool`:
+            True if sync succeeded, False otherwise.
+    """
+    from asgiref.sync import async_to_sync
+
+    try:
+        # Collect all unique parent directories and create them in one go
+        dirs = set()
+        for skill in skills:
+            for f in skill.get("files", []):
+                target = f["target"]
+                parent = target.rsplit("/", 1)[0]
+                dirs.add(parent)
+
+        if dirs:
+            async_to_sync(workspace.exec)(
+                f"mkdir -p {' '.join(sorted(dirs))}"
+            )
+
+        # Download each file via curl
+        errors = []
+        downloaded = 0
+        for skill in skills:
+            for f in skill.get("files", []):
+                result = async_to_sync(workspace.exec)(
+                    f'curl -fsSL -o "{f["target"]}" "{f["url"]}"'
+                )
+                if result.get("success", False):
+                    downloaded += 1
+                else:
+                    errors.append(f"{skill['name']}/{f['filename']}")
+
+        if errors:
+            logger.warning(
+                f"[_sync_skills_to_ecs] Failed to download: {errors}"
+            )
+
+        logger.info(
+            f"[_sync_skills_to_ecs] Downloaded {downloaded} files "
+            f"to /workspace/.claude/skills/"
+        )
+        return len(errors) == 0
+
+    except Exception as e:
+        logger.warning(f"[_sync_skills_to_ecs] Failed: {e}")
+        return False
+
+
+def _collect_agent_skill_ids(project) -> list[str]:
+    """Collect external skill IDs from all Agents in a project.
+
+    Iterates through project's TeamMembers and collects skill IDs
+    from each Agent's ``profile_json.skill_ids`` field, deduplicating.
+
+    Args:
+        project: Django Project instance.
+
+    Returns:
+        `list[str]`:
+            Sorted, deduplicated skill IDs (format ``owner/repo@skill-name``).
+    """
+    from api.models import TeamMember
+
+    all_ids: set[str] = set()
+
+    try:
+        team_members = TeamMember.objects.filter(
+            project=project,
+        ).select_related("agent")
+
+        for tm in team_members:
+            if not tm.agent:
+                continue
+            profile = tm.agent.profile_json or {}
+            skill_ids = profile.get("skill_ids", [])
+            all_ids.update(skill_ids)
+
+        logger.info(
+            f"[_collect_agent_skill_ids] Collected {len(all_ids)} external skill IDs "
+            f"for project {project.id}"
+        )
+    except Exception as e:
+        logger.warning(f"[_collect_agent_skill_ids] Failed: {e}")
+
+    return sorted(all_ids)
+
+
+def _install_external_skills_to_ecs(workspace, skill_ids: list[str]) -> bool:
+    """Install external Agent Skills into an ECS container via ``npx skills add``.
+
+    Parses skill IDs (``owner/repo@skill-name``), groups by ``owner/repo``,
+    and runs ``npx skills add <owner/repo> --skill <name> --yes`` for each
+    group inside the container.
+
+    Args:
+        workspace: AWSRuntimeWorkspace instance.
+        skill_ids (`list[str]`):
+            Skill IDs in ``owner/repo@skill-name`` format.
+
+    Returns:
+        `bool`:
+            True if all installs succeeded, False otherwise.
+    """
+    import re
+    from collections import defaultdict
+    from asgiref.sync import async_to_sync
+
+    # Group skill IDs by owner/repo
+    repo_skills: dict[str, list[str]] = defaultdict(list)
+    pattern = re.compile(r"^([\w.\-]+/[\w.\-]+)@([\w.\-]+)$")
+
+    for sid in skill_ids:
+        m = pattern.match(sid)
+        if m:
+            repo_skills[m.group(1)].append(m.group(2))
+        else:
+            logger.warning(f"[_install_external_skills_to_ecs] Invalid skill ID: {sid}")
+
+    if not repo_skills:
+        return True
+
+    errors = []
+    installed = 0
+
+    for repo, names in repo_skills.items():
+        # Build command: npx skills add owner/repo --skill s1 --skill s2 --yes
+        skill_flags = " ".join(f"--skill {n}" for n in names)
+        cmd = f"sudo -H -u node npx skills add {repo} {skill_flags} --yes"
+
+        try:
+            result = async_to_sync(workspace.exec)(cmd, timeout=60)
+            if result.get("success", False):
+                installed += len(names)
+                logger.info(
+                    f"[_install_external_skills_to_ecs] Installed {repo}: {names}"
+                )
+            else:
+                errors.append(f"{repo}: {result.get('stderr', 'unknown error')}")
+        except Exception as e:
+            errors.append(f"{repo}: {e}")
+
+    if errors:
+        logger.warning(f"[_install_external_skills_to_ecs] Failed: {errors}")
+
+    logger.info(
+        f"[_install_external_skills_to_ecs] Installed {installed}/{len(skill_ids)} skills"
+    )
+    return len(errors) == 0
+
+
 def _collect_project_mcp_configs(project) -> dict:
     """Collect MCP configurations from all Agents in a project.
 
@@ -4839,6 +5065,38 @@ def execute_project_task_v2(self, execution_round_id: str):
             logger.info(
                 f"[execute_project_task_v2] Design state saved to ECS: {design_filename}"
             )
+
+        # ⭐ Sync Agent Skills to ECS container
+        # Skills land in /workspace/.claude/skills/ for Claude Code native discovery
+        skills = _collect_all_skills()
+        if skills:
+            skills_success = _sync_skills_to_ecs(workspace, skills)
+            if skills_success:
+                logger.info(
+                    f"[execute_project_task_v2] Skills synced: "
+                    f"{[s['name'] for s in skills]}"
+                )
+            else:
+                logger.warning(
+                    f"[execute_project_task_v2] Skills sync failed, "
+                    f"Claude Code may not have access to skill guides"
+                )
+        else:
+            logger.info(f"[execute_project_task_v2] No skills found to sync")
+
+        # ⭐ Install external Agent Skills (from skills.sh, per-agent)
+        external_skill_ids = _collect_agent_skill_ids(execution_round.project)
+        if external_skill_ids:
+            ext_success = _install_external_skills_to_ecs(workspace, external_skill_ids)
+            if ext_success:
+                logger.info(
+                    f"[execute_project_task_v2] External skills installed: "
+                    f"{external_skill_ids}"
+                )
+            else:
+                logger.warning(
+                    f"[execute_project_task_v2] Some external skills failed to install"
+                )
 
         # Set global ECS context
         logger.info(f"[execute_project_task_v2] Setting global ECS context...")

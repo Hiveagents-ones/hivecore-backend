@@ -52,6 +52,7 @@ class HiveToolkitManager:
         self._register_metaso_tools(toolkit, tools_filter)
         self._register_mcp_clients(toolkit, tools_filter)
         self._register_mcp_discovery_tools(toolkit, tools_filter)
+        self._register_skills_discovery_tools(toolkit, tools_filter)
         if self._llm is not None:
             self._register_delivery_tools(toolkit, tools_filter)
         return toolkit
@@ -758,6 +759,176 @@ mcp_save_to_profile: 将 MCP 配置保存到当前 Agent profile
 
         for _, func in discovery_tools:
             toolkit.register_tool_function(func, group_name="mcp_discovery")
+
+    def _register_skills_discovery_tools(
+        self,
+        toolkit: Toolkit,
+        tools_filter: set[str] | None = None,
+    ) -> None:
+        """注册 Skills 发现工具到 toolkit.
+
+        这些工具允许 AA 从外部 GitHub 仓库搜索和安装 Agent Skills，
+        补充内部 Skills 池。安装后的 Skills 会上传到 S3，由 ECS 同步
+        到容器的 /workspace/.claude/skills/ 供 Claude Code 使用。
+
+        Args:
+            toolkit: The toolkit to register tools to.
+            tools_filter: Optional set of tool names to include.
+        """
+
+        async def skills_search(
+            query: str,
+            limit: int = 10,
+        ) -> ToolResponse:
+            """搜索 skills.sh 开放生态中的 Agent Skills.
+
+            通过 ``npx skills find`` CLI 搜索 skills.sh 注册表，
+            该注册表收录了 50000+ 个 Skills。
+
+            Args:
+                query: 搜索关键词（如 "react"、"playwright testing"）
+                limit: 返回结果数量上限（默认 10）
+
+            Returns:
+                匹配的 Skills 列表，每项包含 id（owner/repo@skill-name）、url
+
+            Example:
+                skills_search("react")
+                skills_search("playwright testing")
+            """
+            from execution.services.skill_loader import search_skills
+
+            try:
+                results = search_skills(query, limit=limit)
+                if not results:
+                    return self._json_response({
+                        "success": False,
+                        "message": f"未找到匹配 '{query}' 的 Skills",
+                        "results": [],
+                    })
+                return self._json_response({
+                    "success": True,
+                    "message": f"找到 {len(results)} 个匹配的 Skills",
+                    "results": results,
+                })
+            except Exception as exc:
+                return self._error_response(f"Skills 搜索失败: {exc}")
+
+        async def skills_assign(
+            agent_id: str,
+            skill_ids: list[str],
+        ) -> ToolResponse:
+            """将选定的 Skills 关联到指定 Agent.
+
+            把 skill IDs 存储到 Agent.profile_json.skill_ids 中，
+            ECS 容器初始化时会根据这些 IDs 批量安装（npx skills add）。
+
+            Args:
+                agent_id: Agent 的 agent_no 或数据库 ID
+                skill_ids: Skill ID 列表（格式: "owner/repo@skill-name"）
+
+            Returns:
+                关联结果
+
+            Example:
+                skills_assign("Agent No.3", ["vercel-labs/agent-skills@vercel-react-best-practices"])
+            """
+            try:
+                from api.models import Agent
+                from django.db.models import Q
+
+                agent = Agent.objects.get(Q(agent_no=agent_id) | Q(id=agent_id))
+                profile = agent.profile_json or {}
+                existing = set(profile.get("skill_ids", []))
+                existing.update(skill_ids)
+                profile["skill_ids"] = sorted(existing)
+                agent.profile_json = profile
+                agent.save(update_fields=["profile_json"])
+
+                return self._json_response({
+                    "success": True,
+                    "message": f"已为 {agent.agent_no} ({agent.name}) 关联 {len(skill_ids)} 个 Skills",
+                    "agent_id": str(agent.id),
+                    "agent_no": agent.agent_no,
+                    "skill_ids": profile["skill_ids"],
+                    "hint": "ECS 容器启动时将自动执行 npx skills add 安装",
+                })
+            except Exception as exc:
+                return self._error_response(f"Skills 关联失败: {exc}")
+
+        async def skills_list() -> ToolResponse:
+            """列出本地 Skills 池中所有可用的 Skills.
+
+            扫描 backend/skills/ 下的所有 SKILL.md，
+            返回每个 Skill 的名称、描述和标签。
+
+            Returns:
+                可用 Skills 列表
+
+            Example:
+                skills_list()
+            """
+            from execution.services.skill_loader import list_available_skills
+
+            try:
+                skills = list_available_skills()
+                return self._json_response({
+                    "success": True,
+                    "message": f"本地 Skills 池中有 {len(skills)} 个 Skills",
+                    "skills": [
+                        {
+                            "name": s.name,
+                            "description": s.description,
+                            "tags": s.tags,
+                        }
+                        for s in skills
+                    ],
+                })
+            except Exception as exc:
+                return self._error_response(f"列出 Skills 失败: {exc}")
+
+        # Define skills discovery tools
+        skills_tools = [
+            ("skills_search", skills_search),
+            ("skills_assign", skills_assign),
+            ("skills_list", skills_list),
+        ]
+
+        # Filter tools if whitelist provided
+        if tools_filter is not None:
+            skills_tools = [(n, f) for n, f in skills_tools if n in tools_filter]
+        if not skills_tools:
+            return
+
+        if "skills_discovery" not in toolkit.groups:
+            toolkit.create_tool_group(
+                "skills_discovery",
+                description="Agent Skills 发现与关联工具（从 skills.sh 生态搜索并关联到 Agent）",
+                active=True,
+                notes="""【Skills 发现工具使用指南】
+
+这些工具用于从 skills.sh 开放生态搜索 Agent Skills 并关联到 Agent。
+skills.sh 收录了 50000+ 个 Skills，涵盖前端、后端、测试等各领域。
+ECS 容器启动时会根据 Agent 关联的 skill_ids 自动执行 npx skills add 安装，
+Claude Code 原生发现 /workspace/.claude/skills/ 下的 SKILL.md。
+
+【工作流】
+1. skills_list() — 查看本地已有哪些内置 Skills
+2. skills_search("关键词") — 搜索 skills.sh 注册表
+3. skills_assign(agent_id, [skill_ids]) — 将选中的 Skills 关联到 Agent
+
+【典型用法】
+- 当需求涉及特定技术栈但本地 Skills 池缺少对应指引时使用
+- 搜索 → 确认 → 关联到 Agent，ECS 启动时自动安装
+
+【示例】
+skills_search("react") → 找到 vercel-labs/agent-skills@vercel-react-best-practices
+skills_assign("Agent No.3", ["vercel-labs/agent-skills@vercel-react-best-practices"])
+""",
+            )
+
+        for _, func in skills_tools:
+            toolkit.register_tool_function(func, group_name="skills_discovery")
 
     def _register_delivery_tools(
         self,

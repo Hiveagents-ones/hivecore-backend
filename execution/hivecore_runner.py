@@ -2431,6 +2431,8 @@ cat /workspace/assets/research_data.md
 
     # 4.4 组装完整的 system prompt
     # P1 修复: 将 gathered_info 放在任务之前，确保 agent 先看到数据再看任务
+    # Skills 匹配由 Claude Code 原生发现机制处理（.claude/skills/ frontmatter 扫描），
+    # 无需在此层手动匹配。find-skills skill 负责从外部生态补充缺失 skills。
     system_prompt = f"""你是一个软件开发 Agent。你必须立即使用工具完成任务，不要询问确认。
 {agent_context_section}
 {workspace_subdir_section}

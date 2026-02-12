@@ -49,7 +49,7 @@ async def create_developer_agent(
     # Create toolkit with Claude Code tools (the agent's "limbs")
     toolkit_manager = HiveToolkitManager(llm=llm)
     toolkit = toolkit_manager.build_toolkit(
-        tools_filter={"claude_code_edit", "claude_code_chat", "task_board_write"}
+        tools_filter={"claude_code_edit", "claude_code_chat", "task_board_write", "skills_search", "skills_assign", "skills_list"}
     )
 
     # Determine effective workspace path for prompts
