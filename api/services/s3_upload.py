@@ -18,6 +18,9 @@ UPLOAD_PREFIX = "uploads"
 # S3 key prefix for user avatars
 AVATAR_PREFIX = "avatars"
 
+# S3 key prefix for ticket attachments
+TICKET_PREFIX = "tickets"
+
 # Presigned URL expiration (1 hour)
 PRESIGNED_URL_EXPIRES = 3600
 
@@ -121,6 +124,31 @@ def generate_avatar_key(
     safe_filename = filename.replace('/', '_').replace('\\', '_')
 
     return f"{AVATAR_PREFIX}/{user_id}/{unique_id}_{safe_filename}"
+
+
+def generate_ticket_key(
+    user_id: int,
+    ticket_id: str,
+    filename: str,
+) -> str:
+    """Generate S3 key for ticket attachment.
+
+    Format: tickets/{user_id}/{ticket_id}/{filename}
+
+    Args:
+        user_id (`int`):
+            ID of the user
+        ticket_id (`str`):
+            UUID of the ticket
+        filename (`str`):
+            Original filename
+
+    Returns:
+        `str`:
+            S3 key path
+    """
+    safe_filename = filename.replace('/', '_').replace('\\', '_')
+    return f"{TICKET_PREFIX}/{user_id}/{ticket_id}/{safe_filename}"
 
 
 def generate_presigned_upload_url(

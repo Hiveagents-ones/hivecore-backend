@@ -25,6 +25,7 @@ from .views import (
     RequirementViewSet,
     TaskViewSet,
     TeamMemberViewSet,
+    TicketViewSet,
     UserAssistantMemoryView,
     UserAssistantView,
 )
@@ -60,6 +61,9 @@ router.register(r"file-registry", ProjectFileRegistryViewSet, basename="file-reg
 
 # Design sessions
 router.register(r"design/sessions", DesignSessionViewSet, basename="design-session")
+
+# Tickets
+router.register(r"tickets", TicketViewSet, basename="ticket")
 
 urlpatterns = [
     path("", include(router.urls)),

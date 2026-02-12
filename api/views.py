@@ -31,6 +31,7 @@ from .models import (
     Requirement,
     Task,
     TeamMember,
+    Ticket,
     UserAssistant,
 )
 from .serializers import (
@@ -68,6 +69,8 @@ from .serializers import (
     RequirementSerializer,
     TaskSerializer,
     TeamMemberSerializer,
+    TicketCreateSerializer,
+    TicketSerializer,
     UserAssistantSerializer,
     UserAssistantUpdateSerializer,
 )
@@ -2487,3 +2490,138 @@ class DesignSessionViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                 {"success": False, "error": str(e)},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+
+# ============ Ticket Endpoints ============
+
+
+class TicketViewSet(viewsets.GenericViewSet):
+    """ViewSet for user feedback tickets.
+
+    Provides ticket creation with presigned S3 upload URL
+    and upload confirmation.
+
+    Endpoints:
+        POST /api/v1/tickets/                       - Create ticket + get presigned URL
+        POST /api/v1/tickets/{id}/confirm-upload/    - Confirm upload completed
+    """
+
+    queryset = Ticket.objects.all()
+    serializer_class = TicketSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    lookup_field = 'pk'
+
+    @extend_schema(
+        summary="Create ticket and get presigned upload URL",
+        tags=["Tickets"],
+        request=TicketCreateSerializer,
+        responses={
+            201: {
+                "type": "object",
+                "properties": {
+                    "ticket_id": {"type": "string"},
+                    "upload_url": {"type": "string"},
+                    "s3_key": {"type": "string"},
+                },
+            }
+        },
+    )
+    def create(self, request):
+        """Create a feedback ticket and return presigned URL for screenshot upload."""
+        from .services.s3_upload import (
+            generate_ticket_key,
+            generate_presigned_upload_url,
+        )
+
+        serializer = TicketCreateSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        data = serializer.validated_data
+
+        # Create ticket record
+        ticket = Ticket.objects.create(
+            user=request.user,
+            description=data.get('description', ''),
+            metadata=data.get('metadata', {}),
+        )
+
+        # Generate S3 key and presigned URL
+        s3_key = generate_ticket_key(
+            user_id=request.user.id,
+            ticket_id=str(ticket.id),
+            filename=data['filename'],
+        )
+        upload_url = generate_presigned_upload_url(s3_key, data['content_type'])
+
+        if not upload_url:
+            ticket.delete()
+            return Response(
+                {"error": "Failed to generate upload URL. S3 may not be configured."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        # Save s3_key to ticket
+        ticket.s3_key = s3_key
+        ticket.save(update_fields=['s3_key'])
+
+        return Response(
+            {
+                "ticket_id": str(ticket.id),
+                "upload_url": upload_url,
+                "s3_key": s3_key,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+    @extend_schema(
+        summary="Confirm ticket screenshot upload",
+        tags=["Tickets"],
+        responses={
+            200: {
+                "type": "object",
+                "properties": {
+                    "ticket_id": {"type": "string"},
+                    "file_url": {"type": "string"},
+                    "status": {"type": "string"},
+                },
+            }
+        },
+    )
+    @action(detail=True, methods=["post"], url_path="confirm-upload")
+    def confirm_upload(self, request, pk=None):
+        """Confirm that screenshot upload to S3 has completed."""
+        from .services.s3_upload import check_file_exists, get_file_url
+
+        try:
+            ticket = Ticket.objects.get(pk=pk, user=request.user)
+        except Ticket.DoesNotExist:
+            return Response(
+                {"error": "Ticket not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if not ticket.s3_key:
+            return Response(
+                {"error": "No upload pending for this ticket"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Verify file exists in S3
+        if not check_file_exists(ticket.s3_key):
+            return Response(
+                {"error": "File not found in S3. Upload may have failed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Update ticket with file URL and status
+        file_url = get_file_url(ticket.s3_key) or ''
+        ticket.file_url = file_url
+        ticket.status = Ticket.Status.UPLOADED
+        ticket.save(update_fields=['file_url', 'status', 'updated_at'])
+
+        return Response({
+            "ticket_id": str(ticket.id),
+            "file_url": file_url,
+            "status": ticket.status,
+        })

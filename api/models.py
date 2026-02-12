@@ -1112,3 +1112,38 @@ class DesignSession(models.Model):
         self.version += 1
         self.save(update_fields=["version", "updated_at"])
         return self.version
+
+
+class Ticket(models.Model):
+    """User feedback ticket.
+
+    Stores user-submitted feedback with optional screenshot uploaded to S3.
+    """
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        UPLOADED = "uploaded", "Uploaded"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='tickets',
+    )
+    description = models.TextField(blank=True)
+    s3_key = models.CharField(max_length=500, blank=True)
+    file_url = models.URLField(blank=True)
+    status = models.CharField(
+        max_length=20, choices=Status.choices, default=Status.PENDING
+    )
+    metadata = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Ticket"
+        verbose_name_plural = "Tickets"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Ticket {self.id} ({self.status})"

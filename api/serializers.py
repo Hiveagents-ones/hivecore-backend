@@ -25,6 +25,7 @@ from .models import (
     Requirement,
     Task,
     TeamMember,
+    Ticket,
     UserAssistant,
 )
 
@@ -847,3 +848,33 @@ class DesignOperationSerializer(serializers.Serializer):
         required=False,
         help_text="Element changes (for update operations)",
     )
+
+
+# ============ Ticket Serializers ============
+
+
+class TicketCreateSerializer(serializers.Serializer):
+    """Serializer for creating a ticket and getting presigned URL."""
+
+    description = serializers.CharField(required=False, default='', allow_blank=True)
+    filename = serializers.CharField()
+    content_type = serializers.CharField()
+    metadata = serializers.JSONField(required=False, default=dict)
+
+
+class TicketSerializer(serializers.ModelSerializer):
+    """Serializer for Ticket model."""
+
+    class Meta:
+        model = Ticket
+        fields = [
+            'id',
+            'description',
+            's3_key',
+            'file_url',
+            'status',
+            'metadata',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = ['id', 'created_at', 'updated_at']
