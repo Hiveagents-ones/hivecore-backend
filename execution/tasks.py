@@ -4711,6 +4711,62 @@ def _save_gathered_info_to_ecs(execution_round, gathered_info: dict) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _get_requirement_queries(execution_round, provider: dict) -> tuple[list[str], list[dict]]:
+    """Generate search queries from DB structured requirements.
+
+    Reads requirements from ``project.main_conversation.requirements``
+    (same source as ``IntentRequestAdapter.from_project``), generating
+    per-requirement queries for focused search.  Falls back to
+    ``execution_round.requirement_text`` when DB data is unavailable.
+
+    Args:
+        execution_round: ExecutionRound instance (project should be prefetched)
+        provider (`dict`):
+            Search provider dict with ``generate_queries`` callable
+
+    Returns:
+        `tuple[list[str], list[dict]]`:
+            ``(all_queries, requirement_metadata)`` where
+            *requirement_metadata* is ``[{id, content, queries}, ...]``
+    """
+    # 来源: tasks.py:1168 — 与 round_orchestrator_task 使用同一 DB 数据源
+    structured_reqs = _get_structured_requirements(execution_round)
+
+    if structured_reqs:
+        all_queries: list[str] = []
+        req_metadata: list[dict] = []
+        for req in structured_reqs:
+            try:
+                queries = provider['generate_queries'](req['content'])
+            except Exception as e:
+                logger.warning(
+                    f"[_get_requirement_queries] generate_queries failed "
+                    f"for {req['id']}: {e}"
+                )
+                queries = [req['content'][:100]]
+            if not queries:
+                queries = [req['content'][:100]]
+            all_queries.extend(queries)
+            req_metadata.append({
+                'id': req['id'],
+                'content': req['content'],
+                'queries': queries,
+            })
+        return all_queries, req_metadata
+
+    # Fallback: use requirement_text
+    requirement = execution_round.requirement_text or ''
+    if not requirement:
+        return [], []
+    try:
+        queries = provider['generate_queries'](requirement)
+    except Exception:
+        queries = [requirement[:100]]
+    if not queries:
+        queries = [requirement[:100]]
+    return queries, [{'id': 'fallback', 'content': requirement, 'queries': queries}]
+
+
 def _load_execution_round(execution_round_id: str, tag: str):
     """Load ExecutionRound with select_related for info-gather steps.
 
@@ -4728,7 +4784,7 @@ def _load_execution_round(execution_round_id: str, tag: str):
 
     try:
         return ExecutionRound.objects.select_related(
-            'project', 'tenant',
+            'project', 'project__main_conversation', 'tenant',
         ).get(id=execution_round_id)
     except ExecutionRound.DoesNotExist:
         logger.error(f"[{tag}] ExecutionRound {execution_round_id} not found")
@@ -4764,34 +4820,29 @@ def info_gather_queries_task(self, execution_round_id: str):
     except Exception:
         pass
 
-    requirement = execution_round.requirement_text or ''
-    if not requirement:
-        logger.warning(f"[{tag}] No requirement text, skipping info gathering")
-        round_orchestrator_task.delay(execution_round_id, round_number=1)
-        return {'status': 'skipped', 'reason': 'No requirement text'}
-
     try:
         provider = _get_search_provider()
         provider_name = provider['name']
 
-        # Generate queries
-        try:
-            queries = provider['generate_queries'](requirement)
-        except Exception as e:
-            logger.warning(f"[{tag}] generate_queries failed: {e}")
-            queries = []
+        # Generate queries from DB structured requirements (same source as orchestrator)
+        all_queries, req_metadata = _get_requirement_queries(execution_round, provider)
+        if not all_queries:
+            logger.warning(f"[{tag}] No requirements found (DB or text), skipping info gathering")
+            round_orchestrator_task.delay(execution_round_id, round_number=1)
+            return {'status': 'skipped', 'reason': 'No requirements found'}
 
-        if not queries:
-            queries = [requirement[:100]]
-            logger.info(f"[{tag}] Using requirement text as fallback query")
-
-        logger.info(f"[{tag}] Generated {len(queries)} queries: {queries}")
+        queries = all_queries
+        logger.info(
+            f"[{tag}] Generated {len(queries)} queries "
+            f"from {len(req_metadata)} requirements: {queries}"
+        )
 
         # Save intermediate state
         gi = {
             'status': 'step1_done',
             'provider': provider_name,
             'search_queries': queries,
+            'requirement_metadata': req_metadata,
             'step_errors': {},
         }
         execution_round.gathered_information = gi
@@ -4936,7 +4987,14 @@ def info_gather_filter_task(self, execution_round_id: str):
     try:
         gi = execution_round.gathered_information or {}
         collected_items = gi.get('collected_items', [])
-        requirement = execution_round.requirement_text or ''
+        # Use structured requirement metadata from Step 1 (DB source)
+        req_metadata = gi.get('requirement_metadata', [])
+        if req_metadata:
+            requirement = '\n'.join(
+                f"[{m['id']}] {m['content']}" for m in req_metadata
+            )
+        else:
+            requirement = execution_round.requirement_text or ''
 
         # Split: detailed_content always kept
         detailed_items = [
@@ -5058,7 +5116,14 @@ def info_gather_finalize_task(self, execution_round_id: str):
         collected_items = gi.get('collected_items', [])
         queries = gi.get('search_queries', [])
         provider_name = gi.get('provider', 'unknown')
-        requirement = execution_round.requirement_text or ''
+        # Use structured requirement metadata from Step 1 (DB source)
+        req_metadata = gi.get('requirement_metadata', [])
+        if req_metadata:
+            requirement = '\n'.join(
+                f"[{m['id']}] {m['content']}" for m in req_metadata
+            )
+        else:
+            requirement = execution_round.requirement_text or ''
 
         # Build raw summary
         raw_parts = []
