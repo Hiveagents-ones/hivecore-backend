@@ -1313,7 +1313,18 @@ def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = N
 }}
 ```
 
-如果某个需求没有具体交付标准，`criteria_results` 可以只包含一条根据需求内容自行评估的结果。"""
+如果某个需求没有具体交付标准，`criteria_results` 可以只包含一条根据需求内容自行评估的结果。
+
+3. **补充信息判断**（仅在验收**未通过**时需要）——请判断失败原因是否因为缺少外部数据/信息（而非代码质量问题），如果是，在 JSON **最外层**添加：
+```json
+{{
+  "needs_more_info": true,
+  "search_keywords": ["需要搜索的关键词1", "需要搜索的关键词2"]
+}}
+```
+- `needs_more_info`: 设为 `true` 仅当失败原因是**缺少真实数据、API 文档、第三方服务信息**等外部知识，而非代码逻辑错误或样式问题
+- `search_keywords`: 具体需要搜索的关键词列表（2-5个），用于下一轮自动补充搜索
+- 如果失败原因是代码质量问题，可以省略这两个字段或设为 `false`/`[]`"""
     else:
         # 回退到整体格式（无结构化需求时）
         requirement_check_section = """### 3. 需求匹配度验证（最重要的步骤）
@@ -1341,7 +1352,18 @@ def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = N
     {{"name": "检查项名称", "passed": true或false, "output": "检查详情"}}
   ]
 }}
-```"""
+```
+
+3. **补充信息判断**（仅在验收**未通过**时需要）——请判断失败原因是否因为缺少外部数据/信息（而非代码质量问题），如果是，在 JSON 中添加：
+```json
+{{
+  "needs_more_info": true,
+  "search_keywords": ["需要搜索的关键词1", "需要搜索的关键词2"]
+}}
+```
+- `needs_more_info`: 设为 `true` 仅当失败原因是**缺少真实数据、API 文档、第三方服务信息**等外部知识
+- `search_keywords`: 具体需要搜索的关键词列表（2-5个）
+- 如果失败原因是代码质量问题，可以省略这两个字段"""
 
     return f"""你是一个严格的项目验收专家。请对当前工作区的项目交付物进行全面验收。
 {previous_feedback_section}
@@ -1437,12 +1459,17 @@ def _parse_acceptance_result(result_data: dict) -> dict:
                     return result
                 # 整体格式
                 if 'passed' in result:
-                    return {
+                    parsed = {
                         'passed': bool(result.get('passed', False)),
                         'score': float(result.get('score', 0.0)),
                         'summary': str(result.get('summary', '')),
                         'checks': result.get('checks', []),
                     }
+                    # Preserve supplemental search hints if present
+                    if result.get('needs_more_info'):
+                        parsed['needs_more_info'] = True
+                        parsed['search_keywords'] = result.get('search_keywords', [])
+                    return parsed
             except json.JSONDecodeError:
                 continue
 
@@ -3603,11 +3630,17 @@ def acceptance_completion_task(
                     if not c.get('passed', True)
                 ]
 
+            # Extract supplemental search hints from acceptance result
+            needs_more_info = acceptance_result.get('needs_more_info', False)
+            search_keywords = acceptance_result.get('search_keywords', [])
+
             tgs['last_acceptance_feedback'] = {
                 'round': tgs.get('current_round', 1),
                 'score': overall_score,
                 'summary': overall_summary,
                 'failed_checks': failed_checks,
+                'needs_more_info': bool(needs_more_info),
+                'search_keywords': search_keywords if isinstance(search_keywords, list) else [],
             }
             execution_round.task_graph_state = tgs
             save_fields.append('task_graph_state')
@@ -4143,6 +4176,11 @@ def round_orchestrator_task(
 
             prev_tgs = execution_round.task_graph_state or {}
             feedback = prev_tgs.get('last_acceptance_feedback', {})
+
+            # Supplemental search if acceptance indicated missing information
+            if feedback.get('needs_more_info') and feedback.get('search_keywords'):
+                _run_supplemental_search(execution_round, feedback['search_keywords'])
+
             fix_graph = _build_fix_task_graph(execution_round, prev_tgs, feedback)
 
             if fix_graph:
@@ -4613,6 +4651,92 @@ def _gather_information(requirement: str) -> dict:
         'search_queries': queries,
         'provider': provider_name,
     }
+
+
+def _run_supplemental_search(execution_round, search_keywords: list[str]) -> None:
+    """Run a lightweight supplemental search based on acceptance feedback.
+
+    Called before building the fix task graph when the previous round's
+    acceptance indicated that the failure was due to missing external
+    information rather than code quality issues.
+
+    Searches for each keyword, appends results to ``gathered_information``
+    and updates ``/workspace/assets/research_data.md`` in the ECS container.
+
+    Args:
+        execution_round: ExecutionRound instance
+        search_keywords (`list[str]`):
+            Keywords from acceptance feedback's ``search_keywords`` field
+    """
+    tag = "supplemental_search"
+    logger.info(f"[{tag}] Starting for {len(search_keywords)} keywords: {search_keywords}")
+
+    try:
+        provider = _get_search_provider()
+        supplement_items: list[dict] = []
+
+        for keyword in search_keywords[:5]:
+            try:
+                hits = provider['search'](keyword, size=3)
+                for hit in hits:
+                    supplement_items.append({
+                        'category': 'supplemental',
+                        'title': hit.get('title', ''),
+                        'content': hit.get('snippet', '')[:500],
+                        'source': hit.get('url', ''),
+                        'relevance': f'补充搜索: {keyword}',
+                    })
+                # Read first URL for detailed content
+                if hits:
+                    try:
+                        detail = provider['read'](hits[0].get('url', ''))
+                        if detail:
+                            supplement_items.append({
+                                'category': 'supplemental_detail',
+                                'title': hits[0].get('title', ''),
+                                'content': detail[:6000],
+                                'source': hits[0].get('url', ''),
+                                'relevance': f'补充搜索详情: {keyword}',
+                            })
+                    except Exception:
+                        pass
+            except Exception as e:
+                logger.warning(f"[{tag}] Search failed for '{keyword}': {e}")
+
+        if not supplement_items:
+            logger.info(f"[{tag}] No supplemental results found")
+            return
+
+        # Append to gathered_information
+        gi = execution_round.gathered_information or {}
+        existing_items = gi.get('collected_items', [])
+        existing_items.extend(supplement_items)
+        gi['collected_items'] = existing_items
+
+        # Update summary with supplement note
+        old_summary = gi.get('summary', '')
+        supplement_text = '\n'.join(
+            f"- [{item['title']}]({item['source']}): {item['content'][:200]}"
+            for item in supplement_items if item.get('title')
+        )
+        gi['summary'] = (
+            f"{old_summary}\n\n"
+            f"## 补充搜索结果（第 {execution_round.task_graph_state.get('current_round', 1) + 1} 轮）\n"
+            f"{supplement_text}"
+        )
+
+        execution_round.gathered_information = gi
+        execution_round.save(update_fields=['gathered_information', 'updated_at'])
+
+        # Update research_data.md in ECS container
+        _save_gathered_info_to_ecs(execution_round, gi)
+
+        logger.info(
+            f"[{tag}] Appended {len(supplement_items)} items, "
+            f"updated research_data.md"
+        )
+    except Exception as e:
+        logger.warning(f"[{tag}] Failed: {e}")
 
 
 def _save_gathered_info_to_ecs(execution_round, gathered_info: dict) -> bool:
