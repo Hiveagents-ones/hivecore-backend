@@ -299,24 +299,56 @@ class SteppedReActExecutor:
             f"[SteppedReActExecutor] Messages initialized: {len(self.llm_messages)} messages"
         )
 
-    def _inject_tool_results(self, tool_results: dict[str, str]) -> None:
+    @staticmethod
+    def _extract_result_text(result: str | dict) -> str:
+        """Extract plain text from a tool result.
+
+        Tool results may be:
+        - str: already text, return as-is
+        - dict with 'result' key: ECS sandbox format {"type":"result","result":"..."}
+        - dict with 'content' list: ToolResponse serialized format
+        - dict with 'text' key: fallback serialization
+        """
+        if isinstance(result, str):
+            return result
+        if isinstance(result, dict):
+            # ECS sandbox format: {"type": "result", "result": "..."}
+            if "result" in result and isinstance(result["result"], str):
+                return result["result"]
+            # ToolResponse serialized: {"content": [{"type":"text","text":"..."}], ...}
+            if "content" in result and isinstance(result["content"], list):
+                parts = []
+                for block in result["content"]:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        parts.append(block.get("text", ""))
+                if parts:
+                    return "\n".join(parts)
+            # Fallback serialization: {"text": "..."}
+            if "text" in result and isinstance(result["text"], str):
+                return result["text"]
+            # Error result
+            if "error" in result:
+                return f"[ERROR] {result['error']}"
+        return str(result)
+
+    def _inject_tool_results(self, tool_results: dict[str, str | dict]) -> None:
         """将工具结果注入到消息历史。
 
         Args:
-            tool_results: {tool_call_id: result_text}
+            tool_results: {tool_call_id: result_text_or_dict}
         """
         # 检查 LLM 是否支持原生 tool_result 格式
         supports_tool_result = self._supports_tool_result_format()
 
         if supports_tool_result:
-            # 原生格式
+            # 原生格式 - content 必须是 string
             results = [
                 {
                     "type": "tool_result",
                     "tool_use_id": tool_id,
-                    "content": result_text,
+                    "content": self._extract_result_text(result),
                 }
-                for tool_id, result_text in tool_results.items()
+                for tool_id, result in tool_results.items()
             ]
             self.llm_messages.append({
                 "role": "user",
@@ -325,8 +357,10 @@ class SteppedReActExecutor:
         else:
             # 文本格式（兼容 SiliconFlow 等）
             results_text = []
-            for tool_id, result_text in tool_results.items():
-                results_text.append(f"✅ 工具结果 [{tool_id}]:\n{result_text}")
+            for tool_id, result in tool_results.items():
+                results_text.append(
+                    f"✅ 工具结果 [{tool_id}]:\n{self._extract_result_text(result)}"
+                )
             self.llm_messages.append({
                 "role": "user",
                 "content": "\n\n".join(results_text),
