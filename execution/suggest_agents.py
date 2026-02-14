@@ -808,6 +808,9 @@ def suggest_agents_for_requirements(
         name = role_spec.get("name", role_name)
         description = role_spec.get("description", "")
         tags = role_spec.get("tags", role_spec.get("skills", []))
+        # Fallback: if LLM returned empty skills, infer from skills_search_queries
+        if not tags:
+            tags = role_spec.get("skills_search_queries", [])
         domains = role_spec.get("domains", [])
 
         # Generate temporary ID for Metaso agent

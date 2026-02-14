@@ -1851,14 +1851,20 @@ class AcceptanceAgent:
 
             analysis = self._extract_json(content)
             if analysis:
-                status_str = analysis.get("status", "failed")
-                status = AcceptanceStatus(status_str) if status_str in [
-                    s.value for s in AcceptanceStatus
-                ] else AcceptanceStatus.FAILED
+                score = float(analysis.get("score", 0)) / 100.0
+
+                # Derive status from score thresholds to guarantee consistency.
+                # LLM-provided status is unreliable (may say "passed" with score=0.3).
+                if score >= 0.9:
+                    status = AcceptanceStatus.PASSED
+                elif score >= 0.6:
+                    status = AcceptanceStatus.PARTIAL
+                else:
+                    status = AcceptanceStatus.FAILED
 
                 return AcceptanceResult(
                     status=status,
-                    score=float(analysis.get("score", 0)) / 100.0,
+                    score=score,
                     checks=checks,
                     summary=analysis.get("summary", ""),
                     recommendations=analysis.get("recommendations", []),

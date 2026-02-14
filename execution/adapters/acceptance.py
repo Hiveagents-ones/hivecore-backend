@@ -172,7 +172,7 @@ class AcceptanceAgentAdapter:
                 }
 
         return {
-            "status": "passed" if result.accepted else "failed",
+            "status": "passed" if result.passed else "failed",
             "score": result.score,
             "checks_by_phase": checks_by_phase,
             "phase_stats": phase_stats,
