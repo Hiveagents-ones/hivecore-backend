@@ -161,6 +161,10 @@ FEATURE_DECISIONS_TOOL = {
                 },
                 "required": ["overall_score", "ready_to_proceed", "dimensions", "missing_info", "suggested_questions"]
             },
+            "project_name": {
+                "type": "string",
+                "description": "为本项目起一个简洁的中文名称（2-8个字），概括项目核心目标。例如：'品牌官网设计'、'电商小程序'、'数据看板系统'。每次调用都必须填写。"
+            },
             "decisions": {
                 "type": "object",
                 "description": "功能决策，决定是否触发特定功能",
@@ -186,7 +190,7 @@ FEATURE_DECISIONS_TOOL = {
                 "required": ["generate_prototype"]
             }
         },
-        "required": ["requirements", "completeness_assessment", "decisions"]
+        "required": ["requirements", "completeness_assessment", "decisions", "project_name"]
     }
 }
 
@@ -336,6 +340,7 @@ class ChatResponse:
     content: str
     requirements: list[ExtractedRequirement] = field(default_factory=list)
     completeness_assessment: CompletenessAssessment | None = None
+    project_name: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     referenced_files: list[str] = field(default_factory=list)  # Files mentioned in response
 
@@ -976,11 +981,21 @@ decisions:
         if completeness_assessment is None:
             completeness_assessment = CompletenessAssessment.empty() if not requirements else None
 
+        # Extract project name
+        project_name = None
+        for block in response.content:
+            if block.type == "tool_use" and block.name == "feature_decisions":
+                tool_input = block.input
+                if isinstance(tool_input, dict):
+                    project_name = tool_input.get("project_name")
+                break
+
         logger.info(f"[tool_use] Extracted {len(requirements)} requirements from tool call")
         return ChatResponse(
             content=text_content.strip(),
             requirements=requirements,
             completeness_assessment=completeness_assessment,
+            project_name=project_name,
             metadata={"extraction_method": "tool_use"},
         )
 
@@ -1292,6 +1307,7 @@ decisions:
                 collected_tool_use_input = None
                 collected_completeness_assessment = None
                 collected_decisions = None  # 新增：收集功能决策
+                collected_project_name = None  # 收集项目名称
 
                 # Process Anthropic stream events
                 for event in stream:
@@ -1422,6 +1438,11 @@ decisions:
                                         except Exception as e:
                                             logger.warning(f"[stream] Failed to parse completeness assessment: {e}")
 
+                                # Extract project name
+                                collected_project_name = tool_input.get('project_name')
+                                if collected_project_name:
+                                    logger.info(f"[stream] Extracted project_name: {collected_project_name}")
+
                                 # Extract decisions (新架构的功能决策)
                                 decisions_data = tool_input.get('decisions')
                                 if decisions_data:
@@ -1500,6 +1521,7 @@ decisions:
                                 'requirements': collected_requirements,
                                 'completeness_assessment': collected_completeness_assessment,
                                 'decisions': collected_decisions,  # 包含功能决策
+                                'project_name': collected_project_name,
                                 'extraction_method': 'tool_use',
                                 'tool_use_id': collected_tool_use_id,
                                 'tool_use_input': collected_tool_use_input,
