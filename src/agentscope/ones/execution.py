@@ -2711,6 +2711,7 @@ class ExecutionLoop:
                 requirements=plan.requirement_map,
                 rankings=plan.rankings,
                 edges=None,
+                team_selections=plan.team_selections,
             )
             observed_cost *= 0.8
             observed_time *= 0.8
@@ -2997,6 +2998,7 @@ class ExecutionLoop:
                 requirements=plan.requirement_map,
                 rankings=plan.rankings,
                 edges=None,
+                team_selections=plan.team_selections,
             )
             observed_cost *= 0.8
             observed_time *= 0.8
