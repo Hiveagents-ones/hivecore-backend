@@ -619,6 +619,13 @@ DESIGN_CACHE_ROOT = os.environ.get('DESIGN_CACHE_ROOT', '/var/cache/hivecore/des
 
 
 # =============================================================================
+# Multimodal / MCP Server Configuration
+# =============================================================================
+# Public URL used by MCP clients in ECS containers to reach this backend.
+# The self-hosted MCP Server runs on EC2 at port 9100, proxied via nginx.
+BACKEND_PUBLIC_URL = os.environ.get("BACKEND_PUBLIC_URL", "https://mainapi.yisuitec.com")
+
+# =============================================================================
 # API Keys from AWS Secrets Manager
 # =============================================================================
 # Load API keys from AWS Secrets Manager when running in AWS environment
@@ -627,6 +634,12 @@ if USE_AWS:
     _metaso_secret = _get_aws_secret('hivecore/metaso-key')
     if _metaso_secret.get('METASO_API_KEY'):
         os.environ.setdefault('METASO_API_KEY', _metaso_secret['METASO_API_KEY'])
+
+    # MiniMax API Key (used by MCP Server for multimodal tools)
+    # Reuses the Agent LLM key since the provider is MiniMax.
+    _agent_llm_secret = _get_aws_secret('hivecore/agent-llm')
+    if _agent_llm_secret.get('AGENT_LLM_API_KEY'):
+        os.environ.setdefault('MINIMAX_API_KEY', _agent_llm_secret['AGENT_LLM_API_KEY'])
 
     # Note: LLM keys (Agent LLM, Claude Code) are now loaded on-demand
     # via agentscope.scripts._llm_config from AWS Secrets:

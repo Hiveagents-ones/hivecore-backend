@@ -1,0 +1,20 @@
+[Unit]
+Description=HiveCore MCP Server (Multimodal Tools)
+After=network.target hivecore.service
+Wants=hivecore.service
+
+[Service]
+Type=simple
+User=ec2-user
+Group=ec2-user
+WorkingDirectory=/opt/hivecore
+Environment="PYTHONPATH=/opt/hivecore/src"
+EnvironmentFile=/opt/hivecore/.env
+ExecStart=/opt/hivecore/venv-uv/bin/python -m execution.mcp_server
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

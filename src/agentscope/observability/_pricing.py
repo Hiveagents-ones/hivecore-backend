@@ -2,7 +2,7 @@
 """Model pricing database for cost calculation."""
 from __future__ import annotations
 
-from typing import Dict
+from typing import Any, Dict
 
 # Model pricing database (USD per 1K tokens)
 # Updated: 2025-01
@@ -44,6 +44,49 @@ _MODEL_PRICING: Dict[str, Dict[str, float]] = {
     # Local models (free)
     "default_local": {"input_per_1k": 0.0, "output_per_1k": 0.0},
 }
+
+
+# Multimodal API pricing (per-call or per-unit billing)
+# Indexed by "provider/tool_name"; switch provider by adding/removing entries.
+_MULTIMODAL_PRICING: Dict[str, Dict[str, Any]] = {
+    # MiniMax multimodal tools
+    "minimax/text_to_image": {"unit": "call", "cost_usd": 0.03},
+    "minimax/generate_video": {"unit": "call", "cost_usd": 0.40},
+    "minimax/text_to_audio": {"unit": "per_1k_chars", "cost_usd": 0.002},
+    "minimax/music_generation": {"unit": "call", "cost_usd": 0.05},
+    "minimax/voice_clone": {"unit": "call", "cost_usd": 0.01},
+}
+
+
+def calculate_multimodal_cost(
+    provider: str,
+    tool_name: str,
+    char_count: int = 0,
+) -> float:
+    """Calculate cost for a multimodal API call.
+
+    Args:
+        provider (`str`):
+            Provider name (e.g. "minimax").
+        tool_name (`str`):
+            Tool/API name (e.g. "text_to_image").
+        char_count (`int`):
+            Character count, used for per_1k_chars billing.
+
+    Returns:
+        `float`:
+            Estimated cost in USD. Returns 0.0 if tool not found.
+    """
+    key = f"{provider}/{tool_name}"
+    pricing = _MULTIMODAL_PRICING.get(key)
+    if not pricing:
+        return 0.0
+
+    if pricing["unit"] == "call":
+        return pricing["cost_usd"]
+    elif pricing["unit"] == "per_1k_chars":
+        return char_count * pricing["cost_usd"] / 1000
+    return 0.0
 
 
 def get_model_pricing(model_name: str) -> Dict[str, float]:

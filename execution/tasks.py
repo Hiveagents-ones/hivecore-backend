@@ -997,6 +997,41 @@ def _collect_project_mcp_configs(project) -> dict:
     return {"mcpServers": mcp_servers} if mcp_servers else {}
 
 
+def _inject_multimodal_mcp(mcp_config: dict, execution_round) -> None:
+    """Inject self-hosted multimodal MCP Server URL into mcp_config.
+
+    Generates an HMAC-signed token and injects a Streamable HTTP MCP
+    endpoint pointing to the EC2-hosted MCP Server. API keys never
+    leave EC2.
+
+    Args:
+        mcp_config (`dict`):
+            Mutable MCP config dict (``{"mcpServers": {...}}``).
+        execution_round:
+            ExecutionRound instance (used to generate token).
+    """
+    from django.conf import settings as django_settings
+
+    from execution.mcp_token import generate_mcp_token
+
+    backend_url = getattr(
+        django_settings,
+        "BACKEND_PUBLIC_URL",
+        "https://mainapi.yisuitec.com",
+    )
+
+    token = generate_mcp_token(str(execution_round.id))
+    mcp_url = f"{backend_url}/mcp/?token={token}"
+
+    mcp_config.setdefault("mcpServers", {})["multimodal"] = {
+        "url": mcp_url,
+    }
+    logger.info(
+        f"[_inject_multimodal_mcp] Injected multimodal MCP "
+        f"(url={backend_url}/mcp/?token=...)",
+    )
+
+
 def _install_mcp_to_ecs_container(workspace, mcp_config: dict) -> bool:
     """Install MCP configuration to ECS container for Claude Code.
 
@@ -5466,6 +5501,7 @@ def execute_project_task_v2(self, execution_round_id: str):
         project = execution_round.project
 
         mcp_config = _collect_project_mcp_configs(project)
+        _inject_multimodal_mcp(mcp_config, execution_round)
         assets = _collect_project_assets(project)
         design_state_data = _collect_design_state_data(project)
         skills = _collect_all_skills()
