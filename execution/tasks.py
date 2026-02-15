@@ -766,7 +766,7 @@ def _build_init_commands(
         escaped_json = claude_server_json.replace("'", "'\\''")
         commands.append({
             'step': f'mcp_{mcp_name}',
-            'command': f"claude mcp add-json '{mcp_name}' '{escaped_json}'",
+            'command': f"claude mcp add-json --scope user '{mcp_name}' '{escaped_json}'",
             'timeout': 30,
             'critical': False,
         })
@@ -1121,7 +1121,7 @@ def _install_mcp_to_ecs_container(workspace, mcp_config: dict) -> bool:
         escaped_json = claude_cfg.replace("'", "'\\''")
         cmd = (
             f"sudo -H -u node HOME=/home/node "
-            f"claude mcp add-json '{name}' '{escaped_json}'"
+            f"claude mcp add-json --scope user '{name}' '{escaped_json}'"
         )
 
         try:
