@@ -1021,14 +1021,14 @@ def _inject_multimodal_mcp(mcp_config: dict, execution_round) -> None:
     )
 
     token = generate_mcp_token(str(execution_round.id))
-    mcp_url = f"{backend_url}/mcp/?token={token}"
+    mcp_url = f"{backend_url}/mcp?token={token}"
 
     mcp_config.setdefault("mcpServers", {})["multimodal"] = {
         "url": mcp_url,
     }
     logger.info(
         f"[_inject_multimodal_mcp] Injected multimodal MCP "
-        f"(url={backend_url}/mcp/?token=...)",
+        f"(url={backend_url}/mcp?token=...)",
     )
 
 
