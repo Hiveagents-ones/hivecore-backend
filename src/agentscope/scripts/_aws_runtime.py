@@ -390,6 +390,21 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
                 )
                 return False
 
+            # Step 2.5: Pre-create directories needed by init phase
+            await self.exec(
+                f"mkdir -p {self.workspace_dir}/assets {self.workspace_dir}/.claude"
+            )
+            await self.exec(
+                f"chown -R node:node {self.workspace_dir}/assets {self.workspace_dir}/.claude"
+            )
+
+            # Step 2.6: Lock down workspace root — prevent agent file leakage
+            # After this, node user can only write to existing subdirectories
+            await self.exec(
+                f"chown root:root {self.workspace_dir} && chmod 755 {self.workspace_dir}"
+            )
+            logger.info("[AWSRuntime] Workspace root locked down (root:root 755)")
+
             # Step 3: Verify directories actually exist
             verify_result = await self.exec(
                 f"test -d {self.delivery_dir} && test -d {self.working_dir} && echo 'dirs_exist'"
@@ -887,17 +902,24 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
         """
         return self.list_directory("")
 
-    async def list_files_async(self, max_files: int = 50) -> list[str]:
-        """Async version: List all files in the workspace recursively.
+    async def list_files_async(
+        self, max_files: int = 50, scan_dir: str | None = None,
+    ) -> list[str]:
+        """Async version: List files in the workspace recursively.
 
-        This method uses ECS exec to run find command to get all files
-        (not directories) in the workspace.
+        By default scans only the delivery directory to avoid including
+        agent working files, assets, and configuration in the file tree.
+        Paths are returned relative to workspace_dir (e.g. ``delivery/foo.html``)
+        so that callers can construct full container paths.
 
         Args:
-            max_files: Maximum number of files to return.
+            max_files (`int`):
+                Maximum number of files to return.
+            scan_dir (`str | None`, optional):
+                Directory to scan. Defaults to ``self.delivery_dir``.
 
         Returns:
-            `list[str]`: List of relative file paths.
+            `list[str]`: List of relative file paths (relative to workspace_dir).
         """
         if not self.task_arn:
             logger.warning("[AWSRuntime] Cannot list files: task not running")
@@ -906,8 +928,9 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
         try:
             import subprocess
 
-            # Use find to list all files recursively (exclude .git)
-            find_command = f"find {self.workspace_dir} -type f ! -path '*/.git/*' 2>/dev/null | head -n {max_files}"
+            # Default: scan delivery directory only (not entire workspace)
+            target_dir = scan_dir or self.delivery_dir
+            find_command = f"find {target_dir} -type f ! -path '*/.git/*' 2>/dev/null | head -n {max_files}"
             escaped_command = find_command.replace("'", "'\\''")
             exec_cmd = [
                 "aws", "ecs", "execute-command",
@@ -940,7 +963,7 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
                 logger.warning(f"[AWSRuntime] find command failed: {stderr[:500]}")
                 return []
 
-            # Filter and convert to relative paths
+            # Filter and convert to paths relative to workspace_dir
             filtered_output = _filter_ecs_exec_output(stdout)
             files = []
             workspace_prefix = f"{self.workspace_dir}/"
@@ -948,12 +971,12 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
                 path = line.strip()
                 if not path or not path.startswith(workspace_prefix):
                     continue
-                # Convert to relative path
+                # Convert to relative path (keeps delivery/ prefix)
                 rel_path = path[len(workspace_prefix):]
                 if rel_path:
                     files.append(rel_path)
 
-            logger.info(f"[AWSRuntime] list_files_async: found {len(files)} files")
+            logger.info(f"[AWSRuntime] list_files_async: found {len(files)} files in {target_dir}")
             return files[:max_files]
 
         except Exception as e:
