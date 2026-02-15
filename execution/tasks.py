@@ -2152,96 +2152,6 @@ def cleanup_stale_ecs_tasks(
 # ============================================================================
 
 
-# Directories that should never appear in deliverables.
-# Files under these prefixes are excluded from artifact sync.
-_EXCLUDED_PREFIXES = (
-    'working/',        # Agent worktree temp directories
-    '.claude/',        # Claude Code IDE configuration
-    'node_modules/',   # npm dependencies
-    '.git/',           # Git internals (should already be excluded by find)
-    'assets/',         # Downloaded reference resources
-)
-
-# Known delivery directories — files at root level that match these
-# are re-mapped into delivery/ (e.g. "carousel/x" → "delivery/carousel/x").
-_KNOWN_DELIVERY_DIRS = (
-    'carousel', 'features-section', 'hero-slider', 'reservation',
-    'reservation-cta', 'css', 'js', 'images', 'src', 'components',
-    'pages', 'public', 'dist', 'build', 'static',
-)
-
-# Known delivery root files — single files at root that are deliverables.
-_KNOWN_DELIVERY_FILES = (
-    'index.html', 'style.css', 'app.js', 'main.js', 'main.css',
-    'package.json', 'README.md', '.gitignore', 'tsconfig.json',
-    'vite.config.ts', 'tailwind.config.js',
-)
-
-
-def _classify_artifact_path(path: str) -> tuple[str | None, str]:
-    """Classify a workspace-relative file path for artifact storage.
-
-    Returns:
-        `tuple[str | None, str]`:
-            (normalized_path, artifact_type).
-            normalized_path is None if the file should be excluded.
-    """
-    # Exclude non-deliverable directories
-    for prefix in _EXCLUDED_PREFIXES:
-        if path.startswith(prefix):
-            return None, ''
-
-    # Exclude bare names that aren't real files (e.g. "asset" without extension)
-    if '/' not in path and '.' not in path:
-        return None, ''
-
-    # reports/ → keep as-is, type=document
-    if path.startswith('reports/'):
-        return path, 'document'
-
-    # delivery/ → keep as-is, infer type from extension
-    if path.startswith('delivery/'):
-        return path, _infer_artifact_type(path)
-
-    # Root-level files that belong in delivery/ → remap
-    top_dir = path.split('/')[0]
-    if top_dir in _KNOWN_DELIVERY_DIRS:
-        return f'delivery/{path}', _infer_artifact_type(path)
-
-    base_name = path.split('/')[-1]
-    if base_name in _KNOWN_DELIVERY_FILES:
-        return f'delivery/{path}', _infer_artifact_type(path)
-
-    # Other root-level files with common code extensions → remap to delivery/
-    ext = path.rsplit('.', 1)[-1].lower() if '.' in path else ''
-    if ext in ('html', 'css', 'js', 'ts', 'tsx', 'jsx', 'json', 'py',
-               'md', 'svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'ico'):
-        return f'delivery/{path}', _infer_artifact_type(path)
-
-    # Unknown root-level files → exclude (likely temp/config)
-    return None, ''
-
-
-def _infer_artifact_type(path: str) -> str:
-    """Infer artifact_type from file extension.
-
-    Returns:
-        `str`: One of the ExecutionArtifact.ARTIFACT_TYPE_CHOICES values.
-    """
-    ext = path.rsplit('.', 1)[-1].lower() if '.' in path else ''
-    if ext in ('css', 'scss', 'less', 'sass'):
-        return 'style'
-    if ext in ('json', 'yaml', 'yml', 'toml', 'env', 'ini', 'cfg'):
-        return 'config'
-    if ext in ('md', 'txt', 'rst', 'doc', 'pdf'):
-        return 'document'
-    if ext in ('png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'ico', 'mp4', 'webm'):
-        return 'asset'
-    if ext in ('test', 'spec') or '.test.' in path or '.spec.' in path or '_test.' in path:
-        return 'test'
-    return 'code'
-
-
 def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', tool_name: str = ''):
     """Incrementally sync filetree after each toolkit execution.
 
@@ -2249,10 +2159,6 @@ def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', 
     This avoids Django ORM "async context" errors when called from Celery tasks.
 
     Uses direct S3 upload from ECS container to avoid ECS exec truncation issues.
-    Files are filtered and normalized before upload:
-    - working/, .claude/, node_modules/ etc. are excluded
-    - Root-level deliverables are remapped to delivery/
-    - artifact_type is inferred from file extension
 
     Args:
         execution_round: ExecutionRound instance
@@ -2272,26 +2178,7 @@ def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', 
 
     try:
         # List files in workspace (with limit to avoid overwhelming)
-        raw_files = async_to_sync(workspace.list_files_async)(max_files=100)
-
-        # Classify and filter files:
-        # - Exclude non-deliverable paths (working/, .claude/, etc.)
-        # - Remap root-level deliverables into delivery/
-        # - Infer artifact_type from extension
-        # file_map: {normalized_path: (original_path, artifact_type)}
-        file_map = {}
-        excluded_count = 0
-        for raw_path in raw_files:
-            normalized, artifact_type = _classify_artifact_path(raw_path)
-            if normalized is None:
-                excluded_count += 1
-                continue
-            file_map[normalized] = (raw_path, artifact_type)
-
-        if excluded_count:
-            logger.info(
-                f"[sync_filetree] Filtered out {excluded_count} non-deliverable files"
-            )
+        files = async_to_sync(workspace.list_files_async)(max_files=100)
 
         # Get existing artifacts for comparison
         existing_paths = set(
@@ -2299,15 +2186,11 @@ def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', 
             .values_list('file_path', flat=True)
         )
 
-        # Find new/modified files (compare against normalized paths)
-        new_entries = {
-            norm_path: info
-            for norm_path, info in file_map.items()
-            if norm_path not in existing_paths
-        }
+        # Find new/modified files
+        new_files = [f for f in files if f not in existing_paths]
 
         # Upload new files directly to S3 from container (avoids ECS exec truncation)
-        if new_entries:
+        if new_files:
             # Build S3 prefix
             s3_bucket = getattr(settings, 'AWS_STORAGE_BUCKET_NAME', 'hivecore-media')
             if tenant_id and project_id:
@@ -2317,33 +2200,25 @@ def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', 
             else:
                 s3_prefix = f"artifacts/{execution_round.id}"
 
-            # Use original paths for S3 upload (container has files at original paths)
-            original_paths = [info[0] for info in list(new_entries.values())[:20]]
-
             # Try direct S3 upload first (more reliable)
             uploaded = {}
             if hasattr(workspace, 'sync_files_to_s3_async'):
                 uploaded = async_to_sync(workspace.sync_files_to_s3_async)(
-                    files=original_paths,
+                    files=new_files[:20],
                     s3_bucket=s3_bucket,
                     s3_prefix=s3_prefix,
                     max_files=20,
                 )
 
-            # Build reverse map: original_path → normalized_path
-            orig_to_norm = {info[0]: norm for norm, info in new_entries.items()}
-
             # For files that were uploaded to S3, create artifact records
-            for orig_path, s3_key in uploaded.items():
-                norm_path = orig_to_norm.get(orig_path, orig_path)
-                _, artifact_type = new_entries.get(norm_path, (orig_path, 'code'))
+            for path, s3_key in uploaded.items():
                 ExecutionArtifact.objects.update_or_create(
                     execution_round=execution_round,
-                    file_path=norm_path,
+                    file_path=path,
                     defaults={
                         'tenant': execution_round.tenant,
-                        'artifact_type': artifact_type,
-                        'file_name': os.path.basename(norm_path),
+                        'artifact_type': 'code',
+                        'file_name': os.path.basename(path),
                         'content': '',  # Content is in S3
                         's3_key': s3_key,
                         'size_bytes': 0,  # Will be updated later
@@ -2352,19 +2227,17 @@ def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', 
                 )
 
             # Fallback: for files not uploaded to S3, use read_files_async
-            failed_originals = [p for p in original_paths if p not in uploaded]
-            if failed_originals:
-                contents = async_to_sync(workspace.read_files_async)(failed_originals, max_files=20)
-                for orig_path, content in contents.items():
-                    norm_path = orig_to_norm.get(orig_path, orig_path)
-                    _, artifact_type = new_entries.get(norm_path, (orig_path, 'code'))
+            failed_files = [f for f in new_files[:20] if f not in uploaded]
+            if failed_files:
+                contents = async_to_sync(workspace.read_files_async)(failed_files, max_files=20)
+                for path, content in contents.items():
                     ExecutionArtifact.objects.update_or_create(
                         execution_round=execution_round,
-                        file_path=norm_path,
+                        file_path=path,
                         defaults={
                             'tenant': execution_round.tenant,
-                            'artifact_type': artifact_type,
-                            'file_name': os.path.basename(norm_path),
+                            'artifact_type': 'code',
+                            'file_name': os.path.basename(path),
                             'content': content[:100000] if content else '',
                             'size_bytes': len(content) if content else 0,
                             'updated_at': timezone.now(),
@@ -2373,7 +2246,7 @@ def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', 
 
             logger.info(
                 f"[sync_filetree] Uploaded {len(uploaded)} to S3, "
-                f"read {len(failed_originals)} via exec for round {execution_round.id}"
+                f"read {len(failed_files)} via exec for round {execution_round.id}"
             )
 
         # Publish SSE event to notify frontend
@@ -2381,15 +2254,14 @@ def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', 
             publish_filetree_updated(
                 execution_round_id=str(execution_round.id),
                 tenant_id=tenant_id,
-                files_count=len(file_map),
-                new_files=list(new_entries.keys())[:20],
+                files_count=len(files),
+                new_files=new_files[:20],  # Limit list size
                 agent_name=agent_name,
                 tool_name=tool_name,
             )
 
         logger.info(
-            f"[sync_filetree] Synced {len(new_entries)} new files "
-            f"(filtered {excluded_count}) for round {execution_round.id}"
+            f"[sync_filetree] Synced {len(new_files)} new files for round {execution_round.id}"
         )
 
     except Exception as e:
