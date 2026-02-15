@@ -722,17 +722,52 @@ def _build_init_commands(
 
     commands = []
 
-    # 1. MCP config → write settings.local.json
-    if mcp_config.get('mcpServers'):
-        config_json = json.dumps(mcp_config, indent=2, ensure_ascii=False)
+    # 1. MCP config → use `claude mcp add-json` for each server
+    #    Claude Code stores MCP config in ~/.claude.json under
+    #    projects[cwd].mcpServers, NOT in settings.local.json.
+    #    Using the CLI ensures the correct file and format.
+    mcp_servers = mcp_config.get('mcpServers', {})
+    for mcp_name, mcp_server_config in mcp_servers.items():
+        transport = mcp_server_config.get('transport', '')
+
+        # Claude Code only supports: stdio, sse, http
+        if transport == 'websocket':
+            logger.warning(
+                f"[_build_init_commands] Skipping MCP '{mcp_name}': "
+                f"websocket transport not supported by Claude Code"
+            )
+            continue
+
+        # Build the JSON config for `claude mcp add-json`
+        if mcp_server_config.get('url') and not mcp_server_config.get('command'):
+            # HTTP or SSE MCP server
+            server_type = transport if transport in ('http', 'sse') else 'http'
+            claude_server_json = json.dumps({
+                'type': server_type,
+                'url': mcp_server_config['url'],
+            })
+        elif mcp_server_config.get('command'):
+            # Stdio MCP server
+            stdio_config = {
+                'command': mcp_server_config['command'],
+                'args': mcp_server_config.get('args', []),
+            }
+            if mcp_server_config.get('env'):
+                stdio_config['env'] = mcp_server_config['env']
+            claude_server_json = json.dumps(stdio_config)
+        else:
+            logger.warning(
+                f"[_build_init_commands] Skipping MCP '{mcp_name}': "
+                f"no url or command configured"
+            )
+            continue
+
+        # Escape single quotes in JSON for shell
+        escaped_json = claude_server_json.replace("'", "'\\''")
         commands.append({
-            'step': 'mcp_config',
-            'write_file': {
-                'path': '/home/node/.claude/settings.local.json',
-                'content': config_json,
-                'encoding': 'utf-8',
-            },
-            'timeout': 10,
+            'step': f'mcp_{mcp_name}',
+            'command': f"claude mcp add-json '{mcp_name}' '{escaped_json}'",
+            'timeout': 30,
             'critical': False,
         })
 
@@ -1024,6 +1059,7 @@ def _inject_multimodal_mcp(mcp_config: dict, execution_round) -> None:
     mcp_url = f"{backend_url}/mcp?token={token}"
 
     mcp_config.setdefault("mcpServers", {})["multimodal"] = {
+        "type": "http",
         "url": mcp_url,
     }
     logger.info(
@@ -1035,68 +1071,82 @@ def _inject_multimodal_mcp(mcp_config: dict, execution_round) -> None:
 def _install_mcp_to_ecs_container(workspace, mcp_config: dict) -> bool:
     """Install MCP configuration to ECS container for Claude Code.
 
-    Creates the Claude Code settings file with MCP server configurations
-    so that Claude Code running in the container can use the MCP tools.
+    Uses ``claude mcp add-json`` CLI to register each MCP server so that
+    Claude Code writes its own ``~/.claude.json`` in the correct format.
 
     Args:
         workspace: AWSRuntimeWorkspace instance (must be attached)
-        mcp_config: MCP config dict in Claude Code format {"mcpServers": {...}}
+        mcp_config: MCP config dict ``{"mcpServers": {...}}``.
 
     Returns:
-        bool: True if installation succeeded
+        bool: True if at least one server was installed successfully.
     """
     import json
 
-    if not mcp_config.get('mcpServers'):
+    mcp_servers = mcp_config.get('mcpServers', {})
+    if not mcp_servers:
         logger.info("[_install_mcp_to_ecs_container] No MCP servers to install")
         return True
 
-    try:
-        # Claude Code reads MCP config from ~/.claude/settings.local.json
-        # We create this file in the container
-        config_json = json.dumps(mcp_config, indent=2)
+    installed = 0
+    for name, server_config in mcp_servers.items():
+        transport = server_config.get('transport', '')
 
-        # Escape single quotes and special characters for shell
-        escaped_json = config_json.replace("'", "'\\''")
+        # Claude Code only supports: stdio, sse, http
+        if transport == 'websocket':
+            logger.warning(
+                f"[_install_mcp_to_ecs_container] Skipping MCP '{name}': "
+                f"websocket transport not supported by Claude Code"
+            )
+            continue
 
-        # Create the .claude directory and write settings
-        commands = [
-            "mkdir -p /home/node/.claude",
-            f"cat > /home/node/.claude/settings.local.json << 'MCPEOF'\n{config_json}\nMCPEOF",
-            "chown -R node:node /home/node/.claude",
-        ]
+        # Build Claude Code native config
+        if server_config.get('url') and not server_config.get('command'):
+            server_type = transport if transport in ('http', 'sse') else 'http'
+            claude_cfg = json.dumps({
+                'type': server_type,
+                'url': server_config['url'],
+            })
+        elif server_config.get('command'):
+            stdio_cfg = {
+                'command': server_config['command'],
+                'args': server_config.get('args', []),
+            }
+            if server_config.get('env'):
+                stdio_cfg['env'] = server_config['env']
+            claude_cfg = json.dumps(stdio_cfg)
+        else:
+            continue
 
-        for cmd in commands:
-            result = workspace.execute_command(cmd, timeout=30)
-            if not result.get('success'):
-                logger.warning(
-                    f"[_install_mcp_to_ecs_container] Command failed: {cmd[:50]}... "
-                    f"error={result.get('error', 'unknown')}"
-                )
-                # Continue anyway - the file might still be created
-
-        # Verify the config was written
-        verify_result = workspace.execute_command(
-            "cat /home/node/.claude/settings.local.json 2>/dev/null | head -5",
-            timeout=10,
+        escaped_json = claude_cfg.replace("'", "'\\''")
+        cmd = (
+            f"sudo -H -u node HOME=/home/node "
+            f"claude mcp add-json '{name}' '{escaped_json}'"
         )
 
-        if verify_result.get('success') and 'mcpServers' in verify_result.get('output', ''):
-            mcp_count = len(mcp_config.get('mcpServers', {}))
-            logger.info(
-                f"[_install_mcp_to_ecs_container] Successfully installed {mcp_count} MCP servers "
-                f"to /home/node/.claude/settings.local.json"
-            )
-            return True
-        else:
-            logger.warning(
-                f"[_install_mcp_to_ecs_container] Config file verification failed: "
-                f"{verify_result.get('output', '')[:100]}"
-            )
-            return False
+        try:
+            result = workspace.execute_command(cmd, timeout=30)
+            if result.get('success'):
+                installed += 1
+                logger.info(
+                    f"[_install_mcp_to_ecs_container] Installed MCP '{name}' via claude mcp add-json"
+                )
+            else:
+                logger.warning(
+                    f"[_install_mcp_to_ecs_container] Failed to install MCP '{name}': "
+                    f"{result.get('error', 'unknown')}"
+                )
+        except Exception as e:
+            logger.warning(f"[_install_mcp_to_ecs_container] Exception installing MCP '{name}': {e}")
 
-    except Exception as e:
-        logger.error(f"[_install_mcp_to_ecs_container] Installation failed: {e}")
+    if installed > 0:
+        logger.info(
+            f"[_install_mcp_to_ecs_container] Successfully installed {installed}/{len(mcp_servers)} "
+            f"MCP servers via claude mcp add-json"
+        )
+        return True
+    else:
+        logger.warning("[_install_mcp_to_ecs_container] No MCP servers were installed")
         return False
 
 
