@@ -110,8 +110,8 @@ class RoleAssignment:
     """Assignment of an agent to a role.
 
     Attributes:
-        role (`TeamRole`):
-            The role being filled.
+        role (`str`):
+            Descriptive role label, e.g. "ui_designer", "backend_dev".
         agent (`AgentProfile`):
             The agent assigned to this role.
         ranking (`CandidateRanking`):
@@ -120,7 +120,7 @@ class RoleAssignment:
             Whether this role is required for the task.
     """
 
-    role: TeamRole
+    role: str
     agent: AgentProfile
     ranking: CandidateRanking
     is_required: bool = True
@@ -190,6 +190,10 @@ class LLMTeamAnalysis:
     collaboration_mode: str = "single"
     reasoning: str = ""
     new_agent_specs: list[AgentSpec] = field(default_factory=list)
+    # Direct agent selection fields (preferred over role-based matching)
+    required_agent_ids: list[str] = field(default_factory=list)
+    optional_agent_ids: list[str] = field(default_factory=list)
+    agent_role_labels: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -233,7 +237,7 @@ class TeamSelection:
         """Get all rankings for this team."""
         return [a.ranking for a in self.assignments]
 
-    def get_agent_for_role(self, role: TeamRole) -> AgentProfile | None:
+    def get_agent_for_role(self, role: str) -> AgentProfile | None:
         """Get the agent assigned to a specific role."""
         for assignment in self.assignments:
             if assignment.role == role:
@@ -264,52 +268,32 @@ Tags needed: {tags}
 Type/Category: {task_type}
 
 ## Your Task
-1. **First**, use the provided tools to search for existing agents and domains that match this requirement
-2. **Then**, decide the team composition based on your findings
-3. If no suitable agent exists for a required role, specify a new agent to be created
+1. **First**, use the provided tools to search for existing agents that match this requirement
+2. **Then**, select agents from the search results by their `agent_id`
+3. Only if NO suitable agent exists, specify a new agent to be created via `new_agent_specs`
 
-## Role Definition Guidelines
-你可以定义**任意角色**来完成用户的需求，不局限于软件开发。以下是一些常见角色示例：
-
-### 技术类角色（示例）
-- product_manager: 需求分析、验收把控
-- architect: 系统设计、技术方案
-- frontend_dev: 前端开发
-- backend_dev: 后端开发
-- fullstack_dev: 全栈开发
-- database_dev: 数据库设计与开发
-- ux_designer: 用户体验设计
-- ui_designer: 视觉设计
-- qa: 测试质量保证
-- devops: 部署运维
-
-### 非技术类角色（示例）
-- event_planner: 活动策划、场地协调
-- travel_consultant: 行程规划、交通住宿
-- content_writer: 文案撰写、内容创作
-- marketing_specialist: 市场推广、品牌运营
-- researcher: 信息调研、数据收集
-- coordinator: 项目协调、资源调度
-- analyst: 数据分析、报告撰写
-
-**重要：你可以根据具体需求创建上述列表之外的任何角色。**
+## IMPORTANT: Select from Available Agents
+- You MUST select agents by their exact `agent_id` from the search results
+- Do NOT invent agent_ids; only use IDs returned by the search tools
+- Assign each selected agent a descriptive `role` label (e.g. "ui_designer", "backend_dev")
 
 ## Decision Guidelines
 1. Simple tasks (CRUD, simple fixes) → Single agent is enough
 2. Medium tasks (feature with multiple components) → Consider 2 agents
 3. Complex tasks (system design, cross-cutting) → May need 3+ agents
-4. Don't over-staff: only add roles that provide real value
-
-## Core Domains
-- backend, frontend, design, qa, devops, architecture, product, specialist
+4. Don't over-staff: only add agents that provide real value
 
 When ready to respond, output JSON in this format:
 ```json
 {{
   "complexity": "low|medium|high",
   "needs_collaboration": true|false,
-  "required_roles": ["role1", "role2"],
-  "optional_roles": ["role3"],
+  "required_agents": [
+    {{"agent_id": "exact-agent-id-from-search", "role": "descriptive_role", "reason": "why this agent"}}
+  ],
+  "optional_agents": [
+    {{"agent_id": "exact-agent-id-from-search", "role": "descriptive_role", "reason": "why this agent"}}
+  ],
   "collaboration_mode": "single|sequential|parallel|iterative",
   "reasoning": "Brief explanation",
   "new_agent_specs": [
@@ -338,68 +322,45 @@ Type/Category: {task_type}
 ## Available Agents
 {agent_list}
 
-## Role Definition Guidelines
-你可以定义**任意角色**来完成用户的需求，不局限于软件开发。以下是一些常见角色示例：
-
-### 技术类角色（示例）
-- product_manager: 需求分析、验收把控
-- architect: 系统设计、技术方案
-- frontend_dev: 前端开发
-- backend_dev: 后端开发
-- fullstack_dev: 全栈开发
-- database_dev: 数据库设计与开发
-- ux_designer: 用户体验设计
-- ui_designer: 视觉设计
-- qa: 测试质量保证
-- devops: 部署运维
-
-### 非技术类角色（示例）
-- event_planner: 活动策划、场地协调
-- travel_consultant: 行程规划、交通住宿
-- content_writer: 文案撰写、内容创作
-- marketing_specialist: 市场推广、品牌运营
-- researcher: 信息调研、数据收集
-- coordinator: 项目协调、资源调度
-- analyst: 数据分析、报告撰写
-
-**重要：你可以根据具体需求创建上述列表之外的任何角色。**
+## IMPORTANT: Select from Available Agents
+- You MUST select agents by their exact `agent_id` from the Available Agents list above
+- Do NOT invent agent_ids; only use IDs shown in the list
+- Assign each selected agent a descriptive `role` label (e.g. "ui_designer", "backend_dev", "content_writer")
+- The role label is free-form — use whatever best describes the agent's responsibility for this task
 
 ## Decision Guidelines
 1. Simple tasks → Single agent is enough
 2. Medium tasks (multiple components) → Consider 2 agents
 3. Complex tasks (cross-cutting concerns) → May need 3+ agents
-4. Don't over-staff: only add roles that provide real value
+4. Don't over-staff: only add agents that provide real value
 5. Product manager is NOT always needed - only for requirements that need clarification or acceptance validation
 
-## New Agent Specs (IMPORTANT)
-If a required role has NO suitable agent in the available list, you MUST provide a spec for a new agent to be created.
+## New Agent Specs (only when NO suitable agent exists)
+If NO suitable agent exists in the Available Agents list, you MUST provide a spec for a new agent to be created.
 
 ### Core Domains (use these when applicable)
-- backend: 后端开发
-- frontend: 前端开发
-- design: UI/UX设计
-- qa: 质量保证/测试
-- devops: 部署运维
-- architecture: 系统架构
-- product: 产品管理
-- specialist: 特定领域专家（当不属于上述任何分类时）
+- backend, frontend, design, qa, devops, architecture, product, specialist
 
 ### Agent Spec Fields
-- role: The role being filled (from Available Roles list)
-- agent_id: A meaningful kebab-case ID based on the task (e.g., "member-crud-backend", "smart-contract-auditor")
-- name: A descriptive Chinese name (e.g., "会员管理后端专家", "智能合约审计专家")
-- description: A brief description of the agent's capabilities and what it does (1-2 sentences, for matching with task requirements)
-- domains: List of domains. Use core domains when applicable. For specialized tasks (e.g., blockchain, AI/ML), you MAY create a new domain
-- tags: Capability tags for matching (e.g., ["python", "solidity", "security", "audit"])
-- parent_domain: If creating a new domain, specify which core domain it belongs under (e.g., "blockchain" -> parent_domain: "backend")
-- system_prompt: A brief role description for the agent
+- role: Descriptive role label
+- agent_id: A meaningful kebab-case ID (e.g., "member-crud-backend", "smart-contract-auditor")
+- name: A descriptive Chinese name (e.g., "会员管理后端专家")
+- description: Brief description of capabilities (1-2 sentences)
+- domains: List of domains
+- tags: Capability tags for matching
+- parent_domain: Parent domain if creating a new domain
+- system_prompt: Role-specific system prompt
 
 ## Output Format (JSON)
 {{
   "complexity": "low|medium|high",
   "needs_collaboration": true|false,
-  "required_roles": ["role1", "role2"],
-  "optional_roles": ["role3"],
+  "required_agents": [
+    {{"agent_id": "exact-agent-id-from-list", "role": "descriptive_role", "reason": "why this agent"}}
+  ],
+  "optional_agents": [
+    {{"agent_id": "exact-agent-id-from-list", "role": "descriptive_role", "reason": "why this agent"}}
+  ],
   "collaboration_mode": "single|sequential|parallel|iterative",
   "reasoning": "Brief explanation of your decision",
   "new_agent_specs": [
@@ -407,20 +368,19 @@ If a required role has NO suitable agent in the available list, you MUST provide
       "role": "backend_dev",
       "agent_id": "smart-contract-auditor",
       "name": "智能合约审计专家",
-      "description": "专注于智能合约安全审计，能够发现Solidity代码中的重入攻击、整数溢出等安全漏洞",
+      "description": "专注于智能合约安全审计",
       "domains": ["blockchain", "backend"],
-      "tags": ["solidity", "ethereum", "security", "audit", "defi"],
+      "tags": ["solidity", "security", "audit"],
       "parent_domain": "backend",
-      "system_prompt": "你是一个专注于智能合约安全审计的专家，擅长发现Solidity代码中的安全漏洞。"
+      "system_prompt": "你是一个专注于智能合约安全审计的专家。"
     }}
   ]
 }}
 
-IMPORTANT: For EACH role in required_roles, check if there's a suitable agent in the Available Agents list:
-- If YES: that role is covered, no spec needed
-- If NO (or if "No agents available"): you MUST create a new_agent_spec for that role
-
-When "No agents available" is shown, you MUST create new_agent_specs for ALL required_roles.
+IMPORTANT:
+- Select agents from the Available Agents list by their exact agent_id
+- Only create new_agent_specs when NO suitable agent exists in the list
+- When "No agents available" is shown, you MUST create new_agent_specs
 
 Analyze and respond with JSON only:"""
 
@@ -860,6 +820,29 @@ class TeamSelector:
                         description=spec_data.get("description", ""),
                     ))
 
+            # Parse direct agent selections (new format)
+            required_agent_ids: list[str] = []
+            optional_agent_ids: list[str] = []
+            agent_role_labels: dict[str, str] = {}
+
+            for entry in data.get("required_agents", []):
+                if isinstance(entry, dict):
+                    aid = entry.get("agent_id", "")
+                    if aid:
+                        required_agent_ids.append(aid)
+                        agent_role_labels[aid] = entry.get("role", "assigned")
+                elif isinstance(entry, str):
+                    required_agent_ids.append(entry)
+
+            for entry in data.get("optional_agents", []):
+                if isinstance(entry, dict):
+                    aid = entry.get("agent_id", "")
+                    if aid:
+                        optional_agent_ids.append(aid)
+                        agent_role_labels[aid] = entry.get("role", "assigned")
+                elif isinstance(entry, str):
+                    optional_agent_ids.append(entry)
+
             return LLMTeamAnalysis(
                 complexity=data.get("complexity", "medium"),
                 needs_collaboration=data.get("needs_collaboration", False),
@@ -868,6 +851,9 @@ class TeamSelector:
                 collaboration_mode=data.get("collaboration_mode", "single"),
                 reasoning=data.get("reasoning", ""),
                 new_agent_specs=new_agent_specs,
+                required_agent_ids=required_agent_ids,
+                optional_agent_ids=optional_agent_ids,
+                agent_role_labels=agent_role_labels,
             )
 
         except Exception as e:
@@ -1046,46 +1032,122 @@ class TeamSelector:
         assignments: list[RoleAssignment] = []
         assigned_agents: set[str] = set()
 
-        # Assign required roles
-        for role_str in analysis.required_roles:
-            role = self._role_from_string(role_str)
-            if role is None:
-                logger.warning("Unknown role: %s", role_str)
-                continue
-
-            agent, ranking = self._select_agent_for_role(
-                role, candidates, requirement, assigned_agents
-            )
-            if agent and ranking:
+        # New path: LLM directly selected agent_ids
+        if analysis.required_agent_ids:
+            for agent_id in analysis.required_agent_ids:
+                agent = next(
+                    (c for c in candidates if c.agent_id == agent_id), None
+                )
+                if agent is None or agent.agent_id in assigned_agents:
+                    continue
+                fit = self._fit_scorer.score(requirement, agent.capabilities)
+                s_base = agent.s_base
+                if s_base is None:
+                    s_base = agent.compute_s_base(
+                        self.config.severity_weights
+                    )
+                combined = s_base + (
+                    fit.score * self.config.requirement_weight
+                )
+                ranking = CandidateRanking(
+                    profile=agent,
+                    s_base=s_base,
+                    requirement_fit=fit,
+                    combined_score=combined,
+                    cold_start_slot_reserved=agent.is_cold_start,
+                    risk_notes=fit.rationales,
+                )
+                role_label = analysis.agent_role_labels.get(
+                    agent_id, "assigned"
+                )
                 assignments.append(
                     RoleAssignment(
-                        role=role,
+                        role=role_label,
                         agent=agent,
                         ranking=ranking,
                         is_required=True,
                     )
                 )
                 assigned_agents.add(agent.agent_id)
+        else:
+            # Fallback: LLM output role names (old format)
+            for role_str in analysis.required_roles:
+                role = self._role_from_string(role_str)
+                if role is None:
+                    logger.warning("Unknown role: %s", role_str)
+                    continue
 
-        # Assign optional roles
-        for role_str in analysis.optional_roles:
-            role = self._role_from_string(role_str)
-            if role is None:
-                continue
+                agent, ranking = self._select_agent_for_role(
+                    role, candidates, requirement, assigned_agents
+                )
+                if agent and ranking:
+                    assignments.append(
+                        RoleAssignment(
+                            role=role.value,
+                            agent=agent,
+                            ranking=ranking,
+                            is_required=True,
+                        )
+                    )
+                    assigned_agents.add(agent.agent_id)
 
-            agent, ranking = self._select_agent_for_role(
-                role, candidates, requirement, assigned_agents
-            )
-            if agent and ranking:
+        # Optional agents
+        if analysis.optional_agent_ids:
+            for agent_id in analysis.optional_agent_ids:
+                agent = next(
+                    (c for c in candidates if c.agent_id == agent_id), None
+                )
+                if agent is None or agent.agent_id in assigned_agents:
+                    continue
+                fit = self._fit_scorer.score(requirement, agent.capabilities)
+                s_base = agent.s_base
+                if s_base is None:
+                    s_base = agent.compute_s_base(
+                        self.config.severity_weights
+                    )
+                combined = s_base + (
+                    fit.score * self.config.requirement_weight
+                )
+                ranking = CandidateRanking(
+                    profile=agent,
+                    s_base=s_base,
+                    requirement_fit=fit,
+                    combined_score=combined,
+                    cold_start_slot_reserved=agent.is_cold_start,
+                    risk_notes=fit.rationales,
+                )
+                role_label = analysis.agent_role_labels.get(
+                    agent_id, "assigned"
+                )
                 assignments.append(
                     RoleAssignment(
-                        role=role,
+                        role=role_label,
                         agent=agent,
                         ranking=ranking,
                         is_required=False,
                     )
                 )
                 assigned_agents.add(agent.agent_id)
+        else:
+            # Fallback: LLM output role names (old format)
+            for role_str in analysis.optional_roles:
+                role = self._role_from_string(role_str)
+                if role is None:
+                    continue
+
+                agent, ranking = self._select_agent_for_role(
+                    role, candidates, requirement, assigned_agents
+                )
+                if agent and ranking:
+                    assignments.append(
+                        RoleAssignment(
+                            role=role.value,
+                            agent=agent,
+                            ranking=ranking,
+                            is_required=False,
+                        )
+                    )
+                    assigned_agents.add(agent.agent_id)
 
         # Determine collaboration mode
         mode_str = analysis.collaboration_mode.lower()
@@ -1114,7 +1176,7 @@ class TeamSelector:
             requirement_id,
             len(assignments),
             collaboration_mode.value,
-            [f"{a.role.value}:{a.agent.agent_id}" for a in assignments],
+            [f"{a.role}:{a.agent.agent_id}" for a in assignments],
         )
 
         return selection
@@ -1180,28 +1242,28 @@ class TeamSelector:
             collaboration_mode=CollaborationMode.SINGLE,
         )
 
-    def _infer_agent_role(self, agent: AgentProfile) -> TeamRole:
-        """Infer the most appropriate role for an agent based on capabilities.
+    def _infer_agent_role(self, agent: AgentProfile) -> str:
+        """Infer the most appropriate role label for an agent based on capabilities.
 
         Args:
             agent: The agent to analyze.
 
         Returns:
-            The most appropriate TeamRole.
+            A descriptive role string (e.g. "fullstack_dev", "backend_dev").
         """
         agent_tags = {s.lower() for s in agent.capabilities.tags}
 
         # Check each role's capabilities
-        best_role = TeamRole.FULLSTACK_DEV
+        best_role_value = "fullstack_dev"
         best_overlap = 0
 
         for role, role_skills in ROLE_CAPABILITIES.items():
             overlap = len(agent_tags & {s.lower() for s in role_skills})
             if overlap > best_overlap:
                 best_overlap = overlap
-                best_role = role
+                best_role_value = role.value
 
-        return best_role
+        return best_role_value
 
 
 def suggest_agents_for_requirements(

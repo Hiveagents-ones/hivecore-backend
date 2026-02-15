@@ -412,7 +412,7 @@ class AssistantOrchestrator:
                             analysis.complexity,
                             len(team_selection.assignments),
                             ", ".join(
-                                f"{a.role.value}:{a.agent.agent_id}"
+                                f"{a.role}:{a.agent.agent_id}"
                                 for a in team_selection.assignments
                             ),
                             analysis.reasoning[:100] if analysis.reasoning else "",
