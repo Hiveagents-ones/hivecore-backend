@@ -389,6 +389,47 @@ class TaskGraphAdapter:
         return "\n".join(lines)
 
     @staticmethod
+    def register_team_members_as_candidates(
+        project: Project,
+        orchestrator: "AssistantOrchestrator",
+    ) -> int:
+        """将项目团队成员注册为 orchestrator 的候选 Agent。
+
+        Args:
+            project (`Project`):
+                Django Project 实例
+            orchestrator (`AssistantOrchestrator`):
+                AssistantOrchestrator 实例
+
+        Returns:
+            `int`:
+                注册成功的 Agent 数量
+
+        来源: backend/execution/adapters/selection.py:481 (build_agent_profile_from_backend)
+        来源: backend/src/agentscope/ones/intent.py:126 (register_candidates)
+        """
+        from execution.adapters.selection import AgentSelectionAdapter
+
+        team_members = list(project.team_members.select_related("agent").all())
+        registered = 0
+        for tm in team_members:
+            try:
+                profile = AgentSelectionAdapter.build_agent_profile_from_backend(
+                    tm.agent,
+                )
+                orchestrator.register_candidates([profile])
+                registered += 1
+            except Exception as e:
+                logger.warning(
+                    f"[TaskGraphAdapter] Failed to register {tm.agent.id}: {e}"
+                )
+        logger.info(
+            f"[TaskGraphAdapter] Registered {registered}/{len(team_members)} "
+            f"team members as candidates"
+        )
+        return registered
+
+    @staticmethod
     def assign_requirements_to_team_members(
         project: Project,
         intent: "IntentRequest",

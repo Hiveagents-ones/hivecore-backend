@@ -1973,17 +1973,56 @@ def build_task_graph_from_requirement(
 
     acceptance = AcceptanceCriteriaAdapter.build_from_project(project)
 
-    # ⭐ 直接分配需求到 TeamMember（跳过 AA 评分选择）
-    # 用户在招聘 Agent 时已经完成了选择，无需再次评分
-    plan = TaskGraphAdapter.assign_requirements_to_team_members(
-        project=project,
-        intent=intent,
-        acceptance=acceptance,
-    )
-    logger.info(
-        f"[build_task_graph_from_requirement] Direct assignment plan: "
-        f"rankings={len(plan.rankings)}, team_selections={len(plan.team_selections)}"
-    )
+    # ⭐ 通过 AA 智能匹配分配需求到最合适的 Agent
+    # 项目团队成员注册到 orchestrator 候选池，AA 负责：
+    # 1. 为每个需求选择最匹配的 Agent（基于 RequirementFitScorer 评分）
+    # 2. 决定是否需要多 Agent 协作（LLM 分析复杂度）
+    # 3. 确定协作模式（SINGLE/PARALLEL/SEQUENTIAL/ITERATIVE）
+    try:
+        TaskGraphAdapter.register_team_members_as_candidates(
+            project=project,
+            orchestrator=orchestrator,
+        )
+        logger.info(
+            f"[build_task_graph_from_requirement] Registered team members as candidates, "
+            f"total candidates: {len(orchestrator._candidates)}"
+        )
+
+        plan = orchestrator.plan_strategy(
+            intent=intent,
+            acceptance=acceptance,
+        )
+        logger.info(
+            f"[build_task_graph_from_requirement] AA plan: "
+            f"rankings={len(plan.rankings)}, team_selections={len(plan.team_selections)}"
+        )
+    except Exception as e:
+        logger.warning(
+            f"[build_task_graph_from_requirement] AA plan_strategy failed: {e}, "
+            f"falling back to direct assignment"
+        )
+        try:
+            from observability.pubsub import publish_event
+            publish_event(
+                tenant_id=str(project.tenant_id),
+                event_type="aa_fallback",
+                data={
+                    "message": (
+                        f"AA plan_strategy failed, falling back to direct assignment: {e}"
+                    ),
+                    "level": "warning",
+                    "source": "build_task_graph_from_requirement",
+                    "project_name": project.name,
+                },
+                project_id=str(project.id),
+            )
+        except Exception:
+            pass
+        plan = TaskGraphAdapter.assign_requirements_to_team_members(
+            project=project,
+            intent=intent,
+            acceptance=acceptance,
+        )
 
     # 构建 TaskGraph
     graph = task_graph_builder.build(
