@@ -2222,6 +2222,7 @@ def create_agent_for_task(
     gathered_information: dict | None = None,
     agent_context: dict | None = None,
     design_context: dict | None = None,
+    has_multimodal_mcp: bool = False,
 ) -> Any:
     """为 Celery 任务创建 Agent 实例.
 
@@ -2241,6 +2242,7 @@ def create_agent_for_task(
         gathered_information: 信息收集阶段通过 MCP 获取的信息（可选）
         agent_context: Agent 的专业背景知识和角色定义（可选）
         design_context: 设计原型上下文信息（可选）
+        has_multimodal_mcp: 是否注入了多模态 MCP 工具（可选）
 
     Returns:
         Agent 实例 (ModularAgent 或 ReActAgent)
@@ -2429,6 +2431,28 @@ cat /workspace/assets/research_data.md
 {items}
 """
 
+    # 4.3.2 构建多模态工具提示部分
+    multimodal_section = ""
+    if has_multimodal_mcp:
+        multimodal_section = """
+## 多模态 MCP 工具（可在 claude_code_edit 中使用）
+
+ECS 容器中已配置 multimodal MCP Server，Claude Code 可直接调用以下工具：
+
+| 工具 | 用途 | 示例 prompt |
+|------|------|-------------|
+| `text_to_image` | 根据文字描述生成图片 | "使用 text_to_image 工具生成一张科技感的 hero banner" |
+| `generate_video` | 根据文字描述生成视频 | "使用 generate_video 工具生成产品介绍视频" |
+| `text_to_audio` | 文字转语音 | "使用 text_to_audio 工具生成中文语音旁白" |
+
+### 图片生成规则【强制】
+- **需要图片时，必须在 claude_code_edit 的 prompt 中要求调用 `text_to_image` 工具生成**
+- ❌ 禁止使用 Unsplash、Pexels 等外部图片链接（离线不可用、不可控）
+- ❌ 禁止使用 placeholder.com 等占位图服务
+- ✅ 正确做法：在 prompt 中写 "使用 MCP text_to_image 工具为 hero section 生成一张 16:9 的科技主题图片，然后将生成的图片 URL 写入 HTML 的 img src"
+- 生成后的图片 URL 可直接用于 HTML img src 属性
+"""
+
     # 4.4 组装完整的 system prompt
     # P1 修复: 将 gathered_info 放在任务之前，确保 agent 先看到数据再看任务
     # Skills 匹配由 Claude Code 原生发现机制处理（.claude/skills/ frontmatter 扫描），
@@ -2440,6 +2464,7 @@ cat /workspace/assets/research_data.md
 {design_context_section}
 {fix_context_section}
 {constraints_section}
+{multimodal_section}
 ## 任务（立即执行）
 {requirement_text}
 

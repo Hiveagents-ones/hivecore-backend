@@ -2913,6 +2913,7 @@ def agent_reasoning_task(
             gathered_information=gathered_information,
             agent_context=agent_context,
             design_context=design_context,
+            has_multimodal_mcp=True,
         )
 
         # Create SteppedReActExecutor
