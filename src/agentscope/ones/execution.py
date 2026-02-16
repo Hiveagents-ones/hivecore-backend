@@ -324,6 +324,7 @@ class ExecutionContext:
     shared_artifacts: dict[str, str] = field(default_factory=dict)
     project_memory: ProjectMemory | None = None
     round_feedback: "RoundFeedback | None" = None
+    task_graph: "TaskGraph | None" = None
 
     def add_output(self, output: AgentOutput) -> None:
         """Add an agent output to the context."""
@@ -337,15 +338,86 @@ class ExecutionContext:
         """
         self.round_feedback = feedback
 
+    def _build_project_overview(self, current_node_id: str) -> str:
+        """Build a project overview section showing all tasks and dependencies.
+
+        This gives each agent a clear picture of the full project, including
+        what other agents are working on, dependency relationships, and
+        where the current task fits in.
+
+        Args:
+            current_node_id (`str`):
+                The current task's node ID.
+
+        Returns:
+            `str`: Formatted project overview, or empty string if not applicable.
+        """
+        if self.task_graph is None:
+            return ""
+
+        nodes = self.task_graph.nodes()
+        if len(nodes) <= 1:
+            return ""
+
+        lines = ["## 项目总览\n"]
+        lines.append("本项目由多个 Agent 协作完成，以下是所有任务的概况：\n")
+
+        # Task list
+        lines.append("### 任务列表")
+        for node in nodes:
+            marker = ">>> " if node.node_id == current_node_id else "    "
+            agent_name = node.metadata.get("agent_name", node.assigned_agent_id or "未分配")
+            status_label = node.status.value if hasattr(node.status, "value") else str(node.status)
+            lines.append(
+                f"{marker}{node.node_id} | {agent_name} | 状态: {status_label}"
+            )
+            if node.requirement and node.requirement.notes:
+                lines.append(f"      描述: {node.requirement.notes[:120]}")
+
+        # Dependency relationships
+        has_deps = any(node.dependencies for node in nodes)
+        if has_deps:
+            lines.append("\n### 依赖关系")
+            for node in nodes:
+                if node.dependencies:
+                    dep_list = ", ".join(sorted(node.dependencies))
+                    lines.append(f"- {node.node_id} 依赖于: {dep_list}")
+
+        # Upstream/downstream for current task
+        current_node = self.task_graph.get(current_node_id) if current_node_id else None
+        if current_node:
+            if current_node.dependencies:
+                lines.append(f"\n### 当前任务的上游依赖")
+                lines.append("以下任务已完成，请参考其输出保持一致性：")
+                for dep_id in sorted(current_node.dependencies):
+                    dep_node = self.task_graph.get(dep_id)
+                    dep_agent = dep_node.metadata.get("agent_name", dep_node.assigned_agent_id or "未知")
+                    lines.append(f"- {dep_id} ({dep_agent})")
+
+            # Find downstream consumers
+            downstream = [
+                n for n in nodes
+                if current_node_id in n.dependencies
+            ]
+            if downstream:
+                lines.append(f"\n### 下游消费者")
+                lines.append("以下任务将依赖你的输出，请确保接口/数据格式清晰：")
+                for ds_node in downstream:
+                    ds_agent = ds_node.metadata.get("agent_name", ds_node.assigned_agent_id or "未知")
+                    lines.append(f"- {ds_node.node_id} ({ds_agent})")
+
+        return "\n".join(lines)
+
     def build_prompt(self, current_node_id: str, requirement_desc: str) -> str:
         """Build a prompt with accumulated context for the next agent.
 
         This method constructs a comprehensive prompt that includes:
         1. User requirement
-        2. Project memory (technology decisions and constraints)
-        3. Previous round feedback (if available)
-        4. Previous agent outputs
-        5. Current task description
+        2. Project overview (tasks, dependencies, current position)
+        3. Project memory (technology decisions and constraints)
+        4. Previous round feedback (if available)
+        5. Previous agent outputs
+        6. Current task description
 
         The project memory section is critical for maintaining consistency
         across multiple rounds of code generation.
@@ -353,6 +425,11 @@ class ExecutionContext:
         lines = [
             f"## 用户需求\n{self.intent_utterance}",
         ]
+
+        # Add project overview (task list, dependencies, upstream/downstream)
+        project_overview = self._build_project_overview(current_node_id)
+        if project_overview:
+            lines.append(f"\n{project_overview}")
 
         # Add project memory context (critical for consistency)
         if self.project_memory:
@@ -385,7 +462,13 @@ class ExecutionContext:
         lines.append(
             "\n## 指令\n"
             "请基于以上上下文完成当前任务，输出结构化结果。\n\n"
-            "### 验证要求（重要）\n"
+            "### 协作规范（重要）\n"
+            "你是团队中的一员，必须遵守以下协作规范：\n"
+            "1. **参考前序任务输出**：保持与已完成任务的技术选型、接口定义一致\n"
+            "2. **输出接口清晰**：你的输出（API/数据格式/文件结构）需清晰明确，供下游任务使用\n"
+            "3. **技术选型一致**：与项目整体的技术栈、编码规范保持一致\n"
+            "4. **不要重复实现**：如果前序任务已完成某功能，直接引用而非重新实现\n\n"
+            "### 验证要求\n"
             "完成代码编写后，你**必须**主动验证代码的正确性：\n"
             "1. 运行适当的命令验证代码可以被正确加载/编译（如导入测试、构建命令等）\n"
             "2. 如果项目有测试框架，运行相关测试\n"
@@ -1516,13 +1599,47 @@ class ExecutionLoop:
             f"[MsgHub] 开始执行: {len(agent_instances)} 个 Agent 实例, {len(list(graph.nodes()))} 个任务节点",
         )
 
-        # Create announcement message with initial context
+        # Create detailed announcement message with collaboration context
+        announcement_parts = [
+            f"## 协作任务启动\n",
+            f"用户需求: {context.intent_utterance}\n",
+            f"参与代理: {len(agent_instances)} 个",
+            f"任务数量: {len(list(graph.nodes()))} 个\n",
+        ]
+
+        # Add task assignments
+        nodes = list(graph.nodes())
+        if nodes:
+            announcement_parts.append("### 任务分配")
+            for node in nodes:
+                agent_name = node.metadata.get("agent_name", node.assigned_agent_id or "未分配")
+                desc = ""
+                if node.requirement and node.requirement.notes:
+                    desc = f" - {node.requirement.notes[:80]}"
+                announcement_parts.append(f"- {node.node_id}: {agent_name}{desc}")
+
+        # Add dependency info
+        has_deps = any(node.dependencies for node in nodes)
+        if has_deps:
+            announcement_parts.append("\n### 依赖关系")
+            for node in nodes:
+                if node.dependencies:
+                    dep_list = ", ".join(sorted(node.dependencies))
+                    announcement_parts.append(f"- {node.node_id} 依赖: {dep_list}")
+
+        # Add collaboration rules
+        announcement_parts.append(
+            "\n### 协作规范\n"
+            "1. 所有 Agent 为同一项目工作，产出必须相互兼容\n"
+            "2. 技术选型（语言、框架、数据格式）须保持一致\n"
+            "3. 定义的接口/API/数据结构须供下游任务直接使用\n"
+            "4. 参考已完成任务的输出，避免重复实现"
+        )
+
         announcement = Msg(
             name="ExecutionLoop",
             role="system",
-            content=f"## 协作任务启动\n\n用户需求: {context.intent_utterance}\n\n"
-            f"参与代理: {len(agent_instances)} 个\n"
-            f"任务数量: {len(list(graph.nodes()))} 个",
+            content="\n".join(announcement_parts),
         )
 
         # Execute within MsgHub context for automatic broadcasting
@@ -2528,7 +2645,7 @@ class ExecutionLoop:
         graph = self.task_graph_builder.build(
             requirements=plan.requirement_map,
             rankings=plan.rankings,
-            edges=None,
+            edges=plan.edges,
             team_selections=plan.team_selections,
         )
 
@@ -2559,6 +2676,7 @@ class ExecutionLoop:
                 project_memory=project_memory,
                 round_feedback=previous_feedback,
             )
+            context.task_graph = graph
 
             # Execute tasks with context passing and project memory
             if self.enable_parallel_execution:
@@ -2710,7 +2828,7 @@ class ExecutionLoop:
             graph = self.task_graph_builder.build(
                 requirements=plan.requirement_map,
                 rankings=plan.rankings,
-                edges=None,
+                edges=plan.edges,
                 team_selections=plan.team_selections,
             )
             observed_cost *= 0.8
@@ -2794,7 +2912,7 @@ class ExecutionLoop:
         graph = self.task_graph_builder.build(
             requirements=plan.requirement_map,
             rankings=plan.rankings,
-            edges=None,
+            edges=plan.edges,
             team_selections=plan.team_selections,
         )
 
@@ -2831,6 +2949,7 @@ class ExecutionLoop:
                 project_memory=project_memory,
                 round_feedback=previous_feedback,
             )
+            context.task_graph = graph
 
             # Use MsgHub for agent interaction if enabled
             if self.enable_agent_msghub:
@@ -2997,7 +3116,7 @@ class ExecutionLoop:
             graph = self.task_graph_builder.build(
                 requirements=plan.requirement_map,
                 rankings=plan.rankings,
-                edges=None,
+                edges=plan.edges,
                 team_selections=plan.team_selections,
             )
             observed_cost *= 0.8

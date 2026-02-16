@@ -2024,11 +2024,13 @@ def build_task_graph_from_requirement(
             acceptance=acceptance,
         )
 
-    # 构建 TaskGraph
+    # 构建 TaskGraph（优先使用数据库中的依赖关系，否则使用 plan 中 LLM 分析的依赖）
+    db_edges = TaskGraphAdapter.build_dependency_edges(project)
+    edges = db_edges or plan.edges
     graph = task_graph_builder.build(
         requirements=plan.requirement_map,
         rankings=plan.rankings,
-        edges=None,
+        edges=edges,
         team_selections=plan.team_selections,
     )
 

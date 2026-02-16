@@ -71,6 +71,7 @@ class StrategyPlan:
     decision: dict[str, SelectionDecision]
     acceptance: AcceptanceCriteria
     team_selections: dict[str, TeamSelection] = field(default_factory=dict)
+    edges: list[tuple[str, str]] = field(default_factory=list)
     sandbox_decision: "SandboxDecision | None" = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -418,14 +419,250 @@ class AssistantOrchestrator:
                             analysis.reasoning[:100] if analysis.reasoning else "",
                         )
 
+        # Analyze dependencies between requirements
+        edges = self._analyze_dependencies(intent.requirements, intent.utterance)
+
         return StrategyPlan(
             requirement_map=intent.requirements,
             rankings=rankings,
             decision=decisions,
             acceptance=acceptance,
             team_selections=team_selections,
+            edges=edges,
             sandbox_decision=intent.sandbox_decision,
         )
+
+    def _analyze_dependencies(
+        self,
+        requirements: dict[str, Requirement],
+        utterance: str,
+    ) -> list[tuple[str, str]]:
+        """Analyze dependencies between requirements using LLM.
+
+        Uses the team selector's LLM to determine execution order
+        based on semantic relationships between requirements.
+
+        Args:
+            requirements (`dict[str, Requirement]`):
+                Map of requirement IDs to Requirement objects.
+            utterance (`str`):
+                Original user utterance for context.
+
+        Returns:
+            `list[tuple[str, str]]`:
+                Dependency edges as (from_id, to_id) tuples,
+                meaning from_id must complete before to_id.
+        """
+        if len(requirements) < 2:
+            return []
+
+        try:
+            model = self.team_selector._get_model()
+            if model is None:
+                logger.info(
+                    "[Orchestrator] No LLM available, falling back to heuristic dependencies"
+                )
+                return self._heuristic_dependencies(requirements)
+
+            # Build requirement descriptions for LLM
+            req_descriptions = []
+            for req_id, req in requirements.items():
+                desc_parts = [f"ID: {req_id}"]
+                if req.notes:
+                    desc_parts.append(f"描述: {req.notes}")
+                if req.tags:
+                    desc_parts.append(f"标签: {', '.join(req.tags)}")
+                if req.domains:
+                    desc_parts.append(f"领域: {', '.join(req.domains)}")
+                req_descriptions.append(" | ".join(desc_parts))
+
+            req_list = "\n".join(req_descriptions)
+            req_ids = list(requirements.keys())
+
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "你是一个需求依赖分析专家。分析需求之间的执行依赖关系。\n"
+                        "规则：\n"
+                        "1. 设计/架构类需求应先于实现类需求\n"
+                        "2. 后端/API 类需求应先于前端/UI 类需求\n"
+                        "3. 核心逻辑应先于集成/测试\n"
+                        "4. 只添加必要的依赖，避免过度约束\n"
+                        "5. 不能产生循环依赖\n"
+                        "返回 JSON 格式：{\"edges\": [{\"from\": \"req-id-1\", \"to\": \"req-id-2\", \"reason\": \"...\"}]}\n"
+                        "其中 from 必须在 to 之前执行。如果没有依赖关系，返回空数组。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"用户需求: {utterance}\n\n"
+                        f"需求列表:\n{req_list}\n\n"
+                        f"有效ID列表: {req_ids}\n\n"
+                        "请分析这些需求之间的执行依赖关系。"
+                    ),
+                },
+            ]
+
+            # 来源: _team_selector.py:510-559
+            response = self.team_selector._call_model(messages)
+
+            # Parse response
+            import json as _json
+            content = response.text if hasattr(response, "text") else str(response)
+
+            # Extract JSON from response (handle markdown code blocks)
+            json_match = None
+            if "```" in content:
+                import re
+                json_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content, re.DOTALL)
+            if json_match:
+                content = json_match.group(1)
+            else:
+                # Try to find raw JSON
+                start = content.find("{")
+                end = content.rfind("}") + 1
+                if start >= 0 and end > start:
+                    content = content[start:end]
+
+            parsed = _json.loads(content)
+            raw_edges = parsed.get("edges", [])
+
+            # Validate edges
+            valid_ids = set(requirements.keys())
+            edges: list[tuple[str, str]] = []
+            for edge in raw_edges:
+                from_id = edge.get("from", "")
+                to_id = edge.get("to", "")
+                if from_id in valid_ids and to_id in valid_ids and from_id != to_id:
+                    edges.append((from_id, to_id))
+
+            # Check for cycles using a temporary TaskGraph
+            if edges:
+                from .task_graph import TaskGraph, TaskNode
+                temp_graph = TaskGraph()
+                for req_id, req in requirements.items():
+                    temp_graph.add_node(TaskNode(node_id=req_id, requirement=req))
+                for from_id, to_id in edges:
+                    temp_graph.add_dependency(to_id, from_id)
+                try:
+                    temp_graph.topological_order()
+                except ValueError:
+                    logger.warning(
+                        "[Orchestrator] LLM dependency graph has cycles, "
+                        "falling back to heuristic"
+                    )
+                    return self._heuristic_dependencies(requirements)
+
+            logger.info(
+                "[Orchestrator] LLM dependency analysis: %d edges", len(edges)
+            )
+            return edges
+
+        except Exception as e:
+            logger.warning(
+                "[Orchestrator] LLM dependency analysis failed: %s, "
+                "falling back to heuristic",
+                e,
+            )
+            return self._heuristic_dependencies(requirements)
+
+    def _heuristic_dependencies(
+        self,
+        requirements: dict[str, Requirement],
+    ) -> list[tuple[str, str]]:
+        """Determine dependencies using keyword-based heuristics.
+
+        Fallback method when LLM is unavailable. Classifies requirements
+        by category and creates ordering edges.
+
+        Args:
+            requirements (`dict[str, Requirement]`):
+                Map of requirement IDs to Requirement objects.
+
+        Returns:
+            `list[tuple[str, str]]`:
+                Dependency edges as (from_id, to_id) tuples.
+        """
+        if len(requirements) < 2:
+            return []
+
+        # Keyword sets for classification
+        design_keywords = {
+            "设计", "架构", "design", "architecture", "planning",
+            "规划", "方案", "strategy", "blueprint", "ux", "ui设计",
+        }
+        backend_keywords = {
+            "后端", "api", "backend", "server", "database", "数据库",
+            "接口", "服务端", "service", "endpoint",
+        }
+        frontend_keywords = {
+            "前端", "frontend", "ui", "界面", "页面", "组件",
+            "component", "view", "page", "webapp", "交互",
+        }
+        core_keywords = {
+            "核心", "core", "基础", "foundation", "base", "common",
+            "公共", "底层", "infrastructure", "lib", "工具",
+        }
+        integration_keywords = {
+            "集成", "integration", "测试", "test", "qa", "部署",
+            "deploy", "ci", "cd", "联调",
+        }
+
+        def _classify(req: Requirement) -> str:
+            """Classify a requirement into a priority tier."""
+            text_parts = []
+            if req.notes:
+                text_parts.append(req.notes.lower())
+            if req.tags:
+                text_parts.extend(t.lower() for t in req.tags)
+            if req.domains:
+                text_parts.extend(d.lower() for d in req.domains)
+            text = " ".join(text_parts)
+
+            if any(kw in text for kw in design_keywords):
+                return "design"
+            if any(kw in text for kw in core_keywords):
+                return "core"
+            if any(kw in text for kw in backend_keywords):
+                return "backend"
+            if any(kw in text for kw in frontend_keywords):
+                return "frontend"
+            if any(kw in text for kw in integration_keywords):
+                return "integration"
+            return "other"
+
+        # Classify all requirements
+        classified: dict[str, list[str]] = {
+            "design": [],
+            "core": [],
+            "backend": [],
+            "frontend": [],
+            "integration": [],
+            "other": [],
+        }
+        for req_id, req in requirements.items():
+            category = _classify(req)
+            classified[category].append(req_id)
+
+        # Priority order: design -> core -> backend -> frontend -> integration
+        priority_order = ["design", "core", "backend", "frontend", "integration"]
+
+        edges: list[tuple[str, str]] = []
+        for i in range(len(priority_order) - 1):
+            higher_tier = classified[priority_order[i]]
+            for j in range(i + 1, len(priority_order)):
+                lower_tier = classified[priority_order[j]]
+                for from_id in higher_tier:
+                    for to_id in lower_tier:
+                        edges.append((from_id, to_id))
+
+        logger.info(
+            "[Orchestrator] Heuristic dependency analysis: %d edges",
+            len(edges),
+        )
+        return edges
 
     def route_user(self, profile: UserProfile) -> None:
         """Route user to an AA instance."""
