@@ -20,12 +20,7 @@ from ..aa import (
 )
 from ..agent import spawn_metaso_agent
 from ._system import SystemRegistry, UserProfile
-import logging
-
 from .._logging import logger
-
-# Standard Python logger for visibility in Celery/Django logging
-_std_logger = logging.getLogger("agentscope.ones.intent")
 
 if TYPE_CHECKING:
     from .sandbox_orchestrator import SandboxDecision
@@ -564,19 +559,10 @@ class AssistantOrchestrator:
             logger.info(
                 "[Orchestrator] LLM dependency analysis: %d edges", len(edges)
             )
-            _std_logger.info(
-                "[Orchestrator] LLM dependency analysis: %d edges: %s",
-                len(edges), edges,
-            )
             return edges
 
         except Exception as e:
             logger.warning(
-                "[Orchestrator] LLM dependency analysis failed: %s, "
-                "falling back to heuristic",
-                e,
-            )
-            _std_logger.warning(
                 "[Orchestrator] LLM dependency analysis failed: %s, "
                 "falling back to heuristic",
                 e,
@@ -670,9 +656,6 @@ class AssistantOrchestrator:
         for req_id, req in requirements.items():
             category = _classify(req)
             classified[category].append(req_id)
-            _std_logger.info(
-                "[Orchestrator] Heuristic classified %s -> %s", req_id, category,
-            )
 
         # Priority order: design -> core -> backend -> frontend -> integration
         priority_order = ["design", "core", "backend", "frontend", "integration"]
@@ -689,10 +672,6 @@ class AssistantOrchestrator:
         logger.info(
             "[Orchestrator] Heuristic dependency analysis: %d edges",
             len(edges),
-        )
-        _std_logger.info(
-            "[Orchestrator] Heuristic dependency analysis: %d edges: %s",
-            len(edges), edges,
         )
         return edges
 

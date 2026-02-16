@@ -2027,10 +2027,26 @@ def build_task_graph_from_requirement(
     # 构建 TaskGraph（优先使用数据库中的依赖关系，否则使用 plan 中 LLM 分析的依赖）
     db_edges = TaskGraphAdapter.build_dependency_edges(project)
     edges = db_edges or plan.edges
-    logger.info(
-        "[build_task_graph_from_requirement] Using edges: db=%d, plan=%d, final=%d: %s",
-        len(db_edges), len(plan.edges), len(edges), edges,
-    )
+    try:
+        from observability.pubsub import publish_event
+        publish_event(
+            tenant_id=str(project.tenant_id),
+            event_type="dependency_analysis",
+            data={
+                "message": (
+                    f"Dependency edges resolved: db={len(db_edges)}, "
+                    f"plan={len(plan.edges)}, final={len(edges)}"
+                ),
+                "source": "build_task_graph_from_requirement",
+                "db_edges": len(db_edges),
+                "plan_edges": len(plan.edges),
+                "final_edges": len(edges),
+                "edges": [{"from": e[0], "to": e[1]} for e in edges],
+            },
+            project_id=str(project.id),
+        )
+    except Exception:
+        pass
     graph = task_graph_builder.build(
         requirements=plan.requirement_map,
         rankings=plan.rankings,
@@ -2058,10 +2074,28 @@ def build_task_graph_from_requirement(
         # 收集依赖关系（来源: TaskNode.dependencies set）
         node_dependencies[node.node_id] = sorted(node.dependencies)
 
-    logger.info(
-        "[build_task_graph_from_requirement] node_dependencies: %s",
-        node_dependencies,
-    )
+    try:
+        from observability.pubsub import publish_event
+        publish_event(
+            tenant_id=str(project.tenant_id),
+            event_type="task_graph_built",
+            data={
+                "message": (
+                    f"TaskGraph built: {len(nodes_data)} nodes, "
+                    f"dependencies: {node_dependencies}"
+                ),
+                "source": "build_task_graph_from_requirement",
+                "node_count": len(nodes_data),
+                "node_dependencies": node_dependencies,
+                "nodes": [
+                    {"id": n["node_id"], "agent": n["agent_name"]}
+                    for n in nodes_data
+                ],
+            },
+            project_id=str(project.id),
+        )
+    except Exception:
+        pass
 
     topological_order = list(graph.nodes())  # 已按拓扑排序
 
