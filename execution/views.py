@@ -1133,13 +1133,26 @@ class ToolCallbackView(APIView):
                 checkpoint.add_tool_error(tool_call_id, error or 'Unknown error')
                 logger.error(f"[ToolCallback] Tool error for {tool_call_id}: {error}")
 
-        # 更新 usage 统计
+        # 更新 usage 统计 & 创建 UsageRecord
         if usage:
             try:
-                total_tokens = usage.get('total_tokens', 0)
+                input_tokens = usage.get('input_tokens', 0)
+                output_tokens = usage.get('output_tokens', 0)
+                total_tokens = usage.get('total_tokens', 0) or (input_tokens + output_tokens)
+
                 if total_tokens:
                     execution_round.total_tokens = (execution_round.total_tokens or 0) + total_tokens
                     execution_round.save(update_fields=['total_tokens'])
+
+                # 创建 UsageRecord 以追踪 Claude Code 的 token 消耗
+                if input_tokens > 0 or output_tokens > 0:
+                    self._save_claude_code_usage_record(
+                        execution_round=execution_round,
+                        checkpoint=checkpoint,
+                        tool_call_id=tool_call_id or '',
+                        usage=usage,
+                        duration_ms=duration_ms,
+                    )
             except Exception as e:
                 logger.warning(f"[ToolCallback] Failed to update usage: {e}")
 
@@ -1280,6 +1293,91 @@ class ToolCallbackView(APIView):
             }
 
         return {'result': str(result)}
+
+    def _save_claude_code_usage_record(
+        self,
+        execution_round,
+        checkpoint,
+        tool_call_id: str,
+        usage: dict,
+        duration_ms: float,
+    ):
+        """Save Claude Code token usage to UsageRecord and deduct from wallet.
+
+        Args:
+            execution_round: ExecutionRound instance.
+            checkpoint: ExecutionCheckpoint instance.
+            tool_call_id: Tool call identifier.
+            usage: Usage dict from Task Agent callback containing
+                   input_tokens, output_tokens, total_cost_usd, model, etc.
+            duration_ms: Tool execution duration in milliseconds.
+        """
+        import logging
+        from django.utils import timezone
+        from observability.models import UsageRecord
+
+        logger = logging.getLogger(__name__)
+
+        input_tokens = usage.get('input_tokens', 0)
+        output_tokens = usage.get('output_tokens', 0)
+        total_tokens = usage.get('total_tokens', 0) or (input_tokens + output_tokens)
+        model_name = usage.get('model', '') or 'MiniMax-M2.5'
+
+        # 优先使用 Claude Code 自己计算的成本（最精确）
+        total_cost_usd = usage.get('total_cost_usd')
+        if total_cost_usd is None or total_cost_usd == 0:
+            # 回退：使用定价表计算
+            from src.agentscope.observability._pricing import calculate_cost
+            total_cost_usd = calculate_cost(input_tokens, output_tokens, model_name)
+
+        if total_cost_usd == 0 and total_tokens == 0:
+            return
+
+        try:
+            usage_record = UsageRecord.objects.create(
+                tenant=execution_round.tenant,
+                project=execution_round.project,
+                timestamp=timezone.now(),
+                agentscope_project_id=str(execution_round.project_id),
+                agentscope_agent_id=f"claude_code_{checkpoint.agent_id}",
+                agent_name=f"ClaudeCode ({checkpoint.agent_id})",
+                model_name=model_name,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=total_tokens,
+                cost_usd=total_cost_usd,
+                duration_ms=duration_ms or 0,
+                span_id=tool_call_id,
+            )
+
+            logger.info(
+                f"[ToolCallback] Saved ClaudeCode UsageRecord: "
+                f"model={model_name}, input={input_tokens}, output={output_tokens}, "
+                f"cost=${total_cost_usd:.6f}"
+            )
+
+            # 从钱包扣除
+            if total_cost_usd > 0 and execution_round.tenant:
+                try:
+                    from decimal import Decimal
+                    from tenants.wallet import deduct_for_usage
+                    deduct_for_usage(
+                        tenant=execution_round.tenant,
+                        cost_usd=Decimal(str(total_cost_usd)),
+                        usage_record=usage_record,
+                        execution_round=execution_round,
+                        description=(
+                            f"ClaudeCode ({checkpoint.agent_id}): "
+                            f"{total_tokens} tokens, model={model_name}"
+                        ),
+                    )
+                except Exception as wallet_err:
+                    logger.warning(
+                        f"[ToolCallback] Wallet deduction failed: {wallet_err}"
+                    )
+
+        except Exception as e:
+            logger.warning(f"[ToolCallback] Failed to save UsageRecord: {e}")
 
 
 class InitCallbackView(APIView):

@@ -41,6 +41,8 @@ _MODEL_PRICING: Dict[str, Dict[str, float]] = {
     # MiniMax (official pricing: $0.3/1M input, $1.2/1M output)
     "minimax-m2": {"input_per_1k": 0.0003, "output_per_1k": 0.0012},
     "minimax-m2.1": {"input_per_1k": 0.0003, "output_per_1k": 0.0012},
+    "minimax-m2.5": {"input_per_1k": 0.0003, "output_per_1k": 0.0012},
+    "MiniMax-M2.5": {"input_per_1k": 0.0003, "output_per_1k": 0.0012},
     # Local models (free)
     "default_local": {"input_per_1k": 0.0, "output_per_1k": 0.0},
 }
@@ -137,7 +139,7 @@ def get_model_pricing(model_name: str) -> Dict[str, float]:
         ("deepseek", "deepseek-chat"),
         ("glm-4", "glm-4"),
         ("glm", "glm-4"),
-        ("minimax", "minimax-m2.1"),
+        ("minimax", "minimax-m2.5"),
     ]
 
     for pattern, pricing_key in model_families:

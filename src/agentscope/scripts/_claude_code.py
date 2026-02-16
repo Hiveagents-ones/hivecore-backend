@@ -444,7 +444,7 @@ async def claude_code_edit(
     """Execute a code editing task using Claude Code CLI.
 
     This function invokes the Claude Code CLI with the given prompt,
-    using MiniMax M2.1 as the backend model.
+    using MiniMax M2.5 as the backend model.
 
     三阶段架构优化：支持注入 agent_context，将 Agent 的专业背景知识
     传递给执行层，使 Claude Code 能够在执行时携带决策上下文。
@@ -1541,11 +1541,12 @@ def _collect_claude_code_usage(usage: dict[str, Any]) -> None:
         from agentscope.model._model_usage import ChatUsage
 
         # Calculate cost if not provided
-        # ClaudeCode uses MiniMax M2.1: $0.0003/1K input, $0.0012/1K output
+        # ClaudeCode uses MiniMax M2.5
         total_cost = usage.get("total_cost_usd", 0)
         if total_cost == 0:
-            total_cost = (
-                input_tokens * 0.0003 / 1000 + output_tokens * 0.0012 / 1000
+            from agentscope.observability._pricing import calculate_cost
+            total_cost = calculate_cost(
+                input_tokens, output_tokens, "MiniMax-M2.5",
             )
 
         chat_usage = ChatUsage(
@@ -1556,7 +1557,7 @@ def _collect_claude_code_usage(usage: dict[str, Any]) -> None:
 
         collector.collect_from_chat_usage(
             usage=chat_usage,
-            model_name="minimax-m2.1",  # Uses MiniMax M2.1
+            model_name="MiniMax-M2.5",
             agent_id="claude_code",
             agent_name="ClaudeCode",
             project_id=project_id,
