@@ -475,6 +475,12 @@ def build_runtime_harness(
     #
     # orchestrator.register_candidates(agent_profiles)  # Disabled
 
+    # Initialize prompt registry for APO-managed prompts
+    prompt_registry = None
+    if llm is not None:
+        from agentscope.ones._prompt_registry import get_prompt_registry
+        prompt_registry = get_prompt_registry()
+
     # Create AcceptanceAgent if LLM is available
     acceptance_agent = None
     if llm is not None:
@@ -485,6 +491,7 @@ def build_runtime_harness(
             runtime_workspace=runtime_workspace,
             playwright_mcp=playwright_mcp,
             http_port=http_port,
+            prompt_registry=prompt_registry,
         )
 
     # Create execution loop
@@ -499,6 +506,9 @@ def build_runtime_harness(
         acceptance_agent=acceptance_agent,
         workspace_dir=workspace_dir,
     )
+
+    # Create LLM requirement resolver (wraps rule-based resolver with fallback)
+    llm_resolver = None
 
     # Create requirement resolver
     def requirement_resolver(utterance: str) -> dict[str, Requirement]:
@@ -529,6 +539,17 @@ def build_runtime_harness(
             )
         return requirements
 
+    # Wrap rule-based resolver with LLM if available
+    if llm is not None:
+        from agentscope.ones._llm_requirement_resolver import (
+            LLMRequirementResolver,
+        )
+        llm_resolver = LLMRequirementResolver(
+            model=llm,
+            prompt_registry=prompt_registry,
+            fallback_resolver=requirement_resolver,
+        )
+
     # Create acceptance resolver
     def acceptance_resolver(utterance: str) -> AcceptanceCriteria:
         """Resolve acceptance criteria from utterance."""
@@ -558,7 +579,9 @@ def build_runtime_harness(
         user_id=user_id,
         orchestrator=orchestrator,
         execution_loop=execution_loop,
-        requirement_resolver=requirement_resolver,
+        requirement_resolver=(
+            llm_resolver.resolve_sync if llm_resolver else requirement_resolver
+        ),
         acceptance_resolver=acceptance_resolver,
         user_profile=user_profile,
     )

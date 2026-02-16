@@ -87,7 +87,10 @@ from .task_board import (
     ProjectContext,
 )
 from .summary import SummaryReport, build_summary
-from .aa_agent import AASystemAgent
+from .aa_agent import AASystemAgent, AsyncRequirementResolver
+from ._prompt_registry import PromptRegistry, PromptVersion, get_prompt_registry
+from ._llm_requirement_resolver import LLMRequirementResolver
+from ._reward import RequirementReward, AcceptanceReward
 from .storage import AAMemoryRecord, AAMemoryStore, AAMemoryStoreProtocol
 from .architect_agent import ArchitectAgent
 from .collaborative_execution import (
@@ -275,6 +278,14 @@ __all__ = [
     "SharedWorkspace",
     "AgentWorkState",
     "AASystemAgent",
+    "AsyncRequirementResolver",
+    # Prompt Registry & APO
+    "PromptRegistry",
+    "PromptVersion",
+    "get_prompt_registry",
+    "LLMRequirementResolver",
+    "RequirementReward",
+    "AcceptanceReward",
     "AAMemoryRecord",
     "AAMemoryStore",
     "AAMemoryStoreProtocol",

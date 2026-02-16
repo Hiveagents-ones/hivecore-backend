@@ -49,6 +49,8 @@ full = [
     "jinja2",
     # Evaluator
     "ray",
+    # APO (Automatic Prompt Optimization)
+    "agentlightning>=0.1.0",
     # Long-term memory
     "mem0ai",
     "packaging",

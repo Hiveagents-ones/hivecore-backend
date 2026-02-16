@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from .sandbox_orchestrator import SandboxOrchestrator
 
 RequirementResolver = Callable[[str], dict[str, Requirement]]
+AsyncRequirementResolver = Callable[[str], dict[str, Requirement]]
 AcceptanceResolver = Callable[[str], AcceptanceCriteria]
 MetricsResolver = Callable[[str], tuple[float, float, float, float]]
 ProjectResolver = Callable[[str], str | None]

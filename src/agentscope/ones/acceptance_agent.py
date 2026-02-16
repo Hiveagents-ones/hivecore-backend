@@ -415,6 +415,7 @@ class AcceptanceAgent:
         http_port: int | None = None,
         default_timeout: int = 120,
         project_id: str | None = None,
+        prompt_registry: "Any | None" = None,
     ) -> None:
         """Initialize acceptance agent.
 
@@ -428,6 +429,7 @@ class AcceptanceAgent:
             http_port: HTTP server port for serving web content to browser.
             default_timeout: Default timeout for validation actions.
             project_id: Optional project ID for observability tracking.
+            prompt_registry: Optional PromptRegistry for APO-managed prompts.
         """
         self._model = model
         self._orchestrator = sandbox_orchestrator
@@ -436,6 +438,7 @@ class AcceptanceAgent:
         self._http_port = http_port
         self._default_timeout = default_timeout
         self._project_id = project_id
+        self._prompt_registry = prompt_registry
 
         # Initialize ObservabilityHub for timeline tracking
         try:
@@ -443,6 +446,24 @@ class AcceptanceAgent:
             self._hub = ObservabilityHub()
         except Exception:
             self._hub = None
+
+    def _get_prompt(self, name: str, default: str) -> str:
+        """Get a prompt template from the registry or use the default.
+
+        Args:
+            name (`str`):
+                Prompt name in the registry (e.g. "acceptance.validation_strategy").
+            default (`str`):
+                Fallback template if the registry is unavailable or empty.
+
+        Returns:
+            `str`: The prompt template string.
+        """
+        if self._prompt_registry is not None:
+            custom = self._prompt_registry.get(name)
+            if custom:
+                return custom
+        return default
 
     def _emit_event(
         self,
@@ -942,7 +963,11 @@ class AcceptanceAgent:
         available_environments: str,
     ) -> dict[str, Any] | None:
         """Use LLM to generate validation strategy."""
-        prompt = VALIDATION_STRATEGY_PROMPT.format(
+        prompt_template = self._get_prompt(
+            "acceptance.validation_strategy",
+            VALIDATION_STRATEGY_PROMPT,
+        )
+        prompt = prompt_template.format(
             user_requirement=user_requirement or "未指定",
             acceptance_criteria=acceptance_criteria,
             artifact_type=artifact_type,
@@ -1839,7 +1864,11 @@ class AcceptanceAgent:
             indent=2,
         )
 
-        prompt = RESULT_ANALYSIS_PROMPT.format(
+        result_prompt_template = self._get_prompt(
+            "acceptance.result_analysis",
+            RESULT_ANALYSIS_PROMPT,
+        )
+        prompt = result_prompt_template.format(
             user_requirement=user_requirement or "未指定",
             acceptance_criteria=acceptance_criteria,
             results=results_str,
