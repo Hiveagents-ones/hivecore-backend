@@ -114,6 +114,7 @@ def test_2_llm_resolver_quality():
     model = OpenAIChatModel(
         model_name=os.environ.get("SILICONFLOW_MODEL", "Qwen/Qwen2.5-72B-Instruct"),
         api_key=api_key,
+        stream=False,
         client_args={"base_url": os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1")},
     )
 

@@ -150,6 +150,9 @@ class LLMRequirementResolver:
         Handles different model types (OpenAIChatModel async __call__,
         or models with a sync/async ``reply`` method).
 
+        For requirement analysis, streaming is disabled to get a single
+        complete response for reliable JSON parsing.
+
         Args:
             prompt (`str`):
                 The prompt string to send to the model.
@@ -162,7 +165,13 @@ class LLMRequirementResolver:
             self._model, "reply",
         ):
             messages = [{"role": "user", "content": prompt}]
-            return await self._model(messages)
+            # Temporarily disable streaming for reliable JSON parsing
+            original_stream = getattr(self._model, "stream", False)
+            self._model.stream = False
+            try:
+                return await self._model(messages)
+            finally:
+                self._model.stream = original_stream
 
         # Models with async reply method
         if hasattr(self._model, "reply"):
