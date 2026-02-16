@@ -225,6 +225,7 @@ class Project(models.Model):
     dependencies = models.JSONField(
         default=list,
         blank=True,
+        null=True,
         verbose_name="Requirement dependencies",
         help_text='需求间依赖关系 [{"from": "REQ-001", "to": "REQ-002"}, ...]'
     )
