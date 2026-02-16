@@ -1544,12 +1544,18 @@ def _parse_acceptance_result(result_data: dict) -> dict:
                     return result
                 # 整体格式
                 if 'passed' in result:
+                    # 跳过 criteria_results 子项（含 criterion 字段说明是子项，不是顶层）
+                    if 'criterion' in result:
+                        continue
                     parsed = {
                         'passed': bool(result.get('passed', False)),
                         'score': float(result.get('score', 0.0)),
                         'summary': str(result.get('summary', '')),
                         'checks': result.get('checks', []),
                     }
+                    # 统一安全检查：score < 0.6 且无显式 score 字段时，强制 passed=False
+                    if parsed['score'] < 0.6 and 'score' not in result:
+                        parsed['passed'] = False
                     # Preserve supplemental search hints if present
                     if result.get('needs_more_info'):
                         parsed['needs_more_info'] = True
@@ -1790,16 +1796,14 @@ def execute_project_task(self, execution_round_id: str):
             final_status = 'completed'
             status_message = 'Execution completed successfully'
         else:
-            # Keep the status as set by HiveCoreRunner (which should be 'failed')
-            # but ensure we have the correct state
-            execution_round.status = 'completed'  # Task finished, but acceptance failed
+            execution_round.status = 'failed'
             execution_round.summary = result.get('summary', 'Acceptance validation did not pass')
-            # 保存 acceptance_map
+            execution_round.error_message = 'Acceptance criteria not met'
             if result.get('acceptance_result'):
                 execution_round.acceptance_map = result['acceptance_result']
             execution_round.save()
-            final_status = 'completed'  # Task completed, even if not accepted
-            status_message = 'Execution completed (acceptance not passed)'
+            final_status = 'failed'
+            status_message = 'Execution failed acceptance criteria'
 
         # Update progress to completed
         progress.update_phase('completed', '', '')
@@ -3972,6 +3976,19 @@ def finalize_execution_task(
             logger.warning(f"[finalize_execution_task] Failed to aggregate UsageRecord: {e}")
 
         # Update execution status
+        # 二次校验：如果 acceptance_map 明确为未通过，覆盖 failed 参数
+        if not failed and execution_round.acceptance_map:
+            acc_passed = execution_round.acceptance_map.get('passed', True)
+            if not acc_passed:
+                logger.warning(
+                    "[finalize_execution_task] acceptance_map.passed=False "
+                    "overrides failed=False parameter"
+                )
+                failed = True
+                error_message = error_message or execution_round.acceptance_map.get(
+                    'summary', 'Acceptance validation did not pass'
+                )
+
         if failed:
             execution_round.fail(error_message)
             final_status = 'failed'
