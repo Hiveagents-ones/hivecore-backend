@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Agent-based execution using ReActAgent + Claude Code as limbs.
+"""Agent-based execution using ModularAgent + Claude Code as limbs.
 
 Architecture Model:
 - Agent = Brain (大脑): High-level decision making
@@ -27,7 +27,7 @@ async def create_developer_agent(
     *,
     verbose: bool = False,
 ) -> Any:
-    """Create a DeveloperReActAgent with Claude Code as limbs.
+    """Create a ModularAgent configured for code development with Claude Code as limbs.
 
     The agent uses claude_code_edit tool as its "limbs" to execute
     code-related tasks, while the agent itself acts as the "brain"
@@ -35,14 +35,14 @@ async def create_developer_agent(
 
     Args:
         llm: LLM model instance
-        formatter: Message formatter
+        formatter: Message formatter (unused, kept for API compatibility)
         workspace_dir: Working directory for file operations
         verbose: Whether to print debug info
 
     Returns:
-        DeveloperReActAgent instance with Claude Code limbs
+        ModularAgent instance with Claude Code limbs
     """
-    from agentscope.ones import DeveloperReActAgent
+    from agentscope.ones import ModularAgent, AgentPrompt
     from agentscope.scripts.hive_toolkit import HiveToolkitManager
     from agentscope.scripts._claude_code import get_container_context
 
@@ -90,18 +90,28 @@ task_board_write(todos=[{{"content": "任务描述", "status": "in_progress", "a
 状态值: pending（待办）、in_progress（进行中）、completed（已完成）
 """
 
-    agent = DeveloperReActAgent(
+    prompt = AgentPrompt(
+        role_description="开发工程师",
+        deliverable_expectation="分析开发任务，指挥四肢（Claude Code）实现功能",
+        collaboration_guidelines=[
+            "分析任务需求，制定实现计划",
+            "调用 claude_code_edit 让四肢执行具体编码",
+            "验证四肢的执行结果，必要时迭代修正",
+        ],
+    )
+
+    agent = ModularAgent(
         name="Developer",
-        model=llm,
-        formatter=formatter,
+        prompt=prompt,
         toolkit=toolkit,
-        max_iters=10,  # Allow iterations for complex tasks
+        llm=llm,
+        workspace_dir=effective_workspace,
     )
 
     if verbose:
         from ._observability import get_logger
         logger = get_logger()
-        logger.debug(f"[AGENT] DeveloperReActAgent 已创建，工作目录: {workspace_dir}")
+        logger.debug(f"[AGENT] ModularAgent(Developer) 已创建，工作目录: {workspace_dir}")
         logger.debug(f"[AGENT] 可用四肢: {[t['function']['name'] for t in toolkit.get_json_schemas()]}")
 
     return agent

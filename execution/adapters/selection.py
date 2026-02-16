@@ -76,49 +76,17 @@ class AgentSelectionAdapter:
 
     # Backend Agent duty 字段到 HiveCore Agent 目录名的映射
     # 使用相对目录名，在运行时动态解析绝对路径
+    # NOTE: agent_market 预设 Agent 已移除，仅保留 ones_agents 框架专家映射
     DUTY_TO_AGENT_DIR_MAP = {
         # 后端开发 -> Django Expert (默认 Python 后端)
         "后端开发": ("ones_agents", "django_expert"),
         "Backend Developer": ("ones_agents", "django_expert"),
-        "Backend": ("agent_market", "backend"),
         "后端": ("ones_agents", "django_expert"),
 
         # 前端开发 -> Vite Expert (默认现代前端)
         "前端开发": ("ones_agents", "vite_expert"),
         "Frontend Developer": ("ones_agents", "vite_expert"),
-        "Frontend": ("agent_market", "frontend"),
         "前端": ("ones_agents", "vite_expert"),
-
-        # 产品/策划 -> Product
-        "产品经理": ("agent_market", "product"),
-        "产品": ("agent_market", "product"),
-        "策划": ("agent_market", "product"),
-        "PM": ("agent_market", "product"),
-        "Product Manager": ("agent_market", "product"),
-
-        # 测试 -> QA
-        "测试工程师": ("agent_market", "qa"),
-        "QA Engineer": ("agent_market", "qa"),
-        "QA": ("agent_market", "qa"),
-        "测试": ("agent_market", "qa"),
-
-        # 架构 -> Builder/Strategist
-        "架构师": ("agent_market", "builder"),
-        "Architect": ("agent_market", "builder"),
-        "架构": ("agent_market", "builder"),
-        "策略专家": ("agent_market", "strategist"),
-        "Strategy Expert": ("agent_market", "strategist"),
-
-        # 审查 -> Reviewer
-        "代码审查": ("agent_market", "reviewer"),
-        "Code Reviewer": ("agent_market", "reviewer"),
-        "Reviewer": ("agent_market", "reviewer"),
-
-        # 设计 -> UX Designer
-        "UI/UX": ("agent_market", "ux_designer"),
-        "界面设计": ("agent_market", "ux_designer"),
-        "设计师": ("agent_market", "ux_designer"),
-        "UX Designer": ("agent_market", "ux_designer"),
     }
 
     # 缓存 agentscope 基础路径
@@ -196,9 +164,7 @@ class AgentSelectionAdapter:
         base = Path(base_path)
 
         # 根据分类确定完整路径
-        if category == "agent_market":
-            manifest_path = base / "agent_market" / agent_dir / "manifest.json"
-        elif category == "ones_agents":
+        if category == "ones_agents":
             manifest_path = base / "src" / "agentscope" / "ones" / "agents" / agent_dir / "manifest.json"
         else:
             return None

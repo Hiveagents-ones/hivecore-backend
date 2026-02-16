@@ -145,138 +145,36 @@ def _profile(
 def default_agent_profiles() -> dict[str, dict[str, Any]]:
     """Get default agent profiles for the HiveCore system.
 
+    These preset profiles have been removed in favor of dynamically created
+    agents (e.g., Metaso agents via ModularAgent). Returns an empty dict
+    so that callers continue to work without changes.
+
     Returns:
-        dict: Mapping of agent_id -> profile dict
+        dict: Empty mapping (no preset fallback agents)
     """
-    return {
-        "strategy-agent": _profile(
-            name="StrategyAgent",
-            role="strategist",
-            capabilities=["planning", "decomposition", "prioritization"],
-            base_score=0.80,
-            description="负责项目规划和任务分解",
-        ),
-        # builder-agent 现在只处理通用/混合任务，专业任务由专业 Agent 处理
-        "builder-agent": _profile(
-            name="BuilderAgent",
-            role="developer",
-            capabilities=["coding", "implementation", "fullstack"],
-            base_score=0.70,  # 降低优先级，让专业 Agent 优先
-            description="通用开发任务（混合前后端）",
-        ),
-        "reviewer-agent": _profile(
-            name="ReviewerAgent",
-            role="reviewer",
-            capabilities=["code-review", "quality", "security"],
-            base_score=0.75,
-            description="负责代码审查和质量把控",
-        ),
-        "qa-agent": _profile(
-            name="QAAgent",
-            role="qa",
-            capabilities=["testing", "validation", "acceptance", "test"],
-            base_score=0.90,  # 提高优先级
-            description="负责测试和验收",
-        ),
-        "product-agent": _profile(
-            name="ProductAgent",
-            role="product",
-            capabilities=["requirements", "user-story", "specification"],
-            base_score=0.75,
-            description="负责需求分析和产品规格",
-        ),
-        "ux-agent": _profile(
-            name="UXAgent",
-            role="designer",
-            capabilities=["ui", "ux", "design", "prototyping", "wireframe"],
-            base_score=0.90,  # 提高优先级
-            description="负责用户体验和界面设计",
-        ),
-        "frontend-agent": _profile(
-            name="FrontendAgent",
-            role="frontend-developer",
-            capabilities=["frontend", "react", "vue", "html", "css", "javascript", "ui"],
-            base_score=0.90,  # 提高优先级
-            description="负责前端开发",
-        ),
-        "backend-agent": _profile(
-            name="BackendAgent",
-            role="backend-developer",
-            capabilities=["backend", "api", "database", "python", "fastapi", "django", "sql"],
-            base_score=0.90,  # 提高优先级
-            description="负责后端开发和数据库",
-        ),
-        "devops-agent": _profile(
-            name="DevOpsAgent",
-            role="devops",
-            capabilities=["deployment", "ci-cd", "docker", "kubernetes"],
-            base_score=0.75,
-            description="负责部署和运维",
-        ),
-    }
+    return {}
 
 
 # ---------------------------------------------------------------------------
 # Requirement Type Routing
 # ---------------------------------------------------------------------------
-# Mapping from requirement type to preferred agent
-REQUIREMENT_TYPE_ROUTING: dict[str, str] = {
-    # Backend types
-    "database": "backend-agent",
-    "backend": "backend-agent",
-    "api": "backend-agent",
-    "server": "backend-agent",
-    # Frontend types
-    "frontend": "frontend-agent",
-    "ui": "frontend-agent",  # UI implementation goes to frontend
-    "page": "frontend-agent",
-    "component": "frontend-agent",
-    # Design types
-    "design": "ux-agent",
-    "ux": "ux-agent",
-    "wireframe": "ux-agent",
-    "prototype": "ux-agent",
-    # Testing types
-    "test": "qa-agent",
-    "testing": "qa-agent",
-    "qa": "qa-agent",
-    "validation": "qa-agent",
-    # DevOps types
-    "deployment": "devops-agent",
-    "ci-cd": "devops-agent",
-    "infrastructure": "devops-agent",
-}
+# Preset routing has been removed. Dynamic agents are now selected via
+# score-based selection only.
+REQUIREMENT_TYPE_ROUTING: dict[str, str] = {}
 
 
 def route_requirement_to_agent(requirement: dict[str, Any]) -> str | None:
     """Route a requirement to the most appropriate agent based on type.
 
-    This provides deterministic routing for common requirement types,
-    avoiding the score-based selection which can be unpredictable.
+    Preset routing rules have been removed. Always returns None to
+    fall through to score-based selection.
 
     Args:
         requirement: Requirement dictionary with 'type' or 'category' field
 
     Returns:
-        str | None: Agent ID if routing rule exists, None otherwise
+        str | None: Always None (no preset routing rules)
     """
-    # Check requirement type
-    req_type = requirement.get("type", "").lower()
-    if req_type in REQUIREMENT_TYPE_ROUTING:
-        return REQUIREMENT_TYPE_ROUTING[req_type]
-
-    # Check requirement category
-    category = requirement.get("category", "").lower()
-    if category in REQUIREMENT_TYPE_ROUTING:
-        return REQUIREMENT_TYPE_ROUTING[category]
-
-    # Check requirement title for keywords
-    title = requirement.get("title", "").lower()
-    for keyword, agent_id in REQUIREMENT_TYPE_ROUTING.items():
-        if keyword in title:
-            return agent_id
-
-    # No routing rule matched, return None to use score-based selection
     return None
 
 
