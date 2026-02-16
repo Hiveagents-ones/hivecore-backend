@@ -78,3 +78,8 @@ celerybeat.pid
 # Local scripts
 import_conversations.py
 load_data.py
+
+# Runtime data
+sessions_mount_dir/
+.milvus_demo.db.lock
+.cache/
