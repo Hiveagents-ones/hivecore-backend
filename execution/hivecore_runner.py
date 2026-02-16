@@ -2051,9 +2051,8 @@ def build_task_graph_from_requirement(
             'metadata': node.metadata if node.metadata else {},
         }
         nodes_data.append(node_data)
-        # 收集依赖关系
-        predecessors = list(graph.predecessors(node.node_id)) if hasattr(graph, 'predecessors') else []
-        node_dependencies[node.node_id] = predecessors
+        # 收集依赖关系（来源: TaskNode.dependencies set）
+        node_dependencies[node.node_id] = sorted(node.dependencies)
 
     topological_order = list(graph.nodes())  # 已按拓扑排序
 
