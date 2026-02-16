@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for the LLM requirement resolver."""
 import json
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, AsyncMock, patch
 
 import pytest
 
@@ -125,10 +125,12 @@ class TestResolveSync:
     """Tests for synchronous resolution."""
 
     def _make_mock_model(self, response_text: str) -> MagicMock:
+        """Create a mock model with a reply method that returns response_text."""
         model = MagicMock()
         response = MagicMock()
         response.content = response_text
-        model.return_value = response
+        # Use reply method so _call_model takes the reply path
+        model.reply = MagicMock(return_value=response)
         return model
 
     def test_successful_resolution(self) -> None:
@@ -156,7 +158,7 @@ class TestResolveSync:
 
     def test_llm_failure_falls_back(self) -> None:
         model = MagicMock()
-        model.side_effect = Exception("LLM unavailable")
+        model.reply = MagicMock(side_effect=Exception("LLM unavailable"))
 
         fallback_called = False
 
@@ -189,7 +191,7 @@ class TestResolveSync:
 
     def test_no_fallback_returns_generic(self) -> None:
         model = MagicMock()
-        model.side_effect = Exception("fail")
+        model.reply = MagicMock(side_effect=Exception("fail"))
         resolver = LLMRequirementResolver(model=model)
         result = resolver.resolve_sync("做个网站")
         assert "req-1" in result

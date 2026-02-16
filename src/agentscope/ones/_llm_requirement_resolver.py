@@ -144,6 +144,79 @@ class LLMRequirementResolver:
                 return custom
         return REQUIREMENT_ANALYSIS_PROMPT
 
+    async def _call_model(self, prompt: str) -> Any:
+        """Call the LLM model with proper format.
+
+        Handles different model types (OpenAIChatModel async __call__,
+        or models with a sync/async ``reply`` method).
+
+        Args:
+            prompt (`str`):
+                The prompt string to send to the model.
+
+        Returns:
+            Model response object.
+        """
+        # OpenAIChatModel uses async __call__ with list[dict]
+        if hasattr(self._model, "__call__") and not hasattr(
+            self._model, "reply",
+        ):
+            messages = [{"role": "user", "content": prompt}]
+            return await self._model(messages)
+
+        # Models with async reply method
+        if hasattr(self._model, "reply"):
+            from ..message import Msg
+
+            msg = Msg(name="user", role="user", content=prompt)
+            result = self._model.reply(msg)
+            if hasattr(result, "__await__"):
+                return await result
+            return result
+
+        raise AttributeError("Model has no reply or __call__ method")
+
+    @staticmethod
+    def _extract_text_content(response: Any) -> str:
+        """Extract text content from a model response.
+
+        Handles ChatResponse, dict, Msg, or plain string.
+
+        Args:
+            response: Model response in any supported format.
+
+        Returns:
+            `str`: Extracted text content.
+        """
+        if response is None:
+            return ""
+        if isinstance(response, str):
+            return response
+
+        content = getattr(response, "content", None)
+        if content is None and isinstance(response, dict):
+            content = response.get("content")
+
+        if content is None:
+            return str(response)
+
+        if isinstance(content, str):
+            return content
+
+        # Handle list of TextBlock / dicts
+        if isinstance(content, list):
+            parts: list[str] = []
+            for block in content:
+                if hasattr(block, "text"):
+                    parts.append(block.text)
+                elif isinstance(block, dict) and "text" in block:
+                    parts.append(block["text"])
+                elif isinstance(block, str):
+                    parts.append(block)
+            return "\n".join(parts)
+
+        return str(content)
+
     async def resolve(self, utterance: str) -> "dict[str, Requirement]":
         """Resolve requirements from utterance using LLM.
 
@@ -160,25 +233,8 @@ class LLMRequirementResolver:
         prompt = self._get_prompt().format(utterance=utterance)
 
         try:
-            from ..message import Msg
-
-            msg = Msg(name="user", role="user", content=prompt)
-            response = self._model(msg)
-
-            content = ""
-            if hasattr(response, "content"):
-                content = response.content
-                if isinstance(content, list):
-                    # Handle TextBlock list
-                    parts = []
-                    for block in content:
-                        if hasattr(block, "text"):
-                            parts.append(block.text)
-                        elif isinstance(block, str):
-                            parts.append(block)
-                    content = "\n".join(parts)
-            elif isinstance(response, str):
-                content = response
+            response = await self._call_model(prompt)
+            content = self._extract_text_content(response)
 
             parsed = self._parse_llm_output(content)
             if parsed is not None:
