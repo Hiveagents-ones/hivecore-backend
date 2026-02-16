@@ -464,6 +464,13 @@ cd /workspace/delivery
 flask run --host=0.0.0.0 --port={config.port or DEFAULT_SERVICE_PORT}
 ```
 
+## entry_files 要求
+- 列出项目中**所有可在浏览器中直接访问的 HTML 入口页面**（相对于 /workspace/delivery 的路径）
+- 例如：["index.html"]、["index.html", "admin.html"]、["dist/index.html", "dist/login.html"]
+- **第一个**为主入口（即启动后默认展示的页面）
+- 如果是 SPA 框架（React/Vue），通常只有一个 "index.html"
+- 如果是多页面静态站，列出所有 .html 文件
+
 ## 输出
 完成后输出 JSON（用 ```json 包裹），然后停止：
 ```json
@@ -471,6 +478,7 @@ flask run --host=0.0.0.0 --port={config.port or DEFAULT_SERVICE_PORT}
     "success": true,
     "service_port": {config.port or DEFAULT_SERVICE_PORT},
     "start_script": "/workspace/delivery/start.sh",
+    "entry_files": ["index.html"],
     "message": "描述"
 }}}}
 ```
@@ -478,6 +486,7 @@ flask run --host=0.0.0.0 --port={config.port or DEFAULT_SERVICE_PORT}
 ```json
 {{{{
     "success": false,
+    "entry_files": [],
     "error": "错误描述"
 }}}}
 ```

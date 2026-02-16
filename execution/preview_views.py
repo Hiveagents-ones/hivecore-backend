@@ -63,6 +63,7 @@ class PreviewStatusView(TenantQuerySetMixin, APIView):
             "preview_type": session.preview_type,
             "preview_hash": session.preview_hash,
             "created_at": session.created_at.isoformat(),
+            "entry_files": (session.preview_config or {}).get('entry_files', []),
         }
 
         if session.status == "running":
@@ -372,6 +373,14 @@ class PreviewCallbackView(APIView):
                 session.status = 'running'
                 session.started_at = timezone.now()
                 session.exposed_port = preview_result.get('service_port', 8081)
+
+                # Store entry_files discovered by ClaudeCode
+                entry_files = preview_result.get('entry_files', [])
+                if entry_files:
+                    config = session.preview_config or {}
+                    config['entry_files'] = entry_files
+                    session.preview_config = config
+
                 session.append_log(
                     f"[Preview] Started successfully on port {session.exposed_port}"
                 )
