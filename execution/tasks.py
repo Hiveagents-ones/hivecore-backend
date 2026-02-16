@@ -1286,6 +1286,79 @@ def _get_structured_requirements(execution_round) -> list[dict] | None:
         return None
 
 
+ACCEPTANCE_RESULT_TOOL = {
+    "name": "submit_acceptance_result",
+    "description": "提交验收评估结果。根据验收报告内容，提取结构化的验收判定。",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "overall_passed": {
+                "type": "boolean",
+                "description": "整体验收是否通过",
+            },
+            "overall_score": {
+                "type": "number",
+                "description": "整体评分 0.0-1.0",
+            },
+            "summary": {
+                "type": "string",
+                "description": "一句话总结验收结果",
+            },
+            "requirement_results": {
+                "type": "object",
+                "description": (
+                    "按需求 ID 的逐项验收结果（key 为 req-001 等），"
+                    "如无逐项结果则为空 {}"
+                ),
+                "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                        "is_passed": {"type": "boolean"},
+                        "pass_rate": {"type": "number"},
+                        "criteria_results": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "criterion": {"type": "string"},
+                                    "passed": {"type": "boolean"},
+                                    "reason": {
+                                        "type": ["string", "null"],
+                                    },
+                                },
+                                "required": ["criterion", "passed"],
+                            },
+                        },
+                    },
+                    "required": [
+                        "is_passed",
+                        "pass_rate",
+                        "criteria_results",
+                    ],
+                },
+            },
+            "needs_more_info": {
+                "type": "boolean",
+                "description": (
+                    "失败是否因缺少外部数据（非代码质量问题），默认 false"
+                ),
+            },
+            "search_keywords": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "如需补充搜索的关键词",
+            },
+        },
+        "required": [
+            "overall_passed",
+            "overall_score",
+            "summary",
+            "requirement_results",
+        ],
+    },
+}
+
+
 def _is_per_requirement_format(json_obj: dict) -> bool:
     """检测是否为按需求分组格式 (keys 为 req-001, req-002...)。
 
@@ -1610,6 +1683,195 @@ def _parse_acceptance_result(result_data: dict) -> dict:
         'summary': text[:500] if len(text) > 500 else text,
         'checks': [],
     }
+
+
+def _extract_text_from_result(result_data) -> str:
+    """Extract plain text from tool execution result.
+
+    Handles multiple result_data formats returned by checkpoint.tool_results.
+
+    Args:
+        result_data: Raw tool execution result (dict with content blocks,
+            str, or other serialized form)
+
+    Returns:
+        `str`:
+            Extracted plain text content
+    """
+    import json as _json
+
+    if isinstance(result_data, dict):
+        # Format 1: {'content': [{'type': 'text', 'text': '...'}]}
+        if 'content' in result_data:
+            parts = []
+            for block in result_data['content']:
+                if isinstance(block, dict) and 'text' in block:
+                    parts.append(block['text'])
+            return "\n".join(parts)
+        # Format 2: {'type': 'result', 'result': '...'}
+        if 'result' in result_data:
+            return str(result_data['result'])
+        # Format 3: other dict
+        return _json.dumps(result_data, ensure_ascii=False, indent=2)
+    elif isinstance(result_data, str):
+        return result_data
+    else:
+        return str(result_data)
+
+
+def _convert_tool_result(tool_input: dict, execution_round) -> dict:
+    """Convert LLM tool_use output to acceptance_map-compatible format.
+
+    Maps the structured output from ``submit_acceptance_result`` tool
+    into either per-requirement or overall acceptance format.
+
+    Args:
+        tool_input (`dict`):
+            The ``input`` field from the LLM tool_use block
+        execution_round:
+            ExecutionRound instance (used to check structured requirements)
+
+    Returns:
+        `dict`:
+            Acceptance result in per-requirement or overall format
+    """
+    req_results = tool_input.get('requirement_results', {})
+    structured = _get_structured_requirements(execution_round)
+
+    if structured and req_results:
+        # Per-requirement format
+        acceptance_map = {}
+        for req_id, result in req_results.items():
+            acceptance_map[req_id] = {
+                'is_passed': bool(result.get('is_passed', False)),
+                'pass_rate': float(result.get('pass_rate', 0.0)),
+                'criteria_results': result.get('criteria_results', []),
+            }
+        return acceptance_map
+    else:
+        # Overall format
+        return {
+            'passed': bool(tool_input.get('overall_passed', False)),
+            'score': float(tool_input.get('overall_score', 0.0)),
+            'summary': tool_input.get('summary', ''),
+            'checks': [],
+            'needs_more_info': tool_input.get('needs_more_info', False),
+            'search_keywords': tool_input.get('search_keywords', []),
+        }
+
+
+def _parse_acceptance_via_llm(result_data, execution_round) -> dict:
+    """Parse acceptance report via LLM function call.
+
+    Sends the acceptance report text to an LLM with tool_use to extract
+    structured results, replacing fragile regex parsing.
+
+    Falls back to ``_parse_acceptance_result`` on failure.
+
+    Args:
+        result_data:
+            Tool execution result (from checkpoint.tool_results)
+        execution_round:
+            ExecutionRound instance
+
+    Returns:
+        `dict`:
+            Acceptance result (per-requirement or overall format)
+    """
+    # 1. Extract report text
+    text = _extract_text_from_result(result_data)
+    if not text or len(text) < 50:
+        logger.warning(
+            "[_parse_acceptance_via_llm] Report text too short, "
+            "falling back to regex"
+        )
+        return _parse_acceptance_result(result_data)
+
+    # 2. Get LLM config
+    from agentscope.scripts._llm_config import get_agent_llm_config
+
+    cfg = get_agent_llm_config()
+    provider = cfg["provider"]
+
+    # 3. Call LLM with tool_use
+    try:
+        # 来源: backend/execution/suggest_agents.py:724-740
+        if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
+            from anthropic import Anthropic
+
+            extra_kwargs = {}
+            if provider == "zhipu-anthropic":
+                extra_kwargs["default_headers"] = {
+                    "Authorization": f"Bearer {cfg['api_key']}",
+                }
+
+            if provider == "minimax":
+                client = Anthropic(
+                    auth_token=cfg["api_key"],
+                    base_url=cfg["base_url"],
+                    **extra_kwargs,
+                )
+            else:
+                client = Anthropic(
+                    api_key=cfg["api_key"],
+                    base_url=cfg["base_url"],
+                    **extra_kwargs,
+                )
+
+            response = client.messages.create(
+                model=cfg["model"],
+                system=(
+                    "你是一个验收报告解析器。请仔细阅读验收报告内容，"
+                    "提取结构化的验收结果，调用 submit_acceptance_result "
+                    "工具返回。注意区分整体验收结论和单个验收项的结论，"
+                    "以整体验收结论为准。"
+                ),
+                messages=[{
+                    "role": "user",
+                    "content": (
+                        "请从以下验收报告中提取结构化结果：\n\n"
+                        f"{text[:50000]}"
+                    ),
+                }],
+                max_tokens=4096,
+                tools=[ACCEPTANCE_RESULT_TOOL],
+                tool_choice={"type": "any"},
+            )
+
+            # Extract tool_use result
+            for block in response.content:
+                if (
+                    block.type == "tool_use"
+                    and block.name == "submit_acceptance_result"
+                ):
+                    tool_input = block.input
+                    logger.info(
+                        "[_parse_acceptance_via_llm] LLM extracted: "
+                        f"passed={tool_input.get('overall_passed')}, "
+                        f"score={tool_input.get('overall_score')}"
+                    )
+                    return _convert_tool_result(
+                        tool_input, execution_round,
+                    )
+
+            logger.warning(
+                "[_parse_acceptance_via_llm] No tool_use in response"
+            )
+
+        else:
+            logger.info(
+                f"[_parse_acceptance_via_llm] Provider {provider} "
+                "not supported for tool_use"
+            )
+
+    except Exception as e:
+        logger.error(f"[_parse_acceptance_via_llm] LLM call failed: {e}")
+
+    # Fallback: regex parser
+    logger.warning(
+        "[_parse_acceptance_via_llm] Falling back to regex parser"
+    )
+    return _parse_acceptance_result(result_data)
 
 
 def _extract_report_text(result_data) -> str:
@@ -3602,7 +3864,7 @@ def acceptance_task(
         return {'status': 'error', 'error': error_msg}
 
 
-@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55)
+@shared_task(bind=True, max_retries=0, time_limit=120, soft_time_limit=110)
 def acceptance_completion_task(
     self,
     execution_round_id: str,
@@ -3662,7 +3924,9 @@ def acceptance_completion_task(
         else:
             # Get the first (and should be only) tool result
             result_data = list(tool_results.values())[0]
-            acceptance_result = _parse_acceptance_result(result_data)
+            acceptance_result = _parse_acceptance_via_llm(
+                result_data, execution_round,
+            )
 
         # 判断结果格式并计算总体通过/分数
         is_per_req = _is_per_requirement_format(acceptance_result)
