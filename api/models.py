@@ -222,6 +222,12 @@ class Project(models.Model):
         verbose_name="Execution data snapshot",
         help_text="执行完成时的数据快照，包含进度、agent事件、工件等"
     )
+    dependencies = models.JSONField(
+        default=list,
+        blank=True,
+        verbose_name="Requirement dependencies",
+        help_text='需求间依赖关系 [{"from": "REQ-001", "to": "REQ-002"}, ...]'
+    )
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
