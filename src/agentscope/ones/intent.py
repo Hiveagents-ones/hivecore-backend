@@ -20,7 +20,12 @@ from ..aa import (
 )
 from ..agent import spawn_metaso_agent
 from ._system import SystemRegistry, UserProfile
+import logging
+
 from .._logging import logger
+
+# Standard Python logger for visibility in Celery/Django logging
+_std_logger = logging.getLogger("agentscope.ones.intent")
 
 if TYPE_CHECKING:
     from .sandbox_orchestrator import SandboxDecision
@@ -485,11 +490,12 @@ class AssistantOrchestrator:
                     "content": (
                         "你是一个需求依赖分析专家。分析需求之间的执行依赖关系。\n"
                         "规则：\n"
-                        "1. 设计/架构类需求应先于实现类需求\n"
-                        "2. 后端/API 类需求应先于前端/UI 类需求\n"
-                        "3. 核心逻辑应先于集成/测试\n"
-                        "4. 只添加必要的依赖，避免过度约束\n"
-                        "5. 不能产生循环依赖\n"
+                        "1. 系统架构/技术方案设计应先于具体实现\n"
+                        "2. 核心逻辑/基础功能应先于 UI 界面/展示层\n"
+                        "3. 后端/API/数据层应先于前端/UI 类需求\n"
+                        "4. 注意区分：UI设计/界面布局 属于前端实现，不是架构设计\n"
+                        "5. 只添加必要的依赖，避免过度约束\n"
+                        "6. 不能产生循环依赖\n"
                         "返回 JSON 格式：{\"edges\": [{\"from\": \"req-id-1\", \"to\": \"req-id-2\", \"reason\": \"...\"}]}\n"
                         "其中 from 必须在 to 之前执行。如果没有依赖关系，返回空数组。"
                     ),
@@ -558,10 +564,19 @@ class AssistantOrchestrator:
             logger.info(
                 "[Orchestrator] LLM dependency analysis: %d edges", len(edges)
             )
+            _std_logger.info(
+                "[Orchestrator] LLM dependency analysis: %d edges: %s",
+                len(edges), edges,
+            )
             return edges
 
         except Exception as e:
             logger.warning(
+                "[Orchestrator] LLM dependency analysis failed: %s, "
+                "falling back to heuristic",
+                e,
+            )
+            _std_logger.warning(
                 "[Orchestrator] LLM dependency analysis failed: %s, "
                 "falling back to heuristic",
                 e,
@@ -611,7 +626,12 @@ class AssistantOrchestrator:
         }
 
         def _classify(req: Requirement) -> str:
-            """Classify a requirement into a priority tier."""
+            """Classify a requirement into a priority tier.
+
+            Frontend/UI is checked before design to avoid misclassifying
+            UI design (e.g. "界面布局" tagged with 'design'+'frontend')
+            as architectural design.
+            """
             text_parts = []
             if req.notes:
                 text_parts.append(req.notes.lower())
@@ -621,14 +641,19 @@ class AssistantOrchestrator:
                 text_parts.extend(d.lower() for d in req.domains)
             text = " ".join(text_parts)
 
-            if any(kw in text for kw in design_keywords):
+            has_frontend = any(kw in text for kw in frontend_keywords)
+            has_design = any(kw in text for kw in design_keywords)
+
+            # If both frontend and design indicators exist, it's UI work
+            # (not architectural design), so classify as frontend.
+            if has_frontend:
+                return "frontend"
+            if has_design:
                 return "design"
             if any(kw in text for kw in core_keywords):
                 return "core"
             if any(kw in text for kw in backend_keywords):
                 return "backend"
-            if any(kw in text for kw in frontend_keywords):
-                return "frontend"
             if any(kw in text for kw in integration_keywords):
                 return "integration"
             return "other"
@@ -645,6 +670,9 @@ class AssistantOrchestrator:
         for req_id, req in requirements.items():
             category = _classify(req)
             classified[category].append(req_id)
+            _std_logger.info(
+                "[Orchestrator] Heuristic classified %s -> %s", req_id, category,
+            )
 
         # Priority order: design -> core -> backend -> frontend -> integration
         priority_order = ["design", "core", "backend", "frontend", "integration"]
@@ -661,6 +689,10 @@ class AssistantOrchestrator:
         logger.info(
             "[Orchestrator] Heuristic dependency analysis: %d edges",
             len(edges),
+        )
+        _std_logger.info(
+            "[Orchestrator] Heuristic dependency analysis: %d edges: %s",
+            len(edges), edges,
         )
         return edges
 

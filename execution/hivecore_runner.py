@@ -2027,6 +2027,10 @@ def build_task_graph_from_requirement(
     # 构建 TaskGraph（优先使用数据库中的依赖关系，否则使用 plan 中 LLM 分析的依赖）
     db_edges = TaskGraphAdapter.build_dependency_edges(project)
     edges = db_edges or plan.edges
+    logger.info(
+        "[build_task_graph_from_requirement] Using edges: db=%d, plan=%d, final=%d: %s",
+        len(db_edges), len(plan.edges), len(edges), edges,
+    )
     graph = task_graph_builder.build(
         requirements=plan.requirement_map,
         rankings=plan.rankings,
@@ -2053,6 +2057,11 @@ def build_task_graph_from_requirement(
         nodes_data.append(node_data)
         # 收集依赖关系（来源: TaskNode.dependencies set）
         node_dependencies[node.node_id] = sorted(node.dependencies)
+
+    logger.info(
+        "[build_task_graph_from_requirement] node_dependencies: %s",
+        node_dependencies,
+    )
 
     topological_order = list(graph.nodes())  # 已按拓扑排序
 
