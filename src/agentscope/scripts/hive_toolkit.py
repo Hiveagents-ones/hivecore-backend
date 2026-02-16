@@ -65,7 +65,7 @@ class HiveToolkitManager:
         """注册文件操作工具到 toolkit.
 
         [已升级] 使用 Claude Code CLI 替代原有的文件操作工具。
-        Claude Code 通过 MiniMax M2.1 提供更强大的代码编辑能力。
+        Claude Code 通过 MiniMax M2.5 提供更强大的代码编辑能力。
 
         Args:
             toolkit: The toolkit to register tools to.
@@ -118,7 +118,7 @@ class HiveToolkitManager:
         if "claude_code" not in toolkit.groups:
             toolkit.create_tool_group(
                 "claude_code",
-                description="Claude Code 代码编辑工具（基于 MiniMax M2.1）",
+                description="Claude Code 代码编辑工具（基于 MiniMax M2.5）",
                 active=True,
                 notes="""【Claude Code 工具使用指南】
 
@@ -950,10 +950,10 @@ skills_assign("Agent No.3", ["vercel-labs/agent-skills@vercel-react-best-practic
             contextual_notes: str | None = None,
         ) -> ToolResponse:
             try:
-                from agentscope.scripts import full_user_flow_cli as flow  # 避免循环导入
+                from agentscope.scripts._agent_roles import design_requirement  # 避免循环导入
                 req_obj = self._ensure_obj(requirement)
                 prev_bp_obj = self._ensure_obj(prev_blueprint) if prev_blueprint else None
-                resp = await flow.design_requirement(
+                resp = await design_requirement(
                     self._llm,
                     req_obj,
                     feedback,
@@ -976,10 +976,10 @@ skills_assign("Agent No.3", ["vercel-labs/agent-skills@vercel-react-best-practic
             contextual_notes: str | None = None,
         ) -> ToolResponse:
             try:
-                from agentscope.scripts import full_user_flow_cli as flow
+                from agentscope.scripts._agent_roles import implement_requirement
                 req_obj = self._ensure_obj(requirement)
                 bp_obj = self._ensure_obj(blueprint)
-                resp = await flow.implement_requirement(
+                resp = await implement_requirement(
                     self._llm,
                     req_obj,
                     bp_obj,
@@ -1001,11 +1001,11 @@ skills_assign("Agent No.3", ["vercel-labs/agent-skills@vercel-react-best-practic
             round_index: int = 1,
         ) -> ToolResponse:
             try:
-                from agentscope.scripts import full_user_flow_cli as flow
+                from agentscope.scripts._qa import qa_requirement
                 req_obj = self._ensure_obj(requirement)
                 bp_obj = self._ensure_obj(blueprint)
                 path = Path(artifact_path)
-                resp = await flow.qa_requirement(
+                resp = await qa_requirement(
                     llm=self._llm,
                     requirement=req_obj,
                     blueprint=bp_obj,

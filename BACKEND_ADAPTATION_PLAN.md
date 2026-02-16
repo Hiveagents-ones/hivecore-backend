@@ -38,7 +38,7 @@
 
 | 问题 | 影响 | 解决方案 | 状态 |
 |------|------|---------|------|
-| `full_user_flow_cli.py` 不能直接用 | 前端无法触发执行 | 创建 `runner.py` + `run_execution_for_api()` | ✅ 已解决 |
+| `full_user_flow_cli.py` 不能直接用（已删除） | 前端无法触发执行 | 创建 `runner.py` + `run_execution_for_api()`，CLI 已拆分删除 | ✅ 已解决 |
 | CLI 是同步阻塞的 | 前端会超时 | 使用 Celery 后台任务 `execute_project_task` | ✅ 已解决 |
 | 无进度回调 | 前端无法显示实时进度 | Observer 集成 ObservabilityHub webhook | ✅ 已解决 |
 | workspace 路径硬编码 | 无法多租户 | 按 project_id 隔离 workspace | ✅ 已解决 |
@@ -938,7 +938,7 @@ python manage.py migrate api
 | MonitoringPage | `MonitoringPage.tsx` | 实时进度，成员状态 | `projectApi.getProjects()` |
 | Work | `Work.tsx` | 文件树，交付物预览 | `fileApi.getFileTree()`, `fileApi.getPreviewFiles()` |
 
-### 17.2 AgentScope CLI 流程 (full_user_flow_cli.py)
+### 17.2 AgentScope CLI 流程 (full_user_flow_cli.py — 已删除，拆分至 _agent_roles.py / _qa.py / _sandbox.py)
 
 ```
 run_cli()
@@ -974,7 +974,7 @@ run_cli()
 
 **1. 阻塞式长时间执行**
 ```python
-# full_user_flow_cli.py:118-144
+# [已删除] full_user_flow_cli.py:118-144
 async def run_cli(
     initial_requirement: str,
     ...
@@ -991,7 +991,7 @@ async def run_cli(
 
 **3. 硬编码的本地路径**
 ```python
-# full_user_flow_cli.py:226
+# [已删除] full_user_flow_cli.py:226
 workspace_dir = DELIVERABLE_DIR / "workspace"
 # 所有用户共享同一个 workspace，无法多租户
 ```
@@ -1041,7 +1041,8 @@ Frontend                Backend                    AgentScope
 # backend/execution/tasks.py (新增)
 
 from celery import shared_task
-from agentscope.scripts.full_user_flow_cli import run_cli
+# [已删除] full_user_flow_cli 已拆分，此处为历史示例
+# from agentscope.scripts.full_user_flow_cli import run_cli
 
 @shared_task(bind=True)
 def execute_project_task(self, project_id, requirement, options):
@@ -1440,7 +1441,7 @@ useEffect(() => {
 |------|------|
 | AgentScope ones/ | `agentscope/src/agentscope/ones/` |
 | AgentScope aa/ | `agentscope/src/agentscope/aa/` |
-| AgentScope CLI | `agentscope/src/agentscope/scripts/full_user_flow_cli.py` |
+| AgentScope CLI（已删除） | 已拆分至 `scripts/_agent_roles.py`、`scripts/_qa.py`、`scripts/_sandbox.py` |
 | Frontend API 类型 | `frontend/src/api/types.ts` |
 | Frontend 页面 | `frontend/src/pages/` |
 | Django Models | `backend/api/models.py` |

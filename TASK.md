@@ -597,7 +597,7 @@
 - [TODO] L11（M1 / P2）CLI 集成实时广播（可选）
   - 目标：从命令行体验完整「用户输入 → AA 调用 → 实时广播」流程。
   - 产出：
-    - 在 `scripts/full_user_flow_cli.py` 或新脚本中加入参数：
+    - 在相关脚本模块中加入参数（`full_user_flow_cli.py` 已删除）：
       - 例如 `--enable-broadcast`，打开 MsgHub 调试输出
     - README 中增加「如何开启实时广播」说明
   - 依赖：L9、L10

@@ -80,7 +80,7 @@ if TYPE_CHECKING:
     from ..model import ChatModelBase
     from .sandbox_orchestrator import SandboxOrchestrator, SandboxTypeEnum
 
-    # Forward reference for RuntimeWorkspace (defined in full_user_flow_cli.py)
+    # Forward reference for RuntimeWorkspace (defined in _sandbox.py)
     class RuntimeWorkspace:
         """Type stub for RuntimeWorkspace."""
 
