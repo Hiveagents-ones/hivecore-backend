@@ -4111,7 +4111,7 @@ def _send_conflict_to_agent(execution_round_id, agent_id, node_id, worktree_id,
         logger.error(f"{tag} Traceback: {traceback.format_exc()}")
 
 
-@shared_task(bind=True, max_retries=3, time_limit=300, soft_time_limit=280)
+@shared_task(bind=True, max_retries=3, time_limit=600, soft_time_limit=560)
 def merge_agent_task(
     self,
     execution_round_id: str,
@@ -4318,7 +4318,30 @@ def merge_agent_task(
             lock.release()
         except Exception:
             pass
-        return {'status': 'error', 'error': str(e)}
+
+        # Fallback: try --theirs merge to avoid deadlock
+        # If merge_agent_task times out or crashes, the node would be stuck forever
+        logger.warning(f"{tag} Attempting fallback --theirs merge after error for {worktree_id}")
+        try:
+            fallback_workspace = AWSRuntimeWorkspace(
+                execution_id=f"exec-{execution_round_id[:8]}",
+                tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else 'default',
+                project_id=str(execution_round.project_id),
+                cluster_name=ecs_context.get('cluster', 'hivecore-cluster'),
+                task_definition="hivecore-sandbox",
+                region=ecs_context.get('region', 'ap-northeast-1'),
+            )
+            if async_to_sync(fallback_workspace.attach)(ecs_context.get('task_arn')):
+                _fallback_theirs_merge(fallback_workspace, worktree_id, execution_round_id, node_id)
+            else:
+                # Can't even attach — mark success anyway to prevent permanent deadlock
+                logger.error(f"{tag} Cannot attach for fallback, force-completing node {node_id}")
+                _on_merge_success(execution_round_id, node_id, worktree_id, method='error_force_complete')
+        except Exception as fallback_err:
+            logger.error(f"{tag} Fallback also failed: {fallback_err}, force-completing node {node_id}")
+            _on_merge_success(execution_round_id, node_id, worktree_id, method='error_force_complete')
+
+        return {'status': 'error_with_fallback', 'error': str(e)}
 
 
 def _fallback_theirs_merge(workspace, worktree_id, execution_round_id, node_id):
