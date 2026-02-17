@@ -431,7 +431,132 @@ def _find_best_library_agent_for_role(
 ) -> dict[str, Any] | None:
     """Find the best matching agent from the library for a given role.
 
-    Applies a reuse bonus to encourage using existing agents over creating new ones.
+    Uses vector similarity search when available, with fallback to
+    text-based matching. Applies a reuse bonus to encourage using
+    existing agents over creating new ones.
+    """
+    # Try vector search first
+    vector_result = _find_best_library_agent_vector(role, skills, domains)
+    if vector_result:
+        return vector_result
+
+    # Fallback to text-based matching
+    return _find_best_library_agent_text(role, skills, domains)
+
+
+def _find_best_library_agent_vector(
+    role: str,
+    skills: list[str],
+    domains: list[str],
+) -> dict[str, Any] | None:
+    """Find best matching agent using vector similarity search.
+
+    Args:
+        role (`str`): The requested role name.
+        skills (`list[str]`): The requested skill keywords.
+        domains (`list[str]`): The requested domain keywords.
+
+    Returns:
+        `dict[str, Any] | None`: Best matching agent dict or None.
+    """
+    try:
+        import asyncio
+        from execution.services.agent_embedding import search_similar_agents
+
+        # Build query text from role + skills + domains
+        query_parts = [role]
+        if skills:
+            query_parts.extend(skills)
+        if domains:
+            query_parts.extend(domains)
+        query_text = " ".join(query_parts)
+
+        # Run async search
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop and loop.is_running():
+            # Already in async context, run in new loop
+            new_loop = asyncio.new_event_loop()
+            try:
+                results = new_loop.run_until_complete(
+                    search_similar_agents(query_text, limit=5)
+                )
+            finally:
+                new_loop.close()
+        else:
+            results = asyncio.run(
+                search_similar_agents(query_text, limit=5)
+            )
+
+        if not results:
+            logger.debug("[Agent Vector] No vector search results")
+            return None
+
+        # Find the best result that maps to a valid Agent
+        from api.models import Agent
+        from django.db.models import Q
+
+        for result in results:
+            raw_score = result["score"]
+            if raw_score < 0.10:
+                continue
+
+            agent_id = result["agent_id"]
+            try:
+                agent = Agent.objects.get(
+                    Q(runtime_agent_id=agent_id) | Q(agent_no=agent_id)
+                )
+            except Agent.DoesNotExist:
+                continue
+
+            # Apply reuse bonus
+            final_score = raw_score
+            if raw_score >= LIBRARY_REUSE_THRESHOLD:
+                final_score += LIBRARY_REUSE_BONUS
+                logger.debug(
+                    f"[Agent Vector Reuse] '{agent.name}' gets reuse bonus: "
+                    f"{raw_score:.3f} + {LIBRARY_REUSE_BONUS} = {final_score:.3f}"
+                )
+
+            logger.info(
+                f"[Agent Vector] Best match for '{role}': "
+                f"'{agent.name}' (score={final_score:.3f})"
+            )
+            return {
+                "agent_id": agent.id,
+                "name": agent.name,
+                "avatar": agent.avatar or "",
+                "duty": agent.duty,
+                "detail": agent.detail,
+                "cost_per_min": float(agent.cost_per_min),
+                "score": final_score,
+                "raw_score": raw_score,
+            }
+
+        return None
+
+    except Exception as e:
+        logger.warning(f"[Agent Vector] Vector search failed, will fallback: {e}")
+        return None
+
+
+def _find_best_library_agent_text(
+    role: str,
+    skills: list[str],
+    domains: list[str],
+) -> dict[str, Any] | None:
+    """Find best matching agent using text-based scoring (fallback).
+
+    Args:
+        role (`str`): The requested role name.
+        skills (`list[str]`): The requested skill keywords.
+        domains (`list[str]`): The requested domain keywords.
+
+    Returns:
+        `dict[str, Any] | None`: Best matching agent dict or None.
     """
     from api.models import Agent
 
@@ -451,7 +576,7 @@ def _find_best_library_agent_for_role(
         if best_raw_score >= LIBRARY_REUSE_THRESHOLD:
             final_score += LIBRARY_REUSE_BONUS
             logger.debug(
-                f"[Agent Reuse] '{best_agent.name}' gets reuse bonus: "
+                f"[Agent Text Reuse] '{best_agent.name}' gets reuse bonus: "
                 f"{best_raw_score:.3f} + {LIBRARY_REUSE_BONUS} = {final_score:.3f}"
             )
 
@@ -463,7 +588,7 @@ def _find_best_library_agent_for_role(
             "detail": best_agent.detail,
             "cost_per_min": float(best_agent.cost_per_min),
             "score": final_score,
-            "raw_score": best_raw_score,  # Original score without bonus
+            "raw_score": best_raw_score,
         }
     return None
 

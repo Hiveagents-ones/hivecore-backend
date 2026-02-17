@@ -1506,6 +1506,7 @@ def spawn_modular_agent(
     persist_to: str | None = None,
     agent_spec: Any | None = None,
     workspace_dir: str | None = None,
+    skill_ids: list[str] | None = None,
 ) -> tuple[Any, ModularAgent]:
     """Spawn a new ModularAgent based on requirements.
 
@@ -1527,6 +1528,7 @@ def spawn_modular_agent(
         persist_to: Directory to persist agent manifest (e.g., "deliverables/agents").
         agent_spec: AgentSpec from LLM analysis with agent identity and capabilities.
         workspace_dir: Optional workspace directory for code execution.
+        skill_ids: Claude Code skill IDs (format: "owner/repo@skill-name").
 
     Returns:
         Tuple of (AgentProfile, ModularAgent).
@@ -1690,6 +1692,7 @@ def spawn_modular_agent(
             knowledge_count=knowledge.document_count,
             parent_domain=agent_spec.parent_domain if agent_spec else None,
             description=agent_description,
+            skill_ids=skill_ids,
         )
 
         # Save complete agent state (memory, knowledge, task_board, prompt)
@@ -1706,6 +1709,61 @@ def spawn_modular_agent(
     return profile, agent
 
 
+def _sync_manifest_to_db(agent_id: str, manifest_dict: dict) -> None:
+    """Sync agent manifest dict to Django DB.
+
+    Best-effort: logs warning on failure but never raises.
+
+    Args:
+        agent_id (`str`):
+            Agent runtime ID (maps to Agent.runtime_agent_id or agent_no).
+        manifest_dict (`dict`):
+            Serialized manifest from AgentManifest.to_dict().
+    """
+    try:
+        import django
+        django.setup()
+        from django.db.models import Q
+        from api.models import Agent
+
+        updated = Agent.objects.filter(
+            Q(runtime_agent_id=agent_id) | Q(agent_no=agent_id)
+        ).update(manifest_json=manifest_dict)
+
+        if updated:
+            logger.info(f"[ManifestSync] Synced manifest to DB for {agent_id}")
+        else:
+            logger.debug(f"[ManifestSync] No DB Agent found for {agent_id}, skipping")
+    except Exception as e:
+        logger.warning(f"[ManifestSync] Failed to sync manifest to DB for {agent_id}: {e}")
+
+
+def _trigger_agent_embedding_update(agent_id: str) -> None:
+    """Trigger embedding update for an agent after manifest change.
+
+    Best-effort: logs warning on failure but never raises.
+
+    Args:
+        agent_id (`str`):
+            Agent runtime ID.
+    """
+    try:
+        import django
+        django.setup()
+        from django.db.models import Q
+        from api.models import Agent
+
+        agent = Agent.objects.filter(
+            Q(runtime_agent_id=agent_id) | Q(agent_no=agent_id)
+        ).first()
+        if agent:
+            from execution.services.agent_embedding import trigger_embed_agent
+
+            trigger_embed_agent(agent)
+    except Exception as e:
+        logger.warning(f"[AgentEmbedding] Failed to trigger embedding update for {agent_id}: {e}")
+
+
 def _persist_agent_manifest(
     *,
     agent_id: str,
@@ -1720,6 +1778,7 @@ def _persist_agent_manifest(
     knowledge_count: int,
     parent_domain: str | None = None,
     description: str | None = None,
+    skill_ids: list[str] | None = None,
 ) -> None:
     """Persist agent manifest to local storage and register in registry.
 
@@ -1736,6 +1795,7 @@ def _persist_agent_manifest(
         knowledge_count: Number of knowledge documents.
         parent_domain: Parent domain for new custom domains.
         description: Agent description for requirement matching.
+        skill_ids: Claude Code skill IDs (format: "owner/repo@skill-name").
     """
     from pathlib import Path
     from .manifest import AgentManifest, PromptConfig
@@ -1765,6 +1825,7 @@ def _persist_agent_manifest(
             tools=tools,
             domains=domains,
             languages=languages,
+            skill_ids=list(skill_ids or []),
             prompt_config=prompt_config,
             description=final_description,
             metadata={
@@ -1812,6 +1873,12 @@ def _persist_agent_manifest(
 
         except Exception as reg_exc:
             logger.warning("Failed to register agent in registry: %s", reg_exc)
+
+        # Sync manifest to Django DB
+        _sync_manifest_to_db(agent_id, manifest.to_dict())
+
+        # Trigger embedding update
+        _trigger_agent_embedding_update(agent_id)
 
         from ..scripts._observability import get_logger
         get_logger().info(f"[INFO] Agent {name} ({agent_id}) 已保存到 {agent_dir}")

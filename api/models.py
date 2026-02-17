@@ -70,6 +70,12 @@ class Agent(models.Model):
         verbose_name="Manifest file path",
         help_text="Path to manifest.json for predefined agents",
     )
+    manifest_json = models.JSONField(
+        default=dict,
+        blank=True,
+        verbose_name="Agent manifest",
+        help_text="Complete AgentManifest snapshot (from manifest.to_dict())",
+    )
 
     # === Tags & Domains (for search/matching) ===
     tags = models.JSONField(

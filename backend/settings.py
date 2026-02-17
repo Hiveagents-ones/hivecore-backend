@@ -212,6 +212,12 @@ if not VECTOR_DATABASE_URL:
         "VECTOR_DATABASE_URL not configured. Metaso agent knowledge bases will be disabled."
     )
 
+# SiliconFlow Embedding Model for Agent Profile vectorization
+SILICONFLOW_EMBEDDING_MODEL = os.environ.get(
+    'SILICONFLOW_EMBEDDING_MODEL',
+    os.environ.get('SILICONFLOW_EMBED_MODEL', 'BAAI/bge-large-zh-v1.5'),
+)
+
 
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators

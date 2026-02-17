@@ -80,7 +80,12 @@ class AcceptanceAgentAdapter:
             {
                 "phase": "function",
                 "critical": False,
-                "description": "验证业务功能是否满足需求",
+                "description": "从用户视角验证业务功能是否满足需求",
+            },
+            {
+                "phase": "user_experience",
+                "critical": False,
+                "description": "验证界面布局、视觉呈现和交互体验（含截图）",
             },
         ]
 
@@ -145,6 +150,7 @@ class AcceptanceAgentAdapter:
             "compile": [],
             "startup": [],
             "function": [],
+            "user_experience": [],
         }
 
         for check in result.checks:

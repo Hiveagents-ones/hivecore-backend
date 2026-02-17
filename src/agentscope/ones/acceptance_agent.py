@@ -175,7 +175,7 @@ class AcceptanceResult:
 
 
 # Prompt for LLM to generate validation strategy
-VALIDATION_STRATEGY_PROMPT = '''你是一个智能验收专家。根据以下信息，生成验收策略。
+VALIDATION_STRATEGY_PROMPT = '''你是一个智能验收专家，同时从**开发者**和**最终用户**两个视角验收交付物。
 
 ## 用户原始需求
 {user_requirement}
@@ -193,41 +193,64 @@ VALIDATION_STRATEGY_PROMPT = '''你是一个智能验收专家。根据以下信
 {available_environments}
 
 ## 任务
-分析产物和交付标准，生成验收策略。
+分析产物和交付标准，生成验收策略。验收分为两大部分：**技术验证**（开发者视角）和**用户验收**（最终用户视角）。
 
-### 【强制】验收必须按顺序覆盖以下阶段：
+---
 
-**阶段 1：依赖验证**（required=true, critical=true）
+### 第一部分：技术验证（开发者视角）
+
+按顺序覆盖以下阶段，确保代码可运行。如果技术验证失败，需要提供明确的修复建议供后续轮次使用。
+
+**阶段 1：依赖验证**（phase="dependency", critical=true）
 - 根据项目文件（如 requirements.txt、package.json、go.mod、Cargo.toml 等）验证依赖安装
 - 必须执行实际的安装命令并检查输出是否有错误
 - 检查安装命令的 exit code 和输出中是否包含 ERROR/error/failed 等关键词
-- 此阶段失败意味着依赖不完整，代码无法运行
+- 如果没有依赖管理文件（如纯 HTML/CSS/JS 项目），可以跳过此阶段
 
-**阶段 2：编译/导入验证**（required=true, critical=true）
+**阶段 2：编译/导入验证**（phase="compile", critical=true）
 - 验证代码可以成功编译或导入，【禁止】只检查文件是否存在
 - 根据项目类型执行相应的验证命令，例如：
   - Python 项目：执行 `python -c "from <main_module> import <entry>"` 验证导入无错误
   - TypeScript/前端项目：执行 `npm run build` 或 `npx tsc --noEmit` 验证编译
-  - Go 项目：执行 `go build ./...` 验证编译
-  - Rust 项目：执行 `cargo check` 验证编译
-  - Java 项目：执行 `mvn compile` 或 `gradle build` 验证编译
-- 此阶段失败意味着代码存在语法错误或类型错误，必须标记为 critical
+  - Go 项目：执行 `go build ./...`
+  - 纯 HTML/CSS/JS：检查 HTML 语法（如 `python -c "from html.parser import HTMLParser; HTMLParser().feed(open('index.html').read()); print('OK')"` ）
+- 如果是纯静态文件，用简单的语法检查即可
 
-**阶段 3：启动验证**（required=true, critical=true）
+**阶段 3：启动验证**（phase="startup", critical=true）
 - 验证服务可以成功启动并保持运行
-- 【禁止】只检查启动命令是否执行成功，必须验证服务确实在运行
-- 验证方式：健康检查端点、端口监听检测、进程状态检查、日志无致命错误
-- 对于后台服务，启动后等待数秒再验证服务状态
+- 对于需要服务器的项目：健康检查端点、端口监听检测、进程状态检查
+- 对于静态页面：验证 HTML 文件存在且非空即可（无需启动服务）
+- 对于文档类产物：跳过此阶段
 
-**阶段 4：功能验证**（根据交付标准设计）
-- 验证业务功能是否满足用户需求和交付标准
-- 使用 API 测试、浏览器测试等方式验证具体功能
+### 第二部分：用户验收（最终用户视角）
+
+**阶段 4：功能验证**（phase="function"）
+- **站在最终用户的角度**验证：如果你是提出需求的用户，你会怎么使用这个产品？
+- 不要只检查代码或文件内容——要模拟真实的用户操作流程
+- 对照每条交付标准，验证用户期望的功能是否正常工作
+- 示例：
+  - 计算器应用 → 打开页面，点击按钮输入 "12 + 34"，验证结果显示 "46"
+  - 博客系统 → 导航到文章列表，点击一篇文章，验证内容显示
+  - API 服务 → 发送请求，验证响应数据符合预期
+  - 文档报告 → 检查章节结构是否完整，内容是否覆盖要求的主题
+
+**阶段 5：用户体验验证**（phase="user_experience"）
+- 如果产物有界面（网页、应用），**必须截图**记录界面状态作为验收证据
+- 检查布局是否正常：元素是否溢出容器、是否有重叠、间距是否合理
+- 检查视觉呈现：文字是否可读、颜色对比是否足够、图标是否正常显示
+- 检查交互反馈：按钮点击后是否有响应、表单提交后是否有提示
+- 检查响应式：页面在不同宽度下是否正常显示（如果适用）
+- 对于非界面产物（纯后端、文档等），此阶段可以简化或跳过
+
+---
 
 ### 【重要】验收规则：
-- 阶段 1-3 的检查必须设置 "critical": true，任一失败则整体验收失败
-- 不能跳过阶段 1-3 直接进行功能验证
-- 每个阶段至少包含一个验证检查
+- 阶段 1-3 的检查必须设置 "critical": true，任一失败则整体验收失败（提供修复建议）
+- 阶段 4-5 的检查根据对用户的影响程度设置 critical：核心功能=true，美化/辅助=false
+- 不能跳过阶段 1-3 直接进行用户验收（除非产物类型不适用，如纯文档）
 - 根据实际文件判断项目类型，不要假设任何特定框架
+- **如果有浏览器环境可用，阶段 4-5 优先使用浏览器验证**（模拟真实用户）
+- **阶段 5 对于有界面的产物，至少包含一个 screenshot 动作**
 
 输出JSON格式：
 ```json
@@ -235,19 +258,20 @@ VALIDATION_STRATEGY_PROMPT = '''你是一个智能验收专家。根据以下信
   "artifact_analysis": {{
     "detected_type": "检测到的产物类型",
     "main_components": ["主要组件列表"],
-    "entry_points": ["入口点，如URL、命令等"]
+    "entry_points": ["用户如何访问/打开产品"]
   }},
   "validation_strategy": {{
     "approach": "验收方法总述",
+    "user_scenario": "模拟的用户使用场景（如：用户打开计算器页面，输入算式并验证结果）",
     "environments_needed": ["需要的验收环境"]
   }},
   "validation_checks": [
     {{
       "name": "检查名称",
       "description": "检查什么，为什么重要",
-      "phase": "dependency/compile/startup/function",
+      "phase": "dependency/compile/startup/function/user_experience",
       "acceptance_criterion": "对应哪条交付标准",
-      "environment": "cli/browser/api/gui/mobile/visual",
+      "environment": "cli/browser/api",
       "action": {{
         "type": "动作类型",
         ... 动作参数
@@ -305,11 +329,12 @@ VALIDATION_STRATEGY_PROMPT = '''你是一个智能验收专家。根据以下信
 {{"type": "wait", "timeout": 5000}}
 ```
 
-验证示例（正确方式）：
-- 验证页面有标题 → {{"type": "check_text", "text": "新品发布"}}
-- 验证有导航链接 → {{"type": "check_text", "text": "首页"}}
-- 验证有按钮 → {{"type": "check_element", "selector": "button", "check": "exists"}}
-- 验证特定文本存在 → {{"type": "check_text", "text": "欢迎使用"}}
+验证示例（用户视角）：
+- 用户打开页面 → {{"type": "navigate", "url": "..."}} + {{"type": "screenshot", "name": "首页"}}
+- 用户看到标题 → {{"type": "check_text", "text": "新品发布"}}
+- 用户点击按钮 → {{"type": "click", "element": "提交"}} + {{"type": "screenshot", "name": "点击后"}}
+- 用户检查结果 → {{"type": "check_text", "text": "操作成功"}}
+- 验证布局正常 → {{"type": "screenshot", "name": "整体布局"}}（截图后在分析阶段人工/LLM判断）
 
 ### API动作 (environment: "api")
 ```json
@@ -319,22 +344,16 @@ VALIDATION_STRATEGY_PROMPT = '''你是一个智能验收专家。根据以下信
 
 注意：
 - 根据产物类型选择合适的验收环境
-- Web应用必须用浏览器环境验收UI
+- Web应用优先用浏览器环境验收（模拟真实用户）
 - API服务用API环境验收
 - 后端代码用CLI环境验收
 - 验收步骤要能验证交付标准是否满足
 - 【重要】浏览器环境使用无障碍树，不支持 CSS 选择器！请用 check_text 和 check_title 验证
-- 【重要】验证页面内容时，使用 check_text 检查具体文本是否存在
-
-### 【critical 检查规则】
-- phase 为 dependency/compile/startup 的检查必须设置 "critical": true
-- critical=true 的检查失败会导致整体验收立即失败，不会继续后续检查
-- 必须先通过依赖、编译、启动验证，再进行功能验证
-- 验收策略必须包含至少：1个依赖检查 + 1个编译/导入检查 + 1个启动检查
+- 【重要】对于有界面的产物，必须包含截图动作（screenshot），截图是验收报告的重要证据
 '''
 
 # Prompt for analyzing validation results
-RESULT_ANALYSIS_PROMPT = '''你是一个验收专家。根据以下验收结果，判断产物是否满足交付标准。
+RESULT_ANALYSIS_PROMPT = '''你是一个验收专家。从**开发者**和**最终用户**双重视角分析验收结果。
 
 ## 用户原始需求
 {user_requirement}
@@ -346,29 +365,45 @@ RESULT_ANALYSIS_PROMPT = '''你是一个验收专家。根据以下验收结果�
 {results}
 
 ## 任务
-分析验收结果，对照交付标准给出判断：
-1. 每条交付标准是否满足
-2. 总体是否通过验收
-3. 具体问题和改进建议
+分析验收结果，对照交付标准给出判断。你的报告需要回答两个核心问题：
+
+### 1. 开发者视角：代码是否可运行？
+- dependency/compile/startup 阶段是否通过
+- 如果失败，给出**具体的修复建议**（精确到文件、命令、代码行），供后续轮次修复使用
+- 这部分的价值是**可操作的修复指导**
+
+### 2. 用户视角：产品是否满足我的需求？
+- 以提出需求的用户身份评估：如果你是用户，你对这个交付满意吗？
+- 功能是否完整？操作是否顺畅？界面是否正常？
+- 有没有影响使用的问题（如按钮点不了、布局错乱、功能缺失）？
+- 这部分的价值是**用户体验评价**
 
 ### 【重要】验收规则
-- 验收结果包含 phase 字段（dependency/compile/startup/function）和 critical 字段
+- 验收结果包含 phase 字段和 critical 字段
 - 【强制】如果任何 critical=true 的检查失败，整体验收必须为 "failed"，score=0
 - 【强制】dependency/compile/startup 阶段的失败不能被忽略，这些是代码可运行的前提
-- 只有当所有 critical 检查都通过后，才根据功能验证结果判断最终状态
+- 只有当所有 critical 检查都通过后，才根据功能验证和用户体验结果判断最终状态
+
+### 评分标准
+- 90-100：技术验证全部通过，功能完整满足需求，用户可以直接使用
+- 70-89：技术验证通过，主要功能正常，但有一些用户体验问题需要改进
+- 50-69：技术验证通过，部分功能可用，但缺失重要功能或有明显问题
+- 0-49：技术验证失败，或产品基本不可用
 
 输出JSON格式：
 ```json
 {{
   "deliverable_assessment": {{
-    "criterion_1": {{"met": true/false, "evidence": "依据", "issues": []}},
-    "criterion_2": {{"met": true/false, "evidence": "依据", "issues": []}}
+    "criterion_1": {{"met": true/false, "evidence": "依据（用户视角描述）", "issues": []}},
+    "criterion_2": {{"met": true/false, "evidence": "依据（用户视角描述）", "issues": []}}
   }},
   "status": "passed/failed/partial",
   "score": 0-100,
-  "summary": "验收总结，说明产物是否满足需求",
-  "critical_issues": ["严重问题列表"],
-  "recommendations": ["改进建议"]
+  "summary": "面向用户的验收总结：用一句话说明这个产品能不能满足用户需求",
+  "user_experience": "从用户角度描述使用这个产品的体验，包括正面和负面",
+  "technical_notes": "开发者视角的技术说明（依赖/编译/启动状态）",
+  "critical_issues": ["影响用户使用的严重问题"],
+  "recommendations": ["改进建议（同时包含技术修复和用户体验改进）"]
 }}
 ```
 '''
@@ -762,19 +797,14 @@ class AcceptanceAgent:
         # Always available
         envs.append("- cli: 命令行执行（shell命令、文件检查、测试运行）")
 
-        # Check sandbox capabilities
-        from .sandbox_orchestrator import SandboxTypeEnum
-
         # Only include browser if playwright_mcp is configured
         if self._playwright_mcp is not None:
-            envs.append("- browser: 浏览器自动化（Playwright，用于Web UI测试）")
+            envs.append(
+                "- browser: 浏览器自动化（Playwright，用于模拟用户操作、截图验证、"
+                "UI交互测试。推荐用于有界面的产物验收）"
+            )
 
         envs.append("- api: HTTP API测试（请求发送、响应验证）")
-
-        # Optional based on orchestrator config
-        envs.append("- gui: 桌面应用测试（Computer Use）")
-        envs.append("- mobile: 移动应用测试")
-        envs.append("- visual: 视觉对比（截图对比）")
 
         return "\n".join(envs)
 
@@ -1261,7 +1291,7 @@ class AcceptanceAgent:
                 env = ValidationEnvironment.CLI
 
             # Log check start with phase info
-            phase_emoji = {"dependency": "📦", "compile": "🔨", "startup": "🚀", "function": "⚙️"}.get(phase, "📋")
+            phase_emoji = {"dependency": "📦", "compile": "🔨", "startup": "🚀", "function": "⚙️", "user_experience": "👁️"}.get(phase, "📋")
             critical_marker = "[关键]" if is_critical else ""
             self._emit_event(
                 "acceptance_check",

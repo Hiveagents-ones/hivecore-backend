@@ -325,6 +325,10 @@ class AgentManifest:
     # Built-in tools from HiveToolkitManager
     builtin_tools: set[str] = field(default_factory=set)
 
+    # Claude Code skill IDs (format: "owner/repo@skill-name")
+    # Installed into container /workspace/.claude/skills/ at startup
+    skill_ids: list[str] = field(default_factory=list)
+
     # Factory path for instantiation
     factory: str | None = None
 
@@ -561,6 +565,7 @@ class AgentManifest:
             languages=set(profile.get("languages", ["zh", "en"])),
             mcp_servers=mcp_servers,
             builtin_tools=set(data.get("builtin_tools", [])),
+            skill_ids=list(data.get("skill_ids", [])),
             factory=data.get("factory"),
             prompt_config=prompt_config,
             knowledge_configs=knowledge_configs,
@@ -605,6 +610,7 @@ class AgentManifest:
                 for name, config in self.mcp_servers.items()
             },
             "builtin_tools": list(self.builtin_tools),
+            "skill_ids": self.skill_ids,
             "factory": self.factory,
             "description": self.description,
             "metadata": self.metadata,

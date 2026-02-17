@@ -1848,6 +1848,74 @@ async def initialize_hivecore_components_for_task(
     }
 
 
+def _is_single_product(nodes_data: list[dict]) -> bool:
+    """Detect whether all nodes belong to a single product.
+
+    When all requirements target the same product (e.g. a calculator app),
+    agents should work incrementally in a shared workspace instead of
+    isolated subdirectories.
+
+    The function is intentionally conservative: it returns ``False``
+    (multi-component, use subdirs) when uncertain.
+
+    Args:
+        nodes_data: List of node dicts from the task graph.
+
+    Returns:
+        ``True`` if all nodes can share one workspace directory.
+    """
+    # Tags / domains that indicate a backend / server component
+    _BACKEND_TAGS = frozenset({
+        'backend', 'api', 'server', 'database', 'db', 'microservice',
+    })
+    # Tags / domains that indicate a frontend / UI component
+    _FRONTEND_TAGS = frozenset({
+        'frontend', 'ui', 'webapp', 'web', 'client', 'mobile', 'app',
+    })
+
+    has_backend = False
+    has_frontend = False
+
+    for node in nodes_data:
+        req = node.get('requirement', {})
+        if not isinstance(req, dict):
+            continue
+        tags = {t.lower() for t in req.get('tags', [])}
+        domains = {d.lower() for d in req.get('domains', [])}
+        combined = tags | domains
+
+        if combined & _BACKEND_TAGS:
+            has_backend = True
+        if combined & _FRONTEND_TAGS:
+            has_frontend = True
+
+    # If both backend and frontend are present → multi-component
+    if has_backend and has_frontend:
+        return False
+
+    # Otherwise treat as single product
+    return True
+
+
+def _build_sequential_chain(nodes_data: list[dict]) -> list[tuple[str, str]]:
+    """Build a linear dependency chain across all nodes.
+
+    This forces strictly sequential execution so that each agent can
+    build upon its predecessor's output in the shared workspace.
+
+    Args:
+        nodes_data: List of node dicts (must contain ``node_id``).
+
+    Returns:
+        List of ``(predecessor_id, successor_id)`` edge tuples.
+    """
+    node_ids = [n['node_id'] for n in nodes_data]
+    edges: list[tuple[str, str]] = []
+    for i in range(len(node_ids) - 1):
+        edges.append((node_ids[i], node_ids[i + 1]))
+    return edges
+
+
 def _assign_workspace_subdirs(nodes_data: list[dict], requirement: str) -> None:
     """用 LLM 为多个并行节点分配不重复的工作子目录。
 
@@ -2134,9 +2202,80 @@ def build_task_graph_from_requirement(
                 f"{len(constraints)} constraints for agent prompt injection"
             )
 
-    # 多节点时，用 LLM 为每个节点分配工作子目录，避免并行 Agent 文件冲突
+    # 多节点时：检测单产品 vs 多组件，决定执行策略
+    single_product = False
     if len(nodes_data) > 1:
-        _assign_workspace_subdirs(nodes_data, requirement)
+        single_product = _is_single_product(nodes_data)
+
+        if single_product:
+            # 单产品模式：全链顺序执行，不分子目录
+            chain_edges = _build_sequential_chain(nodes_data)
+            logger.info(
+                f"[build_task_graph_from_requirement] Single product detected, "
+                f"building sequential chain: {chain_edges}"
+            )
+
+            # 用全链 edges 重建 graph，覆盖 LLM/heuristic 的 edges
+            graph = task_graph_builder.build(
+                requirements=plan.requirement_map,
+                rankings=plan.rankings,
+                edges=chain_edges,
+                team_selections=plan.team_selections,
+            )
+
+            # 重新序列化 nodes_data 和 node_dependencies
+            nodes_data = []
+            node_dependencies = {}
+            for node in graph.nodes():
+                agent_name = (
+                    node.metadata.get('agent_name', node.assigned_agent_id)
+                    if node.metadata
+                    else node.assigned_agent_id
+                )
+                node_data = {
+                    'node_id': node.node_id,
+                    'agent_id': node.assigned_agent_id,
+                    'agent_name': agent_name,
+                    'agent_ids': node.assigned_agent_ids,
+                    'requirement': (
+                        node.requirement.to_dict() if node.requirement else None
+                    ),
+                    'status': (
+                        node.status.value
+                        if hasattr(node.status, 'value')
+                        else str(node.status)
+                    ),
+                    'metadata': node.metadata if node.metadata else {},
+                }
+                nodes_data.append(node_data)
+                node_dependencies[node.node_id] = sorted(node.dependencies)
+
+            topological_order = list(graph.nodes())
+        else:
+            # 多组件模式：分配子目录（现有逻辑）
+            _assign_workspace_subdirs(nodes_data, requirement)
+
+        # 发布 workspace 模式决策事件
+        try:
+            from observability.pubsub import publish_event
+            publish_event(
+                tenant_id=str(project.tenant_id),
+                event_type="workspace_mode",
+                data={
+                    "mode": (
+                        "single_product" if single_product else "multi_component"
+                    ),
+                    "node_count": len(nodes_data),
+                    "message": (
+                        "Single product detected, using sequential chain"
+                        if single_product
+                        else "Multi-component detected, using subdirs"
+                    ),
+                },
+                project_id=str(project.id),
+            )
+        except Exception:
+            pass
 
     return {
         'nodes': nodes_data,
@@ -2370,12 +2509,13 @@ def create_agent_for_task(
     else:
         requirement_text = str(requirement_raw) if requirement_raw else ''
 
-    # 4.0 多 Agent 并行时，从 node metadata 读取 LLM 分配的子目录
+    # 4.0 多 Agent 时，根据 workspace 模式注入对应的 prompt
     total_nodes = len(task_graph_state.get('nodes', []))
     workspace_subdir_section = ""
     node_metadata = node_data.get('metadata', {}) or {}
     subdir = node_metadata.get('workspace_subdir', '')
     if subdir and total_nodes > 1:
+        # 多组件模式：子目录隔离（现有逻辑不变）
         workspace_subdir_section = f"""
 ## 工作目录规范【重要】
 本项目有 {total_nodes} 个 Agent 并行开发。为避免文件冲突，你**必须**将所有代码文件创建在 `{subdir}/` 子目录下。
@@ -2385,6 +2525,23 @@ def create_agent_for_task(
         logger.info(
             f"[create_agent_for_task] Multi-agent mode: {agent_id} assigned "
             f"subdir='{subdir}' (total_nodes={total_nodes})"
+        )
+    elif total_nodes > 1:
+        # 单产品模式：增量续建
+        workspace_subdir_section = f"""
+## 协作开发规范【重要】
+本项目有 {total_nodes} 个 Agent 按顺序开发同一个产品。你的前序 Agent 可能已经创建了部分文件。
+
+**必须遵守的规则：**
+1. **先检查现有文件**：在创建任何文件之前，先查看 workspace 中已有的文件结构
+2. **在现有代码基础上开发**：如果已有 index.html / style.css / script.js 等文件，直接修改它们添加你负责的功能，不要另起炉灶
+3. **不要重复创建项目结构**：不要创建新的 index.html 或新的项目框架
+4. **保持技术栈一致**：沿用已有代码的技术选型、命名规范、文件组织方式
+5. **所有文件放在根目录**：直接在 workspace 根目录工作，不要创建子目录
+"""
+        logger.info(
+            f"[create_agent_for_task] Single-product mode: {agent_id} "
+            f"incremental build (total_nodes={total_nodes})"
         )
 
     # ============ 三阶段架构: 整合专业背景和收集的信息 ============

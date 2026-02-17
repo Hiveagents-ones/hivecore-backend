@@ -922,22 +922,7 @@ async def _process_requirement_parallel(
 
             # Generate implementation (simplified - actual implementation would need more)
             impl: dict[str, Any] = {}
-            if use_collaborative_agents and workspace_dir:
-                from ._agent_execution import execute_with_agent
-                formatter = _get_formatter_for_model(llm)
-                impl = await execute_with_agent(
-                    llm=llm,
-                    formatter=formatter,
-                    requirement=requirement,
-                    blueprint=blueprint,
-                    workspace_dir=workspace_dir,
-                    feedback=feedback_map[rid],
-                    verbose=verbose,
-                    runtime_workspace=runtime_workspace,
-                    skeleton_context=skeleton_context if skeleton_context and skeleton_context.get("skeleton_generated") else None,
-                    is_first_requirement=is_first_requirement,
-                )
-            elif generation_mode in ("stepwise", "scaffold") and files_plan:
+            if generation_mode in ("stepwise", "scaffold") and files_plan:
                 if use_edit_mode and file_manager:
                     impl = await stepwise_edit_files(
                         llm=llm,
@@ -2015,29 +2000,7 @@ async def run_execution(
                         observer.on_scaffold_sync(rid, len(source_files), len(source_files))
 
             # Generate implementation
-            if use_collaborative_agents and workspace_dir:
-                # Use ReActAgent with file operation tools (Claude Code style)
-                from ._agent_execution import execute_with_agent
-
-                # Note: Scaffold files are now created by Agent, not pre-written
-                # run_scaffold_commands handles npm create vite for frontend
-                # Agent will create/modify files on top of that
-
-                observer.on_agent_mode_start(rid)
-                formatter = _get_formatter_for_model(llm)
-                impl = await execute_with_agent(
-                    llm=llm,
-                    formatter=formatter,
-                    requirement=requirement,
-                    blueprint=blueprint,
-                    workspace_dir=workspace_dir,
-                    feedback=feedback_map[rid],
-                    verbose=verbose,
-                    runtime_workspace=runtime_workspace,
-                    skeleton_context=skeleton_context if skeleton_context.get("skeleton_generated") else None,
-                    is_first_requirement=is_first_requirement,
-                )
-            elif generation_mode in ("stepwise", "scaffold") and files_plan:
+            if generation_mode in ("stepwise", "scaffold") and files_plan:
                 # Determine which files need regeneration vs which can be skipped
                 validated_files = state.get("validated_files", set())
                 error_files = state.get("validation_error_files", set())
@@ -2142,30 +2105,7 @@ async def run_execution(
                     )
                 else:
                     # Check Claude Code mode
-                    if USE_CLAUDE_CODE and CLAUDE_CODE_MODE == "agent_with_limbs":
-                        # NEW: Agent (brain) + Claude Code (limbs) mode
-                        # Agent makes decisions, calls claude_code_edit via toolkit
-                        from ._agent_execution import execute_with_agent
-
-                        # NOTE: Scaffold files are now pre-written BEFORE skeleton generation
-                        # (see scaffold pre-write logic earlier in this function)
-                        # No need to pre-write here anymore
-
-                        observer.on_stepwise_mode_start(rid, 0, "Agent + 四肢模式")
-                        agent_formatter = _get_formatter_for_model(llm)
-                        impl = await execute_with_agent(
-                            llm=llm,
-                            formatter=agent_formatter,
-                            requirement=requirement,
-                            blueprint=blueprint,
-                            workspace_dir=Path(workspace_dir) if workspace_dir else Path.cwd(),
-                            feedback=feedback_map[rid],
-                            verbose=verbose,
-                            runtime_workspace=runtime_workspace,
-                            skeleton_context=skeleton_context if skeleton_context.get("skeleton_generated") else None,
-                            is_first_requirement=is_first_requirement,
-                        )
-                    elif USE_CLAUDE_CODE and CLAUDE_CODE_MODE == "autonomous":
+                    if USE_CLAUDE_CODE and CLAUDE_CODE_MODE == "autonomous":
                         # Autonomous mode - Claude Code has full control (direct call)
                         observer.on_stepwise_mode_start(rid, 0, "自主模式 (Claude Code)")
                         impl = await implement_requirement_autonomous(

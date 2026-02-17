@@ -907,6 +907,46 @@ class RankAgentsView(APIView):
         return Response(response_serializer.validated_data, status=status.HTTP_200_OK)
 
 
+def _build_manifest_json_from_spec(spec: dict) -> dict:
+    """Build a manifest_json dict from an agent spec.
+
+    Normalizes the spec into a standard manifest structure. If the spec
+    is already a valid manifest dict (has 'id' and 'name'), returns as-is.
+
+    Args:
+        spec (`dict`):
+            Agent specification from Metaso or custom agent creation.
+
+    Returns:
+        `dict`:
+            Normalized manifest dict suitable for Agent.manifest_json.
+    """
+    try:
+        from agentscope.ones.manifest import AgentManifest
+
+        manifest = AgentManifest.from_dict(spec)
+        return manifest.to_dict()
+    except Exception:
+        # Fallback: store raw spec if AgentManifest parsing fails
+        return spec
+
+
+def _trigger_agent_embedding(agent) -> None:
+    """Trigger async embedding generation for an agent.
+
+    Best-effort: logs warning on failure but never raises.
+
+    Args:
+        agent: Agent model instance.
+    """
+    try:
+        from execution.services.agent_embedding import trigger_embed_agent
+
+        trigger_embed_agent(agent)
+    except Exception as e:
+        logger.warning(f"[AgentEmbedding] Failed to trigger embedding for {agent.agent_no}: {e}")
+
+
 class CreateMetasoAgentView(APIView):
     """Create a real agent from Metaso agent specification.
 
@@ -943,6 +983,9 @@ class CreateMetasoAgentView(APIView):
         import uuid
         agent_no = f"metaso_{uuid.uuid4().hex[:8]}"
 
+        # Build manifest_json from spec
+        manifest_json = _build_manifest_json_from_spec(spec)
+
         # Create the agent with full spec data for matching
         agent = Agent.objects.create(
             name=spec['name'],
@@ -956,9 +999,13 @@ class CreateMetasoAgentView(APIView):
             tags=spec.get('tags', spec.get('skills', [])),
             domains=spec.get('domains', []),
             profile_json=spec,
+            manifest_json=manifest_json,
             source_type=Agent.SourceType.METASO,
             tenant=tenant,
         )
+
+        # Trigger async embedding generation
+        _trigger_agent_embedding(agent)
 
         # Return created agent
         agent_serializer = AgentSerializer(agent)
@@ -1016,6 +1063,9 @@ class BatchCreateMetasoAgentView(APIView):
                 # Generate a unique agent_no
                 agent_no = f"metaso_{uuid.uuid4().hex[:8]}"
 
+                # Build manifest_json from spec
+                manifest_json = _build_manifest_json_from_spec(spec)
+
                 # Create the agent with full spec data for matching
                 agent = Agent.objects.create(
                     name=spec['name'],
@@ -1029,9 +1079,13 @@ class BatchCreateMetasoAgentView(APIView):
                     tags=spec.get('tags', spec.get('skills', [])),
                     domains=spec.get('domains', []),
                     profile_json=spec,
+                    manifest_json=manifest_json,
                     source_type=Agent.SourceType.METASO,
                     tenant=tenant,
                 )
+
+                # Trigger async embedding generation
+                _trigger_agent_embedding(agent)
 
                 results.append({
                     'role': role,

@@ -7,3 +7,6 @@ __all__ = [
     "AgentSyncService",
     "AgentRegistryService",
 ]
+
+# agent_embedding is imported lazily to avoid import-time side effects
+# Usage: from execution.services.agent_embedding import trigger_embed_agent

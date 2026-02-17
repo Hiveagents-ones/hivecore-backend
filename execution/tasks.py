@@ -554,7 +554,8 @@ def _collect_agent_skill_ids(project) -> list[str]:
     """Collect external skill IDs from all Agents in a project.
 
     Iterates through project's TeamMembers and collects skill IDs
-    from each Agent's ``profile_json.skill_ids`` field, deduplicating.
+    from each Agent's ``profile_json.skill_ids`` field, with manifest
+    fallback when DB data is missing.
 
     Args:
         project: Django Project instance.
@@ -577,6 +578,24 @@ def _collect_agent_skill_ids(project) -> list[str]:
                 continue
             profile = tm.agent.profile_json or {}
             skill_ids = profile.get("skill_ids", [])
+
+            # Fallback: read from manifest if DB has no skill_ids
+            if not skill_ids:
+                manifest_path = profile.get("manifest_path") or getattr(
+                    tm.agent, "manifest_path", None
+                )
+                if manifest_path:
+                    try:
+                        import json
+                        from pathlib import Path
+
+                        mp = Path(manifest_path)
+                        if mp.is_file():
+                            data = json.loads(mp.read_text(encoding="utf-8"))
+                            skill_ids = data.get("skill_ids", [])
+                    except Exception:
+                        pass
+
             all_ids.update(skill_ids)
 
         logger.info(
@@ -852,11 +871,79 @@ def _build_init_commands(
                 'critical': False,
             })
 
+    # 6. Agent manifests → restore from DB to container filesystem
+    agent_manifests = _collect_agent_manifests_from_db(project)
+    if agent_manifests:
+        commands.append({
+            'step': 'manifests_mkdir',
+            'command': 'mkdir -p /workspace/deliverables/agents',
+            'timeout': 10,
+            'critical': False,
+        })
+        for agent_id, manifest_data in agent_manifests.items():
+            manifest_json_str = json.dumps(
+                manifest_data, ensure_ascii=False, indent=2,
+            )
+            agent_manifest_dir = f"/workspace/deliverables/agents/{agent_id}"
+            commands.append({
+                'step': f'manifest_{agent_id}',
+                'command': f'mkdir -p {agent_manifest_dir}',
+                'timeout': 10,
+                'critical': False,
+            })
+            commands.append({
+                'step': f'manifest_{agent_id}_write',
+                'write_file': {
+                    'path': f'{agent_manifest_dir}/manifest.json',
+                    'content': manifest_json_str,
+                    'encoding': 'utf-8',
+                },
+                'timeout': 10,
+                'critical': False,
+            })
+
     logger.info(
         f"[_build_init_commands] Built {len(commands)} init commands "
         f"for project {project.id}"
     )
     return commands
+
+
+def _collect_agent_manifests_from_db(project) -> dict[str, dict]:
+    """Collect agent manifests from DB for container initialization.
+
+    Fetches manifest_json for all agents assigned to the project's team.
+
+    Args:
+        project: Django Project instance.
+
+    Returns:
+        `dict[str, dict]`:
+            Mapping of agent_id -> manifest dict.
+    """
+    from api.models import TeamMember
+
+    manifests = {}
+    try:
+        members = TeamMember.objects.filter(
+            project=project,
+        ).select_related('agent')
+
+        for member in members:
+            agent = member.agent
+            if agent and agent.manifest_json:
+                agent_key = agent.runtime_agent_id or agent.agent_no
+                manifests[agent_key] = agent.manifest_json
+
+        if manifests:
+            logger.info(
+                f"[_collect_agent_manifests_from_db] "
+                f"Collected {len(manifests)} manifests for project {project.id}"
+            )
+    except Exception as e:
+        logger.warning(f"[_collect_agent_manifests_from_db] Failed: {e}")
+
+    return manifests
 
 
 def _push_init_task_to_container(
@@ -1523,11 +1610,17 @@ def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = N
 - `search_keywords`: 具体需要搜索的关键词列表（2-5个）
 - 如果失败原因是代码质量问题，可以省略这两个字段"""
 
-    return f"""你是一个严格的项目验收专家。请对当前工作区的项目交付物进行全面验收。
+    return f"""你是一个严格的项目验收专家，同时具备**开发者视角**和**最终用户视角**。请对当前工作区的项目交付物进行全面验收。
 {previous_feedback_section}
 
 ## 用户需求
 {requirement}
+
+## 验收纪律（违反任何一条将导致验收报告无效）
+
+1. **禁止编造验证过程**：你写在报告中的每一个验证结论，都必须有对应的实际操作（执行命令、打开文件、运行程序等）。**绝对不允许**声称你执行了某个操作但实际上没有执行。如果你无法执行某个验证步骤（例如没有浏览器），必须如实说明"未能执行"，而不是编造测试结果。
+2. **证据链要求**：每个"通过"或"未通过"的判定，必须附带你实际执行的命令及其输出摘要。仅凭阅读代码做出的判断必须标注为"静态分析"，不能等同于"运行验证通过"。
+3. **必须实际执行验证**：不要只阅读代码就下结论。你必须尝试实际运行、构建、或启动交付物，观察真实的运行结果。如果交付物是代码，运行它；如果是文档，检查其可读性和完整性。
 
 ## 验收步骤
 
@@ -1538,31 +1631,74 @@ def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = N
 - 识别交付物的类型和组成（例如：代码项目、文档、数据文件、设计稿等）
 - 检查关键交付物是否存在且非空
 
-### 2. 交付物质量检查（根据交付物类型选择适用项）
+### 2. 开发者视角：交付物质量检查（根据交付物类型选择适用项）
 - **如果是代码项目**：检查语法正确性、依赖是否完整、能否正常构建或运行
 - **如果是文档/报告**：检查内容结构是否完整、是否有实质性内容而非占位符
 - **如果包含数据**：检查数据量是否合理、是否存在明显的重复或模式化填充
 - 根据交付物实际类型，选择合适的验证方式
+- **如果检查发现问题**：请提供具体的、可操作的修复建议（包括涉及的文件、代码位置、修复方向），而非仅描述问题
+
+**多人协作产物专项检查**（本项目由多个 Agent 分工后合并而成，容易出现以下问题）：
+- 重复的变量声明、函数定义、类定义（不同 Agent 可能各自声明了同名内容）
+- 互相覆盖或冲突的逻辑（后一个 Agent 的代码可能破坏前一个的功能）
+- 不一致的风格、命名、或技术选型
+- 请特别留意文件中是否存在上述合并冲突类问题
 
 {requirement_check_section}
 
-### 4. 综合评估
-- 结合以上检查结果，评估交付物整体是否满足用户需求
-- 如果交付物存在但内容与需求主题完全不一致，应判定为不通过
+### 4. 用户视角：最终用户体验验证（与需求验证同等重要）
+
+**核心原则**：不要只从开发者角度读代码——请站在最终用户的立场，**实际尝试使用**这个产品。
+
+请根据交付物类型进行用户视角验证：
+
+- **如果是有界面的产品**（Web 应用、移动端、桌面端等）：
+  - 尝试启动或打开产品，以用户身份体验核心功能流程
+  - 检查界面布局是否合理、视觉呈现是否美观、交互是否流畅自然
+  - 关注首次使用体验：用户能否直观地理解如何操作？
+  - 如果你有可用的工具能打开页面、运行程序或截图，请优先使用
+
+- **如果是 API/后端服务**：
+  - 模拟调用方视角，检查接口是否易于理解和使用
+  - 检查错误提示是否友好、文档是否清晰
+
+- **如果是文档/报告**：
+  - 以读者视角阅读，检查逻辑是否清晰、结论是否有说服力
+  - 检查排版、格式是否专业易读
+
+- **如果是工具/脚本**：
+  - 以使用者视角检查，运行是否顺畅、输出是否清晰
+  - 检查使用说明是否完整
+
+⚠️ **再次提醒**：如果你没有实际运行/打开产品，不要声称你做了。在报告中如实标注你执行了哪些验证、哪些因环境限制未能执行。
+
+### 5. 综合评估（双视角）
+
+**开发者视角总结**：
+- 交付物的技术质量如何？有哪些需要修复的技术问题？
+- 如果有问题，给出具体的修复建议（文件、位置、方向）
+
+**用户视角总结**：
+- 最终用户拿到这个交付物，能否直接使用？体验如何？
+- 产品是否达到了用户期望的效果？
+- 如果体验不佳，指出具体的体验问题和改进方向
 
 {output_format_section}
 
-**评分标准（严格执行）**:
-- 1.0: 完全满足需求，所有要点都已覆盖，无明显问题
-- 0.8-0.9: 覆盖了大部分核心要点，有小问题但不影响主要使用
-- 0.6-0.7: 覆盖了部分要点，但有明显缺失或问题
-- 0.3-0.5: 仅有框架性内容，核心要点缺失严重
-- 0.0-0.2: 交付物与用户需求完全不匹配
+**评分标准（严格执行，综合开发者+用户两个视角）**:
+- 1.0: 技术质量优秀且用户体验出色，完全满足需求，**且经过实际运行验证无任何错误**
+- 0.8-0.9: 技术上基本完善，用户可以正常使用，有小问题但不影响核心体验
+- 0.6-0.7: 技术上部分完成，用户勉强可用但体验有明显不足
+- 0.3-0.5: 技术框架存在但不完整，用户无法正常使用核心功能
+- 0.0-0.2: 交付物与用户需求完全不匹配，或完全无法运行/使用
 
 **关键规则**:
 - 如果交付物的实际内容与用户需求描述的**主题不一致**（例如用户要求做 A 但交付物是完全无关的 B），score 必须 <= 0.2，passed 必须为 false
 - **内容真实性**：如果发现交付物中存在大量占位符、虚假数据、重复填充等问题，score 应酌情下调
 - 交付物存在**不等于**满足需求，必须验证实际内容与需求的匹配度
+- **用户体验是核心判据**：即使代码能运行，如果用户体验严重不佳（界面混乱、操作不直观、功能不可达），也应扣分
+- **修复建议必须具体**：验收未通过时，开发者视角要给出可操作的修复路径，用户视角要说明期望的体验标准
+- **仅凭阅读代码不能判定为"运行正常"**：如果你没有实际运行交付物，不能在报告中声称"运行正常"或"功能正常"。必须如实标注验证方式（静态分析 vs 运行验证）
 
 请开始验收。
 """
@@ -2667,8 +2803,12 @@ def execute_tool_task_async(
         _record_tool_failure(checkpoint, tool_call, error_msg, execution_round_id, is_acceptance)
         return {'status': 'error', 'error': error_msg}
 
-    # 获取 agent_id
+    # 获取 agent_id 和 node_id
     agent_id = checkpoint.agent_id
+    node_id = checkpoint.node_id
+
+    # 构建 worktree 唯一标识: {agent_id}_{node_id}，确保每个 task node 有独立 worktree
+    worktree_id = f"{agent_id}_{node_id}" if agent_id and node_id else agent_id
 
     # 构建 worktree_dir（如果启用了并行执行）
     # 验收任务使用 delivery 目录（包含所有 agent 合并后的代码）
@@ -2683,10 +2823,10 @@ def execute_tool_task_async(
             f"using delivery directory: {worktree_dir}"
         )
     elif parallel_enabled and agent_id:
-        worktree_dir = f"/workspace/working/{agent_id}"
+        worktree_dir = f"/workspace/working/{worktree_id}"
         logger.info(
             f"[execute_tool_task_async] Parallel mode enabled (STRICT), "
-            f"creating worktree: {worktree_dir}"
+            f"creating worktree: {worktree_dir} (node: {node_id})"
         )
 
         # 创建 agent worktree（必须成功）
@@ -2710,21 +2850,21 @@ def execute_tool_task_async(
                 _record_tool_failure(checkpoint, tool_call, error_msg, execution_round_id, is_acceptance)
                 return {'status': 'error', 'error': error_msg}
 
-            # Create worktree for this agent (REQUIRED)
-            worktree_success = async_to_sync(workspace.create_agent_worktree)(agent_id)
+            # Create worktree for this agent+node (REQUIRED)
+            worktree_success = async_to_sync(workspace.create_agent_worktree)(worktree_id)
             if not worktree_success:
                 error_msg = (
-                    f"Failed to create worktree for agent {agent_id}. "
+                    f"Failed to create worktree for {worktree_id}. "
                     f"Multi-agent isolation requires successful worktree creation."
                 )
                 logger.error(f"[execute_tool_task_async] {error_msg}")
                 _record_tool_failure(checkpoint, tool_call, error_msg, execution_round_id, is_acceptance)
                 return {'status': 'error', 'error': error_msg}
 
-            logger.info(f"[execute_tool_task_async] Successfully created worktree for {agent_id}")
+            logger.info(f"[execute_tool_task_async] Successfully created worktree for {worktree_id}")
 
         except Exception as e:
-            error_msg = f"Worktree creation failed with exception for agent {agent_id}: {e}"
+            error_msg = f"Worktree creation failed with exception for {worktree_id}: {e}"
             logger.error(f"[execute_tool_task_async] {error_msg}")
             _record_tool_failure(checkpoint, tool_call, error_msg, execution_round_id, is_acceptance)
             return {'status': 'error', 'error': error_msg}
@@ -3424,30 +3564,32 @@ def agent_reasoning_task(
                 checkpoint.mark_completed()
 
             # Commit and merge agent changes to main (for worktree mode)
+            # 使用 {agent_id}_{node_id} 作为 worktree 标识，与创建时一致
             parallel_enabled = execution_round.ecs_context.get('parallel_execution', False)
             if parallel_enabled:
+                worktree_id = f"{agent_id}_{node_id}"
                 try:
                     # Step 1: Commit agent's changes
                     commit_success = async_to_sync(workspace.commit_agent_changes)(
-                        agent_id,
-                        f"Agent {agent_id} completed task"
+                        worktree_id,
+                        f"Agent {agent_id} completed task (node: {node_id})"
                     )
                     if commit_success:
-                        logger.info(f"[agent_reasoning_task] Committed changes for {agent_id}")
+                        logger.info(f"[agent_reasoning_task] Committed changes for {worktree_id}")
                     else:
-                        logger.warning(f"[agent_reasoning_task] No changes to commit for {agent_id}")
+                        logger.warning(f"[agent_reasoning_task] No changes to commit for {worktree_id}")
 
                     # Step 2: Merge agent branch to main
-                    merge_result = async_to_sync(workspace.merge_agent_to_main)(agent_id)
+                    merge_result = async_to_sync(workspace.merge_agent_to_main)(worktree_id)
                     if merge_result.success:
-                        logger.info(f"[agent_reasoning_task] Merged {agent_id} to main")
+                        logger.info(f"[agent_reasoning_task] Merged {worktree_id} to main")
                     else:
                         logger.warning(
-                            f"[agent_reasoning_task] Merge failed for {agent_id}: "
+                            f"[agent_reasoning_task] Merge failed for {worktree_id}: "
                             f"{merge_result.message}, conflicts: {merge_result.conflicts}"
                         )
                 except Exception as merge_err:
-                    logger.warning(f"[agent_reasoning_task] Commit/merge failed for {agent_id}: {merge_err}")
+                    logger.warning(f"[agent_reasoning_task] Commit/merge failed for {worktree_id}: {merge_err}")
 
             # Sync filetree after agent completion
             try:

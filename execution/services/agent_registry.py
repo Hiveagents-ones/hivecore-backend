@@ -243,6 +243,9 @@ class AgentRegistryService:
                     registered_count += 1
                     logger.info(f"[AgentRegistryService] Registered built-in agent: {manifest.id}")
 
+                    # Sync manifest to DB
+                    cls._sync_builtin_manifest_to_db(manifest)
+
             # 保存注册表
             if registered_count > 0:
                 registry.save(registry_path)
@@ -252,6 +255,54 @@ class AgentRegistryService:
         except Exception as e:
             logger.error(f"[AgentRegistryService] Failed to register built-in agents: {e}")
             return 0
+
+    @classmethod
+    def _sync_builtin_manifest_to_db(cls, manifest) -> None:
+        """Sync a built-in agent manifest to the Django DB.
+
+        Creates or updates the Agent record with manifest_json.
+        Best-effort: logs warning on failure.
+
+        Args:
+            manifest: AgentManifest instance.
+        """
+        try:
+            from api.models import Agent
+
+            agent, created = Agent.objects.update_or_create(
+                runtime_agent_id=manifest.id,
+                defaults={
+                    'name': manifest.name,
+                    'agent_no': manifest.id if not Agent.objects.filter(
+                        agent_no=manifest.id,
+                    ).exclude(runtime_agent_id=manifest.id).exists() else f"builtin_{manifest.id}",
+                    'duty': ', '.join(manifest.domains) if manifest.domains else '',
+                    'detail': manifest.description or manifest.name,
+                    'tags': list(manifest.skills) if manifest.skills else [],
+                    'domains': list(manifest.domains) if manifest.domains else [],
+                    'manifest_path': str(manifest.manifest_path) if manifest.manifest_path else '',
+                    'manifest_json': manifest.to_dict(),
+                    'source_type': Agent.SourceType.PREDEFINED,
+                },
+            )
+            action = 'Created' if created else 'Updated'
+            logger.info(
+                f"[AgentRegistryService] {action} DB record for built-in agent: {manifest.id}"
+            )
+
+            # Trigger embedding generation
+            try:
+                from execution.services.agent_embedding import trigger_embed_agent
+
+                trigger_embed_agent(agent)
+            except Exception as ee:
+                logger.warning(
+                    f"[AgentRegistryService] Failed to trigger embedding for {manifest.id}: {ee}"
+                )
+        except Exception as e:
+            logger.warning(
+                f"[AgentRegistryService] Failed to sync built-in manifest to DB: {e}"
+            )
 
     @classmethod
     def initialize_registry(cls) -> dict:

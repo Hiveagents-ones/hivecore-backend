@@ -841,16 +841,59 @@ mcp_save_to_profile: 将 MCP 配置保存到当前 Agent profile
                 profile = agent.profile_json or {}
                 existing = set(profile.get("skill_ids", []))
                 existing.update(skill_ids)
-                profile["skill_ids"] = sorted(existing)
+                merged_ids = sorted(existing)
+                profile["skill_ids"] = merged_ids
                 agent.profile_json = profile
                 agent.save(update_fields=["profile_json"])
+
+                # Sync skill_ids to manifest.json if available
+                manifest_synced = False
+                manifest_path = profile.get("manifest_path") or getattr(agent, "manifest_path", None)
+                if manifest_path:
+                    try:
+                        from pathlib import Path
+                        import json
+
+                        mp = Path(manifest_path)
+                        if mp.is_file():
+                            data = json.loads(mp.read_text(encoding="utf-8"))
+                            data["skill_ids"] = merged_ids
+                            mp.write_text(
+                                json.dumps(data, ensure_ascii=False, indent=2),
+                                encoding="utf-8",
+                            )
+                            manifest_synced = True
+                    except Exception as me:
+                        logger.warning("Failed to sync skill_ids to manifest: %s", me)
+
+                # Sync manifest_json to DB if available
+                db_manifest_synced = False
+                if agent.manifest_json:
+                    try:
+                        mj = dict(agent.manifest_json)
+                        mj["skill_ids"] = merged_ids
+                        agent.manifest_json = mj
+                        agent.save(update_fields=["manifest_json"])
+                        db_manifest_synced = True
+                    except Exception as dme:
+                        logger.warning("Failed to sync skill_ids to manifest_json: %s", dme)
+
+                # Trigger embedding update (skills change affects profile)
+                try:
+                    from execution.services.agent_embedding import trigger_embed_agent
+
+                    trigger_embed_agent(agent)
+                except Exception as ee:
+                    logger.warning("Failed to trigger embedding update: %s", ee)
 
                 return self._json_response({
                     "success": True,
                     "message": f"已为 {agent.agent_no} ({agent.name}) 关联 {len(skill_ids)} 个 Skills",
                     "agent_id": str(agent.id),
                     "agent_no": agent.agent_no,
-                    "skill_ids": profile["skill_ids"],
+                    "skill_ids": merged_ids,
+                    "manifest_synced": manifest_synced,
+                    "db_manifest_synced": db_manifest_synced,
                     "hint": "ECS 容器启动时将自动执行 npx skills add 安装",
                 })
             except Exception as exc:
