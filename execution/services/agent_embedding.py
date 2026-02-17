@@ -141,7 +141,7 @@ def _embed_texts_sync(texts: list[str]) -> list[list[float]]:
         "encoding_format": "float",
     }
 
-    resp = http_requests.post(url, headers=headers, json=payload, timeout=30)
+    resp = http_requests.post(url, headers=headers, json=payload, timeout=5)
     resp.raise_for_status()
     data = resp.json()
 
@@ -252,6 +252,8 @@ async def search_similar_agents(
         `list[dict[str, Any]]`:
             List of dicts with keys: agent_id, score, content.
     """
+    import asyncio
+
     query_embedding = await embed_requirement_text(requirement_text)
     if not query_embedding:
         return []
@@ -268,10 +270,14 @@ async def search_similar_agents(
     )
 
     try:
-        results = await store.search(
-            query_embedding=query_embedding,
-            limit=limit,
-            score_threshold=score_threshold if score_threshold > 0 else None,
+        # Wrap search with a 4-second timeout to prevent hanging
+        results = await asyncio.wait_for(
+            store.search(
+                query_embedding=query_embedding,
+                limit=limit,
+                score_threshold=score_threshold if score_threshold > 0 else None,
+            ),
+            timeout=4.0,
         )
 
         return [
@@ -282,8 +288,14 @@ async def search_similar_agents(
             }
             for doc in results
         ]
+    except asyncio.TimeoutError:
+        logger.warning("[AgentEmbedding] PgVectorStore search timed out (4s)")
+        return []
     finally:
-        await store.close()
+        try:
+            await asyncio.wait_for(store.close(), timeout=2.0)
+        except (asyncio.TimeoutError, Exception):
+            pass
 
 
 async def embed_and_store_agent(agent) -> bool:

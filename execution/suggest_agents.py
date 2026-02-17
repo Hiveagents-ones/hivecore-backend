@@ -444,12 +444,18 @@ def _find_best_library_agent_for_role(
     return _find_best_library_agent_text(role, skills, domains)
 
 
+_VECTOR_SEARCH_DISABLED = False  # Set True on first failure to avoid repeated hangs
+
+
 def _find_best_library_agent_vector(
     role: str,
     skills: list[str],
     domains: list[str],
 ) -> dict[str, Any] | None:
     """Find best matching agent using vector similarity search.
+
+    Includes a 5-second timeout to avoid blocking the SSE stream.
+    Auto-disables after first failure to avoid repeated slow failures.
 
     Args:
         role (`str`): The requested role name.
@@ -459,8 +465,13 @@ def _find_best_library_agent_vector(
     Returns:
         `dict[str, Any] | None`: Best matching agent dict or None.
     """
+    global _VECTOR_SEARCH_DISABLED
+    if _VECTOR_SEARCH_DISABLED:
+        return None
+
     try:
         import asyncio
+        import concurrent.futures
         from execution.services.agent_embedding import search_similar_agents
 
         # Build query text from role + skills + domains
@@ -471,25 +482,15 @@ def _find_best_library_agent_vector(
             query_parts.extend(domains)
         query_text = " ".join(query_parts)
 
-        # Run async search
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-
-        if loop and loop.is_running():
-            # Already in async context, run in new loop
-            new_loop = asyncio.new_event_loop()
-            try:
-                results = new_loop.run_until_complete(
-                    search_similar_agents(query_text, limit=5)
-                )
-            finally:
-                new_loop.close()
-        else:
-            results = asyncio.run(
+        # Run async search with a strict 5-second timeout
+        def _run_search():
+            return asyncio.run(
                 search_similar_agents(query_text, limit=5)
             )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(_run_search)
+            results = future.result(timeout=5)
 
         if not results:
             logger.debug("[Agent Vector] No vector search results")
@@ -538,8 +539,18 @@ def _find_best_library_agent_vector(
 
         return None
 
+    except concurrent.futures.TimeoutError:
+        _VECTOR_SEARCH_DISABLED = True
+        logger.warning(
+            "[Agent Vector] Vector search timed out (5s), disabling for this process"
+        )
+        return None
     except Exception as e:
-        logger.warning(f"[Agent Vector] Vector search failed, will fallback: {e}")
+        _VECTOR_SEARCH_DISABLED = True
+        logger.warning(
+            f"[Agent Vector] Vector search failed, disabling for this process: "
+            f"{type(e).__name__}: {e}"
+        )
         return None
 
 
