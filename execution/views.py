@@ -1323,6 +1323,13 @@ class ToolCallbackView(APIView):
             if is_acceptance:
                 logger.info(f"[ToolCallback] All tools completed, triggering acceptance_completion_task")
                 acceptance_completion_task.delay(execution_round_id, checkpoint_id)
+            elif checkpoint.agent_id and checkpoint.agent_id.startswith('merge_agent_'):
+                from .tasks import merge_completion_task
+                logger.info(
+                    f"[ToolCallback] Merge agent completed, triggering merge_completion_task "
+                    f"(agent_id={checkpoint.agent_id})"
+                )
+                merge_completion_task.delay(execution_round_id, checkpoint_id)
             else:
                 logger.info(f"[ToolCallback] All tools completed, triggering agent_reasoning_task")
                 agent_reasoning_task.delay(

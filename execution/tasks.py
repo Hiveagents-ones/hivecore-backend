@@ -1610,95 +1610,21 @@ def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = N
 - `search_keywords`: 具体需要搜索的关键词列表（2-5个）
 - 如果失败原因是代码质量问题，可以省略这两个字段"""
 
-    return f"""你是一个严格的项目验收专家，同时具备**开发者视角**和**最终用户视角**。请对当前工作区的项目交付物进行全面验收。
+    return f"""你是一个严格的项目验收专家，同时具备**开发者视角**和**最终用户视角**。
+请严格遵循 acceptance skill 中定义的验收纪律和验收步骤，对当前工作区的项目交付物进行全面验收。
 {previous_feedback_section}
 
 ## 用户需求
 {requirement}
 
-## 验收纪律（违反任何一条将导致验收报告无效）
-
-1. **禁止编造验证过程**：你写在报告中的每一个验证结论，都必须有对应的实际操作（执行命令、打开文件、运行程序等）。**绝对不允许**声称你执行了某个操作但实际上没有执行。如果你无法执行某个验证步骤（例如没有浏览器），必须如实说明"未能执行"，而不是编造测试结果。
-2. **证据链要求**：每个"通过"或"未通过"的判定，必须附带你实际执行的命令及其输出摘要。仅凭阅读代码做出的判断必须标注为"静态分析"，不能等同于"运行验证通过"。
-3. **必须实际执行验证**：不要只阅读代码就下结论。你必须尝试实际运行、构建、或启动交付物，观察真实的运行结果。如果交付物是代码，运行它；如果是文档，检查其可读性和完整性。
-
 ## 验收步骤
 
-请按以下步骤执行验收，**每一步都必须严格对照用户需求**：
-
-### 1. 交付物概览
-- 列出工作区中的所有文件和目录结构
-- 识别交付物的类型和组成（例如：代码项目、文档、数据文件、设计稿等）
-- 检查关键交付物是否存在且非空
-
-### 2. 开发者视角：交付物质量检查（根据交付物类型选择适用项）
-- **如果是代码项目**：检查语法正确性、依赖是否完整、能否正常构建或运行
-- **如果是文档/报告**：检查内容结构是否完整、是否有实质性内容而非占位符
-- **如果包含数据**：检查数据量是否合理、是否存在明显的重复或模式化填充
-- 根据交付物实际类型，选择合适的验证方式
-- **如果检查发现问题**：请提供具体的、可操作的修复建议（包括涉及的文件、代码位置、修复方向），而非仅描述问题
-
-**多人协作产物专项检查**（本项目由多个 Agent 分工后合并而成，容易出现以下问题）：
-- 重复的变量声明、函数定义、类定义（不同 Agent 可能各自声明了同名内容）
-- 互相覆盖或冲突的逻辑（后一个 Agent 的代码可能破坏前一个的功能）
-- 不一致的风格、命名、或技术选型
-- 请特别留意文件中是否存在上述合并冲突类问题
+请按 acceptance skill 定义的步骤 1-5 执行验收，**每一步都必须严格对照用户需求**。
+以下是本次验收的具体需求清单：
 
 {requirement_check_section}
 
-### 4. 用户视角：最终用户体验验证（与需求验证同等重要）
-
-**核心原则**：不要只从开发者角度读代码——请站在最终用户的立场，**实际尝试使用**这个产品。
-
-请根据交付物类型进行用户视角验证：
-
-- **如果是有界面的产品**（Web 应用、移动端、桌面端等）：
-  - 尝试启动或打开产品，以用户身份体验核心功能流程
-  - 检查界面布局是否合理、视觉呈现是否美观、交互是否流畅自然
-  - 关注首次使用体验：用户能否直观地理解如何操作？
-  - 如果你有可用的工具能打开页面、运行程序或截图，请优先使用
-
-- **如果是 API/后端服务**：
-  - 模拟调用方视角，检查接口是否易于理解和使用
-  - 检查错误提示是否友好、文档是否清晰
-
-- **如果是文档/报告**：
-  - 以读者视角阅读，检查逻辑是否清晰、结论是否有说服力
-  - 检查排版、格式是否专业易读
-
-- **如果是工具/脚本**：
-  - 以使用者视角检查，运行是否顺畅、输出是否清晰
-  - 检查使用说明是否完整
-
-⚠️ **再次提醒**：如果你没有实际运行/打开产品，不要声称你做了。在报告中如实标注你执行了哪些验证、哪些因环境限制未能执行。
-
-### 5. 综合评估（双视角）
-
-**开发者视角总结**：
-- 交付物的技术质量如何？有哪些需要修复的技术问题？
-- 如果有问题，给出具体的修复建议（文件、位置、方向）
-
-**用户视角总结**：
-- 最终用户拿到这个交付物，能否直接使用？体验如何？
-- 产品是否达到了用户期望的效果？
-- 如果体验不佳，指出具体的体验问题和改进方向
-
 {output_format_section}
-
-**评分标准（严格执行，综合开发者+用户两个视角）**:
-- 1.0: 技术质量优秀且用户体验出色，完全满足需求，**且经过实际运行验证无任何错误**
-- 0.8-0.9: 技术上基本完善，用户可以正常使用，有小问题但不影响核心体验
-- 0.6-0.7: 技术上部分完成，用户勉强可用但体验有明显不足
-- 0.3-0.5: 技术框架存在但不完整，用户无法正常使用核心功能
-- 0.0-0.2: 交付物与用户需求完全不匹配，或完全无法运行/使用
-
-**关键规则**:
-- 如果交付物的实际内容与用户需求描述的**主题不一致**（例如用户要求做 A 但交付物是完全无关的 B），score 必须 <= 0.2，passed 必须为 false
-- **内容真实性**：如果发现交付物中存在大量占位符、虚假数据、重复填充等问题，score 应酌情下调
-- 交付物存在**不等于**满足需求，必须验证实际内容与需求的匹配度
-- **用户体验是核心判据**：即使代码能运行，如果用户体验严重不佳（界面混乱、操作不直观、功能不可达），也应扣分
-- **修复建议必须具体**：验收未通过时，开发者视角要给出可操作的修复路径，用户视角要说明期望的体验标准
-- **仅凭阅读代码不能判定为"运行正常"**：如果你没有实际运行交付物，不能在报告中声称"运行正常"或"功能正常"。必须如实标注验证方式（静态分析 vs 运行验证）
 
 请开始验收。
 """
@@ -2822,6 +2748,13 @@ def execute_tool_task_async(
             f"[execute_tool_task_async] Acceptance task, "
             f"using delivery directory: {worktree_dir}"
         )
+    elif agent_id and agent_id.startswith('merge_agent_'):
+        # Merge agent: 在 /workspace/delivery 上合并
+        worktree_dir = "/workspace/delivery"
+        logger.info(
+            f"[execute_tool_task_async] Merge agent task, "
+            f"using delivery directory: {worktree_dir}"
+        )
     elif parallel_enabled and agent_id:
         worktree_dir = f"/workspace/working/{worktree_id}"
         logger.info(
@@ -3563,13 +3496,13 @@ def agent_reasoning_task(
             if checkpoint:
                 checkpoint.mark_completed()
 
-            # Commit and merge agent changes to main (for worktree mode)
+            # Commit agent changes (for worktree mode)
             # 使用 {agent_id}_{node_id} 作为 worktree 标识，与创建时一致
+            # 注意：不再自动 merge，合并由 merge_agent_task 统一处理
             parallel_enabled = execution_round.ecs_context.get('parallel_execution', False)
             if parallel_enabled:
                 worktree_id = f"{agent_id}_{node_id}"
                 try:
-                    # Step 1: Commit agent's changes
                     commit_success = async_to_sync(workspace.commit_agent_changes)(
                         worktree_id,
                         f"Agent {agent_id} completed task (node: {node_id})"
@@ -3579,17 +3512,10 @@ def agent_reasoning_task(
                     else:
                         logger.warning(f"[agent_reasoning_task] No changes to commit for {worktree_id}")
 
-                    # Step 2: Merge agent branch to main
-                    merge_result = async_to_sync(workspace.merge_agent_to_main)(worktree_id)
-                    if merge_result.success:
-                        logger.info(f"[agent_reasoning_task] Merged {worktree_id} to main")
-                    else:
-                        logger.warning(
-                            f"[agent_reasoning_task] Merge failed for {worktree_id}: "
-                            f"{merge_result.message}, conflicts: {merge_result.conflicts}"
-                        )
-                except Exception as merge_err:
-                    logger.warning(f"[agent_reasoning_task] Commit/merge failed for {worktree_id}: {merge_err}")
+                    # Merge deferred to merge_agent_task (triggered by agent_completion_handler)
+                    logger.info(f"[agent_reasoning_task] Merge deferred to merge_agent_task for {worktree_id}")
+                except Exception as commit_err:
+                    logger.warning(f"[agent_reasoning_task] Commit failed for {worktree_id}: {commit_err}")
 
             # Sync filetree after agent completion
             try:
@@ -3770,42 +3696,65 @@ def agent_completion_handler(
                     'reason': f'Already in {execution_round.execution_phase} phase',
                 }
 
-            # Mark current node as completed, remove from running
+            # Determine execution mode
+            parallel_enabled = (execution_round.ecs_context or {}).get(
+                'parallel_execution', False
+            )
+
             completed_nodes = task_graph_state.get('completed_nodes', [])
             running_nodes = task_graph_state.get('running_nodes', [])
 
-            if node_id not in completed_nodes:
-                completed_nodes.append(node_id)
-            if node_id in running_nodes:
-                running_nodes.remove(node_id)
+            if parallel_enabled:
+                # 并行模式：标记 code_complete（不算 completed，下游不启动）
+                # 合并由 merge_agent_task 处理，合并成功后才标记 completed
+                code_complete = task_graph_state.get('code_complete_nodes', [])
+                if node_id not in code_complete:
+                    code_complete.append(node_id)
+                task_graph_state['code_complete_nodes'] = code_complete
 
-            task_graph_state['completed_nodes'] = completed_nodes
-            task_graph_state['running_nodes'] = running_nodes
+                merge_queue = task_graph_state.get('merge_queue', {})
+                merge_queue[node_id] = 'pending'
+                task_graph_state['merge_queue'] = merge_queue
+
+                # 从 running 移除
+                if node_id in running_nodes:
+                    running_nodes.remove(node_id)
+                task_graph_state['running_nodes'] = running_nodes
+            else:
+                # 单 Agent 模式：原有逻辑，直接标记 completed
+                if node_id not in completed_nodes:
+                    completed_nodes.append(node_id)
+                if node_id in running_nodes:
+                    running_nodes.remove(node_id)
+
+                task_graph_state['completed_nodes'] = completed_nodes
+                task_graph_state['running_nodes'] = running_nodes
 
             total_nodes = len(task_graph_state.get('nodes', []))
             completed_count = len(completed_nodes)
 
             logger.info(
                 f"{tag} Completed: {completed_count}/{total_nodes}, "
-                f"running: {running_nodes}"
+                f"running: {running_nodes}, "
+                f"parallel={parallel_enabled}"
             )
 
-            # Check if all agents are done
-            all_done = all_nodes_completed(task_graph_state)
+            if not parallel_enabled:
+                # 单 Agent 模式：检查是否全部完成，找下游 ready nodes
+                all_done = all_nodes_completed(task_graph_state)
 
-            if not all_done:
-                # Find newly ready nodes, excluding completed AND running
-                ready_nodes = get_ready_nodes_from_state(task_graph_state)
-                excluded = set(completed_nodes) | set(running_nodes)
-                new_ready_nodes = [n for n in ready_nodes if n not in excluded]
+                if not all_done:
+                    ready_nodes = get_ready_nodes_from_state(task_graph_state)
+                    excluded = set(completed_nodes) | set(running_nodes)
+                    new_ready_nodes = [n for n in ready_nodes if n not in excluded]
 
-                for next_node_id in new_ready_nodes:
-                    next_agent_id = get_node_agent_id(task_graph_state, next_node_id)
-                    if next_agent_id:
-                        nodes_to_trigger.append((next_node_id, next_agent_id))
-                        running_nodes.append(next_node_id)
+                    for next_node_id in new_ready_nodes:
+                        next_agent_id = get_node_agent_id(task_graph_state, next_node_id)
+                        if next_agent_id:
+                            nodes_to_trigger.append((next_node_id, next_agent_id))
+                            running_nodes.append(next_node_id)
 
-                task_graph_state['running_nodes'] = running_nodes
+                    task_graph_state['running_nodes'] = running_nodes
 
             # Save all state changes atomically
             execution_round.task_graph_state = task_graph_state
@@ -3843,6 +3792,19 @@ def agent_completion_handler(
         logger.warning(f"{tag} Failed to publish progress: {pub_err}")
 
     # 触发后续任务（事务外，避免在锁内发送 Celery 消息）
+    parallel_enabled = (execution_round.ecs_context or {}).get('parallel_execution', False)
+
+    if parallel_enabled:
+        # 并行模式：触发 merge_agent_task（不触发下游，下游由 _on_merge_success 触发）
+        worktree_id = f"{agent_id}_{node_id}"
+        logger.info(f"{tag} Parallel mode: triggering merge_agent_task for {worktree_id}")
+        merge_agent_task.delay(execution_round_id, agent_id, node_id, worktree_id)
+        return {
+            'status': 'merge_triggered',
+            'completed_count': completed_count,
+            'worktree_id': worktree_id,
+        }
+
     if all_done:
         logger.info(f"{tag} All agents completed, triggering acceptance")
         acceptance_task.delay(execution_round_id)
@@ -3857,6 +3819,699 @@ def agent_completion_handler(
         'completed_count': completed_count,
         'triggered_count': len(nodes_to_trigger),
     }
+
+
+# ============ Merge Agent Tasks ============
+
+
+def _publish_merge_event(execution_round, event_type, node_id, worktree_id,
+                          message='', method='', conflicts=None):
+    """Publish merge-related observability events.
+
+    Args:
+        execution_round: ExecutionRound instance
+        event_type (`str`): Event type (merge_started, merge_success, merge_conflict,
+                            merge_resolved, merge_retry, merge_fallback)
+        node_id (`str`): Node ID being merged
+        worktree_id (`str`): Worktree identifier
+        message (`str`): Human-readable event message
+        method (`str`): Merge method used
+        conflicts (`list[str] | None`): Conflicting file paths
+    """
+    try:
+        from observability.pubsub import publish_event
+        tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
+        if not tenant_id:
+            return
+        data = {
+            'node_id': node_id,
+            'worktree_id': worktree_id,
+            'message': message,
+        }
+        if method:
+            data['method'] = method
+        if conflicts:
+            data['conflicts'] = conflicts[:10]  # Limit for payload size
+            data['conflict_count'] = len(conflicts)
+        publish_event(
+            tenant_id=tenant_id,
+            event_type=event_type,
+            data=data,
+            project_id=str(execution_round.project_id) if execution_round.project_id else None,
+            execution_round_id=str(execution_round.id),
+        )
+    except Exception as e:
+        logger.debug(f"[_publish_merge_event] Failed to publish {event_type}: {e}")
+
+
+def _build_merge_prompt(worktree_id, conflicts, agent_id, node_id):
+    """Build Claude Code prompt for intelligent merge conflict resolution.
+
+    Args:
+        worktree_id (`str`): Worktree identifier (agent_id_node_id)
+        conflicts (`list[str]`): List of conflicting file paths
+        agent_id (`str`): The agent that produced the conflicting code
+        node_id (`str`): The node ID
+
+    Returns:
+        `str`: Merge prompt for Claude Code
+    """
+    conflict_list = "\n".join(f"  - {f}" for f in conflicts)
+    return f"""你是一个代码合并专家。当前有一个 git 合并冲突需要你解决。
+
+## 背景
+Agent `{agent_id}` (node: `{node_id}`) 的代码分支 `{worktree_id}` 需要合并到 delivery/main 分支。
+程序化合并检测到以下文件存在冲突：
+{conflict_list}
+
+## 你的任务
+1. 先查看冲突双方的代码版本：
+   - main 分支版本: `git show main:<file>`
+   - agent 分支版本: `git show {worktree_id}:<file>`
+2. 理解双方代码的意图和功能
+3. 手动执行合并：
+   ```bash
+   cd /workspace/delivery
+   git merge {worktree_id} --no-commit
+   ```
+4. 对每个冲突文件，编辑解决冲突，保留**双方所有功能**
+5. 完成后：
+   ```bash
+   git add .
+   git commit -m "Merge {worktree_id}: resolve conflicts intelligently"
+   ```
+
+## 合并原则
+- **不丢失任何一方的功能代码**
+- 如果两边修改了同一个函数，合并两边的改动
+- 如果两边添加了不同的函数/组件，保留所有
+- 保持代码可运行（语法正确、导入完整）
+- 如果实在无法合并（逻辑完全矛盾），优先保留 main 分支（已合并的代码），并在注释中标注被忽略的部分
+
+## 注意事项
+- 工作目录是 `/workspace/delivery`
+- 不要创建新的分支，直接在当前 main 分支上操作
+- 确保最终没有冲突标记残留（`<<<<<<<`, `=======`, `>>>>>>>>`）
+"""
+
+
+def _on_merge_success(execution_round_id, node_id, worktree_id, method='programmatic'):
+    """Handle successful merge: mark completed, trigger downstream or acceptance.
+
+    Args:
+        execution_round_id (`str`): ExecutionRound UUID
+        node_id (`str`): The node that was merged
+        worktree_id (`str`): Worktree identifier
+        method (`str`): Merge method used ('programmatic', 'claude_code', 'theirs_fallback')
+    """
+    from django.db import transaction
+    from execution.models import ExecutionRound
+    from execution.hivecore_runner import (
+        get_ready_nodes_from_state,
+        get_node_agent_id,
+        all_nodes_completed,
+    )
+
+    tag = "[_on_merge_success]"
+    nodes_to_trigger = []
+
+    try:
+        with transaction.atomic():
+            er = ExecutionRound.objects.select_for_update().select_related(
+                'project', 'tenant'
+            ).get(id=execution_round_id)
+            tgs = er.task_graph_state
+            if not tgs:
+                logger.error(f"{tag} No task_graph_state for {execution_round_id}")
+                return
+
+            # 1. Update merge_queue
+            merge_queue = tgs.get('merge_queue', {})
+            merge_queue[node_id] = 'merged'
+            tgs['merge_queue'] = merge_queue
+
+            # 2. Mark completed (downstream can now start)
+            completed = tgs.get('completed_nodes', [])
+            if node_id not in completed:
+                completed.append(node_id)
+            tgs['completed_nodes'] = completed
+
+            # 3. Find ready downstream nodes
+            running = tgs.get('running_nodes', [])
+            ready = get_ready_nodes_from_state(tgs)
+            excluded = set(completed) | set(running)
+            new_ready = [n for n in ready if n not in excluded]
+            for nid in new_ready:
+                running.append(nid)
+            tgs['running_nodes'] = running
+
+            er.task_graph_state = tgs
+            er.save(update_fields=['task_graph_state', 'updated_at'])
+
+            all_done = all_nodes_completed(tgs)
+
+        total_nodes = len(tgs.get('nodes', []))
+        completed_count = len(completed)
+
+        logger.info(
+            f"{tag} Merge success: node={node_id}, worktree={worktree_id}, "
+            f"method={method}, completed={completed_count}/{total_nodes}, "
+            f"new_ready={new_ready}, all_done={all_done}"
+        )
+
+        # 可观测：merge_success + progress 更新
+        try:
+            _publish_merge_event(er, 'merge_success', node_id, worktree_id,
+                                 message=f'{worktree_id} 合并完成', method=method)
+            progress_percent = int(completed_count / total_nodes * 100) if total_nodes else 0
+            _publish_progress(
+                er,
+                phase='merging',
+                message=f'已合并 {completed_count}/{total_nodes}',
+                progress_percent=progress_percent,
+            )
+        except Exception:
+            pass  # Non-critical
+
+        # Trigger downstream (outside transaction)
+        if all_done:
+            logger.info(f"{tag} All nodes completed, triggering acceptance")
+            acceptance_task.delay(execution_round_id)
+        else:
+            for nid in new_ready:
+                aid = get_node_agent_id(tgs, nid)
+                if aid:
+                    logger.info(f"{tag} Triggering downstream: node={nid}, agent={aid}")
+                    agent_reasoning_task.delay(execution_round_id, aid, nid)
+
+    except Exception as e:
+        logger.error(f"{tag} Failed: {e}")
+        import traceback
+        logger.error(f"{tag} Traceback: {traceback.format_exc()}")
+
+
+def _send_conflict_to_agent(execution_round_id, agent_id, node_id, worktree_id,
+                             conflicts, retry_count):
+    """Send merge conflict back to the original agent for fixing.
+
+    Syncs delivery to agent worktree and re-triggers the agent with conflict context.
+
+    Args:
+        execution_round_id (`str`): ExecutionRound UUID
+        agent_id (`str`): The agent to fix the conflict
+        node_id (`str`): The node ID
+        worktree_id (`str`): Worktree identifier
+        conflicts (`list[str]`): Conflicting file paths
+        retry_count (`int`): Current retry count
+    """
+    from django.db import transaction
+    from execution.models import ExecutionRound
+
+    tag = "[_send_conflict_to_agent]"
+
+    try:
+        # Sync delivery (merged code) to agent worktree so agent sees latest state
+        from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+        from asgiref.sync import async_to_sync
+
+        er = ExecutionRound.objects.select_related('project', 'tenant').get(
+            id=execution_round_id
+        )
+        ecs_context = er.ecs_context or {}
+        workspace = AWSRuntimeWorkspace(
+            execution_id=f"exec-{execution_round_id[:8]}",
+            tenant_id=str(er.tenant_id) if er.tenant_id else 'default',
+            project_id=str(er.project_id),
+            cluster_name=ecs_context.get('cluster', 'hivecore-cluster'),
+            task_definition="hivecore-sandbox",
+            region=ecs_context.get('region', 'ap-northeast-1'),
+        )
+        attach_success = async_to_sync(workspace.attach)(ecs_context.get('task_arn'))
+        if attach_success:
+            async_to_sync(workspace.sync_delivery_to_agent_worktree)(worktree_id)
+            logger.info(f"{tag} Synced delivery to agent worktree {worktree_id}")
+
+        # Update task_graph_state: move node back to running, record conflict info
+        with transaction.atomic():
+            er = ExecutionRound.objects.select_for_update().get(id=execution_round_id)
+            tgs = er.task_graph_state or {}
+
+            # Remove from code_complete, add back to running
+            code_complete = tgs.get('code_complete_nodes', [])
+            if node_id in code_complete:
+                code_complete.remove(node_id)
+            tgs['code_complete_nodes'] = code_complete
+
+            running = tgs.get('running_nodes', [])
+            if node_id not in running:
+                running.append(node_id)
+            tgs['running_nodes'] = running
+
+            # Update merge_queue
+            merge_queue = tgs.get('merge_queue', {})
+            merge_queue[node_id] = f'conflict_retry_{retry_count}'
+            tgs['merge_queue'] = merge_queue
+
+            # Store conflict info in node metadata for agent prompt injection
+            for nd in tgs.get('nodes', []):
+                if nd.get('node_id') == node_id:
+                    metadata = nd.get('metadata', {}) or {}
+                    metadata['merge_conflict'] = {
+                        'conflicts': conflicts,
+                        'retry_count': retry_count,
+                        'instruction': (
+                            "你的工作目录已同步为最新的合并后代码。"
+                            "请在此基础上重新实现你负责的功能，确保不破坏已有功能。"
+                        ),
+                    }
+                    nd['metadata'] = metadata
+                    break
+
+            er.task_graph_state = tgs
+            er.save(update_fields=['task_graph_state', 'updated_at'])
+
+        # 可观测：merge_retry
+        try:
+            _publish_merge_event(er, 'merge_retry', node_id, worktree_id,
+                                 message=f'冲突需要 Agent 修复（第 {retry_count} 次重试）',
+                                 conflicts=conflicts)
+        except Exception:
+            pass
+
+        # Re-trigger agent
+        logger.info(
+            f"{tag} Sending conflict back to agent {agent_id} (node {node_id}), "
+            f"retry={retry_count}, conflicts={conflicts}"
+        )
+        agent_reasoning_task.delay(execution_round_id, agent_id, node_id)
+
+    except Exception as e:
+        logger.error(f"{tag} Failed: {e}")
+        import traceback
+        logger.error(f"{tag} Traceback: {traceback.format_exc()}")
+
+
+@shared_task(bind=True, max_retries=3, time_limit=300, soft_time_limit=280)
+def merge_agent_task(
+    self,
+    execution_round_id: str,
+    agent_id: str,
+    node_id: str,
+    worktree_id: str,
+    retry_count: int = 0,
+):
+    """Merge an agent's branch to delivery/main.
+
+    Two-phase strategy:
+    - Phase 1: Programmatic git merge (fast path, most common)
+    - Phase 2: Claude Code intelligent merge (when conflicts detected)
+
+    Uses Redis distributed lock to serialize merges per ExecutionRound.
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound
+        agent_id: Agent identifier
+        node_id: Node ID in TaskGraph
+        worktree_id: Git worktree identifier
+        retry_count: Current merge retry count
+    """
+    import uuid
+    import redis
+    from django.conf import settings
+    from execution.models import ExecutionRound, ExecutionCheckpoint
+    from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+    from asgiref.sync import async_to_sync
+
+    tag = "[merge_agent_task]"
+
+    # Early exit if cancelled
+    if _is_cancelled(execution_round_id, 'merge_agent_task'):
+        return {'status': 'cancelled'}
+
+    logger.info(
+        f"{tag} Starting merge for {worktree_id} "
+        f"(agent={agent_id}, node={node_id}, retry={retry_count})"
+    )
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant'
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"{tag} ExecutionRound {execution_round_id} not found")
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    ecs_context = execution_round.ecs_context or {}
+    if not ecs_context.get('task_arn'):
+        logger.error(f"{tag} No ECS container for {execution_round_id}")
+        return {'status': 'error', 'error': 'No ECS container'}
+
+    # Acquire Redis distributed lock to serialize merges
+    redis_url = getattr(settings, 'CELERY_BROKER_URL', 'redis://localhost:6379/0')
+    redis_client = redis.from_url(redis_url)
+    lock_key = f"merge_lock:{execution_round_id}"
+    lock = redis_client.lock(lock_key, timeout=240, blocking_timeout=30)
+
+    try:
+        acquired = lock.acquire()
+    except Exception as lock_err:
+        logger.warning(f"{tag} Lock acquisition error: {lock_err}")
+        acquired = False
+
+    if not acquired:
+        logger.info(f"{tag} Could not acquire lock, retrying in 10s")
+        self.retry(countdown=10, exc=Exception("Lock not acquired"))
+        return {'status': 'retry'}
+
+    try:
+        # Create workspace and attach to ECS container
+        workspace = AWSRuntimeWorkspace(
+            execution_id=f"exec-{execution_round_id[:8]}",
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else 'default',
+            project_id=str(execution_round.project_id),
+            cluster_name=ecs_context.get('cluster', 'hivecore-cluster'),
+            task_definition="hivecore-sandbox",
+            region=ecs_context.get('region', 'ap-northeast-1'),
+        )
+        attach_success = async_to_sync(workspace.attach)(ecs_context.get('task_arn'))
+        if not attach_success:
+            logger.error(f"{tag} Failed to attach to ECS container")
+            lock.release()
+            return {'status': 'error', 'error': 'Failed to attach to ECS'}
+
+        # Phase 1: Programmatic git merge
+        logger.info(f"{tag} Phase 1: Attempting programmatic merge for {worktree_id}")
+
+        # 可观测：merge_started
+        _publish_merge_event(execution_round, 'merge_started', node_id, worktree_id,
+                             message=f'开始合并 {worktree_id}')
+
+        merge_result = async_to_sync(workspace.merge_agent_to_main)(worktree_id)
+
+        if merge_result.success:
+            # Fast path: no conflicts
+            logger.info(f"{tag} Phase 1 success: {worktree_id} merged to main (no conflicts)")
+
+            # 可观测：merge_success
+            _publish_merge_event(execution_round, 'merge_success', node_id, worktree_id,
+                                 message=f'{worktree_id} 合并完成（无冲突）', method='programmatic')
+
+            lock.release()
+            _on_merge_success(execution_round_id, node_id, worktree_id, method='programmatic')
+            return {'status': 'merged', 'method': 'programmatic'}
+
+        # Conflicts detected — merge was already aborted by merge_agent_to_main
+        conflicts = merge_result.conflicts or []
+        logger.info(
+            f"{tag} Phase 1 conflict: {worktree_id} has {len(conflicts)} conflict(s): {conflicts}"
+        )
+
+        if not conflicts:
+            # Merge failed for non-conflict reason
+            logger.error(f"{tag} Merge failed without conflicts: {merge_result.message}")
+            lock.release()
+            # Fallback: try theirs as last resort
+            _fallback_theirs_merge(workspace, worktree_id, execution_round_id, node_id)
+            return {'status': 'fallback_theirs', 'reason': merge_result.message}
+
+        # 可观测：merge_conflict → Phase 2
+        _publish_merge_event(execution_round, 'merge_conflict', node_id, worktree_id,
+                             message=f'检测到 {len(conflicts)} 个文件冲突，智能合并中',
+                             conflicts=conflicts)
+
+        # Phase 2: Claude Code intelligent merge
+        logger.info(f"{tag} Phase 2: Dispatching to Claude Code for intelligent merge")
+
+        # Release lock before Claude Code execution (long-running)
+        lock.release()
+
+        # Build merge prompt and create checkpoint
+        merge_prompt = _build_merge_prompt(worktree_id, conflicts, agent_id, node_id)
+        tool_call_id = f"merge_{uuid.uuid4().hex[:8]}"
+        tool_call = {
+            'id': tool_call_id,
+            'name': 'claude_code_edit',
+            'input': {
+                'prompt': merge_prompt,
+            },
+        }
+
+        merge_agent_id = f"merge_agent_{worktree_id}"
+        checkpoint = ExecutionCheckpoint.objects.create(
+            execution_round=execution_round,
+            tenant=execution_round.tenant,
+            agent_id=merge_agent_id,
+            node_id=node_id,
+            agent_state={
+                'merge_context': {
+                    'worktree_id': worktree_id,
+                    'agent_id': agent_id,
+                    'node_id': node_id,
+                    'conflicts': conflicts,
+                    'retry_count': retry_count,
+                },
+            },
+            llm_messages=[],
+            current_iteration=0,
+            pending_tool_calls=[tool_call],
+            tool_results={},
+            status='suspended',
+        )
+
+        logger.info(
+            f"{tag} Created merge checkpoint {checkpoint.id}, "
+            f"dispatching execute_tool_task_async"
+        )
+
+        # Update merge_queue status
+        try:
+            from django.db import transaction
+            with transaction.atomic():
+                er = ExecutionRound.objects.select_for_update().get(id=execution_round_id)
+                tgs = er.task_graph_state or {}
+                merge_queue = tgs.get('merge_queue', {})
+                merge_queue[node_id] = 'claude_code_merging'
+                tgs['merge_queue'] = merge_queue
+                er.task_graph_state = tgs
+                er.save(update_fields=['task_graph_state', 'updated_at'])
+        except Exception:
+            pass  # Non-critical status update
+
+        execute_tool_task_async.delay(
+            execution_round_id,
+            str(checkpoint.id),
+            tool_call,
+            is_acceptance=False,
+        )
+
+        return {
+            'status': 'claude_code_dispatched',
+            'checkpoint_id': str(checkpoint.id),
+            'conflicts': conflicts,
+        }
+
+    except Exception as e:
+        logger.error(f"{tag} Error: {e}")
+        import traceback
+        logger.error(f"{tag} Traceback: {traceback.format_exc()}")
+        try:
+            lock.release()
+        except Exception:
+            pass
+        return {'status': 'error', 'error': str(e)}
+
+
+def _fallback_theirs_merge(workspace, worktree_id, execution_round_id, node_id):
+    """Fallback merge using --theirs strategy when all else fails.
+
+    Args:
+        workspace: AWSRuntimeWorkspace instance
+        worktree_id (`str`): Worktree identifier
+        execution_round_id (`str`): ExecutionRound UUID
+        node_id (`str`): Node ID
+    """
+    from asgiref.sync import async_to_sync
+
+    tag = "[_fallback_theirs_merge]"
+    try:
+        # Re-attempt merge with manual --theirs resolution
+        result = async_to_sync(workspace.exec)(
+            f"cd {workspace.delivery_dir} && git merge {worktree_id} "
+            f"-m 'Merge {worktree_id} (theirs fallback)' || true"
+        )
+
+        # Get conflict files and resolve with --theirs
+        conflict_result = async_to_sync(workspace.exec)(
+            f"cd {workspace.delivery_dir} && "
+            f"git diff --name-only --diff-filter=U 2>/dev/null || echo ''"
+        )
+        conflicts = [
+            f.strip()
+            for f in conflict_result["output"].split("\n")
+            if f.strip()
+        ]
+
+        if conflicts:
+            for cf in conflicts:
+                async_to_sync(workspace.exec)(
+                    f"cd {workspace.delivery_dir} && "
+                    f"git checkout --theirs -- '{cf}' && "
+                    f"git add '{cf}'"
+                )
+            async_to_sync(workspace.exec)(
+                f"cd {workspace.delivery_dir} && "
+                f"git commit --no-edit 2>/dev/null || "
+                f"git commit -m 'Merge {worktree_id} (theirs fallback)'"
+            )
+
+        async_to_sync(workspace.exec)(
+            f"chown -R node:node {workspace.delivery_dir}/.git"
+        )
+
+        logger.info(f"{tag} Fallback --theirs merge completed for {worktree_id}")
+        _on_merge_success(execution_round_id, node_id, worktree_id, method='theirs_fallback')
+    except Exception as e:
+        logger.error(f"{tag} Fallback merge failed: {e}")
+        # Last resort: still mark as completed to avoid deadlock
+        _on_merge_success(execution_round_id, node_id, worktree_id, method='theirs_fallback_error')
+
+
+@shared_task(bind=True, max_retries=0, time_limit=120, soft_time_limit=110)
+def merge_completion_task(
+    self,
+    execution_round_id: str,
+    checkpoint_id: str,
+):
+    """Handle Claude Code merge agent completion callback.
+
+    Verifies the merge was successful (no conflict markers remain),
+    and either marks success or sends conflict back to original agent.
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound
+        checkpoint_id: UUID of the merge checkpoint
+    """
+    from execution.models import ExecutionRound, ExecutionCheckpoint
+    from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+    from asgiref.sync import async_to_sync
+
+    tag = "[merge_completion_task]"
+
+    if _is_cancelled(execution_round_id, 'merge_completion_task'):
+        return {'status': 'cancelled'}
+
+    try:
+        checkpoint = ExecutionCheckpoint.objects.get(id=checkpoint_id)
+    except ExecutionCheckpoint.DoesNotExist:
+        logger.error(f"{tag} Checkpoint {checkpoint_id} not found")
+        return {'status': 'error', 'error': 'Checkpoint not found'}
+
+    merge_context = (checkpoint.agent_state or {}).get('merge_context', {})
+    worktree_id = merge_context.get('worktree_id', '')
+    agent_id = merge_context.get('agent_id', '')
+    node_id = merge_context.get('node_id', '')
+    conflicts = merge_context.get('conflicts', [])
+    retry_count = merge_context.get('retry_count', 0)
+
+    logger.info(
+        f"{tag} Processing merge completion for {worktree_id} "
+        f"(agent={agent_id}, node={node_id}, retry={retry_count})"
+    )
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant'
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"{tag} ExecutionRound {execution_round_id} not found")
+        return {'status': 'error'}
+
+    ecs_context = execution_round.ecs_context or {}
+
+    # Verify no conflict markers remain in delivery directory
+    try:
+        workspace = AWSRuntimeWorkspace(
+            execution_id=f"exec-{execution_round_id[:8]}",
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else 'default',
+            project_id=str(execution_round.project_id),
+            cluster_name=ecs_context.get('cluster', 'hivecore-cluster'),
+            task_definition="hivecore-sandbox",
+            region=ecs_context.get('region', 'ap-northeast-1'),
+        )
+        attach_success = async_to_sync(workspace.attach)(ecs_context.get('task_arn'))
+        if not attach_success:
+            logger.error(f"{tag} Failed to attach to ECS container")
+            # Fallback: assume success to avoid deadlock
+            _on_merge_success(execution_round_id, node_id, worktree_id, method='claude_code_unverified')
+            return {'status': 'unverified_success'}
+
+        # Check for conflict markers in delivery dir
+        check_result = async_to_sync(workspace.exec)(
+            f"cd {workspace.delivery_dir} && "
+            f"grep -rl '<<<<<<<' . --include='*.py' --include='*.js' --include='*.ts' "
+            f"--include='*.html' --include='*.css' --include='*.json' "
+            f"--include='*.jsx' --include='*.tsx' --include='*.vue' "
+            f"2>/dev/null | head -20 || echo ''"
+        )
+        remaining_conflicts = [
+            f.strip()
+            for f in check_result["output"].split("\n")
+            if f.strip()
+        ]
+
+        if not remaining_conflicts:
+            # Merge successful
+            logger.info(f"{tag} Claude Code merge verified: no conflict markers remain")
+
+            # 可观测：merge_resolved
+            _publish_merge_event(execution_round, 'merge_resolved', node_id, worktree_id,
+                                 message=f'Claude Code 智能合并成功')
+
+            _on_merge_success(execution_round_id, node_id, worktree_id, method='claude_code')
+            return {'status': 'merged', 'method': 'claude_code'}
+
+        # Conflicts remain
+        logger.warning(
+            f"{tag} Conflict markers remain after Claude Code merge: "
+            f"{remaining_conflicts}"
+        )
+
+        max_merge_retries = 2
+        if retry_count < max_merge_retries:
+            # Send back to original agent for fixing
+            logger.info(
+                f"{tag} Sending conflict to agent {agent_id} "
+                f"(retry {retry_count + 1}/{max_merge_retries})"
+            )
+            _send_conflict_to_agent(
+                execution_round_id, agent_id, node_id, worktree_id,
+                remaining_conflicts, retry_count + 1,
+            )
+            return {
+                'status': 'conflict_retry',
+                'retry_count': retry_count + 1,
+                'conflicts': remaining_conflicts,
+            }
+        else:
+            # Max retries exceeded, fallback to --theirs
+            logger.warning(
+                f"{tag} Max merge retries exceeded, falling back to --theirs for {worktree_id}"
+            )
+
+            # 可观测：merge_fallback
+            _publish_merge_event(execution_round, 'merge_fallback', node_id, worktree_id,
+                                 message=f'超过重试限制，降级为 --theirs 合并')
+
+            _fallback_theirs_merge(workspace, worktree_id, execution_round_id, node_id)
+            return {'status': 'theirs_fallback', 'reason': 'max_retries_exceeded'}
+
+    except Exception as e:
+        logger.error(f"{tag} Error: {e}")
+        import traceback
+        logger.error(f"{tag} Traceback: {traceback.format_exc()}")
+        # Fallback: mark success to avoid deadlock
+        _on_merge_success(execution_round_id, node_id, worktree_id, method='claude_code_error')
+        return {'status': 'error', 'error': str(e)}
 
 
 @shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55)

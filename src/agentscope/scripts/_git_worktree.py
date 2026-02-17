@@ -561,41 +561,12 @@ build/
                         if f.strip()
                     ]
 
-                    # Auto-resolve: accept incoming agent's version for
-                    # conflicting files. The previously merged agent's version
-                    # is preserved in git history.
+                    # Abort merge and report conflicts — let Merge Agent
+                    # handle intelligent resolution instead of --theirs
                     logger.info(
-                        f"[RuntimeWorkspace] Auto-resolving {len(conflicts)} "
-                        f"conflict(s) for {agent_id}: {conflicts}"
+                        f"[RuntimeWorkspace] Merge conflict detected for "
+                        f"{agent_id}: {len(conflicts)} file(s): {conflicts}"
                     )
-                    for cf in conflicts:
-                        await self.exec(
-                            f"cd {self.delivery_dir} && "
-                            f"git checkout --theirs -- '{cf}' && "
-                            f"git add '{cf}'"
-                        )
-                    commit_result = await self.exec(
-                        f"cd {self.delivery_dir} && "
-                        f"git commit --no-edit"
-                    )
-                    if commit_result["success"]:
-                        await self.exec(
-                            f"chown -R node:node {self.delivery_dir}/.git"
-                        )
-                        logger.info(
-                            f"[RuntimeWorkspace] Merged {agent_id} to main "
-                            f"(auto-resolved {len(conflicts)} conflict(s))"
-                        )
-                        return MergeResult(
-                            success=True,
-                            conflicts=conflicts,
-                            message=(
-                                f"Merged {agent_id} with auto-resolved "
-                                f"conflicts: {conflicts}"
-                            ),
-                        )
-
-                    # Fallback: abort if auto-resolve commit failed
                     await self.exec(
                         f"cd {self.delivery_dir} && git merge --abort"
                     )

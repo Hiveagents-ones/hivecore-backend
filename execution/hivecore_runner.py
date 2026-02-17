@@ -2208,49 +2208,13 @@ def build_task_graph_from_requirement(
         single_product = _is_single_product(nodes_data)
 
         if single_product:
-            # 单产品模式：全链顺序执行，不分子目录
-            chain_edges = _build_sequential_chain(nodes_data)
+            # 单产品模式：保留 LLM 原始边（允许并行），不分子目录
+            # 合并由 Merge Agent 统一处理
             logger.info(
                 f"[build_task_graph_from_requirement] Single product detected, "
-                f"building sequential chain: {chain_edges}"
+                f"using LLM edges (parallel), no subdirs. "
+                f"Merge handled by Merge Agent."
             )
-
-            # 用全链 edges 重建 graph，覆盖 LLM/heuristic 的 edges
-            graph = task_graph_builder.build(
-                requirements=plan.requirement_map,
-                rankings=plan.rankings,
-                edges=chain_edges,
-                team_selections=plan.team_selections,
-            )
-
-            # 重新序列化 nodes_data 和 node_dependencies
-            nodes_data = []
-            node_dependencies = {}
-            for node in graph.nodes():
-                agent_name = (
-                    node.metadata.get('agent_name', node.assigned_agent_id)
-                    if node.metadata
-                    else node.assigned_agent_id
-                )
-                node_data = {
-                    'node_id': node.node_id,
-                    'agent_id': node.assigned_agent_id,
-                    'agent_name': agent_name,
-                    'agent_ids': node.assigned_agent_ids,
-                    'requirement': (
-                        node.requirement.to_dict() if node.requirement else None
-                    ),
-                    'status': (
-                        node.status.value
-                        if hasattr(node.status, 'value')
-                        else str(node.status)
-                    ),
-                    'metadata': node.metadata if node.metadata else {},
-                }
-                nodes_data.append(node_data)
-                node_dependencies[node.node_id] = sorted(node.dependencies)
-
-            topological_order = list(graph.nodes())
         else:
             # 多组件模式：分配子目录（现有逻辑）
             _assign_workspace_subdirs(nodes_data, requirement)
@@ -2267,7 +2231,7 @@ def build_task_graph_from_requirement(
                     ),
                     "node_count": len(nodes_data),
                     "message": (
-                        "Single product detected, using sequential chain"
+                        "Single product detected, parallel with Merge Agent"
                         if single_product
                         else "Multi-component detected, using subdirs"
                     ),
@@ -2281,6 +2245,8 @@ def build_task_graph_from_requirement(
         'nodes': nodes_data,
         'topological_order': [n.node_id for n in topological_order],
         'completed_nodes': [],
+        'code_complete_nodes': [],
+        'merge_queue': {},
         'node_dependencies': node_dependencies,
         'constraints': constraints,
         'plan': serialize_object({
@@ -2527,21 +2493,22 @@ def create_agent_for_task(
             f"subdir='{subdir}' (total_nodes={total_nodes})"
         )
     elif total_nodes > 1:
-        # 单产品模式：增量续建
+        # 单产品模式：并行开发，Merge Agent 处理合并
         workspace_subdir_section = f"""
 ## 协作开发规范【重要】
-本项目有 {total_nodes} 个 Agent 按顺序开发同一个产品。你的前序 Agent 可能已经创建了部分文件。
+本项目有 {total_nodes} 个 Agent 并行开发同一个产品，每个 Agent 在独立分支上工作。
+合并由专门的 Merge Agent 处理，你不需要担心合并冲突。
 
 **必须遵守的规则：**
 1. **先检查现有文件**：在创建任何文件之前，先查看 workspace 中已有的文件结构
-2. **在现有代码基础上开发**：如果已有 index.html / style.css / script.js 等文件，直接修改它们添加你负责的功能，不要另起炉灶
-3. **不要重复创建项目结构**：不要创建新的 index.html 或新的项目框架
-4. **保持技术栈一致**：沿用已有代码的技术选型、命名规范、文件组织方式
-5. **所有文件放在根目录**：直接在 workspace 根目录工作，不要创建子目录
+2. **在现有代码基础上开发**：如果已有文件，直接修改添加你负责的功能
+3. **保持技术栈一致**：沿用已有代码的技术选型、命名规范
+4. **所有文件放在根目录**：直接在 workspace 根目录工作，不要创建子目录
+5. **函数和变量命名要有辨识度**：避免使用过于通用的名称，以降低合并冲突风险
 """
         logger.info(
             f"[create_agent_for_task] Single-product mode: {agent_id} "
-            f"incremental build (total_nodes={total_nodes})"
+            f"parallel with Merge Agent (total_nodes={total_nodes})"
         )
 
     # ============ 三阶段架构: 整合专业背景和收集的信息 ============
@@ -2660,6 +2627,26 @@ cat /workspace/assets/research_data.md
             f"score={fix_score}, failed_checks={len(fix_checks)}"
         )
 
+    # 4.3.0.5 构建合并冲突修复部分
+    merge_fix_section = ""
+    merge_conflict = node_metadata.get('merge_conflict')
+    if merge_conflict:
+        conflict_files = ', '.join(merge_conflict.get('conflicts', []))
+        instruction = merge_conflict.get('instruction', '')
+        merge_fix_section = f"""
+## 合并冲突修复【重要】
+你之前的代码与其他 Agent 已合并的代码产生了冲突。
+冲突文件: {conflict_files}
+{instruction}
+你的工作目录已经包含其他 Agent 合并后的最新代码。
+请在此基础上重新实现你负责的功能，确保不破坏已有功能。
+"""
+        logger.info(
+            f"[create_agent_for_task] Injecting merge conflict context for agent {agent_id}: "
+            f"conflicts={merge_conflict.get('conflicts', [])}, "
+            f"retry={merge_conflict.get('retry_count', 0)}"
+        )
+
     # 4.3.1 构建项目约束条件部分
     constraints_section = ""
     constraints = task_graph_state.get('constraints', [])
@@ -2703,6 +2690,7 @@ ECS 容器中已配置 multimodal MCP Server，Claude Code 可直接调用以下
 {gathered_info_section}
 {design_context_section}
 {fix_context_section}
+{merge_fix_section}
 {constraints_section}
 {multimodal_section}
 ## 任务（立即执行）
