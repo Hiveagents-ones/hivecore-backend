@@ -2693,6 +2693,8 @@ def execute_tool_task_async(
             )
             if is_acc:
                 acceptance_completion_task.delay(er_id, str(cp.id))
+            elif cp.agent_id and cp.agent_id.startswith('merge_agent_'):
+                merge_completion_task.delay(er_id, str(cp.id))
             else:
                 agent_reasoning_task.delay(er_id, cp.agent_id, cp.node_id, str(cp.id))
 
