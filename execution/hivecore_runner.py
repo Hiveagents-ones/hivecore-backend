@@ -2123,12 +2123,30 @@ def build_task_graph_from_requirement(
     )
 
     # 序列化为可存储的状态
+    # 构建 TeamMember agent_no → display_name 映射
+    team_member_name_map = {}
+    try:
+        from api.models import TeamMember
+        for tm in TeamMember.objects.filter(project=project).select_related('agent'):
+            if tm.agent and tm.agent.agent_no:
+                team_member_name_map[tm.agent.agent_no] = tm.agent.name
+    except Exception:
+        pass  # 映射失败不影响执行
+
     nodes_data = []
     node_dependencies = {}
     for node in graph.nodes():
         # TaskNode 属性: node_id, assigned_agent_id (property), requirement, status, metadata
         # 从 metadata 中获取 agent_name（友好名称）
         agent_name = node.metadata.get('agent_name', node.assigned_agent_id) if node.metadata else node.assigned_agent_id
+
+        # 通过 TeamMember 解析前端显示名称
+        if team_member_name_map:
+            for tm_agent_no, tm_name in team_member_name_map.items():
+                if (node.assigned_agent_id == tm_agent_no
+                        or node.assigned_agent_id in tm_agent_no):
+                    agent_name = tm_name
+                    break
         node_data = {
             'node_id': node.node_id,
             'agent_id': node.assigned_agent_id,  # 使用 property 获取主 agent
