@@ -4,6 +4,7 @@
 All LLM configuration is sourced from AWS Secrets Manager:
 - hivecore/agent-llm: Agent LLM (for reasoning/orchestration)
 - hivecore/claude-code-llm: Claude Code CLI LLM (Anthropic-compatible API)
+- hivecore/openrouter: OpenRouter API (multi-model proxy)
 
 For local development, override via environment variables with the same names.
 """
@@ -150,7 +151,31 @@ def get_claude_code_config() -> dict[str, str]:
     }
 
 
+def get_openrouter_config() -> dict[str, str]:
+    """Get OpenRouter API configuration (direct read).
+
+    Priority: AWS Secret > environment variable.
+
+    Returns:
+        `dict[str, str]`:
+            Keys: api_key, base_url.
+    """
+    _load_env_file()
+    secret = _load_secret("hivecore/openrouter")
+    return {
+        "api_key": (
+            secret.get("OPENROUTER_API_KEY")
+            or os.getenv("OPENROUTER_API_KEY", "")
+        ),
+        "base_url": (
+            secret.get("OPENROUTER_BASE_URL")
+            or os.getenv("OPENROUTER_BASE_URL", "")
+        ),
+    }
+
+
 __all__ = [
     "get_agent_llm_config",
     "get_claude_code_config",
+    "get_openrouter_config",
 ]

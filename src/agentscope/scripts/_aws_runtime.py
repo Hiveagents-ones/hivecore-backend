@@ -234,24 +234,45 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
         backend_url = os.getenv("BACKEND_URL", "https://mainapi.yisuitec.com")
         env_vars.append({"name": "BACKEND_URL", "value": backend_url})
 
-        # Claude Code API credentials (from AWS Secret hivecore/claude-code-llm)
-        # Priority: Secret > CLAUDE_CODE_* env > ANTHROPIC_* env (fallback)
+        # LLM API credentials for Claude Code CLI in container
+        # Priority: OpenRouter > claude-code-llm secret > ANTHROPIC_* env
+        anthropic_key = ""
+        anthropic_base = ""
+
         try:
-            from ._llm_config import get_claude_code_config
-            claude_code_cfg = get_claude_code_config()
-            anthropic_key = claude_code_cfg.get("api_key") or os.getenv("ANTHROPIC_API_KEY")
-            anthropic_base = claude_code_cfg.get("base_url") or os.getenv("ANTHROPIC_BASE_URL")
+            from ._llm_config import get_openrouter_config, get_claude_code_config
+
+            # 1) OpenRouter (preferred — reachable from ECS containers)
+            openrouter_cfg = get_openrouter_config()
+            or_key = openrouter_cfg.get("api_key", "")
+            or_base = openrouter_cfg.get("base_url", "")
+
+            if or_key and or_key != "PLACEHOLDER":
+                anthropic_key = or_key
+                anthropic_base = or_base or "https://openrouter.ai/api/v1"
+                logger.info("[AWSRuntime] Using OpenRouter as LLM provider")
+            else:
+                # 2) Legacy: hivecore/claude-code-llm secret
+                cc_cfg = get_claude_code_config()
+                anthropic_key = cc_cfg.get("api_key", "")
+                anthropic_base = cc_cfg.get("base_url", "")
+                if anthropic_key:
+                    logger.info("[AWSRuntime] Using claude-code-llm as LLM provider")
         except Exception:
-            # Fallback to environment variables
-            anthropic_key = os.getenv("ANTHROPIC_API_KEY")
-            anthropic_base = os.getenv("ANTHROPIC_BASE_URL")
+            pass
+
+        # 3) Fallback: environment variables
+        if not anthropic_key:
+            anthropic_key = os.getenv("ANTHROPIC_API_KEY", "")
+        if not anthropic_base:
+            anthropic_base = os.getenv("ANTHROPIC_BASE_URL", "")
 
         if anthropic_key:
             env_vars.append({"name": "ANTHROPIC_API_KEY", "value": anthropic_key})
-
         if anthropic_base:
             env_vars.append({"name": "ANTHROPIC_BASE_URL", "value": anthropic_base})
 
+        # ANTHROPIC_AUTH_TOKEN — some providers require Bearer token
         anthropic_token = os.getenv("ANTHROPIC_AUTH_TOKEN")
         if anthropic_token:
             env_vars.append({"name": "ANTHROPIC_AUTH_TOKEN", "value": anthropic_token})
