@@ -279,7 +279,7 @@ TEAM_PLANNING_TOOL = {
                         },
                         "name": {
                             "type": "string",
-                            "description": "角色的职能名称（如'前端开发工程师'、'UI设计师'、'项目协调员'、'活动策划师'），必须是职位/职能描述，禁止使用人名",
+                            "description": "角色的职能名称，必须与 role 字段语义一致。例如：role='前端开发' 则 name='前端开发工程师'，role='后端开发' 则 name='后端开发工程师'。禁止使用人名，禁止用'全栈'代替明确的前端或后端角色",
                         },
                         "description": {
                             "type": "string",
@@ -368,6 +368,7 @@ TEAM_PLANNING_PROMPT = """你是一个专业的项目团队规划专家。请分
 - assigned_requirements 必须使用需求的序号（整数），如 [1, 2] 表示负责第1和第2条需求
 - **你可以创建任意类型的角色**，不局限于软件开发（如活动策划师、旅行顾问、内容创作者等）
 - **约束与偏好不分配角色**：需求列表中标注为[约束]或[偏好]的条目（如产品形态、技术栈、数据源等）是项目限制条件，不是可执行任务，不要为它们创建角色或分配 assigned_requirements
+- **role 与 name 必须语义一致**：name 是 role 的职能名称形式。如果 role 是"后端开发"，name 必须是"后端开发工程师"，不能写成"全栈开发工程师"。前端和后端是不同角色，不要用"全栈"混淆
 
 ## MCP 搜索关键词说明
 mcp_search_queries 用于搜索 MCP (Model Context Protocol) 服务器，帮助 Agent 获得特定工具能力。
