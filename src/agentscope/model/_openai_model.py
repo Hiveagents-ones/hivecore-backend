@@ -37,6 +37,107 @@ else:
     AsyncStream = "openai.types.chat.AsyncStream"
 
 
+def _convert_anthropic_tool_messages(messages: list[dict]) -> list[dict]:
+    """Convert Anthropic-style tool messages to OpenAI format.
+
+    AgentScope internally uses Anthropic-style tool message format
+    (tool_use blocks in content, tool_result in user messages).
+    This function converts them to OpenAI's expected format so that
+    OpenAI-compatible providers (SiliconFlow, etc.) work correctly.
+
+    Args:
+        messages (`list[dict]`):
+            Messages potentially containing Anthropic-style tool blocks.
+
+    Returns:
+        `list[dict]`:
+            Messages converted to OpenAI format.
+    """
+    import json as _json
+
+    converted: list[dict] = []
+    for msg in messages:
+        role = msg.get("role", "")
+        content = msg.get("content")
+
+        # --- assistant message with tool_use blocks in content ---
+        if role == "assistant" and isinstance(content, list):
+            text_parts: list[str] = []
+            tool_calls: list[dict] = []
+            has_tool_use = False
+
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type", "")
+                if btype == "tool_use":
+                    has_tool_use = True
+                    tool_calls.append({
+                        "id": block.get("id", ""),
+                        "type": "function",
+                        "function": {
+                            "name": block.get("name", ""),
+                            "arguments": (
+                                _json.dumps(block["input"], ensure_ascii=False)
+                                if isinstance(block.get("input"), dict)
+                                else str(block.get("input", "{}"))
+                            ),
+                        },
+                    })
+                elif btype == "text":
+                    text_parts.append(block.get("text", ""))
+
+            if has_tool_use:
+                new_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": "\n".join(text_parts) if text_parts else None,
+                    "tool_calls": tool_calls,
+                }
+                converted.append(new_msg)
+                continue
+
+        # --- user message with tool_result blocks in content ---
+        if role == "user" and isinstance(content, list):
+            tool_results: list[dict] = []
+            other_blocks: list[Any] = []
+            has_tool_result = False
+
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    has_tool_result = True
+                    result_content = block.get("content", "")
+                    if isinstance(result_content, list):
+                        # Flatten content blocks to text
+                        parts = []
+                        for sub in result_content:
+                            if isinstance(sub, dict) and "text" in sub:
+                                parts.append(sub["text"])
+                            else:
+                                parts.append(str(sub))
+                        result_content = "\n".join(parts)
+                    tool_results.append({
+                        "role": "tool",
+                        "tool_call_id": block.get("tool_use_id", ""),
+                        "content": str(result_content),
+                    })
+                else:
+                    other_blocks.append(block)
+
+            if has_tool_result:
+                # Emit tool result messages
+                for tr in tool_results:
+                    converted.append(tr)
+                # Keep remaining non-tool content as user message
+                if other_blocks:
+                    converted.append({"role": "user", "content": other_blocks})
+                continue
+
+        # --- pass through unchanged ---
+        converted.append(msg)
+
+    return converted
+
+
 def _format_audio_data_for_qwen_omni(messages: list[dict]) -> None:
     """Qwen-omni uses OpenAI-compatible API but requires different audio
     data format than OpenAI with "data:;base64," prefix.
@@ -173,7 +274,15 @@ class OpenAIChatModel(ChatModelBase):
                 "OpenAI `messages` field expected type `list`, "
                 f"got `{type(messages)}` instead.",
             )
-        if not all("role" in msg and "content" in msg for msg in messages):
+
+        # Convert Anthropic-style tool messages to OpenAI format.
+        # AgentScope uses Anthropic tool_use/tool_result blocks internally;
+        # OpenAI-compatible APIs need tool_calls + role:"tool" instead.
+        messages = _convert_anthropic_tool_messages(messages)
+
+        if not all("role" in msg and "content" in msg
+                   or msg.get("role") == "tool"
+                   or msg.get("tool_calls") for msg in messages):
             raise ValueError(
                 "Each message in the 'messages' list must contain a 'role' "
                 "and 'content' key for OpenAI API.",

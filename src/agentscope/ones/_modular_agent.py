@@ -857,37 +857,12 @@ class ModularAgent(AgentBase):
                         break
 
                     # Execute tool calls and collect results
-                    # Check if LLM supports native tool_use format in assistant messages
-                    _supports_tool_use = True
-                    if self.llm:
-                        _model_name = getattr(self.llm, "model", "") or ""
-                        _config_name = getattr(self.llm, "config_name", "") or ""
-                        if "siliconflow" in _config_name.lower() or "silicon" in _model_name.lower():
-                            _supports_tool_use = False
-                        elif hasattr(self.llm, "_base_url"):
-                            _base_url = str(getattr(self.llm, "_base_url", ""))
-                            if "siliconflow" in _base_url.lower():
-                                _supports_tool_use = False
-
-                    if _supports_tool_use:
-                        llm_messages.append({
-                            "role": "assistant",
-                            "content": list(resp.content),
-                        })
-                    else:
-                        # Convert assistant message to text format for compatibility
-                        # Include both text content and tool call descriptions
-                        assistant_parts = []
-                        if text_content:
-                            assistant_parts.append(text_content)
-                        for tc in tool_call_blocks:
-                            tc_name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")
-                            tc_input = tc.get("input") if isinstance(tc, dict) else getattr(tc, "input", {})
-                            assistant_parts.append(f"[调用工具: {tc_name}]\n参数: {tc_input}")
-                        llm_messages.append({
-                            "role": "assistant",
-                            "content": "\n\n".join(assistant_parts) if assistant_parts else "[Calling tools...]",
-                        })
+                    # Use native tool_use format — OpenAIChatModel now
+                    # auto-converts Anthropic-style blocks to OpenAI format.
+                    llm_messages.append({
+                        "role": "assistant",
+                        "content": list(resp.content),
+                    })
 
                     tool_results = []
                     for tool_call in tool_call_blocks:
@@ -998,40 +973,12 @@ class ModularAgent(AgentBase):
                                 "is_error": True,
                             })
 
-                    # Add tool results to messages
-                    # Check if LLM supports native tool_result format
-                    # SiliconFlow and some other providers only support text/image_url
-                    supports_tool_result = True
-                    if self.llm:
-                        model_name = getattr(self.llm, "model", "") or ""
-                        config_name = getattr(self.llm, "config_name", "") or ""
-                        # SiliconFlow models don't support tool_result format
-                        if "siliconflow" in config_name.lower() or "silicon" in model_name.lower():
-                            supports_tool_result = False
-                        # Check for other incompatible providers
-                        elif hasattr(self.llm, "_base_url"):
-                            base_url = str(getattr(self.llm, "_base_url", ""))
-                            if "siliconflow" in base_url.lower():
-                                supports_tool_result = False
-
-                    if supports_tool_result:
-                        llm_messages.append({
-                            "role": "user",
-                            "content": tool_results,
-                        })
-                    else:
-                        # Convert tool_results to plain text format for compatibility
-                        results_text = []
-                        for tr in tool_results:
-                            tool_id = tr.get("tool_use_id", "unknown")
-                            content = tr.get("content", "")
-                            is_error = tr.get("is_error", False)
-                            prefix = "❌ 工具错误" if is_error else "✅ 工具结果"
-                            results_text.append(f"{prefix} [{tool_id}]:\n{content}")
-                        llm_messages.append({
-                            "role": "user",
-                            "content": "\n\n".join(results_text),
-                        })
+                    # Add tool results to messages (Anthropic tool_result format).
+                    # OpenAIChatModel auto-converts to role:"tool" messages.
+                    llm_messages.append({
+                        "role": "user",
+                        "content": tool_results,
+                    })
 
                     # Notify observer: task board update (if applicable)
                     if observer and hasattr(self.task_board, "get_all_tasks"):
