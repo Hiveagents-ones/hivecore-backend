@@ -238,6 +238,8 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
         # Priority: OpenRouter > claude-code-llm secret > ANTHROPIC_* env
         anthropic_key = ""
         anthropic_base = ""
+        anthropic_token = ""
+        use_openrouter = False
 
         try:
             from ._llm_config import get_openrouter_config, get_claude_code_config
@@ -248,8 +250,13 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
             or_base = openrouter_cfg.get("base_url", "")
 
             if or_key and or_key != "PLACEHOLDER":
-                anthropic_key = or_key
-                anthropic_base = or_base or "https://openrouter.ai/api/v1"
+                # OpenRouter auth: ANTHROPIC_API_KEY must be empty string,
+                # real key goes into ANTHROPIC_AUTH_TOKEN.
+                # See https://openrouter.ai/docs/guides/guides/claude-code-integration
+                anthropic_key = ""  # must be empty, not unset
+                anthropic_token = or_key
+                anthropic_base = or_base or "https://openrouter.ai/api"
+                use_openrouter = True
                 logger.info("[AWSRuntime] Using OpenRouter as LLM provider")
             else:
                 # 2) Legacy: hivecore/claude-code-llm secret
@@ -262,18 +269,22 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
             pass
 
         # 3) Fallback: environment variables
-        if not anthropic_key:
+        if not use_openrouter and not anthropic_key:
             anthropic_key = os.getenv("ANTHROPIC_API_KEY", "")
         if not anthropic_base:
             anthropic_base = os.getenv("ANTHROPIC_BASE_URL", "")
+        if not anthropic_token:
+            anthropic_token = os.getenv("ANTHROPIC_AUTH_TOKEN", "")
 
-        if anthropic_key:
+        # OpenRouter requires ANTHROPIC_API_KEY="" (empty string, not unset)
+        # so Claude Code doesn't fall back to Anthropic direct auth.
+        if use_openrouter:
+            env_vars.append({"name": "ANTHROPIC_API_KEY", "value": ""})
+        elif anthropic_key:
             env_vars.append({"name": "ANTHROPIC_API_KEY", "value": anthropic_key})
+
         if anthropic_base:
             env_vars.append({"name": "ANTHROPIC_BASE_URL", "value": anthropic_base})
-
-        # ANTHROPIC_AUTH_TOKEN — some providers require Bearer token
-        anthropic_token = os.getenv("ANTHROPIC_AUTH_TOKEN")
         if anthropic_token:
             env_vars.append({"name": "ANTHROPIC_AUTH_TOKEN", "value": anthropic_token})
 
