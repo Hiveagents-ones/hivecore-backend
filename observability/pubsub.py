@@ -553,6 +553,20 @@ def publish_thinking_event(
                 agent_name,
                 thinking_type,
             )
+
+            # 推送到 Redis 以便 SSE 实时发送到前端
+            publish_event(
+                tenant_id=tenant_id,
+                event_type='agent_thinking',
+                data={
+                    'execution_round_id': execution_round_id,
+                    'agent_name': agent_name,
+                    'thinking_content': thinking_content[:2000],
+                    'thinking_type': thinking_type,
+                },
+                execution_round_id=execution_round_id,
+            )
+
             return True
     except Exception as e:
         logger.debug("[Observability] Failed to publish thinking event: %s", e)
