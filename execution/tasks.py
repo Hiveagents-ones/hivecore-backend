@@ -2836,7 +2836,11 @@ def execute_tool_task_async(
         task_arn = ecs_context.get('task_arn', '')
         # task_arn 格式: arn:aws:ecs:ap-northeast-1:123456789:task/hivecore-cluster/abc123def456
         task_arn_suffix = task_arn.split('/')[-1] if task_arn else ''
-        queue_name = f"claudecode:tasks:{project_id}:{task_arn_suffix}" if task_arn_suffix else f"claudecode:tasks:{project_id}"
+
+        # Merge 任务使用专用队列（强制串行）
+        is_merge = agent_id and agent_id.startswith('merge_agent_')
+        queue_prefix = "claudecode:merge" if is_merge else "claudecode:tasks"
+        queue_name = f"{queue_prefix}:{project_id}:{task_arn_suffix}" if task_arn_suffix else f"{queue_prefix}:{project_id}"
 
         redis_client.lpush(queue_name, json.dumps(task_request))
         logger.info(
@@ -3915,6 +3919,19 @@ def _build_merge_prompt(worktree_id, agent_id, node_id):
 - 确保没有冲突标记残留（`<<<<<<<`, `=======`, `>>>>>>>>`）
 - 如果逻辑完全矛盾，优先保留 main（已合并的代码）
 
+## 合并完成后验证（必须执行）
+
+```bash
+cd /workspace/delivery
+# 检查冲突标记残留
+CONFLICTS=$(grep -rn '<<<<<<< \|=======$\|>>>>>>> ' --include='*.js' --include='*.ts' --include='*.css' --include='*.html' --include='*.json' --include='*.py' --include='*.jsx' --include='*.tsx' . 2>/dev/null || true)
+if [ -n "$CONFLICTS" ]; then
+    echo "CONFLICT_MARKERS_FOUND"
+    echo "$CONFLICTS"
+    # 必须手动修复这些文件中的冲突标记，然后 git add && git commit --amend
+fi
+```
+
 ## 注意
 - 工作目录：`/workspace/delivery`
 - 不要创建新分支
@@ -3952,6 +3969,20 @@ def _on_merge_success(execution_round_id, node_id, worktree_id, method='programm
                 logger.error(f"{tag} No task_graph_state for {execution_round_id}")
                 return
 
+            # Guard 1: 检查 node 是否属于当前 task graph（防止 stale 回调）
+            all_node_ids = {n['node_id'] for n in tgs.get('nodes', [])}
+            if node_id not in all_node_ids:
+                logger.warning(
+                    f"{tag} Node {node_id} not in current task graph "
+                    f"(nodes={all_node_ids}), skipping stale callback"
+                )
+                return
+
+            # Guard 2: 检查 execution_phase（防止在 acceptance/finalizing 后继续处理）
+            if er.execution_phase in ('acceptance', 'finalizing', 'completed'):
+                logger.info(f"{tag} Already in {er.execution_phase} phase, skipping")
+                return
+
             # 1. Update merge_queue
             merge_queue = tgs.get('merge_queue', {})
             merge_queue[node_id] = 'merged'
@@ -3966,7 +3997,9 @@ def _on_merge_success(execution_round_id, node_id, worktree_id, method='programm
             # 3. Find ready downstream nodes
             running = tgs.get('running_nodes', [])
             ready = get_ready_nodes_from_state(tgs)
-            excluded = set(completed) | set(running)
+            code_complete = set(tgs.get('code_complete_nodes', []))
+            merge_in_progress = set(tgs.get('merge_queue', {}).keys())
+            excluded = set(completed) | set(running) | code_complete | merge_in_progress
             new_ready = [n for n in ready if n not in excluded]
             for nid in new_ready:
                 running.append(nid)
@@ -4150,6 +4183,8 @@ def merge_agent_task(
         logger.error(f"{tag} No ECS container for {execution_round_id}")
         return {'status': 'error', 'error': 'No ECS container'}
 
+    dispatch_success = False
+
     try:
         # 可观测：merge_started
         _publish_merge_event(execution_round, 'merge_started', node_id, worktree_id,
@@ -4214,6 +4249,7 @@ def merge_agent_task(
             tool_call,
             is_acceptance=False,
         )
+        dispatch_success = True
 
         return {
             'status': 'dispatched',
@@ -4225,9 +4261,13 @@ def merge_agent_task(
         import traceback
         logger.error(f"{tag} Traceback: {traceback.format_exc()}")
 
-        # Force-complete to avoid permanent deadlock
-        logger.warning(f"{tag} Force-completing node {node_id} after error")
-        _on_merge_success(execution_round_id, node_id, worktree_id, method='error_force_complete')
+        if not dispatch_success:
+            # ECS 任务未派发，force-complete 避免死锁
+            logger.warning(f"{tag} Force-completing node {node_id} (task not dispatched)")
+            _on_merge_success(execution_round_id, node_id, worktree_id, method='error_force_complete')
+        else:
+            # ECS 任务已派发，等待 callback 处理
+            logger.warning(f"{tag} Post-dispatch error, waiting for ECS callback for {worktree_id}")
 
         return {'status': 'error_with_fallback', 'error': str(e)}
 
@@ -4292,6 +4332,18 @@ def merge_completion_task(
             logger.warning(f"{tag} Tool {tool_id} had error: {result.get('error')}")
 
     if not has_error:
+        # 检查 Claude Code 输出中是否有冲突标记残留
+        tool_output = ''
+        for tool_id, result in tool_results.items():
+            if isinstance(result, dict):
+                tool_output += str(result.get('result', ''))
+
+        conflict_markers = ['<<<<<<<', '>>>>>>>', 'CONFLICT']
+        has_conflict_residue = any(marker in tool_output for marker in conflict_markers)
+
+        if has_conflict_residue and 'resolve' not in tool_output.lower():
+            logger.warning(f"{tag} Possible conflict markers in merge output for {worktree_id}")
+
         # Claude Code completed the merge successfully
         logger.info(f"{tag} Merge completed successfully by Claude Code")
 

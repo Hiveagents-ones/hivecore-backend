@@ -2329,7 +2329,17 @@ def all_nodes_completed(task_graph_state: dict) -> bool:
     """
     completed = set(task_graph_state.get('completed_nodes', []))
     all_nodes = set(n['node_id'] for n in task_graph_state.get('nodes', []))
-    return completed == all_nodes
+
+    if completed != all_nodes:
+        return False
+
+    # 额外检查: merge_queue 中不能有未完成的 merge
+    merge_queue = task_graph_state.get('merge_queue', {})
+    for node_id, status in merge_queue.items():
+        if node_id in all_nodes and status not in ('merged',):
+            return False
+
+    return True
 
 
 async def run_acceptance_validation(
