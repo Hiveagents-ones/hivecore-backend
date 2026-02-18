@@ -3,8 +3,10 @@
 
 All LLM configuration is sourced from AWS Secrets Manager:
 - hivecore/agent-llm: Agent LLM (for reasoning/orchestration)
-- hivecore/claude-code-llm: Claude Code CLI LLM (Anthropic-compatible API)
-- hivecore/openrouter: OpenRouter API (multi-model proxy)
+- hivecore/sandbox-llm: Sandbox (ECS) Claude Code CLI env vars
+  Keys map 1:1 to Claude Code env vars:
+    ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN
+  Switching provider = update the Secret, zero code changes.
 
 For local development, override via environment variables with the same names.
 """
@@ -128,10 +130,46 @@ def get_agent_llm_config() -> dict[str, str]:
     }
 
 
-def get_claude_code_config() -> dict[str, str]:
-    """Get Claude Code CLI LLM configuration (direct read).
+def get_sandbox_llm_config() -> dict[str, str]:
+    """Get LLM env vars for ECS sandbox containers (provider-agnostic).
+
+    The secret ``hivecore/sandbox-llm`` stores the exact env var values
+    that Claude Code CLI needs.  Switching provider (OpenRouter, Anthropic
+    direct, ZhiPu, etc.) only requires updating the Secret — no code
+    change, no image rebuild.
 
     Priority: AWS Secret > environment variable.
+
+    Returns:
+        `dict[str, str]`:
+            Keys: ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN.
+            Values may be empty strings (e.g. ANTHROPIC_API_KEY="" for OpenRouter).
+    """
+    _load_env_file()
+    secret = _load_secret("hivecore/sandbox-llm")
+    return {
+        "ANTHROPIC_BASE_URL": (
+            secret.get("ANTHROPIC_BASE_URL")
+            or os.getenv("ANTHROPIC_BASE_URL", "")
+        ),
+        "ANTHROPIC_API_KEY": (
+            secret.get("ANTHROPIC_API_KEY")
+            if "ANTHROPIC_API_KEY" in secret
+            else os.getenv("ANTHROPIC_API_KEY", "")
+        ),
+        "ANTHROPIC_AUTH_TOKEN": (
+            secret.get("ANTHROPIC_AUTH_TOKEN")
+            or os.getenv("ANTHROPIC_AUTH_TOKEN", "")
+        ),
+    }
+
+
+def get_claude_code_config() -> dict[str, str]:
+    """Get Claude Code CLI config (legacy, for Docker-based execution).
+
+    Reads from ``hivecore/claude-code-llm`` secret.  Only used by the
+    Docker execution path (_claude_code.py).  ECS containers should use
+    :func:`get_sandbox_llm_config` instead.
 
     Returns:
         `dict[str, str]`:
@@ -151,31 +189,8 @@ def get_claude_code_config() -> dict[str, str]:
     }
 
 
-def get_openrouter_config() -> dict[str, str]:
-    """Get OpenRouter API configuration (direct read).
-
-    Priority: AWS Secret > environment variable.
-
-    Returns:
-        `dict[str, str]`:
-            Keys: api_key, base_url.
-    """
-    _load_env_file()
-    secret = _load_secret("hivecore/openrouter")
-    return {
-        "api_key": (
-            secret.get("OPENROUTER_API_KEY")
-            or os.getenv("OPENROUTER_API_KEY", "")
-        ),
-        "base_url": (
-            secret.get("OPENROUTER_BASE_URL")
-            or os.getenv("OPENROUTER_BASE_URL", "")
-        ),
-    }
-
-
 __all__ = [
     "get_agent_llm_config",
     "get_claude_code_config",
-    "get_openrouter_config",
+    "get_sandbox_llm_config",
 ]
