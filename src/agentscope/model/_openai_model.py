@@ -207,10 +207,12 @@ class OpenAIChatModel(ChatModelBase):
 
         import openai
 
+        _client_args = dict(client_args or {})
+        _client_args.setdefault("max_retries", 5)
         self.client = openai.AsyncClient(
             api_key=api_key,
             organization=organization,
-            **(client_args or {}),
+            **_client_args,
         )
 
         self.reasoning_effort = reasoning_effort
