@@ -5112,7 +5112,7 @@ def _build_fix_task_graph(execution_round, previous_state: dict, feedback: dict)
     return fix_state
 
 
-@shared_task(bind=True, max_retries=0, time_limit=300, soft_time_limit=290)
+@shared_task(bind=True, max_retries=0, time_limit=1800, soft_time_limit=1740)
 def round_orchestrator_task(
     self,
     execution_round_id: str,
