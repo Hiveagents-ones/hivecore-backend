@@ -1030,7 +1030,11 @@ def _trigger_next_phase(execution_round):
             'Collecting relevant information via search',
             8,
         )
-        info_gather_queries_task.delay(execution_round_id)
+        info_gather_queries_task.apply_async(
+            args=[execution_round_id],
+            time_limit=300,
+            soft_time_limit=280,
+        )
     else:
         logger.info(
             f"[_trigger_next_phase] Information gathering disabled, "
