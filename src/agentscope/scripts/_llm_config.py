@@ -161,6 +161,10 @@ def get_sandbox_llm_config() -> dict[str, str]:
             secret.get("ANTHROPIC_AUTH_TOKEN")
             or os.getenv("ANTHROPIC_AUTH_TOKEN", "")
         ),
+        "CLAUDE_CODE_MODEL": (
+            secret.get("CLAUDE_CODE_MODEL")
+            or os.getenv("CLAUDE_CODE_MODEL", "")
+        ),
     }
 
 
