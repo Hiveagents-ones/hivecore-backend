@@ -1675,6 +1675,11 @@ def _build_acceptance_prompt(
 预览地址: {preview_url}
 可访问页面:
 {page_list}
+⚠️ **预览服务可能仍在启动中**。请先尝试访问预览地址：
+- 如果返回连接错误（Connection refused），等待 15 秒后重试
+- 最多重试 8 次（共约 2 分钟）
+- 如果始终无法访问，在 reason 中标注"预览不可用"，按静态分析评分
+
 ### 浏览器测试要求
 
 1. **页面可达性**: 访问上述每个页面 URL，确认页面能正常加载（HTTP 200），无白屏或崩溃
@@ -4774,15 +4779,21 @@ def _push_restart_preview_to_container(
 
 
 def _ensure_preview_for_acceptance(execution_round) -> dict:
-    """Ensure preview is available for acceptance validation if applicable.
+    """Submit preview startup/restart and return expected URL immediately.
+
+    This function is **non-blocking**: it fires off the preview task and
+    returns the expected URL without waiting for it to become healthy.
+    The acceptance Agent running in the container will wait for the
+    preview itself (as instructed in the prompt).
 
     Logic:
-    1. If PreviewSession already exists and is running + healthy → return URL
-    2. If existing session is unhealthy but has config → lightweight restart
-    3. If no session, use PreviewDecisionService to check if preview is needed
-    4. If not needed (pure backend/docs/CLI) → return not_applicable
-    5. If needed, start preview via Claude CLI and wait up to 120s
-    6. Any failure returns unavailable (does not block acceptance)
+    1. If PreviewSession already running + healthy → return URL (status=running)
+    2. If existing session unhealthy/stopped but has config → lightweight restart
+       (fire-and-forget) and return expected URL (status=starting)
+    3. If no session, check PreviewDecisionService:
+       a. Not needed → return not_applicable
+       b. Needed → submit full preview task (fire-and-forget), return
+          expected URL (status=starting)
 
     Args:
         execution_round:
@@ -4791,13 +4802,11 @@ def _ensure_preview_for_acceptance(execution_round) -> dict:
     Returns:
         `dict`:
             Keys: preview_url (str|None), entry_files (list|None),
-            status ('running'|'not_applicable'|'unavailable')
+            status ('running'|'starting'|'not_applicable'|'unavailable')
     """
-    import time
-
     tag = "[_ensure_preview]"
 
-    # 1. Check if preview session already exists and is running
+    # 1. Check existing preview session
     existing = None
     try:
         from execution.models import PreviewSession
@@ -4833,65 +4842,33 @@ def _ensure_preview_for_acceptance(execution_round) -> dict:
     except Exception as e:
         logger.warning(f"{tag} Error checking existing preview: {e}")
 
-    # 2. If existing session has config, try lightweight restart first
-    #    (no Claude CLI needed — just re-execute start.sh in container)
-    if existing and existing.preview_config:
+    # 2. If existing session has config → lightweight restart (fire-and-forget)
+    if existing and existing.preview_config and existing.preview_url:
         try:
             logger.info(
-                f"{tag} Attempting lightweight restart "
+                f"{tag} Submitting lightweight restart "
                 f"(session {existing.preview_hash})"
             )
             existing.status = 'building'
-            existing.status_message = 'Lightweight restart in progress'
+            existing.status_message = 'Lightweight restart submitted'
             existing.save(update_fields=['status', 'status_message'])
 
             _push_restart_preview_to_container(execution_round, existing)
 
-            # Poll for up to 30 seconds (restart is fast)
-            from execution.models import PreviewSession as PS
-
-            max_wait = 30
-            poll_interval = 3
-            elapsed = 0
-            while elapsed < max_wait:
-                time.sleep(poll_interval)
-                elapsed += poll_interval
-                try:
-                    session = PS.objects.get(
-                        execution_round=execution_round,
-                    )
-                    if session.status == 'running':
-                        url = session.preview_url
-                        if url and _check_preview_health(url):
-                            entry_files = (
-                                session.preview_config or {}
-                            ).get('entry_files', [])
-                            logger.info(
-                                f"{tag} Lightweight restart OK "
-                                f"after {elapsed}s: {url}"
-                            )
-                            return {
-                                'preview_url': url,
-                                'entry_files': entry_files,
-                                'status': 'running',
-                            }
-                    elif session.status in ('error',):
-                        logger.warning(
-                            f"{tag} Lightweight restart failed: "
-                            f"{session.status_message}"
-                        )
-                        break
-                except PS.DoesNotExist:
-                    break
-
-            logger.warning(
-                f"{tag} Lightweight restart timed out after {elapsed}s, "
-                f"falling through to full pipeline"
+            url = existing.preview_url
+            entry_files = (existing.preview_config or {}).get(
+                'entry_files', [],
             )
+            logger.info(f"{tag} Returning expected URL: {url} (starting)")
+            return {
+                'preview_url': url,
+                'entry_files': entry_files,
+                'status': 'starting',
+            }
         except Exception as e:
             logger.warning(f"{tag} Lightweight restart error: {e}")
 
-    # 3. Use PreviewDecisionService to decide if preview is needed
+    # 3. No usable session → check if preview is needed at all
     try:
         from execution.models import ExecutionArtifact
         from execution.preview_service import PreviewDecisionService
@@ -4919,7 +4896,6 @@ def _ensure_preview_for_acceptance(execution_round) -> dict:
             f"type={decision.preview_type}, reason={decision.reason}"
         )
 
-        # 4. Not needed → return not_applicable
         if not decision.needs_preview:
             return {
                 'preview_url': None,
@@ -4927,7 +4903,8 @@ def _ensure_preview_for_acceptance(execution_round) -> dict:
                 'status': 'not_applicable',
             }
 
-        # 5. Start preview via full Claude CLI pipeline
+        # Submit preview task (synchronous .apply() is fast — just
+        # creates session, pre-fills container IP, pushes to Redis queue)
         config = {
             'install_command': decision.config.install_command,
             'build_command': decision.config.build_command,
@@ -4944,48 +4921,25 @@ def _ensure_preview_for_acceptance(execution_round) -> dict:
             },
         )
 
-        # 6. Poll for up to 120 seconds
-        from execution.models import PreviewSession as PS
+        # Read back session to get the expected URL
+        session = PreviewSession.objects.filter(
+            execution_round=execution_round,
+        ).first()
+        if session and session.preview_url:
+            entry_files = (session.preview_config or {}).get(
+                'entry_files', [],
+            )
+            logger.info(
+                f"{tag} Preview submitted, expected URL: "
+                f"{session.preview_url} (starting)"
+            )
+            return {
+                'preview_url': session.preview_url,
+                'entry_files': entry_files,
+                'status': 'starting',
+            }
 
-        max_wait = 120
-        poll_interval = 5
-        elapsed = 0
-        while elapsed < max_wait:
-            time.sleep(poll_interval)
-            elapsed += poll_interval
-            try:
-                session = PS.objects.get(
-                    execution_round=execution_round,
-                )
-                if session.status == 'running':
-                    url = session.preview_url
-                    if url and _check_preview_health(url):
-                        entry_files = (
-                            session.preview_config or {}
-                        ).get('entry_files', [])
-                        logger.info(
-                            f"{tag} Preview ready after {elapsed}s: "
-                            f"{url}"
-                        )
-                        return {
-                            'preview_url': url,
-                            'entry_files': entry_files,
-                            'status': 'running',
-                        }
-                elif session.status in ('error', 'stopped'):
-                    logger.warning(
-                        f"{tag} Preview failed with "
-                        f"status={session.status}"
-                    )
-                    return {
-                        'preview_url': None,
-                        'entry_files': None,
-                        'status': 'unavailable',
-                    }
-            except PS.DoesNotExist:
-                pass
-
-        logger.warning(f"{tag} Preview timed out after {max_wait}s")
+        logger.warning(f"{tag} Session created but no preview_url")
         return {
             'preview_url': None,
             'entry_files': None,
@@ -5001,7 +4955,7 @@ def _ensure_preview_for_acceptance(execution_round) -> dict:
         }
 
 
-@shared_task(bind=True, max_retries=0, time_limit=240, soft_time_limit=230)
+@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55)
 def acceptance_task(
     self,
     execution_round_id: str,
@@ -5233,7 +5187,8 @@ def acceptance_completion_task(
         # Only penalize when preview was available but Agent skipped browser testing
         is_per_req = _is_per_requirement_format(acceptance_result)
         preview_was_available = (
-            (checkpoint.agent_state or {}).get('preview_status') == 'running'
+            (checkpoint.agent_state or {}).get('preview_status')
+            in ('running', 'starting')
         )
         if is_per_req and preview_was_available:
             for req_id, req_result in acceptance_result.items():
