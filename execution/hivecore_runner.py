@@ -929,8 +929,7 @@ class HiveCoreRunner:
             KPITracker,
             ExecutionLoop,
         )
-        from agentscope.ones import spawn_modular_agent
-        from functools import partial
+        # spawn_modular_agent 不再使用（禁止动态创建 Agent）
 
         await self._update_progress_async("initializing_components", "", "Initializing HiveCore components", 20)
 
@@ -1043,21 +1042,14 @@ class HiveCoreRunner:
         self._resource_library = ResourceLibrary()
 
         # 5. AssistantOrchestrator
-        # Bind LLM, file tools and workspace_dir to spawn_factory so dynamically created agents
-        # have LLM configured and can use claude_code_edit for file operations in ECS container
-        spawn_factory_with_llm = partial(
-            spawn_modular_agent,
-            llm=llm,
-            with_file_tools=True,
-            workspace_dir=str(self.workspace_dir),  # 绑定 ECS 容器内的 workspace
-        )
+        # spawn_factory=None: 禁止动态创建 Agent，所有任务只分配给 TeamMember
         self._orchestrator = AssistantOrchestrator(
             system_registry=self._system_registry,
-            spawn_factory=spawn_factory_with_llm,
+            spawn_factory=None,
             enable_multi_agent=True,
             model_config_name=getattr(settings, 'HIVECORE_MODEL_CONFIG', None),
         )
-        logger.info(f"[HiveCoreRunner] spawn_factory configured with LLM: {type(llm).__name__}")
+        logger.info("[HiveCoreRunner] spawn_factory disabled, tasks assigned to TeamMembers only")
 
         # 从 registry 加载已注册的 agents (传递正确的路径)
         loaded_count = self._orchestrator.load_from_registry(registry_path=registry_path)
@@ -1747,9 +1739,6 @@ async def initialize_hivecore_components_for_task(
         AssistantOrchestrator,
         TaskGraphBuilder,
     )
-    from agentscope.ones import spawn_modular_agent
-    from functools import partial
-
     # 启用 AgentScope tracing
     try:
         from agentscope import _config
@@ -1812,29 +1801,27 @@ async def initialize_hivecore_components_for_task(
     resource_library = ResourceLibrary()
 
     # AssistantOrchestrator
-    spawn_factory_with_llm = partial(
-        spawn_modular_agent,
-        llm=llm,
-        with_file_tools=True,
-        workspace_dir=workspace_dir,
-    )
+    # spawn_factory=None: 禁止动态创建 Agent
+    # 原因: 动态创建的 Agent 不在 TeamMember 列表中，
+    # 导致前端 Agent 卡片无法匹配 SSE 事件（agent_name 不一致）。
+    # 所有任务只分配给用户已选择的 TeamMember，通过 AA 评分匹配。
     orchestrator = AssistantOrchestrator(
         system_registry=system_registry,
-        spawn_factory=spawn_factory_with_llm,
+        spawn_factory=None,
         enable_multi_agent=True,
         model_config_name=getattr(settings, 'HIVECORE_MODEL_CONFIG', None),
     )
     loaded_count = orchestrator.load_from_registry(registry_path=registry_path)
     orchestrator.workspace_dir = workspace_dir
 
-    # ⭐ 关键：设置 LLM 到 TeamSelector，启用动态 Agent 生成
+    # 设置 LLM 到 TeamSelector，用于分析需求复杂度和协作模式
     orchestrator.set_team_selector_model(llm)
 
     logger.info(f"[initialize_hivecore_components_for_task] Loaded {loaded_count} agents")
 
-    # TaskGraphBuilder
+    # TaskGraphBuilder (fallback_agent_id=None: 不使用预设的 fallback agent)
     task_graph_builder = TaskGraphBuilder(
-        fallback_agent_id="developer",
+        fallback_agent_id=None,
         use_type_routing=True,
     )
 

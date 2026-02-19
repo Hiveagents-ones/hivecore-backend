@@ -5271,12 +5271,14 @@ def round_orchestrator_task(
                     agent_names[agent_id] = node.get('agent_name', agent_id)
 
                 # Extract requirement description
-                req_str = node.get('requirement', '')
-                description = req_str
-                if 'notes=' in req_str:
-                    # Parse the notes field from Requirement string
+                req_raw = node.get('requirement', '')
+                if isinstance(req_raw, dict):
+                    description = req_raw.get('notes', '') or req_raw.get('content', '') or str(req_raw)
+                else:
+                    description = str(req_raw) if req_raw else ''
+                if 'notes=' in description:
                     import re
-                    match = re.search(r"notes='([^']*)'", req_str)
+                    match = re.search(r"notes='([^']*)'", description)
                     if match:
                         description = match.group(1).replace('\\n', '\n').split('\n')[0]
 
