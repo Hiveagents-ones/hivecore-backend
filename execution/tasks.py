@@ -5948,7 +5948,7 @@ def _load_execution_round(execution_round_id: str, tag: str):
         return None
 
 
-@shared_task(bind=True, max_retries=1, time_limit=90, soft_time_limit=80)
+@shared_task(bind=True, max_retries=1, time_limit=300, soft_time_limit=280)
 def info_gather_queries_task(self, execution_round_id: str):
     """Step 1: Generate search queries via LLM.
 
