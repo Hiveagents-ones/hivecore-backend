@@ -1678,6 +1678,11 @@ def _parse_acceptance_result(result_data: dict) -> dict:
         for match in matches:
             try:
                 result = json.loads(match)
+                # 兼容 tool_use schema key (overall_passed → passed)
+                if 'overall_passed' in result and 'passed' not in result:
+                    result['passed'] = result['overall_passed']
+                if 'overall_score' in result and 'score' not in result:
+                    result['score'] = result['overall_score']
                 # 优先检测按需求分组格式
                 if _is_per_requirement_format(result):
                     return result
@@ -1723,10 +1728,16 @@ def _parse_acceptance_result(result_data: dict) -> dict:
         '"passed":true',
         '"is_passed": true',
         '"is_passed":true',
+        '"overall_passed": true',
+        '"overall_passed":true',
         '验收通过',
         '全部通过',
+        '整体通过',
+        '总体通过',
         '验收结论: 通过',
         '验收结论：通过',
+        '验收结果: 通过',
+        '验收结果：通过',
     ]
     passed = any(_is_genuine_pass(kw, text_lower) for kw in pass_keywords)
 
@@ -1904,7 +1915,7 @@ def _parse_acceptance_via_llm(result_data, execution_round) -> dict:
                 tool_choice={"type": "any"},
             )
 
-            # Extract tool_use result
+            # --- Attempt 1: 从 tool_use block 提取 ---
             for block in response.content:
                 if (
                     block.type == "tool_use"
@@ -1913,12 +1924,91 @@ def _parse_acceptance_via_llm(result_data, execution_round) -> dict:
                     tool_input = block.input
                     logger.info(
                         "[_parse_acceptance_via_llm] LLM extracted: "
-                        f"passed={tool_input.get('overall_passed')}, "
-                        f"score={tool_input.get('overall_score')}"
+                        "passed=%s, score=%s",
+                        tool_input.get('overall_passed'),
+                        tool_input.get('overall_score'),
                     )
                     return _convert_tool_result(
                         tool_input, execution_round,
                     )
+
+            # --- Attempt 2: 从 LLM text 响应中提取 ---
+            llm_text_parts = []
+            for block in response.content:
+                if hasattr(block, "text") and block.text:
+                    llm_text_parts.append(block.text)
+
+            if llm_text_parts:
+                llm_text = "\n".join(llm_text_parts)
+                logger.info(
+                    "[_parse_acceptance_via_llm] No tool_use, "
+                    "trying LLM text (%d chars)", len(llm_text),
+                )
+                text_result = _parse_acceptance_result(
+                    {"content": [{"text": llm_text}]}
+                )
+                if (
+                    _is_per_requirement_format(text_result)
+                    or text_result.get("passed")
+                    or text_result.get("score", 0.0) > 0.0
+                ):
+                    logger.info(
+                        "[_parse_acceptance_via_llm] Parsed from LLM text: "
+                        "passed=%s, score=%s",
+                        text_result.get("passed"), text_result.get("score"),
+                    )
+                    return text_result
+
+            # --- Attempt 3: 不用 tool_use 重试 LLM，要求返回 JSON ---
+            logger.info(
+                "[_parse_acceptance_via_llm] Retrying without tool_use"
+            )
+            try:
+                retry_response = client.messages.create(
+                    model=cfg["model"],
+                    system=(
+                        "你是一个验收报告解析器。请仔细阅读验收报告，"
+                        "返回一个 JSON 对象，格式如下：\n"
+                        '{"passed": true/false, "score": 0.0~1.0, '
+                        '"summary": "一句话总结"}\n'
+                        "只返回 JSON，不要其他内容。"
+                    ),
+                    messages=[{
+                        "role": "user",
+                        "content": (
+                            "请从以下验收报告中判断是否通过，"
+                            "并返回 JSON：\n\n"
+                            f"{text[:30000]}"
+                        ),
+                    }],
+                    max_tokens=1024,
+                )
+                retry_text = ""
+                for block in retry_response.content:
+                    if hasattr(block, "text") and block.text:
+                        retry_text += block.text
+
+                if retry_text:
+                    retry_result = _parse_acceptance_result(
+                        {"content": [{"text": retry_text}]}
+                    )
+                    if (
+                        _is_per_requirement_format(retry_result)
+                        or retry_result.get("passed")
+                        or retry_result.get("score", 0.0) > 0.0
+                    ):
+                        logger.info(
+                            "[_parse_acceptance_via_llm] "
+                            "Retry parsed: passed=%s, score=%s",
+                            retry_result.get("passed"),
+                            retry_result.get("score"),
+                        )
+                        return retry_result
+            except Exception as retry_err:
+                logger.warning(
+                    "[_parse_acceptance_via_llm] Retry failed: %s",
+                    retry_err,
+                )
 
             logger.warning(
                 "[_parse_acceptance_via_llm] No tool_use in response"
