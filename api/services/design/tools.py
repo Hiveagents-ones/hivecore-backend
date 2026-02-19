@@ -351,7 +351,7 @@ async def _stream_llm_design(
                     yield line
                 return
 
-            if provider in ("zhipu-anthropic", "minimax", "anthropic"):
+            if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
                 from anthropic import Anthropic
 
                 client = Anthropic(api_key=api_key, base_url=base_url)
@@ -363,7 +363,7 @@ async def _stream_llm_design(
                 ) as stream:
                     for text in stream.text_stream:
                         yield text
-            elif provider in ("siliconflow", "openai"):
+            elif provider in ("openai",):
                 from openai import OpenAI
 
                 client = OpenAI(api_key=api_key, base_url=base_url)

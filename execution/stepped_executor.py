@@ -487,17 +487,17 @@ class SteppedReActExecutor:
         }
 
     def _supports_tool_use_format(self) -> bool:
-        """检查 LLM 是否支持原生 tool_use 格式。"""
+        """检查 LLM 是否支持原生 tool_use 格式。
+
+        AnthropicChatModel 原生支持 tool_use;
+        OpenAIChatModel 取决于具体模型（默认支持）。
+        """
         if not self.agent.llm:
             return True
-        model_name = getattr(self.agent.llm, "model", "") or ""
-        config_name = getattr(self.agent.llm, "config_name", "") or ""
-        if "siliconflow" in config_name.lower() or "silicon" in model_name.lower():
-            return False
-        if hasattr(self.agent.llm, "_base_url"):
-            base_url = str(getattr(self.agent.llm, "_base_url", ""))
-            if "siliconflow" in base_url.lower():
-                return False
+        # AnthropicChatModel always supports tool_use
+        model_cls = type(self.agent.llm).__name__
+        if "Anthropic" in model_cls:
+            return True
         return True
 
     def _supports_tool_result_format(self) -> bool:

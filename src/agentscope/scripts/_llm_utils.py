@@ -173,7 +173,7 @@ def initialize_llm(
             ),
             provider,
         )
-    elif provider in ("minimax", "anthropic"):
+    elif provider in ("minimax", "anthropic", "siliconflow"):
         # Standard Anthropic-compatible API (x-api-key auth)
         obs_logger.info(f"[LLM] Using Anthropic-compatible API: {model}")
 
@@ -189,7 +189,7 @@ def initialize_llm(
             ),
             provider,
         )
-    elif provider in ("siliconflow", "openai"):
+    elif provider in ("openai",):
         obs_logger.info(f"[LLM] Using OpenAI-compatible API: {model}")
 
         from agentscope.model import OpenAIChatModel

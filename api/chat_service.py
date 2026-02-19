@@ -627,9 +627,9 @@ decisions:
                 logger.warning("[LLM] AGENT_LLM_API_KEY not configured, using mock mode")
                 return None, 'mock'
 
-            if provider in ("zhipu-anthropic", "minimax", "anthropic"):
+            if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
                 from anthropic import Anthropic
-                # MiniMax 使用 auth_token (ANTHROPIC_AUTH_TOKEN) 而不是 api_key
+                # MiniMax 直连使用 auth_token; SiliconFlow/其他使用 api_key
                 if provider == "minimax":
                     self._client = Anthropic(
                         auth_token=api_key,
@@ -641,7 +641,7 @@ decisions:
                 self._model = model
                 logger.info(f"[LLM] Using Anthropic-compatible API: {model}")
                 return self._client, self._provider
-            elif provider in ("siliconflow", "openai"):
+            elif provider in ("openai",):
                 from openai import OpenAI
                 self._client = OpenAI(api_key=api_key, base_url=base_url)
                 self._provider = provider
@@ -1102,7 +1102,7 @@ decisions:
         for attempt in range(max_retries + 1):
             try:
                 # Call LLM with Tool Use for structured output
-                if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
+                if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
                     # Anthropic-compatible API with Tool Use
                     system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                     api_messages = [m for m in messages if m['role'] != 'system']
@@ -1180,7 +1180,7 @@ decisions:
                         "请立即调用 feature_decisions 工具。"
                     )
                     # Get text from response for history
-                    if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
+                    if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
                         assistant_text = "".join(
                             block.text for block in response.content if block.type == "text"
                         )
@@ -1192,7 +1192,7 @@ decisions:
                 else:
                     logger.warning(f"[chat] No requirements found after {max_retries + 1} attempts")
                     # Return what we have
-                    if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
+                    if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
                         response_text = "".join(
                             block.text for block in response.content if block.type == "text"
                         )
@@ -1353,7 +1353,7 @@ decisions:
 
         try:
             # Stream response with Tool Use
-            if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
+            if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
                 # Anthropic API with Tool Use
                 system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                 api_messages = [m for m in messages if m['role'] != 'system']

@@ -1862,7 +1862,7 @@ def _parse_acceptance_via_llm(result_data, execution_round) -> dict:
     # 3. Call LLM with tool_use
     try:
         # 来源: backend/execution/suggest_agents.py:724-740
-        if provider in ('zhipu-anthropic', 'minimax', 'anthropic'):
+        if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
             from anthropic import Anthropic
 
             extra_kwargs = {}

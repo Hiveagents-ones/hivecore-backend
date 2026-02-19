@@ -858,7 +858,7 @@ def suggest_agents_for_requirements(
     parsed = None
 
     # Use Tool Use for Anthropic-compatible providers
-    if provider in ("zhipu-anthropic", "minimax", "anthropic"):
+    if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
         from anthropic import Anthropic
 
         extra_kwargs = {}
@@ -888,7 +888,7 @@ def suggest_agents_for_requirements(
             if response_text:
                 parsed = _parse_llm_response(response_text)
 
-    elif provider in ("siliconflow", "openai"):
+    elif provider in ("openai",):
         # OpenAI-compatible API with function calling
         from openai import OpenAI
 

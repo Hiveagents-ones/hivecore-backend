@@ -95,7 +95,7 @@ def suggest_agents_stream(
     parsed_plan = None
 
     # Use Tool Use for Anthropic-compatible providers
-    if provider in ("zhipu-anthropic", "minimax", "anthropic"):
+    if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
         from anthropic import Anthropic
 
         extra_kwargs = {}
@@ -167,7 +167,7 @@ def suggest_agents_stream(
             yield _format_sse_event("error", {"error": f"LLM streaming error: {str(e)}", "phase": "planning"})
             return
 
-    elif provider in ("siliconflow", "openai"):
+    elif provider in ("openai",):
         # OpenAI-compatible API with function calling
         from openai import OpenAI
 
