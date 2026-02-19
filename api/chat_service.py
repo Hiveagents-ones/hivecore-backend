@@ -194,6 +194,17 @@ FEATURE_DECISIONS_TOOL = {
     }
 }
 
+# OpenAI function calling 格式（用于 SiliconFlow / OpenAI-compatible providers）
+# 复用 Anthropic FEATURE_DECISIONS_TOOL 的 input_schema，转换为 OpenAI parameters 格式
+_OPENAI_FEATURE_DECISIONS_TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": FEATURE_DECISIONS_TOOL["name"],
+        "description": FEATURE_DECISIONS_TOOL["description"],
+        "parameters": FEATURE_DECISIONS_TOOL["input_schema"],
+    },
+}]
+
 # 精简提取工具：重试时只提取需求列表和交付标准
 _REQUIREMENTS_EXTRACTION_TOOL = {
     "name": "save_requirements",
@@ -931,6 +942,61 @@ decisions:
             completeness_assessment=completeness_assessment,
         )
 
+    def _parse_tool_input_dict(self, tool_input: dict, text_content: str = '') -> ChatResponse:
+        """Parse a tool input dict into ChatResponse (shared by Anthropic and OpenAI paths).
+
+        Args:
+            tool_input: Parsed JSON dict from function call arguments.
+            text_content: Text content from the response (if any).
+
+        Returns:
+            ChatResponse with extracted requirements and completeness assessment.
+        """
+        requirements = []
+        completeness_assessment = None
+
+        for req_data in tool_input.get("requirements", []):
+            if req_data.get("content"):
+                req_id = req_data.get("id")
+                if req_id is not None:
+                    try:
+                        req_id = int(req_id)
+                    except (ValueError, TypeError):
+                        req_id = None
+                requirements.append(ExtractedRequirement(
+                    content=req_data.get("content", ""),
+                    type=req_data.get("type", "requirement"),
+                    delivery_standards=req_data.get("delivery_standards", []),
+                    id=req_id,
+                ))
+
+        assessment_data = tool_input.get("completeness_assessment")
+        if assessment_data:
+            if isinstance(assessment_data, str):
+                try:
+                    assessment_data = json.loads(assessment_data)
+                except json.JSONDecodeError:
+                    assessment_data = None
+            if isinstance(assessment_data, dict):
+                try:
+                    completeness_assessment = CompletenessAssessment.from_dict(assessment_data)
+                    logger.info(f"[tool_input] Extracted completeness: score={completeness_assessment.overall_score}")
+                except Exception as e:
+                    logger.warning(f"[tool_input] Failed to parse completeness: {e}")
+
+        if completeness_assessment is None:
+            completeness_assessment = CompletenessAssessment.empty() if not requirements else None
+
+        project_name = tool_input.get("project_name")
+
+        return ChatResponse(
+            content=text_content.strip(),
+            requirements=requirements,
+            completeness_assessment=completeness_assessment,
+            project_name=project_name,
+            metadata={"extraction_method": "function_calling"},
+        )
+
     def _parse_tool_use_response(self, response) -> ChatResponse:
         """Parse response with tool_use blocks (Anthropic format).
 
@@ -1076,14 +1142,25 @@ decisions:
                             logger.info(f"[chat] Got {len(parsed.requirements)} requirements via text parse")
                             return parsed
                 else:
-                    # OpenAI-compatible API (no tool use, use text parsing)
+                    # OpenAI-compatible API with function calling
                     response = client.chat.completions.create(
                         model=self._model,
                         messages=messages,
                         temperature=0.7,
-                        max_tokens=2000,
+                        max_tokens=4096,
+                        tools=_OPENAI_FEATURE_DECISIONS_TOOLS,
+                        tool_choice={"type": "function", "function": {"name": "feature_decisions"}},
                     )
-                    response_text = response.choices[0].message.content or ''
+                    msg = response.choices[0].message
+                    # Check for tool calls
+                    if msg.tool_calls:
+                        tool_input = json.loads(msg.tool_calls[0].function.arguments)
+                        parsed = self._parse_tool_input_dict(tool_input, msg.content or '')
+                        if parsed.requirements:
+                            logger.info(f"[chat] Got {len(parsed.requirements)} requirements via OpenAI function calling")
+                            return parsed
+                    # Fallback: text parse
+                    response_text = msg.content or ''
                     parsed = self._parse_response(response_text)
 
                     if parsed.requirements:
@@ -1547,39 +1624,125 @@ decisions:
                     }
 
             else:
-                # OpenAI-compatible API (no tool use support, use text parsing)
+                # OpenAI-compatible API with function calling (streaming)
                 stream = client.chat.completions.create(
                     model=self._model,
                     messages=messages,
                     temperature=0.7,
-                    max_tokens=2000,
+                    max_tokens=4096,
                     stream=True,
+                    tools=_OPENAI_FEATURE_DECISIONS_TOOLS,
+                    tool_choice={"type": "function", "function": {"name": "feature_decisions"}},
                 )
 
-                full_response = ""
-                for event in stream:
-                    if hasattr(event, 'choices') and event.choices and event.choices[0].delta.content:
-                        token = event.choices[0].delta.content
-                        full_response += token
-                        yield {'type': 'token', 'content': token}
+                full_text = ""
+                tool_call_args = ""
+                tool_call_id = ""
+                has_tool_call = False
 
-                # Parse the complete response
-                parsed = self._parse_response(full_response)
+                for chunk in stream:
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta
 
-                # Clean the content
-                clean_content = re.sub(r'```json[\s\S]*?```', '', full_response)
-                clean_content = clean_content.strip()
+                    # Stream text content to frontend
+                    if delta.content:
+                        full_text += delta.content
+                        yield {'type': 'token', 'content': delta.content}
 
-                yield {
-                    'type': 'done',
-                    'content': clean_content,
-                    'requirements': [
-                        {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
-                        for r in parsed.requirements
-                    ],
-                    'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
-                    'extraction_method': 'text_parse',
-                }
+                    # Accumulate function call arguments
+                    if delta.tool_calls:
+                        for tc in delta.tool_calls:
+                            has_tool_call = True
+                            if tc.id:
+                                tool_call_id = tc.id
+                            if tc.function and tc.function.arguments:
+                                tool_call_args += tc.function.arguments
+
+                # Parse function call result
+                if has_tool_call and tool_call_args:
+                    try:
+                        tool_input = json.loads(tool_call_args)
+                        parsed = self._parse_tool_input_dict(tool_input, full_text)
+
+                        # Extract requirements as dicts for the done event
+                        reqs_data = [
+                            {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                            for r in parsed.requirements
+                        ]
+
+                        # Extract completeness assessment
+                        assessment_data = tool_input.get('completeness_assessment')
+                        if isinstance(assessment_data, str):
+                            try:
+                                assessment_data = json.loads(assessment_data)
+                            except json.JSONDecodeError:
+                                assessment_data = None
+                        if isinstance(assessment_data, dict):
+                            collected_assessment = CompletenessAssessment.from_dict(assessment_data).to_dict()
+                        else:
+                            collected_assessment = parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None
+
+                        # Extract decisions
+                        decisions_data = tool_input.get('decisions')
+                        if decisions_data and isinstance(decisions_data, dict):
+                            yield {
+                                'type': 'feature_decisions',
+                                'decisions': decisions_data,
+                                'content': full_text.strip(),
+                            }
+
+                        # If LLM only called tool without text, generate summary
+                        if not full_text.strip() and collected_assessment:
+                            parts = ["好的，我已收到您的需求。"]
+                            if isinstance(collected_assessment, dict):
+                                questions = collected_assessment.get('suggested_questions', [])
+                                if questions:
+                                    parts.append("为了更好地完善方案，想和您确认几个问题：")
+                                    for q in questions[:3]:
+                                        parts.append(f"- {q}")
+                            full_text = "\n".join(parts)
+                            yield {'type': 'token', 'content': full_text}
+
+                        yield {
+                            'type': 'done',
+                            'content': full_text.strip(),
+                            'requirements': reqs_data,
+                            'completeness_assessment': collected_assessment,
+                            'project_name': tool_input.get('project_name'),
+                            'extraction_method': 'openai_function_calling',
+                            'tool_use_id': tool_call_id,
+                            'tool_use_input': tool_input,
+                        }
+                    except (json.JSONDecodeError, Exception) as e:
+                        logger.warning(f"[stream] OpenAI function call parse error: {e}, falling back to text parse")
+                        parsed = self._parse_response(full_text)
+                        clean_content = re.sub(r'```json[\s\S]*?```', '', full_text).strip()
+                        yield {
+                            'type': 'done',
+                            'content': clean_content,
+                            'requirements': [
+                                {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                                for r in parsed.requirements
+                            ],
+                            'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
+                            'extraction_method': 'text_parse_fallback',
+                        }
+                else:
+                    # No function call in response, fall back to text parsing
+                    logger.warning("[stream] No function call in OpenAI response, falling back to text parse")
+                    parsed = self._parse_response(full_text)
+                    clean_content = re.sub(r'```json[\s\S]*?```', '', full_text).strip()
+                    yield {
+                        'type': 'done',
+                        'content': clean_content,
+                        'requirements': [
+                            {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                            for r in parsed.requirements
+                        ],
+                        'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
+                        'extraction_method': 'text_parse',
+                    }
 
         except Exception as e:
             logger.error(f"LLM stream failed: {e}")
