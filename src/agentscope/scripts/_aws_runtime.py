@@ -252,9 +252,11 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
                 env_vars.append({"name": key, "value": value})
 
         # Model override for Claude Code CLI (e.g. minimax/minimax-m2.5)
+        # Claude Code natively reads ANTHROPIC_MODEL env var, so inject it
+        # directly — no --model flag or task_agent.py changes needed.
         claude_model = llm_cfg.get("CLAUDE_CODE_MODEL", "")
         if claude_model:
-            env_vars.append({"name": "CLAUDE_CODE_MODEL", "value": claude_model})
+            env_vars.append({"name": "ANTHROPIC_MODEL", "value": claude_model})
 
         # 并发执行配置
         max_concurrent = os.getenv("MAX_CONCURRENT_TASKS", "3")
