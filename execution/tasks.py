@@ -3187,6 +3187,42 @@ def agent_reasoning_task(
         )
         async_to_sync(workspace.attach)(task_arn)
 
+        # 为 Agent 创建独立的 worktree 工作目录
+        # /workspace 目录 node 用户没有写权限，必须使用 /workspace/working/{id}
+        worktree_id = f"{agent_id}_{node_id}" if agent_id and node_id else agent_id
+        agent_working_dir = f"/workspace/working/{worktree_id}"
+
+        parallel_enabled = execution_round.ecs_context.get('parallel_execution', False)
+        if parallel_enabled:
+            try:
+                wt_ok = async_to_sync(workspace.create_agent_worktree)(worktree_id)
+                if wt_ok:
+                    logger.info(
+                        f"[agent_reasoning_task] Created worktree: {agent_working_dir}"
+                    )
+                else:
+                    # Fallback: 直接创建目录
+                    async_to_sync(workspace.exec)(f"mkdir -p {agent_working_dir} && chown -R node:node {agent_working_dir}")
+                    logger.warning(
+                        f"[agent_reasoning_task] Worktree failed, created plain dir: {agent_working_dir}"
+                    )
+            except Exception as e:
+                logger.warning(f"[agent_reasoning_task] Worktree creation error: {e}, creating plain dir")
+                try:
+                    async_to_sync(workspace.exec)(f"mkdir -p {agent_working_dir} && chown -R node:node {agent_working_dir}")
+                except Exception:
+                    pass
+        else:
+            # 单 agent 模式也需要独立目录（/workspace 无写权限）
+            try:
+                async_to_sync(workspace.exec)(f"mkdir -p {agent_working_dir} && chown -R node:node {agent_working_dir}")
+                logger.info(f"[agent_reasoning_task] Created agent dir: {agent_working_dir}")
+            except Exception as e:
+                logger.warning(f"[agent_reasoning_task] Failed to create agent dir: {e}")
+
+        # 用 agent 独立目录替代 /workspace
+        workspace_path = agent_working_dir
+
         # Set ECS context (must use keyword arguments for correct parameter mapping)
         from agentscope.scripts._claude_code import set_ecs_context, set_sse_context
         set_ecs_context(
