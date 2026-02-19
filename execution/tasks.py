@@ -1406,6 +1406,13 @@ ACCEPTANCE_RESULT_TOOL = {
                     "properties": {
                         "is_passed": {"type": "boolean"},
                         "pass_rate": {"type": "number"},
+                        "browser_verified": {
+                            "type": "boolean",
+                            "description": (
+                                "是否通过浏览器实际验证"
+                                "（仅在有预览地址时适用）"
+                            ),
+                        },
                         "criteria_results": {
                             "type": "array",
                             "items": {
@@ -1415,6 +1422,19 @@ ACCEPTANCE_RESULT_TOOL = {
                                     "passed": {"type": "boolean"},
                                     "reason": {
                                         "type": ["string", "null"],
+                                    },
+                                    "verification_method": {
+                                        "type": "string",
+                                        "enum": [
+                                            "browser",
+                                            "static_analysis",
+                                            "command",
+                                        ],
+                                        "description": (
+                                            "验证方式: browser=浏览器实测, "
+                                            "static_analysis=代码阅读, "
+                                            "command=命令行执行"
+                                        ),
                                     },
                                 },
                                 "required": ["criterion", "passed"],
@@ -1472,12 +1492,21 @@ def _is_per_requirement_format(json_obj: dict) -> bool:
     return False
 
 
-def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = None) -> str:
+def _build_acceptance_prompt(
+    execution_round,
+    previous_feedback: dict | None = None,
+    preview_url: str | None = None,
+    entry_files: list[str] | None = None,
+) -> str:
     """构建验收 prompt，让 Claude Code 在容器中执行全面验收。
 
     Args:
         execution_round: ExecutionRound 实例
         previous_feedback: 上轮验收反馈（可选，用于第 2+ 轮重点检查修复效果）
+        preview_url (`str | None`, optional):
+            Preview 服务的 URL（如不适用则为 None）
+        entry_files (`list[str] | None`, optional):
+            可在浏览器中访问的 HTML 入口文件列表
 
     Returns:
         验收 prompt 字符串
@@ -1555,12 +1584,23 @@ def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = N
   "req-001": {{
     "is_passed": true或false,
     "pass_rate": 0.0到1.0之间的数字,
+    "browser_verified": true或false（是否通过浏览器实际验证，仅在有预览地址时适用）,
     "criteria_results": [
-      {{"criterion": "交付标准原文", "passed": true或false, "reason": null或"未通过原因"}}
+      {{
+        "criterion": "交付标准原文",
+        "passed": true或false,
+        "reason": "[浏览器验证] 或 [静态分析] 具体文件路径和问题描述",
+        "verification_method": "browser 或 static_analysis 或 command"
+      }}
     ]
   }}
 }}
 ```
+
+**字段说明**：
+- 每个 `criteria_result` 必须标注 `verification_method`（browser/static_analysis/command）
+- `reason` 必须包含具体文件路径和问题描述，并以 `[浏览器验证]` 或 `[静态分析]` 开头标注验证方式
+- **仅当 prompt 中包含预览地址时**：`browser_verified=false` 的需求 `pass_rate` 上限为 0.5
 
 如果某个需求没有具体交付标准，`criteria_results` 可以只包含一条根据需求内容自行评估的结果。
 
@@ -1614,13 +1654,47 @@ def _build_acceptance_prompt(execution_round, previous_feedback: dict | None = N
 - `search_keywords`: 具体需要搜索的关键词列表（2-5个）
 - 如果失败原因是代码质量问题，可以省略这两个字段"""
 
+    # 条件性构建浏览器测试段落（仅当 preview_url 存在时）
+    browser_testing_section = ""
+    if preview_url:
+        # 构建可访问页面列表
+        page_list = ""
+        if entry_files:
+            for ef in entry_files:
+                full_url = (
+                    f"{preview_url.rstrip('/')}/{ef.lstrip('/')}"
+                    if ef else preview_url
+                )
+                page_list += f"  - {full_url}\n"
+        else:
+            page_list = f"  - {preview_url}\n"
+
+        browser_testing_section = f"""
+## 浏览器测试（必须执行）
+
+预览地址: {preview_url}
+可访问页面:
+{page_list}
+### 浏览器测试要求
+
+1. **页面可达性**: 访问上述每个页面 URL，确认页面能正常加载（HTTP 200），无白屏或崩溃
+2. **截图取证**: 对关键页面截图，作为验收证据附在报告中
+3. **交互验证**: 对涉及交互的需求（按钮点击、表单提交、导航跳转等），实际操作并验证效果
+4. **内容核对**: 对照需求文档，检查页面上展示的内容是否与需求一致
+
+### 评分约束
+
+- **未执行浏览器测试的需求**，`pass_rate` 上限为 **0.5**（即使代码看起来正确）
+- `reason` 字段必须标注验证方式：`[浏览器验证]` 表示通过浏览器实测，`[静态分析]` 表示仅通过代码审查
+"""
+
     return f"""你是一个严格的项目验收专家，同时具备**开发者视角**和**最终用户视角**。
 请严格遵循 acceptance skill 中定义的验收纪律和验收步骤，对当前工作区的项目交付物进行全面验收。
 {previous_feedback_section}
 
 ## 用户需求
 {requirement}
-
+{browser_testing_section}
 ## 验收步骤
 
 请按 acceptance skill 定义的步骤 1-5 执行验收，**每一步都必须严格对照用户需求**。
@@ -1824,7 +1898,7 @@ def _convert_tool_result(tool_input: dict, execution_round) -> dict:
                 'pass_rate': float(result.get('pass_rate', 0.0)),
                 'criteria_results': result.get('criteria_results', []),
             }
-        return acceptance_map
+        return _normalize_acceptance_keys(acceptance_map, execution_round)
     else:
         # Overall format
         return {
@@ -1835,6 +1909,96 @@ def _convert_tool_result(tool_input: dict, execution_round) -> dict:
             'needs_more_info': tool_input.get('needs_more_info', False),
             'search_keywords': tool_input.get('search_keywords', []),
         }
+
+
+def _normalize_acceptance_keys(acceptance_result: dict, execution_round) -> dict:
+    """Normalize acceptance_map keys to req-001 format.
+
+    When LLM returns semantic keys (e.g. ``req-article-management``) instead
+    of positional keys (``req-001``), this function maps them back using
+    positional or fuzzy matching against structured requirements.
+
+    Args:
+        acceptance_result (`dict`):
+            The acceptance result dict (may have semantic or correct keys)
+        execution_round:
+            ExecutionRound instance
+
+    Returns:
+        `dict`:
+            Acceptance result with normalized keys
+    """
+    import re
+    import difflib
+
+    if not isinstance(acceptance_result, dict) or not acceptance_result:
+        return acceptance_result
+
+    # Already in correct format → no-op
+    if _is_per_requirement_format(acceptance_result):
+        return acceptance_result
+
+    # Check if keys look like semantic req- keys with is_passed
+    req_semantic_pattern = re.compile(r'^req-(?!\d{3}$)')
+    semantic_keys = [
+        k for k in acceptance_result
+        if req_semantic_pattern.match(k)
+        and isinstance(acceptance_result[k], dict)
+        and 'is_passed' in acceptance_result[k]
+    ]
+    if not semantic_keys:
+        return acceptance_result
+
+    structured = _get_structured_requirements(execution_round)
+    if not structured:
+        logger.warning(
+            "[_normalize_acceptance_keys] No structured requirements, "
+            "cannot normalize"
+        )
+        return acceptance_result
+
+    normalized = {}
+
+    # Strategy 1: positional matching (same count)
+    if len(semantic_keys) == len(structured):
+        for i, key in enumerate(semantic_keys):
+            canonical_id = structured[i]['id']  # req-001, req-002, ...
+            normalized[canonical_id] = acceptance_result[key]
+            logger.info(
+                f"[_normalize_acceptance_keys] Mapped '{key}' -> "
+                f"'{canonical_id}' (positional)"
+            )
+        return normalized
+
+    # Strategy 2: fuzzy matching
+    for key in semantic_keys:
+        # Extract slug from key (e.g. 'req-article-management' → 'article management')
+        slug = key.replace('req-', '').replace('-', ' ').replace('_', ' ').lower()
+        best_match = None
+        best_ratio = 0.0
+        for sr in structured:
+            content_lower = sr['content'].lower()
+            ratio = difflib.SequenceMatcher(
+                None, slug, content_lower,
+            ).ratio()
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_match = sr
+        if best_match and best_ratio > 0.3:
+            normalized[best_match['id']] = acceptance_result[key]
+            logger.info(
+                f"[_normalize_acceptance_keys] Mapped '{key}' -> "
+                f"'{best_match['id']}' (fuzzy, ratio={best_ratio:.2f})"
+            )
+        else:
+            # Keep original key if no match
+            normalized[key] = acceptance_result[key]
+            logger.warning(
+                f"[_normalize_acceptance_keys] Could not match '{key}', "
+                f"keeping original"
+            )
+
+    return normalized
 
 
 def _parse_acceptance_via_llm(result_data, execution_round) -> dict:
@@ -4513,7 +4677,182 @@ def merge_completion_task(
         return {'status': 'force_complete', 'reason': 'max_retries_exceeded'}
 
 
-@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55)
+def _check_preview_health(preview_url: str, timeout: int = 10) -> bool:
+    """Check if preview URL is accessible.
+
+    Args:
+        preview_url (`str`):
+            The URL to check
+        timeout (`int`, optional):
+            Request timeout in seconds
+
+    Returns:
+        `bool`:
+            True if preview responds with 2xx/3xx status
+    """
+    import urllib.request
+    import urllib.error
+
+    try:
+        req = urllib.request.Request(preview_url, method='GET')
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= resp.status < 400
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError):
+        return False
+
+
+def _ensure_preview_for_acceptance(execution_round) -> dict:
+    """Ensure preview is available for acceptance validation if applicable.
+
+    Logic:
+    1. If PreviewSession already exists and is running + healthy → return URL
+    2. If not, use PreviewDecisionService to check if preview is needed
+    3. If not needed (pure backend/docs/CLI) → return not_applicable
+    4. If needed, start preview synchronously and wait up to 120s
+    5. Any failure returns unavailable (does not block acceptance)
+
+    Args:
+        execution_round:
+            ExecutionRound instance (with project/tenant preloaded)
+
+    Returns:
+        `dict`:
+            Keys: preview_url (str|None), entry_files (list|None),
+            status ('running'|'not_applicable'|'unavailable')
+    """
+    import time
+
+    tag = "[_ensure_preview]"
+
+    # 1. Check if preview session already exists and is running
+    try:
+        from execution.models import PreviewSession
+
+        existing = PreviewSession.objects.filter(
+            execution_round=execution_round,
+        ).first()
+        if existing and existing.status == 'running':
+            url = existing.preview_url
+            if url and _check_preview_health(url):
+                entry_files = (existing.preview_config or {}).get(
+                    'entry_files', [],
+                )
+                logger.info(f"{tag} Preview already running: {url}")
+                return {
+                    'preview_url': url,
+                    'entry_files': entry_files,
+                    'status': 'running',
+                }
+    except Exception as e:
+        logger.warning(f"{tag} Error checking existing preview: {e}")
+
+    # 2. Use PreviewDecisionService to decide if preview is needed
+    try:
+        from execution.models import ExecutionArtifact
+        from execution.preview_service import PreviewDecisionService
+        from execution.preview_tasks import (
+            _run_async,
+            start_preview_in_container,
+        )
+
+        artifacts = list(
+            ExecutionArtifact.objects.filter(
+                execution_round=execution_round,
+            )
+        )
+
+        service = PreviewDecisionService()
+        decision = _run_async(
+            service.should_start_preview(
+                artifacts=artifacts,
+                ecs_context=execution_round.ecs_context,
+            )
+        )
+
+        logger.info(
+            f"{tag} Decision: needs_preview={decision.needs_preview}, "
+            f"type={decision.preview_type}, reason={decision.reason}"
+        )
+
+        # 3. Not needed → return not_applicable
+        if not decision.needs_preview:
+            return {
+                'preview_url': None,
+                'entry_files': None,
+                'status': 'not_applicable',
+            }
+
+        # 4. Start preview synchronously
+        config = {
+            'install_command': decision.config.install_command,
+            'build_command': decision.config.build_command,
+            'start_command': decision.config.start_command,
+            'port': decision.config.port,
+            'healthcheck_path': decision.config.healthcheck_path,
+        }
+        start_preview_in_container.apply(
+            args=[],
+            kwargs={
+                'execution_round_id': str(execution_round.id),
+                'config': config,
+                'preview_type': decision.preview_type,
+            },
+        )
+
+        # 5. Poll for up to 120 seconds
+        from execution.models import PreviewSession as PS
+
+        max_wait = 120
+        poll_interval = 5
+        elapsed = 0
+        while elapsed < max_wait:
+            time.sleep(poll_interval)
+            elapsed += poll_interval
+            try:
+                session = PS.objects.get(execution_round=execution_round)
+                if session.status == 'running':
+                    url = session.preview_url
+                    if url and _check_preview_health(url):
+                        entry_files = (session.preview_config or {}).get(
+                            'entry_files', [],
+                        )
+                        logger.info(
+                            f"{tag} Preview ready after {elapsed}s: {url}"
+                        )
+                        return {
+                            'preview_url': url,
+                            'entry_files': entry_files,
+                            'status': 'running',
+                        }
+                elif session.status in ('error', 'stopped'):
+                    logger.warning(
+                        f"{tag} Preview failed with status={session.status}"
+                    )
+                    return {
+                        'preview_url': None,
+                        'entry_files': None,
+                        'status': 'unavailable',
+                    }
+            except PS.DoesNotExist:
+                pass
+
+        logger.warning(f"{tag} Preview timed out after {max_wait}s")
+        return {
+            'preview_url': None,
+            'entry_files': None,
+            'status': 'unavailable',
+        }
+
+    except Exception as e:
+        logger.warning(f"{tag} Error ensuring preview: {e}")
+        return {
+            'preview_url': None,
+            'entry_files': None,
+            'status': 'unavailable',
+        }
+
+
+@shared_task(bind=True, max_retries=0, time_limit=240, soft_time_limit=230)
 def acceptance_task(
     self,
     execution_round_id: str,
@@ -4598,7 +4937,20 @@ def acceptance_task(
         tgs = execution_round.task_graph_state or {}
         if tgs.get('current_round', 1) > 1:
             previous_feedback = tgs.get('last_acceptance_feedback')
-        acceptance_prompt = _build_acceptance_prompt(execution_round, previous_feedback=previous_feedback)
+
+        # Ensure preview is available (if applicable)
+        preview_info = _ensure_preview_for_acceptance(execution_round)
+        logger.info(
+            f"[acceptance_task] Preview status: {preview_info.get('status')}, "
+            f"url={preview_info.get('preview_url')}"
+        )
+
+        acceptance_prompt = _build_acceptance_prompt(
+            execution_round,
+            previous_feedback=previous_feedback,
+            preview_url=preview_info.get('preview_url'),
+            entry_files=preview_info.get('entry_files'),
+        )
 
         # Create tool call for claude_code_edit
         tool_call_id = f"acceptance_{uuid.uuid4().hex[:8]}"
@@ -4617,7 +4969,7 @@ def acceptance_task(
             tenant=execution_round.tenant,
             agent_id='acceptance_agent',
             node_id='acceptance_validation',
-            agent_state={},
+            agent_state={'preview_status': preview_info.get('status')},
             llm_messages=[],
             current_iteration=0,
             pending_tool_calls=[tool_call],
@@ -4723,9 +5075,33 @@ def acceptance_completion_task(
             acceptance_result = _parse_acceptance_via_llm(
                 result_data, execution_round,
             )
+            # Normalize semantic keys to req-001 format
+            acceptance_result = _normalize_acceptance_keys(
+                acceptance_result, execution_round,
+            )
+
+        # Conditional pass_rate penalty: cap non-browser-verified reqs
+        # Only penalize when preview was available but Agent skipped browser testing
+        is_per_req = _is_per_requirement_format(acceptance_result)
+        preview_was_available = (
+            (checkpoint.agent_state or {}).get('preview_status') == 'running'
+        )
+        if is_per_req and preview_was_available:
+            for req_id, req_result in acceptance_result.items():
+                if isinstance(req_result, dict):
+                    if not req_result.get('browser_verified', False):
+                        original_rate = req_result.get('pass_rate', 0)
+                        if original_rate > 0.5:
+                            logger.info(
+                                f"[acceptance_completion_task] Capping "
+                                f"pass_rate for {req_id}: "
+                                f"{original_rate} -> 0.5 "
+                                f"(not browser_verified)"
+                            )
+                            req_result['pass_rate'] = 0.5
+                            req_result['is_passed'] = False
 
         # 判断结果格式并计算总体通过/分数
-        is_per_req = _is_per_requirement_format(acceptance_result)
         if is_per_req:
             overall_passed = all(
                 v.get('is_passed') for v in acceptance_result.values()
@@ -4784,11 +5160,37 @@ def acceptance_completion_task(
             needs_more_info = acceptance_result.get('needs_more_info', False)
             search_keywords = acceptance_result.get('search_keywords', [])
 
+            # Build detailed per-requirement failure info for fix guidance
+            failed_requirement_details = []
+            if is_per_req:
+                structured = _get_structured_requirements(execution_round)
+                structured_map = {}
+                if structured:
+                    for sr in structured:
+                        structured_map[sr['id']] = sr
+                for req_id, req_result in acceptance_result.items():
+                    if not req_result.get('is_passed'):
+                        req_content = ""
+                        sr_item = structured_map.get(req_id)
+                        if sr_item:
+                            req_content = sr_item['content']
+                        failed_criteria = [
+                            cd for cd in req_result.get('criteria_results', [])
+                            if not cd.get('passed', True)
+                        ]
+                        failed_requirement_details.append({
+                            'req_id': req_id,
+                            'req_content': req_content,
+                            'pass_rate': req_result.get('pass_rate', 0),
+                            'criteria_details': failed_criteria,
+                        })
+
             tgs['last_acceptance_feedback'] = {
                 'round': tgs.get('current_round', 1),
                 'score': overall_score,
                 'summary': overall_summary,
                 'failed_checks': failed_checks,
+                'failed_requirement_details': failed_requirement_details,
                 'needs_more_info': bool(needs_more_info),
                 'search_keywords': search_keywords if isinstance(search_keywords, list) else [],
             }
@@ -5085,12 +5487,25 @@ def finalize_execution_task(
         )
 
         # Trigger preview decision after execution completes
-        # This will analyze artifacts and decide whether to start a preview service
-        # or stop the ECS container
+        # Skip if preview was already started during acceptance phase
         try:
+            from execution.models import PreviewSession
             from execution.preview_tasks import preview_decision_task
-            preview_decision_task.delay(execution_round_id)
-            logger.info(f"[finalize_execution_task] Triggered preview decision for round {execution_round_id}")
+
+            existing_preview = PreviewSession.objects.filter(
+                execution_round=execution_round,
+            ).first()
+            if existing_preview and existing_preview.status == 'running':
+                logger.info(
+                    f"[finalize_execution_task] Preview already running "
+                    f"(started during acceptance), skipping preview_decision_task"
+                )
+            else:
+                preview_decision_task.delay(execution_round_id)
+                logger.info(
+                    f"[finalize_execution_task] Triggered preview decision "
+                    f"for round {execution_round_id}"
+                )
         except Exception as preview_error:
             logger.warning(f"[finalize_execution_task] Failed to trigger preview decision: {preview_error}")
             # If preview decision fails, stop the container manually
@@ -5204,11 +5619,45 @@ def _build_fix_task_graph(execution_round, previous_state: dict, feedback: dict)
         output = check.get('output', '无详情')
         fix_items.append(f"- {name}: {output}")
 
+    # 构建逐需求修复指引（如果有详细的失败需求信息）
+    detailed_guidance = ""
+    failed_req_details = feedback.get('failed_requirement_details', [])
+    if failed_req_details:
+        guidance_parts = ["## 逐需求修复指引\n"]
+        for frd in failed_req_details:
+            req_id = frd.get('req_id', '未知')
+            req_content = frd.get('req_content', '')
+            pass_rate = frd.get('pass_rate', 0)
+            guidance_parts.append(
+                f"### {req_id}: {req_content}\n"
+                f"当前通过率: {pass_rate * 100:.0f}%"
+            )
+            criteria_details = frd.get('criteria_details', [])
+            if criteria_details:
+                guidance_parts.append("未通过的交付标准:")
+                for cd in criteria_details:
+                    criterion = cd.get('criterion', '未知标准')
+                    reason = cd.get('reason', '未提供原因')
+                    guidance_parts.append(
+                        f"  - **{criterion}**\n"
+                        f"    失败原因: {reason}"
+                    )
+            guidance_parts.append("")
+        guidance_parts.append(
+            "## 修复注意事项\n"
+            "1. 请先阅读失败原因中提到的具体文件，理解现有实现\n"
+            "2. 只修改需要修复的部分，不要重写无关代码\n"
+            "3. 修复后请自行验证修改是否生效"
+        )
+        detailed_guidance = "\n".join(guidance_parts)
+
     fix_requirement = (
         f"修复上一轮验收失败的问题（得分: {feedback.get('score', 0)}）:\n"
         f"验收摘要: {feedback.get('summary', '无')}\n"
         f"失败项:\n" + "\n".join(fix_items)
     )
+    if detailed_guidance:
+        fix_requirement += f"\n\n{detailed_guidance}"
 
     fix_node_id = f"fix_round_{previous_state.get('current_round', 1) + 1}"
     fix_node = {
