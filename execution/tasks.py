@@ -4743,6 +4743,20 @@ def _ensure_preview_for_acceptance(execution_round) -> dict:
                     'entry_files': entry_files,
                     'status': 'running',
                 }
+            else:
+                # DB says running but health check failed → mark stopped
+                # so start_preview_in_container will actually restart
+                existing.status = 'stopped'
+                existing.status_message = (
+                    'Health check failed during acceptance'
+                )
+                existing.save(
+                    update_fields=['status', 'status_message'],
+                )
+                logger.warning(
+                    f"{tag} Existing preview unhealthy, "
+                    f"marked as stopped for restart"
+                )
     except Exception as e:
         logger.warning(f"{tag} Error checking existing preview: {e}")
 
