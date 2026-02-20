@@ -1175,17 +1175,34 @@ class ToolCallbackView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
-        # 更新 checkpoint 的工具结果
+        # 更新 checkpoint 的工具结果（原子操作，防止并发回调竞争）
+        all_done = False
         if tool_call_id:
-            if success:
-                # 序列化结果
-                serialized_result = self._serialize_result(result)
-                checkpoint.add_tool_result(tool_call_id, serialized_result)
-                logger.info(f"[ToolCallback] Tool result added for {tool_call_id}")
-            else:
-                # 记录错误
-                checkpoint.add_tool_error(tool_call_id, error or 'Unknown error')
-                logger.error(f"[ToolCallback] Tool error for {tool_call_id}: {error}")
+            from django.db import transaction
+
+            with transaction.atomic():
+                cp = ExecutionCheckpoint.objects.select_for_update().get(
+                    id=checkpoint_id,
+                )
+                if success:
+                    serialized_result = self._serialize_result(result)
+                    cp.tool_results[tool_call_id] = serialized_result
+                    logger.info(
+                        f"[ToolCallback] Tool result added for {tool_call_id}"
+                    )
+                else:
+                    cp.tool_results[tool_call_id] = {
+                        'error': True,
+                        'message': error or 'Unknown error',
+                    }
+                    logger.error(
+                        f"[ToolCallback] Tool error for {tool_call_id}: {error}"
+                    )
+                all_done = len(cp.tool_results) >= len(cp.pending_tool_calls)
+                cp.save(update_fields=['tool_results', 'updated_at'])
+
+            # Refresh in-memory object so downstream code sees updated results
+            checkpoint.refresh_from_db()
 
         # 更新 usage 统计 & 创建 UsageRecord
         if usage:
@@ -1303,7 +1320,17 @@ class ToolCallbackView(APIView):
                 logger.warning(f"[ToolCallback] Failed to sync filetree: {sync_err}")
 
         # 检查是否所有工具都完成
-        if checkpoint.all_tools_completed():
+        if all_done:
+            # Atomically transition suspended → resuming so that only ONE
+            # callback (in case of concurrent arrivals) triggers the next
+            # reasoning task.
+            if not checkpoint.try_mark_resuming():
+                logger.info(
+                    f"[ToolCallback] Checkpoint {checkpoint_id} already picked up, "
+                    f"skipping duplicate trigger"
+                )
+                return Response({'status': 'ok', 'note': 'already_resuming'})
+
             # 刷新获取最新状态
             execution_round.refresh_from_db()
 
@@ -1336,7 +1363,7 @@ class ToolCallbackView(APIView):
                     execution_round_id,
                     checkpoint.agent_id,
                     checkpoint.node_id,
-                    checkpoint_id,  # 必须传入，否则会创建新checkpoint导致无限循环
+                    checkpoint_id,
                 )
 
         return Response({'status': 'ok'})

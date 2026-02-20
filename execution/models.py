@@ -667,6 +667,27 @@ class ExecutionCheckpoint(TenantModelMixin):
         """Check if all pending tool calls have results."""
         return len(self.tool_results) >= len(self.pending_tool_calls)
 
+    def try_mark_resuming(self) -> bool:
+        """Atomically transition from suspended to resuming.
+
+        Returns:
+            `bool`: True if this call performed the transition (caller
+            should trigger the next reasoning task).  False if the
+            checkpoint was already picked up by another worker.
+        """
+        from django.db import transaction
+
+        with transaction.atomic():
+            locked = (
+                ExecutionCheckpoint.objects
+                .select_for_update()
+                .filter(id=self.id, status='suspended')
+                .update(status='resuming')
+            )
+        if locked:
+            self.status = 'resuming'
+        return locked > 0
+
     def mark_resuming(self):
         """Mark checkpoint as being resumed."""
         self.status = 'resuming'

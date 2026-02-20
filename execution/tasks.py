@@ -3659,6 +3659,34 @@ def agent_reasoning_task(
         tool_results = None
         if checkpoint_id:
             checkpoint = ExecutionCheckpoint.objects.get(id=checkpoint_id)
+
+            # Guard: only proceed if checkpoint is in 'resuming' state
+            # (set atomically by ToolCallbackView via try_mark_resuming).
+            # If another worker already picked it up, skip.
+            if checkpoint.status not in ('resuming', 'suspended'):
+                logger.warning(
+                    f"[agent_reasoning_task] Checkpoint {checkpoint_id} "
+                    f"status={checkpoint.status}, expected resuming/suspended, "
+                    f"skipping duplicate execution"
+                )
+                return {
+                    'status': 'skipped',
+                    'reason': f'checkpoint_status_{checkpoint.status}',
+                }
+
+            # If still suspended (e.g. first call or legacy path),
+            # try atomic transition
+            if checkpoint.status == 'suspended':
+                if not checkpoint.try_mark_resuming():
+                    logger.warning(
+                        f"[agent_reasoning_task] Checkpoint {checkpoint_id} "
+                        f"lost race to another worker, skipping"
+                    )
+                    return {
+                        'status': 'skipped',
+                        'reason': 'lost_race',
+                    }
+
             checkpoint.mark_resuming()
 
             # Restore executor state
