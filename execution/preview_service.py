@@ -233,15 +233,18 @@ class PreviewDecisionService:
 
 注意：
 - **所有项目都需要预览服务**，包括静态HTML
+- **禁止使用开发模式命令**（npm run dev、vite、next dev 等）。开发模式依赖 HMR WebSocket 和虚拟模块，在容器环境中不稳定。
+- **必须使用生产构建 + 静态服务器**：
+  - build_command 必须执行实际构建（如 npm run build）
+  - start_command 必须使用静态文件服务器提供构建产物
 - **重要**：start_command 必须确保服务绑定到 0.0.0.0（允许外部访问），而不是 localhost
-  - 静态HTML：使用 `python -m http.server 8081 --bind 0.0.0.0`
-  - Vite 项目：使用 `npm run dev -- --host --port 8081` 或 `npx vite --host --port 8081`
-  - Next.js 项目：使用 `npm run dev -- -H 0.0.0.0 -p 8081`
-  - Python Flask：使用 `flask run --host=0.0.0.0 --port=8081`
-  - Python Django：使用 `python manage.py runserver 0.0.0.0:8081`
-  - 其他框架请查找对应的 host 和 port 绑定参数
-- 对于 Node.js 项目，通常用 `npm install` 安装依赖
-- 对于 Python 项目，通常用 `pip install -r requirements.txt` 安装依赖
+  - 静态HTML：使用 `python3 -m http.server 8081 --bind 0.0.0.0`
+  - Vite/React/Vue 项目：build_command 设为 `npm run build`，start_command 设为 `npx serve -s dist -l 8081`（构建产物目录按实际情况调整为 dist/、build/、out/ 等）
+  - Next.js 项目：build_command 设为 `npm run build`，start_command 设为 `npm run start -- -H 0.0.0.0 -p 8081`
+  - Python Flask：使用 `gunicorn -b 0.0.0.0:8081 app:app`
+  - Python Django：使用 `gunicorn -b 0.0.0.0:8081 project.wsgi`
+- 对于 Node.js 项目，install_command 用 `npm install`
+- 对于 Python 项目，install_command 用 `pip install -r requirements.txt`
 - **可用端口**：8081, 8082, 8083, 8084, 8085（由 Caddy 反向代理到 8080 对外）
   - 前端服务优先使用 8081
   - 后端 API 优先使用 8082
@@ -330,8 +333,9 @@ class PreviewDecisionService:
                 preview_type="frontend",
                 config=PreviewConfig(
                     install_command="npm install",
-                    start_command="npm run dev || npm start",
-                    port=3000,
+                    build_command="npm run build",
+                    start_command="npx serve -s dist -l 8081",
+                    port=8081,
                 ),
             )
 
@@ -410,12 +414,14 @@ class PreviewStartupService:
 
 ## 操作
 1. 探查 /workspace/delivery 的目录结构（ls、find），判断项目类型
-2. 如果是需要构建的项目（如 React/Vue/Next.js）：
-   - 安装依赖（npm install / pip install 等）
-   - 执行构建（npm run build 等）
-   - 确认构建输出目录存在
-3. 如果是纯静态 HTML 项目，无需安装或构建
+2. 如果项目有 package.json（Node.js/前端项目）：
+   - 安装依赖：npm install
+   - **必须执行生产构建**：npm run build（或对应的构建命令）
+   - 确认构建输出目录存在（通常是 dist/、build/、out/）
+   - 如果构建失败，排查错误并修复后重试
+3. 如果是纯静态 HTML 项目（没有 package.json），无需安装或构建
 4. **必须** 在 /workspace/delivery/ 下创建 start.sh 启动脚本
+5. start.sh 必须使用静态文件服务器（如 `npx serve`、`python3 -m http.server`），**禁止使用开发模式命令**
 
 ## start.sh 脚本要求
 - 必须写入 /workspace/delivery/start.sh
@@ -424,6 +430,11 @@ class PreviewStartupService:
 - 服务端口：使用 {config.port or DEFAULT_SERVICE_PORT}
 - 服务必须绑定 0.0.0.0（不是 localhost）
 - 脚本应该是前台运行（不要在脚本里用 nohup 或 &），守护进程由系统管理
+
+### 重要：禁止使用开发模式
+**绝对不要** 使用 `npm run dev`、`vite`、`next dev` 等开发模式启动命令。
+开发模式依赖 HMR WebSocket 和虚拟模块路由（如 /@vite/client），在容器预览环境中不稳定。
+**必须** 先执行生产构建，再用静态文件服务器提供服务。
 
 ### start.sh 示例
 
@@ -434,34 +445,27 @@ cd /workspace/delivery
 python3 -m http.server {config.port or DEFAULT_SERVICE_PORT} --bind 0.0.0.0
 ```
 
-React/Vue (已构建):
+React/Vue/Vite 项目:
 ```bash
 #!/bin/bash
 cd /workspace/delivery
-npx serve -s build -l {config.port or DEFAULT_SERVICE_PORT}
-# 或者如果构建产物在 dist/:
-# npx serve -s dist -l {config.port or DEFAULT_SERVICE_PORT}
-```
-
-React/Vue (开发模式):
-```bash
-#!/bin/bash
-cd /workspace/delivery
-npm run dev -- --host 0.0.0.0 --port {config.port or DEFAULT_SERVICE_PORT}
+npx serve -s dist -l {config.port or DEFAULT_SERVICE_PORT}
+# 注意：构建产物目录可能是 dist/、build/、out/，请根据实际情况调整
 ```
 
 Next.js:
 ```bash
 #!/bin/bash
 cd /workspace/delivery
-npm run dev -- -H 0.0.0.0 -p {config.port or DEFAULT_SERVICE_PORT}
+npm run build
+npm run start -- -H 0.0.0.0 -p {config.port or DEFAULT_SERVICE_PORT}
 ```
 
-Python Flask:
+Python Flask/FastAPI:
 ```bash
 #!/bin/bash
 cd /workspace/delivery
-flask run --host=0.0.0.0 --port={config.port or DEFAULT_SERVICE_PORT}
+gunicorn -b 0.0.0.0:{config.port or DEFAULT_SERVICE_PORT} app:app
 ```
 
 ## entry_files 要求

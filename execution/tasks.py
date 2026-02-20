@@ -2831,6 +2831,93 @@ def cleanup_stale_ecs_tasks(
 # ============================================================================
 
 
+def _build_delivery_project(workspace) -> bool:
+    """Build frontend project in delivery directory if applicable.
+
+    Detects package.json with a build script, runs npm install + build,
+    then replaces delivery root with built output so the delivered
+    index.html contains bundled assets instead of dev-mode references.
+
+    Args:
+        workspace: AWSRuntimeWorkspace attached to the ECS container.
+
+    Returns:
+        True if build was executed and succeeded, False otherwise.
+    """
+    delivery_dir = workspace.delivery_dir
+
+    # Step 1: Check if package.json exists with a build script
+    check = workspace.execute_command(
+        f"cat {delivery_dir}/package.json 2>/dev/null",
+        timeout=5,
+    )
+    if not check.get("success") or not check.get("output"):
+        logger.info("[build_delivery] No package.json found, skipping build")
+        return False
+
+    pkg_content = check["output"]
+    if '"build"' not in pkg_content:
+        logger.info("[build_delivery] No build script in package.json, skipping")
+        return False
+
+    logger.info("[build_delivery] Frontend project detected, running build...")
+
+    # Step 2: npm install
+    install_result = workspace.execute_command(
+        f"cd {delivery_dir} && npm install --prefer-offline 2>&1",
+        timeout=120,
+    )
+    if not install_result.get("success"):
+        logger.warning(
+            f"[build_delivery] npm install failed: "
+            f"{install_result.get('output', '')[:300]}"
+        )
+        return False
+
+    logger.info("[build_delivery] npm install completed")
+
+    # Step 3: npm run build
+    build_result = workspace.execute_command(
+        f"cd {delivery_dir} && npm run build 2>&1",
+        timeout=120,
+    )
+    if not build_result.get("success"):
+        logger.warning(
+            f"[build_delivery] npm run build failed: "
+            f"{build_result.get('output', '')[:500]}"
+        )
+        return False
+
+    logger.info("[build_delivery] npm run build completed")
+
+    # Step 4: Check if dist/ was produced
+    dist_check = workspace.execute_command(
+        f"test -d {delivery_dir}/dist && echo EXISTS",
+        timeout=5,
+    )
+    if "EXISTS" not in (dist_check.get("output") or ""):
+        logger.warning("[build_delivery] dist/ not found after build")
+        return False
+
+    # Step 5: Replace delivery root with built output
+    # Keep source files for reference but make built files the primary delivery
+    workspace.execute_command(
+        f"cd {delivery_dir} && "
+        # Move source dirs out of the way
+        f"rm -rf node_modules .vite .next .nuxt __pycache__ 2>/dev/null; "
+        # Copy dist/ contents to delivery root (overwrite index.html etc.)
+        f"cp -rf dist/* . 2>/dev/null; "
+        # Remove dist/ to avoid duplication
+        f"rm -rf dist 2>/dev/null; "
+        # Clean up source directories that are now redundant
+        f"rm -rf src/ public/ 2>/dev/null || true",
+        timeout=30,
+    )
+
+    logger.info("[build_delivery] Replaced delivery with built output")
+    return True
+
+
 def sync_filetree_incremental(execution_round, workspace, agent_name: str = '', tool_name: str = ''):
     """Incrementally sync filetree after each toolkit execution.
 
@@ -5543,6 +5630,9 @@ def finalize_execution_task(
                 region=ecs_ctx.get('region', 'ap-northeast-1'),
             )
             async_to_sync(workspace.attach)(task_arn)
+
+            # Build frontend project if applicable (produces dist/)
+            _build_delivery_project(workspace)
 
             # Comprehensive file sync (now a sync function)
             sync_filetree_incremental(
