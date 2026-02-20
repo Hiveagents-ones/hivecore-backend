@@ -374,12 +374,17 @@ class PreviewCallbackView(APIView):
                 session.started_at = timezone.now()
                 session.exposed_port = preview_result.get('service_port', 8081)
 
+                # Update preview_type from ClaudeCode's analysis
+                cc_preview_type = preview_result.get('preview_type')
+                if cc_preview_type and cc_preview_type != 'none':
+                    session.preview_type = cc_preview_type
+
                 # Store entry_files discovered by ClaudeCode
+                config = session.preview_config or {}
                 entry_files = preview_result.get('entry_files', [])
                 if entry_files:
-                    config = session.preview_config or {}
                     config['entry_files'] = entry_files
-                    session.preview_config = config
+                session.preview_config = config
 
                 session.append_log(
                     f"[Preview] Started successfully on port {session.exposed_port}"
@@ -390,6 +395,16 @@ class PreviewCallbackView(APIView):
                 session.save()
                 logger.info(
                     f"[PreviewCallback] Preview started: {session.preview_url}"
+                )
+            elif preview_result.get('preview_type') == 'none':
+                # ClaudeCode determined no preview needed (e.g. pure docs)
+                session.status = 'stopped'
+                session.preview_type = 'none'
+                session.status_message = preview_result.get('error', 'No preview needed')
+                session.append_log(f"[Preview] Not needed: {session.status_message}")
+                session.save()
+                logger.info(
+                    f"[PreviewCallback] No preview needed: {session.status_message}"
                 )
             else:
                 # ClaudeCode reported failure

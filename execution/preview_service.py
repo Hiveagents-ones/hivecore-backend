@@ -15,8 +15,6 @@ which provides:
 import asyncio
 import json
 import logging
-import os
-import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -62,31 +60,10 @@ class PreviewDecision:
 class PreviewDecisionService:
     """Service to decide whether to start a preview for an execution.
 
-    Uses LLM to analyze project artifacts and determine:
-    1. Whether the project needs a preview service
-    2. What type of preview (static, frontend, backend, fullstack)
-    3. How to start the preview service
-
-    Design principle: No hardcoded framework detection.
-    All decisions are made by LLM analysis.
+    Always starts preview when artifacts exist. The actual project analysis
+    (type detection, build, startup) is delegated to ClaudeCode in the
+    container, which can see the full project and make informed decisions.
     """
-
-    def __init__(self):
-        """Initialize the preview decision service."""
-        self._llm_client = None
-
-    @property
-    def llm_client(self) -> Any:
-        """Lazy-load LLM client."""
-        if self._llm_client is None:
-            try:
-                from openai import OpenAI
-                api_key = os.getenv("SILICONFLOW_API_KEY") or os.getenv("OPENAI_API_KEY")
-                base_url = os.getenv("SILICONFLOW_BASE_URL") or os.getenv("OPENAI_BASE_URL")
-                self._llm_client = OpenAI(api_key=api_key, base_url=base_url)
-            except ImportError:
-                logger.warning("OpenAI client not available")
-        return self._llm_client
 
     async def should_start_preview(
         self,
@@ -95,8 +72,8 @@ class PreviewDecisionService:
     ) -> PreviewDecision:
         """Determine if a preview service should be started.
 
-        Analyzes execution artifacts to decide if the project needs
-        a running preview service (vs just static file viewing).
+        Always returns needs_preview=True when artifacts exist.
+        ClaudeCode in the container handles all project analysis.
 
         Args:
             artifacts: List of ExecutionArtifact objects
@@ -112,264 +89,17 @@ class PreviewDecisionService:
                 reason="No artifacts generated",
             )
 
-        # Prepare artifact summary for LLM
-        artifact_summary = self._summarize_artifacts(artifacts)
-
-        # Read key configuration files from container if available
-        key_files_content = ""
-        if ecs_context and ecs_context.get("task_arn"):
-            key_files_content = await self._read_key_files_from_container(ecs_context)
-
-        # Analyze with LLM
-        decision = await self._analyze_with_llm(artifact_summary, key_files_content)
-        return decision
-
-    def _summarize_artifacts(self, artifacts: list) -> str:
-        """Create a summary of artifacts for LLM analysis.
-
-        Args:
-            artifacts: List of ExecutionArtifact objects
-
-        Returns:
-            str: Formatted summary of artifacts
-        """
-        lines = []
-        for artifact in artifacts:
-            file_path = getattr(artifact, "file_path", "")
-            file_name = getattr(artifact, "file_name", "")
-            artifact_type = getattr(artifact, "artifact_type", "")
-            size_bytes = getattr(artifact, "size_bytes", 0)
-
-            lines.append(f"- {file_path or file_name} ({artifact_type}, {size_bytes} bytes)")
-
-        return "\n".join(lines[:50])  # Limit to first 50 files
-
-    async def _read_key_files_from_container(self, ecs_context: dict) -> str:
-        """Read key configuration files from the ECS container.
-
-        Args:
-            ecs_context: ECS container context with task_arn
-
-        Returns:
-            str: Content of key files (package.json, requirements.txt, etc.)
-        """
-        try:
-            from agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
-
-            workspace = AWSRuntimeWorkspace(
-                execution_id=ecs_context.get("execution_id", "preview"),
-                tenant_id=ecs_context.get("tenant_id", "default"),
-            )
-
-            if not await workspace.attach(ecs_context["task_arn"]):
-                return ""
-
-            # Read directory structure overview for LLM decision
-            contents = []
-            try:
-                result = workspace.execute_command(
-                    "ls -la /workspace/delivery/ 2>/dev/null",
-                    timeout=5,
-                )
-                if result.get("success") and result.get("output"):
-                    contents.append(f"=== /workspace/delivery/ ===\n{result['output'].strip()}")
-            except Exception as e:
-                logger.debug(f"[PreviewDecision] Could not list delivery: {e}")
-
-            return "\n\n".join(contents)
-
-        except Exception as e:
-            logger.warning(f"[PreviewDecision] Error reading container files: {e}")
-            return ""
-
-    async def _analyze_with_llm(
-        self,
-        artifact_summary: str,
-        key_files_content: str,
-    ) -> PreviewDecision:
-        """Use LLM to analyze artifacts and determine preview configuration.
-
-        Args:
-            artifact_summary: Summary of project artifacts
-            key_files_content: Content of key configuration files
-
-        Returns:
-            PreviewDecision: LLM-generated decision
-        """
-        if not self.llm_client:
-            # Fallback to heuristic analysis
-            return self._heuristic_analysis(artifact_summary, key_files_content)
-
-        prompt = f"""分析以下项目文件，判断是否需要启动预览服务：
-
-## 产物列表
-{artifact_summary}
-
-## 关键文件内容
-{key_files_content}
-
-## 判断标准
-1. 如果只是静态 HTML/CSS/JS 文件（没有需要构建的框架），需要预览服务，使用简单HTTP服务器
-2. 如果包含前端框架项目（React, Vue, Next.js, Vite 等），需要预览服务
-3. 如果包含后端项目（Python, Node.js, Go 等），需要预览服务
-4. 如果包含前后端，属于全栈项目，需要预览服务
-
-## 输出格式
-请输出 JSON（只输出 JSON，不要其他内容）:
-```json
-{{
-  "needs_preview": true或false,
-  "reason": "判断原因",
-  "preview_type": "static/frontend/backend/fullstack",
-  "config": {{
-    "install_command": "安装命令或null",
-    "build_command": "构建命令或null",
-    "start_command": "启动命令",
-    "port": 端口号,
-    "healthcheck_path": "健康检查路径"
-  }}
-}}
-```
-
-注意：
-- **所有项目都需要预览服务**，包括静态HTML
-- **禁止使用开发模式命令**（npm run dev、vite、next dev 等）。开发模式依赖 HMR WebSocket 和虚拟模块，在容器环境中不稳定。
-- **必须使用生产构建 + 静态服务器**：
-  - build_command 必须执行实际构建（如 npm run build）
-  - start_command 必须使用静态文件服务器提供构建产物
-- **重要**：start_command 必须确保服务绑定到 0.0.0.0（允许外部访问），而不是 localhost
-  - 静态HTML：使用 `python3 -m http.server 8081 --bind 0.0.0.0`
-  - Vite/React/Vue 项目：build_command 设为 `npm run build`，start_command 设为 `npx serve -s dist -l 8081`（构建产物目录按实际情况调整为 dist/、build/、out/ 等）
-  - Next.js 项目：build_command 设为 `npm run build`，start_command 设为 `npm run start -- -H 0.0.0.0 -p 8081`
-  - Python Flask：使用 `gunicorn -b 0.0.0.0:8081 app:app`
-  - Python Django：使用 `gunicorn -b 0.0.0.0:8081 project.wsgi`
-- 对于 Node.js 项目，install_command 用 `npm install`
-- 对于 Python 项目，install_command 用 `pip install -r requirements.txt`
-- **可用端口**：8081, 8082, 8083, 8084, 8085（由 Caddy 反向代理到 8080 对外）
-  - 前端服务优先使用 8081
-  - 后端 API 优先使用 8082
-  - 其他服务依次使用 8083-8085
-- healthcheck_path 默认 "/"
-"""
-
-        try:
-            model = os.getenv("SILICONFLOW_MODEL", "Qwen/Qwen2.5-7B-Instruct")
-            response = self.llm_client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": "你是一个项目分析专家，擅长判断项目类型和启动方式。"},
-                    {"role": "user", "content": prompt},
-                ],
-                max_tokens=1000,
-                temperature=0.1,
-            )
-
-            result_text = response.choices[0].message.content
-            return self._parse_llm_response(result_text)
-
-        except Exception as e:
-            logger.warning(f"[PreviewDecision] LLM analysis failed: {e}")
-            return self._heuristic_analysis(artifact_summary, key_files_content)
-
-    def _parse_llm_response(self, response_text: str) -> PreviewDecision:
-        """Parse LLM response into PreviewDecision.
-
-        Args:
-            response_text: LLM response text
-
-        Returns:
-            PreviewDecision: Parsed decision
-        """
-        try:
-            # Extract JSON from response
-            json_match = re.search(r"\{[\s\S]*\}", response_text)
-            if not json_match:
-                raise ValueError("No JSON found in response")
-
-            data = json.loads(json_match.group())
-
-            config_data = data.get("config", {})
-            config = PreviewConfig(
-                install_command=config_data.get("install_command"),
-                build_command=config_data.get("build_command"),
-                start_command=config_data.get("start_command", "python -m http.server 3000"),
-                port=config_data.get("port", 3000),
-                healthcheck_path=config_data.get("healthcheck_path", "/"),
-            )
-
-            return PreviewDecision(
-                needs_preview=data.get("needs_preview", False),
-                reason=data.get("reason", ""),
-                preview_type=data.get("preview_type", "static"),
-                config=config,
-            )
-
-        except Exception as e:
-            logger.warning(f"[PreviewDecision] Failed to parse LLM response: {e}")
-            return PreviewDecision(
-                needs_preview=False,
-                reason=f"Parse error: {e}",
-            )
-
-    def _heuristic_analysis(
-        self,
-        artifact_summary: str,
-        key_files_content: str,
-    ) -> PreviewDecision:
-        """Fallback heuristic analysis when LLM is unavailable.
-
-        Args:
-            artifact_summary: Summary of project artifacts
-            key_files_content: Content of key configuration files
-
-        Returns:
-            PreviewDecision: Heuristic-based decision
-        """
-        # Check for package.json with dev/start scripts
-        if "package.json" in key_files_content:
-            return PreviewDecision(
-                needs_preview=True,
-                reason="Found package.json, likely Node.js project",
-                preview_type="frontend",
-                config=PreviewConfig(
-                    install_command="npm install",
-                    build_command="npm run build",
-                    start_command="npx serve -s dist -l 8081",
-                    port=8081,
-                ),
-            )
-
-        # Check for requirements.txt with app files
-        if "requirements.txt" in key_files_content:
-            if "app.py" in artifact_summary or "main.py" in artifact_summary:
-                return PreviewDecision(
-                    needs_preview=True,
-                    reason="Found requirements.txt with app file, likely Python project",
-                    preview_type="backend",
-                    config=PreviewConfig(
-                        install_command="pip install -r requirements.txt",
-                        start_command="python app.py || python main.py",
-                        port=8000,
-                    ),
-                )
-
-        # Check for static files only
-        if "index.html" in artifact_summary.lower():
-            # Pure static site - serve with simple HTTP server
-            return PreviewDecision(
-                needs_preview=True,
-                reason="Static HTML site, using simple HTTP server",
-                preview_type="static",
-                config=PreviewConfig(
-                    start_command="python -m http.server 8081 --bind 0.0.0.0",
-                    port=8081,
-                ),
-            )
-
-        # Default: no preview
+        logger.info(
+            f"[PreviewDecision] {len(artifacts)} artifacts found, "
+            "delegating to ClaudeCode for preview setup"
+        )
         return PreviewDecision(
-            needs_preview=False,
-            reason="Could not determine project type",
+            needs_preview=True,
+            reason=f"{len(artifacts)} artifacts, ClaudeCode will analyze",
+            preview_type="frontend",
+            config=PreviewConfig(
+                port=DEFAULT_SERVICE_PORT,
+            ),
         )
 
 
@@ -406,6 +136,8 @@ class PreviewStartupService:
         """
         ports_str = ", ".join(str(p) for p in AVAILABLE_SERVICE_PORTS)
 
+        port = config.port or DEFAULT_SERVICE_PORT
+
         prompt = f"""你需要为 /workspace/delivery 中的项目准备预览环境。
 
 ## 重要：不要启动任何服务，只写启动脚本
@@ -413,21 +145,34 @@ class PreviewStartupService:
 **禁止** 执行 npm run dev、python -m http.server、nohup 等任何启动服务的命令。
 
 ## 操作
-1. 探查 /workspace/delivery 的目录结构（ls、find），判断项目类型
-2. 如果项目有 package.json（Node.js/前端项目）：
+1. 探查 /workspace/delivery 的目录结构（ls -R、find、cat package.json 等），判断项目类型
+2. 根据项目类型执行对应操作：
+
+### 有 package.json 的项目（Node.js / 前端框架）
    - 安装依赖：npm install
    - **必须执行生产构建**：npm run build（或对应的构建命令）
-   - 确认构建输出目录存在（通常是 dist/、build/、out/）
+   - 确认构建输出目录存在（通常是 dist/、build/、out/、.next/）
    - 如果构建失败，排查错误并修复后重试
-3. 如果是纯静态 HTML 项目（没有 package.json），无需安装或构建
-4. **必须** 在 /workspace/delivery/ 下创建 start.sh 启动脚本
-5. start.sh 必须使用静态文件服务器（如 `npx serve`、`python3 -m http.server`），**禁止使用开发模式命令**
+   - 用静态文件服务器提供构建产物
+
+### 纯静态 HTML 项目（没有 package.json，直接有 .html 文件）
+   - 无需安装或构建
+   - 直接用 HTTP 服务器提供服务
+
+### Python Web 项目（有 requirements.txt 或 setup.py）
+   - 安装依赖：pip install -r requirements.txt
+   - 用 gunicorn/uvicorn 启动
+
+### 纯文档项目（只有 .md / .docx / .pdf / .txt 等文档文件，没有任何可运行代码）
+   - 输出 success: false，reason 说明是纯文档项目不需要预览
+
+3. **必须** 在 /workspace/delivery/ 下创建 start.sh 启动脚本（纯文档项目除外）
 
 ## start.sh 脚本要求
 - 必须写入 /workspace/delivery/start.sh
 - 必须有 #!/bin/bash 头
 - 必须用 chmod +x 设置可执行权限
-- 服务端口：使用 {config.port or DEFAULT_SERVICE_PORT}
+- 服务端口：使用 {port}
 - 服务必须绑定 0.0.0.0（不是 localhost）
 - 脚本应该是前台运行（不要在脚本里用 nohup 或 &），守护进程由系统管理
 
@@ -442,14 +187,14 @@ class PreviewStartupService:
 ```bash
 #!/bin/bash
 cd /workspace/delivery
-python3 -m http.server {config.port or DEFAULT_SERVICE_PORT} --bind 0.0.0.0
+python3 -m http.server {port} --bind 0.0.0.0
 ```
 
-React/Vue/Vite 项目:
+React/Vue/Vite 项目（构建后）:
 ```bash
 #!/bin/bash
 cd /workspace/delivery
-npx serve -s dist -l {config.port or DEFAULT_SERVICE_PORT}
+npx serve -s dist -l {port}
 # 注意：构建产物目录可能是 dist/、build/、out/，请根据实际情况调整
 ```
 
@@ -457,43 +202,60 @@ Next.js:
 ```bash
 #!/bin/bash
 cd /workspace/delivery
-npm run build
-npm run start -- -H 0.0.0.0 -p {config.port or DEFAULT_SERVICE_PORT}
+npm run start -- -H 0.0.0.0 -p {port}
+# 注意：构建应在写 start.sh 前完成（npm run build）
 ```
 
 Python Flask/FastAPI:
 ```bash
 #!/bin/bash
 cd /workspace/delivery
-gunicorn -b 0.0.0.0:{config.port or DEFAULT_SERVICE_PORT} app:app
+gunicorn -b 0.0.0.0:{port} app:app
 ```
 
-## entry_files 要求
-- 列出项目中**所有可在浏览器中直接访问的 HTML 入口页面**（相对于 /workspace/delivery 的路径）
-- 例如：["index.html"]、["index.html", "admin.html"]、["dist/index.html", "dist/login.html"]
-- **第一个**为主入口（即启动后默认展示的页面）
-- 如果是 SPA 框架（React/Vue），通常只有一个 "index.html"
-- 如果是多页面静态站，列出所有 .html 文件
+Express/Node.js 后端:
+```bash
+#!/bin/bash
+cd /workspace/delivery
+node server.js
+# 确保代码中监听 0.0.0.0:{port}
+```
 
 ## 输出
 完成后输出 JSON（用 ```json 包裹），然后停止：
 ```json
 {{{{
     "success": true,
-    "service_port": {config.port or DEFAULT_SERVICE_PORT},
+    "service_port": {port},
+    "preview_type": "static 或 frontend 或 backend 或 fullstack",
     "start_script": "/workspace/delivery/start.sh",
     "entry_files": ["index.html"],
     "message": "描述"
 }}}}
 ```
-失败时：
+
+preview_type 取值：
+- "static": 纯静态 HTML/CSS/JS，无需构建
+- "frontend": 前端框架项目（React/Vue/Angular/Svelte 等）
+- "backend": 后端服务（Flask/Django/Express/FastAPI 等）
+- "fullstack": 前后端一体
+
+entry_files 要求：
+- 列出**所有可在浏览器中直接访问的 HTML 入口页面**（相对于 /workspace/delivery 的路径）
+- 如果是构建后的项目，路径基于构建输出目录（如 dist/index.html）
+- 如果是 SPA 框架，通常只有一个入口
+- 如果是多页面站，列出所有 .html 文件
+
+不需要预览时（纯文档项目）：
 ```json
 {{{{
     "success": false,
+    "preview_type": "none",
     "entry_files": [],
-    "error": "错误描述"
+    "error": "纯文档项目，无需预览服务"
 }}}}
 ```
+
 输出 JSON 后立即停止，不要继续操作。
 """
         return prompt
