@@ -2325,165 +2325,24 @@ def _save_acceptance_report(execution_round, report_text: str, round_number: int
 
 @shared_task(bind=True, max_retries=0, time_limit=3600, soft_time_limit=3500)
 def execute_project_task(self, execution_round_id: str):
-    """Execute a project in the background.
+    """[DEPRECATED] Legacy v1 execution - use execute_project_task_v2 instead.
 
-    This task:
-    1. Loads the ExecutionRound from database
-    2. Initializes WebhookExporter for progress reporting
-    3. Calls run_cli_for_api() to execute the project
-    4. Updates execution status on completion/failure
-    5. Publishes real-time progress events via Redis SSE
+    This task ran the entire execution (LLM + tools) in a single Worker process,
+    which could block a Worker for up to 1 hour. Replaced by the Per-Tool-Call
+    architecture (execute_project_task_v2 → round_orchestrator_task chain).
 
-    Args:
-        execution_round_id: UUID of the ExecutionRound to execute
+    Kept as a stub to avoid Celery "unregistered task" errors for any in-flight
+    references. Will be fully removed in a future cleanup.
     """
-    from django.conf import settings
-    from execution.models import ExecutionRound, ExecutionProgress
-
-    logger.info(f"Starting execution for round {execution_round_id}")
-
-    # Load execution round
-    # Handle both UUID formats (with and without hyphens) due to char(32) column
-    # Note: Cannot use select_related('tenant') due to UUID format mismatch in JOIN
-    try:
-        execution_round = ExecutionRound.objects.select_related(
-            'project'
-        ).get(id=execution_round_id)
-    except ExecutionRound.DoesNotExist:
-        # Try without hyphens (for char(32) column compatibility)
-        execution_round_id_clean = execution_round_id.replace('-', '')
-        try:
-            execution_round = ExecutionRound.objects.select_related(
-                'project'
-            ).get(id=execution_round_id_clean)
-        except ExecutionRound.DoesNotExist:
-            logger.error(f"ExecutionRound {execution_round_id} not found")
-            return {'error': 'ExecutionRound not found'}
-
-    # Mark as running
-    execution_round.start()
-
-    # Publish started event
-    _publish_status_change(execution_round, 'started', 'Execution started')
-
-    # Update progress
-    try:
-        progress = execution_round.progress
-    except ExecutionProgress.DoesNotExist:
-        progress = ExecutionProgress.objects.create(execution_round=execution_round)
-
-    progress.update_phase('initializing', '', 'Setting up execution environment')
-    _publish_progress(execution_round, 'initializing', 'Setting up execution environment', 5)
-
-    try:
-        # Get tenant API key for webhook
-        api_key = execution_round.tenant.api_key if execution_round.tenant else None
-        backend_url = getattr(settings, 'INTERNAL_API_URL', 'http://localhost:8000')
-
-        # Get execution options
-        options = execution_round.options or {}
-
-        # Update progress: starting execution
-        progress.update_phase('executing', '', 'Starting project execution')
-        _publish_progress(execution_round, 'executing', 'Starting project execution', 10)
-
-        # Import and run the API execution function
-        from execution.runner import run_execution_for_api
-
-        result = run_execution_for_api(
-            execution_round_id=str(execution_round.id),
-            project_id=str(execution_round.project.id),
-            requirement=execution_round.requirement_text,
-            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
-            api_key=api_key,
-            backend_url=backend_url,
-            max_rounds=options.get('max_rounds', 3),
-            use_parallel=options.get('parallel', True),
-            use_pr_mode=options.get('pr_mode', True),
-            skip_validation=options.get('skip_validation', False),
-            use_edit_mode=options.get('edit_mode', False),
-        )
-
-        # Update execution round with results
-        execution_round.total_tokens = result.get('total_tokens', 0)
-        execution_round.total_cost_usd = result.get('total_cost', 0)
-        execution_round.total_llm_calls = result.get('total_llm_calls', 0)
-
-        # Check acceptance result to determine final status
-        # HiveCoreRunner sets 'accepted' field based on AcceptanceAgent validation
-        accepted = result.get('accepted', False)
-        if accepted:
-            # 保存 acceptance_map（需在 complete() 之前设置，因为 complete() 只更新特定字段）
-            if result.get('acceptance_result'):
-                execution_round.acceptance_map = result['acceptance_result']
-                execution_round.save(update_fields=['acceptance_map', 'updated_at'])
-            execution_round.complete(summary=result.get('summary', ''))
-            final_status = 'completed'
-            status_message = 'Execution completed successfully'
-        else:
-            execution_round.status = 'failed'
-            execution_round.summary = result.get('summary', 'Acceptance validation did not pass')
-            execution_round.error_message = 'Acceptance criteria not met'
-            if result.get('acceptance_result'):
-                execution_round.acceptance_map = result['acceptance_result']
-            execution_round.save()
-            final_status = 'failed'
-            status_message = 'Execution failed acceptance criteria'
-
-        # Update progress to completed
-        progress.update_phase('completed', '', '')
-        progress.update_progress(100)
-
-        # Publish completed event
-        _publish_status_change(
-            execution_round,
-            final_status,
-            status_message,
-            extra_data={
-                'summary': result.get('summary', ''),
-                'total_tokens': result.get('total_tokens', 0),
-                'total_cost_usd': result.get('total_cost', 0),
-                'accepted': accepted,
-            }
-        )
-
-        # Trigger preview decision after execution completes
-        # This will analyze artifacts and decide whether to start a preview service
-        try:
-            from execution.preview_tasks import preview_decision_task
-            preview_decision_task.delay(execution_round_id)
-            logger.info(f"[Preview] Triggered preview decision for round {execution_round_id}")
-        except Exception as preview_error:
-            logger.warning(f"[Preview] Failed to trigger preview decision: {preview_error}")
-            # Don't fail the execution if preview decision fails
-
-        logger.info(f"Execution completed for round {execution_round_id}, accepted={accepted}")
-        return {
-            'status': final_status,
-            'execution_round_id': execution_round_id,
-            'summary': result.get('summary', ''),
-        }
-
-    except Exception as e:
-        error_msg = f"{type(e).__name__}: {str(e)}\n{traceback.format_exc()}"
-        logger.error(f"Execution failed for round {execution_round_id}: {error_msg}")
-
-        execution_round.fail(error_msg)
-        progress.update_phase('failed', '', str(e))
-
-        # Publish failed event
-        _publish_status_change(
-            execution_round,
-            'failed',
-            f'Execution failed: {str(e)}',
-            extra_data={'error': str(e)}
-        )
-
-        return {
-            'status': 'failed',
-            'execution_round_id': execution_round_id,
-            'error': str(e),
-        }
+    logger.warning(
+        f"[execute_project_task] DEPRECATED v1 task called for {execution_round_id}. "
+        f"Use execute_project_task_v2 instead."
+    )
+    return {
+        'status': 'error',
+        'error': 'execute_project_task (v1) is deprecated. Use execute_project_task_v2.',
+        'execution_round_id': execution_round_id,
+    }
 
 
 @shared_task
@@ -3314,12 +3173,10 @@ def execute_tool_task_async(
             f"[execute_tool_task_async] Task {task_id} submitted to queue {queue_name}"
         )
     except Exception as e:
-        logger.error(f"[execute_tool_task_async] Failed to submit task to Redis: {e}")
-        # 回退到同步模式
-        logger.info("[execute_tool_task_async] Falling back to sync mode")
-        return execute_tool_task.apply(
-            args=[execution_round_id, checkpoint_id, tool_call, is_acceptance]
-        ).get()
+        error_msg = f"Failed to submit task to Redis: {e}"
+        logger.error(f"[execute_tool_task_async] {error_msg}")
+        _record_tool_failure(checkpoint, tool_call, error_msg, execution_round_id, is_acceptance)
+        return {'status': 'error', 'error': error_msg}
 
     # 发布 SSE 事件（工具开始执行）
     try:
@@ -3355,10 +3212,10 @@ def execute_tool_task_async(
 
 
 # ============================================================================
-# Sync Tool Execution (Legacy execute-command Mode)
+# Sync Tool Execution (DEPRECATED - kept as stub)
 # ============================================================================
 
-@shared_task(bind=True, max_retries=2, time_limit=7200, soft_time_limit=7100)
+@shared_task(bind=True, max_retries=0, time_limit=30, soft_time_limit=25)
 def execute_tool_task(
     self,
     execution_round_id: str,
@@ -3366,221 +3223,23 @@ def execute_tool_task(
     tool_call: dict,
     is_acceptance: bool = False,
 ):
-    """Execute a single tool call (e.g., claude_code_edit).
+    """[DEPRECATED] Sync tool execution - use execute_tool_task_async instead.
 
-    Per-Tool-Call 架构关键任务:
-    - 工具执行可能需要 1-60 分钟（ClaudeCode 复杂任务）
-    - 不使用严格的时间限制，而是依赖 ClaudeCode 自身的 max_turns 限制
-    - time_limit=7200 是极端情况保护（2小时）
-    - Worker 只用于工具执行，Agent 推理在单独的任务中
+    This task used to block a Worker for up to 2 hours waiting for ECS tool
+    results. Replaced by execute_tool_task_async which submits to Redis queue
+    and returns immediately.
 
-    After completion, it syncs filetree and triggers Agent resume if all tools done.
-    For acceptance tasks, triggers acceptance_completion_task instead.
-
-    Args:
-        execution_round_id: UUID of the ExecutionRound
-        checkpoint_id: UUID of the ExecutionCheckpoint
-        tool_call: Tool call dict with {id, name, input}
-        is_acceptance: If True, this is an acceptance validation task
+    Kept as a stub to avoid Celery "unregistered task" errors.
     """
-    import asyncio
-    from asgiref.sync import async_to_sync
-    from execution.models import ExecutionRound, ExecutionCheckpoint
-
-    # Early exit if cancelled
-    if _is_cancelled(execution_round_id, 'execute_tool_task'):
-        return {'status': 'cancelled'}
-
-    logger.info(
-        f"[execute_tool_task] Starting tool {tool_call.get('name')} "
-        f"for checkpoint {checkpoint_id}"
+    logger.warning(
+        f"[execute_tool_task] DEPRECATED sync task called for {execution_round_id}. "
+        f"Use execute_tool_task_async instead."
     )
-
-    try:
-        execution_round = ExecutionRound.objects.select_related(
-            'project', 'tenant'
-        ).get(id=execution_round_id)
-    except ExecutionRound.DoesNotExist:
-        logger.error(f"ExecutionRound {execution_round_id} not found")
-        return {'status': 'error', 'error': 'ExecutionRound not found'}
-
-    try:
-        checkpoint = ExecutionCheckpoint.objects.get(id=checkpoint_id)
-    except ExecutionCheckpoint.DoesNotExist:
-        logger.error(f"ExecutionCheckpoint {checkpoint_id} not found")
-        return {'status': 'error', 'error': 'ExecutionCheckpoint not found'}
-
-    # Check if ECS context is available
-    if not execution_round.ecs_context:
-        logger.error(f"No ECS context for round {execution_round_id}")
-        return {'status': 'error', 'error': 'No ECS context'}
-
-    try:
-        # Import and attach to ECS workspace
-        from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
-
-        task_arn = execution_round.ecs_context.get('task_arn')
-        workspace_path = execution_round.ecs_context.get('workspace', '/workspace')
-        cluster = execution_round.ecs_context.get('cluster', 'hivecore-cluster')
-        region = execution_round.ecs_context.get('region', 'ap-northeast-1')
-
-        # Create workspace instance and attach to existing ECS task
-        workspace = AWSRuntimeWorkspace(
-            execution_id=f"exec-{execution_round_id[:8]}",
-            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else f"tenant-{execution_round.project_id}",
-            project_id=str(execution_round.project_id) if execution_round.project_id else None,
-            cluster_name=cluster,
-            region=region,
-        )
-        async_to_sync(workspace.attach)(task_arn)
-
-        # Set ECS context for toolkit (must use keyword arguments)
-        from agentscope.scripts._claude_code import set_ecs_context, set_sse_context
-        set_ecs_context(
-            task_arn=task_arn,
-            cluster=cluster,
-            region=region,
-            container_name='sandbox',
-            workspace=workspace_path,
-        )
-        # ⭐ 设置 SSE context（每个 task 都需要，因为可能在不同的 worker 进程中）
-        set_sse_context(
-            execution_round_id=execution_round_id,
-            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
-        )
-        logger.info(f"[execute_tool_task] SSE context set: execution_round_id={execution_round_id}")
-
-        # ⭐ 从 Agent 的 profile_json 加载 MCP 配置
-        mcp_clients = []
-        try:
-            mcp_clients = _load_agent_mcp_clients(checkpoint.agent_id)
-            if mcp_clients:
-                logger.info(f"[execute_tool_task] Loaded {len(mcp_clients)} MCP clients for agent {checkpoint.agent_id}")
-        except Exception as e:
-            logger.warning(f"[execute_tool_task] Failed to load MCP clients: {e}")
-
-        # Execute the tool
-        from agentscope.scripts.hive_toolkit import HiveToolkitManager
-        toolkit_manager = HiveToolkitManager(mcp_clients=mcp_clients if mcp_clients else None)
-        toolkit = toolkit_manager.build_toolkit()
-
-        # ⭐ 记录工具执行开始时间
-        import time
-        tool_start_time = time.time()
-        tool_name = tool_call.get('name', 'unknown')
-        tool_input = tool_call.get('input', {})
-
-        # Run tool execution - use _consume_tool_generator to properly handle async generator
-        result = async_to_sync(_consume_tool_generator)(toolkit, tool_call)
-
-        # ⭐ 计算执行时长并发布工具事件到 SSE 和 TimelineEvent
-        tool_duration_ms = (time.time() - tool_start_time) * 1000
-        try:
-            from observability.pubsub import publish_tool_event
-            from execution.hivecore_runner import get_node_agent_name
-            # 获取工具输出的文本表示
-            tool_output = str(result)[:500] if result else ''
-            # 获取 agent 友好名称（用于前端显示）
-            task_graph_state = execution_round.task_graph_state
-            display_name = get_node_agent_name(task_graph_state, checkpoint.node_id) if task_graph_state else checkpoint.agent_id
-            display_name = display_name or checkpoint.agent_id
-            publish_tool_event(
-                execution_round_id=execution_round_id,
-                tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
-                tool_name=tool_name,
-                agent_id=checkpoint.agent_id,
-                agent_name=display_name,
-                tool_input=tool_input,
-                tool_output=tool_output,
-                success=True,
-                duration_ms=tool_duration_ms,
-                event_subtype='tool_call',
-            )
-            logger.info(f"[execute_tool_task] Published tool_call event: {tool_name} ({tool_duration_ms:.0f}ms)")
-        except Exception as e:
-            logger.warning(f"[execute_tool_task] Failed to publish tool event: {e}")
-
-        # ⭐ 提取并保存 ClaudeCode 的 token 统计
-        _save_claude_code_usage(result, execution_round, checkpoint, tool_call)
-
-        # Sync filetree after tool execution (now a sync function)
-        sync_filetree_incremental(
-            execution_round,
-            workspace,
-            agent_name=checkpoint.agent_id,
-            tool_name=tool_call.get('name', 'unknown'),
-        )
-
-        # Update checkpoint with tool result (serialize to ensure JSON compatibility)
-        serialized_result = _serialize_tool_result(result)
-        checkpoint.add_tool_result(tool_call['id'], serialized_result)
-
-        # Check if all tools are completed
-        if checkpoint.all_tools_completed():
-            if is_acceptance:
-                # Acceptance task - trigger completion handler
-                logger.info(
-                    f"[execute_tool_task] Acceptance tool completed for checkpoint {checkpoint_id}, "
-                    f"triggering acceptance_completion_task"
-                )
-                acceptance_completion_task.delay(
-                    execution_round_id,
-                    checkpoint_id,
-                )
-            else:
-                # Normal agent - trigger resume
-                logger.info(
-                    f"[execute_tool_task] All tools completed for checkpoint {checkpoint_id}, "
-                    f"triggering Agent resume"
-                )
-                agent_reasoning_task.delay(
-                    execution_round_id,
-                    checkpoint.agent_id,
-                    checkpoint.node_id,
-                    checkpoint_id,
-                )
-
-        return {
-            'status': 'completed',
-            'tool_call_id': tool_call['id'],
-            'result_preview': str(result)[:200],
-            'is_acceptance': is_acceptance,
-        }
-
-    except Exception as e:
-        error_msg = f"{type(e).__name__}: {str(e)}"
-        logger.error(f"[execute_tool_task] Failed: {error_msg}")
-
-        # ⭐ 发布失败的工具事件
-        try:
-            from observability.pubsub import publish_tool_event
-            from execution.hivecore_runner import get_node_agent_name
-            tool_name = tool_call.get('name', 'unknown')
-            tool_input = tool_call.get('input', {})
-            # 获取 agent 友好名称（用于前端显示）
-            display_name = checkpoint.agent_id if checkpoint else ''
-            if checkpoint and execution_round.task_graph_state:
-                display_name = get_node_agent_name(execution_round.task_graph_state, checkpoint.node_id) or display_name
-            publish_tool_event(
-                execution_round_id=execution_round_id,
-                tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
-                tool_name=tool_name,
-                agent_id=checkpoint.agent_id if checkpoint else '',
-                agent_name=display_name,
-                tool_input=tool_input,
-                tool_output=error_msg,
-                success=False,
-                duration_ms=0,
-                event_subtype='tool_call',
-            )
-        except Exception as publish_err:
-            logger.warning(f"[execute_tool_task] Failed to publish error event: {publish_err}")
-
-        # Mark checkpoint as failed and trigger error handling
-        checkpoint.tool_results[tool_call['id']] = {'error': error_msg}
-        checkpoint.save()
-
-        return {'status': 'error', 'error': error_msg}
+    return {
+        'status': 'error',
+        'error': 'execute_tool_task (sync) is deprecated. Use execute_tool_task_async.',
+        'execution_round_id': execution_round_id,
+    }
 
 
 @shared_task(bind=True, max_retries=20, time_limit=600, soft_time_limit=540)

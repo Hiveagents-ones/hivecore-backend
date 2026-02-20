@@ -52,7 +52,7 @@ def test_hivecore_execution(request):
     # POST request - execute task (使用 Celery 异步任务)
     try:
         import json
-        from execution.tasks import execute_project_task
+        from execution.tasks import execute_project_task_v2
         from api.models import Project
         from tenants.models import Tenant
         from execution.models import ExecutionRound
@@ -97,7 +97,7 @@ def test_hivecore_execution(request):
 
         # 使用 Celery 异步执行
         from celery import current_app
-        task = execute_project_task.apply_async(
+        task = execute_project_task_v2.apply_async(
             args=[execution_round_id],
         )
 
