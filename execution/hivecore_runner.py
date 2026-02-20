@@ -592,7 +592,14 @@ class HiveCoreRunner:
                             s3_key = obj['Key']
                             # 从 s3_key 提取相对文件路径
                             file_path = s3_key.replace(f"{s3_prefix}/", "")
-                            if file_path and not file_path.startswith('.git'):
+                            if (
+                                file_path
+                                and not file_path.startswith('.git')
+                                and not file_path.startswith('node_modules/')
+                                and '/node_modules/' not in file_path
+                                and '/__pycache__/' not in file_path
+                                and not file_path.endswith('.pyc')
+                            ):
                                 uploaded_files[f"delivery/{file_path}"] = s3_key
 
                         logger.info(f"[HiveCoreRunner] Found {len(uploaded_files)} files in S3")
@@ -609,7 +616,11 @@ class HiveCoreRunner:
                 all_files = await self._runtime_workspace.list_files_async(max_files=100)
                 delivery_files = [
                     f for f in all_files
-                    if f.startswith("delivery/") and not f.startswith("delivery/.git")
+                    if f.startswith("delivery/")
+                    and not f.startswith("delivery/.git")
+                    and "/node_modules/" not in f
+                    and "/__pycache__/" not in f
+                    and not f.endswith(".pyc")
                 ]
 
                 if delivery_files:

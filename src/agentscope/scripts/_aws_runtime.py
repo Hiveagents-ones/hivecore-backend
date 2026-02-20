@@ -932,7 +932,18 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
 
             # Default: scan delivery directory only (not entire workspace)
             target_dir = scan_dir or self.delivery_dir
-            find_command = f"find {target_dir} -type f ! -path '*/.git/*' 2>/dev/null | head -n {max_files}"
+            find_command = (
+                f"find {target_dir} -type f"
+                f" ! -path '*/.git/*'"
+                f" ! -path '*/node_modules/*'"
+                f" ! -path '*/__pycache__/*'"
+                f" ! -path '*/.next/*'"
+                f" ! -path '*/.nuxt/*'"
+                f" ! -path '*/.pytest_cache/*'"
+                f" ! -path '*/.mypy_cache/*'"
+                f" ! -name '*.pyc'"
+                f" 2>/dev/null | head -n {max_files}"
+            )
             escaped_command = find_command.replace("'", "'\\''")
             exec_cmd = [
                 "aws", "ecs", "execute-command",

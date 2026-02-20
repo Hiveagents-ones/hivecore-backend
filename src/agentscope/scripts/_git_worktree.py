@@ -1079,6 +1079,10 @@ build/
                 await self.exec(
                     f"chown -R node:node {self.delivery_dir}"
                 )
+
+                # Clean junk dirs that may have been introduced by merge
+                await self._static_cleanup_junk(self.delivery_dir)
+
                 logger.info(
                     f"[RuntimeWorkspace] Merged {agent_id} "
                     f"({commit_count} commits) to delivery"

@@ -2208,7 +2208,13 @@ du -sh {agent_dir}/* 2>/dev/null || true
                         all_files = await workspace.list_files_async(max_files=100)
                         delivery_files = [
                             f.replace("delivery/", "") for f in all_files
-                            if f.startswith("delivery/") and not f.startswith("delivery/.git")
+                            if f.startswith("delivery/")
+                            and not f.startswith("delivery/.git")
+                            and "/node_modules/" not in f
+                            and "/__pycache__/" not in f
+                            and "/.next/" not in f
+                            and "/.nuxt/" not in f
+                            and not f.endswith(".pyc")
                         ]
 
                         if delivery_files:
