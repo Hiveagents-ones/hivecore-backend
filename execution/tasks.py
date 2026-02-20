@@ -1406,11 +1406,12 @@ ACCEPTANCE_RESULT_TOOL = {
                     "properties": {
                         "is_passed": {"type": "boolean"},
                         "pass_rate": {"type": "number"},
-                        "browser_verified": {
-                            "type": "boolean",
+                        "verification_method": {
+                            "type": "string",
                             "description": (
-                                "是否通过浏览器实际验证"
-                                "（仅在有预览地址时适用）"
+                                "验证方式: playwright=浏览器自动化, "
+                                "curl=HTTP请求, command=命令行, "
+                                "static_analysis=代码阅读"
                             ),
                         },
                         "criteria_results": {
@@ -1425,15 +1426,10 @@ ACCEPTANCE_RESULT_TOOL = {
                                     },
                                     "verification_method": {
                                         "type": "string",
-                                        "enum": [
-                                            "browser",
-                                            "static_analysis",
-                                            "command",
-                                        ],
                                         "description": (
-                                            "验证方式: browser=浏览器实测, "
-                                            "static_analysis=代码阅读, "
-                                            "command=命令行执行"
+                                            "验证方式: playwright=浏览器自动化, "
+                                            "curl=HTTP请求, command=命令行, "
+                                            "static_analysis=代码阅读"
                                         ),
                                     },
                                 },
@@ -1670,25 +1666,33 @@ def _build_acceptance_prompt(
             page_list = f"  - {preview_url}\n"
 
         browser_testing_section = f"""
-## 浏览器测试（必须执行）
+## 实际运行验证（必须执行）
 
-预览地址: {preview_url}
-可访问页面:
+预览服务已启动，地址为:
 {page_list}
-预览服务已就绪，请直接访问上述地址进行验证。
-如果遇到连接问题，在 reason 中标注"预览不可用"，按静态分析评分。
 
-### 浏览器测试要求
+### 验证要求
 
-1. **页面可达性**: 访问上述每个页面 URL，确认页面能正常加载（HTTP 200），无白屏或崩溃
-2. **截图取证**: 对关键页面截图，作为验收证据附在报告中
-3. **交互验证**: 对涉及交互的需求（按钮点击、表单提交、导航跳转等），实际操作并验证效果
-4. **内容核对**: 对照需求文档，检查页面上展示的内容是否与需求一致
+你需要**以最终用户的方式**实际验证交付物，而不仅仅阅读代码。
 
-### 评分约束
+**你可以自由安装所需的验证工具**。当前环境已有 Node.js 22 和 Python 3，你可以：
+- 安装 Playwright（`npx playwright install --with-deps chromium`）进行浏览器自动化测试
+- 使用 curl/wget 验证 HTTP 接口
+- 编写并运行测试脚本
+- 使用任何你认为合适的验证方法
 
-- **未执行浏览器测试的需求**，`pass_rate` 上限为 **0.5**（即使代码看起来正确）
-- `reason` 字段必须标注验证方式：`[浏览器验证]` 表示通过浏览器实测，`[静态分析]` 表示仅通过代码审查
+### 验证步骤建议
+
+1. **可达性验证**: 先用 curl 确认预览地址可访问（HTTP 200）
+2. **安装浏览器工具**: 运行 `npx playwright install --with-deps chromium`
+3. **编写验证脚本**: 创建一个 Node.js 脚本（使用 playwright），打开页面、截图、验证交互
+4. **逐需求验证**: 对每个需求编写对应的验证逻辑（点击按钮、填写表单、检查内容等）
+5. **截图取证**: 将截图保存到工作目录，作为验收证据
+
+### 评分说明
+
+- `reason` 字段必须说明你**实际执行了什么验证操作**以及结果
+- 仅通过代码阅读的验证应如实标注
 """
 
     return f"""你是一个严格的项目验收专家，同时具备**开发者视角**和**最终用户视角**。
@@ -5181,29 +5185,8 @@ def acceptance_completion_task(
                 acceptance_result, execution_round,
             )
 
-        # Conditional pass_rate penalty: cap non-browser-verified reqs
-        # Only penalize when preview was available but Agent skipped browser testing
-        is_per_req = _is_per_requirement_format(acceptance_result)
-        preview_was_available = (
-            (checkpoint.agent_state or {}).get('preview_status')
-            in ('running', 'starting')
-        )
-        if is_per_req and preview_was_available:
-            for req_id, req_result in acceptance_result.items():
-                if isinstance(req_result, dict):
-                    if not req_result.get('browser_verified', False):
-                        original_rate = req_result.get('pass_rate', 0)
-                        if original_rate > 0.5:
-                            logger.info(
-                                f"[acceptance_completion_task] Capping "
-                                f"pass_rate for {req_id}: "
-                                f"{original_rate} -> 0.5 "
-                                f"(not browser_verified)"
-                            )
-                            req_result['pass_rate'] = 0.5
-                            req_result['is_passed'] = False
-
         # 判断结果格式并计算总体通过/分数
+        is_per_req = _is_per_requirement_format(acceptance_result)
         if is_per_req:
             overall_passed = all(
                 v.get('is_passed') for v in acceptance_result.values()
