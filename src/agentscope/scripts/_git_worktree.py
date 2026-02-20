@@ -87,6 +87,40 @@ class GitWorktreeMixin:
         """Execute command in container (to be implemented by host class)."""
         raise NotImplementedError
 
+    _JUNK_DIRS = (
+        "node_modules", ".next", ".nuxt",
+        "__pycache__", ".pytest_cache", ".mypy_cache",
+        ".tox", "htmlcov", ".coverage", ".eggs",
+        ".cache", "venv", ".venv",
+    )
+
+    async def _static_cleanup_junk(self, target_dir: str) -> None:
+        """Remove known non-deliverable directories before git staging.
+
+        Safety net that runs regardless of Agent behavior.
+
+        Args:
+            target_dir (`str`):
+                Directory to clean (agent worktree or delivery dir).
+        """
+        from ._observability import get_logger
+
+        logger = get_logger()
+
+        rm_targets = " ".join(
+            f"{target_dir}/{d}" for d in self._JUNK_DIRS
+        )
+        await self.exec(
+            f"rm -rf {rm_targets} 2>/dev/null || true",
+        )
+        # Also clean *.pyc and *.log
+        await self.exec(
+            f"find {target_dir} -name '*.pyc' -delete 2>/dev/null || true",
+        )
+        logger.info(
+            f"[RuntimeWorkspace] Static junk cleanup done: {target_dir}",
+        )
+
     # -------------------------------------------------------------------------
     # Git Worktree methods for multi-agent collaboration
     # -------------------------------------------------------------------------
@@ -385,6 +419,9 @@ build/
                     f"cp -r {agent_dir}/* {self.delivery_dir}/ 2>/dev/null || true"
                 )
 
+                # Static cleanup before staging
+                await self._static_cleanup_junk(self.delivery_dir)
+
                 # Stage and commit in delivery directory
                 await self.exec(f"cd {self.delivery_dir} && git add -A")
                 result = await self.exec(
@@ -406,6 +443,9 @@ build/
                     return False
             else:
                 # Worktree mode: commit directly in agent directory
+                # Static cleanup before staging
+                await self._static_cleanup_junk(agent_dir)
+
                 await self.exec(f"cd {agent_dir} && git add -A")
                 result = await self.exec(
                     f"cd {agent_dir} && git commit -m '{message}' --allow-empty"

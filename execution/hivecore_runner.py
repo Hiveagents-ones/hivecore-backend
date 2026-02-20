@@ -1835,55 +1835,6 @@ async def initialize_hivecore_components_for_task(
     }
 
 
-def _is_single_product(nodes_data: list[dict]) -> bool:
-    """Detect whether all nodes belong to a single product.
-
-    When all requirements target the same product (e.g. a calculator app),
-    agents should work incrementally in a shared workspace instead of
-    isolated subdirectories.
-
-    The function is intentionally conservative: it returns ``False``
-    (multi-component, use subdirs) when uncertain.
-
-    Args:
-        nodes_data: List of node dicts from the task graph.
-
-    Returns:
-        ``True`` if all nodes can share one workspace directory.
-    """
-    # Tags / domains that indicate a backend / server component
-    _BACKEND_TAGS = frozenset({
-        'backend', 'api', 'server', 'database', 'db', 'microservice',
-    })
-    # Tags / domains that indicate a frontend / UI component
-    _FRONTEND_TAGS = frozenset({
-        'frontend', 'ui', 'webapp', 'web', 'client', 'mobile', 'app',
-    })
-
-    has_backend = False
-    has_frontend = False
-
-    for node in nodes_data:
-        req = node.get('requirement', {})
-        if not isinstance(req, dict):
-            continue
-        tags = {t.lower() for t in req.get('tags', [])}
-        domains = {d.lower() for d in req.get('domains', [])}
-        combined = tags | domains
-
-        if combined & _BACKEND_TAGS:
-            has_backend = True
-        if combined & _FRONTEND_TAGS:
-            has_frontend = True
-
-    # If both backend and frontend are present → multi-component
-    if has_backend and has_frontend:
-        return False
-
-    # Otherwise treat as single product
-    return True
-
-
 def _build_sequential_chain(nodes_data: list[dict]) -> list[tuple[str, str]]:
     """Build a linear dependency chain across all nodes.
 
@@ -1903,91 +1854,73 @@ def _build_sequential_chain(nodes_data: list[dict]) -> list[tuple[str, str]]:
     return edges
 
 
-def _assign_workspace_subdirs(nodes_data: list[dict], requirement: str) -> None:
-    """用 LLM 为多个并行节点分配不重复的工作子目录。
-
-    直接修改 nodes_data 中每个节点的 metadata，添加 workspace_subdir 字段。
-    如果 LLM 调用失败，回退到用 node_id 做目录名。
+def _build_scaffold_node(
+    nodes_data: list[dict],
+    requirement: str,
+) -> dict:
+    """构建 scaffold 节点，包含所有需求的概要作为上下文。
 
     Args:
-        nodes_data: 节点数据列表（会被原地修改）
-        requirement: 项目需求文本
+        nodes_data (`list[dict]`):
+            已有的节点数据列表
+        requirement (`str`):
+            用户原始需求文本
+
+    Returns:
+        `dict`:
+            scaffold 节点的 node_data dict
     """
-    import json as _json
-
-    # 构建节点摘要供 LLM 判断
-    node_summaries = []
-    for n in nodes_data:
+    # 收集所有需求摘要，供 scaffold 了解项目全貌
+    req_summaries = []
+    for i, n in enumerate(nodes_data, 1):
         req = n.get('requirement', {})
-        desc = req.get('notes', '') if isinstance(req, dict) else str(req)
-        node_summaries.append({
-            'node_id': n['node_id'],
-            'agent_name': n.get('agent_name', ''),
-            'requirement': desc[:200],
-        })
-
-    prompt = f"""你是一个项目架构师。以下项目有 {len(nodes_data)} 个并行任务，每个任务由不同的 Agent 执行，输出代码到同一个代码仓库。
-
-项目需求：{requirement}
-
-任务列表：
-{_json.dumps(node_summaries, ensure_ascii=False, indent=2)}
-
-请为每个任务分配一个工作子目录名（英文，小写，用 - 分隔），使得：
-1. 目录名反映任务内容（如 frontend、backend、docs、data-pipeline 等）
-2. 各任务的目录名互不相同
-3. 目录结构合理，组合起来能形成一个完整可运行的项目
-
-只返回 JSON，格式：{{"node_id": "目录名", ...}}
-不要返回其他内容。"""
-
-    try:
-        from asgiref.sync import async_to_sync
-
-        llm = initialize_llm_for_task()
-        response = async_to_sync(llm)(
-            [{"role": "user", "content": prompt}],
-            stream=False,
+        notes = (
+            req.get('notes', '') if isinstance(req, dict) else str(req or '')
         )
+        brief = notes[:150] + '...' if len(notes) > 150 else notes
+        req_summaries.append(f"{i}. {brief}")
 
-        # 解析 LLM 响应
-        # 来源: src/agentscope/scripts/_llm_utils.py:19
-        from agentscope.scripts._llm_utils import extract_text_from_response
-        text = extract_text_from_response(response)
-        # 提取 JSON（可能被 ```json ``` 包裹）
-        text = text.strip()
-        if text.startswith('```'):
-            text = text.split('\n', 1)[-1].rsplit('```', 1)[0].strip()
-        subdir_map = _json.loads(text)
+    summaries_text = '\n'.join(req_summaries)
+    node_count = len(nodes_data)
 
-        # 校验：确保所有目录名不重复
-        dirs = list(subdir_map.values())
-        if len(set(dirs)) != len(dirs):
-            logger.warning(
-                f"[_assign_workspace_subdirs] LLM returned duplicate dirs: {dirs}, "
-                "falling back to node_id"
-            )
-            subdir_map = {}
+    scaffold_requirement = {
+        'notes': f"""【项目框架搭建】
+请为本项目创建可插拔的项目骨架。后续有 {node_count} 个 Agent 将基于你的骨架并行开发。
 
-        for n in nodes_data:
-            nid = n['node_id']
-            subdir = subdir_map.get(nid, nid.replace('-', '_'))
-            n.setdefault('metadata', {})['workspace_subdir'] = subdir
+## 项目需求概览
+{summaries_text}
 
-        logger.info(
-            f"[_assign_workspace_subdirs] Assigned subdirs: "
-            f"{_json.dumps(subdir_map, ensure_ascii=False)}"
-        )
+## 用户原始需求
+{requirement}
 
-    except Exception as exc:
-        logger.warning(
-            f"[_assign_workspace_subdirs] LLM call failed ({exc}), "
-            "falling back to node_id as subdir"
-        )
-        for n in nodes_data:
-            n.setdefault('metadata', {})['workspace_subdir'] = (
-                n['node_id'].replace('-', '_')
-            )
+## 你的任务
+1. 分析上述需求，确定项目类型和技术栈
+2. 创建完整的项目目录结构
+3. 创建入口文件（index.html / main.go / app.py 等）
+4. 创建配置文件（package.json / go.mod / requirements.txt 等）
+5. 在入口文件中预留扩展点，使后续 Agent 只需添加文件而不需要修改入口
+
+## 可插拔设计要求【关键】
+后续 Agent 会在你的骨架基础上添加各自的功能模块。你的骨架必须设计成"可插拔"的：
+- 路由/导航：使用动态加载或目录扫描模式，后续 Agent 只需在约定目录下添加文件
+- 入口文件：提供清晰的挂载点/组件槽位，后续 Agent 添加组件不需要修改入口
+- 配置文件：一次性配置好依赖，后续 Agent 不需要修改
+- 如果无法做到完全可插拔，至少在入口文件中用注释标记扩展点位置""",
+        'tags': ['scaffold'],
+        'domains': [],
+    }
+
+    return {
+        'node_id': 'scaffold',
+        'agent_id': 'scaffold',
+        'agent_name': '框架搭建',
+        'agent_ids': ['scaffold'],
+        'requirement': scaffold_requirement,
+        'status': 'pending',
+        'metadata': {
+            'is_scaffold': True,
+        },
+    }
 
 
 def build_task_graph_from_requirement(
@@ -2207,48 +2140,31 @@ def build_task_graph_from_requirement(
                 f"{len(constraints)} constraints for agent prompt injection"
             )
 
-    # 多节点时：检测单产品 vs 多组件，决定执行策略
-    single_product = False
+    # 多节点时：插入 scaffold 节点，先搭建项目骨架再并行开发
     if len(nodes_data) > 1:
-        single_product = _is_single_product(nodes_data)
+        scaffold_node = _build_scaffold_node(nodes_data, requirement)
+        nodes_data.insert(0, scaffold_node)
 
-        if single_product:
-            # 单产品模式：保留 LLM 原始边（允许并行），不分子目录
-            # 合并由 Merge Agent 统一处理
-            logger.info(
-                f"[build_task_graph_from_requirement] Single product detected, "
-                f"using LLM edges (parallel), no subdirs. "
-                f"Merge handled by Merge Agent."
-            )
-        else:
-            # 多组件模式：分配子目录（现有逻辑）
-            _assign_workspace_subdirs(nodes_data, requirement)
+        # 让所有其他节点依赖 scaffold
+        for nid in list(node_dependencies.keys()):
+            deps = node_dependencies[nid]
+            if 'scaffold' not in deps:
+                node_dependencies[nid] = ['scaffold'] + deps
+        node_dependencies['scaffold'] = []
 
-        # 发布 workspace 模式决策事件
-        try:
-            from observability.pubsub import publish_event
-            publish_event(
-                tenant_id=str(project.tenant_id),
-                event_type="workspace_mode",
-                data={
-                    "mode": (
-                        "single_product" if single_product else "multi_component"
-                    ),
-                    "node_count": len(nodes_data),
-                    "message": (
-                        "Single product detected, parallel with Merge Agent"
-                        if single_product
-                        else "Multi-component detected, using subdirs"
-                    ),
-                },
-                project_id=str(project.id),
-            )
-        except Exception:
-            pass
+        logger.info(
+            f"[build_task_graph_from_requirement] Scaffold node inserted, "
+            f"all {len(nodes_data) - 1} nodes now depend on scaffold"
+        )
+
+    topo_order = [n.node_id for n in topological_order]
+    # 如果插入了 scaffold，将其放在拓扑排序最前面
+    if 'scaffold' in node_dependencies and 'scaffold' not in topo_order:
+        topo_order.insert(0, 'scaffold')
 
     return {
         'nodes': nodes_data,
-        'topological_order': [n.node_id for n in topological_order],
+        'topological_order': topo_order,
         'completed_nodes': [],
         'code_complete_nodes': [],
         'merge_queue': {},
@@ -2490,40 +2406,35 @@ def create_agent_for_task(
     else:
         requirement_text = str(requirement_raw) if requirement_raw else ''
 
-    # 4.0 多 Agent 时，根据 workspace 模式注入对应的 prompt
+    # 4.0 多 Agent 时，注入协作开发 prompt
     total_nodes = len(task_graph_state.get('nodes', []))
     workspace_subdir_section = ""
     node_metadata = node_data.get('metadata', {}) or {}
-    subdir = node_metadata.get('workspace_subdir', '')
-    if subdir and total_nodes > 1:
-        # 多组件模式：子目录隔离（现有逻辑不变）
-        workspace_subdir_section = f"""
-## 工作目录规范【重要】
-本项目有 {total_nodes} 个 Agent 并行开发。为避免文件冲突，你**必须**将所有代码文件创建在 `{subdir}/` 子目录下。
-- ✅ 正确: `{subdir}/index.html`, `{subdir}/src/app.js`, `{subdir}/README.md`
-- ❌ 错误: `index.html`, `src/app.js`（直接放根目录会被其他 Agent 覆盖）
-"""
+    is_scaffold = node_metadata.get('is_scaffold', False)
+
+    if is_scaffold:
+        # Scaffold 节点：prompt 已在 requirement 中，不需要额外协作规范
         logger.info(
-            f"[create_agent_for_task] Multi-agent mode: {agent_id} assigned "
-            f"subdir='{subdir}' (total_nodes={total_nodes})"
+            f"[create_agent_for_task] Scaffold node: {agent_id}"
         )
     elif total_nodes > 1:
-        # 单产品模式：并行开发，Merge Agent 处理合并
+        # 在 scaffold 骨架基础上并行开发
+        coding_agents = total_nodes - 1  # 排除 scaffold
         workspace_subdir_section = f"""
 ## 协作开发规范【重要】
-本项目有 {total_nodes} 个 Agent 并行开发同一个产品，每个 Agent 在独立分支上工作。
-合并由专门的 Merge Agent 处理，你不需要担心合并冲突。
+本项目有 {coding_agents} 个 Agent 并行开发同一个产品。
+框架搭建 Agent 已经创建了项目骨架（入口文件、配置文件、目录结构）。
 
 **必须遵守的规则：**
-1. **先检查现有文件**：在创建任何文件之前，先查看 workspace 中已有的文件结构
-2. **在现有代码基础上开发**：如果已有文件，直接修改添加你负责的功能
-3. **保持技术栈一致**：沿用已有代码的技术选型、命名规范
-4. **所有文件放在根目录**：直接在 workspace 根目录工作，不要创建子目录
-5. **函数和变量命名要有辨识度**：避免使用过于通用的名称，以降低合并冲突风险
+1. **先检查现有文件**：用 ls 查看 workspace 中已有的文件结构，理解项目骨架
+2. **在现有骨架基础上开发**：直接在已有文件中添加你负责的功能，不要重新创建项目结构
+3. **禁止重新创建入口/配置文件**：index.html、main.go、package.json 等已由框架 Agent 创建，你直接使用
+4. **保持技术栈一致**：沿用骨架中的技术选型、命名规范
+5. **函数和变量命名要有辨识度**：避免使用过于通用的名称
 """
         logger.info(
-            f"[create_agent_for_task] Single-product mode: {agent_id} "
-            f"parallel with Merge Agent (total_nodes={total_nodes})"
+            f"[create_agent_for_task] Building on scaffold: {agent_id} "
+            f"(coding_agents={coding_agents})"
         )
 
     # ============ 三阶段架构: 整合专业背景和收集的信息 ============

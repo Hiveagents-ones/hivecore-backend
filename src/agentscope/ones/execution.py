@@ -1985,6 +1985,81 @@ class ExecutionLoop:
         )
         return validation
 
+    async def _request_delivery_file_review(
+        self,
+        agent_id: str,
+        node_id: str,
+        workspace: Any,
+        context: "ExecutionContext",
+    ) -> None:
+        """Ask the agent to review and clean up non-deliverable files.
+
+        Best-effort: if invocation fails, static cleanup in
+        commit_agent_changes handles leftover junk.
+
+        Args:
+            agent_id (`str`):
+                The agent identifier.
+            node_id (`str`):
+                The task node identifier.
+            workspace (`Any`):
+                RuntimeWorkspace instance with working_dir.
+            context (`ExecutionContext`):
+                Current execution context.
+        """
+        agent_dir = f"{workspace.working_dir}/{agent_id}"
+
+        review_prompt = f"""## 交付前文件审查
+
+你的编码工作已完成。在提交代码前，请清理工作目录中不属于最终交付物的文件。
+
+### 请执行以下清理命令
+
+```bash
+cd {agent_dir}
+
+# 删除依赖目录
+rm -rf node_modules/ .next/ .nuxt/ 2>/dev/null || true
+
+# 删除 Python 缓存
+find . -name '__pycache__' -type d -exec rm -rf {{}} + 2>/dev/null || true
+find . -name '*.pyc' -delete 2>/dev/null || true
+find . -name '.pytest_cache' -type d -exec rm -rf {{}} + 2>/dev/null || true
+
+# 删除其他临时文件
+rm -rf .cache/ .mypy_cache/ .tox/ htmlcov/ .coverage .eggs/ 2>/dev/null || true
+rm -f *.log .DS_Store 2>/dev/null || true
+```
+
+### 然后检查剩余文件
+
+```bash
+ls -la {agent_dir}
+du -sh {agent_dir}/* 2>/dev/null || true
+```
+
+如果发现其他不属于项目交付物的文件或目录，请一并删除。
+只保留你编写的源代码、配置文件和静态资源。
+"""
+
+        try:
+            _log_execution(
+                f"[{node_id}] 🗂️ 请求 Agent 审查交付文件...",
+            )
+            await self._invoke_agent_async(
+                agent_id,
+                review_prompt,
+                context=context,
+                node_id=f"{node_id}_file_review",
+            )
+            _log_execution(f"[{node_id}] ✓ Agent 文件审查完成")
+        except Exception as review_err:
+            _log_execution(
+                f"[{node_id}] ⚠️ Agent 文件审查失败（将依赖静态清理）: "
+                f"{review_err}",
+                level="warning",
+            )
+
     async def _cherry_pick_and_validate(
         self,
         node_id: str,
@@ -2018,6 +2093,15 @@ class ExecutionLoop:
         validation = None  # Initialize to avoid UnboundLocalError
 
         for retry in range(max_retries + 1):
+            # Step 0: Agent 审查交付文件（仅首次尝试）
+            if retry == 0:
+                await self._request_delivery_file_review(
+                    agent_id=agent_id,
+                    node_id=node_id,
+                    workspace=workspace,
+                    context=context,
+                )
+
             # Step 1: Commit agent's changes
             await workspace.commit_agent_changes(
                 agent_id,
