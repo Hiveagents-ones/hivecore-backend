@@ -2820,6 +2820,85 @@ def cleanup_stale_ecs_tasks(
         return {'status': 'error', 'error': str(e)}
 
 
+@shared_task(name='execution.tasks.recover_stuck_checkpoints')
+def recover_stuck_checkpoints(max_age_minutes: int = 90):
+    """Recover execution rounds stuck due to lost callbacks.
+
+    Finds ExecutionCheckpoints in 'suspended' status that have not been
+    updated for longer than max_age_minutes.  For each stuck checkpoint,
+    marks it as failed and — if no other checkpoints for the same round
+    are still in-flight — marks the execution round as failed too.
+
+    This handles the case where the container-side Task Agent crashes,
+    the HTTP callback is lost, or the ClaudeCode subprocess hangs past
+    its timeout.
+
+    Args:
+        max_age_minutes: Minutes after which a suspended checkpoint is
+            considered stuck.  Default 90 (1.5x the 1-hour task timeout).
+
+    Returns:
+        dict: Summary with counts of recovered checkpoints and rounds.
+    """
+    from datetime import timedelta
+
+    from django.utils import timezone as tz
+
+    from execution.models import ExecutionCheckpoint, ExecutionRound
+
+    cutoff = tz.now() - timedelta(minutes=max_age_minutes)
+
+    stuck = ExecutionCheckpoint.objects.filter(
+        status='suspended',
+        updated_at__lt=cutoff,
+    ).select_related('execution_round')
+
+    if not stuck.exists():
+        logger.info("[RecoverCheckpoints] No stuck checkpoints found")
+        return {'status': 'ok', 'recovered_checkpoints': 0, 'recovered_rounds': 0}
+
+    recovered_cps = 0
+    recovered_rounds = set()
+
+    for cp in stuck:
+        age_min = (tz.now() - cp.updated_at).total_seconds() / 60
+        logger.warning(
+            f"[RecoverCheckpoints] Recovering stuck checkpoint {cp.id} "
+            f"(node={cp.node_id}, agent={cp.agent_id}, "
+            f"age={age_min:.0f}min, round={cp.execution_round_id})"
+        )
+
+        cp.status = 'failed'
+        cp.save(update_fields=['status', 'updated_at'])
+        recovered_cps += 1
+
+        # Check if this was the last in-flight checkpoint for the round
+        er = cp.execution_round
+        if er.status == 'running':
+            still_pending = ExecutionCheckpoint.objects.filter(
+                execution_round=er,
+                status__in=('suspended', 'resuming'),
+            ).exclude(id=cp.id).exists()
+
+            if not still_pending:
+                er.status = 'failed'
+                er.save(update_fields=['status', 'updated_at'])
+                recovered_rounds.add(str(er.id))
+                logger.warning(
+                    f"[RecoverCheckpoints] Marked execution round {er.id} as failed "
+                    f"(no more in-flight checkpoints)"
+                )
+
+    result = {
+        'status': 'ok',
+        'recovered_checkpoints': recovered_cps,
+        'recovered_rounds': len(recovered_rounds),
+        'round_ids': list(recovered_rounds),
+    }
+    logger.info(f"[RecoverCheckpoints] Done: {result}")
+    return result
+
+
 # ============================================================================
 # Per-Tool-Call Architecture: New Celery Tasks
 # ============================================================================

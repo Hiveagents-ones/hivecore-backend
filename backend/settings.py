@@ -400,6 +400,12 @@ CELERY_BEAT_SCHEDULE = {
         'schedule': crontab(hour=4, minute=0, day_of_week=0),
         'kwargs': {'dry_run': False},
     },
+    # Recover stuck checkpoints every 30 minutes
+    'recover-stuck-checkpoints': {
+        'task': 'execution.tasks.recover_stuck_checkpoints',
+        'schedule': crontab(minute='*/30'),
+        'kwargs': {'max_age_minutes': 90},
+    },
 }
 
 # Execution settings

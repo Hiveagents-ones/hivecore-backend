@@ -633,6 +633,7 @@ class ExecutionCheckpoint(TenantModelMixin):
         ('suspended', 'Suspended'),  # Waiting for tool results
         ('resuming', 'Resuming'),    # Being resumed
         ('completed', 'Completed'),  # Agent finished
+        ('failed', 'Failed'),        # Callback lost or timed out
     ]
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='suspended')
 
