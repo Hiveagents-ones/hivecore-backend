@@ -36,7 +36,40 @@ def _is_cancelled(execution_round_id: str, task_name: str) -> bool:
     return False
 
 
-def _publish_progress(execution_round, phase: str, message: str, progress_percent: int = 0):
+def _build_node_statuses(task_graph_state: dict) -> dict:
+    """从 task_graph_state 构建每个节点的细分状态。
+
+    Returns:
+        dict: {node_id: status_string}
+            status: 'pending' | 'coding' | 'code_complete' | 'merging' | 'merged'
+    """
+    if not task_graph_state:
+        return {}
+    nodes = task_graph_state.get('nodes', [])
+    running = set(task_graph_state.get('running_nodes', []))
+    code_complete = set(task_graph_state.get('code_complete_nodes', []))
+    merge_queue = task_graph_state.get('merge_queue', {})
+    completed = set(task_graph_state.get('completed_nodes', []))
+
+    statuses = {}
+    for node in nodes:
+        nid = node if isinstance(node, str) else node.get('node_id', '')
+        if not nid:
+            continue
+        if nid in completed:
+            statuses[nid] = 'merged'
+        elif merge_queue.get(nid) == 'merged':
+            statuses[nid] = 'merged'
+        elif nid in code_complete or nid in merge_queue:
+            statuses[nid] = 'code_complete'
+        elif nid in running:
+            statuses[nid] = 'coding'
+        else:
+            statuses[nid] = 'pending'
+    return statuses
+
+
+def _publish_progress(execution_round, phase: str, message: str, progress_percent: int = 0, node_statuses: dict = None):
     """Helper to publish progress events via Redis.
 
     Args:
@@ -72,6 +105,8 @@ def _publish_progress(execution_round, phase: str, message: str, progress_percen
     except Exception as e:
         logger.debug(f"[_publish_progress] Failed to query UsageRecord: {e}")
 
+    extra_data = {'node_statuses': node_statuses} if node_statuses else None
+
     publish_execution_progress(
         execution_round_id=str(execution_round.id),
         tenant_id=tenant_id,
@@ -83,6 +118,7 @@ def _publish_progress(execution_round, phase: str, message: str, progress_percen
         total_tokens=total_tokens,
         total_cost_usd=total_cost_usd,
         total_llm_calls=total_llm_calls,
+        extra_data=extra_data,
     )
 
 
@@ -4087,13 +4123,15 @@ def agent_completion_handler(
     except Exception as progress_err:
         logger.warning(f"{tag} Failed to update progress: {progress_err}")
 
-    # 发布进度 SSE 事件（事务外）
+    # 发布进度 SSE 事件（事务外），带上节点状态
     try:
+        node_statuses = _build_node_statuses(task_graph_state)
         _publish_progress(
             execution_round,
             phase='executing',
             message=f'Agent {agent_id} completed ({completed_count}/{total_nodes})',
             progress_percent=progress_percent,
+            node_statuses=node_statuses,
         )
     except Exception as pub_err:
         logger.warning(f"{tag} Failed to publish progress: {pub_err}")
@@ -4325,11 +4363,13 @@ def _on_merge_success(execution_round_id, node_id, worktree_id, method='programm
             _publish_merge_event(er, 'merge_success', node_id, worktree_id,
                                  message=f'{worktree_id} 合并完成', method=method)
             progress_percent = int(completed_count / total_nodes * 100) if total_nodes else 0
+            node_statuses = _build_node_statuses(tgs)
             _publish_progress(
                 er,
                 phase='merging',
                 message=f'已合并 {completed_count}/{total_nodes}',
                 progress_percent=progress_percent,
+                node_statuses=node_statuses,
             )
         except Exception:
             pass  # Non-critical

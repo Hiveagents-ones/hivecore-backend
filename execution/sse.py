@@ -315,6 +315,12 @@ class ExecutionSSEView(APIView):
         except ExecutionProgress.DoesNotExist:
             state['progress'] = None
 
+        # Add node statuses (for fine-grained requirement status display)
+        tgs = execution_round.task_graph_state
+        if tgs:
+            from execution.tasks import _build_node_statuses
+            state['node_statuses'] = _build_node_statuses(tgs)
+
         # Add acceptance results (for monitoring panel)
         # Note: acceptance_map is not included here to reduce SSE payload size.
         # Frontend should fetch it via GET /execution/rounds/{id}/ when needed.
