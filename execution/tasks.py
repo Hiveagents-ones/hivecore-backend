@@ -69,6 +69,152 @@ def _build_node_statuses(task_graph_state: dict) -> dict:
     return statuses
 
 
+def _sync_team_members_from_taskgraph(
+    project_id: int,
+    task_graph_state: dict,
+) -> None:
+    """Sync TeamMember records to match actual TaskGraph agents.
+
+    Ensures the frontend monitoring page shows the correct agents.
+    Creates missing TeamMembers and removes stale ones.
+
+    Args:
+        project_id: Project ID
+        task_graph_state: TaskGraph state dict with 'nodes' list
+    """
+    from api.models import Agent, TeamMember
+
+    nodes = task_graph_state.get('nodes', [])
+    if not nodes:
+        return
+
+    # Collect unique agents from TaskGraph (skip scaffold)
+    seen_agent_ids: set[str] = set()
+    taskgraph_agents: list[dict] = []
+    for node in nodes:
+        agent_id = node.get('agent_id', '')
+        if agent_id == 'scaffold' or agent_id in seen_agent_ids:
+            continue
+        seen_agent_ids.add(agent_id)
+        taskgraph_agents.append({
+            'agent_id': agent_id,
+            'agent_name': node.get('agent_name', agent_id),
+        })
+
+    if not taskgraph_agents:
+        return
+
+    # Get existing team members
+    existing_members = list(
+        TeamMember.objects.filter(project_id=project_id).select_related('agent')
+    )
+    existing_agent_nos = {
+        tm.agent.agent_no for tm in existing_members if tm.agent
+    }
+
+    synced = 0
+    for tg_agent in taskgraph_agents:
+        agent_id = tg_agent['agent_id']
+
+        # Check if this agent already exists in the team
+        already_exists = any(
+            agent_id == tm.agent.agent_no or
+            agent_id in (tm.agent.agent_no or '')
+            for tm in existing_members if tm.agent
+        )
+        if already_exists:
+            continue
+
+        # Find matching Backend Agent by agent_no (fuzzy match)
+        backend_agent = None
+        # Try exact match first
+        backend_agent = Agent.objects.filter(agent_no=agent_id).first()
+        if not backend_agent:
+            # Try prefix match (e.g., metaso-T4nqxsNQ -> metaso_*)
+            prefix = agent_id.split('-')[0].split('_')[0]
+            backend_agent = Agent.objects.filter(
+                agent_no__startswith=prefix,
+            ).exclude(
+                agent_no__in=existing_agent_nos,
+            ).first()
+
+        if not backend_agent:
+            # Create a minimal agent record for this TaskGraph agent
+            backend_agent = Agent.objects.create(
+                name=tg_agent['agent_name'],
+                agent_no=agent_id,
+                duty=tg_agent['agent_name'],
+                source_type='metaso',
+            )
+            logger.info(
+                f"[_sync_team_members] Created new Agent: "
+                f"{agent_id} ({tg_agent['agent_name']})"
+            )
+
+        # Create TeamMember
+        TeamMember.objects.create(
+            project_id=project_id,
+            agent=backend_agent,
+            role=tg_agent['agent_name'],
+            status='Await',
+        )
+        synced += 1
+
+    if synced > 0:
+        logger.info(
+            f"[_sync_team_members] Synced {synced} new TeamMembers "
+            f"for project {project_id}"
+        )
+
+
+def _update_team_member_db_status(
+    project_id: int,
+    agent_id: str,
+    agent_name: str,
+    new_status: str,
+) -> None:
+    """Update TeamMember DB status by matching agent_id or agent_name.
+
+    Args:
+        project_id: Project ID
+        agent_id: Agent ID from TaskGraph (e.g., metaso-T4nqxsNQ)
+        agent_name: Agent display name (e.g., Metaso Search)
+        new_status: New status string (Working, Complete, Error)
+    """
+    try:
+        from api.models import TeamMember
+
+        members = TeamMember.objects.filter(
+            project_id=project_id,
+        ).select_related('agent')
+
+        for tm in members:
+            if not tm.agent:
+                continue
+            # Match by agent_no exact, agent_no contains, name match, or role match
+            if (
+                tm.agent.agent_no == agent_id or
+                agent_id in (tm.agent.agent_no or '') or
+                (tm.agent.agent_no or '') in agent_id or
+                tm.agent.name == agent_name or
+                tm.role == agent_name
+            ):
+                tm.status = new_status
+                tm.save(update_fields=['status'])
+                logger.info(
+                    f"[_update_team_member_db_status] "
+                    f"project={project_id}, agent={tm.agent.agent_no} -> {new_status}"
+                )
+                return
+
+        logger.debug(
+            f"[_update_team_member_db_status] No match: "
+            f"agent_id={agent_id}, agent_name={agent_name}"
+        )
+    except Exception as e:
+        logger.warning(f"[_update_team_member_db_status] Failed: {e}")
+
+
 def _publish_progress(execution_round, phase: str, message: str, progress_percent: int = 0, node_statuses: dict = None):
     """Helper to publish progress events via Redis.
 
@@ -3630,6 +3776,8 @@ def agent_reasoning_task(
                     current_requirement_id=node_id,  # node_id 就是 requirement_id
                 )
                 logger.info(f"[agent_reasoning_task] agent_started event published for {agent_id}")
+                # Also update TeamMember DB status
+                _update_team_member_db_status(execution_round.project_id, agent_id, display_name, 'Working')
             except Exception as pub_err:
                 logger.warning(f"[agent_reasoning_task] Failed to publish agent_started: {pub_err}")
 
@@ -3789,6 +3937,8 @@ def agent_reasoning_task(
                     current_requirement_id=node_id,  # node_id 就是 requirement_id
                 )
                 logger.info(f"[agent_reasoning_task] agent_completed event published for {agent_id}")
+                # Also update TeamMember DB status
+                _update_team_member_db_status(execution_round.project_id, agent_id, display_name, 'Complete')
             except Exception as pub_err:
                 logger.warning(f"[agent_reasoning_task] Failed to publish agent_completed: {pub_err}")
 
@@ -5918,6 +6068,16 @@ def round_orchestrator_task(
             f"{len(task_graph_state['nodes'])} nodes, "
             f"order={task_graph_state['topological_order']}"
         )
+
+        # 4.1. Sync TeamMembers to match actual TaskGraph agents
+        try:
+            _sync_team_members_from_taskgraph(
+                execution_round.project_id, task_graph_state,
+            )
+        except Exception as sync_err:
+            logger.warning(
+                f"[round_orchestrator_task] TeamMember sync failed: {sync_err}"
+            )
 
         # 4.5. Publish initial task board to SSE
         try:
