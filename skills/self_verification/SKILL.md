@@ -32,6 +32,15 @@ tags: [verification, testing, quality, builder, development]
 - **后端 API**：启动服务，发送请求验证响应正确
 - **全栈项目**：构建并启动，验证端到端功能
 
+## 交付时保持服务运行
+
+如果交付物包含可启动的服务（Web 页面、API 等），验证通过后**不要关闭服务进程**。让服务保持在后台运行，以便后续验收环节可以直接访问。
+
+具体做法：
+- 前端页面：使用 `npx serve` 或 `python3 -m http.server 8080` 在后台启动，例如 `nohup npx serve -s ./delivery -l 8080 &`
+- 后端 API：保持服务进程在后台运行
+- 在交付说明中注明服务地址（如 `http://localhost:8080`）
+
 ## 禁止行为
 
 - 禁止写完代码不运行就直接交付
