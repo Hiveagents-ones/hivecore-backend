@@ -1686,8 +1686,8 @@ def _build_acceptance_prompt(
 - `search_keywords`: 具体需要搜索的关键词列表（2-5个）
 - 如果失败原因是代码质量问题，可以省略这两个字段"""
 
-    # 条件性构建浏览器测试段落（仅当 preview_url 存在时）
-    browser_testing_section = ""
+    # 预览地址段落（仅当 preview_url 存在时）
+    preview_section = ""
     if preview_url:
         # 构建可访问页面列表
         page_list = ""
@@ -1701,35 +1701,19 @@ def _build_acceptance_prompt(
         else:
             page_list = f"  - {preview_url}\n"
 
-        browser_testing_section = f"""
-## 实际运行验证（必须执行）
+        preview_section = f"""
+## 预览地址
 
 预览服务已启动，地址为:
 {page_list}
-
-### 验证要求
-
-你需要**以最终用户的方式**实际验证交付物，而不仅仅阅读代码。
-
-**你可以自由安装所需的验证工具**。当前环境已有 Node.js 22 和 Python 3，你可以：
-- 安装 Playwright（`npx playwright install --with-deps chromium`）进行浏览器自动化测试
-- 使用 curl/wget 验证 HTTP 接口
-- 编写并运行测试脚本
-- 使用任何你认为合适的验证方法
-
-### 验证步骤建议
-
-1. **可达性验证**: 先用 curl 确认预览地址可访问（HTTP 200）
-2. **安装浏览器工具**: 运行 `npx playwright install --with-deps chromium`
-3. **编写验证脚本**: 创建一个 Node.js 脚本（使用 playwright），打开页面、截图、验证交互
-4. **逐需求验证**: 对每个需求编写对应的验证逻辑（点击按钮、填写表单、检查内容等）
-5. **截图取证**: 将截图保存到工作目录，作为验收证据
-
-### 评分说明
-
-- `reason` 字段必须说明你**实际执行了什么验证操作**以及结果
-- 仅通过代码阅读的验证应如实标注
 """
+
+    # 工具安装许可（无条件注入）
+    browser_testing_section = f"""
+## 验证工具
+
+**你可以自由安装所需的验证工具**。当前环境已有 Node.js 22 和 Python 3。
+{preview_section}"""
 
     return f"""你是一个严格的项目验收专家，同时具备**开发者视角**和**最终用户视角**。
 请严格遵循 acceptance skill 中定义的验收纪律和验收步骤，对当前工作区的项目交付物进行全面验收。
