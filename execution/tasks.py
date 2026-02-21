@@ -2085,6 +2085,40 @@ def _parse_acceptance_via_llm(result_data, execution_round) -> dict:
         )
         return _parse_acceptance_result(result_data)
 
+    # 1.5 Detect garbage output (e.g. MiniMax XML tool call format)
+    import re as _re
+    _GARBAGE_PATTERNS = [
+        r'</minimax:tool_call>',       # MiniMax XML tool call
+        r'<invoke\s+name=',            # XML tool invocation
+        r'</?tool_call>',              # Generic XML tool call
+        r'<parameter\s+name=.*</parameter>',  # XML parameters
+    ]
+    _garbage_found = any(
+        _re.search(pat, text) for pat in _GARBAGE_PATTERNS
+    )
+    if _garbage_found or len(text) < 200:
+        reason = (
+            "malformed XML tool call output detected"
+            if _garbage_found
+            else f"report too short ({len(text)} chars)"
+        )
+        logger.warning(
+            "[_parse_acceptance_via_llm] Garbage acceptance output: %s. "
+            "Text preview: %s",
+            reason, text[:200],
+        )
+        return {
+            'passed': False,
+            'score': 0.0,
+            '_garbage_retry': True,
+            'summary': f'验收执行异常：{reason}',
+            'checks': [{
+                'name': '验收报告完整性',
+                'passed': False,
+                'output': f'验收 Agent 未能生成有效的验收报告（{reason}）',
+            }],
+        }
+
     # 2. Get LLM config
     from agentscope.scripts._llm_config import get_agent_llm_config
 
@@ -5087,6 +5121,46 @@ def acceptance_completion_task(
             acceptance_result = _parse_acceptance_via_llm(
                 result_data, execution_round,
             )
+
+            # --- Garbage output retry logic ---
+            if acceptance_result.get('_garbage_retry'):
+                _MAX_ACCEPTANCE_RETRIES = 2
+                tgs = execution_round.task_graph_state or {}
+                retry_count = tgs.get('acceptance_retry_count', 0)
+
+                if retry_count < _MAX_ACCEPTANCE_RETRIES:
+                    # Bump retry counter
+                    tgs['acceptance_retry_count'] = retry_count + 1
+                    execution_round.task_graph_state = tgs
+                    # Clear acceptance_map guard so acceptance_task can run again
+                    execution_round.acceptance_map = None
+                    execution_round.save(
+                        update_fields=['task_graph_state', 'acceptance_map', 'updated_at'],
+                    )
+                    # Mark current checkpoint as failed
+                    checkpoint.status = 'failed'
+                    checkpoint.save(update_fields=['status', 'updated_at'])
+
+                    logger.warning(
+                        "[acceptance_completion_task] Garbage output detected, "
+                        "retrying acceptance (attempt %d/%d)",
+                        retry_count + 1, _MAX_ACCEPTANCE_RETRIES,
+                    )
+                    acceptance_task.delay(execution_round_id)
+                    return {
+                        'status': 'retrying_acceptance',
+                        'retry_count': retry_count + 1,
+                        'reason': acceptance_result.get('summary', 'garbage output'),
+                    }
+                else:
+                    logger.error(
+                        "[acceptance_completion_task] Garbage output after %d retries, "
+                        "treating as failed acceptance",
+                        retry_count,
+                    )
+                # If max retries exceeded, fall through to normal failure handling
+                acceptance_result.pop('_garbage_retry', None)
+
             # Normalize semantic keys to req-001 format
             acceptance_result = _normalize_acceptance_keys(
                 acceptance_result, execution_round,
