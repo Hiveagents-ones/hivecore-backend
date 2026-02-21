@@ -5473,6 +5473,26 @@ def finalize_execution_task(
         ).delete()[0]
         logger.info(f"[finalize_execution_task] Cleaned up {deleted_count} checkpoints")
 
+        # Update progress to 100% (or 0% for failed)
+        final_percent = 100 if not failed else 0
+        try:
+            from execution.models import ExecutionProgress
+            ExecutionProgress.objects.filter(
+                execution_round=execution_round
+            ).update(
+                current_phase=final_status,
+                progress_percent=final_percent,
+            )
+        except Exception as prog_err:
+            logger.warning(f"[finalize_execution_task] Failed to update progress: {prog_err}")
+
+        _publish_progress(
+            execution_round,
+            phase=final_status,
+            message='Execution finalized',
+            progress_percent=final_percent,
+        )
+
         # Publish completion event
         _publish_status_change(
             execution_round,
