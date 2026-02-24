@@ -1934,6 +1934,94 @@ def _build_scaffold_node(
     }
 
 
+def _infer_tech_constraints(requirement: str) -> list[str]:
+    """通过 LLM 推断需求隐含的技术栈约束。
+
+    分析用户需求文本，推断出必须遵守的技术栈约束。
+    例如用户说"网页"→ 必须用 HTML/CSS/JS，禁止桌面 GUI。
+
+    Args:
+        requirement: 用户需求原文
+
+    Returns:
+        技术栈约束字符串列表（可能为空）
+    """
+    from asgiref.sync import async_to_sync
+    from agentscope.scripts._llm_utils import call_llm_json
+
+    llm = initialize_llm_for_task()
+
+    prompt = f"""分析以下用户需求，推断技术栈约束和架构建议。
+
+【用户需求】
+{requirement}
+
+【平台上下文】
+本平台的交付物通过浏览器在线预览和访问。因此：
+- 如果需求是软件/应用类，优先推荐 Web 技术（HTML/CSS/JS 或 Web 框架），因为浏览器可直接预览
+- 桌面 GUI（tkinter、PyQt、Electron）和纯命令行程序无法在线预览，除非用户明确要求，否则不推荐
+- 平台支持前后端分离架构，也支持纯前端单页应用，根据需求复杂度判断
+
+【任务】
+输出两类内容：
+
+1. **硬约束**（constraints）：用户需求明确隐含的技术要求，必须遵守
+   - 提到"网页""网站""Web""浏览器" → 必须 Web 技术
+   - 提到"APP""移动应用" → 必须移动端
+   - 提到"CLI""命令行" → 必须终端界面
+   - 提到特定技术（React、Vue、Go 等）→ 必须使用该技术
+
+2. **架构建议**（recommendations）：基于需求复杂度的架构引导（软性建议）
+   - 简单需求（计算器、展示页、小工具）→ 纯前端 HTML/CSS/JS 即可
+   - 中等需求（带数据管理的应用，如待办事项、博客）→ 建议前后端分离
+   - 复杂需求（涉及用户系统、数据持久化、多角色权限）→ 建议前端 + 后端 API + 管理后台
+   - 纯文档/报告类需求 → 不需要技术架构建议
+
+【输出格式】
+```json
+{{
+  "constraints": ["硬约束（强制）"],
+  "recommendations": ["架构建议（引导性）"]
+}}
+```
+
+没有则填空列表。constraints 最多 2 条，recommendations 最多 2 条，精炼概括。"""
+
+    try:
+        result, _ = async_to_sync(call_llm_json)(
+            llm,
+            [
+                {"role": "system", "content": "你是技术架构分析师。根据需求和平台特性，给出精准的技术约束和合理的架构建议。"},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.1,
+            label="infer_tech_constraints",
+        )
+
+        hard = result.get("constraints", [])
+        soft = result.get("recommendations", [])
+        if not isinstance(hard, list):
+            hard = []
+        if not isinstance(soft, list):
+            soft = []
+
+        # 硬约束原样输出，软建议加前缀区分
+        combined = list(hard)
+        for rec in soft:
+            combined.append(f"【建议】{rec}")
+
+        if combined:
+            logger.info(
+                f"[_infer_tech_constraints] Inferred {len(hard)} constraints + "
+                f"{len(soft)} recommendations: {combined}"
+            )
+        return combined
+
+    except Exception as e:
+        logger.warning(f"[_infer_tech_constraints] Failed: {e}")
+        return []
+
+
 def build_task_graph_from_requirement(
     orchestrator: Any,
     task_graph_builder: Any,
@@ -2150,6 +2238,15 @@ def build_task_graph_from_requirement(
                 f"[build_task_graph_from_requirement] Collected "
                 f"{len(constraints)} constraints for agent prompt injection"
             )
+
+    # LLM 推断技术栈约束（如"网页"→ 必须用 Web 技术）
+    tech_constraints = _infer_tech_constraints(requirement)
+    if tech_constraints:
+        constraints.extend(tech_constraints)
+        logger.info(
+            f"[build_task_graph_from_requirement] Added {len(tech_constraints)} "
+            f"inferred tech constraints, total constraints: {len(constraints)}"
+        )
 
     # 多节点时：插入 scaffold 节点，先搭建项目骨架再并行开发
     if len(nodes_data) > 1:

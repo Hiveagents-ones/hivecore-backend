@@ -1175,6 +1175,16 @@ class ToolCallbackView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
+        # 入口守卫：如果 round 已终结（cancelled/failed/completed），
+        # 忽略残留回调，防止僵尸 ECS 容器的迟到回调触发新的 celery 任务链
+        if execution_round.status in ('cancelled', 'failed', 'completed'):
+            logger.info(
+                f"[ToolCallback] Ignoring callback for terminated round "
+                f"{execution_round_id} (status={execution_round.status}), "
+                f"checkpoint={checkpoint_id}"
+            )
+            return Response({'status': 'ignored', 'reason': 'round_terminated'})
+
         # 更新 checkpoint 的工具结果（原子操作，防止并发回调竞争）
         all_done = False
         if tool_call_id:

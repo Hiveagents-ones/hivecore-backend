@@ -1,0 +1,41 @@
+# HiveCore Celery Worker - systemd service
+# Deploy to: /etc/systemd/system/celery.service
+# After update: sudo systemctl daemon-reload && sudo systemctl restart celery
+#
+# IMPORTANT: --max-memory-per-child and --max-tasks-per-child enable
+# GRACEFUL worker recycling (finish current task, then exit+restart).
+# Without these, systemd MemoryMax triggers SIGKILL which loses in-flight
+# tasks and leaves execution state inconsistent.
+
+[Unit]
+Description=HiveCore Celery Worker
+After=network.target redis.service postgresql.service
+Wants=redis.service
+
+[Service]
+Type=simple
+User=ec2-user
+Group=ec2-user
+WorkingDirectory=/opt/hivecore/backend
+Environment=DJANGO_SETTINGS_MODULE=backend.settings
+Environment=DJANGO_ALLOW_ASYNC_UNSAFE=true
+Environment=C_FORCE_ROOT=0
+
+ExecStart=/opt/hivecore/venv-uv/bin/celery -A backend worker \
+    --loglevel=INFO \
+    --concurrency=2 \
+    --max-tasks-per-child=10 \
+    --max-memory-per-child=500000
+
+# Memory limit as safety net (should rarely be hit with per-child limits)
+MemoryMax=4G
+
+Restart=always
+RestartSec=5
+
+# Graceful shutdown: allow workers to finish current task
+TimeoutStopSec=300
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

@@ -365,6 +365,15 @@ CELERY_TIMEZONE = TIME_ZONE
 CELERY_TASK_TRACK_STARTED = True
 CELERY_TASK_TIME_LIMIT = 3600  # 1 hour max per task
 CELERY_TASK_DEFAULT_QUEUE = 'default'  # Use 'default' instead of 'celery'
+# Worker-level memory protection (matches deploy/Dockerfile.worker)
+# --max-memory-per-child: graceful recycle when a worker process exceeds 500MB
+# --max-tasks-per-child: recycle after 10 tasks to prevent memory leak buildup
+# These are CLI-only flags; documented here for deploy scripts.
+# Production systemd ExecStart MUST include:
+#   --concurrency=2 --max-memory-per-child=500000 --max-tasks-per-child=10
+CELERY_WORKER_MAX_MEMORY_PER_CHILD = 500000  # KB
+CELERY_WORKER_MAX_TASKS_PER_CHILD = 10
+CELERY_WORKER_CONCURRENCY = 2
 
 # Redis SSL configuration for AWS ElastiCache
 if REDIS_URL and REDIS_URL.startswith('rediss://'):

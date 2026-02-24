@@ -10,17 +10,17 @@ logger = logging.getLogger(__name__)
 
 
 def _is_cancelled(execution_round_id: str, task_name: str) -> bool:
-    """Check if an ExecutionRound has been cancelled.
+    """Check if an ExecutionRound should no longer be processed.
 
     Used at the entry of each Celery task to short-circuit execution
-    when the user has cancelled the round.
+    when the round has been cancelled, failed, or already completed.
 
     Args:
         execution_round_id: UUID of the ExecutionRound
         task_name: Name of the calling task (for logging)
 
     Returns:
-        True if execution is cancelled and the task should abort
+        True if execution should abort
     """
     from execution.models import ExecutionRound
 
@@ -28,8 +28,8 @@ def _is_cancelled(execution_round_id: str, task_name: str) -> bool:
         status = ExecutionRound.objects.filter(
             id=execution_round_id,
         ).values_list('status', flat=True).first()
-        if status == 'cancelled':
-            logger.info(f"[{task_name}] Execution {execution_round_id} is cancelled, aborting")
+        if status in ('cancelled', 'failed', 'completed'):
+            logger.info(f"[{task_name}] Execution {execution_round_id} status={status}, aborting")
             return True
     except Exception:
         pass
@@ -4025,7 +4025,7 @@ def agent_reasoning_task(
         return {'status': 'error', 'error': error_msg}
 
 
-@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55)
+@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55, acks_late=True, reject_on_worker_lost=True)
 def agent_completion_handler(
     self,
     execution_round_id: str,
@@ -4106,8 +4106,11 @@ def agent_completion_handler(
                     code_complete.append(node_id)
                 task_graph_state['code_complete_nodes'] = code_complete
 
+                # 幂等保护：只有 node 不在 merge_queue 时才设 pending
+                # 防止 acks_late 重入时覆盖已推进的状态（merging/merged）
                 merge_queue = task_graph_state.get('merge_queue', {})
-                merge_queue[node_id] = 'pending'
+                if node_id not in merge_queue:
+                    merge_queue[node_id] = 'pending'
                 task_graph_state['merge_queue'] = merge_queue
 
                 # 从 running 移除
@@ -4192,6 +4195,17 @@ def agent_completion_handler(
 
     if parallel_enabled:
         # 并行模式：触发 merge_agent_task（不触发下游，下游由 _on_merge_success 触发）
+        # 幂等保护：只在 merge_queue 为 'pending' 时触发，防止重入时重复发起 merge
+        merge_status = task_graph_state.get('merge_queue', {}).get(node_id)
+        if merge_status != 'pending':
+            logger.info(
+                f"{tag} Node {node_id} merge_queue={merge_status}, "
+                f"merge already in progress, skipping"
+            )
+            return {
+                'status': 'skipped_merge_already_started',
+                'merge_status': merge_status,
+            }
         worktree_id = f"{agent_id}_{node_id}"
         logger.info(f"{tag} Parallel mode: triggering merge_agent_task for {worktree_id}")
         merge_agent_task.delay(execution_round_id, agent_id, node_id, worktree_id)
@@ -4525,7 +4539,7 @@ def _send_conflict_to_agent(execution_round_id, agent_id, node_id, worktree_id,
         logger.error(f"{tag} Traceback: {traceback.format_exc()}")
 
 
-@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55)
+@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55, acks_late=True, reject_on_worker_lost=True)
 def merge_agent_task(
     self,
     execution_round_id: str,
@@ -4569,6 +4583,17 @@ def merge_agent_task(
     except ExecutionRound.DoesNotExist:
         logger.error(f"{tag} ExecutionRound {execution_round_id} not found")
         return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    # 幂等保护：如果 merge 已在进行或已完成，跳过
+    # 防止 acks_late 重入时重复发起 merge
+    tgs_check = execution_round.task_graph_state or {}
+    current_merge_status = tgs_check.get('merge_queue', {}).get(node_id)
+    if current_merge_status in ('merging', 'merged'):
+        logger.info(
+            f"{tag} Node {node_id} already {current_merge_status}, "
+            f"skipping duplicate merge"
+        )
+        return {'status': 'skipped', 'reason': f'already_{current_merge_status}'}
 
     ecs_context = execution_round.ecs_context or {}
     if not ecs_context.get('task_arn'):
@@ -4664,7 +4689,7 @@ def merge_agent_task(
         return {'status': 'error_with_fallback', 'error': str(e)}
 
 
-@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55)
+@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55, acks_late=True, reject_on_worker_lost=True)
 def merge_completion_task(
     self,
     execution_round_id: str,
@@ -5048,7 +5073,7 @@ def _ensure_preview_for_acceptance(execution_round) -> dict:
         }
 
 
-@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55)
+@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55, acks_late=True, reject_on_worker_lost=True)
 def acceptance_task(
     self,
     execution_round_id: str,
@@ -5208,7 +5233,7 @@ def acceptance_task(
         return {'status': 'error', 'error': error_msg}
 
 
-@shared_task(bind=True, max_retries=0, time_limit=120, soft_time_limit=110)
+@shared_task(bind=True, max_retries=0, time_limit=120, soft_time_limit=110, acks_late=True, reject_on_worker_lost=True)
 def acceptance_completion_task(
     self,
     execution_round_id: str,
@@ -5555,7 +5580,7 @@ def acceptance_completion_task(
         return {'status': 'error', 'error': error_msg}
 
 
-@shared_task(bind=True, max_retries=0, time_limit=300, soft_time_limit=290)
+@shared_task(bind=True, max_retries=0, time_limit=300, soft_time_limit=290, acks_late=True, reject_on_worker_lost=True)
 def finalize_execution_task(
     self,
     execution_round_id: str,
