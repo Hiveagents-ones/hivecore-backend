@@ -16,7 +16,7 @@ Wants=redis.service
 Type=simple
 User=ec2-user
 Group=ec2-user
-WorkingDirectory=/opt/hivecore/backend
+WorkingDirectory=/opt/hivecore
 Environment=DJANGO_SETTINGS_MODULE=backend.settings
 Environment=DJANGO_ALLOW_ASYNC_UNSAFE=true
 Environment=C_FORCE_ROOT=0
