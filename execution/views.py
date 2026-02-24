@@ -1588,3 +1588,224 @@ class InitCallbackView(APIView):
 
         logger.info(f"[InitCallback] Next phase triggered for {execution_round_id}")
         return Response({'status': 'ok'})
+
+
+class InfoGatherCallbackView(APIView):
+    """Receive info-gather completion callback from ECS Claude Code.
+
+    POST /api/v1/execution/info-gather-callback/
+
+    Internal VPC API called by the ECS container Task Agent after
+    Claude Code finishes information gathering (WebSearch + WebFetch +
+    Write to /workspace/assets/research_data.md).  Saves status and
+    triggers ``round_orchestrator_task``.
+    """
+
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        """Handle info-gather completion callback."""
+        from .models import ExecutionRound, ExecutionProgress
+        from .tasks import round_orchestrator_task, _publish_progress
+
+        data = request.data
+        task_id = data.get('task_id')
+        execution_round_id = data.get('execution_round_id')
+        success = data.get('success', False)
+        error = data.get('error')
+        duration_ms = data.get('duration_ms', 0)
+        usage = data.get('usage') or {}
+
+        logger.info(
+            f"[InfoGatherCallback] Received: task_id={task_id}, "
+            f"execution_round_id={execution_round_id}, "
+            f"success={success}, duration={duration_ms:.0f}ms"
+        )
+
+        if not execution_round_id:
+            return Response(
+                {'error': 'Missing execution_round_id'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            execution_round = ExecutionRound.objects.select_related(
+                'project', 'tenant',
+            ).get(id=execution_round_id)
+        except ExecutionRound.DoesNotExist:
+            logger.error(
+                f"[InfoGatherCallback] ExecutionRound not found: "
+                f"{execution_round_id}"
+            )
+            return Response(
+                {'error': 'ExecutionRound not found'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Prevent duplicate callbacks
+        ecs_context = execution_round.ecs_context or {}
+        expected_task_id = ecs_context.get('info_gather_task_id')
+        if expected_task_id and task_id != expected_task_id:
+            logger.warning(
+                f"[InfoGatherCallback] Task ID mismatch: "
+                f"expected={expected_task_id}, got={task_id}. Ignoring."
+            )
+            return Response({'status': 'ignored', 'reason': 'task_id_mismatch'})
+
+        if execution_round.status == 'cancelled':
+            logger.info(
+                f"[InfoGatherCallback] Execution {execution_round_id} "
+                f"is cancelled, ignoring"
+            )
+            return Response({'status': 'ignored', 'reason': 'cancelled'})
+
+        # Save gathered_information status to DB
+        if success:
+            gathered_information = {
+                'status': 'completed',
+                'provider': 'claude_code',
+                'summary': (
+                    'Information gathered and written to '
+                    '/workspace/assets/research_data.md'
+                ),
+                'file_path': '/workspace/assets/research_data.md',
+                'duration_ms': duration_ms,
+            }
+        else:
+            gathered_information = {
+                'status': 'error',
+                'provider': 'claude_code',
+                'error': error or 'Unknown error',
+                'duration_ms': duration_ms,
+            }
+            logger.warning(
+                f"[InfoGatherCallback] Info gathering failed: {error}"
+            )
+
+        execution_round.gathered_information = gathered_information
+        ecs_context['info_gather_completed'] = True
+        ecs_context['info_gather_success'] = success
+        execution_round.ecs_context = ecs_context
+        execution_round.save(
+            update_fields=['gathered_information', 'ecs_context', 'updated_at']
+        )
+
+        # Record usage
+        if usage and (usage.get('input_tokens') or usage.get('output_tokens')):
+            self._save_info_gather_usage(
+                execution_round, usage, duration_ms,
+            )
+
+        # Publish SSE progress
+        try:
+            _publish_progress(
+                execution_round, 'executing',
+                'Information gathered, starting execution', 10,
+            )
+        except Exception as e:
+            logger.warning(
+                f"[InfoGatherCallback] Failed to publish progress: {e}"
+            )
+
+        # Update progress tracker
+        try:
+            progress = execution_round.progress
+            progress.update_phase(
+                'executing', '', 'Information gathered, starting execution',
+            )
+        except ExecutionProgress.DoesNotExist:
+            pass
+
+        # Trigger execution regardless of info-gather success/failure
+        round_orchestrator_task.delay(
+            str(execution_round.id), round_number=1,
+        )
+
+        logger.info(
+            f"[InfoGatherCallback] round_orchestrator_task triggered "
+            f"for {execution_round_id}"
+        )
+        return Response({'status': 'ok'})
+
+    def _save_info_gather_usage(
+        self,
+        execution_round,
+        usage: dict,
+        duration_ms: float,
+    ):
+        """Save Claude Code info-gather token usage to UsageRecord.
+
+        Args:
+            execution_round: ExecutionRound instance.
+            usage: Usage dict with input_tokens, output_tokens, etc.
+            duration_ms: Execution duration in milliseconds.
+        """
+        from django.utils import timezone
+        from observability.models import UsageRecord
+
+        input_tokens = usage.get('input_tokens', 0)
+        output_tokens = usage.get('output_tokens', 0)
+        total_tokens = (
+            usage.get('total_tokens', 0)
+            or (input_tokens + output_tokens)
+        )
+        model_name = usage.get('model', '') or 'unknown'
+
+        total_cost_usd = usage.get('total_cost_usd')
+        if total_cost_usd is None or total_cost_usd == 0:
+            from src.agentscope.observability._pricing import calculate_cost
+            total_cost_usd = calculate_cost(
+                input_tokens, output_tokens, model_name,
+            )
+
+        if total_cost_usd == 0 and total_tokens == 0:
+            return
+
+        try:
+            usage_record = UsageRecord.objects.create(
+                tenant=execution_round.tenant,
+                project=execution_round.project,
+                timestamp=timezone.now(),
+                agentscope_project_id=str(execution_round.project_id),
+                agentscope_agent_id='claude_code_info_gather',
+                agent_name='ClaudeCode (info_gather)',
+                model_name=model_name,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=total_tokens,
+                cost_usd=total_cost_usd,
+                duration_ms=duration_ms or 0,
+                span_id=f'info_gather_{execution_round.id}',
+            )
+
+            logger.info(
+                f"[InfoGatherCallback] Saved UsageRecord: "
+                f"model={model_name}, in={input_tokens}, "
+                f"out={output_tokens}, cost=${total_cost_usd:.6f}"
+            )
+
+            if total_cost_usd > 0 and execution_round.tenant:
+                try:
+                    from decimal import Decimal
+                    from tenants.wallet import deduct_for_usage
+                    deduct_for_usage(
+                        tenant=execution_round.tenant,
+                        cost_usd=Decimal(str(total_cost_usd)),
+                        usage_record=usage_record,
+                        execution_round=execution_round,
+                        description=(
+                            f"ClaudeCode (info_gather): "
+                            f"{total_tokens} tokens, model={model_name}"
+                        ),
+                    )
+                except Exception as wallet_err:
+                    logger.warning(
+                        f"[InfoGatherCallback] Wallet deduction failed: "
+                        f"{wallet_err}"
+                    )
+
+        except Exception as e:
+            logger.warning(
+                f"[InfoGatherCallback] Failed to save UsageRecord: {e}"
+            )

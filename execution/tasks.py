@@ -790,6 +790,111 @@ def _collect_agent_skill_ids(project) -> list[str]:
     return sorted(all_ids)
 
 
+def _deferred_search_mcp_and_skills(project) -> None:
+    """Run MCP/Skills searches that were deferred from team-formation phase.
+
+    Iterates all TeamMembers, reads ``mcp_search_queries`` and
+    ``skills_search_queries`` from each Agent's ``profile_json``, runs the
+    searches **in parallel** across all agents, and writes the results
+    (``mcp_configs`` / ``skill_ids``) back into ``profile_json``.
+
+    Idempotent: agents that already have non-empty ``mcp_configs`` or
+    ``skill_ids`` are skipped.
+
+    Args:
+        project: Project instance whose agents need deferred search.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    from execution.suggest_agents import (
+        _search_mcp_by_queries,
+        _search_skills_by_queries,
+    )
+
+    team_members = TeamMember.objects.filter(
+        project=project,
+    ).select_related("agent")
+
+    # Collect agents that need searching
+    agents_to_search: list[tuple] = []  # (agent, mcp_queries, skills_queries)
+    for tm in team_members:
+        if not tm.agent:
+            continue
+        profile = tm.agent.profile_json or {}
+        mcp_queries = profile.get("mcp_search_queries", [])
+        skills_queries = profile.get("skills_search_queries", [])
+        has_mcp = bool(profile.get("mcp_configs"))
+        has_skills = bool(profile.get("skill_ids"))
+
+        if (mcp_queries and not has_mcp) or (skills_queries and not has_skills):
+            agents_to_search.append((tm.agent, mcp_queries, skills_queries, has_mcp, has_skills))
+
+    if not agents_to_search:
+        logger.info("[_deferred_search] No agents need deferred search")
+        return
+
+    logger.info(
+        "[_deferred_search] Running deferred search for %d agents",
+        len(agents_to_search),
+    )
+
+    def _search_for_agent(agent, mcp_queries, skills_queries, has_mcp, has_skills):
+        """Search MCP and skills for a single agent."""
+        mcp_configs = []
+        skill_ids = []
+
+        if mcp_queries and not has_mcp:
+            try:
+                mcp_configs = _search_mcp_by_queries(mcp_queries, max_results=3)
+            except Exception as e:
+                logger.warning(
+                    "[_deferred_search] MCP search failed for agent %s: %s",
+                    agent.id, e,
+                )
+
+        if skills_queries and not has_skills:
+            try:
+                skill_ids = _search_skills_by_queries(skills_queries, max_results=5)
+            except Exception as e:
+                logger.warning(
+                    "[_deferred_search] Skills search failed for agent %s: %s",
+                    agent.id, e,
+                )
+
+        return agent, mcp_configs, skill_ids
+
+    # Run all agent searches in parallel
+    with ThreadPoolExecutor(max_workers=min(len(agents_to_search), 5)) as pool:
+        futures = [
+            pool.submit(_search_for_agent, agent, mq, sq, hm, hs)
+            for agent, mq, sq, hm, hs in agents_to_search
+        ]
+        for future in as_completed(futures):
+            try:
+                agent, mcp_configs, skill_ids = future.result()
+                profile = agent.profile_json or {}
+                updated = False
+
+                if mcp_configs:
+                    profile["mcp_configs"] = mcp_configs
+                    updated = True
+                if skill_ids:
+                    profile["skill_ids"] = skill_ids
+                    updated = True
+
+                if updated:
+                    agent.profile_json = profile
+                    agent.save(update_fields=["profile_json", "updated_at"])
+                    logger.info(
+                        "[_deferred_search] Agent %s updated: mcp=%d, skills=%d",
+                        agent.id, len(mcp_configs), len(skill_ids),
+                    )
+            except Exception as e:
+                logger.warning("[_deferred_search] Agent search failed: %s", e)
+
+    logger.info("[_deferred_search] Deferred search complete for project %s", project.id)
+
+
 def _install_external_skills_to_ecs(workspace, skill_ids: list[str]) -> bool:
     """Install external Agent Skills into an ECS container via ``npx skills add``.
 
@@ -1194,6 +1299,14 @@ def _trigger_next_phase(execution_round):
     Shared by ``execute_project_task_v2`` (when no init commands)
     and ``InitCallbackView`` (after init completes).
 
+    When information gathering is enabled **and** an ECS container is
+    available, a ``claudecode`` task is pushed to the container's Redis
+    queue.  Claude Code uses its built-in ``WebSearch`` / ``WebFetch`` /
+    ``Write`` tools to collect information and writes the result to
+    ``/workspace/assets/research_data.md``.  The container Task Agent
+    then calls back to ``InfoGatherCallbackView`` which triggers
+    ``round_orchestrator_task``.
+
     Args:
         execution_round: ExecutionRound instance.
     """
@@ -1202,27 +1315,187 @@ def _trigger_next_phase(execution_round):
     execution_round_id = str(execution_round.id)
 
     if enable_info_gathering:
-        logger.info(
-            f"[_trigger_next_phase] Information gathering enabled, "
-            f"triggering info_gather_queries_task for {execution_round_id}"
-        )
-        _publish_progress(
-            execution_round,
-            'information_gathering',
-            'Collecting relevant information via search',
-            8,
-        )
-        info_gather_queries_task.apply_async(
-            args=[execution_round_id],
-            time_limit=300,
-            soft_time_limit=280,
-        )
+        ecs_context = execution_round.ecs_context or {}
+        if ecs_context.get('task_arn'):
+            logger.info(
+                f"[_trigger_next_phase] Pushing info_gather claudecode task "
+                f"to ECS for {execution_round_id}"
+            )
+            _publish_progress(
+                execution_round,
+                'information_gathering',
+                'Collecting relevant information via AI search',
+                8,
+            )
+            try:
+                task_id = _push_info_gather_claudecode(execution_round)
+                logger.info(
+                    f"[_trigger_next_phase] Info gather task {task_id} "
+                    f"pushed to ECS for {execution_round_id}"
+                )
+            except Exception as e:
+                logger.error(
+                    f"[_trigger_next_phase] Failed to push info_gather "
+                    f"to ECS: {e}, falling back to round_orchestrator"
+                )
+                round_orchestrator_task.delay(
+                    execution_round_id, round_number=1,
+                )
+        else:
+            logger.warning(
+                f"[_trigger_next_phase] No ECS container available, "
+                f"skipping info gathering for {execution_round_id}"
+            )
+            round_orchestrator_task.delay(
+                execution_round_id, round_number=1,
+            )
     else:
         logger.info(
             f"[_trigger_next_phase] Information gathering disabled, "
             f"triggering round_orchestrator_task for {execution_round_id}"
         )
         round_orchestrator_task.delay(execution_round_id, round_number=1)
+
+
+def _build_info_gather_prompt(execution_round) -> str:
+    """Build the prompt for the Claude Code info-gather task.
+
+    Constructs a prompt that instructs Claude Code to use its built-in
+    ``WebSearch`` and ``WebFetch`` tools to collect project-relevant
+    information, then ``Write`` the results to a markdown file.
+
+    Args:
+        execution_round: ExecutionRound instance (project should be
+            prefetched).
+
+    Returns:
+        `str`:
+            The full prompt string for Claude Code.
+    """
+    structured_reqs = _get_structured_requirements(execution_round)
+
+    if structured_reqs:
+        requirements_text = "\n".join(
+            f"- [{req['id']}] {req['content']}" for req in structured_reqs
+        )
+    else:
+        req_text = execution_round.requirement_text or '(无具体需求)'
+        requirements_text = f"- {req_text}"
+
+    return f"""你是一个信息收集专家。请根据以下项目需求，通过网络搜索收集相关的真实数据和参考资料。
+
+## 项目需求
+
+{requirements_text}
+
+## 任务
+
+1. 分析每条需求，判断开发时需要哪些真实数据或参考资料（设计规范、API 文档、技术方案、示例代码等）
+2. 使用 WebSearch 搜索相关信息（每条需求 2-3 个搜索查询）
+3. 对搜索结果中最相关的 URL，使用 WebFetch 获取详细内容
+4. 将所有收集到的信息整理成结构化的 Markdown 文档
+5. 将文档写入 /workspace/assets/research_data.md
+
+## 输出格式
+
+文件 `/workspace/assets/research_data.md` 格式如下：
+
+```markdown
+# 调研数据
+
+## 摘要
+[综合摘要，去重整理后的关键信息]
+
+## 详细数据
+
+### 需求: [需求描述]
+[与该需求相关的搜索结果和参考内容]
+
+...
+```
+
+## 注意事项
+
+- 所有数据必须来自搜索结果原文，禁止使用自身知识编造
+- 搜索不到相关信息时标注"未找到相关数据"
+- 优先收集最新的数据
+- 文件必须写到 /workspace/assets/research_data.md
+- 不要创建其他文件，不要修改 /workspace 下的其他内容
+"""
+
+
+def _push_info_gather_claudecode(execution_round) -> str:
+    """Push an info-gather claudecode task to the ECS container via Redis.
+
+    Constructs a ``claudecode`` task request with a research prompt and
+    pushes it to the container's Redis queue.  The container Task Agent
+    executes ``claude`` CLI which uses ``WebSearch`` / ``WebFetch`` /
+    ``Write`` to collect information and write
+    ``/workspace/assets/research_data.md``.
+
+    Args:
+        execution_round: ExecutionRound instance with ``ecs_context``
+            containing ``task_arn``.
+
+    Returns:
+        `str`:
+            The generated task_id for callback matching.
+    """
+    import json
+    import uuid
+
+    import redis
+    from django.conf import settings
+
+    task_id = str(uuid.uuid4())
+    project_id = str(execution_round.project_id)
+
+    prompt = _build_info_gather_prompt(execution_round)
+
+    backend_url = getattr(
+        settings, 'BACKEND_URL', 'https://mainapi.yisuitec.com',
+    )
+    callback_url = f"{backend_url}/api/v1/execution/info-gather-callback/"
+
+    task_request = {
+        'task_id': task_id,
+        'checkpoint_id': '',
+        'execution_round_id': str(execution_round.id),
+        'tool_call': {
+            'id': f'info_gather_{task_id[:8]}',
+            'name': 'claude_code_edit',
+            'input': {'prompt': prompt},
+        },
+        'callback_url': callback_url,
+        'timeout': 600,
+        'agent_id': 'info_gather',
+    }
+
+    ecs_context = execution_round.ecs_context or {}
+    task_arn = ecs_context.get('task_arn', '')
+    task_arn_suffix = task_arn.split('/')[-1] if task_arn else ''
+    queue_name = (
+        f"claudecode:tasks:{project_id}:{task_arn_suffix}"
+        if task_arn_suffix
+        else f"claudecode:tasks:{project_id}"
+    )
+
+    redis_url = getattr(
+        settings, 'CELERY_BROKER_URL', 'redis://localhost:6379/0',
+    )
+    redis_client = redis.from_url(redis_url)
+    redis_client.lpush(queue_name, json.dumps(task_request))
+
+    # Record task_id for duplicate callback prevention
+    ecs_context['info_gather_task_id'] = task_id
+    execution_round.ecs_context = ecs_context
+    execution_round.save(update_fields=['ecs_context', 'updated_at'])
+
+    logger.info(
+        f"[_push_info_gather_claudecode] Task {task_id} pushed to "
+        f"{queue_name} for project {project_id}"
+    )
+    return task_id
 
 
 def _collect_project_mcp_configs(project) -> dict:
@@ -6809,14 +7082,18 @@ def _load_execution_round(execution_round_id: str, tag: str):
 def info_gather_queries_task(self, execution_round_id: str):
     """Step 1: Generate search queries via LLM.
 
-    Reads the requirement text, calls the search provider's
-    ``generate_queries`` to produce search terms, then triggers Step 2.
+    .. deprecated::
+        Replaced by ``_push_info_gather_claudecode`` which runs information
+        gathering inside the ECS container using Claude Code's built-in
+        WebSearch/WebFetch tools.  Kept as a stub to avoid Celery
+        "unregistered task" errors for in-flight references.
 
     Args:
         execution_round_id (`str`):
             ExecutionRound UUID
     """
     tag = "info_gather_queries"
+    logger.warning(f"[{tag}] DEPRECATED: called for {execution_round_id}")
     logger.info(f"[{tag}] Starting for {execution_round_id}")
 
     if _is_cancelled(execution_round_id, tag):
@@ -6885,15 +7162,15 @@ def info_gather_queries_task(self, execution_round_id: str):
 def info_gather_search_task(self, execution_round_id: str):
     """Step 2: Execute searches and read top URLs.
 
-    Reads ``search_queries`` from Step 1 output, performs searches via the
-    configured provider, reads top-3 URLs for detailed content, then
-    triggers Step 3.
+    .. deprecated::
+        Replaced by ``_push_info_gather_claudecode``.
 
     Args:
         execution_round_id (`str`):
             ExecutionRound UUID
     """
     tag = "info_gather_search"
+    logger.warning(f"[{tag}] DEPRECATED: called for {execution_round_id}")
     logger.info(f"[{tag}] Starting for {execution_round_id}")
 
     if _is_cancelled(execution_round_id, tag):
@@ -6980,15 +7257,15 @@ def info_gather_search_task(self, execution_round_id: str):
 def info_gather_filter_task(self, execution_round_id: str):
     """Step 3: LLM-based relevance filtering.
 
-    Splits collected items into detailed_content (always kept) and
-    filterable items. If there are more than 5 filterable items, uses LLM
-    to judge relevance. Then triggers Step 4.
+    .. deprecated::
+        Replaced by ``_push_info_gather_claudecode``.
 
     Args:
         execution_round_id (`str`):
             ExecutionRound UUID
     """
     tag = "info_gather_filter"
+    logger.warning(f"[{tag}] DEPRECATED: called for {execution_round_id}")
     logger.info(f"[{tag}] Starting for {execution_round_id}")
 
     if _is_cancelled(execution_round_id, tag):
@@ -7107,15 +7384,15 @@ def info_gather_filter_task(self, execution_round_id: str):
 def info_gather_finalize_task(self, execution_round_id: str):
     """Step 4: LLM consolidation, save to ECS, trigger execution.
 
-    Builds a raw summary from collected items, uses LLM to merge/deduplicate,
-    saves the final gathered_information, writes research data to ECS, and
-    triggers ``round_orchestrator_task``.
+    .. deprecated::
+        Replaced by ``_push_info_gather_claudecode``.
 
     Args:
         execution_round_id (`str`):
             ExecutionRound UUID
     """
     tag = "info_gather_finalize"
+    logger.warning(f"[{tag}] DEPRECATED: called for {execution_round_id}")
     logger.info(f"[{tag}] Starting for {execution_round_id}")
 
     if _is_cancelled(execution_round_id, tag):
@@ -7355,6 +7632,13 @@ def execute_project_task_v2(self, execution_round_id: str):
         _publish_progress(execution_round, 'initializing', 'Collecting project data', 7)
 
         project = execution_round.project
+
+        # Deferred MCP/Skills search (parallel, all agents at once)
+        _publish_progress(
+            execution_round, 'initializing',
+            'Searching MCP servers and Agent Skills', 7,
+        )
+        _deferred_search_mcp_and_skills(project)
 
         mcp_config = _collect_project_mcp_configs(project)
         _inject_multimodal_mcp(mcp_config, execution_round)

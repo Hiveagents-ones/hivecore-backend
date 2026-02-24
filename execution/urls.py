@@ -11,6 +11,7 @@ from .views import (
     ActiveExecutionsView,
     ToolCallbackView,
     InitCallbackView,
+    InfoGatherCallbackView,
 )
 from .sse import ExecutionSSEView, ActiveExecutionsSSEView
 from .preview_views import (
@@ -37,6 +38,8 @@ urlpatterns = [
     path('tool-callback/', ToolCallbackView.as_view(), name='tool-callback'),
     # Internal callback for container init completion
     path('init-callback/', InitCallbackView.as_view(), name='init-callback'),
+    # Internal callback for ECS Claude Code info-gather completion
+    path('info-gather-callback/', InfoGatherCallbackView.as_view(), name='info-gather-callback'),
     # Preview endpoints
     path('rounds/<uuid:pk>/preview/', PreviewStatusView.as_view(), name='preview-status'),
     path('rounds/<uuid:pk>/preview/stop/', PreviewStopView.as_view(), name='preview-stop'),
