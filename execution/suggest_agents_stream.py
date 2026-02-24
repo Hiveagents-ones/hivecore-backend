@@ -19,6 +19,8 @@ SSE Event Types:
 
 import json
 import logging
+import threading
+import time
 import uuid
 from typing import Any, Generator
 
@@ -34,10 +36,51 @@ from .suggest_agents import (
 
 logger = logging.getLogger(__name__)
 
+# Heartbeat interval in seconds — must be well under ALB idle timeout (60s)
+_HEARTBEAT_INTERVAL = 15
+
 
 def _format_sse_event(event_type: str, data: dict[str, Any]) -> str:
     """Format a single SSE event string."""
     return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _heartbeat_event() -> str:
+    """Generate an SSE heartbeat event to keep the connection alive."""
+    return _format_sse_event("heartbeat", {"time": time.time()})
+
+
+def _run_with_heartbeat(func, *args):
+    """Run a blocking function in a background thread.
+
+    Yields heartbeat SSE events every ``_HEARTBEAT_INTERVAL`` seconds while
+    waiting for the function to complete, preventing ALB idle-timeout
+    disconnections.
+
+    After the function completes, yields a final sentinel tuple
+    ``("__result__", return_value)`` so the caller can retrieve the result.
+    """
+    result_box: dict[str, Any] = {}
+    error_box: dict[str, BaseException] = {}
+    done = threading.Event()
+
+    def _worker():
+        try:
+            result_box["v"] = func(*args)
+        except Exception as exc:
+            error_box["e"] = exc
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+
+    while not done.wait(timeout=_HEARTBEAT_INTERVAL):
+        yield _heartbeat_event()
+
+    if "e" in error_box:
+        raise error_box["e"]
+    yield ("__result__", result_box.get("v"))
 
 
 def suggest_agents_stream(
@@ -122,9 +165,16 @@ def suggest_agents_stream(
         # Process streaming tool_use events
         tool_use_started = False
         tool_use_json = ""
+        last_yield_time = time.time()
 
         try:
             for event in stream:
+                # Heartbeat: keep connection alive during non-tool text blocks
+                now = time.time()
+                if now - last_yield_time > _HEARTBEAT_INTERVAL:
+                    yield _heartbeat_event()
+                    last_yield_time = now
+
                 event_type = getattr(event, 'type', None)
 
                 if event_type == 'content_block_start':
@@ -137,6 +187,7 @@ def suggest_agents_stream(
                             yield _format_sse_event("planning_progress", {
                                 "message": "Generating team structure...",
                             })
+                            last_yield_time = time.time()
 
                 elif event_type == 'content_block_delta':
                     delta = getattr(event, 'delta', None)
@@ -150,6 +201,7 @@ def suggest_agents_stream(
                                 yield _format_sse_event("planning_progress", {
                                     "bytesReceived": len(tool_use_json),
                                 })
+                                last_yield_time = time.time()
 
                 elif event_type == 'content_block_stop':
                     if tool_use_started:
@@ -198,9 +250,16 @@ def suggest_agents_stream(
 
         # Process streaming function call events
         function_call_json = ""
+        last_yield_time = time.time()
 
         try:
             for event in stream:
+                # Heartbeat: keep connection alive during non-tool chunks
+                now = time.time()
+                if now - last_yield_time > _HEARTBEAT_INTERVAL:
+                    yield _heartbeat_event()
+                    last_yield_time = now
+
                 if hasattr(event, 'choices') and event.choices:
                     delta = event.choices[0].delta
                     if hasattr(delta, 'tool_calls') and delta.tool_calls:
@@ -213,6 +272,7 @@ def suggest_agents_stream(
                                     yield _format_sse_event("planning_progress", {
                                         "bytesReceived": len(function_call_json),
                                     })
+                                    last_yield_time = time.time()
 
             # Parse the complete function call JSON
             if function_call_json:
@@ -283,7 +343,13 @@ def suggest_agents_stream(
             "phase": "mcp_search",
             "message": f"Searching MCP servers for {role_name}...",
         })
-        mcp_configs = _search_mcp_by_queries(mcp_search_queries, max_results=3)
+        # Run in background thread with heartbeat to prevent ALB timeout
+        mcp_configs = []
+        for item in _run_with_heartbeat(_search_mcp_by_queries, mcp_search_queries, 3):
+            if isinstance(item, tuple) and item[0] == "__result__":
+                mcp_configs = item[1] or []
+            else:
+                yield item  # heartbeat
 
         # Search for relevant external Agent Skills
         skills_search_queries = role_spec.get("skills_search_queries", [])
@@ -294,7 +360,13 @@ def suggest_agents_stream(
             "phase": "skills_search",
             "message": f"Searching Agent Skills for {role_name}...",
         })
-        skill_ids = _search_skills_by_queries(skills_search_queries, max_results=5)
+        # Run in background thread with heartbeat to prevent ALB timeout
+        skill_ids = []
+        for item in _run_with_heartbeat(_search_skills_by_queries, skills_search_queries, 5):
+            if isinstance(item, tuple) and item[0] == "__result__":
+                skill_ids = item[1] or []
+            else:
+                yield item  # heartbeat
 
         metaso_agent = {
             "agent_id": metaso_agent_id,
