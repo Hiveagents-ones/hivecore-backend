@@ -3436,7 +3436,8 @@ def execute_tool_task(
     }
 
 
-@shared_task(bind=True, max_retries=20, time_limit=600, soft_time_limit=540)
+@shared_task(bind=True, max_retries=20, time_limit=600, soft_time_limit=540,
+             acks_late=True, reject_on_worker_lost=True)
 def agent_reasoning_task(
     self,
     execution_round_id: str,
@@ -5951,7 +5952,8 @@ def _build_fix_task_graph(execution_round, previous_state: dict, feedback: dict)
     return fix_state
 
 
-@shared_task(bind=True, max_retries=0, time_limit=1800, soft_time_limit=1740)
+@shared_task(bind=True, max_retries=0, time_limit=1800, soft_time_limit=1740,
+             acks_late=True, reject_on_worker_lost=True)
 def round_orchestrator_task(
     self,
     execution_round_id: str,
@@ -7254,7 +7256,8 @@ def information_gathering_task(self, execution_round_id: str):
     return {'status': 'delegated'}
 
 
-@shared_task(bind=True, max_retries=0, time_limit=300, soft_time_limit=280)
+@shared_task(bind=True, max_retries=0, time_limit=300, soft_time_limit=280,
+             acks_late=True, reject_on_worker_lost=True)
 def execute_project_task_v2(self, execution_round_id: str):
     """Per-Tool-Call version of execute_project_task.
 
