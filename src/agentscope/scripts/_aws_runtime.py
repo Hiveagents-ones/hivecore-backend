@@ -530,7 +530,8 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
 
             # Log the failure reason for debugging
             error = result.get("error", "unknown")
-            logger.debug(f"[AWSRuntime] Probe failed: {error}")
+            output = result.get("output", "")
+            logger.info(f"[AWSRuntime] Probe failed: error={error}, output={output!r}")
 
             await asyncio.sleep(retry_interval)
 

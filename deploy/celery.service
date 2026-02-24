@@ -20,6 +20,8 @@ WorkingDirectory=/opt/hivecore
 Environment=DJANGO_SETTINGS_MODULE=backend.settings
 Environment=DJANGO_ALLOW_ASYNC_UNSAFE=true
 Environment=C_FORCE_ROOT=0
+Environment=HOME=/home/ec2-user
+Environment=PATH=/home/ec2-user/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 
 ExecStart=/opt/hivecore/venv-uv/bin/celery -A backend worker \
     --loglevel=INFO \
