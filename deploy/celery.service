@@ -27,10 +27,10 @@ ExecStart=/opt/hivecore/venv-uv/bin/celery -A backend worker \
     --loglevel=INFO \
     --concurrency=2 \
     --max-tasks-per-child=10 \
-    --max-memory-per-child=500000
+    --max-memory-per-child=300000
 
-# Memory limit as safety net (should rarely be hit with per-child limits)
-MemoryMax=4G
+# Memory limit as safety net — machine has 8GB, gunicorn uses ~600MB
+MemoryMax=6G
 
 Restart=always
 RestartSec=5
