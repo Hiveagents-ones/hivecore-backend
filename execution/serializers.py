@@ -483,6 +483,24 @@ class MetasoAgentSerializer(serializers.Serializer):
         default=list,
         help_text='MCP server configurations for this agent (from Smithery)',
     )
+    mcp_search_queries = serializers.ListField(
+        child=serializers.CharField(),
+        required=False,
+        default=list,
+        help_text='LLM-generated MCP search keywords for deferred search',
+    )
+    skills_search_queries = serializers.ListField(
+        child=serializers.CharField(),
+        required=False,
+        default=list,
+        help_text='LLM-generated skills search keywords for deferred search',
+    )
+    skill_ids = serializers.ListField(
+        child=serializers.CharField(),
+        required=False,
+        default=list,
+        help_text='External Agent Skill IDs (format: owner/repo@skill-name)',
+    )
 
 
 class LibraryAgentSerializer(serializers.Serializer):

@@ -30,8 +30,6 @@ from .suggest_agents import (
     _find_best_library_agent_for_role,
     _compute_metaso_estimated_score,
     _format_requirements_for_prompt,
-    _search_mcp_by_queries,
-    _search_skills_by_queries,
 )
 
 logger = logging.getLogger(__name__)
@@ -334,39 +332,11 @@ def suggest_agents_stream(
         metaso_agent_id = f"metaso_{role_name.replace(' ', '_')}_{uuid.uuid4().hex[:8]}"
         metaso_score = _compute_metaso_estimated_score({"tags": tags, "domains": domains})
 
-        # Search for relevant MCP servers using LLM-generated queries
+        # Collect LLM-generated search queries (deferred to execution phase)
         mcp_search_queries = role_spec.get("mcp_search_queries", [])
-        logger.info(f"[MCP] Role '{role_name}' MCP search queries: {mcp_search_queries}")
-        yield _format_sse_event("matching_progress", {
-            "index": i,
-            "role": role_name,
-            "phase": "mcp_search",
-            "message": f"Searching MCP servers for {role_name}...",
-        })
-        # Run in background thread with heartbeat to prevent ALB timeout
-        mcp_configs = []
-        for item in _run_with_heartbeat(_search_mcp_by_queries, mcp_search_queries, 3):
-            if isinstance(item, tuple) and item[0] == "__result__":
-                mcp_configs = item[1] or []
-            else:
-                yield item  # heartbeat
-
-        # Search for relevant external Agent Skills
         skills_search_queries = role_spec.get("skills_search_queries", [])
-        logger.info(f"[Skills] Role '{role_name}' skills search queries: {skills_search_queries}")
-        yield _format_sse_event("matching_progress", {
-            "index": i,
-            "role": role_name,
-            "phase": "skills_search",
-            "message": f"Searching Agent Skills for {role_name}...",
-        })
-        # Run in background thread with heartbeat to prevent ALB timeout
+        mcp_configs = []
         skill_ids = []
-        for item in _run_with_heartbeat(_search_skills_by_queries, skills_search_queries, 5):
-            if isinstance(item, tuple) and item[0] == "__result__":
-                skill_ids = item[1] or []
-            else:
-                yield item  # heartbeat
 
         metaso_agent = {
             "agent_id": metaso_agent_id,

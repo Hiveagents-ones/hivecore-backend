@@ -976,15 +976,16 @@ def suggest_agents_for_requirements(
             # Create default search query from tags and role
             search_query = f"{role_name} {' '.join(tags[:3])} 最佳实践"
 
-        # Search for relevant MCP servers via Smithery using LLM-generated queries
+        # Collect LLM-generated search queries (deferred to execution phase)
         mcp_search_queries = role_spec.get("mcp_search_queries", [])
-        logger.info(f"[MCP] Role '{role_name}' MCP search queries: {mcp_search_queries}")
-        mcp_configs = _search_mcp_by_queries(mcp_search_queries, max_results=3)
-
-        # Search for relevant external Agent Skills
         skills_search_queries = role_spec.get("skills_search_queries", [])
-        logger.info(f"[Skills] Role '{role_name}' skills search queries: {skills_search_queries}")
-        skill_ids = _search_skills_by_queries(skills_search_queries, max_results=5)
+        logger.info(
+            "[Deferred] Role '%s' search queries saved for execution phase: "
+            "mcp=%s, skills=%s",
+            role_name, mcp_search_queries, skills_search_queries,
+        )
+        mcp_configs = []
+        skill_ids = []
 
         suggestion = {
             "role": role_name,
