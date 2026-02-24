@@ -492,7 +492,7 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
         return False
 
     async def _wait_for_execute_command_ready(
-        self, max_wait: int = 60, retry_interval: int = 5
+        self, max_wait: int = 120, retry_interval: int = 5
     ) -> bool:
         """Wait for Execute Command Agent (SSM Agent) to be ready.
 
