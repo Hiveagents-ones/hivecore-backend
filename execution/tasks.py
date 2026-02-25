@@ -4953,6 +4953,8 @@ fi
 - 工作目录：`/workspace/delivery`
 - 不要创建新分支
 - 完成后输出合并结果摘要
+- **禁止**从 `/workspace/working/` 复制文件到 delivery，所有文件必须通过 git merge 引入
+- **禁止**在 delivery 中创建 `working/` 子目录
 """
 
 

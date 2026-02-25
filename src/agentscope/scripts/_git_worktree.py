@@ -92,6 +92,7 @@ class GitWorktreeMixin:
         "__pycache__", ".pytest_cache", ".mypy_cache",
         ".tox", "htmlcov", ".coverage", ".eggs",
         ".cache", "venv", ".venv",
+        "working",
     )
 
     async def _static_cleanup_junk(self, target_dir: str) -> None:
@@ -235,6 +236,9 @@ node_modules/
 dist/
 build/
 *.egg-info/
+
+# Agent working directories (should never be in delivery)
+working/
 """
                 # Write .gitignore using heredoc
                 await self.exec(

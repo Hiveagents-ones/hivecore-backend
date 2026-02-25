@@ -1029,6 +1029,7 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
                 f" ! -path '*/.nuxt/*'"
                 f" ! -path '*/.pytest_cache/*'"
                 f" ! -path '*/.mypy_cache/*'"
+                f" ! -path '*/working/*'"
                 f" ! -name '*.pyc'"
                 f" 2>/dev/null | head -n {max_files}"
             )
