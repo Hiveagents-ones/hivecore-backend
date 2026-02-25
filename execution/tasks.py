@@ -806,6 +806,7 @@ def _deferred_search_mcp_and_skills(project) -> None:
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
+    from api.models import TeamMember
     from execution.suggest_agents import (
         _search_mcp_by_queries,
         _search_skills_by_queries,
