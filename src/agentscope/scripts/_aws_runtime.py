@@ -317,24 +317,27 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
             logger.error(f"[AWSRuntime] Error attaching to task: {e}")
             return False
 
-    async def start(self) -> bool:
-        """Start the ECS task for code execution.
+    async def launch(self) -> str | None:
+        """Launch the ECS task without waiting for it to be ready.
+
+        Only calls ``run_task()`` and returns the task ARN immediately.
+        Use :meth:`wait_and_setup` afterwards to wait for the container
+        to reach RUNNING state and initialize directories.
 
         Returns:
-            `bool`: True if started successfully.
+            `str | None`:
+                Task ARN if launched successfully, ``None`` otherwise.
         """
         try:
-            # Run ECS task
             response = self.ecs_client.run_task(
                 cluster=self.cluster_name,
                 taskDefinition=self.task_definition,
                 launchType="FARGATE",
-                enableExecuteCommand=True,  # Required for ecs execute-command
+                enableExecuteCommand=True,
                 networkConfiguration={
                     "awsvpcConfiguration": {
                         "subnets": self._get_subnets(),
                         "securityGroups": self._get_security_groups(),
-                        # ENABLED - required for accessing Secrets Manager and ECR
                         "assignPublicIp": "ENABLED",
                     }
                 },
@@ -354,12 +357,161 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
 
             if not response.get("tasks"):
                 failures = response.get("failures", [])
-                logger.error(f"[AWSRuntime] Failed to start task: {failures}")
-                return False
+                logger.error(f"[AWSRuntime] Failed to launch task: {failures}")
+                return None
 
             self.task_arn = response["tasks"][0]["taskArn"]
-            self.container_id = self.task_arn  # Sync for GitWorktreeMixin
-            logger.info(f"[AWSRuntime] Started task: {self.task_arn}")
+            self.container_id = self.task_arn
+            logger.info(f"[AWSRuntime] Launched task (not yet ready): {self.task_arn}")
+            return self.task_arn
+
+        except Exception as e:
+            logger.error(f"[AWSRuntime] Error launching task: {e}")
+            return None
+
+    async def check_ready(self) -> str:
+        """Check if the launched ECS task is ready for commands.
+
+        Returns:
+            `str`:
+                One of ``'running'``, ``'pending'``, ``'stopped'``, or
+                ``'error'``.  ``'running'`` means the container is up
+                **and** the SSM Execute Command agent is responsive.
+        """
+        if not self.task_arn:
+            return "error"
+
+        try:
+            response = self.ecs_client.describe_tasks(
+                cluster=self.cluster_name,
+                tasks=[self.task_arn],
+            )
+
+            if not response.get("tasks"):
+                return "error"
+
+            task = response["tasks"][0]
+            status = task.get("lastStatus")
+
+            if status in ("STOPPED", "DEPROVISIONING"):
+                return "stopped"
+
+            if status != "RUNNING":
+                return "pending"
+
+            # Task is RUNNING — cache container IP
+            attachments = task.get("attachments", [])
+            for att in attachments:
+                if att.get("type") == "ElasticNetworkInterface":
+                    for detail in att.get("details", []):
+                        if detail.get("name") == "privateIPv4Address":
+                            self.container_ip = detail.get("value")
+                            break
+
+            # Probe SSM Agent with a lightweight command
+            result = self.execute_command("echo ready", timeout=10)
+            if result.get("success") and "ready" in result.get("output", ""):
+                self._started = True
+                return "running"
+
+            # RUNNING but SSM not yet responsive
+            return "pending"
+
+        except Exception as e:
+            logger.warning(f"[AWSRuntime] Error checking readiness: {e}")
+            return "error"
+
+    async def setup_directories(self) -> bool:
+        """Create workspace directories and initialize git repo.
+
+        Must be called after the task is confirmed RUNNING and the
+        Execute Command agent is responsive (i.e. after
+        :meth:`check_ready` returns ``'running'``).
+
+        Returns:
+            `bool`:
+                True if all directories and git repo were set up
+                successfully.
+        """
+        logger.info("[AWSRuntime] Creating PR mode directories (strict mode)...")
+
+        # Step 1: Create directories
+        mkdir_result = await self.exec(
+            f"mkdir -p {self.delivery_dir} {self.working_dir}"
+        )
+        if not mkdir_result.get("success"):
+            logger.error(
+                f"[AWSRuntime] Failed to create directories: {mkdir_result.get('error')}"
+            )
+            return False
+
+        # Step 2: Set ownership
+        chown_result = await self.exec(
+            f"chown -R node:node {self.delivery_dir} {self.working_dir}"
+        )
+        if not chown_result.get("success"):
+            logger.error(
+                f"[AWSRuntime] Failed to set directory ownership: {chown_result.get('error')}"
+            )
+            return False
+
+        # Step 2.5: Pre-create directories needed by init phase
+        await self.exec(
+            f"mkdir -p {self.workspace_dir}/assets {self.workspace_dir}/.claude"
+        )
+        await self.exec(
+            f"chown -R node:node {self.workspace_dir}/assets {self.workspace_dir}/.claude"
+        )
+
+        # Step 2.6: Lock down workspace root
+        await self.exec(
+            f"chown root:root {self.workspace_dir} && chmod 755 {self.workspace_dir}"
+        )
+        logger.info("[AWSRuntime] Workspace root locked down (root:root 755)")
+
+        # Step 3: Verify directories
+        verify_result = await self.exec(
+            f"test -d {self.delivery_dir} && test -d {self.working_dir} && echo 'dirs_exist'"
+        )
+        if not verify_result.get("success") or "dirs_exist" not in verify_result.get("output", ""):
+            logger.error(
+                f"[AWSRuntime] Directory verification failed: "
+                f"delivery_dir={self.delivery_dir}, working_dir={self.working_dir}"
+            )
+            return False
+
+        logger.info(
+            f"[AWSRuntime] Created and verified PR mode directories: "
+            f"{self.delivery_dir}, {self.working_dir}"
+        )
+
+        # Step 4: Initialize git repo
+        git_init_success = await self.init_git_repo()
+        if not git_init_success:
+            logger.error(
+                "[AWSRuntime] Git repo initialization failed - "
+                "multi-agent worktree isolation will not work"
+            )
+            return False
+
+        logger.info("[AWSRuntime] Git repo initialized for multi-agent collaboration")
+        return True
+
+    async def start(self) -> bool:
+        """Start the ECS task for code execution.
+
+        This is the original all-in-one method that launches the task,
+        waits for it to be ready, and sets up directories.  Prefer
+        :meth:`launch` + :meth:`check_ready` + :meth:`setup_directories`
+        for non-blocking usage.
+
+        Returns:
+            `bool`: True if started successfully.
+        """
+        try:
+            task_arn = await self.launch()
+            if not task_arn:
+                return False
 
             # Wait for task to be running
             if not await self._wait_for_task_running():
@@ -368,73 +520,8 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
 
             self._started = True
 
-            # Initialize delivery/working directories for PR mode (GitWorktreeMixin)
-            # STRICT MODE: Directory creation is required for multi-agent isolation
-            logger.info("[AWSRuntime] Creating PR mode directories (strict mode)...")
-
-            # Step 1: Create directories
-            mkdir_result = await self.exec(
-                f"mkdir -p {self.delivery_dir} {self.working_dir}"
-            )
-            if not mkdir_result.get("success"):
-                logger.error(
-                    f"[AWSRuntime] Failed to create directories: {mkdir_result.get('error')}"
-                )
-                return False
-
-            # Step 2: Set ownership
-            chown_result = await self.exec(
-                f"chown -R node:node {self.delivery_dir} {self.working_dir}"
-            )
-            if not chown_result.get("success"):
-                logger.error(
-                    f"[AWSRuntime] Failed to set directory ownership: {chown_result.get('error')}"
-                )
-                return False
-
-            # Step 2.5: Pre-create directories needed by init phase
-            await self.exec(
-                f"mkdir -p {self.workspace_dir}/assets {self.workspace_dir}/.claude"
-            )
-            await self.exec(
-                f"chown -R node:node {self.workspace_dir}/assets {self.workspace_dir}/.claude"
-            )
-
-            # Step 2.6: Lock down workspace root — prevent agent file leakage
-            # After this, node user can only write to existing subdirectories
-            await self.exec(
-                f"chown root:root {self.workspace_dir} && chmod 755 {self.workspace_dir}"
-            )
-            logger.info("[AWSRuntime] Workspace root locked down (root:root 755)")
-
-            # Step 3: Verify directories actually exist
-            verify_result = await self.exec(
-                f"test -d {self.delivery_dir} && test -d {self.working_dir} && echo 'dirs_exist'"
-            )
-            if not verify_result.get("success") or "dirs_exist" not in verify_result.get("output", ""):
-                logger.error(
-                    f"[AWSRuntime] Directory verification failed: "
-                    f"delivery_dir={self.delivery_dir}, working_dir={self.working_dir}"
-                )
-                return False
-
-            logger.info(
-                f"[AWSRuntime] Created and verified PR mode directories: "
-                f"{self.delivery_dir}, {self.working_dir}"
-            )
-
-            # Step 4: Initialize git repo for multi-agent collaboration (REQUIRED)
-            git_init_success = await self.init_git_repo()
-            if not git_init_success:
-                logger.error(
-                    "[AWSRuntime] Git repo initialization failed - "
-                    "multi-agent worktree isolation will not work"
-                )
-                return False
-
-            logger.info("[AWSRuntime] Git repo initialized for multi-agent collaboration")
-
-            return True
+            # Setup directories and git
+            return await self.setup_directories()
 
         except Exception as e:
             logger.error(f"[AWSRuntime] Error starting task: {e}")
