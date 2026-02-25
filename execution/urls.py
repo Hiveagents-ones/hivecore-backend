@@ -10,7 +10,9 @@ from .views import (
     ProjectExecuteView,
     ActiveExecutionsView,
     ToolCallbackView,
+    EcsReadyCallbackView,
     InitCallbackView,
+    FinalizeCallbackView,
     InfoGatherCallbackView,
 )
 from .sse import ExecutionSSEView, ActiveExecutionsSSEView
@@ -36,8 +38,12 @@ urlpatterns = [
     path('rounds/<uuid:pk>/stream/', ExecutionSSEView.as_view(), name='execution-round-stream'),
     # Internal callback for async tool execution
     path('tool-callback/', ToolCallbackView.as_view(), name='tool-callback'),
+    # Internal callback for ECS container ready notification
+    path('ecs-ready-callback/', EcsReadyCallbackView.as_view(), name='ecs-ready-callback'),
     # Internal callback for container init completion
     path('init-callback/', InitCallbackView.as_view(), name='init-callback'),
+    # Internal callback for container finalize completion (build + S3 upload)
+    path('finalize-callback/', FinalizeCallbackView.as_view(), name='finalize-callback'),
     # Internal callback for ECS Claude Code info-gather completion
     path('info-gather-callback/', InfoGatherCallbackView.as_view(), name='info-gather-callback'),
     # Preview endpoints

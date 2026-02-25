@@ -1293,6 +1293,344 @@ def _push_init_task_to_container(
     return task_id
 
 
+def _push_finalize_task_to_container(
+    execution_round,
+    s3_bucket: str,
+    s3_prefix: str,
+) -> str:
+    """Push a finalize task to the container's Task Agent via Redis queue.
+
+    The container will execute frontend build + S3 upload, then call
+    back to FinalizeCallbackView.
+
+    Args:
+        execution_round: ExecutionRound instance.
+        s3_bucket: S3 bucket name for artifact upload.
+        s3_prefix: S3 key prefix for this execution.
+
+    Returns:
+        `str`:
+            The generated task_id for tracking.
+    """
+    import uuid
+    import json
+    import redis
+
+    from django.conf import settings
+
+    task_id = str(uuid.uuid4())
+    project_id = str(execution_round.project_id)
+
+    backend_url = getattr(settings, 'BACKEND_URL', 'https://mainapi.yisuitec.com')
+    callback_url = f"{backend_url}/api/v1/execution/finalize-callback/"
+
+    ecs_context = execution_round.ecs_context or {}
+    task_arn = ecs_context.get('task_arn', '')
+
+    task_request = {
+        'task_id': task_id,
+        'checkpoint_id': '',
+        'execution_round_id': str(execution_round.id),
+        'tool_call': {},
+        'callback_url': callback_url,
+        'timeout': 300,
+        'task_type': 'finalize',
+        'finalize_config': {
+            'delivery_dir': '/workspace/delivery',
+            's3_bucket': s3_bucket,
+            's3_prefix': s3_prefix,
+        },
+    }
+
+    redis_url = getattr(settings, 'CELERY_BROKER_URL', 'redis://localhost:6379/0')
+    redis_client = redis.from_url(redis_url)
+
+    # Route to the correct ECS container queue
+    task_arn_suffix = task_arn.split('/')[-1] if task_arn else ''
+    queue_name = (
+        f"claudecode:tasks:{project_id}:{task_arn_suffix}"
+        if task_arn_suffix
+        else f"claudecode:tasks:{project_id}"
+    )
+
+    redis_client.lpush(queue_name, json.dumps(task_request))
+    logger.info(
+        f"[_push_finalize_task_to_container] Finalize task {task_id} "
+        f"pushed to {queue_name}"
+    )
+    return task_id
+
+
+def _finalize_db_operations(
+    execution_round,
+    failed: bool,
+    error_message: str = '',
+    build_success: bool = True,
+    files_uploaded: dict | None = None,
+    files_list: list | None = None,
+):
+    """Perform all DB operations for finalize (shared by Worker and Callback).
+
+    Creates ExecutionArtifact records, aggregates UsageRecord, updates
+    ExecutionRound status, cleans up checkpoints, publishes SSE events,
+    and triggers preview_decision_task.
+
+    Args:
+        execution_round: ExecutionRound instance (with project, tenant selected).
+        failed: Whether execution failed.
+        error_message: Error message if failed.
+        build_success: Whether frontend build succeeded.
+        files_uploaded: Dict mapping relative path to S3 key.
+        files_list: List of all delivery file paths.
+    """
+    import os
+    from django.conf import settings
+    from django.utils import timezone
+    from execution.models import (
+        ExecutionCheckpoint,
+        ExecutionArtifact,
+        ExecutionProgress,
+    )
+
+    # ── Create ExecutionArtifact records from uploaded files ──
+    if files_uploaded:
+        for rel_path, s3_key in files_uploaded.items():
+            try:
+                ExecutionArtifact.objects.update_or_create(
+                    execution_round=execution_round,
+                    file_path=rel_path,
+                    defaults={
+                        'tenant': execution_round.tenant,
+                        'artifact_type': 'code',
+                        'file_name': os.path.basename(rel_path),
+                        'content': '',
+                        's3_key': s3_key,
+                        'size_bytes': 0,
+                        'updated_at': timezone.now(),
+                    },
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[_finalize_db_operations] Failed to create artifact "
+                    f"for {rel_path}: {e}"
+                )
+
+    # ── Aggregate UsageRecord ──
+    try:
+        from django.db.models import Sum, Count
+        from observability.models import UsageRecord
+
+        project_id = str(execution_round.project_id)
+        usage_stats = UsageRecord.objects.filter(
+            agentscope_project_id=project_id,
+        ).aggregate(
+            total_tokens=Sum('total_tokens'),
+            total_cost=Sum('cost_usd'),
+            total_calls=Count('id'),
+        )
+
+        tokens = usage_stats['total_tokens'] or 0
+        cost = usage_stats['total_cost'] or 0
+        calls = usage_stats['total_calls'] or 0
+
+        logger.info(
+            f"[_finalize_db_operations] Aggregating UsageRecord: "
+            f"project_id={project_id}, tokens={tokens}, cost={cost}, calls={calls}"
+        )
+
+        execution_round.total_tokens = tokens
+        execution_round.total_cost_usd = cost
+        execution_round.total_llm_calls = calls
+        execution_round.save(
+            update_fields=['total_tokens', 'total_cost_usd', 'total_llm_calls', 'updated_at'],
+        )
+    except Exception as e:
+        logger.warning(f"[_finalize_db_operations] Failed to aggregate UsageRecord: {e}")
+
+    # ── Double-check acceptance_map ──
+    if not failed and execution_round.acceptance_map:
+        acc_passed = execution_round.acceptance_map.get('passed', True)
+        if not acc_passed:
+            logger.warning(
+                "[_finalize_db_operations] acceptance_map.passed=False "
+                "overrides failed=False parameter"
+            )
+            failed = True
+            error_message = error_message or execution_round.acceptance_map.get(
+                'summary', 'Acceptance validation did not pass',
+            )
+
+    # ── Update ExecutionRound status ──
+    if failed:
+        execution_round.fail(error_message)
+        final_status = 'failed'
+    else:
+        execution_round.complete(summary='Execution completed via Per-Tool-Call architecture')
+        final_status = 'completed'
+
+    execution_round.execution_phase = 'completed'
+    execution_round.save(update_fields=['execution_phase', 'updated_at'])
+
+    # ── Update Project status ──
+    if not failed:
+        from api.models import Project
+        Project.objects.filter(
+            id=execution_round.project_id,
+        ).update(
+            status=Project.Status.COMPLETED,
+            phase=Project.Phase.DELIVERY,
+        )
+
+    # ── Cleanup checkpoints ──
+    deleted_count = ExecutionCheckpoint.objects.filter(
+        execution_round=execution_round,
+    ).delete()[0]
+    logger.info(f"[_finalize_db_operations] Cleaned up {deleted_count} checkpoints")
+
+    # ── Update progress ──
+    final_percent = 100 if not failed else 0
+    try:
+        ExecutionProgress.objects.filter(
+            execution_round=execution_round,
+        ).update(
+            current_phase=final_status,
+            progress_percent=final_percent,
+        )
+    except Exception as prog_err:
+        logger.warning(f"[_finalize_db_operations] Failed to update progress: {prog_err}")
+
+    _publish_progress(
+        execution_round,
+        phase=final_status,
+        message='Execution finalized',
+        progress_percent=final_percent,
+    )
+
+    # ── Publish completion event ──
+    _publish_status_change(
+        execution_round,
+        final_status,
+        'Execution finalized',
+        extra_data={'cleanup_checkpoints': deleted_count},
+    )
+
+    # ── Publish filetree updated ──
+    tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
+    if tenant_id and files_list:
+        try:
+            from observability.pubsub import publish_filetree_updated
+            publish_filetree_updated(
+                execution_round_id=str(execution_round.id),
+                tenant_id=tenant_id,
+                files_count=len(files_list),
+                new_files=files_list[:20],
+                agent_name='finalize',
+                tool_name='final_sync',
+            )
+        except Exception as e:
+            logger.warning(f"[_finalize_db_operations] Failed to publish filetree: {e}")
+
+    # ── Trigger preview decision ──
+    try:
+        from execution.models import PreviewSession
+        from execution.preview_tasks import preview_decision_task
+
+        existing_preview = PreviewSession.objects.filter(
+            execution_round=execution_round,
+        ).first()
+        if existing_preview and existing_preview.status == 'running':
+            logger.info(
+                f"[_finalize_db_operations] Preview already running "
+                f"(started during acceptance), skipping preview_decision_task"
+            )
+        else:
+            preview_decision_task.delay(str(execution_round.id))
+            logger.info(
+                f"[_finalize_db_operations] Triggered preview decision "
+                f"for round {execution_round.id}"
+            )
+    except Exception as preview_error:
+        logger.warning(
+            f"[_finalize_db_operations] Failed to trigger preview decision: {preview_error}"
+        )
+        if execution_round.ecs_context:
+            task_arn = execution_round.ecs_context.get('task_arn')
+            if task_arn:
+                try:
+                    from execution.preview_tasks import stop_ecs_container_task
+                    stop_ecs_container_task.delay(task_arn, "Preview decision failed")
+                except Exception:
+                    pass
+
+    return {
+        'status': final_status,
+        'execution_round_id': str(execution_round.id),
+        'checkpoints_cleaned': deleted_count,
+    }
+
+
+@shared_task(bind=True, max_retries=0)
+def finalize_timeout_watchdog(self, execution_round_id: str, finalize_task_id: str):
+    """Watchdog for finalize container task timeout.
+
+    Scheduled with countdown=300 when pushing finalize task to container.
+    Checks if finalize has completed; if not, performs degraded finalization.
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound.
+        finalize_task_id: Task ID of the pushed finalize task.
+    """
+    from execution.models import ExecutionRound
+
+    logger.info(
+        f"[finalize_timeout_watchdog] Checking finalize for {execution_round_id}"
+    )
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant',
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"[finalize_timeout_watchdog] ExecutionRound not found: {execution_round_id}")
+        return
+
+    ecs_context = execution_round.ecs_context or {}
+
+    # Check if finalize already completed via callback
+    if ecs_context.get('finalize_completed'):
+        logger.info(
+            f"[finalize_timeout_watchdog] Finalize already completed for {execution_round_id}"
+        )
+        return
+
+    # Check if round is already in a terminal state
+    if execution_round.status in ('completed', 'failed', 'cancelled'):
+        logger.info(
+            f"[finalize_timeout_watchdog] Round {execution_round_id} already "
+            f"in terminal state: {execution_round.status}"
+        )
+        return
+
+    # Finalize not completed — perform degraded finalization
+    logger.warning(
+        f"[finalize_timeout_watchdog] Finalize task {finalize_task_id} timed out "
+        f"for {execution_round_id}, performing degraded finalization"
+    )
+
+    try:
+        _finalize_db_operations(
+            execution_round,
+            failed=False,
+            error_message='',
+        )
+    except Exception as e:
+        logger.error(f"[finalize_timeout_watchdog] Degraded finalization failed: {e}")
+        try:
+            execution_round.fail(f"Finalize watchdog failed: {e}")
+        except Exception:
+            pass
+
+
 def _trigger_next_phase(execution_round):
     """Trigger the next execution phase (info gathering or round orchestrator).
 
@@ -5854,7 +6192,7 @@ def acceptance_completion_task(
         return {'status': 'error', 'error': error_msg}
 
 
-@shared_task(bind=True, max_retries=0, time_limit=300, soft_time_limit=290, acks_late=True, reject_on_worker_lost=True)
+@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55, acks_late=True, reject_on_worker_lost=True)
 def finalize_execution_task(
     self,
     execution_round_id: str,
@@ -5863,19 +6201,20 @@ def finalize_execution_task(
 ):
     """Finalize project execution (all rounds, all Agents completed).
 
-    - Final filetree sync to artifacts
-    - Stop ECS container (only released after project completion)
-    - Update ExecutionRound final status
-    - Cleanup checkpoints
+    Normal path (not failed, has ECS context):
+      - Push finalize task to container (build + S3 upload)
+      - Start timeout watchdog
+      - Return immediately (Worker released in <5s)
+
+    Failed path (failed=True or no ECS context):
+      - Directly perform DB operations (no build/sync needed)
 
     Args:
         execution_round_id: UUID of the ExecutionRound
         failed: Whether execution failed
         error_message: Error message if failed
     """
-    import asyncio
-    from asgiref.sync import async_to_sync
-    from execution.models import ExecutionRound, ExecutionCheckpoint
+    from execution.models import ExecutionRound
 
     logger.info(f"[finalize_execution_task] Finalizing round {execution_round_id}")
 
@@ -5888,179 +6227,62 @@ def finalize_execution_task(
         return {'status': 'error', 'error': 'ExecutionRound not found'}
 
     try:
-        # Final filetree sync
-        if execution_round.ecs_context:
-            from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+        ecs_context = execution_round.ecs_context or {}
 
-            ecs_ctx = execution_round.ecs_context
-            task_arn = ecs_ctx.get('task_arn')
+        # Normal path: push to container for async build + upload
+        if not failed and ecs_context.get('task_arn'):
+            from django.conf import settings
 
-            # Create workspace instance and attach to existing ECS task
-            workspace = AWSRuntimeWorkspace(
-                execution_id=f"finalize-{execution_round_id[:8]}",
-                tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else '',
-                project_id=str(execution_round.project_id),
-                cluster_name=ecs_ctx.get('cluster', 'hivecore-cluster'),
-                task_definition="hivecore-sandbox",
-                region=ecs_ctx.get('region', 'ap-northeast-1'),
-            )
-            async_to_sync(workspace.attach)(task_arn)
+            # Build S3 prefix
+            tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
+            project_id = execution_round.project_id
+            s3_bucket = getattr(settings, 'AWS_STORAGE_BUCKET_NAME', 'hivecore-media')
+            if tenant_id and project_id:
+                s3_prefix = f"tenants/{tenant_id}/projects/{project_id}/executions/{execution_round.id}"
+            elif tenant_id:
+                s3_prefix = f"tenants/{tenant_id}/executions/{execution_round.id}"
+            else:
+                s3_prefix = f"artifacts/{execution_round.id}"
 
-            # Build frontend project if applicable (produces dist/)
-            _build_delivery_project(workspace)
-
-            # Comprehensive file sync (now a sync function)
-            sync_filetree_incremental(
+            # Push finalize task to container
+            finalize_task_id = _push_finalize_task_to_container(
                 execution_round,
-                workspace,
-                agent_name='finalize',
-                tool_name='final_sync',
+                s3_bucket=s3_bucket,
+                s3_prefix=s3_prefix,
             )
 
-            # NOTE: Do NOT stop ECS container here!
-            # preview_decision_task will decide whether to:
-            # - Start preview service (keep container running)
-            # - Stop container (if no preview needed)
+            # Store finalize_task_id in ecs_context for callback verification
+            ecs_context['finalize_task_id'] = finalize_task_id
+            ecs_context['finalize_completed'] = False
+            execution_round.ecs_context = ecs_context
+            execution_round.save(update_fields=['ecs_context', 'updated_at'])
 
-        # ⭐ 聚合 UsageRecord 数据到 ExecutionRound
-        try:
-            from django.db.models import Sum, Count
-            from observability.models import UsageRecord
-
-            project_id = str(execution_round.project_id)
-
-            # 通过 agentscope_project_id 聚合 UsageRecord
-            usage_stats = UsageRecord.objects.filter(
-                agentscope_project_id=project_id
-            ).aggregate(
-                total_tokens=Sum('total_tokens'),
-                total_cost=Sum('cost_usd'),
-                total_calls=Count('id'),
+            # Start timeout watchdog (5 minutes)
+            finalize_timeout_watchdog.apply_async(
+                args=[execution_round_id, finalize_task_id],
+                countdown=300,
             )
-
-            tokens = usage_stats['total_tokens'] or 0
-            cost = usage_stats['total_cost'] or 0
-            calls = usage_stats['total_calls'] or 0
 
             logger.info(
-                f"[finalize_execution_task] Aggregating UsageRecord: "
-                f"project_id={project_id}, tokens={tokens}, cost={cost}, calls={calls}"
+                f"[finalize_execution_task] Finalize task {finalize_task_id} pushed to container, "
+                f"watchdog scheduled. Worker released."
             )
+            return {
+                'status': 'pushed_to_container',
+                'finalize_task_id': finalize_task_id,
+            }
 
-            execution_round.total_tokens = tokens
-            execution_round.total_cost_usd = cost
-            execution_round.total_llm_calls = calls
-            execution_round.save(update_fields=['total_tokens', 'total_cost_usd', 'total_llm_calls', 'updated_at'])
-
-        except Exception as e:
-            logger.warning(f"[finalize_execution_task] Failed to aggregate UsageRecord: {e}")
-
-        # Update execution status
-        # 二次校验：如果 acceptance_map 明确为未通过，覆盖 failed 参数
-        if not failed and execution_round.acceptance_map:
-            acc_passed = execution_round.acceptance_map.get('passed', True)
-            if not acc_passed:
-                logger.warning(
-                    "[finalize_execution_task] acceptance_map.passed=False "
-                    "overrides failed=False parameter"
-                )
-                failed = True
-                error_message = error_message or execution_round.acceptance_map.get(
-                    'summary', 'Acceptance validation did not pass'
-                )
-
-        if failed:
-            execution_round.fail(error_message)
-            final_status = 'failed'
-        else:
-            execution_round.complete(summary='Execution completed via Per-Tool-Call architecture')
-            final_status = 'completed'
-
-        # Update execution phase (but keep ecs_context for preview_decision_task)
-        execution_round.execution_phase = 'completed'
-        execution_round.save(update_fields=['execution_phase', 'updated_at'])
-
-        # Update project status and phase when execution completes successfully
-        if not failed:
-            from api.models import Project
-            Project.objects.filter(
-                id=execution_round.project_id
-            ).update(
-                status=Project.Status.COMPLETED,
-                phase=Project.Phase.DELIVERY,
-            )
-
-        # Cleanup checkpoints
-        deleted_count = ExecutionCheckpoint.objects.filter(
-            execution_round=execution_round
-        ).delete()[0]
-        logger.info(f"[finalize_execution_task] Cleaned up {deleted_count} checkpoints")
-
-        # Update progress to 100% (or 0% for failed)
-        final_percent = 100 if not failed else 0
-        try:
-            from execution.models import ExecutionProgress
-            ExecutionProgress.objects.filter(
-                execution_round=execution_round
-            ).update(
-                current_phase=final_status,
-                progress_percent=final_percent,
-            )
-        except Exception as prog_err:
-            logger.warning(f"[finalize_execution_task] Failed to update progress: {prog_err}")
-
-        _publish_progress(
-            execution_round,
-            phase=final_status,
-            message='Execution finalized',
-            progress_percent=final_percent,
+        # Failed path or no ECS context: direct DB operations
+        logger.info(
+            f"[finalize_execution_task] Direct finalization "
+            f"(failed={failed}, has_ecs={'task_arn' in ecs_context})"
         )
-
-        # Publish completion event
-        _publish_status_change(
+        result = _finalize_db_operations(
             execution_round,
-            final_status,
-            'Execution finalized',
-            extra_data={'cleanup_checkpoints': deleted_count},
+            failed=failed,
+            error_message=error_message,
         )
-
-        # Trigger preview decision after execution completes
-        # Skip if preview was already started during acceptance phase
-        try:
-            from execution.models import PreviewSession
-            from execution.preview_tasks import preview_decision_task
-
-            existing_preview = PreviewSession.objects.filter(
-                execution_round=execution_round,
-            ).first()
-            if existing_preview and existing_preview.status == 'running':
-                logger.info(
-                    f"[finalize_execution_task] Preview already running "
-                    f"(started during acceptance), skipping preview_decision_task"
-                )
-            else:
-                preview_decision_task.delay(execution_round_id)
-                logger.info(
-                    f"[finalize_execution_task] Triggered preview decision "
-                    f"for round {execution_round_id}"
-                )
-        except Exception as preview_error:
-            logger.warning(f"[finalize_execution_task] Failed to trigger preview decision: {preview_error}")
-            # If preview decision fails, stop the container manually
-            if execution_round.ecs_context:
-                task_arn = execution_round.ecs_context.get('task_arn')
-                if task_arn:
-                    try:
-                        from execution.preview_tasks import stop_ecs_container_task
-                        stop_ecs_container_task.delay(task_arn, "Preview decision failed")
-                    except Exception:
-                        pass
-
-        return {
-            'status': final_status,
-            'execution_round_id': execution_round_id,
-            'checkpoints_cleaned': deleted_count,
-        }
+        return result
 
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}"
@@ -7533,20 +7755,20 @@ def information_gathering_task(self, execution_round_id: str):
     return {'status': 'delegated'}
 
 
-@shared_task(bind=True, max_retries=0, time_limit=300, soft_time_limit=280,
+@shared_task(bind=True, max_retries=0, time_limit=120, soft_time_limit=110,
              acks_late=True, reject_on_worker_lost=True)
 def execute_project_task_v2(self, execution_round_id: str):
     """Per-Tool-Call version of execute_project_task.
 
-    This is the new entry point for project execution using the
-    Per-Tool-Call architecture. It:
-    1. Starts ECS container (~60s)
-    2. Collects init data from DB/S3 (~5s)
-    3. Pushes init commands to container Task Agent via Redis
-    4. Returns immediately (worker freed in ~70s total)
+    Optimized flow (Worker freed in ~15-30s):
+    1. Launch ECS container (fire-and-forget, ~1-2s)
+    2. Collect init data from DB/S3 in parallel (~15-30s)
+    3. Build init commands and save to ecs_context
+    4. Schedule ``ecs_init_task`` with countdown to wait for container
+    5. Return immediately — Worker freed
 
-    The container Task Agent executes init natively and calls back
-    ``InitCallbackView`` which triggers the next phase.
+    The ``ecs_init_task`` uses countdown-retry to poll ECS readiness
+    without blocking a Worker during the ~60s container startup.
 
     Args:
         execution_round_id: UUID of the ExecutionRound to execute
@@ -7596,7 +7818,7 @@ def execute_project_task_v2(self, execution_round_id: str):
     _publish_progress(execution_round, 'initializing', 'Starting ECS container', 5)
 
     try:
-        # Start ECS container
+        # ============ Phase 1: Launch ECS (fire-and-forget, ~1-2s) ============
         from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
 
         workspace = AWSRuntimeWorkspace(
@@ -7609,26 +7831,25 @@ def execute_project_task_v2(self, execution_round_id: str):
             timeout=1800,
         )
 
-        success = async_to_sync(workspace.start)()
-        if not success:
-            raise RuntimeError("Failed to start ECS container")
+        task_arn = async_to_sync(workspace.launch)()
+        if not task_arn:
+            raise RuntimeError("Failed to launch ECS container")
 
-        logger.info(f"[execute_project_task_v2] ECS started: {workspace.task_arn}")
+        logger.info(f"[execute_project_task_v2] ECS launched (not yet ready): {task_arn}")
 
-        # Save ECS context
+        # Save ECS context immediately (task_arn needed for queue routing)
         execution_round.ecs_context = {
-            'task_arn': workspace.task_arn,
+            'task_arn': task_arn,
             'cluster': 'hivecore-cluster',
             'region': 'ap-northeast-1',
             'container_name': 'sandbox',
             'workspace': '/workspace',
             'parallel_execution': True,
         }
-        execution_round.execution_phase = 'ecs_started'
+        execution_round.execution_phase = 'ecs_launching'
         execution_round.save(update_fields=['ecs_context', 'execution_phase', 'updated_at'])
-        logger.info(f"[execute_project_task_v2] ECS context saved")
 
-        # ============ Pure data collection (DB/S3 only, no ECS Exec) ============
+        # ============ Phase 2: Data collection (runs while ECS starts, ~15-30s) ============
         _publish_progress(execution_round, 'initializing', 'Collecting project data', 7)
 
         project = execution_round.project
@@ -7656,41 +7877,40 @@ def execute_project_task_v2(self, execution_round_id: str):
             f"ext_skills={len(external_skill_ids)}"
         )
 
-        # Build init commands for container Task Agent
+        # ============ Phase 3: Build init commands & save ============
         init_commands = _build_init_commands(
             project, mcp_config, assets, design_state_data, skills, external_skill_ids,
         )
 
-        if init_commands:
-            # Push to container Task Agent via Redis
-            execution_round.execution_phase = 'container_init'
-            execution_round.save(update_fields=['execution_phase', 'updated_at'])
-            _publish_progress(
-                execution_round, 'initializing',
-                f'Initializing container ({len(init_commands)} steps)', 8,
-            )
+        # Save init commands into ecs_context for ecs_init_task to consume
+        execution_round.ecs_context['pending_init_commands'] = init_commands
+        execution_round.execution_phase = 'ecs_waiting'
+        execution_round.save(update_fields=['ecs_context', 'execution_phase', 'updated_at'])
 
-            init_task_id = _push_init_task_to_container(
-                execution_round, init_commands, workspace.task_arn,
-            )
-            execution_round.ecs_context['init_task_id'] = init_task_id
-            execution_round.save(update_fields=['ecs_context', 'updated_at'])
+        # ============ Phase 4: Schedule async ECS readiness check ============
+        # First check at ~40s — most containers are RUNNING by then.
+        # Each check only uses a Worker for ~1-3s (status probe),
+        # then releases via countdown-retry if not ready.
+        _publish_progress(
+            execution_round, 'initializing',
+            'Waiting for container to be ready', 8,
+        )
 
-            logger.info(
-                f"[execute_project_task_v2] Init task pushed, worker releasing. "
-                f"init_task_id={init_task_id}"
-            )
-        else:
-            # No init needed, trigger next phase directly
-            logger.info(f"[execute_project_task_v2] No init commands, triggering next phase directly")
-            progress.update_phase('executing', '', 'Triggering round orchestrator')
-            _publish_progress(execution_round, 'executing', 'Starting execution', 10)
-            _trigger_next_phase(execution_round)
+        ecs_init_task.apply_async(
+            args=[execution_round_id],
+            countdown=40,
+        )
+
+        logger.info(
+            f"[execute_project_task_v2] Worker released. "
+            f"ecs_init_task scheduled (countdown=40s). "
+            f"init_commands={len(init_commands)}"
+        )
 
         return {
-            'status': 'init_pushed' if init_commands else 'triggered',
+            'status': 'ecs_init_scheduled',
             'execution_round_id': execution_round_id,
-            'ecs_task_arn': workspace.task_arn,
+            'ecs_task_arn': task_arn,
             'init_commands_count': len(init_commands),
         }
 
@@ -7708,4 +7928,186 @@ def execute_project_task_v2(self, execution_round_id: str):
             extra_data={'error': str(e)}
         )
 
+        return {'status': 'error', 'error': error_msg}
+
+
+@shared_task(bind=True, max_retries=12, time_limit=60, soft_time_limit=55,
+             acks_late=True, reject_on_worker_lost=True)
+def ecs_init_task(self, execution_round_id: str):
+    """Fallback ECS readiness check using countdown-retry pattern.
+
+    Primary path: the container's Task Agent sends an HTTP callback to
+    ``EcsReadyCallbackView`` as soon as it starts, which pushes init
+    commands without any Worker involvement.
+
+    This task is the **fallback** — it fires ~40s after launch and checks
+    whether the callback already handled things (``ecs_ready`` flag).
+    If not, it polls container status and pushes init commands itself.
+
+    Each attempt uses the Worker for only ~1-3s, then releases via
+    countdown-retry if not ready.
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound
+    """
+    from asgiref.sync import async_to_sync
+    from execution.models import ExecutionRound
+
+    # Early exit if cancelled
+    if _is_cancelled(execution_round_id, 'ecs_init_task'):
+        return {'status': 'cancelled'}
+
+    logger.info(
+        f"[ecs_init_task] Fallback check for {execution_round_id} "
+        f"(attempt {self.request.retries + 1}/{self.max_retries + 1})"
+    )
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant'
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"[ecs_init_task] ExecutionRound {execution_round_id} not found")
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    ecs_context = execution_round.ecs_context or {}
+
+    # ============ Fast path: callback already handled it ============
+    if ecs_context.get('ecs_ready'):
+        logger.info(
+            f"[ecs_init_task] EcsReadyCallback already handled "
+            f"{execution_round_id}, nothing to do"
+        )
+        return {'status': 'already_handled'}
+
+    task_arn = ecs_context.get('task_arn')
+    if not task_arn:
+        logger.error(f"[ecs_init_task] No task_arn in ecs_context for {execution_round_id}")
+        execution_round.fail("No ECS task_arn found")
+        _publish_status_change(execution_round, 'failed', 'ECS container not launched')
+        return {'status': 'error', 'error': 'No task_arn'}
+
+    try:
+        from src.agentscope.scripts._aws_runtime import AWSRuntimeWorkspace
+
+        workspace = AWSRuntimeWorkspace(
+            execution_id=f"exec-{execution_round_id[:8]}",
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else f"tenant-{execution_round.project_id}",
+            project_id=str(execution_round.project_id),
+            cluster_name=ecs_context.get('cluster', 'hivecore-cluster'),
+            task_definition="hivecore-sandbox",
+            region=ecs_context.get('region', 'ap-northeast-1'),
+        )
+        workspace.task_arn = task_arn
+        workspace.container_id = task_arn
+
+        # Quick readiness probe (~1-3s)
+        readiness = async_to_sync(workspace.check_ready)()
+
+        if readiness == 'stopped':
+            logger.error(f"[ecs_init_task] ECS container stopped for {execution_round_id}")
+            execution_round.fail("ECS container stopped unexpectedly")
+            _publish_status_change(execution_round, 'failed', 'ECS container stopped')
+            return {'status': 'error', 'error': 'ECS container stopped'}
+
+        if readiness in ('pending', 'error'):
+            logger.info(
+                f"[ecs_init_task] ECS not ready ({readiness}), "
+                f"retrying in 10s for {execution_round_id}"
+            )
+            raise self.retry(countdown=10)
+
+        # ============ Container is RUNNING ============
+        # Re-check callback flag (may have arrived between our DB read
+        # and the readiness probe completing)
+        execution_round.refresh_from_db(fields=['ecs_context', 'execution_phase'])
+        ecs_context = execution_round.ecs_context or {}
+        if ecs_context.get('ecs_ready'):
+            logger.info(
+                f"[ecs_init_task] EcsReadyCallback handled during probe, "
+                f"skipping for {execution_round_id}"
+            )
+            return {'status': 'already_handled'}
+
+        logger.info(
+            f"[ecs_init_task] Fallback: container ready but callback "
+            f"not received for {execution_round_id}, handling here"
+        )
+
+        # Directory setup is now done by the container's start.sh,
+        # but run it again as a safety net (idempotent operations)
+        _publish_progress(execution_round, 'initializing', 'Setting up container', 9)
+        setup_ok = async_to_sync(workspace.setup_directories)()
+        if not setup_ok:
+            raise RuntimeError("Failed to setup container directories")
+
+        # Mark ready and pop init commands
+        ecs_context['ecs_ready'] = True
+        execution_round.execution_phase = 'ecs_started'
+        init_commands = ecs_context.pop('pending_init_commands', [])
+        execution_round.ecs_context = ecs_context
+        execution_round.save(update_fields=['ecs_context', 'execution_phase', 'updated_at'])
+
+        logger.info(
+            f"[ecs_init_task] Fallback setup complete for {execution_round_id}, "
+            f"init_commands={len(init_commands)}"
+        )
+
+        if init_commands:
+            execution_round.execution_phase = 'container_init'
+            execution_round.save(update_fields=['execution_phase', 'updated_at'])
+            _publish_progress(
+                execution_round, 'initializing',
+                f'Initializing container ({len(init_commands)} steps)', 9,
+            )
+
+            init_task_id = _push_init_task_to_container(
+                execution_round, init_commands, task_arn,
+            )
+            execution_round.ecs_context['init_task_id'] = init_task_id
+            execution_round.save(update_fields=['ecs_context', 'updated_at'])
+
+            logger.info(
+                f"[ecs_init_task] Init task pushed for {execution_round_id}. "
+                f"init_task_id={init_task_id}"
+            )
+        else:
+            logger.info(f"[ecs_init_task] No init commands, triggering next phase for {execution_round_id}")
+            _publish_progress(execution_round, 'executing', 'Starting execution', 10)
+            _trigger_next_phase(execution_round)
+
+        return {
+            'status': 'fallback_initialized',
+            'execution_round_id': execution_round_id,
+            'init_commands_count': len(init_commands),
+        }
+
+    except self.MaxRetriesExceededError:
+        logger.error(
+            f"[ecs_init_task] ECS container not ready after all retries "
+            f"for {execution_round_id}"
+        )
+        execution_round.fail("ECS container did not become ready in time")
+        _publish_status_change(
+            execution_round, 'failed',
+            'ECS container startup timed out',
+        )
+        return {'status': 'error', 'error': 'ECS startup timeout'}
+
+    except Exception as e:
+        # Let Celery Retry exceptions propagate (raised by self.retry())
+        from celery.exceptions import Retry as CeleryRetry
+        if isinstance(e, CeleryRetry):
+            raise
+
+        error_msg = f"{type(e).__name__}: {str(e)}"
+        logger.error(f"[ecs_init_task] Failed: {error_msg}")
+        import traceback as tb
+        logger.error(f"[ecs_init_task] Traceback: {tb.format_exc()}")
+
+        execution_round.fail(error_msg)
+        _publish_status_change(
+            execution_round, 'failed',
+            f'Container initialization failed: {str(e)}',
+        )
         return {'status': 'error', 'error': error_msg}

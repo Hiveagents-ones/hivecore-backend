@@ -1479,6 +1479,142 @@ class ToolCallbackView(APIView):
             logger.warning(f"[ToolCallback] Failed to save UsageRecord: {e}")
 
 
+class EcsReadyCallbackView(APIView):
+    """Receive ECS container ready notification from Task Agent.
+
+    POST /api/v1/execution/ecs-ready-callback/
+
+    Called by the container Task Agent immediately after startup.
+    The container has already initialized directories and git repo
+    in its entrypoint script.  This view pushes the pending init
+    commands (MCP config, assets, skills) to the container via Redis,
+    eliminating the need for Worker-side polling.
+
+    If no matching ExecutionRound is found (e.g. container started
+    before the backend saved ecs_context), the callback is silently
+    accepted — the fallback ``ecs_init_task`` will handle it.
+    """
+
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        """Handle ECS-ready callback from container Task Agent."""
+        from .models import ExecutionRound
+        from .tasks import (
+            _push_init_task_to_container,
+            _trigger_next_phase,
+            _publish_progress,
+        )
+
+        data = request.data
+        project_id = data.get('project_id')
+        task_arn_suffix = data.get('task_arn_suffix', '')
+
+        logger.info(
+            f"[EcsReadyCallback] Received: project_id={project_id}, "
+            f"task_arn_suffix={task_arn_suffix}"
+        )
+
+        if not project_id:
+            return Response(
+                {'error': 'Missing project_id'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Find the ExecutionRound waiting for this container
+        try:
+            # Match by project_id and task_arn suffix in ecs_context
+            candidates = ExecutionRound.objects.filter(
+                project_id=project_id,
+                status='running',
+                execution_phase__in=('ecs_launching', 'ecs_waiting'),
+            ).select_related('project', 'tenant').order_by('-created_at')
+
+            execution_round = None
+            for candidate in candidates[:5]:
+                ecs_ctx = candidate.ecs_context or {}
+                arn = ecs_ctx.get('task_arn', '')
+                if task_arn_suffix and arn.endswith(task_arn_suffix):
+                    execution_round = candidate
+                    break
+
+            if not execution_round:
+                # No matching round — container may have started before
+                # backend saved ecs_context.  Accept silently; the
+                # fallback ecs_init_task polling will pick it up.
+                logger.info(
+                    f"[EcsReadyCallback] No matching ExecutionRound for "
+                    f"project={project_id}, arn_suffix={task_arn_suffix}. "
+                    f"Fallback polling will handle."
+                )
+                return Response({'status': 'accepted', 'matched': False})
+
+        except Exception as e:
+            logger.error(f"[EcsReadyCallback] DB query failed: {e}")
+            return Response({'status': 'accepted', 'matched': False})
+
+        execution_round_id = str(execution_round.id)
+        ecs_context = execution_round.ecs_context or {}
+        task_arn = ecs_context.get('task_arn', '')
+
+        # Mark container as ready (prevents ecs_init_task from
+        # doing duplicate work if it fires after this callback)
+        if ecs_context.get('ecs_ready'):
+            logger.info(
+                f"[EcsReadyCallback] Container already marked ready "
+                f"for {execution_round_id}, ignoring duplicate"
+            )
+            return Response({'status': 'ignored', 'reason': 'already_ready'})
+
+        ecs_context['ecs_ready'] = True
+        execution_round.execution_phase = 'ecs_started'
+
+        # Pop pending init commands
+        init_commands = ecs_context.pop('pending_init_commands', [])
+        execution_round.ecs_context = ecs_context
+        execution_round.save(
+            update_fields=['ecs_context', 'execution_phase', 'updated_at'],
+        )
+
+        logger.info(
+            f"[EcsReadyCallback] Container ready for {execution_round_id}, "
+            f"init_commands={len(init_commands)}"
+        )
+
+        if init_commands:
+            _publish_progress(
+                execution_round, 'initializing',
+                f'Initializing container ({len(init_commands)} steps)', 9,
+            )
+
+            init_task_id = _push_init_task_to_container(
+                execution_round, init_commands, task_arn,
+            )
+            execution_round.ecs_context['init_task_id'] = init_task_id
+            execution_round.save(update_fields=['ecs_context', 'updated_at'])
+
+            logger.info(
+                f"[EcsReadyCallback] Init task {init_task_id} pushed "
+                f"for {execution_round_id}"
+            )
+        else:
+            logger.info(
+                f"[EcsReadyCallback] No init commands, "
+                f"triggering next phase for {execution_round_id}"
+            )
+            _publish_progress(
+                execution_round, 'executing', 'Starting execution', 10,
+            )
+            _trigger_next_phase(execution_round)
+
+        return Response({
+            'status': 'ok',
+            'execution_round_id': execution_round_id,
+            'init_commands_count': len(init_commands),
+        })
+
+
 class InitCallbackView(APIView):
     """Receive container init completion callback from Task Agent.
 
@@ -1588,6 +1724,122 @@ class InitCallbackView(APIView):
 
         logger.info(f"[InitCallback] Next phase triggered for {execution_round_id}")
         return Response({'status': 'ok'})
+
+
+class FinalizeCallbackView(APIView):
+    """Receive finalize completion callback from ECS container Task Agent.
+
+    POST /api/v1/execution/finalize-callback/
+
+    Internal VPC API called by the ECS container Task Agent after
+    it finishes build + S3 upload. Performs DB operations (create
+    artifacts, update round status, trigger preview decision).
+    """
+
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        """Handle finalize completion callback."""
+        from .models import ExecutionRound
+        from .tasks import _finalize_db_operations
+
+        data = request.data
+        task_id = data.get('task_id')
+        execution_round_id = data.get('execution_round_id')
+        success = data.get('success', False)
+        result = data.get('result') or {}
+        error = data.get('error')
+        duration_ms = data.get('duration_ms', 0)
+
+        logger.info(
+            f"[FinalizeCallback] Received: task_id={task_id}, "
+            f"execution_round_id={execution_round_id}, "
+            f"success={success}, duration={duration_ms:.0f}ms"
+        )
+
+        if not execution_round_id:
+            return Response(
+                {'error': 'Missing execution_round_id'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            execution_round = ExecutionRound.objects.select_related(
+                'project', 'tenant',
+            ).get(id=execution_round_id)
+        except ExecutionRound.DoesNotExist:
+            logger.error(f"[FinalizeCallback] ExecutionRound not found: {execution_round_id}")
+            return Response(
+                {'error': 'ExecutionRound not found'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Verify finalize_task_id matches (prevent duplicate callbacks)
+        ecs_context = execution_round.ecs_context or {}
+        expected_task_id = ecs_context.get('finalize_task_id')
+        if expected_task_id and task_id != expected_task_id:
+            logger.warning(
+                f"[FinalizeCallback] Task ID mismatch: expected={expected_task_id}, "
+                f"got={task_id}. Ignoring duplicate callback."
+            )
+            return Response({'status': 'ignored', 'reason': 'task_id_mismatch'})
+
+        # Check if already completed (idempotency)
+        if ecs_context.get('finalize_completed'):
+            logger.info(f"[FinalizeCallback] Already completed for {execution_round_id}")
+            return Response({'status': 'ignored', 'reason': 'already_completed'})
+
+        # Check execution round is in a valid state
+        if execution_round.status in ('completed', 'failed', 'cancelled'):
+            logger.info(
+                f"[FinalizeCallback] Execution {execution_round_id} is "
+                f"{execution_round.status}, ignoring"
+            )
+            return Response({'status': 'ignored', 'reason': execution_round.status})
+
+        # Mark finalize as completed in ecs_context
+        ecs_context['finalize_completed'] = True
+        ecs_context['finalize_success'] = success
+        ecs_context['finalize_duration_ms'] = duration_ms
+        execution_round.ecs_context = ecs_context
+        execution_round.save(update_fields=['ecs_context', 'updated_at'])
+
+        # Extract result data
+        build_success = result.get('build_success', False)
+        files_uploaded = result.get('files_uploaded') or {}
+        files_list = result.get('files_list') or []
+
+        logger.info(
+            f"[FinalizeCallback] Build={'OK' if build_success else 'SKIP/FAIL'}, "
+            f"uploaded={len(files_uploaded)}/{len(files_list)} files"
+        )
+
+        # Determine failed status
+        failed = not success
+        error_message = error or ''
+
+        # Perform DB operations
+        try:
+            db_result = _finalize_db_operations(
+                execution_round,
+                failed=failed,
+                error_message=error_message,
+                build_success=build_success,
+                files_uploaded=files_uploaded,
+                files_list=files_list,
+            )
+            logger.info(
+                f"[FinalizeCallback] DB operations completed: {db_result}"
+            )
+        except Exception as e:
+            logger.error(f"[FinalizeCallback] DB operations failed: {e}")
+            return Response(
+                {'error': f'DB operations failed: {e}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response({'status': 'ok', 'result': db_result})
 
 
 class InfoGatherCallbackView(APIView):
