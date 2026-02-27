@@ -379,6 +379,33 @@ working/
 
         return agent_dir
 
+    async def _detect_agent_mode(self, agent_dir: str) -> str:
+        """Detect whether agent directory is a git worktree or plain fallback.
+
+        Checks the actual filesystem state rather than relying on in-memory
+        tracking, which may be lost across Celery worker invocations.
+
+        Args:
+            agent_dir (`str`):
+                Path to the agent working directory.
+
+        Returns:
+            ``str``: 'worktree', 'fallback', or 'missing'.
+        """
+        # Check if directory exists
+        dir_check = await self.exec(f"test -d {agent_dir} && echo exists")
+        if not dir_check.get("success") or "exists" not in dir_check.get("output", ""):
+            return "missing"
+
+        # Check if it's a git worktree (has .git file pointing to main repo)
+        git_check = await self.exec(
+            f"cd {agent_dir} && git rev-parse --is-inside-work-tree 2>/dev/null"
+        )
+        if git_check.get("success") and "true" in git_check.get("output", ""):
+            return "worktree"
+
+        return "fallback"
+
     async def commit_agent_changes(
         self,
         agent_id: str,
@@ -388,6 +415,9 @@ working/
 
         For worktree mode: commits directly in agent's worktree.
         For fallback mode: syncs files to delivery and commits there.
+
+        Detects the mode from filesystem state (not in-memory tracking)
+        to handle cross-worker Celery invocations correctly.
 
         Args:
             agent_id (`str`):
@@ -407,8 +437,19 @@ working/
 
         agent_dir = f"{self.working_dir}/{agent_id}"
 
-        # Check if using fallback mode
-        is_fallback = hasattr(self, "_fallback_agents") and agent_id in self._fallback_agents
+        # Detect mode from filesystem (not in-memory state which may be stale)
+        mode = await self._detect_agent_mode(agent_dir)
+        is_fallback = mode == "fallback"
+
+        if mode == "missing":
+            logger.warn(
+                f"[RuntimeWorkspace] Agent directory not found: {agent_dir}"
+            )
+            return False
+
+        logger.info(
+            f"[RuntimeWorkspace] Committing {agent_id} in {mode} mode"
+        )
 
         try:
             if is_fallback:
@@ -1023,7 +1064,10 @@ working/
         logger = get_logger()
 
         # Check if using fallback mode - changes already committed to delivery
-        is_fallback = hasattr(self, "_fallback_agents") and agent_id in self._fallback_agents
+        # Use filesystem detection (not in-memory state) for cross-worker safety
+        agent_dir = f"{self.working_dir}/{agent_id}"
+        mode = await self._detect_agent_mode(agent_dir)
+        is_fallback = mode == "fallback"
         if is_fallback:
             logger.info(
                 f"[RuntimeWorkspace] Skipping merge for {agent_id} "
@@ -1566,9 +1610,10 @@ working/
             return False, False
 
         # Step 2: Check if fallback mode - only sync in fallback mode
-        is_fallback = (
-            hasattr(self, "_fallback_agents") and agent_id in self._fallback_agents
-        )
+        # Use filesystem detection (not in-memory state) for cross-worker safety
+        agent_dir = f"{self.working_dir}/{agent_id}"
+        mode = await self._detect_agent_mode(agent_dir)
+        is_fallback = mode == "fallback"
 
         if is_fallback:
             # Fallback mode: sync delivery state back to agent's working directory
