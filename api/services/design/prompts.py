@@ -45,11 +45,11 @@ DESIGN_RENDER_TOOL = {
                         },
                         "width": {
                             "type": "integer",
-                            "description": "画布宽度，桌面端 1440，移动端 375",
+                            "description": "画布宽度，根据内容选择：完整网站/后台 1440，移动端 375，独立组件（计算器、登录卡片等）用贴合内容的宽度如 400-500",
                         },
                         "height": {
                             "type": "integer",
-                            "description": "画布高度，桌面端 900，移动端 812",
+                            "description": "画布高度，根据内容选择：完整网站 900，移动端 812，独立组件用贴合内容的高度如 600-700",
                         },
                         "elements": {
                             "type": "array",
