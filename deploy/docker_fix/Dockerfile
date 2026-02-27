@@ -27,15 +27,11 @@ RUN printf '#!/bin/bash\nuvicorn app:app --app-dir=/agentscope_runtime --host=0.
 RUN npm install -g @anthropic-ai/claude-code && \
     claude --version
 
-# Grant node user sudo for package management (sandbox environment)
-# This allows Claude Code to install additional tools at runtime
+# Grant node user full sudo access (this is an isolated sandbox container)
+# Claude Code needs to install tools at runtime (e.g. playwright, python packages)
+# depending on what the task requires
 RUN echo "node ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/node-all && \
     chmod 440 /etc/sudoers.d/node-all
-
-# Pre-install Playwright with Chromium for browser-based acceptance testing
-# This avoids ~2min download on every acceptance run
-RUN npx playwright install --with-deps chromium 2>/dev/null && \
-    npx playwright install-deps chromium 2>/dev/null || true
 
 # Prepare for non-root Claude Code execution
 # The 'node' user (uid=1000) already exists in the base image

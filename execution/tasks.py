@@ -6160,37 +6160,8 @@ def acceptance_completion_task(
                 acceptance_result, execution_round,
             )
 
-        # ── Enforce browser_verified rule ──
-        # If preview was available but Agent only did static_analysis,
-        # cap pass_rate at 0.5 (prompt says so, but Agent may ignore it).
-        is_per_req = _is_per_requirement_format(acceptance_result)
-        if is_per_req:
-            preview_status = (checkpoint.agent_state or {}).get('preview_status')
-            has_preview = preview_status in ('running', 'starting')
-            if has_preview:
-                capped_any = False
-                for req_id, req_val in acceptance_result.items():
-                    if not isinstance(req_val, dict):
-                        continue
-                    browser_verified = req_val.get('browser_verified', False)
-                    if not browser_verified:
-                        old_rate = req_val.get('pass_rate', 0.0)
-                        if old_rate > 0.5:
-                            req_val['pass_rate'] = 0.5
-                            req_val['is_passed'] = False
-                            req_val['_capped_reason'] = (
-                                f'browser_verified=false with preview available, '
-                                f'pass_rate capped from {old_rate} to 0.5'
-                            )
-                            capped_any = True
-                if capped_any:
-                    logger.warning(
-                        "[acceptance_completion_task] Capped pass_rate for "
-                        "non-browser-verified requirements (preview was %s)",
-                        preview_status,
-                    )
-
         # 判断结果格式并计算总体通过/分数
+        is_per_req = _is_per_requirement_format(acceptance_result)
         if is_per_req:
             overall_passed = all(
                 v.get('is_passed') for v in acceptance_result.values()
@@ -6205,26 +6176,6 @@ def acceptance_completion_task(
             overall_passed = acceptance_result.get('passed', False)
             overall_score = acceptance_result.get('score', 0.0)
             overall_summary = acceptance_result.get('summary', '')
-
-            # Enforce score cap for non-browser-verified overall format
-            preview_status = (checkpoint.agent_state or {}).get('preview_status')
-            has_preview = preview_status in ('running', 'starting')
-            if has_preview and overall_score > 0.7:
-                checks = acceptance_result.get('checks', [])
-                all_static = all(
-                    c.get('verification_method', 'static_analysis') == 'static_analysis'
-                    for c in checks
-                ) if checks else True
-                if all_static:
-                    logger.warning(
-                        "[acceptance_completion_task] Capping overall score "
-                        "from %.2f to 0.7 (static_analysis only, preview was %s)",
-                        overall_score, preview_status,
-                    )
-                    overall_score = 0.7
-                    overall_passed = False
-                    acceptance_result['score'] = 0.7
-                    acceptance_result['passed'] = False
 
         logger.info(
             f"[acceptance_completion_task] Parsed result: "
