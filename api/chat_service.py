@@ -498,14 +498,23 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
 
 ### decisions.generate_prototype 触发条件
 
-**【立即触发】场景 1: 用户请求设计** → generate_prototype = true, prototype_action = "create"
-当用户消息包含以下任意关键词时，**必须立即触发**，不论需求是否完善：
+**【立即触发】场景 1: 用户请求设计或涉及前端/网页/APP 开发** → generate_prototype = true, prototype_action = "create"
+当用户消息满足以下**任一条件**时，**必须立即触发**，不论需求是否完善：
+
+条件A - 明确设计关键词：
 - 设计、原型、原型图、原型设计、UI、UI设计
 - 界面、界面设计、页面设计、页面
 - 登录页、首页、详情页、落地页、注册页
 - 设计稿、视觉设计、wireframe、mockup
 
-**重要**：即使需求信息不完整，只要用户明确请求设计，就必须 generate_prototype = true。
+条件B - 前端/网页/APP 开发（即使用词是"写/做/开发/实现"）：
+- 用户请求开发 网页、网站、H5、小程序、APP、前端页面
+- 且需求描述涉及 UI 外观（按钮、布局、输入框、表格、卡片、列表等）
+- 例如："写一个计算器网页，要有按钮布局" → 触发
+- 例如："做一个待办事项应用" → 触发（APP 类前端项目）
+- 例如："开发一个博客系统" → 触发（有前端页面）
+
+**重要**：即使需求信息不完整，只要用户明确请求设计或开发前端/网页项目，就必须 generate_prototype = true。
 设计可以基于有限信息先生成一版，后续再根据用户反馈修改。
 
 **场景 2: 需求变更影响设计** → generate_prototype = true, prototype_action = "modify"
@@ -539,6 +548,16 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
 → generate_prototype = true
 → prototype_action = "modify"
 → trigger_reason = "微信登录需要在界面上加入入口"
+
+用户: "写一个简单的计算器网页，支持加减乘除，要有清晰的按钮布局"
+→ generate_prototype = true
+→ prototype_action = "create"
+→ trigger_reason = "网页开发项目，涉及按钮布局等UI元素"
+
+用户: "做一个待办事项管理应用"
+→ generate_prototype = true
+→ prototype_action = "create"
+→ trigger_reason = "APP类前端项目，需要界面原型"
 
 用户: "后端用 Java 实现"
 → generate_prototype = false
