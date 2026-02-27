@@ -3534,42 +3534,59 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
     cutoff = tz.now() - timedelta(minutes=max_age_minutes)
 
     # --- Phase 1: Recover 'completed' checkpoints with interrupted post-completion ---
-    completed_orphans = ExecutionCheckpoint.objects.filter(
-        status='completed',
-        updated_at__lt=cutoff,
-    ).select_related('execution_round')
+    # Only load lightweight fields to avoid OOM on large llm_messages/tool_results.
+    # Also restrict to checkpoints whose execution_round is still 'running'.
+    running_round_ids = list(
+        ExecutionRound.objects.filter(status='running')
+        .values_list('id', flat=True)
+    )
 
     recovered_completed = 0
-    for cp in completed_orphans:
-        er = cp.execution_round
-        if er.status != 'running':
-            continue
+    if running_round_ids:
+        completed_orphan_ids = list(
+            ExecutionCheckpoint.objects.filter(
+                status='completed',
+                updated_at__lt=cutoff,
+                execution_round_id__in=running_round_ids,
+            ).values_list('id', flat=True)[:100]  # cap to avoid huge queries
+        )
 
-        tgs = er.task_graph_state or {}
-        completed_nodes = tgs.get('completed_nodes', [])
+        for cp_id in completed_orphan_ids:
+            cp = ExecutionCheckpoint.objects.only(
+                'id', 'execution_round_id', 'node_id', 'agent_id',
+                'status', 'updated_at',
+            ).select_related('execution_round').get(id=cp_id)
+            er = cp.execution_round
 
-        if cp.node_id and cp.node_id not in completed_nodes:
-            age_min = (tz.now() - cp.updated_at).total_seconds() / 60
-            logger.warning(
-                f"[RecoverCheckpoints] Found completed checkpoint {cp.id} "
-                f"with unfinished node {cp.node_id} (agent={cp.agent_id}, "
-                f"age={age_min:.0f}min). Triggering agent_completion_handler."
-            )
-            try:
-                agent_completion_handler.delay(
-                    str(er.id), cp.agent_id, cp.node_id,
+            tgs = er.task_graph_state or {}
+            completed_nodes = tgs.get('completed_nodes', [])
+
+            if cp.node_id and cp.node_id not in completed_nodes:
+                age_min = (tz.now() - cp.updated_at).total_seconds() / 60
+                logger.warning(
+                    f"[RecoverCheckpoints] Found completed checkpoint {cp.id} "
+                    f"with unfinished node {cp.node_id} (agent={cp.agent_id}, "
+                    f"age={age_min:.0f}min). Triggering agent_completion_handler."
                 )
-                recovered_completed += 1
-            except Exception as e:
-                logger.error(
-                    f"[RecoverCheckpoints] Failed to trigger completion "
-                    f"for checkpoint {cp.id}: {e}"
-                )
+                try:
+                    agent_completion_handler.delay(
+                        str(er.id), cp.agent_id, cp.node_id,
+                    )
+                    recovered_completed += 1
+                except Exception as e:
+                    logger.error(
+                        f"[RecoverCheckpoints] Failed to trigger completion "
+                        f"for checkpoint {cp.id}: {e}"
+                    )
 
     # --- Phase 2: Recover stuck 'suspended' checkpoints ---
+    # Use .only() to exclude large JSON fields (llm_messages, tool_results, agent_state)
     stuck = ExecutionCheckpoint.objects.filter(
         status='suspended',
         updated_at__lt=cutoff,
+    ).only(
+        'id', 'execution_round_id', 'node_id', 'agent_id',
+        'status', 'updated_at',
     ).select_related('execution_round')
 
     if not stuck.exists() and recovered_completed == 0:
