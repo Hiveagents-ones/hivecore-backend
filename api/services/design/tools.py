@@ -157,6 +157,17 @@ async def design_prototype_tool(
     session.is_streaming = True
     await sync_to_async(session.save)(update_fields=["is_streaming", "updated_at"])
 
+    # Yield session ID immediately so frontend can connect Design SSE early
+    yield ToolResponse(
+        content="design_session_ready",
+        metadata={
+            "session_id": str(session.id),
+            "action": action,
+        },
+        is_streaming=True,
+        is_last=False,
+    )
+
     # Initialize state manager
     state_manager = DesignStateManager(session)
 
@@ -211,14 +222,20 @@ async def design_prototype_tool(
                     logger.warning(f"Failed to apply operation: {result.error}")
                     continue
 
-                # Push SSE event
-                publish_design_operation(
-                    design_session_id=str(session.id),
-                    tenant_id=tenant_id,
-                    operation=op,
-                    version=session.version,
-                    project_id=str(project_id),
-                )
+                # Increment in-memory version for each operation
+                session.version += 1
+
+                # Push SSE event (non-blocking: don't let Redis failure stall LLM stream)
+                try:
+                    publish_design_operation(
+                        design_session_id=str(session.id),
+                        tenant_id=tenant_id,
+                        operation=op,
+                        version=session.version,
+                        project_id=str(project_id),
+                    )
+                except Exception as pub_err:
+                    logger.warning(f"Failed to publish design operation: {pub_err}")
 
                 # Yield streaming response
                 yield ToolResponse(
@@ -237,13 +254,17 @@ async def design_prototype_tool(
                 op = json.loads(buffer.strip())
                 result = state_manager.apply_operation(op)
                 if result.success:
-                    publish_design_operation(
-                        design_session_id=str(session.id),
-                        tenant_id=tenant_id,
-                        operation=op,
-                        version=session.version,
-                        project_id=str(project_id),
-                    )
+                    session.version += 1
+                    try:
+                        publish_design_operation(
+                            design_session_id=str(session.id),
+                            tenant_id=tenant_id,
+                            operation=op,
+                            version=session.version,
+                            project_id=str(project_id),
+                        )
+                    except Exception as pub_err:
+                        logger.warning(f"Failed to publish design operation: {pub_err}")
                     yield ToolResponse(
                         content=json.dumps(op, ensure_ascii=False),
                         is_streaming=True,
@@ -262,7 +283,23 @@ async def design_prototype_tool(
             update_fields=["is_streaming", "status", "updated_at"]
         )
 
+        state = state_manager.get_state()
+
+        # Yield final response FIRST (before EPGZ generation/upload)
+        # This unblocks the frontend design_done event immediately
+        yield ToolResponse(
+            content=f"设计已完成，共 {len(state.get('pages', []))} 个页面，{len(state.get('elements', {}))} 个元素。",
+            metadata={
+                "session_id": str(session.id),
+                "version": session.version,
+                "epgz_url": None,
+            },
+            is_streaming=True,
+            is_last=True,
+        )
+
         # Generate EPGZ file, upload to S3, and cache locally
+        # This runs AFTER design_done is sent, so it doesn't block the user
         epgz_url, epgz_cache_path = await _generate_upload_and_cache_epgz(
             session=session,
             state_manager=state_manager,
@@ -282,8 +319,7 @@ async def design_prototype_tool(
         if len(update_fields) > 1:
             await sync_to_async(session.save)(update_fields=update_fields)
 
-        # Publish completion event
-        state = state_manager.get_state()
+        # Publish completion event via Redis (reaches frontend through Design SSE)
         publish_design_completed(
             design_session_id=str(session.id),
             tenant_id=tenant_id,
@@ -292,18 +328,6 @@ async def design_prototype_tool(
             page_count=len(state.get("pages", [])),
             element_count=len(state.get("elements", {})),
             project_id=str(project_id),
-        )
-
-        # Final response
-        yield ToolResponse(
-            content=f"设计已完成，共 {len(state.get('pages', []))} 个页面，{len(state.get('elements', {}))} 个元素。",
-            metadata={
-                "session_id": str(session.id),
-                "version": session.version,
-                "epgz_url": epgz_url,
-            },
-            is_streaming=True,
-            is_last=True,
         )
 
     except Exception as e:
@@ -359,7 +383,7 @@ async def _stream_llm_design(
                     model=model,
                     system=system_prompt,
                     messages=[{"role": "user", "content": user_prompt}],
-                    max_tokens=4096,
+                    max_tokens=8192,
                 ) as stream:
                     for text in stream.text_stream:
                         yield text
@@ -373,7 +397,7 @@ async def _stream_llm_design(
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
-                    max_tokens=4096,
+                    max_tokens=8192,
                     stream=True,
                 )
                 for chunk in response:

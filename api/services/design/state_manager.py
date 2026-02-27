@@ -305,8 +305,9 @@ class DesignStateManager:
             if key in self.state.elements[element_id]:
                 old_values[key] = self.state.elements[element_id][key]
 
-        # Apply changes
-        self.state.elements[element_id].update(changes)
+        # Apply changes (filter out None values to avoid overwriting valid properties)
+        filtered_changes = {k: v for k, v in changes.items() if v is not None}
+        self.state.elements[element_id].update(filtered_changes)
         self.operation_history.append(op)
 
         inverse_op = {
@@ -344,6 +345,12 @@ class DesignStateManager:
         # Store element for inverse operation
         deleted_element = copy.deepcopy(self.state.elements[element_id])
         del self.state.elements[element_id]
+
+        # Clean up references from group children
+        for elem in self.state.elements.values():
+            if elem.get("type") == "group" and element_id in (elem.get("children") or []):
+                elem["children"] = [c for c in elem["children"] if c != element_id]
+
         self.operation_history.append(op)
 
         inverse_op = {
@@ -366,9 +373,13 @@ class DesignStateManager:
         return f"{prefix}_{uuid.uuid4().hex[:8]}"
 
     def save(self) -> None:
-        """Save the current state to the database."""
+        """Save the current state to the database.
+
+        Note: version is expected to be incremented externally (e.g. per-operation
+        in tools.py) before calling save. This method only persists the current
+        version value.
+        """
         self.session.current_state = self.state.to_dict()
-        self.session.version += 1
         self.session.save(update_fields=["current_state", "version", "updated_at"])
 
     def get_state(self) -> dict[str, Any]:

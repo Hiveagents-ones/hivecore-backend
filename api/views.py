@@ -1020,7 +1020,21 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                             # 使用用户原始消息作为设计指令（核心改动！）
                             instructions = user_content  # 直接使用用户输入，不用 AA 重组
                             action = decisions.get('prototype_action', 'create')
-                            session_id = None  # 如果是 modify，后续可从 conversation 获取
+
+                            # For modify, look up existing design session from conversation
+                            session_id = None
+                            if action == 'modify':
+                                from api.models import DesignSession as _DS
+                                try:
+                                    existing = _DS.objects.filter(
+                                        conversation=conversation,
+                                        status__in=['active', 'completed'],
+                                    ).latest('updated_at')
+                                    session_id = str(existing.id)
+                                    logging.getLogger(__name__).info(f"[feature_decisions] Reusing existing design session: {session_id}")
+                                except _DS.DoesNotExist:
+                                    logging.getLogger(__name__).info("[feature_decisions] No existing session for modify, falling back to create")
+                                    action = 'create'
 
                             try:
                                 from api.services.design.tools import design_prototype_tool
@@ -1087,7 +1101,12 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                                         msg_type, payload = item
                                         if msg_type == 'result':
                                             response = payload
-                                            if response.is_last:
+                                            if response.content == "design_session_ready" and response.metadata:
+                                                # Session created, send sessionId to frontend early
+                                                ready_session_id = response.metadata.get('session_id')
+                                                logging.getLogger(__name__).info(f"[design_session_ready] session_id={ready_session_id}")
+                                                yield f"event: design_session_ready\ndata: {json.dumps({'session_id': ready_session_id, 'action': action})}\n\n"
+                                            elif response.is_last:
                                                 design_data = {
                                                     'content': response.content,
                                                     'session_id': response.metadata.get('session_id') if response.metadata else None,
