@@ -1,12 +1,28 @@
 # -*- coding: utf-8 -*-
 """Celery tasks for project execution."""
 import logging
+import os
 import traceback
 from celery import shared_task
 
 from backend.celery import app
 
 logger = logging.getLogger(__name__)
+
+
+def _file_debug(msg: str) -> None:
+    """Write debug message to file, bypassing Celery prefork pipe relay.
+
+    Use this when Celery worker log pipe is broken and journald shows nothing.
+    """
+    import datetime
+    try:
+        with open('/tmp/agent_reasoning_debug.log', 'a') as f:
+            ts = datetime.datetime.now().strftime('%H:%M:%S.%f')[:-3]
+            f.write(f"[{ts}] [pid={os.getpid()}] {msg}\n")
+            f.flush()
+    except Exception:
+        pass
 
 
 def _is_cancelled(execution_round_id: str, task_name: str) -> bool:
@@ -4151,11 +4167,14 @@ def agent_reasoning_task(
         return rss_mb
 
     _log_rss("task_start")
+    _file_debug(f">>> agent_reasoning_task ENTER: agent={agent_id}, node={node_id}, round={execution_round_id}, ckpt={checkpoint_id}")
 
     # Early exit if cancelled
     if _is_cancelled(execution_round_id, 'agent_reasoning_task'):
+        _file_debug(f"EARLY EXIT: _is_cancelled=True for round={execution_round_id}")
         return {'status': 'cancelled'}
 
+    _file_debug(f"_is_cancelled=False, proceeding")
     logger.info(
         f"[agent_reasoning_task] Agent {agent_id} "
         f"{'resuming from checkpoint' if checkpoint_id else 'starting fresh'}"
@@ -4166,11 +4185,15 @@ def agent_reasoning_task(
             'project', 'tenant'
         ).get(id=execution_round_id)
     except ExecutionRound.DoesNotExist:
+        _file_debug(f"ERROR: ExecutionRound {execution_round_id} not found")
         logger.error(f"ExecutionRound {execution_round_id} not found")
         return {'status': 'error', 'error': 'ExecutionRound not found'}
 
+    _file_debug(f"ExecutionRound loaded: status={execution_round.status}, project={execution_round.project_id}")
+
     # Check if ECS context is available
     if not execution_round.ecs_context:
+        _file_debug(f"ERROR: No ECS context for round {execution_round_id}")
         logger.error(f"No ECS context for round {execution_round_id}")
         return {'status': 'error', 'error': 'No ECS context'}
 
@@ -4182,6 +4205,7 @@ def agent_reasoning_task(
         workspace_path = execution_round.ecs_context.get('workspace', '/workspace')
         cluster = execution_round.ecs_context.get('cluster', 'hivecore-cluster')
         region = execution_round.ecs_context.get('region', 'ap-northeast-1')
+        _file_debug(f"ECS context: task_arn={task_arn}, cluster={cluster}")
 
         # Create workspace instance and attach to existing ECS task
         workspace = AWSRuntimeWorkspace(
@@ -4191,7 +4215,9 @@ def agent_reasoning_task(
             cluster_name=cluster,
             region=region,
         )
+        _file_debug(f"Attaching to ECS task_arn={task_arn}...")
         async_to_sync(workspace.attach)(task_arn)
+        _file_debug(f"ECS attach OK")
         _log_rss("after_attach")
 
         # 为 Agent 创建独立的 worktree 工作目录
@@ -4348,6 +4374,7 @@ def agent_reasoning_task(
             logger.warning(f"[agent_reasoning_task] Failed to load design context: {e}")
 
         _log_rss("before_create_agent")
+        _file_debug(f"Creating agent: agent_id={agent_id}, node_id={node_id}")
         agent = create_agent_for_task(
             agent_id=agent_id,
             node_id=node_id,
@@ -4359,6 +4386,7 @@ def agent_reasoning_task(
             has_multimodal_mcp=True,
         )
         _log_rss("after_create_agent")
+        _file_debug(f"Agent created OK: {type(agent).__name__}")
 
         # Create SteppedReActExecutor
         executor = SteppedReActExecutor(
@@ -4505,11 +4533,13 @@ def agent_reasoning_task(
 
         # Execute single step
         _log_rss("before_llm_step")
+        _file_debug(f"Executing step: initial_msg={'YES' if initial_msg else 'NO'}, tool_results={bool(tool_results)}")
         step_result = async_to_sync(executor.step)(
             input_msg=initial_msg,
             tool_results=tool_results,
         )
         _log_rss("after_llm_step")
+        _file_debug(f"Step result: status={step_result.status.value}, iteration={step_result.current_iteration}, tool_calls={len(step_result.tool_calls)}")
 
         logger.info(
             f"[agent_reasoning_task] Step result: status={step_result.status.value}, "
@@ -4741,8 +4771,9 @@ def agent_reasoning_task(
 
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}"
+        _file_debug(f"EXCEPTION: {error_msg}")
+        _file_debug(f"TRACEBACK: {traceback.format_exc()}")
         logger.error(f"[agent_reasoning_task] Failed: {error_msg}")
-        import traceback
         logger.error(f"[agent_reasoning_task] Traceback: {traceback.format_exc()}")
 
         # 触发 completion handler 防止 node 永远卡在 running_nodes
@@ -4754,6 +4785,7 @@ def agent_reasoning_task(
         return {'status': 'error', 'error': error_msg}
 
     finally:
+        _file_debug(f"<<< agent_reasoning_task FINALLY: agent={agent_id}, node={node_id}")
         # ============ 内存泄漏防治：清理进程级单例和资源 ============
         # Celery prefork 模式下，子进程复用多次，必须在每个任务结束后
         # 清理进程级单例的累积数据，防止 OOM。
