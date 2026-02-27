@@ -3494,6 +3494,10 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
     marks it as failed and — if no other checkpoints for the same round
     are still in-flight — marks the execution round as failed too.
 
+    Also recovers 'completed' checkpoints whose post-completion steps
+    (commit + merge + completion handler) were interrupted by OOM or
+    other crashes.
+
     This handles the case where the container-side Task Agent crashes,
     the HTTP callback is lost, or the ClaudeCode subprocess hangs past
     its timeout.
@@ -3513,12 +3517,46 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
 
     cutoff = tz.now() - timedelta(minutes=max_age_minutes)
 
+    # --- Phase 1: Recover 'completed' checkpoints with interrupted post-completion ---
+    completed_orphans = ExecutionCheckpoint.objects.filter(
+        status='completed',
+        updated_at__lt=cutoff,
+    ).select_related('execution_round')
+
+    recovered_completed = 0
+    for cp in completed_orphans:
+        er = cp.execution_round
+        if er.status != 'running':
+            continue
+
+        tgs = er.task_graph_state or {}
+        completed_nodes = tgs.get('completed_nodes', [])
+
+        if cp.node_id and cp.node_id not in completed_nodes:
+            age_min = (tz.now() - cp.updated_at).total_seconds() / 60
+            logger.warning(
+                f"[RecoverCheckpoints] Found completed checkpoint {cp.id} "
+                f"with unfinished node {cp.node_id} (agent={cp.agent_id}, "
+                f"age={age_min:.0f}min). Triggering agent_completion_handler."
+            )
+            try:
+                agent_completion_handler.delay(
+                    str(er.id), cp.agent_id, cp.node_id,
+                )
+                recovered_completed += 1
+            except Exception as e:
+                logger.error(
+                    f"[RecoverCheckpoints] Failed to trigger completion "
+                    f"for checkpoint {cp.id}: {e}"
+                )
+
+    # --- Phase 2: Recover stuck 'suspended' checkpoints ---
     stuck = ExecutionCheckpoint.objects.filter(
         status='suspended',
         updated_at__lt=cutoff,
     ).select_related('execution_round')
 
-    if not stuck.exists():
+    if not stuck.exists() and recovered_completed == 0:
         logger.info("[RecoverCheckpoints] No stuck checkpoints found")
         return {'status': 'ok', 'recovered_checkpoints': 0, 'recovered_rounds': 0}
 
@@ -3557,6 +3595,7 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
     result = {
         'status': 'ok',
         'recovered_checkpoints': recovered_cps,
+        'recovered_completed': recovered_completed,
         'recovered_rounds': len(recovered_rounds),
         'round_ids': list(recovered_rounds),
     }
@@ -4296,6 +4335,35 @@ def agent_reasoning_task(
             # (set atomically by ToolCallbackView via try_mark_resuming).
             # If another worker already picked it up, skip.
             if checkpoint.status not in ('resuming', 'suspended'):
+                # Special case: checkpoint completed but post-completion steps
+                # (commit + merge + completion handler) were interrupted (e.g. OOM).
+                # Detect this by checking if the node is still not in completed_nodes.
+                if checkpoint.status == 'completed':
+                    try:
+                        er = ExecutionRound.objects.get(id=execution_round_id)
+                        tgs = er.task_graph_state or {}
+                        completed_nodes = tgs.get('completed_nodes', [])
+                        if node_id not in completed_nodes:
+                            logger.warning(
+                                f"[agent_reasoning_task] Checkpoint {checkpoint_id} "
+                                f"status=completed but node {node_id} not in "
+                                f"completed_nodes — post-completion was interrupted. "
+                                f"Triggering agent_completion_handler to resume."
+                            )
+                            agent_completion_handler.delay(
+                                execution_round_id, agent_id, node_id,
+                            )
+                            return {
+                                'status': 'recovered',
+                                'reason': 'post_completion_interrupted',
+                                'node_id': node_id,
+                            }
+                    except Exception as recover_err:
+                        logger.error(
+                            f"[agent_reasoning_task] Failed recovery check "
+                            f"for completed checkpoint {checkpoint_id}: {recover_err}"
+                        )
+
                 logger.warning(
                     f"[agent_reasoning_task] Checkpoint {checkpoint_id} "
                     f"status={checkpoint.status}, expected resuming/suspended, "
