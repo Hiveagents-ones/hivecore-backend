@@ -4019,7 +4019,7 @@ def execute_tool_task_async(
         'execution_round_id': str(execution_round_id),
         'tool_call': tool_call,
         'callback_url': callback_url,
-        'timeout': 3600,  # 1 小时
+        'timeout': 600,  # 10 分钟（避免 Claude Code 启动长进程导致挂起）
         'is_acceptance': is_acceptance,
         'worktree_dir': worktree_dir,
         'agent_id': agent_id,
@@ -4992,8 +4992,21 @@ def agent_completion_handler(
                 'merge_status': merge_status,
             }
         worktree_id = f"{agent_id}_{node_id}"
-        logger.info(f"{tag} Parallel mode: triggering merge_agent_task for {worktree_id}")
-        merge_agent_task.delay(execution_round_id, agent_id, node_id, worktree_id)
+        # Read retry_count from node metadata (set by _send_conflict_to_agent)
+        merge_retry_count = 0
+        for nd in task_graph_state.get('nodes', []):
+            if nd.get('node_id') == node_id:
+                mc = (nd.get('metadata') or {}).get('merge_conflict')
+                if mc:
+                    merge_retry_count = mc.get('retry_count', 0)
+                break
+        logger.info(
+            f"{tag} Parallel mode: triggering merge_agent_task for {worktree_id} "
+            f"(retry_count={merge_retry_count})"
+        )
+        merge_agent_task.delay(
+            execution_round_id, agent_id, node_id, worktree_id, merge_retry_count,
+        )
         return {
             'status': 'merge_triggered',
             'completed_count': completed_count,
@@ -5282,9 +5295,11 @@ def _send_conflict_to_agent(execution_round_id, agent_id, node_id, worktree_id,
                 running.append(node_id)
             tgs['running_nodes'] = running
 
-            # Update merge_queue
+            # Update merge_queue — reset to 'pending' so agent_completion_handler
+            # will re-trigger merge_agent_task when the agent completes.
+            # The retry_count is stored in node metadata['merge_conflict'].
             merge_queue = tgs.get('merge_queue', {})
-            merge_queue[node_id] = f'conflict_retry_{retry_count}'
+            merge_queue[node_id] = 'pending'
             tgs['merge_queue'] = merge_queue
 
             # Store conflict info in node metadata for agent prompt injection
