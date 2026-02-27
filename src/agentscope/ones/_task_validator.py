@@ -30,6 +30,10 @@ def _log_validation(
     *,
     level: str = "info",
     prefix: str = "[TaskValidator]",
+    hub: Any = None,
+    event_type: str | None = None,
+    metadata: dict | None = None,
+    project_id: str | None = None,
 ) -> None:
     """Log validation message with real-time output.
 
@@ -37,6 +41,10 @@ def _log_validation(
         msg: Message to log.
         level: Log level (info, warning, error).
         prefix: Prefix for the message.
+        hub: Optional ObservabilityHub instance for timeline tracking.
+        event_type: Optional timeline event type for ObservabilityHub.
+        metadata: Optional metadata for timeline event.
+        project_id: Optional project ID for timeline event.
     """
     timestamp = _time_module.strftime("%H:%M:%S")
     formatted = f"{timestamp} | {prefix} {msg}"
@@ -47,6 +55,23 @@ def _log_validation(
         logger.error(msg)
     else:
         logger.info(msg)
+
+    # Record to ObservabilityHub if provided
+    if hub is not None and event_type is not None:
+        try:
+            from datetime import datetime
+            from ..observability._types import TimelineEvent
+
+            event = TimelineEvent(
+                timestamp=datetime.now(),
+                event_type=event_type,  # type: ignore[arg-type]
+                project_id=project_id,
+                agent_id="task_validator",
+                metadata={"message": msg, **(metadata or {})},
+            )
+            hub.record_timeline_event(event)
+        except Exception:
+            pass  # Don't fail on observability errors
 
 
 @dataclass
@@ -85,6 +110,8 @@ class TaskLevelValidator:
         container_id: str | None = None,
         container_workspace: str = "/workspace/working",
         validation_timeout: float = 30.0,
+        hub: Any = None,
+        project_id: str | None = None,
     ) -> None:
         """Initialize the validator.
 
@@ -93,11 +120,15 @@ class TaskLevelValidator:
             container_id: Docker container ID for container mode.
             container_workspace: Workspace path inside the container.
             validation_timeout: Timeout for validation commands.
+            hub: ObservabilityHub instance for timeline tracking.
+            project_id: Project ID for timeline events.
         """
         self.workspace_dir = Path(workspace_dir)
         self.container_id = container_id
         self.container_workspace = container_workspace
         self.validation_timeout = validation_timeout
+        self._hub = hub
+        self._project_id = project_id
 
         # Track which validations have passed for incremental checks
         self._passed_validations: dict[str, TaskValidationResult] = {}
@@ -128,15 +159,24 @@ class TaskLevelValidator:
             TaskValidationResult with pass/fail status and errors
         """
         if requirement is None:
+            _log_validation(
+                f"[{node_id}] 跳过任务验收 (无需求)",
+                hub=self._hub,
+                event_type="task_validation_skip",
+                metadata={"node_id": node_id},
+                project_id=self._project_id,
+            )
             return TaskValidationResult(passed=True, validation_type="skipped")
 
         errors: list[str] = []
         warnings: list[str] = []
 
-        logger.info(
-            "[%s] 开始任务级验收 (容器模式: %s)",
-            node_id,
-            self.is_container_mode,
+        _log_validation(
+            f"[{node_id}] 开始任务级验收 (容器模式: {self.is_container_mode})",
+            hub=self._hub,
+            event_type="task_validation_start",
+            metadata={"node_id": node_id, "container_mode": self.is_container_mode},
+            project_id=self._project_id,
         )
 
         # Check for different error/timeout types from Claude Code output
@@ -169,15 +209,28 @@ class TaskLevelValidator:
             validation_type="output_check",
         )
 
-        # Log result
+        # Log result with observability
         if result.passed:
-            logger.info("[%s] ✓ 任务验收通过", node_id)
+            _log_validation(
+                f"[{node_id}] ✓ 任务验收通过",
+                hub=self._hub,
+                event_type="task_validation_pass",
+                metadata={"node_id": node_id, "validation_type": "output_check"},
+                project_id=self._project_id,
+            )
             self._passed_validations[node_id] = result
         else:
-            logger.warning(
-                "[%s] ✗ 任务验收失败: %s",
-                node_id,
-                result.error_summary,
+            _log_validation(
+                f"[{node_id}] ✗ 任务验收失败: {result.error_summary}",
+                level="error",
+                hub=self._hub,
+                event_type="task_validation_fail",
+                metadata={
+                    "node_id": node_id,
+                    "validation_type": "output_check",
+                    "errors": result.errors,
+                },
+                project_id=self._project_id,
             )
 
         return result
@@ -337,9 +390,22 @@ class TaskLevelValidator:
             TaskValidationResult with pass/fail status and errors
         """
         if requirement is None:
+            _log_validation(
+                f"[{node_id}] 跳过主动验证 (无需求)",
+                hub=self._hub,
+                event_type="task_validation_skip",
+                metadata={"node_id": node_id, "validation_type": "active"},
+                project_id=self._project_id,
+            )
             return TaskValidationResult(passed=True, validation_type="skipped")
 
-        _log_validation(f"[{node_id}] 🔍 开始主动验证...")
+        _log_validation(
+            f"[{node_id}] 🔍 开始主动验证...",
+            hub=self._hub,
+            event_type="task_validation_start",
+            metadata={"node_id": node_id, "validation_type": "active"},
+            project_id=self._project_id,
+        )
 
         try:
             from agentscope.scripts._claude_code import claude_code_edit
@@ -347,6 +413,10 @@ class TaskLevelValidator:
             _log_validation(
                 f"[{node_id}] ⚠ claude_code_edit 不可用，跳过主动验证",
                 level="warning",
+                hub=self._hub,
+                event_type="task_validation_skip",
+                metadata={"node_id": node_id, "reason": "claude_code_edit unavailable"},
+                project_id=self._project_id,
             )
             return TaskValidationResult(passed=True, validation_type="skipped")
 
@@ -413,9 +483,23 @@ class TaskLevelValidator:
                 _log_validation(
                     f"[{node_id}] ✗ 主动验证失败: {failure_msg}",
                     level="error",
+                    hub=self._hub,
+                    event_type="task_validation_fail",
+                    metadata={
+                        "node_id": node_id,
+                        "validation_type": "active",
+                        "failure_reason": failure_msg,
+                    },
+                    project_id=self._project_id,
                 )
             elif "[VALIDATION_PASSED]" in result_text:
-                _log_validation(f"[{node_id}] ✓ 主动验证通过")
+                _log_validation(
+                    f"[{node_id}] ✓ 主动验证通过",
+                    hub=self._hub,
+                    event_type="task_validation_pass",
+                    metadata={"node_id": node_id, "validation_type": "active"},
+                    project_id=self._project_id,
+                )
             elif "[ERROR]" in result_text:
                 idx = result_text.find("[ERROR]")
                 snippet = result_text[idx : idx + 300].split("\n")[0]
@@ -423,6 +507,14 @@ class TaskLevelValidator:
                 _log_validation(
                     f"[{node_id}] ✗ 验证过程出错: {snippet}",
                     level="error",
+                    hub=self._hub,
+                    event_type="task_validation_fail",
+                    metadata={
+                        "node_id": node_id,
+                        "validation_type": "active",
+                        "error_snippet": snippet,
+                    },
+                    project_id=self._project_id,
                 )
             else:
                 # No explicit marker - assume passed with warning
@@ -430,6 +522,14 @@ class TaskLevelValidator:
                 _log_validation(
                     f"[{node_id}] ⚠ 验证完成但未返回明确结果",
                     level="warning",
+                    hub=self._hub,
+                    event_type="task_validation_pass",
+                    metadata={
+                        "node_id": node_id,
+                        "validation_type": "active",
+                        "ambiguous": True,
+                    },
+                    project_id=self._project_id,
                 )
 
             validation_result = TaskValidationResult(
@@ -448,6 +548,15 @@ class TaskLevelValidator:
             _log_validation(
                 f"[{node_id}] ✗ 主动验证超时 ({validation_timeout}s)",
                 level="error",
+                hub=self._hub,
+                event_type="task_validation_fail",
+                metadata={
+                    "node_id": node_id,
+                    "validation_type": "active",
+                    "reason": "timeout",
+                    "timeout_seconds": validation_timeout,
+                },
+                project_id=self._project_id,
             )
             return TaskValidationResult(
                 passed=False,
@@ -458,6 +567,15 @@ class TaskLevelValidator:
             _log_validation(
                 f"[{node_id}] ✗ 主动验证异常: {e}",
                 level="error",
+                hub=self._hub,
+                event_type="task_validation_fail",
+                metadata={
+                    "node_id": node_id,
+                    "validation_type": "active",
+                    "reason": "exception",
+                    "error": str(e)[:200],
+                },
+                project_id=self._project_id,
             )
             return TaskValidationResult(
                 passed=False,

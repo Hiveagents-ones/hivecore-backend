@@ -772,7 +772,7 @@ class PreviewSession(TenantModelMixin):
 
     # NOTE: preview_url is now a computed property, not a model field
     # Legacy field kept for migration compatibility
-    _preview_url_legacy = models.URLField(blank=True, db_column='preview_url')
+    _preview_url_legacy = models.URLField(blank=True)
 
     # Timing
     created_at = models.DateTimeField(auto_now_add=True)

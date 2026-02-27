@@ -672,11 +672,15 @@ class ExecutionLoop:
             except ImportError:
                 pass
 
+            hub = ObservabilityHub()
+            project_id = getattr(self, "_project_id", None)
             self._task_validator = TaskLevelValidator(
                 workspace_dir=self.workspace_dir,
                 container_id=container_id,
                 container_workspace=container_workspace,
                 validation_timeout=self.task_validation_timeout,
+                hub=hub,
+                project_id=project_id,
             )
         return self._task_validator
 
@@ -1811,7 +1815,13 @@ class ExecutionLoop:
 
                         # === TASK-LEVEL IMMEDIATE VALIDATION ===
                         if self.enable_task_validation:
-                            _log_execution(f"[{node_id}] 🔍 开始任务级验收...")
+                            _hub = ObservabilityHub()
+                            _log_execution(
+                                f"[{node_id}] 🔍 开始任务级验收...",
+                                hub=_hub,
+                                event_type="task_validation_start",
+                                metadata={"node_id": node_id},
+                            )
 
                             # Check if we have workspace with cherry-pick support
                             from ._collaborative_executor import (
@@ -1841,7 +1851,12 @@ class ExecutionLoop:
                                 )
 
                             if validation.passed:
-                                _log_execution(f"[{node_id}] ✓ 任务验收通过")
+                                _log_execution(
+                                    f"[{node_id}] ✓ 任务验收通过",
+                                    hub=_hub,
+                                    event_type="task_validation_pass",
+                                    metadata={"node_id": node_id},
+                                )
                             if not validation.passed:
                                 # Task failed validation after retries
                                 graph.mark_failed(
@@ -1851,6 +1866,12 @@ class ExecutionLoop:
                                 _log_execution(
                                     f"[MsgHub] 任务 {node_id} 验收失败 (已重试): {validation.error_summary}",
                                     level="error",
+                                    hub=_hub,
+                                    event_type="task_validation_fail",
+                                    metadata={
+                                        "node_id": node_id,
+                                        "error_summary": validation.error_summary,
+                                    },
                                 )
                                 # Continue with other tasks instead of stopping
                                 completed_tasks += 1
@@ -1934,10 +1955,19 @@ class ExecutionLoop:
             return validation
 
         # Validation failed - attempt fixes
+        _hub = ObservabilityHub()
         for retry in range(self.max_task_retries):
             _log_execution(
                 f"[{node_id}] ⚠️ 任务验收失败 (尝试 {retry + 1}/{self.max_task_retries}): {validation.error_summary}",
                 level="warning",
+                hub=_hub,
+                event_type="task_validation_fail",
+                metadata={
+                    "node_id": node_id,
+                    "retry": retry + 1,
+                    "max_retries": self.max_task_retries,
+                    "error_summary": validation.error_summary,
+                },
             )
 
             # Generate fix prompt
@@ -1951,6 +1981,13 @@ class ExecutionLoop:
             # Let the SAME agent fix the issue
             _log_execution(
                 f"[{node_id}] 🔧 Agent '{node.assigned_agent_id}' 开始修复...",
+                hub=_hub,
+                event_type="task_validation_fix",
+                metadata={
+                    "node_id": node_id,
+                    "agent_id": node.assigned_agent_id,
+                    "retry": retry + 1,
+                },
             )
 
             fix_output = await self._invoke_agent_async(
@@ -1975,6 +2012,13 @@ class ExecutionLoop:
             if validation.passed:
                 _log_execution(
                     f"[{node_id}] ✓ 修复成功 (第 {retry + 1} 次尝试)",
+                    hub=_hub,
+                    event_type="task_validation_pass",
+                    metadata={
+                        "node_id": node_id,
+                        "retry": retry + 1,
+                        "fixed": True,
+                    },
                 )
                 return validation
 
@@ -1982,6 +2026,13 @@ class ExecutionLoop:
         _log_execution(
             f"[{node_id}] ✗ 修复失败 (已达最大重试次数 {self.max_task_retries})",
             level="error",
+            hub=_hub,
+            event_type="task_validation_fail",
+            metadata={
+                "node_id": node_id,
+                "max_retries_exhausted": True,
+                "max_retries": self.max_task_retries,
+            },
         )
         return validation
 
@@ -2089,6 +2140,7 @@ du -sh {agent_dir}/* 2>/dev/null || true
         """
         from ._task_validator import TaskValidationResult
 
+        _hub = ObservabilityHub()
         max_retries = self.max_task_retries
         validation = None  # Initialize to avoid UnboundLocalError
 
@@ -2176,6 +2228,9 @@ du -sh {agent_dir}/* 2>/dev/null || true
             # Step 4: Validate in delivery directory
             _log_execution(
                 f"[{node_id}] 🔍 在 delivery 目录验收...",
+                hub=_hub,
+                event_type="task_validation_start",
+                metadata={"node_id": node_id, "validation_type": "cherry_pick"},
             )
 
             validator = self.get_task_validator()
@@ -2192,6 +2247,9 @@ du -sh {agent_dir}/* 2>/dev/null || true
             if validation.passed:
                 _log_execution(
                     f"[{node_id}] ✓ 验收通过",
+                    hub=_hub,
+                    event_type="task_validation_pass",
+                    metadata={"node_id": node_id, "validation_type": "cherry_pick"},
                 )
 
                 # === Upload delivery files to S3 via presigned URLs ===
@@ -2287,6 +2345,14 @@ du -sh {agent_dir}/* 2>/dev/null || true
             _log_execution(
                 f"[{node_id}] ⚠️ 验收失败 (尝试 {retry + 1}/{max_retries + 1}): {validation.error_summary}",
                 level="warning",
+                hub=_hub,
+                event_type="task_validation_fail",
+                metadata={
+                    "node_id": node_id,
+                    "retry": retry + 1,
+                    "max_retries": max_retries + 1,
+                    "error_summary": validation.error_summary,
+                },
             )
 
             if retry < max_retries:
@@ -2322,6 +2388,13 @@ du -sh {agent_dir}/* 2>/dev/null || true
                 # Let agent fix in worktree
                 _log_execution(
                     f"[{node_id}] 🔧 Agent '{agent_id}' 开始修复...",
+                    hub=_hub,
+                    event_type="task_validation_fix",
+                    metadata={
+                        "node_id": node_id,
+                        "agent_id": agent_id,
+                        "retry": retry + 1,
+                    },
                 )
                 await self._invoke_agent_async(
                     agent_id,
@@ -2336,6 +2409,13 @@ du -sh {agent_dir}/* 2>/dev/null || true
         _log_execution(
             f"[{node_id}] ✗ 验收失败 (已达最大重试次数)",
             level="error",
+            hub=_hub,
+            event_type="task_validation_fail",
+            metadata={
+                "node_id": node_id,
+                "max_retries_exhausted": True,
+                "max_retries": max_retries,
+            },
         )
         return TaskValidationResult(
             passed=False,

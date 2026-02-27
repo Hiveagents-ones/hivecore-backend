@@ -118,6 +118,11 @@ class TimelineEvent:
             - acceptance_start, acceptance_end: Acceptance validation lifecycle
             - acceptance_step: Acceptance validation step progress
             - acceptance_check: Individual validation check result
+            - task_validation_start: Task-level validation started
+            - task_validation_pass: Task-level validation passed
+            - task_validation_fail: Task-level validation failed
+            - task_validation_fix: Agent fixing after validation failure
+            - task_validation_skip: Task-level validation skipped
         project_id (`str | None`):
             The project this event belongs to.
         agent_id (`str | None`):
@@ -138,6 +143,11 @@ class TimelineEvent:
         "acceptance_end",
         "acceptance_step",
         "acceptance_check",
+        "task_validation_start",
+        "task_validation_pass",
+        "task_validation_fail",
+        "task_validation_fix",
+        "task_validation_skip",
     ]
     project_id: str | None = None
     agent_id: str | None = None
