@@ -4,14 +4,10 @@
 This module provides the design_prototype tool that LLM can use to
 generate or modify UI prototypes during conversations.
 
-Example tool call from LLM:
-{
-    "name": "design_prototype",
-    "input": {
-        "action": "create",
-        "instructions": "设计一个登录页面，包含用户名密码输入框和登录按钮"
-    }
-}
+Two streaming strategies:
+- Tool calling (create): LLM calls render_ui_prototype with structured schema,
+  output is incrementally parsed to extract elements as they complete.
+- Text streaming (modify): LLM outputs JSON Lines for update/delete operations.
 """
 
 from __future__ import annotations
@@ -31,7 +27,12 @@ from .context_provider import (
     HierarchicalContext,
     infer_hierarchy_from_state,
 )
-from .prompts import get_create_prompt, get_modify_prompt, get_system_prompt
+from .prompts import (
+    DESIGN_RENDER_TOOL,
+    get_create_prompt,
+    get_modify_prompt,
+    get_system_prompt,
+)
 from .state_manager import DesignStateManager
 
 if TYPE_CHECKING:
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-# Tool definition for LLM
+# Tool definition for LLM (used in chat_service feature_decisions)
 DESIGN_PROTOTYPE_TOOL = {
     "name": "design_prototype",
     "description": (
@@ -89,6 +90,401 @@ class ToolResponse:
     is_last: bool = True
 
 
+# ============================================================
+# Incremental JSON parser for tool calling
+# ============================================================
+
+class IncrementalDesignParser:
+    """Parse streaming tool call JSON to extract design operations incrementally.
+
+    As the LLM streams input_json_delta chunks, this parser accumulates them
+    and attempts to extract completed page/element objects by closing the
+    partial JSON with matching brackets.
+
+    Example:
+        >>> parser = IncrementalDesignParser()
+        >>> ops = parser.feed('{"pages":[{"id":"p1","name":"Home","elements":[')
+        >>> ops = parser.feed('{"id":"e1","type":"rect","x":0,"y":0}')
+        >>> # ops now contains page_start for p1 and element add for e1
+        >>> final_ops = parser.finalize()
+        >>> # final_ops contains page_end for p1 and done
+    """
+
+    def __init__(self) -> None:
+        self._buffer = ""
+        self._emitted_page_ids: set[str] = set()
+        self._emitted_element_ids: set[str] = set()
+
+    def feed(self, chunk: str) -> list[dict[str, Any]]:
+        """Feed a JSON chunk and return any newly completed operations.
+
+        Args:
+            chunk: Partial JSON string from input_json_delta.
+
+        Returns:
+            list[dict]: Newly detected design operations.
+        """
+        self._buffer += chunk
+        return self._extract_new_ops()
+
+    def finalize(self) -> list[dict[str, Any]]:
+        """Emit remaining page_end and done operations.
+
+        Returns:
+            list[dict]: Remaining operations (page_end + done).
+        """
+        ops = self._extract_new_ops()
+
+        # Emit page_end for all pages that got page_start
+        for page_id in self._emitted_page_ids:
+            ops.append({"event": "page_end", "pageId": page_id})
+
+        ops.append({"event": "done"})
+        return ops
+
+    def _extract_new_ops(self) -> list[dict[str, Any]]:
+        """Try to parse buffer and extract new operations.
+
+        Returns:
+            list[dict]: Newly detected operations.
+        """
+        parsed = self._try_parse()
+        if parsed is None:
+            return []
+
+        ops: list[dict[str, Any]] = []
+
+        for page in parsed.get("pages", []):
+            page_id = page.get("id")
+            if not page_id:
+                continue
+
+            # Emit page_start if new
+            if page_id not in self._emitted_page_ids:
+                self._emitted_page_ids.add(page_id)
+                ops.append({
+                    "event": "page_start",
+                    "page": {
+                        "id": page_id,
+                        "name": page.get("name", ""),
+                        "width": page.get("width", 1440),
+                        "height": page.get("height", 900),
+                    },
+                })
+
+            # Emit new elements
+            for elem in page.get("elements", []):
+                elem_id = elem.get("id")
+                if elem_id and elem_id not in self._emitted_element_ids:
+                    self._emitted_element_ids.add(elem_id)
+                    elem_data = {**elem, "pageId": page_id}
+                    ops.append({
+                        "event": "element",
+                        "op": "add",
+                        "element": elem_data,
+                    })
+
+        return ops
+
+    def _try_parse(self) -> dict[str, Any] | None:
+        """Try to parse buffer by adding closing brackets.
+
+        Returns:
+            dict | None: Parsed JSON or None if unparseable.
+        """
+        buf = self._buffer.rstrip()
+        if not buf:
+            return None
+
+        # Count unmatched brackets/braces (respecting strings)
+        closing = self._compute_closing(buf)
+
+        # Try several completion strategies
+        for suffix in [closing, '"' + closing, 'null' + closing, '0' + closing]:
+            try:
+                return json.loads(buf + suffix)
+            except json.JSONDecodeError:
+                continue
+
+        return None
+
+    @staticmethod
+    def _compute_closing(buf: str) -> str:
+        """Compute the closing brackets needed to complete partial JSON.
+
+        Args:
+            buf: Partial JSON string.
+
+        Returns:
+            str: Closing brackets/braces string.
+        """
+        in_string = False
+        escape = False
+        stack: list[str] = []
+
+        for ch in buf:
+            if escape:
+                escape = False
+                continue
+            if ch == '\\' and in_string:
+                escape = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+                continue
+            if in_string:
+                continue
+            if ch in ('{', '['):
+                stack.append(ch)
+            elif ch == '}' and stack and stack[-1] == '{':
+                stack.pop()
+            elif ch == ']' and stack and stack[-1] == '[':
+                stack.pop()
+
+        # Build closing sequence (reverse order)
+        closing = ""
+        for bracket in reversed(stack):
+            closing += ']' if bracket == '[' else '}'
+        return closing
+
+
+# ============================================================
+# Streaming strategies
+# ============================================================
+
+async def _stream_design_ops_toolcall(
+    system_prompt: str,
+    user_prompt: str,
+) -> AsyncGenerator[dict[str, Any], None]:
+    """Stream design operations using LLM tool calling.
+
+    Uses the render_ui_prototype tool with structured schema.
+    Falls back to text streaming if tool calling fails.
+
+    Args:
+        system_prompt: System prompt for design generation.
+        user_prompt: User prompt with instructions.
+
+    Yields:
+        dict: Design operations (page_start, element, page_end, done).
+    """
+    try:
+        from agentscope.scripts._llm_config import get_agent_llm_config
+
+        cfg = get_agent_llm_config()
+        provider = cfg["provider"]
+        api_key = cfg["api_key"]
+        base_url = cfg["base_url"]
+        model = cfg["model"]
+
+        if not api_key:
+            logger.warning("[design] No API key, using mock")
+            for op in _mock_design_operations():
+                yield op
+            return
+
+        parser = IncrementalDesignParser()
+
+        if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
+            from anthropic import Anthropic
+
+            client = Anthropic(api_key=api_key, base_url=base_url)
+            with client.messages.stream(
+                model=model,
+                system=system_prompt,
+                messages=[{"role": "user", "content": user_prompt}],
+                max_tokens=8192,
+                tools=[DESIGN_RENDER_TOOL],
+                tool_choice={"type": "any"},
+            ) as stream:
+                for event in stream:
+                    if not hasattr(event, 'type'):
+                        continue
+                    if event.type == 'content_block_delta':
+                        delta = event.delta
+                        if hasattr(delta, 'type') and delta.type == 'input_json_delta':
+                            for op in parser.feed(delta.partial_json):
+                                yield op
+
+            for op in parser.finalize():
+                yield op
+
+        elif provider in ("openai",):
+            from openai import OpenAI
+
+            client = OpenAI(api_key=api_key, base_url=base_url)
+            response = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                max_tokens=8192,
+                stream=True,
+                tools=[{
+                    "type": "function",
+                    "function": {
+                        "name": "render_ui_prototype",
+                        "description": DESIGN_RENDER_TOOL["description"],
+                        "parameters": DESIGN_RENDER_TOOL["input_schema"],
+                    },
+                }],
+                tool_choice={
+                    "type": "function",
+                    "function": {"name": "render_ui_prototype"},
+                },
+            )
+            for chunk in response:
+                if chunk.choices:
+                    delta = chunk.choices[0].delta
+                    if hasattr(delta, 'tool_calls') and delta.tool_calls:
+                        for tc in delta.tool_calls:
+                            if tc.function and tc.function.arguments:
+                                for op in parser.feed(tc.function.arguments):
+                                    yield op
+
+            for op in parser.finalize():
+                yield op
+        else:
+            logger.warning(f"[design] Unknown provider '{provider}', using mock")
+            for op in _mock_design_operations():
+                yield op
+
+    except Exception as e:
+        logger.warning(f"[design] Tool calling failed ({e}), falling back to text streaming")
+        async for op in _stream_design_ops_text(system_prompt, user_prompt):
+            yield op
+
+
+async def _stream_design_ops_text(
+    system_prompt: str,
+    user_prompt: str,
+    llm_client: Any = None,
+) -> AsyncGenerator[dict[str, Any], None]:
+    """Stream design operations via text-based JSON Lines.
+
+    Used for modify operations and as fallback when tool calling fails.
+
+    Args:
+        system_prompt: System prompt for design generation.
+        user_prompt: User prompt with instructions.
+        llm_client: Optional LLM client instance.
+
+    Yields:
+        dict: Design operations parsed from JSON Lines.
+    """
+    buffer = ""
+
+    async for chunk in _stream_llm_text(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        llm_client=llm_client,
+    ):
+        buffer += chunk
+
+        while "\n" in buffer:
+            line, buffer = buffer.split("\n", 1)
+            line = line.strip()
+
+            if not line or line.startswith("```"):
+                continue
+
+            try:
+                op = json.loads(line)
+                yield op
+            except json.JSONDecodeError:
+                continue
+
+    # Process remaining buffer
+    if buffer.strip() and not buffer.strip().startswith("```"):
+        try:
+            op = json.loads(buffer.strip())
+            yield op
+        except json.JSONDecodeError:
+            pass
+
+
+async def _stream_llm_text(
+    system_prompt: str,
+    user_prompt: str,
+    llm_client: Any = None,
+) -> AsyncGenerator[str, None]:
+    """Stream raw text from LLM (for JSON Lines parsing).
+
+    Args:
+        system_prompt: System prompt.
+        user_prompt: User prompt.
+        llm_client: Optional LLM client.
+
+    Yields:
+        str: Text chunks from LLM.
+    """
+    if llm_client is None:
+        try:
+            from agentscope.scripts._llm_config import get_agent_llm_config
+
+            cfg = get_agent_llm_config()
+            provider = cfg["provider"]
+            api_key = cfg["api_key"]
+            base_url = cfg["base_url"]
+            model = cfg["model"]
+
+            if not api_key:
+                logger.warning("[design] No API key, using mock")
+                for line in _mock_design_response():
+                    yield line
+                return
+
+            if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
+                from anthropic import Anthropic
+
+                client = Anthropic(api_key=api_key, base_url=base_url)
+                with client.messages.stream(
+                    model=model,
+                    system=system_prompt,
+                    messages=[{"role": "user", "content": user_prompt}],
+                    max_tokens=8192,
+                ) as stream:
+                    for text in stream.text_stream:
+                        yield text
+            elif provider in ("openai",):
+                from openai import OpenAI
+
+                client = OpenAI(api_key=api_key, base_url=base_url)
+                response = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    max_tokens=8192,
+                    stream=True,
+                )
+                for chunk in response:
+                    if chunk.choices and chunk.choices[0].delta.content:
+                        yield chunk.choices[0].delta.content
+            else:
+                logger.warning(f"[design] Unknown provider '{provider}', using mock")
+                for line in _mock_design_response():
+                    yield line
+
+        except ImportError as e:
+            logger.warning(f"[design] Package not available ({e}), using mock")
+            for line in _mock_design_response():
+                yield line
+        except Exception as e:
+            logger.warning(f"[design] Failed to stream from LLM: {e}")
+            for line in _mock_design_response():
+                yield line
+    else:
+        async for chunk in llm_client.stream(system_prompt, user_prompt):
+            yield chunk
+
+
+# ============================================================
+# Main tool entry point
+# ============================================================
+
 async def design_prototype_tool(
     action: Literal["create", "modify"],
     instructions: str,
@@ -102,8 +498,8 @@ async def design_prototype_tool(
 
     This tool:
     1. Gets or creates a DesignSession
-    2. Constructs the LLM prompt (with current state for modify)
-    3. Streams LLM output, parsing JSON Lines
+    2. Constructs the LLM prompt
+    3. Streams design operations (tool calling for create, text for modify)
     4. Applies operations to StateManager, pushes SSE
     5. Saves final state, generates EPGZ
 
@@ -171,10 +567,11 @@ async def design_prototype_tool(
     # Initialize state manager
     state_manager = DesignStateManager(session)
 
-    # Build prompt
-    system_prompt = get_system_prompt()
+    # Build prompt & choose streaming strategy
+    use_tool_calling = (action == "create")
+    system_prompt = get_system_prompt(use_tool_calling=use_tool_calling)
+
     if action == "modify":
-        # Get hierarchical context for better element placement
         hierarchical_context = _get_hierarchical_context(
             session=session,
             state_manager=state_manager,
@@ -184,94 +581,45 @@ async def design_prototype_tool(
             instructions,
             hierarchical_context=hierarchical_context,
         )
+        op_stream = _stream_design_ops_text(system_prompt, user_prompt, llm_client)
     else:
-        user_prompt = get_create_prompt(instructions)
+        user_prompt = get_create_prompt(instructions, use_tool_calling=True)
+        op_stream = _stream_design_ops_toolcall(system_prompt, user_prompt)
 
     try:
-        # Buffer for accumulating partial JSON lines
-        buffer = ""
+        # Unified operation consumer loop
+        async for op in op_stream:
+            result = state_manager.apply_operation(op)
 
-        # Stream LLM response
-        async for chunk in _stream_llm_design(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            llm_client=llm_client,
-        ):
-            # Accumulate chunk in buffer
-            buffer += chunk
+            if not result.success:
+                logger.warning(f"Failed to apply operation: {result.error}")
+                continue
 
-            # Process complete lines (split by newline)
-            while "\n" in buffer:
-                line, buffer = buffer.split("\n", 1)
-                line = line.strip()
+            # Increment in-memory version for each operation
+            session.version += 1
 
-                # Skip empty lines and markdown code block markers
-                if not line or line.startswith("```"):
-                    continue
-
-                try:
-                    op = json.loads(line)
-                except json.JSONDecodeError:
-                    # Not a valid JSON line, skip silently
-                    continue
-
-                # Apply operation
-                result = state_manager.apply_operation(op)
-
-                if not result.success:
-                    logger.warning(f"Failed to apply operation: {result.error}")
-                    continue
-
-                # Increment in-memory version for each operation
-                session.version += 1
-
-                # Push SSE event (non-blocking: don't let Redis failure stall LLM stream)
-                try:
-                    publish_design_operation(
-                        design_session_id=str(session.id),
-                        tenant_id=tenant_id,
-                        operation=op,
-                        version=session.version,
-                        project_id=str(project_id),
-                    )
-                except Exception as pub_err:
-                    logger.warning(f"Failed to publish design operation: {pub_err}")
-
-                # Yield streaming response
-                yield ToolResponse(
-                    content=json.dumps(op, ensure_ascii=False),
-                    is_streaming=True,
-                    is_last=False,
-                )
-
-                # Check if done
-                if op.get("event") == "done":
-                    break
-
-        # Process any remaining content in buffer
-        if buffer.strip() and not buffer.strip().startswith("```"):
+            # Push SSE event (non-blocking)
             try:
-                op = json.loads(buffer.strip())
-                result = state_manager.apply_operation(op)
-                if result.success:
-                    session.version += 1
-                    try:
-                        publish_design_operation(
-                            design_session_id=str(session.id),
-                            tenant_id=tenant_id,
-                            operation=op,
-                            version=session.version,
-                            project_id=str(project_id),
-                        )
-                    except Exception as pub_err:
-                        logger.warning(f"Failed to publish design operation: {pub_err}")
-                    yield ToolResponse(
-                        content=json.dumps(op, ensure_ascii=False),
-                        is_streaming=True,
-                        is_last=False,
-                    )
-            except json.JSONDecodeError:
-                pass  # Ignore incomplete JSON at end
+                publish_design_operation(
+                    design_session_id=str(session.id),
+                    tenant_id=tenant_id,
+                    operation=op,
+                    version=session.version,
+                    project_id=str(project_id),
+                )
+            except Exception as pub_err:
+                logger.warning(f"Failed to publish design operation: {pub_err}")
+
+            # Yield streaming response
+            yield ToolResponse(
+                content=json.dumps(op, ensure_ascii=False),
+                is_streaming=True,
+                is_last=False,
+            )
+
+            # Check if done
+            if op.get("event") == "done":
+                break
 
         # Save final state
         await sync_to_async(state_manager.save)()
@@ -286,7 +634,6 @@ async def design_prototype_tool(
         state = state_manager.get_state()
 
         # Yield final response FIRST (before EPGZ generation/upload)
-        # This unblocks the frontend design_done event immediately
         yield ToolResponse(
             content=f"设计已完成，共 {len(state.get('pages', []))} 个页面，{len(state.get('elements', {}))} 个元素。",
             metadata={
@@ -299,7 +646,6 @@ async def design_prototype_tool(
         )
 
         # Generate EPGZ file, upload to S3, and cache locally
-        # This runs AFTER design_done is sent, so it doesn't block the user
         epgz_url, epgz_cache_path = await _generate_upload_and_cache_epgz(
             session=session,
             state_manager=state_manager,
@@ -313,13 +659,13 @@ async def design_prototype_tool(
             session.epgz_url = epgz_url
             update_fields.append("epgz_url")
         if epgz_cache_path:
-            session.pen_file_path = epgz_cache_path  # Reusing field for EPGZ cache
+            session.pen_file_path = epgz_cache_path
             update_fields.append("pen_file_path")
 
         if len(update_fields) > 1:
             await sync_to_async(session.save)(update_fields=update_fields)
 
-        # Publish completion event via Redis (reaches frontend through Design SSE)
+        # Publish completion event via Redis
         publish_design_completed(
             design_session_id=str(session.id),
             tenant_id=tenant_id,
@@ -333,7 +679,6 @@ async def design_prototype_tool(
     except Exception as e:
         logger.exception("Error in design_prototype_tool")
 
-        # Mark session as not streaming
         session.is_streaming = False
         await sync_to_async(session.save)(update_fields=["is_streaming", "updated_at"])
 
@@ -343,99 +688,43 @@ async def design_prototype_tool(
         )
 
 
-async def _stream_llm_design(
-    system_prompt: str,
-    user_prompt: str,
-    llm_client: Any = None,
-) -> AsyncGenerator[str, None]:
-    """Stream LLM response for design generation.
-
-    Args:
-        system_prompt: System prompt for design generation.
-        user_prompt: User prompt with instructions.
-        llm_client: LLM client instance.
-
-    Yields:
-        str: Chunks of LLM response text.
-    """
-    if llm_client is None:
-        # Use centralized LLM config (same as chat_service)
-        try:
-            from agentscope.scripts._llm_config import get_agent_llm_config
-
-            cfg = get_agent_llm_config()
-            provider = cfg["provider"]
-            api_key = cfg["api_key"]
-            base_url = cfg["base_url"]
-            model = cfg["model"]
-
-            if not api_key:
-                logger.warning("[design] No API key configured, using mock response")
-                for line in _mock_design_response():
-                    yield line
-                return
-
-            if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
-                from anthropic import Anthropic
-
-                client = Anthropic(api_key=api_key, base_url=base_url)
-                with client.messages.stream(
-                    model=model,
-                    system=system_prompt,
-                    messages=[{"role": "user", "content": user_prompt}],
-                    max_tokens=8192,
-                ) as stream:
-                    for text in stream.text_stream:
-                        yield text
-            elif provider in ("openai",):
-                from openai import OpenAI
-
-                client = OpenAI(api_key=api_key, base_url=base_url)
-                response = client.chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    max_tokens=8192,
-                    stream=True,
-                )
-                for chunk in response:
-                    if chunk.choices and chunk.choices[0].delta.content:
-                        yield chunk.choices[0].delta.content
-            else:
-                logger.warning(f"[design] Unknown provider '{provider}', using mock response")
-                for line in _mock_design_response():
-                    yield line
-
-        except ImportError as e:
-            logger.warning(f"[design] Required package not available ({e}), using mock response")
-            for line in _mock_design_response():
-                yield line
-        except Exception as e:
-            logger.warning(f"[design] Failed to stream from LLM: {e}")
-            for line in _mock_design_response():
-                yield line
-    else:
-        # Use provided client
-        async for chunk in llm_client.stream(system_prompt, user_prompt):
-            yield chunk
-
+# ============================================================
+# Mock responses for testing
+# ============================================================
 
 def _mock_design_response() -> list[str]:
-    """Generate mock design response for testing.
+    """Generate mock text response for testing.
 
     Returns:
-        list[str]: Mock JSON Lines response.
+        list[str]: Mock JSON Lines.
     """
     return [
-        '{"event":"page_start","page":{"id":"p1","name":"示例页面","width":1440,"height":900}}',
-        '{"event":"element","op":"add","element":{"id":"e1","type":"rect","pageId":"p1","x":100,"y":100,"w":200,"h":100,"fill":"#FFFFFF","stroke":"#E0E0E0","strokeWidth":1,"cornerRadius":8}}',
-        '{"event":"element","op":"add","element":{"id":"e2","type":"text","pageId":"p1","x":120,"y":130,"text":"示例文本","fontSize":16,"fill":"#333333"}}',
-        '{"event":"page_end","pageId":"p1"}',
-        '{"event":"done"}',
+        '{"event":"page_start","page":{"id":"p1","name":"示例页面","width":1440,"height":900}}\n',
+        '{"event":"element","op":"add","element":{"id":"e1","type":"rect","pageId":"p1","x":100,"y":100,"w":200,"h":100,"fill":"#FFFFFF","stroke":"#E0E0E0","strokeWidth":1,"cornerRadius":8}}\n',
+        '{"event":"element","op":"add","element":{"id":"e2","type":"text","pageId":"p1","x":120,"y":130,"text":"示例文本","fontSize":16,"fill":"#333333"}}\n',
+        '{"event":"page_end","pageId":"p1"}\n',
+        '{"event":"done"}\n',
     ]
 
+
+def _mock_design_operations() -> list[dict[str, Any]]:
+    """Generate mock design operations for testing.
+
+    Returns:
+        list[dict]: Mock operations.
+    """
+    return [
+        {"event": "page_start", "page": {"id": "p1", "name": "示例页面", "width": 1440, "height": 900}},
+        {"event": "element", "op": "add", "element": {"id": "e1", "type": "rect", "pageId": "p1", "x": 100, "y": 100, "w": 200, "h": 100, "fill": "#FFFFFF", "stroke": "#E0E0E0", "strokeWidth": 1, "cornerRadius": 8}},
+        {"event": "element", "op": "add", "element": {"id": "e2", "type": "text", "pageId": "p1", "x": 120, "y": 130, "text": "示例文本", "fontSize": 16, "fill": "#333333"}},
+        {"event": "page_end", "pageId": "p1"},
+        {"event": "done"},
+    ]
+
+
+# ============================================================
+# Helper functions
+# ============================================================
 
 async def _generate_upload_and_cache_epgz(
     session: Any,
@@ -444,9 +733,6 @@ async def _generate_upload_and_cache_epgz(
     project_id: str,
 ) -> tuple[str | None, str | None]:
     """Generate EPGZ file, upload to S3, and cache locally.
-
-    The local cache is used for hierarchical context extraction
-    in subsequent modify operations.
 
     Args:
         session: DesignSession instance.
@@ -506,9 +792,6 @@ def _get_hierarchical_context(
 ) -> HierarchicalContext | None:
     """Get hierarchical context for modify operations.
 
-    Tries to parse from cached EPGZ file if it exists,
-    otherwise falls back to inferring from current state.
-
     Args:
         session: DesignSession instance.
         state_manager: DesignStateManager with current state.
@@ -516,7 +799,6 @@ def _get_hierarchical_context(
     Returns:
         HierarchicalContext | None: Hierarchical context or None.
     """
-    # Try to parse from cached EPGZ file
     epgz_cache_path = getattr(session, 'pen_file_path', None)
     if epgz_cache_path:
         try:
@@ -531,7 +813,6 @@ def _get_hierarchical_context(
         except Exception as e:
             logger.warning(f"Failed to parse EPGZ cache: {e}")
 
-    # Fall back to inferring from state
     try:
         state = state_manager.get_state()
         if state.get("elements"):

@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """LLM Prompt templates for design prototype generation.
 
-These prompts instruct the LLM to output design operations in JSON Lines format
-that can be parsed and applied by DesignStateManager.
+Supports two modes:
+- Tool calling (create): LLM calls render_ui_prototype tool with structured schema
+- Text streaming (modify): LLM outputs JSON Lines for update/delete operations
 """
 
 from __future__ import annotations
@@ -12,7 +13,147 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .context_provider import HierarchicalContext
 
-# System prompt for design generation
+
+# ============================================================
+# Tool calling mode (for create)
+# ============================================================
+
+# Anthropic tool definition for design rendering
+DESIGN_RENDER_TOOL = {
+    "name": "render_ui_prototype",
+    "description": (
+        "渲染完整的 UI 原型设计。根据用户需求，生成包含所有页面和元素的高保真原型。"
+        "必须包含所有可见的 UI 元素（按钮、输入框、文本等），不要省略任何元素。"
+        "典型页面应包含 20-50 个元素。"
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "pages": {
+                "type": "array",
+                "description": "页面列表，每个页面包含完整的元素集合",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {
+                            "type": "string",
+                            "description": "页面唯一 ID，如 p1, p2",
+                        },
+                        "name": {
+                            "type": "string",
+                            "description": "页面中文名称，如 '登录页', '计算器'",
+                        },
+                        "width": {
+                            "type": "integer",
+                            "description": "画布宽度，桌面端 1440，移动端 375",
+                        },
+                        "height": {
+                            "type": "integer",
+                            "description": "画布高度，桌面端 900，移动端 812",
+                        },
+                        "elements": {
+                            "type": "array",
+                            "description": "页面中所有 UI 元素，必须包含每个可见元素",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {
+                                        "type": "string",
+                                        "description": "唯一 ID，如 bg, card-main, btn-submit",
+                                    },
+                                    "type": {
+                                        "type": "string",
+                                        "enum": [
+                                            "rect",
+                                            "text",
+                                            "button",
+                                            "input",
+                                            "image",
+                                            "icon",
+                                            "line",
+                                            "circle",
+                                            "group",
+                                        ],
+                                        "description": "元素类型",
+                                    },
+                                    "x": {"type": "number", "description": "X 坐标"},
+                                    "y": {"type": "number", "description": "Y 坐标"},
+                                    "w": {"type": "number", "description": "宽度"},
+                                    "h": {"type": "number", "description": "高度"},
+                                    "fill": {"type": "string", "description": "填充颜色 (#hex)"},
+                                    "stroke": {"type": "string", "description": "边框颜色"},
+                                    "strokeWidth": {"type": "number"},
+                                    "cornerRadius": {"type": "number", "description": "圆角"},
+                                    "opacity": {"type": "number", "description": "0-1"},
+                                    "text": {"type": "string", "description": "文本内容"},
+                                    "fontSize": {"type": "number"},
+                                    "fontFamily": {"type": "string"},
+                                    "fontWeight": {"type": "string"},
+                                    "textAlign": {"type": "string"},
+                                    "textColor": {"type": "string", "description": "按钮文字颜色"},
+                                    "placeholder": {"type": "string"},
+                                    "borderColor": {"type": "string"},
+                                    "borderWidth": {"type": "number"},
+                                    "cx": {"type": "number"},
+                                    "cy": {"type": "number"},
+                                    "r": {"type": "number"},
+                                    "x1": {"type": "number"},
+                                    "y1": {"type": "number"},
+                                    "x2": {"type": "number"},
+                                    "y2": {"type": "number"},
+                                    "size": {"type": "number"},
+                                    "name": {"type": "string", "description": "图标名"},
+                                    "children": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                        "description": "子元素 ID (group)",
+                                    },
+                                },
+                                "required": ["id", "type", "x", "y"],
+                            },
+                        },
+                    },
+                    "required": ["id", "name", "elements"],
+                },
+            },
+        },
+        "required": ["pages"],
+    },
+}
+
+# System prompt for tool calling mode
+DESIGN_SYSTEM_PROMPT_TOOLCALL = """你是一个专业的 UI/UX 设计师。请使用 render_ui_prototype 工具生成高质量的 UI 原型。
+
+## 设计规范
+- 桌面端画布: 1440x900，移动端: 375x812
+- 现代设计风格，简洁清晰
+- 颜色使用 #hex 格式
+- 坐标原点在左上角
+- ID 唯一且有描述性（如 calc-display, btn-add, input-username）
+
+## 【核心要求】完整性
+- **必须输出所有可见的 UI 元素**，不要省略
+- 按钮用 button 类型，输入框用 input 类型，文本用 text 类型
+- 合理布局和间距，元素对齐整齐
+- 视觉层次：背景 → 容器 → 内容区 → 交互元素
+- 典型页面 20-50 个元素
+- 例如：计算器需要所有数字按钮(0-9)、运算符按钮(+−×÷=)、显示屏、清除按钮
+- 例如：登录页需要 Logo、标题、用户名输入框、密码输入框、登录按钮、注册链接、忘记密码链接
+"""
+
+# User prompt for tool calling create
+CREATE_DESIGN_PROMPT_TOOLCALL = """请使用 render_ui_prototype 工具，根据以下需求生成完整的 UI 原型。
+
+用户需求：{instructions}
+
+要求：包含所有可见的 UI 元素，不要省略。使用合理的布局和间距。"""
+
+
+# ============================================================
+# Text streaming mode (for modify, and as fallback)
+# ============================================================
+
+# System prompt for text-based JSON Lines mode
 DESIGN_SYSTEM_PROMPT = """你是一个专业的 UI/UX 设计师助手。你的任务是根据用户的需求生成**完整、高保真**的 UI 原型设计。
 
 你必须以 JSON Lines 格式输出设计操作，每行一个 JSON 对象。严格遵循以下格式：
@@ -41,32 +182,15 @@ DESIGN_SYSTEM_PROMPT = """你是一个专业的 UI/UX 设计师助手。你的�
 
 ## 支持的元素类型
 
-- **rect**: 矩形
-  - 属性: x, y, w, h, fill, stroke, strokeWidth, cornerRadius, opacity
-
-- **text**: 文本
-  - 属性: x, y, text, fontSize, fontFamily, fontWeight, fill, textAlign
-
-- **button**: 按钮（矩形 + 居中文本的组合，渲染为一个元素）
-  - 属性: x, y, w, h, text, fill, textColor, cornerRadius, fontSize
-
-- **input**: 输入框
-  - 属性: x, y, w, h, placeholder, borderColor, borderWidth, cornerRadius, fontSize
-
-- **image**: 图片占位符
-  - 属性: x, y, w, h, placeholder (描述), borderColor
-
-- **icon**: 图标占位符
-  - 属性: x, y, size, name (图标名), fill
-
-- **line**: 线条
-  - 属性: x1, y1, x2, y2, stroke, strokeWidth
-
-- **circle**: 圆形
-  - 属性: cx, cy, r, fill, stroke, strokeWidth
-
-- **group**: 元素组
-  - 属性: x, y, w, h, fill, stroke, cornerRadius, children (子元素ID列表)
+- **rect**: 矩形 (x, y, w, h, fill, stroke, strokeWidth, cornerRadius, opacity)
+- **text**: 文本 (x, y, text, fontSize, fontFamily, fontWeight, fill, textAlign)
+- **button**: 按钮 (x, y, w, h, text, fill, textColor, cornerRadius, fontSize)
+- **input**: 输入框 (x, y, w, h, placeholder, borderColor, borderWidth, cornerRadius, fontSize)
+- **image**: 图片占位符 (x, y, w, h, placeholder, borderColor)
+- **icon**: 图标占位符 (x, y, size, name, fill)
+- **line**: 线条 (x1, y1, x2, y2, stroke, strokeWidth)
+- **circle**: 圆形 (cx, cy, r, fill, stroke, strokeWidth)
+- **group**: 元素组 (x, y, w, h, fill, stroke, cornerRadius, children)
 
 ## 设计规范
 
@@ -78,13 +202,10 @@ DESIGN_SYSTEM_PROMPT = """你是一个专业的 UI/UX 设计师助手。你的�
 
 ## 【核心要求】完整性
 
-**你必须生成完整的、可交互的 UI 原型，而不是简化的示意图。**
-
-- **每个可见的 UI 元素都必须输出**。例如计算器需要输出所有数字按钮(0-9)、运算符按钮(+-×÷)、等号按钮、清除按钮、显示屏等
-- **使用合理的布局**。按钮网格应整齐排列，间距一致
-- **包含完整的视觉层次**：背景 → 容器 → 内容区 → 交互元素
-- **典型页面应有 20-50 个元素**，不要只输出 3-5 个元素的骨架
-- **利用所有元素类型**：按钮用 button，输入框用 input，文本用 text，不要全部用 rect 代替
+- **每个可见的 UI 元素都必须输出**
+- **使用合理的布局**，按钮网格应整齐排列，间距一致
+- **典型页面应有 20-50 个元素**
+- **利用所有元素类型**：按钮用 button，输入框用 input，文本用 text
 
 ## 重要规则
 
@@ -95,7 +216,7 @@ DESIGN_SYSTEM_PROMPT = """你是一个专业的 UI/UX 设计师助手。你的�
 5. 元素必须在 page_start 和 page_end 之间定义
 """
 
-# Template for creating a new design
+# Template for creating a new design (text mode)
 CREATE_DESIGN_PROMPT = """请根据以下需求生成**完整的** UI 原型设计。
 
 ## 用户需求
@@ -219,15 +340,36 @@ ELEMENT_DESCRIPTION_PROMPT = """基于当前设计状态，描述用户可能指
 """
 
 
-def get_create_prompt(instructions: str) -> str:
+# ============================================================
+# Public API
+# ============================================================
+
+def get_system_prompt(use_tool_calling: bool = False) -> str:
+    """Get the system prompt for design generation.
+
+    Args:
+        use_tool_calling: If True, return prompt for tool calling mode.
+
+    Returns:
+        str: The system prompt.
+    """
+    if use_tool_calling:
+        return DESIGN_SYSTEM_PROMPT_TOOLCALL
+    return DESIGN_SYSTEM_PROMPT
+
+
+def get_create_prompt(instructions: str, use_tool_calling: bool = False) -> str:
     """Get the prompt for creating a new design.
 
     Args:
         instructions: User's design requirements.
+        use_tool_calling: If True, return prompt for tool calling mode.
 
     Returns:
         str: The formatted prompt.
     """
+    if use_tool_calling:
+        return CREATE_DESIGN_PROMPT_TOOLCALL.format(instructions=instructions)
     return CREATE_DESIGN_PROMPT.format(instructions=instructions)
 
 
@@ -264,12 +406,3 @@ def get_modify_prompt(
             current_state=state_json,
             instructions=instructions,
         )
-
-
-def get_system_prompt() -> str:
-    """Get the system prompt for design generation.
-
-    Returns:
-        str: The system prompt.
-    """
-    return DESIGN_SYSTEM_PROMPT
