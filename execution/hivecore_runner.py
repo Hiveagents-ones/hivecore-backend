@@ -1705,15 +1705,18 @@ async def run_hivecore_for_api(
 def initialize_llm_for_task() -> Any:
     """初始化 LLM 模型（独立于 HiveCoreRunner）。
 
+    Uses the cached LLM instance from get_llm() to avoid creating
+    new httpx Client / boto3 sessions on every Celery task invocation.
+
     Returns:
         LLM 模型实例
 
-    来源: agentscope/scripts/_llm_utils.py:initialize_llm
+    来源: agentscope/scripts/_llm_utils.py:get_llm
     """
-    from agentscope.scripts._llm_utils import initialize_llm
+    from agentscope.scripts._llm_utils import get_llm
 
-    llm, provider = initialize_llm("auto")
-    logger.info(f"[initialize_llm_for_task] LLM initialized: {provider}")
+    llm, provider = get_llm()
+    logger.info(f"[initialize_llm_for_task] LLM initialized (cached): {provider}")
     return llm
 
 

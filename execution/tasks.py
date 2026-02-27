@@ -3849,6 +3849,17 @@ def execute_tool_task_async(
     from django.conf import settings
     from execution.models import ExecutionRound, ExecutionCheckpoint
 
+    # Quick RSS check
+    try:
+        with open('/proc/self/status') as _f:
+            for _line in _f:
+                if _line.startswith('VmRSS:'):
+                    _rss_mb = int(_line.split()[1]) // 1024
+                    logger.info(f"[MEM] execute_tool_task_async_start: RSS={_rss_mb}MB (pid={os.getpid()})")
+                    break
+    except Exception:
+        pass
+
     def _record_tool_failure(cp, tc, err_msg, er_id, is_acc):
         """Record tool failure in checkpoint and trigger next step if all tools done."""
         tool_call_id = tc.get('id', 'unknown')
@@ -3999,6 +4010,7 @@ def execute_tool_task_async(
     }
 
     # 发送到 Redis 队列（使用 task_arn_suffix 确保路由到正确的 ECS 容器）
+    redis_client = None
     try:
         redis_url = getattr(settings, 'CELERY_BROKER_URL', 'redis://localhost:6379/0')
         redis_client = redis.from_url(redis_url)
@@ -4022,6 +4034,12 @@ def execute_tool_task_async(
         logger.error(f"[execute_tool_task_async] {error_msg}")
         _record_tool_failure(checkpoint, tool_call, error_msg, execution_round_id, is_acceptance)
         return {'status': 'error', 'error': error_msg}
+    finally:
+        if redis_client is not None:
+            try:
+                redis_client.close()
+            except Exception:
+                pass
 
     # 发布 SSE 事件（工具开始执行）
     try:
@@ -4116,12 +4134,19 @@ def agent_reasoning_task(
 
     # Memory profiling helper
     def _log_rss(tag: str) -> int:
-        """Log current RSS in MB for memory leak diagnosis."""
-        import resource
-        rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        # On Linux ru_maxrss is in KB, on macOS in bytes
-        import sys
-        rss_mb = rss_kb // 1024 if sys.platform == 'linux' else rss_kb // (1024 * 1024)
+        """Log current VmRSS in MB for memory leak diagnosis."""
+        rss_mb = 0
+        try:
+            with open('/proc/self/status') as f:
+                for line in f:
+                    if line.startswith('VmRSS:'):
+                        rss_mb = int(line.split()[1]) // 1024  # kB -> MB
+                        break
+        except Exception:
+            import resource
+            rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            import sys
+            rss_mb = rss_kb // 1024 if sys.platform == 'linux' else rss_kb // (1024 * 1024)
         logger.info(f"[MEM] {tag}: RSS={rss_mb}MB (pid={os.getpid()})")
         return rss_mb
 
@@ -4563,7 +4588,11 @@ def agent_reasoning_task(
                     tool_call.to_dict(),
                 )
 
-            _log_rss("task_end_suspended")
+            _log_rss("task_end_suspended_before_gc")
+            # Force GC and check if memory is reclaimed
+            import gc
+            gc.collect()
+            _log_rss("task_end_suspended_after_gc")
             return {
                 'status': 'suspended',
                 'agent_id': agent_id,
@@ -4723,6 +4752,30 @@ def agent_reasoning_task(
             logger.error(f"[agent_reasoning_task] Failed to trigger completion handler for {agent_id}")
 
         return {'status': 'error', 'error': error_msg}
+
+    finally:
+        # ============ 内存泄漏防治：清理进程级单例和资源 ============
+        # Celery prefork 模式下，子进程复用多次，必须在每个任务结束后
+        # 清理进程级单例的累积数据，防止 OOM。
+        try:
+            # 1. 清理 ObservabilityHub 累积的 usage_records / executions
+            from agentscope.observability import ObservabilityHub
+            hub = ObservabilityHub()
+            old_webhook = getattr(hub, '_webhook', None)
+            hub.clear()
+            # 2. 关闭旧的 WebhookExporter（ThreadPoolExecutor + requests.Session）
+            if old_webhook and hasattr(old_webhook, 'close'):
+                old_webhook.close()
+            hub.clear_webhook()
+            # 3. 重置 ObservabilityContext（TokenTracker / TimingTracker）
+            from agentscope.scripts._observability import ObservabilityContext
+            ObservabilityContext.reset()
+            # 4. 强制 GC 回收循环引用
+            import gc
+            gc.collect()
+            _log_rss("task_cleanup_done")
+        except Exception as cleanup_err:
+            logger.warning(f"[agent_reasoning_task] Cleanup error: {cleanup_err}")
 
 
 @shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55, acks_late=True, reject_on_worker_lost=True)
@@ -6561,6 +6614,18 @@ def round_orchestrator_task(
     """
     from asgiref.sync import async_to_sync
     from execution.models import ExecutionRound, ExecutionProgress
+
+    # Quick RSS check
+    try:
+        with open('/proc/self/status') as _f:
+            for _line in _f:
+                if _line.startswith('VmRSS:'):
+                    _rss_mb = int(_line.split()[1]) // 1024
+                    logger.info(f"[MEM] round_orchestrator_start: RSS={_rss_mb}MB (pid={os.getpid()})")
+                    break
+    except Exception:
+        pass
+
     from execution.hivecore_runner import (
         initialize_llm_for_task,
         initialize_hivecore_components_for_task,
@@ -6791,6 +6856,23 @@ def round_orchestrator_task(
         )
 
         return {'status': 'error', 'error': error_msg}
+
+    finally:
+        # 清理进程级单例数据，防止跨任务内存累积
+        try:
+            from agentscope.observability import ObservabilityHub
+            hub = ObservabilityHub()
+            old_wh = getattr(hub, '_webhook', None)
+            hub.clear()
+            if old_wh and hasattr(old_wh, 'close'):
+                old_wh.close()
+            hub.clear_webhook()
+            from agentscope.scripts._observability import ObservabilityContext
+            ObservabilityContext.reset()
+            import gc
+            gc.collect()
+        except Exception:
+            pass
 
 
 # ============================================================================

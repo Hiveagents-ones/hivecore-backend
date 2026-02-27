@@ -83,6 +83,11 @@ class ObservabilityHub:
             )
             hub.set_webhook(exporter)
         """
+        if self._webhook is not None and self._webhook is not webhook:
+            try:
+                self._webhook.close()
+            except Exception:
+                pass
         self._webhook = webhook
 
     def clear_webhook(self) -> None:
