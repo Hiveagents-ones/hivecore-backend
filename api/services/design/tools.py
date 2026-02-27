@@ -174,6 +174,8 @@ class IncrementalDesignParser:
 
             # Emit new elements
             for elem in page.get("elements", []):
+                if not isinstance(elem, dict):
+                    continue
                 elem_id = elem.get("id")
                 if elem_id and elem_id not in self._emitted_element_ids:
                     self._emitted_element_ids.add(elem_id)
@@ -189,6 +191,11 @@ class IncrementalDesignParser:
     def _try_parse(self) -> dict[str, Any] | None:
         """Try to parse buffer by adding closing brackets.
 
+        Uses multiple strategies to handle partial JSON from streaming:
+        1. Direct closing (works when buffer ends at a clean boundary)
+        2. Strip trailing comma then close (most common mid-stream case)
+        3. Truncate to last complete object boundary (fallback)
+
         Returns:
             dict | None: Parsed JSON or None if unparseable.
         """
@@ -196,17 +203,58 @@ class IncrementalDesignParser:
         if not buf:
             return None
 
-        # Count unmatched brackets/braces (respecting strings)
-        closing = self._compute_closing(buf)
+        # Strategy 1 & 2: Try raw buffer and comma-stripped buffer
+        for candidate in [buf, buf.rstrip(',')]:
+            closing = self._compute_closing(candidate)
+            for suffix in [closing, '"' + closing, 'null' + closing, '0' + closing]:
+                try:
+                    return json.loads(candidate + suffix)
+                except json.JSONDecodeError:
+                    continue
 
-        # Try several completion strategies
-        for suffix in [closing, '"' + closing, 'null' + closing, '0' + closing]:
+        # Strategy 3: Truncate to last '}' outside strings
+        # This finds the boundary of the last complete element object
+        last_brace = self._find_last_close_brace(buf)
+        if last_brace > 0:
+            truncated = buf[:last_brace + 1].rstrip().rstrip(',')
+            closing = self._compute_closing(truncated)
             try:
-                return json.loads(buf + suffix)
+                return json.loads(truncated + closing)
             except json.JSONDecodeError:
-                continue
+                pass
 
         return None
+
+    @staticmethod
+    def _find_last_close_brace(buf: str) -> int:
+        """Find the position of the last '}' that is outside a string.
+
+        Args:
+            buf: JSON string buffer.
+
+        Returns:
+            int: Position of last '}' outside strings, or -1 if not found.
+        """
+        in_string = False
+        escape = False
+        last_pos = -1
+
+        for i, ch in enumerate(buf):
+            if escape:
+                escape = False
+                continue
+            if ch == '\\' and in_string:
+                escape = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+                continue
+            if in_string:
+                continue
+            if ch == '}':
+                last_pos = i
+
+        return last_pos
 
     @staticmethod
     def _compute_closing(buf: str) -> str:
