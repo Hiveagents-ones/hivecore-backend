@@ -30,7 +30,8 @@ RUN npm install -g @anthropic-ai/claude-code && \
 # Grant node user full sudo access (this is an isolated sandbox container)
 # Claude Code needs to install tools at runtime (e.g. playwright, python packages)
 # depending on what the task requires
-RUN echo "node ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/node-all && \
+RUN apt-get update -qq && apt-get install -y -qq sudo && rm -rf /var/lib/apt/lists/* && \
+    echo "node ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/node-all && \
     chmod 440 /etc/sudoers.d/node-all
 
 # Prepare for non-root Claude Code execution
