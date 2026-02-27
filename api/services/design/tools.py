@@ -336,7 +336,10 @@ async def _stream_design_ops_toolcall(
         if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
             from anthropic import Anthropic
 
-            client = Anthropic(api_key=api_key, base_url=base_url)
+            if provider == "minimax":
+                client = Anthropic(auth_token=api_key, base_url=base_url)
+            else:
+                client = Anthropic(api_key=api_key, base_url=base_url)
 
             with client.messages.stream(
                 model=model,
@@ -487,7 +490,10 @@ async def _stream_llm_text(
             if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
                 from anthropic import Anthropic
 
-                client = Anthropic(api_key=api_key, base_url=base_url)
+                if provider == "minimax":
+                    client = Anthropic(auth_token=api_key, base_url=base_url)
+                else:
+                    client = Anthropic(api_key=api_key, base_url=base_url)
                 with client.messages.stream(
                     model=model,
                     system=system_prompt,

@@ -865,7 +865,10 @@ def suggest_agents_for_requirements(
         if provider == "zhipu-anthropic":
             extra_kwargs["default_headers"] = {"Authorization": f"Bearer {api_key}"}
 
-        client = Anthropic(api_key=api_key, base_url=base_url, **extra_kwargs)
+        if provider == "minimax":
+            client = Anthropic(auth_token=api_key, base_url=base_url, **extra_kwargs)
+        else:
+            client = Anthropic(api_key=api_key, base_url=base_url, **extra_kwargs)
 
         response = client.messages.create(
             model=model,

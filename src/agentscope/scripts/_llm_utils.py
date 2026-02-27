@@ -173,7 +173,25 @@ def initialize_llm(
             ),
             provider,
         )
-    elif provider in ("minimax", "anthropic", "siliconflow"):
+    elif provider == "minimax":
+        # MiniMax uses Bearer token auth (auth_token, not api_key)
+        obs_logger.info(f"[LLM] Using MiniMax Anthropic-compatible API: {model}")
+
+        from agentscope.model import AnthropicChatModel
+
+        return (
+            AnthropicChatModel(
+                model_name=model,
+                max_tokens=8192,
+                stream=False,
+                client_args={
+                    "base_url": base_url,
+                    "auth_token": api_key,
+                },
+            ),
+            provider,
+        )
+    elif provider in ("anthropic", "siliconflow"):
         # Standard Anthropic-compatible API (x-api-key auth)
         obs_logger.info(f"[LLM] Using Anthropic-compatible API: {model}")
 
