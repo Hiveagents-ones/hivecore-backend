@@ -4114,6 +4114,19 @@ def agent_reasoning_task(
     from execution.models import ExecutionRound, ExecutionCheckpoint
     from execution.stepped_executor import SteppedReActExecutor, StepStatus
 
+    # Memory profiling helper
+    def _log_rss(tag: str) -> int:
+        """Log current RSS in MB for memory leak diagnosis."""
+        import resource
+        rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # On Linux ru_maxrss is in KB, on macOS in bytes
+        import sys
+        rss_mb = rss_kb // 1024 if sys.platform == 'linux' else rss_kb // (1024 * 1024)
+        logger.info(f"[MEM] {tag}: RSS={rss_mb}MB (pid={os.getpid()})")
+        return rss_mb
+
+    _log_rss("task_start")
+
     # Early exit if cancelled
     if _is_cancelled(execution_round_id, 'agent_reasoning_task'):
         return {'status': 'cancelled'}
@@ -4154,6 +4167,7 @@ def agent_reasoning_task(
             region=region,
         )
         async_to_sync(workspace.attach)(task_arn)
+        _log_rss("after_attach")
 
         # 为 Agent 创建独立的 worktree 工作目录
         # /workspace 目录 node 用户没有写权限，必须使用 /workspace/working/{id}
@@ -4308,6 +4322,7 @@ def agent_reasoning_task(
         except Exception as e:
             logger.warning(f"[agent_reasoning_task] Failed to load design context: {e}")
 
+        _log_rss("before_create_agent")
         agent = create_agent_for_task(
             agent_id=agent_id,
             node_id=node_id,
@@ -4318,6 +4333,7 @@ def agent_reasoning_task(
             design_context=design_context,
             has_multimodal_mcp=True,
         )
+        _log_rss("after_create_agent")
 
         # Create SteppedReActExecutor
         executor = SteppedReActExecutor(
@@ -4463,10 +4479,12 @@ def agent_reasoning_task(
                 logger.warning(f"[agent_reasoning_task] Failed to publish agent_started: {pub_err}")
 
         # Execute single step
+        _log_rss("before_llm_step")
         step_result = async_to_sync(executor.step)(
             input_msg=initial_msg,
             tool_results=tool_results,
         )
+        _log_rss("after_llm_step")
 
         logger.info(
             f"[agent_reasoning_task] Step result: status={step_result.status.value}, "
@@ -4545,6 +4563,7 @@ def agent_reasoning_task(
                     tool_call.to_dict(),
                 )
 
+            _log_rss("task_end_suspended")
             return {
                 'status': 'suspended',
                 'agent_id': agent_id,
