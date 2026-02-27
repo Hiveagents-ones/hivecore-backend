@@ -335,8 +335,13 @@ async def _stream_design_ops_toolcall(
 
         if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
             from anthropic import Anthropic
+            import time
 
             client = Anthropic(api_key=api_key, base_url=base_url)
+            t0 = time.time()
+            delta_count = 0
+            total_chars = 0
+
             with client.messages.stream(
                 model=model,
                 system=system_prompt,
@@ -351,9 +356,27 @@ async def _stream_design_ops_toolcall(
                     if event.type == 'content_block_delta':
                         delta = event.delta
                         if hasattr(delta, 'type') and delta.type == 'input_json_delta':
+                            delta_count += 1
+                            total_chars += len(delta.partial_json)
+                            if delta_count <= 3 or delta_count % 50 == 0:
+                                elapsed = time.time() - t0
+                                logger.info(
+                                    f"[design] delta #{delta_count} at {elapsed:.1f}s, "
+                                    f"+{len(delta.partial_json)} chars (total {total_chars})"
+                                )
                             for op in parser.feed(delta.partial_json):
+                                elapsed = time.time() - t0
+                                logger.info(
+                                    f"[design] op emitted at {elapsed:.1f}s: "
+                                    f"{op.get('event')} {op.get('element', {}).get('id', '')}"
+                                )
                                 yield op
 
+            elapsed = time.time() - t0
+            logger.info(
+                f"[design] stream done at {elapsed:.1f}s, "
+                f"{delta_count} deltas, {total_chars} chars"
+            )
             for op in parser.finalize():
                 yield op
 
