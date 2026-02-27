@@ -639,8 +639,10 @@ async def design_prototype_tool(
     state_manager = DesignStateManager(session)
 
     # Build prompt & choose streaming strategy
-    use_tool_calling = (action == "create")
-    system_prompt = get_system_prompt(use_tool_calling=use_tool_calling)
+    # Use text streaming (JSON Lines) for all providers since SiliconFlow
+    # doesn't support incremental tool call streaming. The enhanced prompts
+    # still enforce completeness.
+    system_prompt = get_system_prompt(use_tool_calling=False)
 
     if action == "modify":
         hierarchical_context = _get_hierarchical_context(
@@ -652,10 +654,10 @@ async def design_prototype_tool(
             instructions,
             hierarchical_context=hierarchical_context,
         )
-        op_stream = _stream_design_ops_text(system_prompt, user_prompt, llm_client)
     else:
-        user_prompt = get_create_prompt(instructions, use_tool_calling=True)
-        op_stream = _stream_design_ops_toolcall(system_prompt, user_prompt)
+        user_prompt = get_create_prompt(instructions, use_tool_calling=False)
+
+    op_stream = _stream_design_ops_text(system_prompt, user_prompt, llm_client)
 
     try:
         # Unified operation consumer loop
