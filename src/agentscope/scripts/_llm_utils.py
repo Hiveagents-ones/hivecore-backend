@@ -77,6 +77,24 @@ _cached_llm: Any = None
 _cached_llm_fingerprint: str = ""
 
 
+def _close_llm_client(llm: Any) -> None:
+    """Close the underlying HTTP client of an LLM instance.
+
+    Prevents resource leaks when replacing cached LLM instances.
+    Handles both sync (anthropic.Anthropic) and async
+    (anthropic.AsyncAnthropic) clients.
+    """
+    client = getattr(llm, "client", None)
+    if client is None:
+        return
+    # Sync client (anthropic.Anthropic) has .close()
+    if hasattr(client, "close") and callable(client.close):
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 def get_llm() -> tuple[Any, str]:
     """Get LLM instance, auto-refreshing when config changes.
 
@@ -97,6 +115,10 @@ def get_llm() -> tuple[Any, str]:
     if _cached_llm is not None and fingerprint == _cached_llm_fingerprint:
         provider = cfg["provider"] or "unknown"
         return _cached_llm, provider
+
+    # Close old client before replacing to prevent resource leaks
+    if _cached_llm is not None:
+        _close_llm_client(_cached_llm)
 
     # Config changed (or first call) — rebuild LLM
     llm, provider = initialize_llm()

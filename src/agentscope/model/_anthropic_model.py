@@ -88,10 +88,21 @@ class AnthropicChatModel(ChatModelBase):
 
         super().__init__(model_name, stream)
 
-        self.client = anthropic.AsyncAnthropic(
-            api_key=api_key,
-            **(client_args or {}),
-        )
+        # Use sync client when streaming is disabled to avoid httpx
+        # AsyncClient memory leaks in Celery prefork workers.
+        # Sync httpx.Client resources are properly garbage-collected
+        # without requiring an event loop for cleanup.
+        if stream:
+            self.client = anthropic.AsyncAnthropic(
+                api_key=api_key,
+                **(client_args or {}),
+            )
+        else:
+            self.client = anthropic.Anthropic(
+                api_key=api_key,
+                **(client_args or {}),
+            )
+        self._use_sync_client = not stream
         self.max_tokens = max_tokens
         self.thinking = thinking
         self.generate_kwargs = generate_kwargs or {}
@@ -211,7 +222,12 @@ class AnthropicChatModel(ChatModelBase):
 
         start_datetime = datetime.now()
 
-        response = await self.client.messages.create(**kwargs)
+        if self._use_sync_client:
+            # Sync client: direct call, no await needed.
+            # Uses httpx.Client which is properly garbage-collected.
+            response = self.client.messages.create(**kwargs)
+        else:
+            response = await self.client.messages.create(**kwargs)
 
         if self.stream:
             return self._parse_anthropic_stream_completion_response(
