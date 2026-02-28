@@ -625,6 +625,11 @@ class ChatRequestSerializer(serializers.Serializer):
         default=list,
         help_text="List of File IDs to attach to this message",
     )
+    stream_id = serializers.CharField(
+        required=False,
+        default='',
+        help_text="Client-generated stream ID for Centrifugo recovery",
+    )
 
 
 class ExtractedRequirementSerializer(serializers.Serializer):

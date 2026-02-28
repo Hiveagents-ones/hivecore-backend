@@ -715,6 +715,8 @@ class SuggestAgentsStreamView(APIView):
     permission_classes = [IsAuthenticatedOrAPIKey]
 
     def post(self, request, project_id):
+        import json as _json
+        import re as _re
         from api.models import Project
         from django.http import StreamingHttpResponse
         from .serializers import SuggestAgentsRequestSerializer
@@ -737,10 +739,40 @@ class SuggestAgentsStreamView(APIView):
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
         requirements = serializer.validated_data['requirements']
+        stream_id = serializer.validated_data.get('stream_id', '')
+
+        # Build Centrifugo channel for dual-write
+        cf_channel = f"suggest:{project_id}:{stream_id}" if stream_id else ''
+
+        def _cf_pub(event_type, data):
+            if not cf_channel:
+                return
+            try:
+                from observability.centrifugo import get_centrifugo_client
+                client = get_centrifugo_client()
+                if client:
+                    client.publish(cf_channel, {'type': event_type, **data})
+            except Exception:
+                pass
+
+        # SSE event regex: "event: xxx\ndata: {...}\n\n"
+        _sse_re = _re.compile(r'^event: (\S+)\ndata: (.+)\n\n$', _re.DOTALL)
+
+        def _dual_write_stream():
+            for chunk in suggest_agents_stream(requirements):
+                yield chunk
+                # Parse SSE string and publish to Centrifugo
+                if cf_channel and isinstance(chunk, str):
+                    m = _sse_re.match(chunk)
+                    if m:
+                        try:
+                            _cf_pub(m.group(1), _json.loads(m.group(2)))
+                        except Exception:
+                            pass
 
         # Return streaming response
         response = StreamingHttpResponse(
-            suggest_agents_stream(requirements),
+            _dual_write_stream(),
             content_type='text/event-stream',
         )
         response['Cache-Control'] = 'no-cache'

@@ -404,6 +404,11 @@ class SuggestAgentsRequestSerializer(serializers.Serializer):
         min_length=1,
         help_text='List of requirements to analyze',
     )
+    stream_id = serializers.CharField(
+        required=False,
+        default='',
+        help_text='Client-generated stream ID for Centrifugo recovery',
+    )
 
 
 class AgentSuggestionSerializer(serializers.Serializer):

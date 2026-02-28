@@ -750,6 +750,10 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
         user_content = serializer.validated_data['content']
         file_ids = serializer.validated_data.get('file_ids', [])
+        stream_id = serializer.validated_data.get('stream_id', '')
+
+        # Build Centrifugo channel for dual-write (if stream_id provided)
+        centrifugo_channel = f"chat:{conversation.id}:{stream_id}" if stream_id else ''
 
         # Get conversation history with tool_use data for proper API message reconstruction
         history = [
@@ -815,6 +819,18 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 'delivery_standards': [ds.content for ds in req.delivery_standards.all()],
             })
 
+        def _cf_pub(event_type, data):
+            """Best-effort dual-write to Centrifugo."""
+            if not centrifugo_channel:
+                return
+            try:
+                from observability.centrifugo import get_centrifugo_client
+                client = get_centrifugo_client()
+                if client:
+                    client.publish(centrifugo_channel, {'type': event_type, **data})
+            except Exception:
+                pass
+
         def event_stream():
             chat_service = get_chat_service()
             full_content = ""
@@ -830,29 +846,36 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 ):
                     if event['type'] == 'token':
                         full_content += event['content']
-                        yield f"event: token\ndata: {json.dumps({'content': event['content']})}\n\n"
+                        data = {'content': event['content']}
+                        _cf_pub('token', data)
+                        yield f"event: token\ndata: {json.dumps(data)}\n\n"
                     elif event['type'] == 'requirement_start':
-                        # New requirement object started - send start event for UI to create placeholder
                         index = event.get('index', 0)
-                        yield f"event: requirement_start\ndata: {json.dumps({'index': index})}\n\n"
+                        data = {'index': index}
+                        _cf_pub('requirement_start', data)
+                        yield f"event: requirement_start\ndata: {json.dumps(data)}\n\n"
                     elif event['type'] == 'requirement_token':
-                        # Streaming token within a requirement - send for real-time display
                         content = event.get('content', '')
                         index = event.get('index', 0)
-                        yield f"event: requirement_token\ndata: {json.dumps({'content': content, 'index': index})}\n\n"
+                        data = {'content': content, 'index': index}
+                        _cf_pub('requirement_token', data)
+                        yield f"event: requirement_token\ndata: {json.dumps(data)}\n\n"
                     elif event['type'] == 'requirement_end':
-                        # Requirement object completed - send end event for UI to finalize
                         index = event.get('index', 0)
-                        yield f"event: requirement_end\ndata: {json.dumps({'index': index})}\n\n"
+                        data = {'index': index}
+                        _cf_pub('requirement_end', data)
+                        yield f"event: requirement_end\ndata: {json.dumps(data)}\n\n"
                     elif event['type'] == 'requirement':
-                        # Single requirement event (legacy) - send immediately for incremental UI update
                         requirement = event.get('requirement', {})
                         index = event.get('index', 0)
-                        yield f"event: requirement\ndata: {json.dumps({'requirement': requirement, 'index': index})}\n\n"
+                        data = {'requirement': requirement, 'index': index}
+                        _cf_pub('requirement', data)
+                        yield f"event: requirement\ndata: {json.dumps(data)}\n\n"
                     elif event['type'] == 'requirements':
-                        # Batch requirements event (legacy) - send immediately for UI update
                         requirements_data = event.get('requirements', [])
-                        yield f"event: requirements\ndata: {json.dumps({'requirements': requirements_data})}\n\n"
+                        data = {'requirements': requirements_data}
+                        _cf_pub('requirements', data)
+                        yield f"event: requirements\ndata: {json.dumps(data)}\n\n"
                     elif event['type'] == 'done':
                         full_content = event['content']
                         requirements_data = event.get('requirements', [])
@@ -1006,14 +1029,14 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                             'completeness_assessment': completeness_assessment,
                             'project_name': project_name,
                         }
+                        _cf_pub('done', done_data)
                         yield f"event: done\ndata: {json.dumps(done_data)}\n\n"
                     elif event['type'] == 'feature_decisions':
-                        # 新架构：功能决策事件
-                        # AA 只做决策，后端根据决策分发任务
                         decisions = event.get('decisions', {})
 
-                        # 1. 通知前端决策结果
-                        yield f"event: feature_decisions\ndata: {json.dumps({'decisions': decisions})}\n\n"
+                        data = {'decisions': decisions}
+                        _cf_pub('feature_decisions', data)
+                        yield f"event: feature_decisions\ndata: {json.dumps(data)}\n\n"
 
                         # 2. 根据决策分发任务
                         if decisions.get('generate_prototype'):
@@ -1061,7 +1084,9 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                                 project_id = str(project.id)
 
                                 # Notify frontend that design is starting
-                                yield f"event: design_start\ndata: {json.dumps({'action': action, 'instructions': instructions})}\n\n"
+                                ds_data = {'action': action, 'instructions': instructions}
+                                _cf_pub('design_start', ds_data)
+                                yield f"event: design_start\ndata: {json.dumps(ds_data)}\n\n"
 
                                 # Execute design tool in background thread with keepalive
                                 import threading
@@ -1105,7 +1130,9 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                                                 # Session created, send sessionId to frontend early
                                                 ready_session_id = response.metadata.get('session_id')
                                                 logging.getLogger(__name__).info(f"[design_session_ready] session_id={ready_session_id}")
-                                                yield f"event: design_session_ready\ndata: {json.dumps({'session_id': ready_session_id, 'action': action})}\n\n"
+                                                dsr_data = {'session_id': ready_session_id, 'action': action}
+                                                _cf_pub('design_session_ready', dsr_data)
+                                                yield f"event: design_session_ready\ndata: {json.dumps(dsr_data)}\n\n"
                                             elif response.is_last:
                                                 design_data = {
                                                     'content': response.content,
@@ -1113,9 +1140,12 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                                                     'epgz_url': response.metadata.get('epgz_url') if response.metadata else None,
                                                 }
                                                 logging.getLogger(__name__).info(f"[design_done] session_id={design_data.get('session_id')}, epgz_url={design_data.get('epgz_url')[:50] if design_data.get('epgz_url') else None}")
+                                                _cf_pub('design_done', design_data)
                                                 yield f"event: design_done\ndata: {json.dumps(design_data)}\n\n"
                                             else:
-                                                yield f"event: design_operation\ndata: {json.dumps({'operation': response.content})}\n\n"
+                                                do_data = {'operation': response.content}
+                                                _cf_pub('design_operation', do_data)
+                                                yield f"event: design_operation\ndata: {json.dumps(do_data)}\n\n"
                                         elif msg_type == 'done':
                                             break
                                         elif msg_type == 'error':
@@ -1126,10 +1156,14 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
                             except ImportError as e:
                                 logging.getLogger(__name__).warning(f"[feature_decisions] Design tools not available: {e}")
-                                yield f"event: design_error\ndata: {json.dumps({'error': 'Design tools not available'})}\n\n"
+                                de_data = {'error': 'Design tools not available'}
+                                _cf_pub('design_error', de_data)
+                                yield f"event: design_error\ndata: {json.dumps(de_data)}\n\n"
                             except Exception as e:
                                 logging.getLogger(__name__).exception("[feature_decisions] Error executing design tool")
-                                yield f"event: design_error\ndata: {json.dumps({'error': str(e)})}\n\n"
+                                de_data = {'error': str(e)}
+                                _cf_pub('design_error', de_data)
+                                yield f"event: design_error\ndata: {json.dumps(de_data)}\n\n"
 
                         # 预留：处理 generate_image
                         if decisions.get('generate_image'):
@@ -1137,7 +1171,9 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                             logging.getLogger(__name__).info("[feature_decisions] generate_image=true (not implemented yet)")
 
                     elif event['type'] == 'error':
-                        yield f"event: error\ndata: {json.dumps({'error': event['content']})}\n\n"
+                        err_data = {'error': event['content']}
+                        _cf_pub('error', err_data)
+                        yield f"event: error\ndata: {json.dumps(err_data)}\n\n"
             except Exception as e:
                 yield f"event: error\ndata: {json.dumps({'error': str(e)})}\n\n"
 
