@@ -31,4 +31,7 @@ urlpatterns = [
 
     # SSE stream
     path('stream/', views.SSEStreamView.as_view(), name='stream'),
+
+    # Centrifugo connection token
+    path('centrifugo/token/', views.CentrifugoTokenView.as_view(), name='centrifugo-token'),
 ]

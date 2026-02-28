@@ -375,6 +375,12 @@ CELERY_WORKER_MAX_MEMORY_PER_CHILD = 500000  # KB
 CELERY_WORKER_MAX_TASKS_PER_CHILD = 10
 CELERY_WORKER_CONCURRENCY = 2
 
+# Centrifugo real-time messaging
+CENTRIFUGO_API_URL = os.environ.get('CENTRIFUGO_API_URL', '')  # http://127.0.0.1:8601/api
+CENTRIFUGO_API_KEY = os.environ.get('CENTRIFUGO_API_KEY', '')
+CENTRIFUGO_TOKEN_SECRET = os.environ.get('CENTRIFUGO_TOKEN_SECRET', '')
+CENTRIFUGO_WS_URL = os.environ.get('CENTRIFUGO_WS_URL', '')  # wss://mainapi.yisuitec.com/connection/websocket
+
 # Redis SSL configuration for AWS ElastiCache
 if REDIS_URL and REDIS_URL.startswith('rediss://'):
     import ssl

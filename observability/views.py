@@ -1134,3 +1134,40 @@ class SSEStreamView(APIView):
             while True:
                 yield f"event: heartbeat\ndata: {json.dumps({'time': timezone.now().isoformat()})}\n\n"
                 time.sleep(30)
+
+
+class CentrifugoTokenView(APIView):
+    """Generate Centrifugo connection token for authenticated users."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        """Return a Centrifugo connection token and WebSocket URL.
+
+        Returns:
+            `Response`:
+                JSON with token and ws_url fields.
+        """
+        from observability.centrifugo import get_centrifugo_client
+
+        client = get_centrifugo_client()
+        if not client:
+            return Response(
+                {'error': 'Centrifugo not configured'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        tenant = getattr(request, 'tenant', None)
+        tenant_id = str(tenant.id) if tenant else ''
+
+        token = client.generate_connection_token(
+            user_id=str(request.user.id),
+            tenant_id=tenant_id,
+        )
+
+        ws_url = getattr(settings, 'CENTRIFUGO_WS_URL', '')
+
+        return Response({
+            'token': token,
+            'ws_url': ws_url,
+        })

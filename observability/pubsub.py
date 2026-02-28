@@ -70,6 +70,22 @@ def _get_redis_client():
         return None
 
 
+def _publish_to_centrifugo(channel: str, data: dict[str, Any]) -> None:
+    """Best-effort publish to Centrifugo (non-blocking, fire-and-forget).
+
+    Args:
+        channel: Centrifugo channel name.
+        data: Message payload.
+    """
+    try:
+        from observability.centrifugo import get_centrifugo_client
+        client = get_centrifugo_client()
+        if client:
+            client.publish(channel, data)
+    except Exception as e:
+        logger.debug("[Centrifugo] publish failed (non-fatal): %s", e)
+
+
 def publish_event(
     tenant_id: str,
     event_type: str,
@@ -77,7 +93,7 @@ def publish_event(
     project_id: str | None = None,
     execution_round_id: str | None = None,
 ) -> bool:
-    """Publish an event to Redis pub/sub.
+    """Publish an event to Redis pub/sub and Centrifugo.
 
     Args:
         tenant_id: Tenant UUID string.
@@ -104,14 +120,22 @@ def publish_event(
         if execution_round_id:
             message['execution_round_id'] = execution_round_id
 
-        # Publish to tenant channel
+        # Publish to tenant channel (Redis)
         channel = f"sse:{tenant_id}"
         client.publish(channel, json.dumps(message))
 
-        # Also publish to execution-specific channel if provided
+        # Also publish to execution-specific channel if provided (Redis)
         if execution_round_id:
             exec_channel = f"execution:{execution_round_id}"
             client.publish(exec_channel, json.dumps(message))
+
+        # Dual-write to Centrifugo
+        centrifugo_data = {'type': event_type, **data}
+        if execution_round_id:
+            _publish_to_centrifugo(
+                f"execution:{execution_round_id}",
+                centrifugo_data,
+            )
 
         return True
 
@@ -1194,13 +1218,19 @@ def publish_design_event(
         if project_id:
             message['project_id'] = project_id
 
-        # Publish to design session channel
+        # Publish to design session channel (Redis)
         channel = f"design:{design_session_id}"
         client.publish(channel, json.dumps(message))
 
-        # Also publish to tenant channel for monitoring
+        # Also publish to tenant channel for monitoring (Redis)
         tenant_channel = f"sse:{tenant_id}"
         client.publish(tenant_channel, json.dumps(message))
+
+        # Dual-write to Centrifugo
+        _publish_to_centrifugo(
+            f"design:{design_session_id}",
+            {'type': event_type, **data},
+        )
 
         return True
 
