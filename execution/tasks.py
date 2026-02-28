@@ -6532,6 +6532,9 @@ def _cleanup_old_worktrees(execution_round):
         result = async_to_sync(workspace.exec)("rm -rf /workspace/working/*")
         logger.info(f"[_cleanup_old_worktrees] Removed working dirs: {result}")
 
+        # 设置 safe.directory 避免容器中所有权不匹配问题
+        async_to_sync(workspace.exec)("git config --global --add safe.directory '*'")
+
         # 清理 git worktree 引用
         result = async_to_sync(workspace.exec)("cd /workspace/delivery && git worktree prune")
         logger.info(f"[_cleanup_old_worktrees] Pruned worktrees: {result}")
