@@ -98,6 +98,10 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
             'passed_requirements',
             'failed_requirements',
             'acceptance_report_url',
+            # User acceptance
+            'user_acceptance',
+            'user_feedback',
+            'user_accepted_at',
             'created_at',
             'updated_at',
         ]

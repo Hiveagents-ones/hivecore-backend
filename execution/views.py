@@ -152,6 +152,45 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
             'message': 'Execution cancelled',
         })
 
+    @action(detail=True, methods=['post'], url_path='user-accept')
+    def user_accept(self, request, pk=None):
+        """Submit user acceptance for a completed delivery.
+
+        POST /api/v1/execution/rounds/{id}/user-accept/
+        {
+            "accepted": true/false,
+            "feedback": "optional feedback text"
+        }
+        """
+        round_obj = self.get_object()
+        if round_obj.status != 'completed':
+            return Response(
+                {'error': 'Only completed executions can be accepted'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        accepted = request.data.get('accepted')
+        if accepted is None:
+            return Response(
+                {'error': '"accepted" field is required (true/false)'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        from django.utils import timezone as tz
+        round_obj.user_acceptance = 'accepted' if accepted else 'rejected'
+        round_obj.user_feedback = request.data.get('feedback', '')
+        round_obj.user_accepted_at = tz.now()
+        round_obj.save(update_fields=[
+            'user_acceptance', 'user_feedback', 'user_accepted_at', 'updated_at',
+        ])
+
+        return Response({
+            'id': str(round_obj.id),
+            'user_acceptance': round_obj.user_acceptance,
+            'user_feedback': round_obj.user_feedback,
+            'user_accepted_at': round_obj.user_accepted_at.isoformat(),
+        })
+
     @action(detail=True, methods=['get'])
     def agents(self, request, pk=None):
         """Get agent selection decisions for this round.

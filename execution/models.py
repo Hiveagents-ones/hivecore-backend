@@ -93,6 +93,22 @@ class ExecutionRound(TenantModelMixin):
     passed_requirements = models.IntegerField(default=0, help_text='Number of passed requirements')
     failed_requirements = models.IntegerField(default=0, help_text='Number of failed requirements')
 
+    # ============ 用户验收 ============
+    USER_ACCEPTANCE_CHOICES = [
+        ('pending', 'Pending'),
+        ('accepted', 'Accepted'),
+        ('rejected', 'Rejected'),
+    ]
+    user_acceptance = models.CharField(
+        max_length=20, choices=USER_ACCEPTANCE_CHOICES, default='pending',
+        help_text='User acceptance status for delivery',
+    )
+    user_feedback = models.TextField(
+        blank=True,
+        help_text='User feedback on the delivery',
+    )
+    user_accepted_at = models.DateTimeField(null=True, blank=True)
+
     # Metadata
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
