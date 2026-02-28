@@ -2298,31 +2298,26 @@ def _is_per_requirement_format(json_obj: dict) -> bool:
     return False
 
 
-def _build_acceptance_prompt(
+def _build_technical_acceptance_prompt(
     execution_round,
     previous_feedback: dict | None = None,
-    preview_url: str | None = None,
-    entry_files: list[str] | None = None,
 ) -> str:
-    """构建验收 prompt，让 Claude Code 在容器中执行全面验收。
+    """构建技术验收 prompt（第一阶段）。
+
+    技术验收关注：代码能不能构建、运行、依赖是否完整。
+    不涉及用户体验，不需要截图。
 
     Args:
         execution_round: ExecutionRound 实例
-        previous_feedback: 上轮验收反馈（可选，用于第 2+ 轮重点检查修复效果）
-        preview_url (`str | None`, optional):
-            Preview 服务的 URL（如不适用则为 None）
-        entry_files (`list[str] | None`, optional):
-            可在浏览器中访问的 HTML 入口文件列表
+        previous_feedback: 上轮验收反馈（可选）
 
     Returns:
-        验收 prompt 字符串
+        技术验收 prompt 字符串
     """
     requirement = execution_round.requirement_text or "项目需求未指定"
 
-    # 获取结构化需求列表（用于按需求逐一验收）
     structured_requirements = _get_structured_requirements(execution_round)
 
-    # 构建上轮反馈提示（如果有）
     previous_feedback_section = ""
     if previous_feedback:
         prev_score = previous_feedback.get('score', 0)
@@ -2344,9 +2339,8 @@ def _build_acceptance_prompt(
 **请重点检查上述失败项是否已被修复，同时确保修复没有引入新问题。**
 """
 
-    # 构建需求匹配度验证步骤（按需求分组 vs 整体）
+    # 构建需求列表（用于技术验证中的逐条检查）
     if structured_requirements:
-        # 按需求逐一列出验收要求
         req_details = ""
         for req in structured_requirements:
             req_details += f"\n#### {req['id']}: {req['content']}\n"
@@ -2357,17 +2351,14 @@ def _build_acceptance_prompt(
             else:
                 req_details += "（无具体交付标准，请根据需求内容自行判断）\n"
 
-        requirement_check_section = f"""### 3. 需求逐条验证（最重要的步骤）
-这是验收的核心步骤，权重最高。请**逐个需求**对照交付物检查：
+        requirement_check_section = f"""### 3. 需求逐条技术验证
+逐个需求检查交付物的技术实现是否完整：
 {req_details}
 对于每个需求：
 - **交付物对照**：检查交付物中是否包含该需求要求的内容或功能
 - **完整性检查**：确认该需求的所有交付标准都已满足，而非仅有部分或框架性内容
-- **一致性检查**：确认交付物中该部分的内容与需求描述的主题一致
+- **可运行性检查**：确认相关代码可以正常运行，而非仅有框架"""
 
-举例：如果需求是"提供竞品分析报告"，则需检查报告是否存在、是否包含了真实的竞品数据、分析是否有深度；如果需求是"实现用户登录功能"，则需检查登录相关的代码逻辑是否完整可运行。"""
-
-        # 按需求分组的 JSON 输出格式
         req_ids_example = ", ".join(
             f'"{r["id"]}"' for r in structured_requirements[:2]
         )
@@ -2375,7 +2366,7 @@ def _build_acceptance_prompt(
 
 验收完成后，请输出：
 
-1. **验收报告**（人类可读的总结）
+1. **技术验收报告**（人类可读的总结）
 
 2. **JSON 结果**（必须包含，用于系统解析）——请按需求 ID 逐一输出：
 ```json
@@ -2390,52 +2381,37 @@ def _build_acceptance_prompt(
   "req-001": {{
     "is_passed": true或false,
     "pass_rate": 0.0到1.0之间的数字,
-    "browser_verified": true或false（是否通过浏览器实际验证，仅在有预览地址时适用）,
     "criteria_results": [
       {{
         "criterion": "交付标准原文",
         "passed": true或false,
-        "reason": "[浏览器验证] 或 [静态分析] 具体文件路径和问题描述",
-        "verification_method": "browser 或 static_analysis 或 command"
+        "reason": "具体文件路径和问题描述",
+        "verification_method": "static_analysis 或 command"
       }}
     ]
   }}
 }}
 ```
 
-**字段说明**：
-- 每个 `criteria_result` 必须标注 `verification_method`（browser/static_analysis/command）
-- `reason` 必须包含具体文件路径和问题描述，并以 `[浏览器验证]` 或 `[静态分析]` 开头标注验证方式
-- **仅当 prompt 中包含预览地址时**：`browser_verified=false` 的需求 `pass_rate` 上限为 0.5
-
-如果某个需求没有具体交付标准，`criteria_results` 可以只包含一条根据需求内容自行评估的结果。
-
-3. **补充信息判断**（仅在验收**未通过**时需要）——请判断失败原因是否因为缺少外部数据/信息（而非代码质量问题），如果是，在 JSON **最外层**添加：
+3. **补充信息判断**（仅在验收**未通过**时需要）：
 ```json
 {{
   "needs_more_info": true,
   "search_keywords": ["需要搜索的关键词1", "需要搜索的关键词2"]
 }}
-```
-- `needs_more_info`: 设为 `true` 仅当失败原因是**缺少真实数据、API 文档、第三方服务信息**等外部知识，而非代码逻辑错误或样式问题
-- `search_keywords`: 具体需要搜索的关键词列表（2-5个），用于下一轮自动补充搜索
-- 如果失败原因是代码质量问题，可以省略这两个字段或设为 `false`/`[]`"""
+```"""
     else:
-        # 回退到整体格式（无结构化需求时）
-        requirement_check_section = """### 3. 需求匹配度验证（最重要的步骤）
-这是验收的核心步骤，权重最高。请逐条检查：
+        requirement_check_section = """### 3. 需求技术验证
+逐条检查：
 - **逐一对照用户需求**：将用户需求拆解为具体要点，逐条检查交付物是否满足
-- **交付物对照**：在交付物中搜索与需求相关的关键词或内容，确认交付物确实在满足该需求
-- **完整性检查**：检查是否所有核心要点都已覆盖，而非仅有框架性内容
-- **一致性检查**：确认交付物的实际内容与用户需求的主题一致
-
-举例：如果需求是"编写市场调研方案"，检查方案是否涵盖了调研目标、方法、样本等要素；如果需求是"开发一个计算器应用"，检查代码是否实现了计算逻辑而非仅有空壳。"""
+- **完整性检查**：检查是否所有核心要点都已覆盖
+- **可运行性检查**：确认代码可以正常运行"""
 
         output_format_section = """## 输出要求
 
 验收完成后，请输出：
 
-1. **验收报告**（人类可读的总结）
+1. **技术验收报告**（人类可读的总结）
 
 2. **JSON 结果**（必须包含，用于系统解析）：
 ```json
@@ -2449,21 +2425,96 @@ def _build_acceptance_prompt(
 }}
 ```
 
-3. **补充信息判断**（仅在验收**未通过**时需要）——请判断失败原因是否因为缺少外部数据/信息（而非代码质量问题），如果是，在 JSON 中添加：
+3. **补充信息判断**（仅在验收**未通过**时需要）：
 ```json
 {{
   "needs_more_info": true,
   "search_keywords": ["需要搜索的关键词1", "需要搜索的关键词2"]
 }}
-```
-- `needs_more_info`: 设为 `true` 仅当失败原因是**缺少真实数据、API 文档、第三方服务信息**等外部知识
-- `search_keywords`: 具体需要搜索的关键词列表（2-5个）
-- 如果失败原因是代码质量问题，可以省略这两个字段"""
+```"""
 
-    # 预览地址段落（仅当 preview_url 存在时）
+    return f"""你是一个严格的技术验收专家。你的任务是从**开发者视角**验证交付物的技术质量。
+{previous_feedback_section}
+
+## 验收纪律
+
+1. **禁止编造验证过程**：每一个结论都必须有对应的实际操作。
+2. **证据链要求**：每个判定必须附带你实际执行的命令及其输出。仅凭阅读代码的判断必须标注为"静态分析"。
+3. **必须实际执行验证**：不要只阅读代码就下结论。你必须尝试实际运行、构建交付物。
+4. **环境自主搭建**：你可以安装任何需要的工具和依赖，不要因为"环境未就绪"而跳过。
+
+## 用户需求
+{requirement}
+
+## 验证工具与环境
+
+当前环境已有 Node.js 22 和 Python 3。你可以自由安装任何需要的工具。
+
+## 验收步骤
+
+### 1. 交付物概览
+列出工作区中的所有文件和目录结构，检查关键交付物是否存在且非空。
+
+### 2. 代码质量检查
+检查语法正确性、依赖是否完整、能否正常构建或运行。本项目由多个 Agent 分工合并，请特别检查：重复声明、冲突逻辑、不一致的风格。
+
+{requirement_check_section}
+
+### 4. 运行验证
+- 安装依赖并尝试构建/运行交付物
+- 如果是前端项目，启动本地服务验证可访问性
+- 如果是后端项目，启动服务验证接口可用性
+- 如果是文档类，检查内容完整性
+
+## 评分标准
+- 1.0: 技术实现完整，构建/运行无错误，所有需求的代码逻辑完整
+- 0.8-0.9: 基本完善，核心逻辑完整，有小问题
+- 0.6-0.7: 部分完成，部分功能可运行但有明显技术问题
+- 0.3-0.5: 框架存在但不完整，无法正常运行
+- 0.0-0.2: 与需求完全不匹配或完全无法运行
+
+{output_format_section}
+
+请开始技术验收。
+"""
+
+
+def _build_user_acceptance_prompt(
+    execution_round,
+    preview_url: str | None = None,
+    entry_files: list[str] | None = None,
+) -> str:
+    """构建用户验收 prompt（第二阶段）。
+
+    用户验收关注：以最终用户的身份操作产品，验证功能是否符合预期。
+    有界面的产品必须截图。
+
+    Args:
+        execution_round: ExecutionRound 实例
+        preview_url: Preview 服务 URL（可选）
+        entry_files: 可访问的 HTML 入口文件列表（可选）
+
+    Returns:
+        用户验收 prompt 字符串
+    """
+    requirement = execution_round.requirement_text or "项目需求未指定"
+
+    structured_requirements = _get_structured_requirements(execution_round)
+
+    # 构建需求列表
+    req_list = ""
+    if structured_requirements:
+        for req in structured_requirements:
+            req_list += f"\n- **{req['id']}**: {req['content']}"
+            if req['acceptance_criteria']:
+                for criterion in req['acceptance_criteria']:
+                    req_list += f"\n  - {criterion}"
+    else:
+        req_list = f"\n{requirement}"
+
+    # 预览地址
     preview_section = ""
     if preview_url:
-        # 构建可访问页面列表
         page_list = ""
         if entry_files:
             for ef in entry_files:
@@ -2482,61 +2533,137 @@ def _build_acceptance_prompt(
 {page_list}
 """
 
-    # 工具安装许可（无条件注入）
-    browser_testing_section = f"""
-## 验证工具与环境
+    # 输出格式
+    if structured_requirements:
+        req_ids_example = ", ".join(
+            f'"{r["id"]}"' for r in structured_requirements[:2]
+        )
+        output_format_section = f"""## 输出要求
 
-**你可以自由安装所需的验证工具**（npm install、pip install、playwright install 等）。
-当前环境已有 Node.js 22 和 Python 3。你可以自行启动本地服务，不要因为"环境未就绪"而跳过运行验证。
-{preview_section}"""
+验收完成后，请输出：
 
-    return f"""你是一个严格的项目验收专家，同时具备**开发者视角**和**最终用户视角**。
-{previous_feedback_section}
+1. **用户验收报告**（人类可读的总结，包含截图）
 
-## 验收纪律（违反任何一条将导致验收报告无效）
+2. **JSON 结果**（必须包含，用于系统解析）——请按需求 ID 逐一输出：
+```json
+{{
+  {req_ids_example}, ...（每个需求一个 key）
+}}
+```
 
-1. **禁止编造验证过程**：你写在报告中的每一个验证结论，都必须有对应的实际操作（执行命令、打开文件、运行程序等）。绝对不允许声称你执行了某个操作但实际上没有执行。
-2. **证据链要求**：每个"通过"或"未通过"的判定，必须附带你实际执行的命令及其输出摘要。仅凭阅读代码做出的判断必须标注为"静态分析"，不能等同于"运行验证通过"。
-3. **必须实际执行验证**：不要只阅读代码就下结论。你必须尝试实际运行、构建、或启动交付物，观察真实的运行结果。
-4. **仅凭阅读代码不能判定为"运行正常"**：如果你没有实际运行交付物，不能在报告中声称"运行正常"或"功能正常"。必须如实标注验证方式（静态分析 vs 运行验证）。
-5. **环境自主搭建**：你可以安装任何需要的验证工具和依赖，可以自行启动本地服务。不要因为"环境未就绪"而跳过运行验证。
-6. **禁止以"没有检测到运行中的服务"为由跳过运行验证**：如果没有服务在运行，你必须自己启动它。对于前端项目，执行 `npx serve -s . -l 8080` 或 `python3 -m http.server 8080`；对于后端项目，安装依赖后启动服务。
+每个需求的格式：
+```json
+{{
+  "req-001": {{
+    "is_passed": true或false,
+    "pass_rate": 0.0到1.0之间的数字,
+    "criteria_results": [
+      {{
+        "criterion": "交付标准原文",
+        "passed": true或false,
+        "reason": "作为用户实际操作后的验证结果描述",
+        "verification_method": "browser 或 command"
+      }}
+    ]
+  }}
+}}
+```"""
+    else:
+        output_format_section = """## 输出要求
+
+验收完成后，请输出：
+
+1. **用户验收报告**（人类可读的总结，包含截图）
+
+2. **JSON 结果**（必须包含，用于系统解析）：
+```json
+{{
+  "passed": true或false,
+  "score": 0.0到1.0之间的数字,
+  "summary": "一句话总结验收结果",
+  "checks": [
+    {{"name": "检查项名称", "passed": true或false, "output": "检查详情"}}
+  ]
+}}
+```"""
+
+    return f"""你是一个产品验收专家。技术验收已通过，现在你需要以**最终用户的身份**验收这个产品。
+
+## 核心原则
+
+你的任务是模拟真实用户使用产品的完整过程。不要看代码，不要做技术分析——只关注：**作为用户，这个产品能不能用？好不好用？**
+
+## 验收纪律
+
+1. **必须实际操作产品**：启动产品，像用户一样使用它。禁止只阅读代码就下结论。
+2. **有界面的产品必须截图**：如果产品有任何可视界面（网页、GUI、图表、文档排版等），你**必须截图**并将截图附在验收报告中。没有截图的界面验收无效。
+3. **禁止编造操作过程**：报告中的每一个结论都必须有对应的实际操作。
 
 ## 用户需求
 {requirement}
-{browser_testing_section}
+
+## 需要验证的需求点
+{req_list}
+
+## 验证工具与环境
+
+当前环境已有 Node.js 22 和 Python 3。你可以自由安装任何需要的工具来完成验收。
+如果你需要查看界面、截图、模拟用户操作，请自行安装合适的工具。
+{preview_section}
 ## 验收步骤
 
-### 1. 交付物概览
-列出工作区中的所有文件和目录结构，检查关键交付物是否存在且非空。
+### 1. 启动产品
+- 检查是否有服务已在运行，如果没有，你必须自己启动
+- 前端/网页项目：`npx serve -s . -l 8080` 或 `python3 -m http.server 8080`
+- 后端服务：安装依赖后启动服务
+- 静态文档：用合适的方式打开查看
 
-### 2. 开发者视角 — 代码质量检查
-检查语法正确性、依赖是否完整、能否正常构建或运行。本项目由多个 Agent 分工合并，请特别检查：重复声明、冲突逻辑、不一致的风格。
+### 2. 像用户一样操作
+- 打开产品，按照需求描述的场景实际操作
+- 例如：计算器 → 输入算式验证结果；博客 → 浏览文章列表、点进详情；报告 → 检查章节内容是否完整
+- 不要只看"能不能打开"，要验证**核心功能是否按预期工作**
 
-{requirement_check_section}
+### 3. 截图记录（如果产品有界面，此步骤为必须）
+- 对界面截图，覆盖：主界面、关键功能操作后的界面、异常情况（如有）
+- 检查截图中：布局是否正常、文字是否可读、功能是否有响应、有无明显视觉错误
+- 截图是验收报告的核心证据
 
-### 4. 用户视角 — 最终用户体验验证（必须实际运行）
-站在最终用户的立场，**实际尝试使用**这个产品：
-- **有界面的产品**：(1) 检查是否有服务已在运行（`curl http://localhost:8080`），(2) 如果没有，**你必须自己启动**：`npx serve -s . -l 8080`，(3) 用浏览器或 curl 访问验证核心功能。**仅阅读代码不算验收通过。**
-- **API/后端服务**：模拟调用方视角，发送请求检查响应。
-- **工具/脚本**：以使用者视角运行，检查输出。
-
-### 5. 综合评估
-- **开发者视角**：技术质量如何？给出具体修复建议。
-- **用户视角**：最终用户能否直接使用？
+### 4. 用户体验评价
+- 作为用户，这个产品好用吗？
+- 有没有功能缺失？有没有操作不符合直觉的地方？
 
 ## 评分标准
-- 1.0: 技术优秀且用户体验出色，**且经过实际运行验证无任何错误**
-- 0.8-0.9: 基本完善，用户可正常使用，有小问题
-- 0.6-0.7: 部分完成，用户勉强可用
-- 0.3-0.5: 框架存在但不完整，无法正常使用
-- 0.0-0.2: 与需求完全不匹配或完全无法运行
-- **重要**：未经运行验证的项目，score 上限为 0.7
+- 1.0: 用户可以直接使用，所有需求功能正常，体验出色
+- 0.8-0.9: 用户可正常使用，核心功能完整，有小瑕疵
+- 0.6-0.7: 用户勉强可用，部分功能正常但有明显问题
+- 0.3-0.5: 用户无法正常使用，功能不完整
+- 0.0-0.2: 完全无法使用
+- **重要**：有界面但未提供截图的项目，score 上限为 0.5
 
 {output_format_section}
 
-请开始验收。
+请开始用户验收。
 """
+
+
+def _build_acceptance_prompt(
+    execution_round,
+    previous_feedback: dict | None = None,
+    preview_url: str | None = None,
+    entry_files: list[str] | None = None,
+) -> str:
+    """构建验收 prompt（兼容旧调用，返回技术验收 prompt）。
+
+    新架构下拆分为两阶段：
+    - 技术验收: _build_technical_acceptance_prompt
+    - 用户验收: _build_user_acceptance_prompt
+
+    此函数保留为兼容入口，返回技术验收 prompt。
+    """
+    return _build_technical_acceptance_prompt(
+        execution_round,
+        previous_feedback=previous_feedback,
+    )
 
 
 def _parse_acceptance_result(result_data: dict) -> dict:
@@ -6003,13 +6130,18 @@ def acceptance_task(
             },
         }
 
-        # Create checkpoint for acceptance
+        # Create checkpoint for technical acceptance (phase 1)
         checkpoint = ExecutionCheckpoint.objects.create(
             execution_round=execution_round,
             tenant=execution_round.tenant,
             agent_id='acceptance_agent',
             node_id='acceptance_validation',
-            agent_state={'preview_status': preview_info.get('status')},
+            agent_state={
+                'preview_status': preview_info.get('status'),
+                'acceptance_phase': 'technical',
+                'preview_url': preview_info.get('preview_url'),
+                'entry_files': preview_info.get('entry_files'),
+            },
             llm_messages=[],
             current_iteration=0,
             pending_tool_calls=[tool_call],
@@ -6018,8 +6150,7 @@ def acceptance_task(
         )
 
         logger.info(
-            f"[acceptance_task] Created checkpoint {checkpoint.id}, "
-            f"scheduling execute_tool_task_async with is_acceptance=True"
+            f"[acceptance_task] Created technical acceptance checkpoint {checkpoint.id}"
         )
 
         # Schedule tool execution (async mode - Worker releases immediately)
@@ -6342,16 +6473,46 @@ def acceptance_completion_task(
                 f"[acceptance_completion_task] Failed to publish round_completed: {e}"
             )
 
+        # Check acceptance phase from checkpoint
+        acceptance_phase = (checkpoint.agent_state or {}).get(
+            'acceptance_phase', 'technical',
+        )
+
         # Get execution options
         options = execution_round.options or {}
         max_rounds = options.get('max_rounds', 3)
 
-        # Decide next action
+        # --- Phase routing ---
+        if acceptance_phase == 'technical' and overall_passed:
+            # Technical acceptance passed → trigger user acceptance (phase 2)
+            logger.info(
+                "[acceptance_completion_task] Technical acceptance passed "
+                f"(score={overall_score}), triggering user acceptance"
+            )
+            user_acceptance_task.delay(execution_round_id)
+            return {
+                'status': 'technical_passed',
+                'score': overall_score,
+                'round': current_round,
+                'next_phase': 'user',
+            }
+
+        if acceptance_phase == 'user':
+            # User acceptance completed → merge with technical result and finalize
+            # The acceptance_map already contains the user acceptance result;
+            # technical result was saved in task_graph_state during phase 1.
+            logger.info(
+                f"[acceptance_completion_task] User acceptance completed: "
+                f"passed={overall_passed}, score={overall_score}"
+            )
+
+        # Decide next action (for technical failure or user acceptance completion)
         if overall_passed or current_round >= max_rounds:
             # Execution complete - trigger finalization
             logger.info(
                 f"[acceptance_completion_task] Finalizing: "
-                f"passed={overall_passed}, round={current_round}/{max_rounds}"
+                f"passed={overall_passed}, round={current_round}/{max_rounds}, "
+                f"phase={acceptance_phase}"
             )
             finalize_execution_task.delay(
                 execution_round_id,
@@ -6369,8 +6530,8 @@ def acceptance_completion_task(
         else:
             # Continue to next round
             logger.info(
-                f"[acceptance_completion_task] Round {current_round} not accepted, "
-                f"triggering round {current_round + 1}"
+                f"[acceptance_completion_task] Round {current_round} not accepted "
+                f"(phase={acceptance_phase}), triggering round {current_round + 1}"
             )
             round_orchestrator_task.delay(
                 execution_round_id,
@@ -6390,6 +6551,120 @@ def acceptance_completion_task(
         logger.error(f"[acceptance_completion_task] Traceback: {traceback.format_exc()}")
 
         # Trigger finalization with failure
+        finalize_execution_task.delay(
+            execution_round_id,
+            failed=True,
+            error_message=error_msg,
+        )
+
+        return {'status': 'error', 'error': error_msg}
+
+
+@shared_task(bind=True, max_retries=0, time_limit=60, soft_time_limit=55, acks_late=True, reject_on_worker_lost=True)
+def user_acceptance_task(
+    self,
+    execution_round_id: str,
+):
+    """Run user acceptance validation (phase 2) after technical acceptance passes.
+
+    This task:
+    1. Builds user acceptance prompt (focused on UX, screenshots)
+    2. Creates ExecutionCheckpoint with acceptance_phase='user'
+    3. Schedules execute_tool_task_async with is_acceptance=True
+    4. Returns immediately (releases Worker)
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound
+    """
+    import uuid
+    from execution.models import ExecutionRound, ExecutionCheckpoint
+
+    if _is_cancelled(execution_round_id, 'user_acceptance_task'):
+        return {'status': 'cancelled'}
+
+    logger.info(f"[user_acceptance_task] Starting user acceptance for {execution_round_id}")
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            'project', 'tenant'
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.error(f"ExecutionRound {execution_round_id} not found")
+        return {'status': 'error', 'error': 'ExecutionRound not found'}
+
+    if not execution_round.ecs_context:
+        logger.error(f"[user_acceptance_task] No ECS context for {execution_round_id}")
+        finalize_execution_task.delay(
+            execution_round_id,
+            failed=True,
+            error_message='No ECS context for user acceptance',
+        )
+        return {'status': 'error', 'error': 'No ECS context'}
+
+    try:
+        # Get preview info (may have been set up during technical acceptance)
+        preview_info = _ensure_preview_for_acceptance(execution_round)
+        logger.info(
+            f"[user_acceptance_task] Preview status: {preview_info.get('status')}, "
+            f"url={preview_info.get('preview_url')}"
+        )
+
+        user_prompt = _build_user_acceptance_prompt(
+            execution_round,
+            preview_url=preview_info.get('preview_url'),
+            entry_files=preview_info.get('entry_files'),
+        )
+
+        tool_call_id = f"user_acceptance_{uuid.uuid4().hex[:8]}"
+        tool_call = {
+            'id': tool_call_id,
+            'name': 'claude_code_edit',
+            'input': {
+                'prompt': user_prompt,
+            },
+        }
+
+        checkpoint = ExecutionCheckpoint.objects.create(
+            execution_round=execution_round,
+            tenant=execution_round.tenant,
+            agent_id='acceptance_agent',
+            node_id='user_acceptance_validation',
+            agent_state={
+                'acceptance_phase': 'user',
+                'preview_status': preview_info.get('status'),
+                'preview_url': preview_info.get('preview_url'),
+                'entry_files': preview_info.get('entry_files'),
+            },
+            llm_messages=[],
+            current_iteration=0,
+            pending_tool_calls=[tool_call],
+            tool_results={},
+            status='suspended',
+        )
+
+        logger.info(
+            f"[user_acceptance_task] Created user acceptance checkpoint {checkpoint.id}"
+        )
+
+        execute_tool_task_async.delay(
+            execution_round_id,
+            str(checkpoint.id),
+            tool_call,
+            is_acceptance=True,
+        )
+
+        return {
+            'status': 'scheduled',
+            'checkpoint_id': str(checkpoint.id),
+            'tool_call_id': tool_call_id,
+        }
+
+    except Exception as e:
+        error_msg = f"{type(e).__name__}: {str(e)}"
+        logger.error(f"[user_acceptance_task] Failed: {error_msg}")
+        import traceback
+        logger.error(f"[user_acceptance_task] Traceback: {traceback.format_exc()}")
+
         finalize_execution_task.delay(
             execution_round_id,
             failed=True,
