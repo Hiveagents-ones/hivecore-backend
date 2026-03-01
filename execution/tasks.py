@@ -8319,6 +8319,15 @@ def execute_project_task_v2(self, execution_round_id: str):
     execution_round.execution_phase = 'ecs_starting'
     execution_round.save(update_fields=['execution_phase', 'updated_at'])
 
+    # Update Project status to in_progress
+    from api.models import Project
+    Project.objects.filter(
+        id=execution_round.project_id,
+    ).update(
+        status=Project.Status.IN_PROGRESS,
+        phase=Project.Phase.WORKING,
+    )
+
     # Publish started event
     _publish_status_change(execution_round, 'started', 'Execution started (v2)')
 
