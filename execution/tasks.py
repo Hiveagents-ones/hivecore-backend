@@ -3707,21 +3707,45 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
                     )
 
     # --- Phase 2: Recover stuck 'suspended' checkpoints ---
-    # Use .only() to exclude large JSON fields (llm_messages, tool_results, agent_state)
-    stuck = ExecutionCheckpoint.objects.filter(
-        status='suspended',
-        updated_at__lt=cutoff,
-    ).only(
-        'id', 'execution_round_id', 'node_id', 'agent_id',
-        'status', 'updated_at',
-    ).select_related('execution_round')
-
-    if not stuck.exists() and recovered_completed == 0:
-        logger.info("[RecoverCheckpoints] No stuck checkpoints found")
-        return {'status': 'ok', 'recovered_checkpoints': 0, 'recovered_rounds': 0}
+    # Split into two sub-phases to avoid loading thousands of orphan
+    # checkpoints from already-terminated rounds (the previous approach
+    # loaded ALL suspended checkpoints regardless of round status, causing
+    # OOM when checkpoint count grew large).
 
     recovered_cps = 0
     recovered_rounds = set()
+
+    # Phase 2a: Bulk-clean orphan checkpoints whose round is no longer
+    # running.  These don't need per-row logic — just mark them failed
+    # in a single UPDATE statement (no Python object instantiation).
+    orphan_cleaned = ExecutionCheckpoint.objects.filter(
+        status='suspended',
+        updated_at__lt=cutoff,
+    ).exclude(
+        execution_round__status='running',
+    ).update(status='failed')
+
+    if orphan_cleaned:
+        logger.info(
+            f"[RecoverCheckpoints] Bulk-cleaned {orphan_cleaned} orphan "
+            f"checkpoints from terminated rounds"
+        )
+    recovered_cps += orphan_cleaned
+
+    # Phase 2b: Handle stuck checkpoints from still-running rounds.
+    # This should be a very small set (typically 0-10).
+    stuck = ExecutionCheckpoint.objects.filter(
+        status='suspended',
+        updated_at__lt=cutoff,
+        execution_round_id__in=running_round_ids,
+    ).only(
+        'id', 'execution_round_id', 'node_id', 'agent_id',
+        'status', 'updated_at',
+    )
+
+    if not stuck.exists() and recovered_completed == 0 and orphan_cleaned == 0:
+        logger.info("[RecoverCheckpoints] No stuck checkpoints found")
+        return {'status': 'ok', 'recovered_checkpoints': 0, 'recovered_rounds': 0}
 
     for cp in stuck:
         age_min = (tz.now() - cp.updated_at).total_seconds() / 60
@@ -3736,21 +3760,21 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
         recovered_cps += 1
 
         # Check if this was the last in-flight checkpoint for the round
-        er = cp.execution_round
-        if er.status == 'running':
-            still_pending = ExecutionCheckpoint.objects.filter(
-                execution_round=er,
-                status__in=('suspended', 'resuming'),
-            ).exclude(id=cp.id).exists()
+        still_pending = ExecutionCheckpoint.objects.filter(
+            execution_round_id=cp.execution_round_id,
+            status__in=('suspended', 'resuming'),
+        ).exclude(id=cp.id).exists()
 
-            if not still_pending:
-                er.status = 'failed'
-                er.save(update_fields=['status', 'updated_at'])
-                recovered_rounds.add(str(er.id))
-                logger.warning(
-                    f"[RecoverCheckpoints] Marked execution round {er.id} as failed "
-                    f"(no more in-flight checkpoints)"
-                )
+        if not still_pending:
+            ExecutionRound.objects.filter(
+                id=cp.execution_round_id, status='running',
+            ).update(status='failed')
+            recovered_rounds.add(str(cp.execution_round_id))
+            logger.warning(
+                f"[RecoverCheckpoints] Marked execution round "
+                f"{cp.execution_round_id} as failed "
+                f"(no more in-flight checkpoints)"
+            )
 
     result = {
         'status': 'ok',
