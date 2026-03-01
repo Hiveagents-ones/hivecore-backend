@@ -3660,9 +3660,25 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
 
     cutoff = tz.now() - timedelta(minutes=max_age_minutes)
 
+    # --- Phase 0: Fail stale 'running' rounds ---
+    # Rounds stuck in 'running' beyond 2x max_age are not recoverable
+    # (ECS container is long gone).  Mark them failed so Phase 1/2 skip
+    # their checkpoints instead of retrying every 30 minutes forever.
+    stale_cutoff = tz.now() - timedelta(minutes=max_age_minutes * 2)
+    stale_rounds = ExecutionRound.objects.filter(
+        status='running',
+        created_at__lt=stale_cutoff,
+    )
+    stale_count = stale_rounds.update(status='failed')
+    if stale_count:
+        logger.warning(
+            f"[RecoverCheckpoints] Marked {stale_count} stale running "
+            f"round(s) as failed (older than {max_age_minutes * 2}min)"
+        )
+
     # --- Phase 1: Recover 'completed' checkpoints with interrupted post-completion ---
     # Only load lightweight fields to avoid OOM on large llm_messages/tool_results.
-    # Also restrict to checkpoints whose execution_round is still 'running'.
+    # Restrict to checkpoints whose execution_round is still 'running'.
     running_round_ids = list(
         ExecutionRound.objects.filter(status='running')
         .values_list('id', flat=True)
@@ -3670,23 +3686,25 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
 
     recovered_completed = 0
     if running_round_ids:
-        completed_orphan_ids = list(
+        # Load task_graph_state once per round (not per checkpoint)
+        round_tgs = {}
+        for er in ExecutionRound.objects.filter(id__in=running_round_ids):
+            tgs = er.task_graph_state or {}
+            round_tgs[er.id] = tgs.get('completed_nodes', [])
+
+        completed_orphans = list(
             ExecutionCheckpoint.objects.filter(
                 status='completed',
                 updated_at__lt=cutoff,
                 execution_round_id__in=running_round_ids,
-            ).values_list('id', flat=True)[:100]  # cap to avoid huge queries
-        )
-
-        for cp_id in completed_orphan_ids:
-            cp = ExecutionCheckpoint.objects.only(
+            ).only(
                 'id', 'execution_round_id', 'node_id', 'agent_id',
                 'status', 'updated_at',
-            ).select_related('execution_round').get(id=cp_id)
-            er = cp.execution_round
+            )[:100]
+        )
 
-            tgs = er.task_graph_state or {}
-            completed_nodes = tgs.get('completed_nodes', [])
+        for cp in completed_orphans:
+            completed_nodes = round_tgs.get(cp.execution_round_id, [])
 
             if cp.node_id and cp.node_id not in completed_nodes:
                 age_min = (tz.now() - cp.updated_at).total_seconds() / 60
@@ -3697,7 +3715,7 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
                 )
                 try:
                     agent_completion_handler.delay(
-                        str(er.id), cp.agent_id, cp.node_id,
+                        str(cp.execution_round_id), cp.agent_id, cp.node_id,
                     )
                     recovered_completed += 1
                 except Exception as e:
@@ -3705,6 +3723,13 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
                         f"[RecoverCheckpoints] Failed to trigger completion "
                         f"for checkpoint {cp.id}: {e}"
                     )
+
+            # Mark as failed to prevent re-triggering on next cycle.
+            # The agent_completion_handler has already been dispatched
+            # (fire-and-forget); keeping status='completed' would cause
+            # infinite retries every 30 minutes.
+            cp.status = 'failed'
+            cp.save(update_fields=['status', 'updated_at'])
 
     # --- Phase 2: Recover stuck 'suspended' checkpoints ---
     # Split into two sub-phases to avoid loading thousands of orphan
