@@ -668,21 +668,30 @@ def _compute_library_agent_score(
         score += 0.4 * (matched_count / len(skills))
 
     # --- 3. Domains matching (30% weight) ---
+    domain_matched_count = 0
     if domains:
         # Primary: match against agent.domains (structured JSON field)
         agent_domains = [d.lower() for d in (agent.domains or [])]
         # Secondary: match against agent.detail (text fallback)
         agent_detail = (agent.detail or "").lower()
 
-        matched_count = 0
         for d in domains:
             d_lower = d.lower()
             if any(_skill_match(d_lower, ad) for ad in agent_domains):
-                matched_count += 1
+                domain_matched_count += 1
             elif d_lower in agent_detail:
-                matched_count += 0.5
+                domain_matched_count += 0.5
 
-        score += 0.3 * (matched_count / len(domains))
+        score += 0.3 * (domain_matched_count / len(domains))
+
+    # --- 4. Domain mismatch penalty ---
+    # When the request specifies domains and the agent also has domains,
+    # but there is zero overlap, the agent is likely from a completely
+    # different field (e.g. travel agent matched to automotive request
+    # via generic skills like "数据收集"). Halve the score to let the
+    # freshly generated Metaso agent win instead.
+    if domains and (agent.domains or []) and domain_matched_count == 0:
+        score *= 0.5
 
     return min(1.0, score)
 
