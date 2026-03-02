@@ -1333,10 +1333,12 @@ class HiveCoreRunner:
             # 使用 sync_to_async 包装同步 ORM 操作
             from asgiref.sync import sync_to_async
 
+            _project_ref = self.project  # capture for lambda
             build_intent = sync_to_async(
                 lambda: IntentRequestAdapter.from_project(
-                    project=self.project,
-                    user_id=f"tenant-{self.tenant_id}" if self.tenant_id else f"user-{self.project.id}",
+                    project=_project_ref,
+                    user_id=f"tenant-{self.tenant_id}" if self.tenant_id else f"user-{_project_ref.id}",
+                    artifact_type=_project_ref.artifact_type or None,
                 ),
                 thread_sensitive=True,
             )
@@ -2053,6 +2055,7 @@ def build_task_graph_from_requirement(
     intent = IntentRequestAdapter.from_project(
         project=project,
         user_id=f"project-{project.id}",
+        artifact_type=project.artifact_type or None,
     )
 
     # 记录创建的需求数量

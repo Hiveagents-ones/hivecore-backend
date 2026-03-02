@@ -173,6 +173,13 @@ class Project(models.Model):
         WORKING = "working", "工作中"                  # 阶段3: Agent执行任务
         DELIVERY = "delivery", "交付"                  # 阶段4: 交付产物
 
+    class ArtifactType(models.TextChoices):
+        """Type of deliverable the project should produce."""
+        WEB = "web", "Web应用"           # HTML/CSS/JS web application
+        DOCUMENT = "document", "文档"     # Markdown/text document, plan, report
+        CODE = "code", "代码"             # Standalone code/script/library
+        DESIGN = "design", "设计"         # UI/UX design prototype
+
     # Tenant isolation
     tenant = models.ForeignKey(
         'tenants.Tenant',
@@ -181,6 +188,15 @@ class Project(models.Model):
         null=True,  # Allow null for existing data during migration
         blank=True,
         verbose_name='Tenant'
+    )
+
+    artifact_type = models.CharField(
+        max_length=20,
+        choices=ArtifactType.choices,
+        blank=True,
+        default="",
+        verbose_name="Deliverable type",
+        help_text="AA 在对话阶段判定的交付物类型 (web/document/code/design)，空值表示尚未判定"
     )
 
     name = models.CharField(max_length=200, verbose_name="Project name")

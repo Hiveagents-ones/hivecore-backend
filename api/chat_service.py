@@ -165,6 +165,11 @@ FEATURE_DECISIONS_TOOL = {
                 "type": "string",
                 "description": "为本项目起一个简洁的中文名称（2-8个字），概括项目核心目标。例如：'品牌官网设计'、'电商小程序'、'数据看板系统'。每次调用都必须填写。"
             },
+            "artifact_type": {
+                "type": "string",
+                "enum": ["web", "document", "code", "design"],
+                "description": "判定用户需要的交付物类型。web=需要构建可交互的网页/Web应用（如官网、小程序、仪表盘）；document=需要产出文档/方案/报告/计划（如健身计划、营销方案、调研报告、学习计划）；code=需要编写独立的代码/脚本/库（如爬虫脚本、数据分析脚本、工具库）；design=仅需要UI/UX设计稿（无需开发）。【判断原则】如果用户的需求核心是获取一份'信息'或'方案'而非'软件产品'，应选择 document。"
+            },
             "decisions": {
                 "type": "object",
                 "description": "功能决策，决定是否触发特定功能",
@@ -190,7 +195,7 @@ FEATURE_DECISIONS_TOOL = {
                 "required": ["generate_prototype"]
             }
         },
-        "required": ["requirements", "completeness_assessment", "decisions", "project_name"]
+        "required": ["requirements", "completeness_assessment", "artifact_type", "decisions", "project_name"]
     }
 }
 
@@ -442,6 +447,7 @@ class ChatResponse:
     requirements: list[ExtractedRequirement] = field(default_factory=list)
     completeness_assessment: CompletenessAssessment | None = None
     project_name: str | None = None
+    artifact_type: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     referenced_files: list[str] = field(default_factory=list)  # Files mentioned in response
 
@@ -548,6 +554,23 @@ HiveCore 是一个 AI Agent 协作平台。工作流程是：
   - ✅ "风格：简洁现代"、"语言：中文界面"
 
 **判断标准**：如果这条"需求"无法分配给一个开发者独立完成并验收，它就不是 requirement。
+
+## 交付物类型判定规则【重要】
+
+每次调用 feature_decisions 时，必须判定 artifact_type，即用户需要的最终产出物形式：
+
+| artifact_type | 适用场景 | 示例 |
+|--------------|---------|------|
+| **document** | 用户需要获取一份方案、计划、报告、文章等文本信息 | 健身计划、营销方案、调研报告、商业计划书、学习计划、旅行攻略、食谱 |
+| **web** | 用户需要构建一个可交互的网页或Web应用 | 官网、电商网站、管理后台、仪表盘、小程序、落地页 |
+| **code** | 用户需要编写独立运行的代码程序 | Python爬虫、数据分析脚本、CLI工具、API服务、算法实现 |
+| **design** | 用户仅需要UI/UX设计稿，无需开发实现 | App界面设计、品牌视觉设计 |
+
+**核心判断原则**：
+- 如果用户的核心诉求是获取**信息、方案、计划**，而非**软件产品**，选 `document`
+- 如果用户说"做一个XX网站/页面/APP"，选 `web`
+- "帮我写个脚本/程序"，选 `code`
+- 不确定时，根据需求内容的本质（是"信息交付"还是"软件交付"）来判断
 
 ## 需求完善度评估规则【重要】
 
@@ -1153,13 +1176,15 @@ decisions:
         if completeness_assessment is None:
             completeness_assessment = CompletenessAssessment.empty() if not requirements else None
 
-        # Extract project name
+        # Extract project name and artifact_type
         project_name = None
+        artifact_type = None
         for block in response.content:
             if block.type == "tool_use" and block.name == "feature_decisions":
                 tool_input = block.input
                 if isinstance(tool_input, dict):
                     project_name = tool_input.get("project_name")
+                    artifact_type = tool_input.get("artifact_type")
                 break
 
         logger.info(f"[tool_use] Extracted {len(requirements)} requirements from tool call")
@@ -1168,6 +1193,7 @@ decisions:
             requirements=requirements,
             completeness_assessment=completeness_assessment,
             project_name=project_name,
+            artifact_type=artifact_type,
             metadata={"extraction_method": "tool_use"},
         )
 
@@ -1491,6 +1517,7 @@ decisions:
                 collected_completeness_assessment = None
                 collected_decisions = None  # 新增：收集功能决策
                 collected_project_name = None  # 收集项目名称
+                collected_artifact_type = None  # 收集交付物类型
 
                 # Process Anthropic stream events
                 for event in stream:
@@ -1626,6 +1653,11 @@ decisions:
                                 if collected_project_name:
                                     logger.info(f"[stream] Extracted project_name: {collected_project_name}")
 
+                                # Extract artifact_type (交付物类型判定)
+                                collected_artifact_type = tool_input.get('artifact_type')
+                                if collected_artifact_type:
+                                    logger.info(f"[stream] Extracted artifact_type: {collected_artifact_type}")
+
                                 # Extract decisions (新架构的功能决策)
                                 decisions_data = tool_input.get('decisions')
                                 if decisions_data:
@@ -1705,6 +1737,7 @@ decisions:
                                 'completeness_assessment': collected_completeness_assessment,
                                 'decisions': collected_decisions,  # 包含功能决策
                                 'project_name': collected_project_name,
+                                'artifact_type': collected_artifact_type,
                                 'extraction_method': 'tool_use',
                                 'tool_use_id': collected_tool_use_id,
                                 'tool_use_input': collected_tool_use_input,
@@ -1816,6 +1849,7 @@ decisions:
                             'requirements': reqs_data,
                             'completeness_assessment': collected_assessment,
                             'project_name': tool_input.get('project_name'),
+                            'artifact_type': tool_input.get('artifact_type'),
                             'extraction_method': 'openai_function_calling',
                             'tool_use_id': tool_call_id,
                             'tool_use_input': tool_input,

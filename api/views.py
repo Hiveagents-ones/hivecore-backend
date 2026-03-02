@@ -726,6 +726,15 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 import logging
                 logging.getLogger(__name__).info(f"Updated project name to: {project_name}")
 
+        # Update artifact_type if AA classified it
+        if chat_response.artifact_type and conversation.project:
+            valid_types = {'web', 'document', 'code', 'design'}
+            if chat_response.artifact_type in valid_types:
+                conversation.project.artifact_type = chat_response.artifact_type
+                conversation.project.save(update_fields=['artifact_type', 'updated_at'])
+                import logging
+                logging.getLogger(__name__).info(f"Updated project artifact_type to: {chat_response.artifact_type}")
+
         # Build response with attachments
         response_data = {
             'user_message': MessageWithAttachmentsSerializer(user_message).data,
@@ -1070,6 +1079,15 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                                 conversation.project.name = project_name
                                 conversation.project.save(update_fields=['name'])
                                 logging.getLogger(__name__).info(f"Updated project name to: {project_name}")
+
+                        # Update artifact_type if AA classified it
+                        artifact_type = event.get('artifact_type')
+                        if artifact_type and conversation.project:
+                            valid_types = {'web', 'document', 'code', 'design'}
+                            if artifact_type in valid_types:
+                                conversation.project.artifact_type = artifact_type
+                                conversation.project.save(update_fields=['artifact_type', 'updated_at'])
+                                logging.getLogger(__name__).info(f"Updated project artifact_type to: {artifact_type}")
 
                         done_data = {
                             'user_message': {'id': user_message.id, 'type': 'user', 'content': user_content},
