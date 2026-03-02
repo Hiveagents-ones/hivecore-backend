@@ -775,6 +775,19 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 import logging
                 logging.getLogger(__name__).info(f"Updated project artifact_type to: {chat_response.artifact_type}")
 
+        # Save deliverables and other decisions to completeness_assessment
+        deliverables = chat_response.deliverables
+        assessment = conversation.completeness_assessment or {}
+        if chat_response.artifact_type:
+            assessment['artifact_type'] = chat_response.artifact_type
+        if project_name:
+            assessment['project_name'] = project_name
+        if deliverables:
+            assessment['deliverables'] = deliverables
+        if assessment:
+            conversation.completeness_assessment = assessment
+            conversation.save(update_fields=['completeness_assessment', 'updated_at'])
+
         # Build response with attachments
         response_data = {
             'user_message': MessageWithAttachmentsSerializer(user_message).data,
@@ -782,6 +795,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             'requirements_created': RequirementSerializer(requirements_created, many=True).data,
             'requirements_updated': RequirementSerializer(requirements_updated, many=True).data,
             'project_name': project_name,  # AI-generated project name
+            'deliverables': deliverables,
         }
 
         return Response(response_data, status=status.HTTP_201_CREATED)
@@ -1126,11 +1140,14 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                         # happens AFTER the conversation finishes).
                         artifact_type = event.get('artifact_type')
                         project_name = event.get('project_name')
+                        deliverables = event.get('deliverables')
                         assessment = completeness_assessment or conversation.completeness_assessment or {}
                         if artifact_type:
                             assessment['artifact_type'] = artifact_type
                         if project_name:
                             assessment['project_name'] = project_name
+                        if deliverables:
+                            assessment['deliverables'] = deliverables
                         if assessment:
                             conversation.completeness_assessment = assessment
                             conversation.save(update_fields=['completeness_assessment', 'updated_at'])
@@ -1157,6 +1174,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                             'requirements_updated': requirements_updated,
                             'completeness_assessment': completeness_assessment,
                             'project_name': project_name,
+                            'deliverables': deliverables,
                         }
                         _cf_pub('done', done_data)
                         yield f"event: done\ndata: {json.dumps(done_data)}\n\n"
