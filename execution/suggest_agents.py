@@ -429,20 +429,35 @@ def _find_best_library_agent_for_role(
     role: str,
     skills: list[str],
     domains: list[str],
+    exclude_agent_ids: set[int] | None = None,
 ) -> dict[str, Any] | None:
     """Find the best matching agent from the library for a given role.
 
     Uses vector similarity search when available, with fallback to
     text-based matching. Applies a reuse bonus to encourage using
     existing agents over creating new ones.
+
+    Args:
+        role (`str`): The requested role name.
+        skills (`list[str]`): The requested skill keywords.
+        domains (`list[str]`): The requested domain keywords.
+        exclude_agent_ids (`set[int] | None`): Agent IDs already assigned
+            to other roles in this project; skip them to avoid duplicates.
+
+    Returns:
+        `dict[str, Any] | None`: Best matching agent dict or None.
     """
     # Try vector search first
-    vector_result = _find_best_library_agent_vector(role, skills, domains)
+    vector_result = _find_best_library_agent_vector(
+        role, skills, domains, exclude_agent_ids=exclude_agent_ids,
+    )
     if vector_result:
         return vector_result
 
     # Fallback to text-based matching
-    return _find_best_library_agent_text(role, skills, domains)
+    return _find_best_library_agent_text(
+        role, skills, domains, exclude_agent_ids=exclude_agent_ids,
+    )
 
 
 _VECTOR_SEARCH_DISABLED = False  # Set True on first failure to avoid repeated hangs
@@ -452,6 +467,7 @@ def _find_best_library_agent_vector(
     role: str,
     skills: list[str],
     domains: list[str],
+    exclude_agent_ids: set[int] | None = None,
 ) -> dict[str, Any] | None:
     """Find best matching agent using vector similarity search.
 
@@ -514,6 +530,10 @@ def _find_best_library_agent_vector(
             except Agent.DoesNotExist:
                 continue
 
+            # Skip agents already assigned to another role
+            if exclude_agent_ids and agent.id in exclude_agent_ids:
+                continue
+
             # Apply reuse bonus
             final_score = raw_score
             if raw_score >= LIBRARY_REUSE_THRESHOLD:
@@ -559,6 +579,7 @@ def _find_best_library_agent_text(
     role: str,
     skills: list[str],
     domains: list[str],
+    exclude_agent_ids: set[int] | None = None,
 ) -> dict[str, Any] | None:
     """Find best matching agent using text-based scoring (fallback).
 
@@ -573,6 +594,8 @@ def _find_best_library_agent_text(
     from api.models import Agent
 
     agents = Agent.objects.all()
+    if exclude_agent_ids:
+        agents = agents.exclude(id__in=exclude_agent_ids)
     best_agent = None
     best_raw_score = 0.0
 
@@ -951,6 +974,7 @@ def suggest_agents_for_requirements(
     # Convert parsed response to suggestion format
     suggestions = []
     roles = parsed.get("roles", [])
+    used_library_agent_ids: set[int] = set()
 
     for role_spec in roles:
         role_name = role_spec.get("role", "未知角色")
@@ -971,16 +995,21 @@ def suggest_agents_for_requirements(
             "domains": domains,
         })
 
-        # Find best library agent for this role
+        # Find best library agent for this role (excluding already-assigned ones)
         library_agent = _find_best_library_agent_for_role(
             role=role_name,
             skills=tags,
             domains=domains,
+            exclude_agent_ids=used_library_agent_ids,
         )
 
         # Determine default selection
         library_score = library_agent["score"] if library_agent else 0.0
         default_is_metaso = metaso_score >= library_score
+
+        # Track assigned library agent to prevent duplicate assignment
+        if library_agent and not default_is_metaso:
+            used_library_agent_ids.add(library_agent["agent_id"])
 
         # Generate search_query - use LLM's suggestion or create default
         search_query = role_spec.get("search_query", "")
