@@ -1338,7 +1338,7 @@ class HiveCoreRunner:
                 lambda: IntentRequestAdapter.from_project(
                     project=_project_ref,
                     user_id=f"tenant-{self.tenant_id}" if self.tenant_id else f"user-{_project_ref.id}",
-                    artifact_type=_project_ref.artifact_type or None,
+                    artifact_type=getattr(_project_ref, 'artifact_type', '') or None,
                 ),
                 thread_sensitive=True,
             )
@@ -2055,7 +2055,7 @@ def build_task_graph_from_requirement(
     intent = IntentRequestAdapter.from_project(
         project=project,
         user_id=f"project-{project.id}",
-        artifact_type=project.artifact_type or None,
+        artifact_type=getattr(project, 'artifact_type', '') or None,
     )
 
     # 记录创建的需求数量

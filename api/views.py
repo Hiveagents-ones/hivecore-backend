@@ -941,6 +941,20 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                         completeness_assessment = event.get('completeness_assessment')
                         tool_use_id = event.get('tool_use_id', '')
                         tool_use_input = event.get('tool_use_input')
+
+                        # Resolve project: conversation.project may be None if FK
+                        # wasn't set at creation. Fall back to reverse OneToOne lookup.
+                        project = conversation.project
+                        if project is None:
+                            project = getattr(conversation, 'as_main_project', None)
+                            if project:
+                                # Fix the missing FK for future lookups
+                                conversation.project = project
+                                conversation.save(update_fields=['project'])
+                                logging.getLogger(__name__).info(
+                                    f"Fixed conversation {conversation.id} project FK → {project.id}"
+                                )
+
                         # Create assistant message with clean content and tool_use data
                         assistant_message = Message.objects.create(
                             conversation=conversation,
@@ -1062,9 +1076,9 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                                 assistant_message.save(update_fields=['tool_use_input'])
 
                         # Ensure project.main_conversation is set
-                        if conversation.project and not conversation.project.main_conversation_id:
-                            conversation.project.main_conversation = conversation
-                            conversation.project.save(update_fields=['main_conversation'])
+                        if project and not project.main_conversation_id:
+                            project.main_conversation = conversation
+                            project.save(update_fields=['main_conversation'])
 
                         # Save completeness assessment to conversation
                         if completeness_assessment:
@@ -1073,20 +1087,20 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
                         # Update project name if AI generated one
                         project_name = event.get('project_name')
-                        if project_name and conversation.project:
-                            current_name = conversation.project.name
+                        if project_name and project:
+                            current_name = project.name
                             if current_name.startswith('项目 ') or not current_name:
-                                conversation.project.name = project_name
-                                conversation.project.save(update_fields=['name'])
+                                project.name = project_name
+                                project.save(update_fields=['name'])
                                 logging.getLogger(__name__).info(f"Updated project name to: {project_name}")
 
                         # Update artifact_type if AA classified it
                         artifact_type = event.get('artifact_type')
-                        if artifact_type and conversation.project:
+                        if artifact_type and project:
                             valid_types = {'web', 'document', 'code', 'design'}
                             if artifact_type in valid_types:
-                                conversation.project.artifact_type = artifact_type
-                                conversation.project.save(update_fields=['artifact_type', 'updated_at'])
+                                project.artifact_type = artifact_type
+                                project.save(update_fields=['artifact_type', 'updated_at'])
                                 logging.getLogger(__name__).info(f"Updated project artifact_type to: {artifact_type}")
 
                         done_data = {
