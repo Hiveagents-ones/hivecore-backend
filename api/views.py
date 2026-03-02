@@ -113,6 +113,33 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
 
     queryset = Project.objects.all()
 
+    def perform_create(self, serializer):
+        """Create project and copy AA decisions from main conversation."""
+        import logging
+
+        project = serializer.save()
+        conv = project.main_conversation
+        if conv and conv.completeness_assessment:
+            assessment = conv.completeness_assessment
+            update_fields = []
+
+            artifact_type = assessment.get('artifact_type')
+            if artifact_type and artifact_type in {'web', 'document', 'code', 'design'}:
+                project.artifact_type = artifact_type
+                update_fields.append('artifact_type')
+
+            project_name = assessment.get('project_name')
+            if project_name and (project.name.startswith('项目 ') or not project.name):
+                project.name = project_name
+                update_fields.append('name')
+
+            if update_fields:
+                project.save(update_fields=update_fields)
+                logging.getLogger(__name__).info(
+                    f"Project {project.id} copied from conversation: "
+                    f"artifact_type={artifact_type}, name={project_name}"
+                )
+
     def get_serializer_class(self):
         if self.action == "list":
             return ProjectListSerializer
@@ -1081,12 +1108,21 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                             project.save(update_fields=['main_conversation'])
 
                         # Save completeness assessment to conversation
-                        if completeness_assessment:
-                            conversation.completeness_assessment = completeness_assessment
+                        # Also persist artifact_type and project_name here so
+                        # they survive until the Project is created (which
+                        # happens AFTER the conversation finishes).
+                        artifact_type = event.get('artifact_type')
+                        project_name = event.get('project_name')
+                        assessment = completeness_assessment or conversation.completeness_assessment or {}
+                        if artifact_type:
+                            assessment['artifact_type'] = artifact_type
+                        if project_name:
+                            assessment['project_name'] = project_name
+                        if assessment:
+                            conversation.completeness_assessment = assessment
                             conversation.save(update_fields=['completeness_assessment', 'updated_at'])
 
-                        # Update project name if AI generated one
-                        project_name = event.get('project_name')
+                        # If project already exists, copy directly
                         if project_name and project:
                             current_name = project.name
                             if current_name.startswith('项目 ') or not current_name:
@@ -1094,8 +1130,6 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                                 project.save(update_fields=['name'])
                                 logging.getLogger(__name__).info(f"Updated project name to: {project_name}")
 
-                        # Update artifact_type if AA classified it
-                        artifact_type = event.get('artifact_type')
                         if artifact_type and project:
                             valid_types = {'web', 'document', 'code', 'design'}
                             if artifact_type in valid_types:
