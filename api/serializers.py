@@ -365,11 +365,12 @@ class FileSerializer(serializers.ModelSerializer):
             "url",
             "thumbnail_url",
             "description",
+            "content_status",
             "path",
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "created_at", "updated_at"]
+        read_only_fields = ["id", "content_status", "created_at", "updated_at"]
 
     def get_path(self, obj):
         return obj.get_path()

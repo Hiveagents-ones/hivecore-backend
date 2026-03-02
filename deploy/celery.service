@@ -25,9 +25,10 @@ Environment=PATH=/home/ec2-user/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/s
 
 ExecStart=/opt/hivecore/venv-uv/bin/celery -A backend worker \
     --loglevel=INFO \
-    --concurrency=2 \
+    --concurrency=4 \
     --max-tasks-per-child=5 \
     --max-memory-per-child=300000 \
+    -Q default,file_processing \
     --without-mingle --without-gossip
 
 # Memory limit as safety net — machine has 8GB, gunicorn uses ~600MB

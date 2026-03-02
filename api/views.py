@@ -567,13 +567,38 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         if file_ids:
             files = File.objects.filter(id__in=file_ids)
             for file in files:
-                # Create MessageAttachment record
+                # If extraction is still processing, wait briefly
+                if file.content_status == "processing":
+                    import time
+                    for _ in range(6):  # wait up to 6s
+                        time.sleep(1)
+                        file.refresh_from_db(fields=["content_status", "extracted_text", "content_summary"])
+                        if file.content_status != "processing":
+                            break
+
+                # If still not ready (uploaded but task not started), extract synchronously
+                if file.content_status in ("uploaded", "processing"):
+                    try:
+                        from api.tasks.file_processing import extract_file_content
+                        extract_file_content.apply(args=[file.id])
+                        file.refresh_from_db()
+                    except Exception as e:
+                        import logging
+                        logging.getLogger(__name__).warning(
+                            f"Sync file extraction failed for {file.id}: {e}"
+                        )
+
+                # Populate attachment from File's extracted content
+                text_content = file.extracted_text or ""
+                summary = file.content_summary or ""
+
                 attachment = MessageAttachment.objects.create(
                     message=user_message,
                     file=file,
                     filename=file.name,
                     file_type=file.file_type,
-                    # text_content and summary would be populated by file processing
+                    text_content=text_content,
+                    summary=summary,
                 )
 
                 # Create service attachment for LLM context
@@ -581,8 +606,8 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     id=file.id,
                     filename=file.name,
                     file_type=file.file_type,
-                    content=attachment.text_content or None,
-                    summary=attachment.summary or None,
+                    content=text_content or None,
+                    summary=summary or None,
                 ))
 
         # Load AA memory from previous conversations for context
@@ -784,18 +809,43 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         if file_ids:
             files = File.objects.filter(id__in=file_ids)
             for file in files:
+                # If extraction is still processing, wait briefly
+                if file.content_status == "processing":
+                    import time
+                    for _ in range(6):
+                        time.sleep(1)
+                        file.refresh_from_db(fields=["content_status", "extracted_text", "content_summary"])
+                        if file.content_status != "processing":
+                            break
+
+                # If still not ready, extract synchronously as fallback
+                if file.content_status in ("uploaded", "processing"):
+                    try:
+                        from api.tasks.file_processing import extract_file_content
+                        extract_file_content.apply(args=[file.id])
+                        file.refresh_from_db()
+                    except Exception as e:
+                        logging.getLogger(__name__).warning(
+                            f"Sync file extraction failed for {file.id}: {e}"
+                        )
+
+                text_content = file.extracted_text or ""
+                summary = file.content_summary or ""
+
                 attachment = MessageAttachment.objects.create(
                     message=user_message,
                     file=file,
                     filename=file.name,
                     file_type=file.file_type,
+                    text_content=text_content,
+                    summary=summary,
                 )
                 attachments.append(ServiceFileAttachment(
                     id=file.id,
                     filename=file.name,
                     file_type=file.file_type,
-                    content=attachment.text_content or None,
-                    summary=attachment.summary or None,
+                    content=text_content or None,
+                    summary=summary or None,
                 ))
 
         # Load AA memory from previous conversations for context
@@ -1810,7 +1860,22 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         file_url = get_file_url(s3_key)
         file_obj.url = file_url or s3_key
         file_obj.description = ""  # Clear temporary s3_key storage
-        file_obj.save(update_fields=["url", "description", "updated_at"])
+        file_obj.content_status = "uploaded"
+        file_obj.save(
+            update_fields=[
+                "url", "description", "content_status", "updated_at",
+            ]
+        )
+
+        # Trigger async content extraction
+        try:
+            from api.tasks.file_processing import extract_file_content
+            extract_file_content.delay(file_obj.id)
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(
+                f"Failed to queue file extraction for {file_obj.id}: {e}"
+            )
 
         serializer = self.get_serializer(file_obj)
         return Response(serializer.data)

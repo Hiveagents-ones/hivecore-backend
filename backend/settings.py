@@ -375,6 +375,11 @@ CELERY_WORKER_MAX_MEMORY_PER_CHILD = 500000  # KB
 CELERY_WORKER_MAX_TASKS_PER_CHILD = 10
 CELERY_WORKER_CONCURRENCY = 2
 
+# Route file processing tasks to a dedicated queue
+CELERY_TASK_ROUTES = {
+    'api.tasks.file_processing.*': {'queue': 'file_processing'},
+}
+
 # Centrifugo real-time messaging
 CENTRIFUGO_API_URL = os.environ.get('CENTRIFUGO_API_URL', '')  # http://127.0.0.1:8601/api
 CENTRIFUGO_API_KEY = os.environ.get('CENTRIFUGO_API_KEY', '')

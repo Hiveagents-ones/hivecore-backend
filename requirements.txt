@@ -25,3 +25,6 @@ celery>=5.3,<6.0
 
 # Gevent (for high-concurrency worker pool)
 gevent>=24.0,<25.0
+
+# MarkItDown (document-to-Markdown for LLM context)
+markitdown[all]>=0.1

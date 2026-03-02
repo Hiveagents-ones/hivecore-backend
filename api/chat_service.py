@@ -254,18 +254,108 @@ class FileAttachment:
     content: str | None = None  # Text content for text files
     summary: str | None = None  # AI-generated summary for complex files
 
-    def to_context_string(self) -> str:
-        """Convert file attachment to a context string for LLM."""
+    def to_context_string(self, budget: int | None = None) -> str:
+        """Convert file attachment to a context string for LLM.
+
+        Args:
+            budget (`int | None`, optional):
+                Maximum characters allowed for this attachment's content.
+                If None, no limit is applied.
+
+        Returns:
+            `str`:
+                Formatted context string
+        """
         parts = [f"[文件: {self.filename}]"]
         if self.content:
-            # Truncate very long content
-            content = self.content[:5000] if len(self.content) > 5000 else self.content
-            parts.append(f"内容:\n```\n{content}\n```")
+            effective_budget = budget or len(self.content)
+            if len(self.content) <= effective_budget:
+                # Full content fits within budget
+                parts.append(f"内容:\n```\n{self.content}\n```")
+            elif self.summary:
+                # Content too long for budget, use summary instead
+                parts.append(f"文档摘要:\n{self.summary}")
+            else:
+                # No summary available, show partial content
+                parts.append(
+                    f"内容（前 {effective_budget} 字符）:\n"
+                    f"```\n{self.content[:effective_budget]}\n```"
+                )
         elif self.summary:
-            parts.append(f"摘要: {self.summary}")
+            parts.append(f"文档摘要:\n{self.summary}")
         else:
             parts.append(f"(类型: {self.file_type})")
         return "\n".join(parts)
+
+
+# Total character budget for all attachment content in a single message.
+# ~80K chars ≈ 40K tokens, leaving room for conversation history and tools.
+_ATTACHMENT_CONTEXT_BUDGET = 80000
+
+
+def _build_attachment_context(
+    attachments: list[FileAttachment],
+    total_budget: int = _ATTACHMENT_CONTEXT_BUDGET,
+) -> str:
+    """Build attachment context string with budget allocation.
+
+    Ensures the combined attachment content fits within the LLM context
+    budget. Short files get full content; long files use summaries.
+
+    Args:
+        attachments (`list[FileAttachment]`):
+            List of file attachments
+        total_budget (`int`, optional):
+            Maximum total characters for all attachment content
+
+    Returns:
+        `str`:
+            Formatted attachment context string
+    """
+    if not attachments:
+        return ""
+
+    # Calculate total content length
+    total_len = sum(len(att.content or "") for att in attachments)
+
+    if total_len <= total_budget:
+        # Everything fits — no budget allocation needed
+        return "\n\n".join(
+            f"### 附件 {i + 1}\n{att.to_context_string()}"
+            for i, att in enumerate(attachments)
+        )
+
+    # Budget exceeded: prioritize short files, summarize long ones
+    short_threshold = 8000
+    short_atts = [
+        att for att in attachments
+        if att.content and len(att.content) <= short_threshold
+    ]
+    long_atts = [
+        att for att in attachments
+        if att.content and len(att.content) > short_threshold
+    ]
+    no_content_atts = [att for att in attachments if not att.content]
+
+    # Short files get full content
+    used = sum(len(att.content) for att in short_atts)
+    remaining = total_budget - used
+
+    # Distribute remaining budget to long files
+    per_long = (remaining // len(long_atts)) if long_atts else 0
+
+    parts = []
+    for i, att in enumerate(attachments):
+        if att in short_atts:
+            parts.append(f"### 附件 {i + 1}\n{att.to_context_string()}")
+        elif att in long_atts:
+            parts.append(
+                f"### 附件 {i + 1}\n{att.to_context_string(budget=per_long)}"
+            )
+        else:
+            parts.append(f"### 附件 {i + 1}\n{att.to_context_string()}")
+
+    return "\n\n".join(parts)
 
 
 @dataclass
@@ -814,12 +904,9 @@ decisions:
                         'content': msg['content'],
                     })
 
-        # Build user message with attachments
+        # Build user message with attachments (with context budget)
         if attachments:
-            attachment_context = "\n\n".join(
-                f"### 附件 {i+1}\n{att.to_context_string()}"
-                for i, att in enumerate(attachments)
-            )
+            attachment_context = _build_attachment_context(attachments)
             full_message = f"""## 用户消息
 {user_message}
 

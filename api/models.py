@@ -628,6 +628,14 @@ class File(models.Model):
         CODE = "code", "Code"
         OTHER = "other", "Other"
 
+    class ContentStatus(models.TextChoices):
+        PENDING_UPLOAD = "pending_upload", "Pending Upload"
+        UPLOADED = "uploaded", "Uploaded"
+        PROCESSING = "processing", "Processing"
+        READY = "ready", "Ready"
+        FAILED = "failed", "Failed"
+        SKIPPED = "skipped", "Skipped"
+
     project = models.ForeignKey(
         Project, on_delete=models.CASCADE, related_name="files"
     )
@@ -644,6 +652,19 @@ class File(models.Model):
     url = models.URLField(blank=True, verbose_name="File URL or path")
     thumbnail_url = models.URLField(blank=True, verbose_name="Thumbnail URL")
     description = models.TextField(blank=True, verbose_name="File description")
+    # Content extraction fields
+    content_status = models.CharField(
+        max_length=20,
+        choices=ContentStatus.choices,
+        default=ContentStatus.PENDING_UPLOAD,
+        verbose_name="Content extraction status",
+    )
+    extracted_text = models.TextField(
+        blank=True, verbose_name="Full extracted text (Markdown)"
+    )
+    content_summary = models.TextField(
+        blank=True, verbose_name="AI-generated content summary"
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
