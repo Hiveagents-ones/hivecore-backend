@@ -113,34 +113,45 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
 
     queryset = Project.objects.all()
 
-    def perform_create(self, serializer):
-        """Create project and copy AA decisions from main conversation."""
+    def _copy_conversation_decisions(self, project):
+        """Copy artifact_type and project_name from main conversation."""
         import logging
 
-        # Let TenantQuerySetMixin set the tenant first
-        super().perform_create(serializer)
-        project = serializer.instance
         conv = project.main_conversation
-        if conv and conv.completeness_assessment:
-            assessment = conv.completeness_assessment
-            update_fields = []
+        if not conv or not conv.completeness_assessment:
+            return
+        assessment = conv.completeness_assessment
+        update_fields = []
 
-            artifact_type = assessment.get('artifact_type')
-            if artifact_type and artifact_type in {'web', 'document', 'code', 'design'}:
+        artifact_type = assessment.get('artifact_type')
+        if artifact_type and artifact_type in {'web', 'document', 'code', 'design'}:
+            if not project.artifact_type:
                 project.artifact_type = artifact_type
                 update_fields.append('artifact_type')
 
-            project_name = assessment.get('project_name')
-            if project_name and (project.name.startswith('项目 ') or not project.name):
-                project.name = project_name
-                update_fields.append('name')
+        project_name = assessment.get('project_name')
+        if project_name and (project.name.startswith('项目 ') or not project.name):
+            project.name = project_name
+            update_fields.append('name')
 
-            if update_fields:
-                project.save(update_fields=update_fields)
-                logging.getLogger(__name__).info(
-                    f"Project {project.id} copied from conversation: "
-                    f"artifact_type={artifact_type}, name={project_name}"
-                )
+        if update_fields:
+            project.save(update_fields=update_fields)
+            logging.getLogger(__name__).info(
+                f"Project {project.id} copied from conversation: "
+                f"artifact_type={artifact_type}, name={project_name}"
+            )
+
+    def perform_create(self, serializer):
+        """Create project with tenant and copy AA decisions."""
+        super().perform_create(serializer)
+        self._copy_conversation_decisions(serializer.instance)
+
+    def perform_update(self, serializer):
+        """Update project and copy AA decisions if main_conversation just set."""
+        super().perform_update(serializer)
+        project = serializer.instance
+        if 'main_conversation' in serializer.validated_data:
+            self._copy_conversation_decisions(project)
 
     def get_serializer_class(self):
         if self.action == "list":
