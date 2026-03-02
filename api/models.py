@@ -637,7 +637,8 @@ class File(models.Model):
         SKIPPED = "skipped", "Skipped"
 
     project = models.ForeignKey(
-        Project, on_delete=models.CASCADE, related_name="files"
+        Project, on_delete=models.CASCADE, related_name="files",
+        null=True, blank=True,
     )
     folder = models.ForeignKey(
         Folder, on_delete=models.CASCADE, null=True, blank=True,
