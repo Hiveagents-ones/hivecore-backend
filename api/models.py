@@ -198,6 +198,12 @@ class Project(models.Model):
         verbose_name="Deliverable type",
         help_text="AA 在对话阶段判定的交付物类型 (web/document/code/design)，空值表示尚未判定"
     )
+    deliverables = models.JSONField(
+        default=list,
+        blank=True,
+        verbose_name="Expected deliverables",
+        help_text='AA 在对话阶段生成的预计交付物清单 [{"name": "...", "format": "...", "description": "..."}]'
+    )
 
     name = models.CharField(max_length=200, verbose_name="Project name")
     description = models.TextField(blank=True, verbose_name="Project description")

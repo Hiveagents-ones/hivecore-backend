@@ -233,6 +233,21 @@ class IntentRequestAdapter:
             )
             utterance_parts.append(fallback_content)
 
+        # 将预计交付物清单追加到 utterance，作为 Agent 的参考指引
+        project_deliverables = getattr(project, 'deliverables', None) or []
+        if project_deliverables:
+            deliverables_lines = ["\n\n预计交付物（参考指引）:"]
+            for d in project_deliverables:
+                name = d.get('name', '')
+                fmt = d.get('format', '')
+                desc = d.get('description', '')
+                deliverables_lines.append(f"- {name} ({fmt}): {desc}")
+            utterance_parts.append("\n".join(deliverables_lines))
+            logger.info(
+                f"[IntentRequestAdapter] Added {len(project_deliverables)} "
+                f"deliverables as guidance for project {project.id}"
+            )
+
         # 构建 IntentRequest
         return IntentRequest(
             user_id=user_id or f"project-{project.id}",

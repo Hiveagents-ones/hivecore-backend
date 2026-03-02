@@ -114,7 +114,7 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
     queryset = Project.objects.all()
 
     def _copy_conversation_decisions(self, project):
-        """Copy artifact_type and project_name from main conversation."""
+        """Copy artifact_type, project_name, and deliverables from main conversation."""
         import logging
 
         conv = project.main_conversation
@@ -134,11 +134,17 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
             project.name = project_name
             update_fields.append('name')
 
+        deliverables = assessment.get('deliverables')
+        if deliverables and not project.deliverables:
+            project.deliverables = deliverables
+            update_fields.append('deliverables')
+
         if update_fields:
             project.save(update_fields=update_fields)
             logging.getLogger(__name__).info(
                 f"Project {project.id} copied from conversation: "
-                f"artifact_type={artifact_type}, name={project_name}"
+                f"artifact_type={artifact_type}, name={project_name}, "
+                f"deliverables={len(deliverables) if deliverables else 0}"
             )
 
     def perform_create(self, serializer):
