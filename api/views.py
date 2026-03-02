@@ -117,7 +117,9 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         """Create project and copy AA decisions from main conversation."""
         import logging
 
-        project = serializer.save()
+        # Let TenantQuerySetMixin set the tenant first
+        super().perform_create(serializer)
+        project = serializer.instance
         conv = project.main_conversation
         if conv and conv.completeness_assessment:
             assessment = conv.completeness_assessment
