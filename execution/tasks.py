@@ -4218,6 +4218,24 @@ def execute_tool_task_async(
         'agent_id': agent_id,
     }
 
+    # 验收任务注入独立 LLM 配置（支持图片理解的模型）
+    if is_acceptance:
+        try:
+            from agentscope.scripts._llm_config import get_acceptance_llm_config
+            acceptance_llm = get_acceptance_llm_config()
+            if acceptance_llm.get('ANTHROPIC_BASE_URL') or acceptance_llm.get('CLAUDE_CODE_MODEL'):
+                task_request['llm_overrides'] = {
+                    k: v for k, v in acceptance_llm.items() if v
+                }
+                logger.info(
+                    "[execute_tool_task_async] Acceptance LLM override: "
+                    "model=%s, base_url=%s",
+                    acceptance_llm.get('CLAUDE_CODE_MODEL', 'default'),
+                    acceptance_llm.get('ANTHROPIC_BASE_URL', 'default')[:30],
+                )
+        except Exception as e:
+            logger.warning(f"[execute_tool_task_async] Failed to load acceptance LLM config: {e}")
+
     # 发送到 Redis 队列（使用 task_arn_suffix 确保路由到正确的 ECS 容器）
     redis_client = None
     try:

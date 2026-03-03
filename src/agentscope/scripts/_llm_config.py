@@ -168,6 +168,46 @@ def get_sandbox_llm_config() -> dict[str, str]:
     }
 
 
+def get_acceptance_llm_config() -> dict[str, str]:
+    """Get LLM config for acceptance tasks (supports vision/screenshots).
+
+    Reads from ``hivecore/acceptance-llm`` secret.  This allows using
+    a vision-capable model (e.g. SiliconFlow Kimi K2.5) for acceptance
+    while keeping a cheaper text-only model for coding tasks.
+
+    Falls back to :func:`get_sandbox_llm_config` if the secret is not
+    configured or empty.
+
+    Returns:
+        `dict[str, str]`:
+            Keys: ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY,
+            ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_MODEL.
+    """
+    _load_env_file()
+    secret = _load_secret("hivecore/acceptance-llm")
+    if not secret:
+        return get_sandbox_llm_config()
+    return {
+        "ANTHROPIC_BASE_URL": (
+            secret.get("ANTHROPIC_BASE_URL")
+            or os.getenv("ACCEPTANCE_LLM_BASE_URL", "")
+        ),
+        "ANTHROPIC_API_KEY": (
+            secret.get("ANTHROPIC_API_KEY")
+            if "ANTHROPIC_API_KEY" in secret
+            else os.getenv("ACCEPTANCE_LLM_API_KEY", "")
+        ),
+        "ANTHROPIC_AUTH_TOKEN": (
+            secret.get("ANTHROPIC_AUTH_TOKEN")
+            or os.getenv("ACCEPTANCE_LLM_AUTH_TOKEN", "")
+        ),
+        "CLAUDE_CODE_MODEL": (
+            secret.get("CLAUDE_CODE_MODEL")
+            or os.getenv("ACCEPTANCE_LLM_MODEL", "")
+        ),
+    }
+
+
 def get_claude_code_config() -> dict[str, str]:
     """Get Claude Code CLI config (legacy, for Docker-based execution).
 
@@ -194,6 +234,7 @@ def get_claude_code_config() -> dict[str, str]:
 
 
 __all__ = [
+    "get_acceptance_llm_config",
     "get_agent_llm_config",
     "get_claude_code_config",
     "get_sandbox_llm_config",
