@@ -23,6 +23,7 @@ from django.utils import timezone
 from datetime import timedelta
 
 from rest_framework import viewsets, status
+from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.decorators import action
@@ -997,6 +998,11 @@ class ExecutionViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         return Response(serializer.data)
 
 
+class _TimelinePagination(LimitOffsetPagination):
+    default_limit = 2000
+    max_limit = 5000
+
+
 class TimelineViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
     """Query timeline events."""
 
@@ -1004,6 +1010,7 @@ class TimelineViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
     serializer_class = TimelineEventSerializer
     permission_classes = [IsAuthenticatedOrAPIKey]
     filterset_fields = ['event_type', 'agentscope_project_id']
+    pagination_class = _TimelinePagination
 
 
 class ProjectStatsView(APIView):
