@@ -148,6 +148,8 @@ class TimelineEvent:
         "task_validation_fail",
         "task_validation_fix",
         "task_validation_skip",
+        "collaboration_message",
+        "artifact_shared",
     ]
     project_id: str | None = None
     agent_id: str | None = None

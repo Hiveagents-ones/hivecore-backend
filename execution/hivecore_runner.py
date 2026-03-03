@@ -1245,6 +1245,27 @@ class HiveCoreRunner:
 
             return callback
 
+        # 9.1 创建协作消息回调（用于 SSE 推送协作事件）
+        def _create_collaboration_callback():
+            """创建协作消息回调函数。"""
+            def callback(msg):
+                try:
+                    from observability.pubsub import publish_collaboration_event
+                    publish_collaboration_event(
+                        execution_round_id=self.execution_round_id,
+                        tenant_id=self.tenant_id or "",
+                        sender_agent_id=msg.sender_id,
+                        sender_role=msg.sender_role,
+                        msg_type=msg.msg_type.value,
+                        content=msg.content,
+                        target_role=msg.target_role,
+                        target_agent_id=msg.target_agent_id,
+                        artifact_key=msg.artifact_key,
+                    )
+                except Exception as e:
+                    logger.debug(f"[CollabCallback] Error: {e}")
+            return callback
+
         # 10. ExecutionLoop
         self._execution_loop = ExecutionLoop(
             project_pool=self._project_pool,
@@ -1261,6 +1282,7 @@ class HiveCoreRunner:
             enable_agent_msghub=True,  # 启用 MsgHub 进行 Agent 通信
             enable_task_validation=True,  # 启用任务级验证和 cherry-pick 到 delivery
             on_agent_execute=_create_agent_event_callback(),  # 添加 agent 执行事件回调
+            on_collaboration_message=_create_collaboration_callback(),  # 添加协作消息回调
             # SSE context for publishing task board events to frontend
             sse_execution_round_id=self.execution_round_id,
             sse_tenant_id=self.tenant_id,

@@ -171,6 +171,8 @@ class TimelineEvent(TenantModelMixin):
         TASK_VALIDATION_FAIL = 'task_validation_fail', 'Task Validation Fail'
         TASK_VALIDATION_FIX = 'task_validation_fix', 'Task Validation Fix'
         TASK_VALIDATION_SKIP = 'task_validation_skip', 'Task Validation Skip'
+        COLLABORATION_MESSAGE = 'collaboration_message', 'Collaboration Message'
+        ARTIFACT_SHARED = 'artifact_shared', 'Artifact Shared'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     timestamp = models.DateTimeField(auto_now_add=True, db_index=True)

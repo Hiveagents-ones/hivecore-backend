@@ -528,6 +528,8 @@ class ExecutionLoop:
         active_validation_timeout: float = 300.0,
         # Callback for agent execution events (for SSE/observability)
         on_agent_execute: Callable[[str, str, str, str], None] | None = None,
+        # Callback for collaboration messages (for SSE/observability)
+        on_collaboration_message: Callable | None = None,
         # Callback for task progress updates (completed_tasks, total_tasks)
         on_task_progress: Callable[[int, int], None] | None = None,
         # SSE context for publishing task board events to frontend
@@ -559,6 +561,8 @@ class ExecutionLoop:
         self.active_validation_timeout = active_validation_timeout
         # Callback for agent execution events (agent_id, event_type, node_id, task)
         self._on_agent_execute = on_agent_execute
+        # Callback for collaboration messages
+        self._on_collaboration_message = on_collaboration_message
         # SSE context for publishing task board events
         self._sse_execution_round_id = sse_execution_round_id
         self._sse_tenant_id = sse_tenant_id
@@ -2587,6 +2591,12 @@ du -sh {agent_dir}/* 2>/dev/null || true
             agents=agents,
             agent_roles=agent_roles,
             timeout_seconds=self.parallel_timeout_seconds,
+            timeline_tracker=timeline_tracker,
+            round_index=round_index,
+            project_id=getattr(self, "_project_id", None),
+            on_collaboration_message=getattr(
+                self, "_on_collaboration_message", None
+            ),
         )
 
         _log_execution(

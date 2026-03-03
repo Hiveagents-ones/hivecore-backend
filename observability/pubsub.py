@@ -416,6 +416,84 @@ def publish_agent_event(
     )
 
 
+def publish_collaboration_event(
+    execution_round_id: str,
+    tenant_id: str,
+    sender_agent_id: str,
+    sender_role: str,
+    msg_type: str,
+    content: str,
+    *,
+    target_role: str | None = None,
+    target_agent_id: str | None = None,
+    artifact_key: str | None = None,
+) -> bool:
+    """Publish agent collaboration message event.
+
+    Args:
+        execution_round_id: The execution round UUID.
+        tenant_id: Tenant UUID string.
+        sender_agent_id: ID of the agent that sent the message.
+        sender_role: Role of the sending agent.
+        msg_type: Collaboration message type (e.g. 'artifact_share').
+        content: Message content.
+        target_role: Target role (None means broadcast).
+        target_agent_id: Specific target agent ID.
+        artifact_key: Artifact key for artifact_share messages.
+
+    Returns:
+        bool: True if published successfully.
+    """
+    # 1. Store TimelineEvent to database
+    try:
+        from execution.models import ExecutionRound
+        from observability.models import TimelineEvent
+
+        execution_round = ExecutionRound.objects.select_related('project').filter(
+            id=execution_round_id
+        ).first()
+        if execution_round:
+            project_id = str(execution_round.project_id)
+            event_type = 'artifact_shared' if msg_type == 'artifact_share' else 'collaboration_message'
+
+            TimelineEvent.objects.create(
+                tenant_id=tenant_id,
+                event_type=event_type,
+                agentscope_project_id=project_id,
+                agentscope_agent_id=sender_agent_id,
+                node_id='collaboration',
+                message=content[:500],
+                metadata={
+                    'msg_type': msg_type,
+                    'sender_role': sender_role,
+                    'target_role': target_role,
+                    'target_agent_id': target_agent_id,
+                    'artifact_key': artifact_key,
+                    'execution_round_id': execution_round_id,
+                },
+            )
+    except Exception as e:
+        logger.debug("[Observability] Failed to store collaboration event: %s", e)
+
+    # 2. Publish to Redis SSE (execution channel + tenant channel)
+    data = {
+        'execution_round_id': execution_round_id,
+        'sender_agent_id': sender_agent_id,
+        'sender_role': sender_role,
+        'msg_type': msg_type,
+        'content': content[:500],
+        'target_role': target_role,
+        'target_agent_id': target_agent_id,
+        'artifact_key': artifact_key,
+    }
+    return publish_event(
+        tenant_id=tenant_id,
+        event_type='collaboration_message',
+        data=data,
+        execution_round_id=execution_round_id,
+    )
+
+
 def publish_tool_event(
     execution_round_id: str,
     tenant_id: str,

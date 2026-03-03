@@ -363,6 +363,7 @@ class CollaborativeExecutor:
         timeline_tracker: Any | None = None,
         round_index: int = 1,
         project_id: str | None = None,
+        on_collaboration_message: Callable[[CollaborationMessage], None] | None = None,
     ) -> None:
         """Initialize the collaborative executor.
 
@@ -373,6 +374,8 @@ class CollaborativeExecutor:
             timeline_tracker: Optional TimelineTracker for execution recording
             round_index: Round index for observability tracking
             project_id: Project ID for observability tracking
+            on_collaboration_message: Optional callback invoked for each
+                routed collaboration message (used for SSE publishing).
         """
         self.agents = agents
         self.agent_roles = agent_roles
@@ -383,6 +386,7 @@ class CollaborativeExecutor:
         self._timeline_tracker = timeline_tracker
         self._round_index = round_index
         self._project_id = project_id
+        self._on_collaboration_message = on_collaboration_message
 
     def _wrap_agents(self) -> list[CollaborativeAgent]:
         """Wrap all agents with collaboration capabilities."""
@@ -571,6 +575,45 @@ class CollaborativeExecutor:
 
                 # Record in workspace
                 self.workspace.message_history.append(msg)
+
+                # Invoke external callback (SSE publishing)
+                if self._on_collaboration_message:
+                    try:
+                        self._on_collaboration_message(msg)
+                    except Exception:
+                        pass
+
+                # Record to Timeline for historical observability
+                if self._timeline_tracker:
+                    try:
+                        from ..observability._types import TimelineEvent
+
+                        event_type = (
+                            "artifact_shared"
+                            if msg.msg_type == MessageType.ARTIFACT_SHARE
+                            else "collaboration_message"
+                        )
+                        event = TimelineEvent(
+                            timestamp=datetime.now(timezone.utc),
+                            event_type=event_type,
+                            project_id=self._project_id,
+                            agent_id=msg.sender_id,
+                            node_id="collaboration",
+                            metadata={
+                                "message": msg.content[:500],
+                                "msg_type": msg.msg_type.value,
+                                "sender_role": msg.sender_role,
+                                "target_role": msg.target_role,
+                                "target_agent_id": msg.target_agent_id,
+                                "artifact_key": msg.artifact_key,
+                                "timestamp": msg.timestamp.isoformat(),
+                            },
+                        )
+                        self._timeline_tracker.hub.record_timeline_event(
+                            event,
+                        )
+                    except Exception:
+                        pass
 
                 # Route to appropriate agents
                 for agent_id, agent in self._collaborative_agents.items():
