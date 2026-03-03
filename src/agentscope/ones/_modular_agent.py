@@ -743,7 +743,7 @@ class ModularAgent(AgentBase):
         # Set current agent ID for Claude Code observability
         try:
             from ..scripts._claude_code import set_current_agent_id
-            set_current_agent_id(self.id)
+            set_current_agent_id(self.id, self.name)
         except ImportError:
             pass
 
