@@ -1295,7 +1295,7 @@ class ToolCallbackView(APIView):
 
                 if total_tokens:
                     execution_round.total_tokens = (execution_round.total_tokens or 0) + total_tokens
-                    execution_round.save(update_fields=['total_tokens'])
+                    execution_round.save(update_fields=['total_tokens', 'updated_at'])
 
                 # 创建 UsageRecord 以追踪 Claude Code 的 token 消耗
                 if input_tokens > 0 or output_tokens > 0:
