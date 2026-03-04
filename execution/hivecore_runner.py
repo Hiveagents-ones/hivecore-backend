@@ -2189,11 +2189,30 @@ def build_task_graph_from_requirement(
 
         # 通过 TeamMember 解析前端显示名称
         if team_member_name_map:
+            matched = False
+            # 1) 精确匹配 assigned_agent_id == tm_agent_no
             for tm_agent_no, tm_name in team_member_name_map.items():
                 if (node.assigned_agent_id == tm_agent_no
                         or node.assigned_agent_id in tm_agent_no):
                     agent_name = tm_name
+                    matched = True
                     break
+            # 2) 检查 team_roles 元数据中是否包含 TeamMember 的 agent_no
+            #    team_roles 格式: "role1:agent_id1, role2:agent_id2, ..."
+            #    多个匹配时，选 team_roles 中位置最靠前的（与主 agent 角色最相关）
+            if not matched and node.metadata:
+                team_roles_str = node.metadata.get('team_roles', '')
+                if team_roles_str:
+                    best_pos = len(team_roles_str)
+                    best_name = None
+                    for tm_agent_no, tm_name in team_member_name_map.items():
+                        pos = team_roles_str.find(tm_agent_no)
+                        if 0 <= pos < best_pos:
+                            best_pos = pos
+                            best_name = tm_name
+                    if best_name:
+                        agent_name = best_name
+                        matched = True
         node_data = {
             'node_id': node.node_id,
             'agent_id': node.assigned_agent_id,  # 使用 property 获取主 agent
