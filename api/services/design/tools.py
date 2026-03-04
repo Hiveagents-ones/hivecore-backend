@@ -498,7 +498,7 @@ async def _stream_llm_text(
                     model=model,
                     system=system_prompt,
                     messages=[{"role": "user", "content": user_prompt}],
-                    max_tokens=8192,
+                    max_tokens=32768,
                 ) as stream:
                     for text in stream.text_stream:
                         yield text
@@ -512,7 +512,7 @@ async def _stream_llm_text(
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
-                    max_tokens=8192,
+                    max_tokens=32768,
                     stream=True,
                 )
                 for chunk in response:
