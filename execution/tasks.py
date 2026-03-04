@@ -4429,10 +4429,13 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
     # Rounds stuck in 'running' beyond 2x max_age are not recoverable
     # (ECS container is long gone).  Mark them failed so Phase 1/2 skip
     # their checkpoints instead of retrying every 30 minutes forever.
+    # NOTE: 使用 updated_at 而非 created_at，因为多轮验收修复场景下
+    # created_at 是首轮创建时间，Round 2 修复时 updated_at 会刷新，
+    # 避免正常执行中的 round 被误判为卡死。
     stale_cutoff = tz.now() - timedelta(minutes=max_age_minutes * 2)
     stale_rounds = ExecutionRound.objects.filter(
         status='running',
-        created_at__lt=stale_cutoff,
+        updated_at__lt=stale_cutoff,
     )
     stale_count = stale_rounds.update(status='failed')
     if stale_count:
