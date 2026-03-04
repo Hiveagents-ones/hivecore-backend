@@ -2859,6 +2859,394 @@ def _build_technical_acceptance_prompt(
 """
 
 
+def _build_build_verify_prompt(
+    execution_round,
+    previous_feedback: dict | None = None,
+) -> str:
+    """构建构建验证 prompt（多步验收第 1 步）。
+
+    检查文件结构、安装依赖、编译构建。
+
+    Args:
+        execution_round: ExecutionRound 实例
+        previous_feedback: 上轮验收反馈（可选）
+
+    Returns:
+        `str`:
+            构建验证 prompt 字符串
+    """
+    requirement = execution_round.requirement_text or "项目需求未指定"
+
+    previous_feedback_section = ""
+    if previous_feedback:
+        prev_score = previous_feedback.get('score', 0)
+        prev_summary = previous_feedback.get('summary', '无')
+        prev_checks = previous_feedback.get('failed_checks', [])
+        prev_items = ""
+        for check in prev_checks:
+            name = check.get('name', '未知')
+            output = check.get('output', '无详情')
+            prev_items += f"- **{name}**: {output}\n"
+
+        previous_feedback_section = f"""
+## 上轮验收反馈（请重点复查）
+
+这是第 {previous_feedback.get('round', 1) + 1} 轮验收。上轮得分: {prev_score:.0%}
+上轮摘要: {prev_summary}
+上轮失败项:
+{prev_items}
+**请重点检查上述失败项是否已被修复，同时确保修复没有引入新问题。**
+"""
+
+    return f"""你是一个严格的技术验收专家。当前是第一步：构建验证。
+{previous_feedback_section}
+
+## 验收纪律
+
+1. **禁止编造验证过程**：每一个结论都必须有对应的实际操作。
+2. **证据链要求**：每个判定必须附带你实际执行的命令及其输出。仅凭阅读代码的判断必须标注为"静态分析"。
+3. **必须实际执行验证**：不要只阅读代码就下结论。你必须尝试实际运行、构建交付物。
+4. **环境自主搭建**：你可以安装任何需要的工具和依赖，不要因为"环境未就绪"而跳过。
+
+## 用户需求
+{requirement}
+
+## 验证工具与环境
+
+当前环境已有 Node.js 22 和 Python 3。你可以自由安装任何需要的工具。
+
+## 验收步骤
+
+### 1. 交付物概览
+列出工作区中的所有文件和目录结构，检查关键交付物是否存在且非空。
+
+### 2. 依赖安装
+运行 npm install / pip install 等安装项目依赖，记录是否有报错。
+
+### 3. 编译构建
+运行 npm run build / python -m py_compile / tsc 等编译构建，记录是否成功。
+
+### 4. 合并冲突检查
+本项目由多个 Agent 分工合并，请特别检查：重复声明、冲突逻辑、不一致的风格。
+
+## 输出要求
+
+验收完成后，请输出 JSON 结果（必须包含，用于系统解析）：
+```json
+{{
+  "build_passed": true或false,
+  "issues": ["问题描述1", "问题描述2"],
+  "file_structure": "关键文件结构摘要"
+}}
+```
+
+请开始构建验证。
+"""
+
+
+def _build_requirement_verify_prompt(
+    execution_round,
+    previous_feedback: dict | None = None,
+    build_summary: str | None = None,
+) -> str:
+    """构建需求逐条验证 prompt（多步验收第 2 步）。
+
+    逐条检查需求的技术实现是否完整。
+
+    Args:
+        execution_round: ExecutionRound 实例
+        previous_feedback: 上轮验收反馈（可选）
+        build_summary: 上一步构建验证的摘要（可选）
+
+    Returns:
+        `str`:
+            需求验证 prompt 字符串
+    """
+    requirement = execution_round.requirement_text or "项目需求未指定"
+    structured_requirements = _get_structured_requirements(execution_round)
+
+    previous_feedback_section = ""
+    if previous_feedback:
+        prev_score = previous_feedback.get('score', 0)
+        prev_summary = previous_feedback.get('summary', '无')
+        prev_checks = previous_feedback.get('failed_checks', [])
+        prev_items = ""
+        for check in prev_checks:
+            name = check.get('name', '未知')
+            output = check.get('output', '无详情')
+            prev_items += f"- **{name}**: {output}\n"
+
+        previous_feedback_section = f"""
+## 上轮验收反馈（请重点复查）
+
+这是第 {previous_feedback.get('round', 1) + 1} 轮验收。上轮得分: {prev_score:.0%}
+上轮摘要: {prev_summary}
+上轮失败项:
+{prev_items}
+**请重点检查上述失败项是否已被修复，同时确保修复没有引入新问题。**
+"""
+
+    # 构建需求检查部分和输出格式（复用现有逻辑）
+    if structured_requirements:
+        req_details = ""
+        for req in structured_requirements:
+            req_details += f"\n#### {req['id']}: {req['content']}\n"
+            if req['acceptance_criteria']:
+                req_details += "交付标准:\n"
+                for j, criterion in enumerate(req['acceptance_criteria'], 1):
+                    req_details += f"  {j}. {criterion}\n"
+            else:
+                req_details += "（无具体交付标准，请根据需求内容自行判断）\n"
+
+        requirement_check_section = f"""## 需求逐条技术验证
+逐个需求检查交付物的技术实现是否完整：
+{req_details}
+对于每个需求：
+- **交付物对照**：检查交付物中是否包含该需求要求的内容或功能
+- **完整性检查**：确认该需求的所有交付标准都已满足，而非仅有部分或框架性内容
+- **可运行性检查**：确认相关代码可以正常运行，而非仅有框架"""
+
+        req_ids_example = ", ".join(
+            f'"{r["id"]}"' for r in structured_requirements[:2]
+        )
+        output_format_section = f"""## 输出要求
+
+验收完成后，请输出：
+
+1. **技术验收报告**（人类可读的总结）
+
+2. **JSON 结果**（必须包含，用于系统解析）——请按需求 ID 逐一输出：
+```json
+{{
+  {req_ids_example}, ...（每个需求一个 key）
+}}
+```
+
+每个需求的格式：
+```json
+{{
+  "req-001": {{
+    "is_passed": true或false,
+    "pass_rate": 0.0到1.0之间的数字,
+    "criteria_results": [
+      {{
+        "criterion": "交付标准原文",
+        "passed": true或false,
+        "reason": "具体文件路径和问题描述",
+        "verification_method": "static_analysis 或 command"
+      }}
+    ]
+  }}
+}}
+```
+
+3. **补充信息判断**（仅在验收**未通过**时需要）：
+```json
+{{
+  "needs_more_info": true,
+  "search_keywords": ["需要搜索的关键词1", "需要搜索的关键词2"]
+}}
+```"""
+    else:
+        requirement_check_section = """## 需求技术验证
+逐条检查：
+- **逐一对照用户需求**：将用户需求拆解为具体要点，逐条检查交付物是否满足
+- **完整性检查**：检查是否所有核心要点都已覆盖
+- **可运行性检查**：确认代码可以正常运行"""
+
+        output_format_section = """## 输出要求
+
+验收完成后，请输出：
+
+1. **技术验收报告**（人类可读的总结）
+
+2. **JSON 结果**（必须包含，用于系统解析）：
+```json
+{{
+  "passed": true或false,
+  "score": 0.0到1.0之间的数字,
+  "summary": "一句话总结验收结果",
+  "checks": [
+    {{"name": "检查项名称", "passed": true或false, "output": "检查详情"}}
+  ]
+}}
+```
+
+3. **补充信息判断**（仅在验收**未通过**时需要）：
+```json
+{{
+  "needs_more_info": true,
+  "search_keywords": ["需要搜索的关键词1", "需要搜索的关键词2"]
+}}
+```"""
+
+    return f"""你是一个严格的技术验收专家。当前是第二步：需求逐条验证。
+{previous_feedback_section}
+
+## 验收纪律
+
+1. **禁止编造验证过程**：每一个结论都必须有对应的实际操作。
+2. **证据链要求**：每个判定必须附带你实际执行的命令及其输出。仅凭阅读代码的判断必须标注为"静态分析"。
+3. **必须实际执行验证**：不要只阅读代码就下结论。你必须尝试实际运行、构建交付物。
+4. **环境自主搭建**：你可以安装任何需要的工具和依赖，不要因为"环境未就绪"而跳过。
+
+## 用户需求
+{requirement}
+
+{requirement_check_section}
+
+## 评分标准
+- 1.0: 技术实现完整，所有需求的代码逻辑完整
+- 0.8-0.9: 基本完善，核心逻辑完整，有小问题
+- 0.6-0.7: 部分完成，部分功能可运行但有明显技术问题
+- 0.3-0.5: 框架存在但不完整，无法正常运行
+- 0.0-0.2: 与需求完全不匹配或完全无法运行
+
+{output_format_section}
+
+请开始需求逐条验证。
+"""
+
+
+def _build_runtime_verify_prompt(
+    execution_round,
+) -> str:
+    """构建运行验证 prompt（多步验收第 3 步）。
+
+    启动服务、验证可访问性。
+
+    Args:
+        execution_round: ExecutionRound 实例
+
+    Returns:
+        `str`:
+            运行验证 prompt 字符串
+    """
+    requirement = execution_round.requirement_text or "项目需求未指定"
+
+    return f"""你是一个严格的技术验收专家。当前是第三步：运行验证。
+
+## 验收纪律
+
+1. **禁止编造验证过程**：每一个结论都必须有对应的实际操作。
+2. **证据链要求**：每个判定必须附带你实际执行的命令及其输出。
+3. **必须实际执行验证**：不要只阅读代码就下结论。
+4. **环境自主搭建**：你可以安装任何需要的工具和依赖。
+
+## 用户需求
+{requirement}
+
+## 验证工具与环境
+
+当前环境已有 Node.js 22 和 Python 3。你可以自由安装任何需要的工具。
+
+## 验收步骤
+
+### 1. 安装依赖并尝试构建/运行交付物
+
+### 2. 前端项目
+启动本地服务验证可访问性（如 npm run dev / npm start）
+
+### 3. 后端项目
+启动服务验证接口可用性
+
+### 4. 文档类项目
+检查内容完整性和格式
+
+## 输出要求
+
+验收完成后，请输出 JSON 结果（必须包含，用于系统解析）：
+```json
+{{
+  "runtime_passed": true或false,
+  "services": [
+    {{"name": "服务名", "status": "running 或 failed", "url": "访问地址", "output": "启动输出摘要"}}
+  ],
+  "issues": ["问题描述1", "问题描述2"]
+}}
+```
+
+请开始运行验证。
+"""
+
+
+def _build_acceptance_steps(
+    execution_round,
+    previous_feedback: dict | None = None,
+) -> list[dict]:
+    """构建技术验收的多步 tool_call 列表。
+
+    Args:
+        execution_round: ExecutionRound 实例
+        previous_feedback: 上轮验收反馈（可选）
+
+    Returns:
+        `list[dict]`:
+            包含三个步骤定义的列表
+    """
+    import uuid
+
+    steps = []
+
+    # Step 0: 构建验证
+    build_prompt = _build_build_verify_prompt(execution_round, previous_feedback)
+    build_tc_id = f"acceptance_build_{uuid.uuid4().hex[:8]}"
+    steps.append({
+        'step_id': 'build_verify',
+        'step_name': '构建验证',
+        'tool_call_id': build_tc_id,
+        'tool_call': {
+            'id': build_tc_id,
+            'name': 'claude_code_edit',
+            'input': {'prompt': build_prompt},
+            '_timeout': 300,
+        },
+        'timeout': 300,
+        'critical': True,
+        'status': 'pending',
+    })
+
+    # Step 1: 需求逐条验证
+    req_prompt = _build_requirement_verify_prompt(
+        execution_round, previous_feedback,
+    )
+    req_tc_id = f"acceptance_req_{uuid.uuid4().hex[:8]}"
+    steps.append({
+        'step_id': 'requirement_verify',
+        'step_name': '需求逐条验证',
+        'tool_call_id': req_tc_id,
+        'tool_call': {
+            'id': req_tc_id,
+            'name': 'claude_code_edit',
+            'input': {'prompt': req_prompt},
+            '_timeout': 600,
+        },
+        'timeout': 600,
+        'critical': False,
+        'status': 'pending',
+    })
+
+    # Step 2: 运行验证
+    run_prompt = _build_runtime_verify_prompt(execution_round)
+    run_tc_id = f"acceptance_run_{uuid.uuid4().hex[:8]}"
+    steps.append({
+        'step_id': 'runtime_verify',
+        'step_name': '运行验证',
+        'tool_call_id': run_tc_id,
+        'tool_call': {
+            'id': run_tc_id,
+            'name': 'claude_code_edit',
+            'input': {'prompt': run_prompt},
+            '_timeout': 600,
+        },
+        'timeout': 600,
+        'critical': False,
+        'status': 'pending',
+    })
+
+    return steps
+
+
 def _build_user_acceptance_prompt(
     execution_round,
     preview_url: str | None = None,
@@ -4463,7 +4851,11 @@ def execute_tool_task_async(
                 f"triggering next step for checkpoint {cp.id}"
             )
             if is_acc:
-                acceptance_completion_task.delay(er_id, str(cp.id))
+                cp_state = cp.agent_state or {}
+                if cp_state.get('acceptance_steps'):
+                    acceptance_step_handler.delay(er_id, str(cp.id))
+                else:
+                    acceptance_completion_task.delay(er_id, str(cp.id))
             elif cp.agent_id and cp.agent_id.startswith('merge_agent_'):
                 merge_completion_task.delay(er_id, str(cp.id))
             else:
@@ -4592,7 +4984,7 @@ def execute_tool_task_async(
         'execution_round_id': str(execution_round_id),
         'tool_call': tool_call,
         'callback_url': callback_url,
-        'timeout': 600,  # 10 分钟（避免 Claude Code 启动长进程导致挂起）
+        'timeout': tool_call.get('_timeout', 600),  # 从 tool_call 读取自定义超时，默认 600s
         'is_acceptance': is_acceptance,
         'worktree_dir': worktree_dir,
         'agent_id': agent_id,
@@ -6589,25 +6981,12 @@ def acceptance_task(
             f"url={preview_info.get('preview_url')}"
         )
 
-        acceptance_prompt = _build_acceptance_prompt(
-            execution_round,
-            previous_feedback=previous_feedback,
-            preview_url=preview_info.get('preview_url'),
-            entry_files=preview_info.get('entry_files'),
-        )
+        # 构建多步验收
+        steps = _build_acceptance_steps(execution_round, previous_feedback)
+        first_step = steps[0]
+        first_step['status'] = 'running'
 
-        # Create tool call for claude_code_edit
-        tool_call_id = f"acceptance_{uuid.uuid4().hex[:8]}"
-        tool_call = {
-            'id': tool_call_id,
-            'name': 'claude_code_edit',
-            'input': {
-                'prompt': acceptance_prompt,
-                # Note: claude_code_edit only accepts: prompt, workspace, api_key, timeout, agent_id
-            },
-        }
-
-        # Create checkpoint for technical acceptance (phase 1)
+        # Create checkpoint（只放第一步的 tool_call）
         checkpoint = ExecutionCheckpoint.objects.create(
             execution_round=execution_round,
             tenant=execution_round.tenant,
@@ -6618,30 +6997,35 @@ def acceptance_task(
                 'acceptance_phase': 'technical',
                 'preview_url': preview_info.get('preview_url'),
                 'entry_files': preview_info.get('entry_files'),
+                # 多步验收状态
+                'acceptance_steps': steps,
+                'current_step_index': 0,
             },
             llm_messages=[],
             current_iteration=0,
-            pending_tool_calls=[tool_call],
+            pending_tool_calls=[first_step['tool_call']],
             tool_results={},
             status='suspended',
         )
 
         logger.info(
-            f"[acceptance_task] Created technical acceptance checkpoint {checkpoint.id}"
+            f"[acceptance_task] Created multi-step acceptance checkpoint "
+            f"{checkpoint.id} with {len(steps)} steps"
         )
 
-        # Schedule tool execution (async mode - Worker releases immediately)
+        # 提交第一步
         execute_tool_task_async.delay(
             execution_round_id,
             str(checkpoint.id),
-            tool_call,
+            first_step['tool_call'],
             is_acceptance=True,
         )
 
         return {
             'status': 'scheduled',
             'checkpoint_id': str(checkpoint.id),
-            'tool_call_id': tool_call_id,
+            'tool_call_id': first_step['tool_call_id'],
+            'total_steps': len(steps),
         }
 
     except Exception as e:
@@ -6658,6 +7042,267 @@ def acceptance_task(
         )
 
         return {'status': 'error', 'error': error_msg}
+
+
+def _extract_step_summary(result) -> str:
+    """从工具结果中提取简短摘要。
+
+    Args:
+        result: 工具执行结果
+
+    Returns:
+        `str`:
+            截取前 500 字符的摘要
+    """
+    if isinstance(result, dict) and result.get('error'):
+        return f"Error: {result.get('message', 'Unknown error')}"
+    text = _extract_text_from_result(result)
+    if not text:
+        return 'No output'
+    return text[:500]
+
+
+def _synthesize_failed_acceptance(checkpoint, steps, failed_idx):
+    """将 critical 步骤失败合成为 acceptance_completion_task 期望的格式。
+
+    Args:
+        checkpoint: ExecutionCheckpoint 实例
+        steps: 多步验收步骤列表
+        failed_idx: 失败步骤的索引
+    """
+    failed_step = steps[failed_idx]
+    result = checkpoint.tool_results.get(failed_step['tool_call_id'], {})
+    error_msg = (
+        result.get('message', '') if isinstance(result, dict) else str(result)
+    )
+
+    is_timeout = any(
+        kw in error_msg.lower()
+        for kw in ['timeout', 'timed out', 'killed', 'oom']
+    )
+
+    synthesized = {
+        'passed': False,
+        'score': 0.0,
+        'summary': (
+            f'构建验证失败(超时): {error_msg[:200]}'
+            if is_timeout
+            else f'{failed_step["step_name"]}失败: {error_msg[:200]}'
+        ),
+        'checks': [{
+            'name': failed_step['step_name'],
+            'passed': False,
+            'output': error_msg[:500],
+        }],
+    }
+
+    if is_timeout:
+        synthesized['_infra_failure'] = True
+
+    checkpoint.tool_results['__synthesized_acceptance__'] = synthesized
+    checkpoint.agent_state['acceptance_steps'] = steps
+    checkpoint.save(update_fields=['tool_results', 'agent_state', 'updated_at'])
+
+
+def _synthesize_final_acceptance(checkpoint, steps):
+    """将多步结果合成为 acceptance_completion_task 期望的格式。
+
+    以 requirement_verify 步骤的结果作为主要验收判定。
+
+    Args:
+        checkpoint: ExecutionCheckpoint 实例
+        steps: 多步验收步骤列表
+    """
+    # 找 requirement_verify 步骤的结果（这是主要判定来源）
+    req_step = next(
+        (s for s in steps if s['step_id'] == 'requirement_verify'), None,
+    )
+    if req_step:
+        req_result = checkpoint.tool_results.get(req_step['tool_call_id'], {})
+        if not (isinstance(req_result, dict) and req_result.get('error')):
+            # 直接用需求验证的输出作为合成结果
+            # （让 _parse_acceptance_via_llm 解析）
+            checkpoint.tool_results['__synthesized_acceptance__'] = req_result
+            checkpoint.agent_state['acceptance_steps'] = steps
+            checkpoint.save(
+                update_fields=['tool_results', 'agent_state', 'updated_at'],
+            )
+            return
+
+    # Fallback: 如果需求验证步也失败了，合成一个汇总结果
+    all_summaries = []
+    any_failed = False
+    for s in steps:
+        r = checkpoint.tool_results.get(s['tool_call_id'], {})
+        if isinstance(r, dict) and r.get('error'):
+            any_failed = True
+            all_summaries.append(
+                f"[{s['step_name']}] FAILED: {r.get('message', '')[:200]}",
+            )
+        else:
+            text = _extract_text_from_result(r)
+            all_summaries.append(
+                f"[{s['step_name']}] {(text or 'No output')[:200]}",
+            )
+
+    synthesized = {
+        'passed': not any_failed,
+        'score': 0.3 if any_failed else 0.7,
+        'summary': '; '.join(all_summaries)[:500],
+        'checks': [{
+            'name': s['step_name'],
+            'passed': s['status'] == 'completed',
+            'output': s.get('result_summary', '')[:200],
+        } for s in steps],
+    }
+
+    checkpoint.tool_results['__synthesized_acceptance__'] = synthesized
+    checkpoint.agent_state['acceptance_steps'] = steps
+    checkpoint.save(
+        update_fields=['tool_results', 'agent_state', 'updated_at'],
+    )
+
+
+@shared_task(
+    bind=True, max_retries=0, time_limit=120, soft_time_limit=110,
+    acks_late=True, reject_on_worker_lost=True,
+)
+def acceptance_step_handler(
+    self,
+    execution_round_id: str,
+    checkpoint_id: str,
+):
+    """处理技术验收的单步完成回调。
+
+    检查当前步骤结果，决定：
+    1. critical 步骤失败 → 合成失败结果 → acceptance_completion_task
+    2. 还有下一步 → 追加 tool_call → execute_tool_task_async
+    3. 最后一步完成 → 合成最终结果 → acceptance_completion_task
+
+    Args:
+        execution_round_id: ExecutionRound UUID
+        checkpoint_id: ExecutionCheckpoint UUID
+    """
+    from execution.models import ExecutionRound, ExecutionCheckpoint
+
+    if _is_cancelled(execution_round_id, 'acceptance_step_handler'):
+        return {'status': 'cancelled'}
+
+    checkpoint = ExecutionCheckpoint.objects.get(id=checkpoint_id)
+    execution_round = ExecutionRound.objects.select_related(
+        'project', 'tenant',
+    ).get(id=execution_round_id)
+
+    agent_state = checkpoint.agent_state or {}
+    steps = agent_state.get('acceptance_steps', [])
+    current_idx = agent_state.get('current_step_index', 0)
+
+    if current_idx >= len(steps):
+        # 异常兜底
+        acceptance_completion_task.delay(execution_round_id, checkpoint_id)
+        return {'status': 'error', 'reason': 'step_index_overflow'}
+
+    current_step = steps[current_idx]
+    tool_call_id = current_step['tool_call_id']
+    result = checkpoint.tool_results.get(tool_call_id, {})
+
+    # 判断当前步是否成功
+    is_error = isinstance(result, dict) and result.get('error', False)
+    step_passed = not is_error  # 只要没报错就算通过
+
+    # 如果是需求验证步，需要检查是否有实质输出
+    if current_step['step_id'] == 'requirement_verify' and not is_error:
+        text = _extract_text_from_result(result)
+        step_passed = bool(text and len(text) > 100)
+
+    # 更新步骤状态
+    current_step['status'] = 'completed' if step_passed else 'failed'
+    current_step['result_summary'] = _extract_step_summary(result)
+
+    logger.info(
+        f"[acceptance_step_handler] Step {current_idx} "
+        f"({current_step['step_id']}): passed={step_passed}, "
+        f"critical={current_step.get('critical')}"
+    )
+
+    # 短路：critical 步骤失败
+    if not step_passed and current_step.get('critical', False):
+        logger.warning(
+            f"[acceptance_step_handler] Critical step failed: "
+            f"{current_step['step_id']}"
+        )
+        _synthesize_failed_acceptance(checkpoint, steps, current_idx)
+        acceptance_completion_task.delay(execution_round_id, checkpoint_id)
+        return {'status': 'critical_failure', 'step': current_step['step_id']}
+
+    # 检查是否还有下一步
+    next_idx = current_idx + 1
+    if next_idx < len(steps):
+        next_step = steps[next_idx]
+        next_step['status'] = 'running'
+
+        # 注入上一步摘要到下一步 prompt
+        if step_passed and current_step.get('result_summary'):
+            prev_summary = current_step['result_summary']
+            next_prompt = next_step['tool_call']['input']['prompt']
+            next_step['tool_call']['input']['prompt'] = (
+                f"## 上一步结果\n{prev_summary}\n\n---\n\n{next_prompt}"
+            )
+
+        # 追加到 pending_tool_calls
+        from django.db import transaction
+        with transaction.atomic():
+            cp = ExecutionCheckpoint.objects.select_for_update().get(
+                id=checkpoint_id,
+            )
+            cp.pending_tool_calls.append(next_step['tool_call'])
+            agent_state['current_step_index'] = next_idx
+            agent_state['acceptance_steps'] = steps
+            cp.agent_state = agent_state
+            cp.status = 'suspended'
+            cp.save(update_fields=[
+                'pending_tool_calls', 'agent_state', 'status', 'updated_at',
+            ])
+
+        # 提交下一步
+        execute_tool_task_async.delay(
+            execution_round_id,
+            str(cp.id),
+            next_step['tool_call'],
+            is_acceptance=True,
+        )
+
+        # 发布进度
+        try:
+            from observability.pubsub import publish_execution_progress
+            publish_execution_progress(
+                execution_round_id=execution_round_id,
+                tenant_id=str(execution_round.tenant_id),
+                status=execution_round.status,
+                phase='acceptance',
+                current_agent='acceptance_agent',
+                message=(
+                    f'验收步骤 {current_idx + 1}/3 完成: '
+                    f'{current_step["step_name"]}'
+                ),
+            )
+        except Exception:
+            pass
+
+        return {
+            'status': 'continuing',
+            'completed_step': current_step['step_id'],
+            'next_step': next_step['step_id'],
+        }
+
+    else:
+        # 最后一步完成 → 合成最终结果
+        _synthesize_final_acceptance(checkpoint, steps)
+        acceptance_completion_task.delay(execution_round_id, checkpoint_id)
+        return {
+            'status': 'all_steps_completed',
+            'step_count': len(steps),
+        }
 
 
 @shared_task(bind=True, max_retries=0, time_limit=120, soft_time_limit=110, acks_late=True, reject_on_worker_lost=True)
@@ -6718,11 +7363,41 @@ def acceptance_completion_task(
                 'checks': [],
             }
         else:
-            # Get the first (and should be only) tool result
-            result_data = list(tool_results.values())[0]
-            acceptance_result = _parse_acceptance_via_llm(
-                result_data, execution_round,
+            # 优先读取多步合成结果
+            result_data = tool_results.get('__synthesized_acceptance__')
+            _is_synthesized = result_data is not None
+            if not result_data:
+                # 兼容旧模式：单步验收
+                result_data = list(tool_results.values())[0]
+
+            # 检查是否为基础设施故障（超时/OOM），不应触发修复循环
+            _is_infra = (
+                isinstance(result_data, dict)
+                and result_data.get('_infra_failure')
             )
+
+            # 已经是结构化合成结果（含 passed/score）的，跳过 LLM 解析
+            if (
+                _is_synthesized
+                and isinstance(result_data, dict)
+                and 'score' in result_data
+                and 'passed' in result_data
+            ):
+                acceptance_result = result_data
+                logger.info(
+                    "[acceptance_completion_task] Using pre-synthesized "
+                    "result: passed=%s, score=%s",
+                    result_data.get('passed'),
+                    result_data.get('score'),
+                )
+            else:
+                acceptance_result = _parse_acceptance_via_llm(
+                    result_data, execution_round,
+                )
+
+            # 传递基础设施故障标记
+            if _is_infra:
+                acceptance_result['_infra_failure'] = True
 
             # --- Garbage output retry logic ---
             if acceptance_result.get('_garbage_retry'):
@@ -6911,7 +7586,19 @@ def acceptance_completion_task(
         # 保存 MD 格式的验收报告为 artifact
         try:
             if tool_results:
-                result_data_for_report = list(tool_results.values())[0]
+                # 优先使用需求验证步骤的原始结果（多步验收场景）
+                result_data_for_report = None
+                cp_steps = (checkpoint.agent_state or {}).get(
+                    'acceptance_steps', [],
+                )
+                for s in cp_steps:
+                    if s.get('step_id') == 'requirement_verify':
+                        result_data_for_report = tool_results.get(
+                            s['tool_call_id'],
+                        )
+                        break
+                if not result_data_for_report:
+                    result_data_for_report = list(tool_results.values())[0]
                 report_text = _extract_report_text(result_data_for_report)
                 if report_text:
                     artifact_id = _save_acceptance_report(
@@ -6982,6 +7669,21 @@ def acceptance_completion_task(
                 f"[acceptance_completion_task] User acceptance completed: "
                 f"passed={overall_passed}, score={overall_score}"
             )
+
+        # 基础设施故障（超时/OOM）不应触发修复循环
+        if not overall_passed and acceptance_result.get('_infra_failure'):
+            logger.warning(
+                "[acceptance_completion_task] Infrastructure failure "
+                "(timeout/OOM), skipping fix cycle to avoid wasteful retries"
+            )
+            finalize_execution_task.delay(
+                execution_round_id,
+                failed=True,
+                error_message=(
+                    '验收基础设施故障（超时/OOM），请检查容器资源配置'
+                ),
+            )
+            return {'status': 'infra_failure', 'score': overall_score}
 
         # Decide next action (for technical failure or user acceptance completion)
         if overall_passed or current_round >= max_rounds:

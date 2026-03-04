@@ -1430,8 +1430,21 @@ class ToolCallbackView(APIView):
             is_acceptance = request.data.get('is_acceptance', False)
 
             if is_acceptance:
-                logger.info(f"[ToolCallback] All tools completed, triggering acceptance_completion_task")
-                acceptance_completion_task.delay(execution_round_id, checkpoint_id)
+                # 检查是否为多步验收
+                cp_agent_state = checkpoint.agent_state or {}
+                if cp_agent_state.get('acceptance_steps'):
+                    from .tasks import acceptance_step_handler
+                    logger.info(
+                        f"[ToolCallback] Multi-step acceptance, triggering step_handler "
+                        f"(step {cp_agent_state.get('current_step_index', 0)})"
+                    )
+                    acceptance_step_handler.delay(execution_round_id, checkpoint_id)
+                else:
+                    logger.info(
+                        f"[ToolCallback] Single-step acceptance, "
+                        f"triggering acceptance_completion_task"
+                    )
+                    acceptance_completion_task.delay(execution_round_id, checkpoint_id)
             elif checkpoint.agent_id and checkpoint.agent_id.startswith('merge_agent_'):
                 from .tasks import merge_completion_task
                 logger.info(
