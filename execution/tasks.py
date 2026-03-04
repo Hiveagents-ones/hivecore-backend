@@ -3199,9 +3199,8 @@ def _build_acceptance_steps(
             'id': build_tc_id,
             'name': 'claude_code_edit',
             'input': {'prompt': build_prompt},
-            '_timeout': 300,
         },
-        'timeout': 300,
+        'timeout': 1800,
         'critical': True,
         'status': 'pending',
     })
@@ -3219,9 +3218,8 @@ def _build_acceptance_steps(
             'id': req_tc_id,
             'name': 'claude_code_edit',
             'input': {'prompt': req_prompt},
-            '_timeout': 600,
         },
-        'timeout': 600,
+        'timeout': 1800,
         'critical': False,
         'status': 'pending',
     })
@@ -3237,9 +3235,8 @@ def _build_acceptance_steps(
             'id': run_tc_id,
             'name': 'claude_code_edit',
             'input': {'prompt': run_prompt},
-            '_timeout': 600,
         },
-        'timeout': 600,
+        'timeout': 1800,
         'critical': False,
         'status': 'pending',
     })
@@ -4984,7 +4981,7 @@ def execute_tool_task_async(
         'execution_round_id': str(execution_round_id),
         'tool_call': tool_call,
         'callback_url': callback_url,
-        'timeout': tool_call.get('_timeout', 600),  # 从 tool_call 读取自定义超时，默认 600s
+        'timeout': tool_call.get('_timeout', 1800 if is_acceptance else 600),  # 验收任务默认 30 分钟，普通任务 10 分钟
         'is_acceptance': is_acceptance,
         'worktree_dir': worktree_dir,
         'agent_id': agent_id,
