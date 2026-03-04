@@ -85,6 +85,369 @@ def _build_node_statuses(task_graph_state: dict) -> dict:
     return statuses
 
 
+# ============================================================================
+# Topology State Management (Monitoring Flow Diagram)
+# ============================================================================
+
+# Fixed topology node IDs for non-dynamic stages
+_FIXED_TOPOLOGY_NODES = [
+    'env.ecs', 'env.mcp', 'env.llm', 'env.components',
+    'plan.strategy', 'plan.taskgraph',
+    'accept.run',
+    'deliver.merge', 'deliver.sync', 'deliver.save',
+]
+
+# Node statuses considered "done" for progress calculation
+_DONE_STATUSES = frozenset(('completed', 'merged', 'skipped'))
+
+
+def _update_topology_node(execution_round_id: str, node_id: str, status: str) -> dict | None:
+    """Update a single topology node status and recalculate progress.
+
+    Args:
+        execution_round_id (`str`):
+            Execution round UUID.
+        node_id (`str`):
+            Node ID (e.g. 'env.ecs', 'req-1').
+        status (`str`):
+            New status string.
+
+    Returns:
+        `dict | None`:
+            Change detail dict for SSE push, or None if unchanged.
+    """
+    from django.utils import timezone
+    from execution.models import ExecutionProgress
+
+    progress = ExecutionProgress.objects.filter(
+        execution_round_id=execution_round_id,
+    ).first()
+    if not progress:
+        return None
+
+    topo = progress.topology_state or {'nodes': {}}
+    nodes = topo.setdefault('nodes', {})
+    node = nodes.get(node_id, {})
+    old_status = node.get('status', 'waiting')
+
+    if old_status == status:
+        return None  # No change
+
+    now = timezone.now().isoformat()
+    node['status'] = status
+    node['previous_status'] = old_status
+    if status == 'running' and 'started_at' not in node:
+        node['started_at'] = now
+    if status in ('completed', 'merged', 'failed', 'skipped'):
+        node['completed_at'] = now
+
+    nodes[node_id] = node
+
+    # Recalculate progress from node states
+    total = len(nodes)
+    done = sum(1 for n in nodes.values() if n.get('status') in _DONE_STATUSES)
+    progress_percent = int(done / total * 100) if total > 0 else 0
+
+    progress.topology_state = topo
+    progress.progress_percent = progress_percent
+    progress.save(update_fields=['topology_state', 'progress_percent', 'updated_at'])
+
+    return {
+        'node_id': node_id,
+        'status': status,
+        'previous_status': old_status,
+        'started_at': node.get('started_at'),
+        'completed_at': node.get('completed_at'),
+    }
+
+
+def _init_topology_state(execution_round_id: str, task_graph_state: dict):
+    """Initialize full topology state from task_graph_state (fixed + dynamic nodes).
+
+    Args:
+        execution_round_id (`str`):
+            Execution round UUID.
+        task_graph_state (`dict`):
+            TaskGraph state dict with 'nodes' list.
+    """
+    from execution.models import ExecutionProgress
+
+    nodes = {}
+
+    # Fixed nodes
+    for nid in _FIXED_TOPOLOGY_NODES:
+        nodes[nid] = {'status': 'waiting'}
+
+    # Dynamic requirement nodes from task_graph_state
+    for node in task_graph_state.get('nodes', []):
+        nid = node.get('node_id', '')
+        if nid:
+            nodes[nid] = {'status': 'waiting'}
+
+    progress, _ = ExecutionProgress.objects.get_or_create(
+        execution_round_id=execution_round_id,
+    )
+    progress.topology_state = {'nodes': nodes}
+    progress.save(update_fields=['topology_state', 'updated_at'])
+
+
+def _calc_progress(node_states: dict) -> dict:
+    """Calculate progress summary from node states dict.
+
+    Args:
+        node_states (`dict`):
+            Mapping of node_id -> {status, ...}.
+
+    Returns:
+        `dict`:
+            Progress dict with completed_nodes, total_nodes, percent.
+    """
+    total = len(node_states)
+    done = sum(1 for n in node_states.values() if n.get('status') in _DONE_STATUSES)
+    return {
+        'completed_nodes': done,
+        'total_nodes': total,
+        'percent': int(done / total * 100) if total > 0 else 0,
+    }
+
+
+def _update_topology_nodes_and_publish(execution_round, updates_list: list[tuple[str, str]]):
+    """Batch update topology nodes and publish SSE event.
+
+    Args:
+        execution_round: ExecutionRound instance.
+        updates_list: List of (node_id, status) tuples.
+    """
+    from observability.pubsub import publish_topology_update
+    from execution.models import ExecutionProgress
+
+    results = []
+    for node_id, status in updates_list:
+        result = _update_topology_node(str(execution_round.id), node_id, status)
+        if result:
+            results.append(result)
+
+    if not results:
+        return
+
+    # Get current progress
+    progress = ExecutionProgress.objects.filter(
+        execution_round_id=execution_round.id,
+    ).first()
+    topo = (progress.topology_state or {}) if progress else {}
+    progress_info = _calc_progress(topo.get('nodes', {}))
+
+    tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
+    if tenant_id:
+        publish_topology_update(
+            execution_round_id=str(execution_round.id),
+            tenant_id=tenant_id,
+            updates=results,
+            progress=progress_info,
+        )
+
+
+def _build_pipeline(task_graph_state: dict, node_states: dict) -> list[dict]:
+    """Build pipeline structure for topology REST API response.
+
+    Args:
+        task_graph_state (`dict`):
+            TaskGraph state dict with 'nodes' list.
+        node_states (`dict`):
+            Mapping of node_id -> {status, started_at, completed_at, ...}.
+
+    Returns:
+        `list[dict]`:
+            List of pipeline stage dicts.
+    """
+    def _node_info(nid: str, label: str, **extra) -> dict:
+        state = node_states.get(nid, {})
+        info = {'id': nid, 'label': label, 'status': state.get('status', 'waiting')}
+        if state.get('started_at'):
+            info['started_at'] = state['started_at']
+        if state.get('completed_at'):
+            info['completed_at'] = state['completed_at']
+        info.update(extra)
+        return info
+
+    # Stage 1: Environment
+    env_stage = {
+        'id': 'env',
+        'label': '环境准备',
+        'nodes': [
+            _node_info('env.ecs', '启动 ECS 容器'),
+            _node_info('env.mcp', '安装 MCP 工具'),
+            _node_info('env.llm', '初始化 LLM'),
+            _node_info('env.components', '初始化 HiveCore 组件'),
+        ],
+    }
+
+    # Stage 2: Planning
+    plan_stage = {
+        'id': 'plan',
+        'label': '规划',
+        'nodes': [
+            _node_info('plan.strategy', '策略规划'),
+            _node_info('plan.taskgraph', '构建任务图'),
+        ],
+    }
+
+    # Stage 3: Execution (dynamic from task_graph_state)
+    exec_nodes = []
+    for node in task_graph_state.get('nodes', []):
+        nid = node.get('node_id', '')
+        if not nid:
+            continue
+        req = node.get('requirement', '')
+        if isinstance(req, dict):
+            label = req.get('notes', '') or req.get('content', '') or str(req)
+        else:
+            label = str(req) if req else nid
+        # Truncate long labels
+        if len(label) > 80:
+            label = label[:77] + '...'
+
+        exec_nodes.append(_node_info(
+            nid, label,
+            type='task',
+            agent_id=node.get('agent_id', ''),
+            agent_name=node.get('agent_name', ''),
+            requirement_id=nid if nid.startswith('req') else None,
+            requirement_content=label if nid.startswith('req') else None,
+        ))
+
+    exec_stage = {
+        'id': 'exec',
+        'label': '执行',
+        'nodes': exec_nodes,
+    }
+
+    # Stage 4: Acceptance
+    accept_stage = {
+        'id': 'accept',
+        'label': '验收',
+        'nodes': [_node_info('accept.run', '验收 Agent 验证')],
+    }
+
+    # Stage 5: Delivery
+    deliver_stage = {
+        'id': 'deliver',
+        'label': '交付',
+        'nodes': [
+            _node_info('deliver.merge', '合并主分支'),
+            _node_info('deliver.sync', '同步文件'),
+            _node_info('deliver.save', '保存结果'),
+        ],
+    }
+
+    return [env_stage, plan_stage, exec_stage, accept_stage, deliver_stage]
+
+
+def _build_all_edges(task_graph_state: dict) -> list[dict]:
+    """Build all edges (fixed + dynamic) for topology.
+
+    Args:
+        task_graph_state (`dict`):
+            TaskGraph state dict with 'nodes' and 'node_dependencies'.
+
+    Returns:
+        `list[dict]`:
+            List of edge dicts with 'from' and 'to' keys.
+    """
+    edges = []
+
+    # Stage 1 internal chain
+    env_chain = ['env.ecs', 'env.mcp', 'env.llm', 'env.components']
+    for i in range(len(env_chain) - 1):
+        edges.append({'from': env_chain[i], 'to': env_chain[i + 1]})
+
+    # Stage 1 → Stage 2
+    edges.append({'from': 'env.components', 'to': 'plan.strategy'})
+    edges.append({'from': 'plan.strategy', 'to': 'plan.taskgraph'})
+
+    # Stage 2 → Stage 3 (connect to task graph entry nodes)
+    nodes = task_graph_state.get('nodes', [])
+    topo_order = task_graph_state.get('topological_order', [])
+    node_deps = {}
+    for node in nodes:
+        nid = node.get('node_id', '')
+        deps = node.get('dependencies', [])
+        if nid:
+            node_deps[nid] = deps
+
+    # Find entry nodes (no dependencies within the task graph)
+    all_node_ids = {n.get('node_id', '') for n in nodes if n.get('node_id')}
+    entry_nodes = [nid for nid in all_node_ids if not node_deps.get(nid)]
+    if not entry_nodes and topo_order:
+        entry_nodes = [topo_order[0]]
+
+    for entry_nid in entry_nodes:
+        edges.append({'from': 'plan.taskgraph', 'to': entry_nid})
+
+    # Stage 3 internal edges (from node dependencies)
+    for nid, deps in node_deps.items():
+        for dep in deps:
+            if dep in all_node_ids:
+                edges.append({'from': dep, 'to': nid})
+
+    # Stage 3 → Stage 4 (exit nodes to acceptance)
+    exit_nodes = [nid for nid in all_node_ids
+                  if not any(nid in node_deps.get(other, []) for other in all_node_ids)]
+    if not exit_nodes and topo_order:
+        exit_nodes = [topo_order[-1]]
+
+    for exit_nid in exit_nodes:
+        edges.append({'from': exit_nid, 'to': 'accept.run'})
+
+    # Stage 4 → Stage 5
+    edges.append({'from': 'accept.run', 'to': 'deliver.merge'})
+    edges.append({'from': 'deliver.merge', 'to': 'deliver.sync'})
+    edges.append({'from': 'deliver.sync', 'to': 'deliver.save'})
+
+    return edges
+
+
+def _build_full_topology(execution_round) -> dict | None:
+    """Build complete topology data for SSE init or REST API.
+
+    Args:
+        execution_round: ExecutionRound instance.
+
+    Returns:
+        `dict | None`:
+            Full topology dict, or None if no topology state.
+    """
+    tgs = execution_round.task_graph_state or {}
+    try:
+        progress = execution_round.progress
+        topo_state = (progress.topology_state or {}) if progress else {}
+    except Exception:
+        topo_state = {}
+
+    node_states = topo_state.get('nodes', {})
+    if not node_states:
+        return None
+
+    pipeline = _build_pipeline(tgs, node_states)
+    edges = _build_all_edges(tgs)
+    progress_info = _calc_progress(node_states)
+
+    return {
+        'execution_round_id': str(execution_round.id),
+        'round_number': execution_round.round_number,
+        'max_rounds': (execution_round.options or {}).get('max_rounds', 3),
+        'status': execution_round.status,
+        'pipeline': pipeline,
+        'edges': edges,
+        'retry_edge': {
+            'from': 'accept.run',
+            'to': 'plan.strategy',
+            'label': '未通过(最多3轮)',
+        },
+        'progress': progress_info,
+    }
+
+
 def _sync_team_members_from_taskgraph(
     project_id: int,
     task_graph_state: dict,
@@ -1487,6 +1850,23 @@ def _finalize_db_operations(
 
     execution_round.execution_phase = 'completed'
     execution_round.save(update_fields=['execution_phase', 'updated_at'])
+
+    # ── Topology: mark delivery nodes as completed ──
+    try:
+        delivery_updates = [
+            ('deliver.merge', 'completed'),
+            ('deliver.sync', 'completed'),
+            ('deliver.save', 'completed'),
+        ]
+        if failed:
+            delivery_updates = [
+                ('deliver.merge', 'failed'),
+                ('deliver.sync', 'skipped'),
+                ('deliver.save', 'skipped'),
+            ]
+        _update_topology_nodes_and_publish(execution_round, delivery_updates)
+    except Exception:
+        pass
 
     # ── Update Project status ──
     if not failed:
@@ -4717,6 +5097,11 @@ def agent_reasoning_task(
 
         # 发布 agent_started 事件（仅在首次执行时）
         if not checkpoint_id:
+            # Topology: mark node as coding
+            try:
+                _update_topology_nodes_and_publish(execution_round, [(node_id, 'coding')])
+            except Exception:
+                pass
             try:
                 from observability.pubsub import publish_agent_event
                 from execution.hivecore_runner import get_node_agent_name
@@ -5186,6 +5571,14 @@ def agent_completion_handler(
     except Exception as pub_err:
         logger.warning(f"{tag} Failed to publish progress: {pub_err}")
 
+    # Topology: mark node code_complete (parallel) or merged (serial)
+    try:
+        _parallel = (execution_round.ecs_context or {}).get('parallel_execution', False)
+        topo_status = 'code_complete' if _parallel else 'merged'
+        _update_topology_nodes_and_publish(execution_round, [(node_id, topo_status)])
+    except Exception:
+        pass
+
     # 触发后续任务（事务外，避免在锁内发送 Celery 消息）
     parallel_enabled = (execution_round.ecs_context or {}).get('parallel_execution', False)
 
@@ -5215,6 +5608,11 @@ def agent_completion_handler(
             f"{tag} Parallel mode: triggering merge_agent_task for {worktree_id} "
             f"(retry_count={merge_retry_count})"
         )
+        # Topology: mark node as merging
+        try:
+            _update_topology_nodes_and_publish(execution_round, [(node_id, 'merging')])
+        except Exception:
+            pass
         merge_agent_task.delay(
             execution_round_id, agent_id, node_id, worktree_id, merge_retry_count,
         )
@@ -5449,6 +5847,12 @@ def _on_merge_success(execution_round_id, node_id, worktree_id, method='programm
             )
         except Exception:
             pass  # Non-critical
+
+        # Topology: mark node as merged
+        try:
+            _update_topology_nodes_and_publish(er, [(node_id, 'merged')])
+        except Exception:
+            pass
 
         # Trigger downstream (outside transaction)
         if all_done:
@@ -6149,6 +6553,12 @@ def acceptance_task(
     execution_round.execution_phase = 'acceptance'
     execution_round.save(update_fields=['execution_phase', 'updated_at'])
 
+    # Topology: mark acceptance as running
+    try:
+        _update_topology_nodes_and_publish(execution_round, [('accept.run', 'running')])
+    except Exception:
+        pass
+
     # 防止竞态条件：检查是否已存在 acceptance checkpoint
     existing_acceptance = ExecutionCheckpoint.objects.filter(
         execution_round=execution_round,
@@ -6581,6 +6991,14 @@ def acceptance_completion_task(
                 f"passed={overall_passed}, round={current_round}/{max_rounds}, "
                 f"phase={acceptance_phase}"
             )
+            # Topology: acceptance completed → start delivery
+            try:
+                _update_topology_nodes_and_publish(execution_round, [
+                    ('accept.run', 'completed'),
+                    ('deliver.merge', 'running'),
+                ])
+            except Exception:
+                pass
             finalize_execution_task.delay(
                 execution_round_id,
                 failed=not overall_passed,
@@ -6600,6 +7018,13 @@ def acceptance_completion_task(
                 f"[acceptance_completion_task] Round {current_round} not accepted "
                 f"(phase={acceptance_phase}), triggering round {current_round + 1}"
             )
+            # Topology: acceptance retrying
+            try:
+                _update_topology_nodes_and_publish(execution_round, [
+                    ('accept.run', 'retrying'),
+                ])
+            except Exception:
+                pass
             round_orchestrator_task.delay(
                 execution_round_id,
                 round_number=current_round + 1,
@@ -7094,6 +7519,9 @@ def round_orchestrator_task(
 
         # 1. Initialize LLM
         logger.info("[round_orchestrator_task] Initializing LLM...")
+        _update_topology_nodes_and_publish(execution_round, [
+            ('env.components', 'completed'), ('plan.strategy', 'running'),
+        ])
         llm = initialize_llm_for_task()
 
         # 2. Initialize HiveCore components
@@ -7106,6 +7534,9 @@ def round_orchestrator_task(
         )
 
         # 3. Build TaskGraph
+        _update_topology_nodes_and_publish(execution_round, [
+            ('plan.strategy', 'completed'), ('plan.taskgraph', 'running'),
+        ])
         if round_number > 1:
             # Fix round: clean up old worktrees and build targeted fix graph
             logger.info(f"[round_orchestrator_task] Round {round_number}: cleaning worktrees and building fix graph")
@@ -7148,6 +7579,15 @@ def round_orchestrator_task(
         execution_round.task_graph_state = task_graph_state
         execution_round.execution_phase = 'agents_running'
         execution_round.save(update_fields=['task_graph_state', 'execution_phase', 'updated_at'])
+
+        # Initialize topology state (fixed + dynamic nodes) and mark taskgraph done
+        _init_topology_state(str(execution_round.id), task_graph_state)
+        # Mark all prior env/plan nodes as completed (they already ran)
+        _update_topology_nodes_and_publish(execution_round, [
+            ('env.ecs', 'completed'), ('env.mcp', 'completed'),
+            ('env.llm', 'completed'), ('env.components', 'completed'),
+            ('plan.strategy', 'completed'), ('plan.taskgraph', 'completed'),
+        ])
 
         logger.info(
             f"[round_orchestrator_task] TaskGraph built: "
@@ -8406,6 +8846,7 @@ def execute_project_task_v2(self, execution_round_id: str):
 
     progress.update_phase('initializing', '', 'Starting ECS container')
     _publish_progress(execution_round, 'initializing', 'Starting ECS container', 5)
+    _update_topology_nodes_and_publish(execution_round, [('env.ecs', 'running')])
 
     try:
         # ============ Phase 1: Launch ECS (fire-and-forget, ~1-2s) ============
@@ -8440,6 +8881,9 @@ def execute_project_task_v2(self, execution_round_id: str):
         execution_round.save(update_fields=['ecs_context', 'execution_phase', 'updated_at'])
 
         # ============ Phase 2: Data collection (runs while ECS starts, ~15-30s) ============
+        _update_topology_nodes_and_publish(execution_round, [
+            ('env.ecs', 'completed'), ('env.mcp', 'running'),
+        ])
         _publish_progress(execution_round, 'initializing', 'Collecting project data', 7)
 
         project = execution_round.project
@@ -8481,6 +8925,9 @@ def execute_project_task_v2(self, execution_round_id: str):
         # First check at ~40s — most containers are RUNNING by then.
         # Each check only uses a Worker for ~1-3s (status probe),
         # then releases via countdown-retry if not ready.
+        _update_topology_nodes_and_publish(execution_round, [
+            ('env.mcp', 'completed'), ('env.llm', 'running'),
+        ])
         _publish_progress(
             execution_round, 'initializing',
             'Waiting for container to be ready', 8,
@@ -8626,6 +9073,9 @@ def ecs_init_task(self, execution_round_id: str):
 
         # Directory setup is now done by the container's start.sh,
         # but run it again as a safety net (idempotent operations)
+        _update_topology_nodes_and_publish(execution_round, [
+            ('env.llm', 'completed'), ('env.components', 'running'),
+        ])
         _publish_progress(execution_round, 'initializing', 'Setting up container', 9)
         setup_ok = async_to_sync(workspace.setup_directories)()
         if not setup_ok:

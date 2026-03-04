@@ -999,7 +999,7 @@ class ExecutionViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
 
 
 class _TimelinePagination(LimitOffsetPagination):
-    default_limit = 2000
+    default_limit = 200
     max_limit = 5000
 
 
@@ -1009,7 +1009,7 @@ class TimelineViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
     queryset = TimelineEvent.objects.all()
     serializer_class = TimelineEventSerializer
     permission_classes = [IsAuthenticatedOrAPIKey]
-    filterset_fields = ['event_type', 'agentscope_project_id']
+    filterset_fields = ['event_type', 'agentscope_project_id', 'agentscope_agent_id']
     pagination_class = _TimelinePagination
 
 

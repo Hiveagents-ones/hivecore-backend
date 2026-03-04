@@ -46,6 +46,8 @@ ExecutionEventType = Literal[
     'usage_recorded',
     'tool_called',
     'filetree_updated',  # Per-Tool-Call architecture: incremental filetree sync
+    'topology_init',     # Full topology snapshot on SSE connect
+    'topology_update',   # Incremental topology node status change
 ]
 
 
@@ -1079,6 +1081,37 @@ def publish_round_completed(
             'failed_requirements': failed_requirements,
             'summary': summary,
         },
+        execution_round_id=execution_round_id,
+    )
+
+
+def publish_topology_update(
+    execution_round_id: str,
+    tenant_id: str,
+    updates: list[dict],
+    progress: dict | None = None,
+) -> bool:
+    """Publish topology node status incremental update.
+
+    Args:
+        execution_round_id: The execution round UUID.
+        tenant_id: Tenant UUID string.
+        updates: List of node change dicts, each with node_id, status, etc.
+        progress: Optional progress summary dict.
+
+    Returns:
+        bool: True if published successfully.
+    """
+    data: dict[str, Any] = {
+        'execution_round_id': execution_round_id,
+        'updates': updates,
+    }
+    if progress:
+        data['progress'] = progress
+    return publish_event(
+        tenant_id=tenant_id,
+        event_type='topology_update',
+        data=data,
         execution_round_id=execution_round_id,
     )
 

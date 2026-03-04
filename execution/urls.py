@@ -14,6 +14,7 @@ from .views import (
     InitCallbackView,
     FinalizeCallbackView,
     InfoGatherCallbackView,
+    ExecutionTopologyView,
 )
 from .sse import ExecutionSSEView, ActiveExecutionsSSEView
 from .preview_views import (
@@ -36,6 +37,8 @@ urlpatterns = [
     # SSE endpoints for real-time updates
     path('stream/', ActiveExecutionsSSEView.as_view(), name='execution-stream'),
     path('rounds/<uuid:pk>/stream/', ExecutionSSEView.as_view(), name='execution-round-stream'),
+    # Topology endpoint for monitoring flow diagram
+    path('rounds/<uuid:pk>/topology/', ExecutionTopologyView.as_view(), name='execution-topology'),
     # Internal callback for async tool execution
     path('tool-callback/', ToolCallbackView.as_view(), name='tool-callback'),
     # Internal callback for ECS container ready notification

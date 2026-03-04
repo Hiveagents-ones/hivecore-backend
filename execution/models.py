@@ -562,6 +562,12 @@ class ExecutionProgress(models.Model):
     current_requirement_id = models.CharField(max_length=50, blank=True)
     current_inner_round = models.IntegerField(default=0)
 
+    # Topology state for monitoring flow diagram
+    topology_state = models.JSONField(
+        default=dict, blank=True,
+        help_text='拓扑节点状态: {nodes: {node_id: {status, started_at, completed_at}}, ...}',
+    )
+
     # Last update
     last_event = models.CharField(max_length=50, blank=True)
     last_event_data = models.JSONField(default=dict)

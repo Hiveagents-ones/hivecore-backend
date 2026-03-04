@@ -94,6 +94,15 @@ class ExecutionSSEView(APIView):
         initial_data = self._get_current_state(execution_round)
         yield f"event: connected\ndata: {json.dumps(initial_data)}\n\n"
 
+        # Send full topology snapshot (if available)
+        try:
+            from execution.tasks import _build_full_topology
+            topology = _build_full_topology(execution_round)
+            if topology:
+                yield f"event: topology_init\ndata: {json.dumps(topology)}\n\n"
+        except Exception:
+            pass  # Non-critical
+
         # Check if execution is already completed
         if execution_round.status in ['completed', 'failed', 'cancelled']:
             yield f"event: {execution_round.status}\ndata: {json.dumps(initial_data)}\n\n"

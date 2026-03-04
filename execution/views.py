@@ -2132,3 +2132,62 @@ class InfoGatherCallbackView(APIView):
             logger.warning(
                 f"[InfoGatherCallback] Failed to save UsageRecord: {e}"
             )
+
+
+class ExecutionTopologyView(APIView):
+    """GET /api/v1/execution/rounds/{id}/topology/
+
+    Returns full topology structure with node states for the monitoring
+    flow diagram.
+    """
+
+    permission_classes = [IsAuthenticatedOrAPIKey]
+
+    def get(self, request, pk):
+        """Return topology pipeline, edges, and progress."""
+        try:
+            er = ExecutionRound.objects.select_related('project', 'tenant').get(pk=pk)
+        except ExecutionRound.DoesNotExist:
+            return Response(
+                {'error': 'Execution round not found'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Tenant check
+        tenant = getattr(request, 'tenant', None)
+        if tenant and er.tenant and er.tenant != tenant:
+            return Response(
+                {'error': 'Access denied'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        from execution.tasks import (
+            _build_pipeline, _build_all_edges, _calc_progress,
+        )
+
+        tgs = er.task_graph_state or {}
+        try:
+            progress_obj = er.progress
+            topo_state = (progress_obj.topology_state or {}) if progress_obj else {}
+        except ExecutionProgress.DoesNotExist:
+            topo_state = {}
+
+        node_states = topo_state.get('nodes', {})
+        pipeline = _build_pipeline(tgs, node_states)
+        edges = _build_all_edges(tgs)
+        progress_info = _calc_progress(node_states)
+
+        return Response({
+            'execution_round_id': str(er.id),
+            'round_number': er.round_number,
+            'max_rounds': (er.options or {}).get('max_rounds', 3),
+            'status': er.status,
+            'pipeline': pipeline,
+            'edges': edges,
+            'retry_edge': {
+                'from': 'accept.run',
+                'to': 'plan.strategy',
+                'label': '未通过(最多3轮)',
+            },
+            'progress': progress_info,
+        })
