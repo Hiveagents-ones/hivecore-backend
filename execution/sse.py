@@ -103,6 +103,25 @@ class ExecutionSSEView(APIView):
         except Exception:
             pass  # Non-critical
 
+        # Replay streamed events from ECS containers (Redis LIST)
+        # This allows frontends that reconnect mid-execution to catch up
+        try:
+            history_client = _get_redis_client()
+            if history_client:
+                history_key = f"stream_events:{execution_round_id}"
+                history_events = history_client.lrange(history_key, 0, -1)
+                if history_events:
+                    for raw in history_events:
+                        try:
+                            event = json.loads(raw)
+                            event_type = event.get('type', 'message')
+                            event_data = event.get('data', {})
+                            yield f"event: {event_type}\ndata: {json.dumps(event_data)}\n\n"
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+        except Exception:
+            pass  # Non-critical
+
         # Check if execution is already completed
         if execution_round.status in ['completed', 'failed', 'cancelled']:
             yield f"event: {execution_round.status}\ndata: {json.dumps(initial_data)}\n\n"

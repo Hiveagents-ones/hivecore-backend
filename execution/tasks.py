@@ -4974,6 +4974,15 @@ def execute_tool_task_async(
     backend_url = getattr(settings, 'BACKEND_URL', 'https://mainapi.yisuitec.com')
     callback_url = f"{backend_url}/api/v1/execution/tool-callback/"
 
+    # 计算 agent display name（供 SSE 事件和下方 publish_tool_event 使用）
+    try:
+        from execution.hivecore_runner import get_node_agent_name
+        task_graph_state = execution_round.task_graph_state
+        display_name = get_node_agent_name(task_graph_state, checkpoint.node_id) if task_graph_state else checkpoint.agent_id
+        display_name = display_name or checkpoint.agent_id
+    except Exception:
+        display_name = checkpoint.agent_id or agent_id
+
     # 构建任务请求
     task_request = {
         'task_id': task_id,
@@ -4985,6 +4994,9 @@ def execute_tool_task_async(
         'is_acceptance': is_acceptance,
         'worktree_dir': worktree_dir,
         'agent_id': agent_id,
+        # SSE 实时事件上下文（供 ECS task_agent 发布中间进度）
+        'tenant_id': str(execution_round.tenant_id) if execution_round.tenant_id else '',
+        'agent_display_name': display_name or '',
     }
 
     # 验收任务注入独立 LLM 配置（支持图片理解的模型）
@@ -5040,11 +5052,6 @@ def execute_tool_task_async(
     # 发布 SSE 事件（工具开始执行）
     try:
         from observability.pubsub import publish_tool_event
-        from execution.hivecore_runner import get_node_agent_name
-
-        task_graph_state = execution_round.task_graph_state
-        display_name = get_node_agent_name(task_graph_state, checkpoint.node_id) if task_graph_state else checkpoint.agent_id
-        display_name = display_name or checkpoint.agent_id
 
         publish_tool_event(
             execution_round_id=execution_round_id,
