@@ -2229,6 +2229,17 @@ def build_task_graph_from_requirement(
                         agent_name = best_name
                         matched_agent_no = best_no
                         matched = True
+            # 3) 前缀匹配: metaso-3QUcPbgi → metaso_17d12a5d
+            #    runtime ID 格式: {type}-{random}, agent_no 格式: {type}_{hash}
+            if not matched:
+                prefix = node.assigned_agent_id.split('-')[0].split('_')[0]
+                for tm_agent_no, tm_name in team_member_name_map.items():
+                    tm_prefix = tm_agent_no.split('_')[0]
+                    if prefix and prefix == tm_prefix:
+                        agent_name = tm_name
+                        matched_agent_no = tm_agent_no
+                        matched = True
+                        break
         node_data = {
             'node_id': node.node_id,
             'agent_id': node.assigned_agent_id,  # 使用 property 获取主 agent

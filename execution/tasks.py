@@ -546,6 +546,86 @@ def _sync_team_members_from_taskgraph(
         )
 
 
+def _patch_task_graph_agent_nos(
+    project_id: int,
+    task_graph_state: dict,
+) -> None:
+    """Patch task_graph_state nodes with stable agent_no from TeamMember DB.
+
+    Uses prefix matching to resolve runtime agent IDs (e.g., metaso-3QUcPbgi)
+    to stable TeamMember agent_nos (e.g., metaso_17d12a5d).
+
+    Mutates task_graph_state in place.
+
+    Args:
+        project_id: Project ID
+        task_graph_state: TaskGraph state dict with 'nodes' list
+    """
+    from api.models import TeamMember
+
+    nodes = task_graph_state.get('nodes', [])
+    if not nodes:
+        return
+
+    # Build prefix → agent_no mapping from TeamMember records
+    members = list(
+        TeamMember.objects.filter(project_id=project_id).select_related('agent')
+    )
+    # prefix → list of (agent_no, agent_name) — multiple team members may share prefix
+    prefix_map: dict[str, list[tuple[str, str]]] = {}
+    for tm in members:
+        if tm.agent and tm.agent.agent_no:
+            prefix = tm.agent.agent_no.split('_')[0]
+            if prefix not in prefix_map:
+                prefix_map[prefix] = []
+            prefix_map[prefix].append((tm.agent.agent_no, tm.agent.name))
+
+    # Track which agent_nos are already assigned (avoid duplicates)
+    assigned_nos: set[str] = set()
+
+    for node in nodes:
+        agent_id = node.get('agent_id', '')
+        existing_no = node.get('agent_no')
+
+        # Skip if already has a valid agent_no that matches a TeamMember
+        if existing_no and any(
+            existing_no == tm.agent.agent_no
+            for tm in members if tm.agent
+        ):
+            assigned_nos.add(existing_no)
+            continue
+
+        # Skip scaffold
+        if agent_id == 'scaffold':
+            continue
+
+        # Try to resolve by prefix
+        prefix = agent_id.split('-')[0].split('_')[0]
+        candidates = prefix_map.get(prefix, [])
+
+        matched_no = None
+        matched_name = None
+        for candidate_no, candidate_name in candidates:
+            if candidate_no not in assigned_nos:
+                matched_no = candidate_no
+                matched_name = candidate_name
+                break
+
+        # Fallback: pick first candidate even if already assigned
+        if not matched_no and candidates:
+            matched_no = candidates[0][0]
+            matched_name = candidates[0][1]
+
+        if matched_no:
+            node['agent_no'] = matched_no
+            if matched_name:
+                node['agent_name'] = matched_name
+            assigned_nos.add(matched_no)
+            logger.info(
+                f"[_patch_task_graph_agent_nos] {agent_id} → {matched_no} ({matched_name})"
+            )
+
+
 def _update_team_member_db_status(
     project_id: int,
     agent_id: str,
@@ -8396,6 +8476,22 @@ def round_orchestrator_task(
         except Exception as sync_err:
             logger.warning(
                 f"[round_orchestrator_task] TeamMember sync failed: {sync_err}"
+            )
+
+        # 4.2. Resolve runtime agent_id → stable agent_no mapping
+        #      Uses prefix matching (e.g., metaso-3QUcPbgi → metaso_17d12a5d)
+        try:
+            _patch_task_graph_agent_nos(
+                execution_round.project_id, task_graph_state,
+            )
+            execution_round.task_graph_state = task_graph_state
+            execution_round.save(update_fields=['task_graph_state', 'updated_at'])
+            logger.info(
+                f"[round_orchestrator_task] Patched agent_no in task_graph_state"
+            )
+        except Exception as patch_err:
+            logger.warning(
+                f"[round_orchestrator_task] agent_no patch failed: {patch_err}"
             )
 
         # 4.5. Publish initial task board to SSE
