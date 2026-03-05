@@ -1312,18 +1312,20 @@ class ToolCallbackView(APIView):
         # 发布 SSE 事件
         try:
             from observability.pubsub import publish_tool_event, publish_execution_progress
-            from .hivecore_runner import get_node_agent_name
+            from .hivecore_runner import get_node_agent_name, get_node_agent_no
 
-            # 获取 agent 友好名称
+            # 获取 agent 友好名称和稳定 agent_no
             task_graph_state = execution_round.task_graph_state
             display_name = get_node_agent_name(task_graph_state, checkpoint.node_id) if task_graph_state else checkpoint.agent_id
             display_name = display_name or checkpoint.agent_id
+            agent_no = get_node_agent_no(task_graph_state, checkpoint.node_id) if task_graph_state else checkpoint.agent_id
+            agent_no = agent_no or checkpoint.agent_id
 
             publish_tool_event(
                 execution_round_id=execution_round_id,
                 tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
                 tool_name='claude_code_edit',
-                agent_id=checkpoint.agent_id,
+                agent_id=agent_no,
                 agent_name=display_name,
                 tool_input={},
                 tool_output=str(result)[:500] if result else (error or ''),

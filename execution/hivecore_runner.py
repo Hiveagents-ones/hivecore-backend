@@ -1224,13 +1224,24 @@ class HiveCoreRunner:
                         except Exception as stats_error:
                             logger.debug(f"[AgentCallback] Failed to update stats: {stats_error}")
 
+                    # 解析稳定 agent_no（用于前端事件匹配）
+                    stable_agent_no = agent_id
+                    try:
+                        from execution.models import ExecutionRound as ER
+                        er = ER.objects.get(id=self.execution_round_id)
+                        tgs = er.task_graph_state
+                        if tgs:
+                            stable_agent_no = get_node_agent_no(tgs, node_id) or agent_id
+                    except Exception:
+                        pass
+
                     # 发布事件到 Redis SSE
                     publish_agent_event(
                         execution_round_id=self.execution_round_id,
                         tenant_id=self.tenant_id or "",
                         event_type=event_type,  # type: ignore
                         agent_name=agent_name,
-                        agent_id=agent_id,
+                        agent_id=stable_agent_no,
                         task=message[:200],  # 限制长度
                         output=message if event_type == "agent_completed" else "",
                         error=message if event_type == "agent_error" else "",
@@ -2187,7 +2198,8 @@ def build_task_graph_from_requirement(
         # 从 metadata 中获取 agent_name（友好名称）
         agent_name = node.metadata.get('agent_name', node.assigned_agent_id) if node.metadata else node.assigned_agent_id
 
-        # 通过 TeamMember 解析前端显示名称
+        # 通过 TeamMember 解析前端显示名称和稳定 agent_no
+        matched_agent_no = None  # 稳定的 TeamMember agent_no（用于前端事件匹配）
         if team_member_name_map:
             matched = False
             # 1) 精确匹配 assigned_agent_id == tm_agent_no
@@ -2195,6 +2207,7 @@ def build_task_graph_from_requirement(
                 if (node.assigned_agent_id == tm_agent_no
                         or node.assigned_agent_id in tm_agent_no):
                     agent_name = tm_name
+                    matched_agent_no = tm_agent_no
                     matched = True
                     break
             # 2) 检查 team_roles 元数据中是否包含 TeamMember 的 agent_no
@@ -2205,17 +2218,21 @@ def build_task_graph_from_requirement(
                 if team_roles_str:
                     best_pos = len(team_roles_str)
                     best_name = None
+                    best_no = None
                     for tm_agent_no, tm_name in team_member_name_map.items():
                         pos = team_roles_str.find(tm_agent_no)
                         if 0 <= pos < best_pos:
                             best_pos = pos
                             best_name = tm_name
+                            best_no = tm_agent_no
                     if best_name:
                         agent_name = best_name
+                        matched_agent_no = best_no
                         matched = True
         node_data = {
             'node_id': node.node_id,
             'agent_id': node.assigned_agent_id,  # 使用 property 获取主 agent
+            'agent_no': matched_agent_no or node.assigned_agent_id,  # 稳定的 agent_no（前端匹配用）
             'agent_name': agent_name,  # 友好名称（显示用）
             'agent_ids': node.assigned_agent_ids,  # 保留完整的 agent 列表（协作任务用）
             'requirement': node.requirement.to_dict() if node.requirement else None,
@@ -2391,6 +2408,25 @@ def get_node_agent_name(task_graph_state: dict, node_id: str) -> str | None:
         if node['node_id'] == node_id:
             # 优先返回 agent_name，如果没有则返回 agent_id
             return node.get('agent_name') or node.get('agent_id')
+    return None
+
+
+def get_node_agent_no(task_graph_state: dict, node_id: str) -> str | None:
+    """从 TaskGraph 状态中获取节点对应的稳定 agent_no。
+
+    agent_no 是 TeamMember 在数据库中的 Agent.agent_no，
+    与前端 team member tabs 的 agentNo 对应，用于事件匹配。
+
+    Args:
+        task_graph_state: TaskGraph 状态字典
+        node_id: 节点 ID
+
+    Returns:
+        稳定的 agent_no，如果未找到返回 None
+    """
+    for node in task_graph_state.get('nodes', []):
+        if node['node_id'] == node_id:
+            return node.get('agent_no') or node.get('agent_id')
     return None
 
 

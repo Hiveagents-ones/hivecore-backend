@@ -5027,14 +5027,17 @@ def execute_tool_task_async(
     backend_url = getattr(settings, 'BACKEND_URL', 'https://mainapi.yisuitec.com')
     callback_url = f"{backend_url}/api/v1/execution/tool-callback/"
 
-    # 计算 agent display name（供 SSE 事件和下方 publish_tool_event 使用）
+    # 计算 agent display name 和稳定 agent_no（供 SSE 事件和下方 publish_tool_event 使用）
     try:
-        from execution.hivecore_runner import get_node_agent_name
+        from execution.hivecore_runner import get_node_agent_name, get_node_agent_no
         task_graph_state = execution_round.task_graph_state
         display_name = get_node_agent_name(task_graph_state, checkpoint.node_id) if task_graph_state else checkpoint.agent_id
         display_name = display_name or checkpoint.agent_id
+        agent_no = get_node_agent_no(task_graph_state, checkpoint.node_id) if task_graph_state else checkpoint.agent_id
+        agent_no = agent_no or checkpoint.agent_id
     except Exception:
         display_name = checkpoint.agent_id or agent_id
+        agent_no = checkpoint.agent_id or agent_id
 
     # 构建任务请求
     task_request = {
@@ -5050,6 +5053,7 @@ def execute_tool_task_async(
         # SSE 实时事件上下文（供 ECS task_agent 发布中间进度）
         'tenant_id': str(execution_round.tenant_id) if execution_round.tenant_id else '',
         'agent_display_name': display_name or '',
+        'agent_no': agent_no or '',  # 稳定 agent_no（用于 SSE 事件的 agentscope_agent_id）
     }
 
     # 验收任务注入独立 LLM 配置（支持图片理解的模型）
@@ -5110,7 +5114,7 @@ def execute_tool_task_async(
             execution_round_id=execution_round_id,
             tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else None,
             tool_name=tool_call.get('name', 'claude_code_edit'),
-            agent_id=checkpoint.agent_id,
+            agent_id=agent_no,
             agent_name=display_name,
             tool_input=tool_call.get('input', {}),
             tool_output='Task submitted to container, waiting for execution...',
@@ -5553,7 +5557,7 @@ def agent_reasoning_task(
                 pass
             try:
                 from observability.pubsub import publish_agent_event
-                from execution.hivecore_runner import get_node_agent_name
+                from execution.hivecore_runner import get_node_agent_name, get_node_agent_no
                 tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
                 # Use requirement object (dict or string) for SSE event
                 task_for_sse = node_requirement_obj if 'node_requirement_obj' in locals() else (
@@ -5561,7 +5565,9 @@ def agent_reasoning_task(
                 )
                 # 获取 agent 友好名称（用于前端显示）
                 display_name = get_node_agent_name(task_graph_state, node_id) or agent_id
-                logger.info(f"[agent_reasoning_task] Publishing agent_started event for {agent_id} (display: {display_name})")
+                # 获取稳定 agent_no（用于前端事件匹配）
+                agent_no = get_node_agent_no(task_graph_state, node_id) or agent_id
+                logger.info(f"[agent_reasoning_task] Publishing agent_started event for {agent_id} (display: {display_name}, agent_no: {agent_no})")
                 publish_agent_event(
                     execution_round_id=execution_round_id,
                     tenant_id=tenant_id,
@@ -5569,6 +5575,7 @@ def agent_reasoning_task(
                     agent_name=display_name,
                     task=task_for_sse,
                     current_requirement_id=node_id,  # node_id 就是 requirement_id
+                    agent_id=agent_no,
                 )
                 logger.info(f"[agent_reasoning_task] agent_started event published for {agent_id}")
                 # Also update TeamMember DB status
@@ -5595,15 +5602,16 @@ def agent_reasoning_task(
         if step_result.response_text:
             try:
                 from observability.pubsub import publish_thinking_event
-                from execution.hivecore_runner import get_node_agent_name
+                from execution.hivecore_runner import get_node_agent_name, get_node_agent_no
                 tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
                 display_name = get_node_agent_name(task_graph_state, node_id) or agent_id
+                agent_no = get_node_agent_no(task_graph_state, node_id) or agent_id
                 publish_thinking_event(
                     execution_round_id=execution_round_id,
                     tenant_id=tenant_id,
                     agent_name=display_name,
                     thinking_content=step_result.response_text,
-                    agent_id=agent_id,
+                    agent_id=agent_no,
                     thinking_type='agent_thinking',
                 )
                 logger.info(f"[agent_reasoning_task] agent_thinking event published for {agent_id}")
@@ -5727,11 +5735,12 @@ def agent_reasoning_task(
             # 发布 agent_completed 事件
             try:
                 from observability.pubsub import publish_agent_event
-                from execution.hivecore_runner import get_node_agent_name
+                from execution.hivecore_runner import get_node_agent_name, get_node_agent_no
                 tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
                 # 获取 agent 友好名称（用于前端显示）
                 display_name = get_node_agent_name(task_graph_state, node_id) or agent_id
-                logger.info(f"[agent_reasoning_task] Publishing agent_completed event for {agent_id} (display: {display_name})")
+                agent_no = get_node_agent_no(task_graph_state, node_id) or agent_id
+                logger.info(f"[agent_reasoning_task] Publishing agent_completed event for {agent_id} (display: {display_name}, agent_no: {agent_no})")
                 publish_agent_event(
                     execution_round_id=execution_round_id,
                     tenant_id=tenant_id,
@@ -5739,6 +5748,7 @@ def agent_reasoning_task(
                     agent_name=display_name,
                     output=step_result.response_text[:500] if step_result.response_text else '',
                     current_requirement_id=node_id,  # node_id 就是 requirement_id
+                    agent_id=agent_no,
                 )
                 logger.info(f"[agent_reasoning_task] agent_completed event published for {agent_id}")
                 # Also update TeamMember DB status
@@ -5782,11 +5792,12 @@ def agent_reasoning_task(
             # 发布 agent_error 事件
             try:
                 from observability.pubsub import publish_agent_event
-                from execution.hivecore_runner import get_node_agent_name
+                from execution.hivecore_runner import get_node_agent_name, get_node_agent_no
                 tenant_id = str(execution_round.tenant.id) if execution_round.tenant else ''
                 # 获取 agent 友好名称（用于前端显示）
                 display_name = get_node_agent_name(task_graph_state, node_id) or agent_id
-                logger.info(f"[agent_reasoning_task] Publishing agent_error event for {agent_id} (display: {display_name})")
+                agent_no = get_node_agent_no(task_graph_state, node_id) or agent_id
+                logger.info(f"[agent_reasoning_task] Publishing agent_error event for {agent_id} (display: {display_name}, agent_no: {agent_no})")
                 publish_agent_event(
                     execution_round_id=execution_round_id,
                     tenant_id=tenant_id,
@@ -5794,6 +5805,7 @@ def agent_reasoning_task(
                     agent_name=display_name,
                     error=error_msg,
                     current_requirement_id=node_id,  # node_id 就是 requirement_id
+                    agent_id=agent_no,
                 )
                 logger.info(f"[agent_reasoning_task] agent_error event published for {agent_id}")
             except Exception as pub_err:
@@ -8390,16 +8402,18 @@ def round_orchestrator_task(
         try:
             from observability.pubsub import publish_task_board_event
 
-            # Group tasks by agent
+            # Group tasks by agent (use stable agent_no for event matching)
             agent_tasks: dict[str, list[dict]] = {}
             agent_names: dict[str, str] = {}
+            agent_nos: dict[str, str] = {}  # agent_id → stable agent_no
             for node in task_graph_state.get('nodes', []):
-                agent_id = node.get('agent_id')
-                if not agent_id:
+                node_agent_id = node.get('agent_id')
+                if not node_agent_id:
                     continue
-                if agent_id not in agent_tasks:
-                    agent_tasks[agent_id] = []
-                    agent_names[agent_id] = node.get('agent_name', agent_id)
+                if node_agent_id not in agent_tasks:
+                    agent_tasks[node_agent_id] = []
+                    agent_names[node_agent_id] = node.get('agent_name', node_agent_id)
+                    agent_nos[node_agent_id] = node.get('agent_no', node_agent_id)
 
                 # Extract requirement description
                 req_raw = node.get('requirement', '')
@@ -8413,22 +8427,22 @@ def round_orchestrator_task(
                     if match:
                         description = match.group(1).replace('\\n', '\n').split('\n')[0]
 
-                agent_tasks[agent_id].append({
+                agent_tasks[node_agent_id].append({
                     'task_id': node.get('node_id'),
                     'description': description[:200] if description else f"Task {node.get('node_id')}",
                     'status': node.get('status', 'pending'),
-                    'assigned_to': agent_names.get(agent_id, agent_id),
+                    'assigned_to': agent_names.get(node_agent_id, node_agent_id),
                 })
 
             # Publish task board for each agent
-            for agent_id, tasks in agent_tasks.items():
+            for ag_id, tasks in agent_tasks.items():
                 publish_task_board_event(
                     execution_round_id=str(execution_round.id),
                     tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else '',
                     project_id=str(execution_round.project_id),
-                    agent_name=agent_names.get(agent_id, agent_id),
+                    agent_name=agent_names.get(ag_id, ag_id),
                     tasks=tasks,
-                    agent_id=agent_id,
+                    agent_id=agent_nos.get(ag_id, ag_id),
                     agent_status='idle',
                 )
                 logger.info(
