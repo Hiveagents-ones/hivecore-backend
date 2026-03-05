@@ -3248,6 +3248,8 @@ def _build_user_acceptance_prompt(
     execution_round,
     preview_url: str | None = None,
     entry_files: list[str] | None = None,
+    artifact_type: str = '',
+    deliverables: list[dict] | None = None,
 ) -> str:
     """构建用户验收 prompt（第二阶段）。
 
@@ -3258,6 +3260,10 @@ def _build_user_acceptance_prompt(
         execution_round: ExecutionRound 实例
         preview_url: Preview 服务 URL（可选）
         entry_files: 可访问的 HTML 入口文件列表（可选）
+        artifact_type (`str`, optional):
+            项目类型（web/document/code/design），供 Agent 判断验证方式
+        deliverables (`list[dict]`, optional):
+            预期交付物清单，每项含 name/format/description
 
     Returns:
         用户验收 prompt 字符串
@@ -3297,6 +3303,28 @@ def _build_user_acceptance_prompt(
 预览服务已启动，地址为:
 {page_list}
 """
+
+    # 项目信息（供 Agent 判断验证方式）
+    project_info_section = "\n## 项目信息\n"
+    if artifact_type:
+        type_labels = {
+            'web': 'Web 应用（HTML/CSS/JS）',
+            'document': '文档（Markdown/文本）',
+            'code': '代码/脚本/工具',
+            'design': 'UI/UX 设计稿',
+        }
+        project_info_section += f"- 项目类型: {type_labels.get(artifact_type, artifact_type)}\n"
+    if deliverables:
+        project_info_section += "- 预期交付物:\n"
+        for d in deliverables:
+            name = d.get('name', '')
+            fmt = d.get('format', '')
+            desc = d.get('description', '')
+            project_info_section += f"  - {name} ({fmt}): {desc}\n"
+    if preview_url:
+        project_info_section += "- 预览服务状态: 已启动\n"
+    else:
+        project_info_section += "- 预览服务状态: 未启动\n"
 
     # 输出格式
     if structured_requirements:
@@ -3370,10 +3398,31 @@ def _build_user_acceptance_prompt(
 ## 需要验证的需求点
 {req_list}
 
+{project_info_section}
+
 ## 验证工具与环境
 
-当前环境已有 Node.js 22 和 Python 3。你可以自由安装任何需要的工具来完成验收。
-如果你需要查看界面、截图、模拟用户操作，请自行安装合适的工具。
+当前环境已有 Node.js 22、Python 3，拥有 sudo root 权限，可以安装任何工具（npm install、pip install 等均可正常使用）。
+
+### [强制] 验证工具选择流程
+
+在开始验收之前，你**必须**完成以下步骤：
+
+1. **分析项目类型**：根据上方"项目信息"和交付物内容，判断本项目属于什么类型（Web 界面、后端 API、CLI 工具、文档等）
+2. **确定验证工具**：根据项目类型选择合适的验证工具。例如：
+   - Web/GUI 界面 → 安装浏览器自动化工具进行截图和交互验证
+   - 后端 API → 使用 curl 或 HTTP 客户端测试接口
+   - CLI 工具 → 实际运行命令验证输出
+   - 文档 → 检查内容完整性和格式
+3. **安装工具**：实际执行安装命令（环境完全支持，无任何限制）
+4. **执行验证**：使用安装的工具完成验收
+
+**禁止事项**：
+- 禁止以"环境限制"、"无法安装"、"没有浏览器"为由跳过工具安装——环境拥有完整的安装能力
+- 禁止对所有验证项都使用纯代码阅读（static_analysis）——你必须实际运行/操作产品
+- 禁止编造验证过程——每个结论必须有对应的实际操作
+
+在验收报告中，你必须说明你选择了什么验证工具、为什么选择它们、以及实际执行了哪些验证操作。
 {preview_section}
 ## 验收步骤
 
@@ -3404,6 +3453,7 @@ def _build_user_acceptance_prompt(
 - 0.3-0.5: 用户无法正常使用，功能不完整
 - 0.0-0.2: 完全无法使用
 - **重要**：有界面但未提供截图的项目，score 上限为 0.5
+- **重要**：所有验证项均为 static_analysis（纯代码阅读）的验收报告，score 上限为 0.3
 
 {output_format_section}
 
@@ -7810,10 +7860,17 @@ def user_acceptance_task(
             f"url={preview_info.get('preview_url')}"
         )
 
+        # 获取项目上下文供 Agent 判断验证工具
+        project = execution_round.project
+        artifact_type = getattr(project, 'artifact_type', '') or ''
+        deliverables = getattr(project, 'deliverables', []) or []
+
         user_prompt = _build_user_acceptance_prompt(
             execution_round,
             preview_url=preview_info.get('preview_url'),
             entry_files=preview_info.get('entry_files'),
+            artifact_type=artifact_type,
+            deliverables=deliverables,
         )
 
         tool_call_id = f"user_acceptance_{uuid.uuid4().hex[:8]}"
