@@ -8542,8 +8542,8 @@ def round_orchestrator_task(
                     agent_status='idle',
                 )
                 logger.info(
-                    f"[round_orchestrator_task] Published task_board for agent {agent_id}: "
-                    f"{len(tasks)} tasks"
+                    f"[round_orchestrator_task] Published task_board for agent {ag_id} "
+                    f"(agent_no={agent_nos.get(ag_id, ag_id)}): {len(tasks)} tasks"
                 )
         except Exception as e:
             logger.warning(f"[round_orchestrator_task] Failed to publish task_board: {e}")
