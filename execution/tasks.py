@@ -8355,6 +8355,21 @@ def round_orchestrator_task(
             ('plan.strategy', 'completed'), ('plan.taskgraph', 'completed'),
         ])
 
+        # Re-publish full topology snapshot so clients that connected before
+        # the task graph was built can receive the exec stage nodes.
+        execution_round.refresh_from_db()
+        full_topo = _build_full_topology(execution_round)
+        if full_topo:
+            tenant_id = str(execution_round.tenant_id) if execution_round.tenant_id else ''
+            if tenant_id:
+                from observability.pubsub import publish_event
+                publish_event(
+                    tenant_id=tenant_id,
+                    event_type='topology_init',
+                    data=full_topo,
+                    execution_round_id=str(execution_round.id),
+                )
+
         logger.info(
             f"[round_orchestrator_task] TaskGraph built: "
             f"{len(task_graph_state['nodes'])} nodes, "
