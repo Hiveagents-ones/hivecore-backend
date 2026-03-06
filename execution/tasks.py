@@ -3363,29 +3363,9 @@ def _build_user_acceptance_prompt(
     else:
         req_list = f"\n{requirement}"
 
-    # 预览地址
-    preview_section = ""
-    if preview_url:
-        page_list = ""
-        if entry_files:
-            for ef in entry_files:
-                full_url = (
-                    f"{preview_url.rstrip('/')}/{ef.lstrip('/')}"
-                    if ef else preview_url
-                )
-                page_list += f"  - {full_url}\n"
-        else:
-            page_list = f"  - {preview_url}\n"
-
-        preview_section = f"""
-## 预览地址
-
-预览服务已启动，地址为:
-{page_list}
-"""
-
     # 项目信息（供 Agent 判断验证方式）
     project_info_section = "\n## 项目信息\n"
+    project_info_section += "- 交付物位置: `/workspace/delivery/`（本地目录，可直接访问）\n"
     if artifact_type:
         type_labels = {
             'web': 'Web 应用（HTML/CSS/JS）',
@@ -3401,10 +3381,6 @@ def _build_user_acceptance_prompt(
             fmt = d.get('format', '')
             desc = d.get('description', '')
             project_info_section += f"  - {name} ({fmt}): {desc}\n"
-    if preview_url:
-        project_info_section += "- 预览服务状态: 已启动\n"
-    else:
-        project_info_section += "- 预览服务状态: 未启动\n"
 
     # 输出格式
     if structured_requirements:
@@ -3483,42 +3459,55 @@ def _build_user_acceptance_prompt(
 ## 验证工具与环境
 
 当前环境已有 Node.js 22、Python 3，拥有 sudo root 权限，可以安装任何工具（npm install、pip install 等均可正常使用）。
+交付物已在本地目录 `/workspace/delivery/`，你可以直接启动本地服务来运行它们。
 
 ### [强制] 验证工具选择流程
 
 在开始验收之前，你**必须**完成以下步骤：
 
-1. **分析项目类型**：根据上方"项目信息"和交付物内容，判断本项目属于什么类型（Web 界面、后端 API、CLI 工具、文档等）
-2. **确定验证工具**：根据项目类型选择合适的验证工具。例如：
-   - Web/GUI 界面 → 安装浏览器自动化工具进行截图和交互验证
-   - 后端 API → 使用 curl 或 HTTP 客户端测试接口
+1. **查看交付物**：`ls /workspace/delivery/` 了解交付物结构
+2. **分析项目类型**：根据文件内容判断本项目属于什么类型（Web 界面、后端 API、CLI 工具、文档等）
+3. **搭建验收环境**：根据项目类型安装合适的工具。例如：
+   - Web/GUI 界面 → 启动本地 HTTP 服务，安装 Playwright 进行浏览器截图和交互测试
+   - 后端 API → 安装依赖、启动服务、使用 curl 测试接口
    - CLI 工具 → 实际运行命令验证输出
    - 文档 → 检查内容完整性和格式
-3. **安装工具**：实际执行安装命令（环境完全支持，无任何限制）
 4. **执行验证**：使用安装的工具完成验收
 
+**Web 项目的浏览器验收参考步骤**（按需使用，非必须完全照搬）：
+```bash
+# 1. 启动本地 HTTP 服务
+cd /workspace/delivery && npx serve -s . -l 8080 &
+
+# 2. 安装 Playwright 浏览器
+npx -y playwright install --with-deps chromium
+
+# 3. 编写并运行验收测试脚本（或用 Playwright 交互式截图）
+```
+
 **禁止事项**：
-- 禁止以"环境限制"、"无法安装"、"没有浏览器"为由跳过工具安装——环境拥有完整的安装能力
+- 禁止以"环境限制"、"无法安装"、"没有浏览器"、"计划模式"为由跳过——环境拥有完整的安装能力和 sudo 权限
 - 禁止对所有验证项都使用纯代码阅读（static_analysis）——你必须实际运行/操作产品
 - 禁止编造验证过程——每个结论必须有对应的实际操作
 
 在验收报告中，你必须说明你选择了什么验证工具、为什么选择它们、以及实际执行了哪些验证操作。
-{preview_section}
+
 ## 验收步骤
 
 ### 1. 启动产品
-- 检查是否有服务已在运行，如果没有，你必须自己启动
-- 前端/网页项目：`npx serve -s . -l 8080` 或 `python3 -m http.server 8080`
+- 交付物在 `/workspace/delivery/`，先查看文件结构
+- 前端/网页项目：`cd /workspace/delivery && npx serve -s . -l 8080 &`
 - 后端服务：安装依赖后启动服务
 - 静态文档：用合适的方式打开查看
 
 ### 2. 像用户一样操作
-- 打开产品，按照需求描述的场景实际操作
+- 实际启动产品，按照需求描述的场景操作
 - 例如：计算器 → 输入算式验证结果；博客 → 浏览文章列表、点进详情；报告 → 检查章节内容是否完整
 - 不要只看"能不能打开"，要验证**核心功能是否按预期工作**
 
 ### 3. 截图记录（如果产品有界面，此步骤为必须）
-- 对界面截图，覆盖：主界面、关键功能操作后的界面、异常情况（如有）
+- 使用 Playwright 或其他工具对界面截图
+- 覆盖：主界面、关键功能操作后的界面、异常情况（如有）
 - 检查截图中：布局是否正常、文字是否可读、功能是否有响应、有无明显视觉错误
 - 截图是验收报告的核心证据
 
