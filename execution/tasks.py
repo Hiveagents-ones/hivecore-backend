@@ -282,13 +282,14 @@ def _build_pipeline(task_graph_state: dict, node_states: dict) -> list[dict]:
         ],
     }
 
-    # Stage 2: Planning
+    # Stage 2: Planning (scaffold is included here as framework setup)
     plan_stage = {
         'id': 'plan',
         'label': '规划',
         'nodes': [
             _node_info('plan.strategy', '策略规划'),
             _node_info('plan.taskgraph', '构建任务图'),
+            _node_info('scaffold', '框架搭建'),
         ],
     }
 
@@ -296,7 +297,7 @@ def _build_pipeline(task_graph_state: dict, node_states: dict) -> list[dict]:
     exec_nodes = []
     for node in task_graph_state.get('nodes', []):
         nid = node.get('node_id', '')
-        if not nid:
+        if not nid or nid == 'scaffold':
             continue
         req = node.get('requirement', '')
         if isinstance(req, dict):
