@@ -455,11 +455,19 @@ def _sync_team_members_from_taskgraph(
     """Sync TeamMember records to match actual TaskGraph agents.
 
     Ensures the frontend monitoring page shows the correct agents.
-    Creates missing TeamMembers and removes stale ones.
+    Creates missing TeamMembers for agents that appear in the task graph
+    but are not yet in the team.
+
+    IMPORTANT: This function must be called AFTER ``_patch_task_graph_agent_nos``
+    so that each node already carries a resolved ``agent_no``.  It uses exact
+    ``agent_no`` matching only — no prefix/fuzzy matching — to avoid
+    accidentally pulling in unrelated agents.
 
     Args:
-        project_id: Project ID
-        task_graph_state: TaskGraph state dict with 'nodes' list
+        project_id (`int`):
+            Project ID
+        task_graph_state (`dict`):
+            TaskGraph state dict with 'nodes' list (already patched)
     """
     from api.models import Agent, TeamMember
 
@@ -467,70 +475,47 @@ def _sync_team_members_from_taskgraph(
     if not nodes:
         return
 
-    # Collect unique agents from TaskGraph (skip scaffold)
-    seen_agent_ids: set[str] = set()
+    # Collect unique agent_nos from TaskGraph (skip scaffold).
+    # Prefer the resolved ``agent_no``; fall back to ``agent_id`` only when
+    # ``agent_no`` is absent (should not happen after patching).
+    seen: set[str] = set()
     taskgraph_agents: list[dict] = []
     for node in nodes:
-        agent_id = node.get('agent_id', '')
-        if agent_id == 'scaffold' or agent_id in seen_agent_ids:
+        agent_no = node.get('agent_no') or node.get('agent_id', '')
+        if not agent_no or agent_no == 'scaffold' or agent_no in seen:
             continue
-        seen_agent_ids.add(agent_id)
+        seen.add(agent_no)
         taskgraph_agents.append({
-            'agent_id': agent_id,
-            'agent_name': node.get('agent_name', agent_id),
+            'agent_no': agent_no,
+            'agent_name': node.get('agent_name', agent_no),
         })
 
     if not taskgraph_agents:
         return
 
-    # Get existing team members
-    existing_members = list(
-        TeamMember.objects.filter(project_id=project_id).select_related('agent')
+    # Get existing team members' agent_nos
+    existing_agent_nos = set(
+        TeamMember.objects.filter(project_id=project_id)
+        .select_related('agent')
+        .values_list('agent__agent_no', flat=True)
     )
-    existing_agent_nos = {
-        tm.agent.agent_no for tm in existing_members if tm.agent
-    }
 
     synced = 0
     for tg_agent in taskgraph_agents:
-        agent_id = tg_agent['agent_id']
+        agent_no = tg_agent['agent_no']
 
-        # Check if this agent already exists in the team
-        already_exists = any(
-            agent_id == tm.agent.agent_no or
-            agent_id in (tm.agent.agent_no or '')
-            for tm in existing_members if tm.agent
-        )
-        if already_exists:
+        if agent_no in existing_agent_nos:
             continue
 
-        # Find matching Backend Agent by agent_no (fuzzy match)
-        backend_agent = None
-        # Try exact match first
-        backend_agent = Agent.objects.filter(agent_no=agent_id).first()
+        # Exact match only — no prefix/fuzzy matching
+        backend_agent = Agent.objects.filter(agent_no=agent_no).first()
         if not backend_agent:
-            # Try prefix match (e.g., metaso-T4nqxsNQ -> metaso_*)
-            prefix = agent_id.split('-')[0].split('_')[0]
-            backend_agent = Agent.objects.filter(
-                agent_no__startswith=prefix,
-            ).exclude(
-                agent_no__in=existing_agent_nos,
-            ).first()
-
-        if not backend_agent:
-            # Create a minimal agent record for this TaskGraph agent
-            backend_agent = Agent.objects.create(
-                name=tg_agent['agent_name'],
-                agent_no=agent_id,
-                duty=tg_agent['agent_name'],
-                source_type='metaso',
-            )
             logger.info(
-                f"[_sync_team_members] Created new Agent: "
-                f"{agent_id} ({tg_agent['agent_name']})"
+                f"[_sync_team_members] No Agent with agent_no={agent_no}, "
+                f"skipping (will not create spurious TeamMember)"
             )
+            continue
 
-        # Create TeamMember
         TeamMember.objects.create(
             project_id=project_id,
             agent=backend_agent,
@@ -538,6 +523,7 @@ def _sync_team_members_from_taskgraph(
             status='Await',
         )
         synced += 1
+        existing_agent_nos.add(agent_no)
 
     if synced > 0:
         logger.info(
@@ -8457,18 +8443,8 @@ def round_orchestrator_task(
             f"order={task_graph_state['topological_order']}"
         )
 
-        # 4.1. Sync TeamMembers to match actual TaskGraph agents
-        try:
-            _sync_team_members_from_taskgraph(
-                execution_round.project_id, task_graph_state,
-            )
-        except Exception as sync_err:
-            logger.warning(
-                f"[round_orchestrator_task] TeamMember sync failed: {sync_err}"
-            )
-
-        # 4.2. Resolve runtime agent_id → stable agent_no mapping
-        #      Uses prefix matching (e.g., metaso-3QUcPbgi → metaso_17d12a5d)
+        # 4.1. Resolve runtime agent_id → stable agent_no mapping
+        #      Must run BEFORE sync so that sync uses resolved agent_nos.
         try:
             _patch_task_graph_agent_nos(
                 execution_round.project_id, task_graph_state,
@@ -8481,6 +8457,17 @@ def round_orchestrator_task(
         except Exception as patch_err:
             logger.warning(
                 f"[round_orchestrator_task] agent_no patch failed: {patch_err}"
+            )
+
+        # 4.2. Sync TeamMembers to match actual TaskGraph agents
+        #      Uses resolved agent_nos (exact match only, no prefix fuzzy).
+        try:
+            _sync_team_members_from_taskgraph(
+                execution_round.project_id, task_graph_state,
+            )
+        except Exception as sync_err:
+            logger.warning(
+                f"[round_orchestrator_task] TeamMember sync failed: {sync_err}"
             )
 
         # 4.5. Publish initial task board to SSE
