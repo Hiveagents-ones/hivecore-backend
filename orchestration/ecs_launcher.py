@@ -22,8 +22,12 @@ logger = logging.getLogger(__name__)
 ECS_CLUSTER = os.environ.get("ECS_CLUSTER", "hivecore-cluster")
 ECS_AGENT_TASK_DEF = os.environ.get("ECS_AGENT_TASK_DEF", "hivecore-agent")
 ECS_REGION = os.environ.get("AWS_DEFAULT_REGION", "ap-northeast-1")
-ECS_SUBNETS = os.environ.get("ECS_SUBNETS", "").split(",")
-ECS_SECURITY_GROUPS = os.environ.get("ECS_SECURITY_GROUPS", "").split(",")
+
+_DEFAULT_SUBNETS = ["subnet-02500862d92432bb2", "subnet-0078bf20f1aa30f5d"]
+_DEFAULT_SECURITY_GROUPS = ["<REDACTED_SG_ID>"]
+
+ECS_SUBNETS = [s for s in os.environ.get("ECS_SUBNETS", "").split(",") if s] or _DEFAULT_SUBNETS
+ECS_SECURITY_GROUPS = [s for s in os.environ.get("ECS_SECURITY_GROUPS", "").split(",") if s] or _DEFAULT_SECURITY_GROUPS
 AGENT_HEALTH_TIMEOUT = int(os.environ.get("AGENT_HEALTH_TIMEOUT", "120"))
 
 
