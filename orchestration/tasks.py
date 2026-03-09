@@ -262,13 +262,13 @@ async def _launch_orchestrator_container(
 ):
     """Launch a single ECS container with orchestrator config.
 
-    Config is passed as a base64-encoded JSON env var.
+    Config is uploaded to S3 and the S3 key is passed as an env var.
+    Falls back to inline base64 if the payload is small enough.
     """
     from .ecs_launcher import AgentInstance
 
-    config_b64 = base64.b64encode(
-        json.dumps(config, default=str).encode("utf-8")
-    ).decode("ascii")
+    config_json = json.dumps(config, default=str)
+    config_b64 = base64.b64encode(config_json.encode("utf-8")).decode("ascii")
 
     redis_url = os.environ.get("REDIS_URL", "")
     centrifugo_url = os.environ.get("CENTRIFUGO_URL", "")
@@ -279,13 +279,45 @@ async def _launch_orchestrator_container(
         role="orchestrator",
     )
 
+    # Upload config to S3 if too large for ECS container overrides (8KB limit)
+    s3_config_key = ""
+    s3_bucket = os.environ.get("S3_BUCKET", "hivecore-artifacts")
+    if len(config_b64) > 6000:
+        import boto3
+        s3_client = boto3.client("s3", region_name=os.environ.get(
+            "AWS_DEFAULT_REGION", "ap-northeast-1"))
+        s3_config_key = (
+            f"orchestrator-configs/{execution_round_id}/config.json"
+        )
+        await asyncio.to_thread(
+            s3_client.put_object,
+            Bucket=s3_bucket,
+            Key=s3_config_key,
+            Body=config_json.encode("utf-8"),
+            ContentType="application/json",
+        )
+        logger.info(
+            "Config uploaded to S3: s3://%s/%s (%d bytes)",
+            s3_bucket, s3_config_key, len(config_json),
+        )
+
     # Build environment overrides
     env_overrides = [
-        {"name": "ORCHESTRATOR_CONFIG_B64", "value": config_b64},
         {"name": "REDIS_URL", "value": redis_url},
         {"name": "EXECUTION_ROUND_ID", "value": execution_round_id},
         {"name": "TENANT_ID", "value": tenant_id},
     ]
+    if s3_config_key:
+        env_overrides.append(
+            {"name": "CONFIG_S3_KEY", "value": s3_config_key}
+        )
+        env_overrides.append(
+            {"name": "S3_BUCKET", "value": s3_bucket}
+        )
+    else:
+        env_overrides.append(
+            {"name": "ORCHESTRATOR_CONFIG_B64", "value": config_b64}
+        )
     # Pass backend API URL and auth token for in-container API calls
     backend_api_url = config.get("backend_api_url", "")
     backend_auth_token = config.get("backend_auth_token", "")
