@@ -519,6 +519,11 @@ class A2AOrchestrator:
     ) -> str:
         """Build task context for an agent, including prior agent outputs.
 
+        Scaffold outputs are treated specially: their full text is
+        included as an "Architecture Specification" section since it
+        contains the project structure and file assignments that all
+        downstream agents must follow.
+
         Args:
             node: TaskNode dict with requirement, metadata, etc.
             intent: Original user intent/requirement.
@@ -532,7 +537,11 @@ class A2AOrchestrator:
         # User requirement
         requirement = node.get("requirement", "")
         if isinstance(requirement, dict):
-            requirement = requirement.get("description", str(requirement))
+            requirement = (
+                requirement.get("description")
+                or requirement.get("notes")
+                or str(requirement)
+            )
 
         parts.append(f"## User Requirement\n\n{intent}")
 
@@ -541,14 +550,24 @@ class A2AOrchestrator:
 
         # Context from previous agents
         if previous_outputs:
+            arch_spec = None
             context_lines = []
+
             for out in previous_outputs:
-                if out.success and out.output_text:
-                    summary = out.output_text[:1000]
+                if not out.success:
+                    continue
+
+                # Scaffold output → full architecture specification
+                if out.role == "scaffold" and out.output_text:
+                    arch_spec = out.output_text
+                    continue
+
+                # Regular agent output → summary
+                if out.output_text:
+                    summary = out.output_text[:2000]
                     context_lines.append(
                         f"- **{out.role}** (node {out.node_id}): {summary}"
                     )
-                    # Include file list if available
                     for art in out.artifacts:
                         files = art.get("data", {}).get("files", [])
                         if files:
@@ -556,6 +575,16 @@ class A2AOrchestrator:
                                 f["path"] for f in files[:20]
                             )
                             context_lines.append(f"  Files: {file_list}")
+
+            if arch_spec:
+                parts.append(
+                    "## Project Specification\n\n"
+                    "The following specification was produced by the "
+                    "project planner. You MUST follow it exactly — "
+                    "produce only the parts assigned to your role, "
+                    "and follow the collaboration conventions.\n\n"
+                    + arch_spec
+                )
 
             if context_lines:
                 parts.append(

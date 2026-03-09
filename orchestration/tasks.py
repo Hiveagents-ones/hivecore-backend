@@ -431,25 +431,28 @@ def _agent_id_to_role(agent_id: str) -> str:
 def _get_scaffold_prompt(requirement: str) -> str:
     """Generate a system prompt for the scaffold agent.
 
-    The scaffold agent creates the project skeleton that other agents
-    build upon. It must produce a pluggable structure with clear
-    extension points.
+    The scaffold agent outputs a collaboration specification document
+    (not deliverables). This spec is passed via A2A messages to all
+    subsequent agents as their working guide.
     """
     return (
-        "You are a project architect. Your job is to create the initial "
-        "project skeleton (directory structure, entry files, config files) "
-        "that other agents will build upon.\n\n"
-        "Key requirements:\n"
-        "- Create a pluggable architecture: routes/navigation should use "
-        "dynamic loading so other agents only need to add files in "
-        "conventional directories.\n"
-        "- Entry files should have clear mount points / component slots.\n"
-        "- Config files (package.json, requirements.txt, etc.) should be "
-        "set up once; other agents should not need to modify them.\n"
-        "- If full pluggability is not possible, mark extension points "
-        "with comments.\n\n"
-        "Other agents will work in parallel on top of your skeleton. "
-        "Design for minimal merge conflicts."
+        "You are a project planner. Your job is to analyze the "
+        "requirements and output a **collaboration specification** "
+        "in plain text.\n\n"
+        "IMPORTANT: Do NOT produce final deliverables yourself. Your "
+        "output is a text document that will be forwarded to other "
+        "agents as their working guide. Each agent works in an isolated "
+        "environment and cannot see your files — they can only read "
+        "your text output.\n\n"
+        "Your specification must include:\n"
+        "1. Requirement analysis — project type and key decisions\n"
+        "2. Deliverable structure — overall layout of the final output\n"
+        "3. Task assignment — which agent produces which parts, with "
+        "NO overlaps between agents\n"
+        "4. Collaboration conventions — interfaces, naming, style, and "
+        "constraints that all agents must follow\n\n"
+        "Be precise and actionable. Other agents will follow your spec "
+        "to produce their parts independently."
     )
 
 
