@@ -378,7 +378,11 @@ async def _build_graph_and_configs(
     # Extract unique agent roles from task graph nodes
     seen_roles: dict[str, dict] = {}
     for node in graph_data.get("nodes", []):
-        agent_ids = node.get("assigned_agent_ids", [])
+        # Skip scaffold nodes — not executed by A2A agents
+        meta = node.get("metadata", {}) or {}
+        if meta.get("is_scaffold"):
+            continue
+        agent_ids = node.get("assigned_agent_ids") or node.get("agent_ids") or []
         for aid in agent_ids:
             if aid not in seen_roles:
                 # Derive role and prompt from agent config
