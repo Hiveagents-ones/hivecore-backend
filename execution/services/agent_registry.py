@@ -91,8 +91,8 @@ class AgentRegistryService:
 
         # 2. 检查 agentscope 目录下的注册表
         # 假设 agentscope 安装在项目根目录或虚拟环境中
-        import agentscope
-        agentscope_root = Path(agentscope.__file__).parent.parent
+        import agentscope.ones as _ones
+        agentscope_root = Path(_ones.__file__).parent.parent.parent
         agentscope_registry = agentscope_root / "deliverables/agents/registry.json"
         if agentscope_registry.exists():
             return agentscope_registry

@@ -32,13 +32,7 @@ from .delivery import (
     CollaborationLayer,
     ExperienceLayer,
 )
-from .msghub import (
-    AgentScopeMsgHubBroadcaster,
-    InMemoryMsgHub,
-    MsgHubBroadcaster,
-    ProjectMsgHubRegistry,
-    RoundUpdate,
-)
+# msghub — removed in A2A migration (Per-Tool-Call only)
 from .artifacts import (
     ArtifactDeliveryManager,
     ArtifactDeliveryResult,
@@ -46,13 +40,7 @@ from .artifacts import (
     WebDeployAdapter,
     MediaPackageAdapter,
 )
-from .execution import (
-    ExecutionLoop,
-    ExecutionReport,
-    ExecutionContext,
-    AgentOutput,
-    ExecutionEnhancer,
-)
+# execution — removed in A2A migration (Per-Tool-Call only)
 from .repair_engine import (
     RepairEngine,
     RepairAction,
@@ -69,14 +57,7 @@ from .blueprint_enhancer import (
     EnhancedBlueprint,
     RequiredFunction,
 )
-from .collaboration import (
-    CollaborativeAgent,
-    CollaborativeExecutor,
-    CollaborationMessage,
-    MessageType,
-    SharedWorkspace,
-    AgentWorkState,
-)
+# collaboration — removed in A2A migration (Per-Tool-Call only)
 from .kpi import KPITracker, KPIRecord
 from .questions import OpenQuestion, OpenQuestionTracker
 from .task_board import (
@@ -93,12 +74,7 @@ from ._llm_requirement_resolver import LLMRequirementResolver
 from ._reward import RequirementReward, AcceptanceReward
 from .storage import AAMemoryRecord, AAMemoryStore, AAMemoryStoreProtocol
 from .architect_agent import ArchitectAgent
-from .collaborative_execution import (
-    CollaborativeExecution,
-    CollaborativeCodeAgent,
-    CollaborationHistory,
-    execute_with_real_collaboration,
-)
+# collaborative_execution — removed in A2A migration (Per-Tool-Call only)
 from .manifest import (
     AgentManifest,
     MCPServerConfig,
@@ -153,16 +129,7 @@ from ._smithery_registry import (
     SmitheryServerInfo,
     search_and_get_mcp_configs,
 )
-from ._modular_agent import (
-    ModularAgent,
-    AgentMemory,
-    AgentKnowledge,
-    AgentTaskBoard as ModularAgentTaskBoard,
-    AgentPrompt,
-    create_modular_agent_from_manifest,
-    spawn_modular_agent,
-    load_modular_agent,
-)
+# _modular_agent — removed in A2A migration (Per-Tool-Call only)
 # File tracking and validation (new modules)
 from .file_tracking import (
     FileType,
@@ -241,11 +208,6 @@ __all__ = [
     "SupervisionLayer",
     "CollaborationLayer",
     "ExperienceLayer",
-    "ExecutionLoop",
-    "ExecutionReport",
-    "ExecutionContext",
-    "AgentOutput",
-    "ExecutionEnhancer",
     # Repair Engine
     "RepairEngine",
     "RepairAction",
@@ -259,12 +221,6 @@ __all__ = [
     "BlueprintEnhancer",
     "EnhancedBlueprint",
     "RequiredFunction",
-    "CollaborativeAgent",
-    "CollaborativeExecutor",
-    "CollaborationMessage",
-    "MessageType",
-    "SharedWorkspace",
-    "AgentWorkState",
     "AASystemAgent",
     "AsyncRequirementResolver",
     # Prompt Registry & APO
@@ -278,15 +234,6 @@ __all__ = [
     "AAMemoryStore",
     "AAMemoryStoreProtocol",
     "ArchitectAgent",
-    "CollaborativeExecution",
-    "execute_with_real_collaboration",
-    "CollaborativeCodeAgent",
-    "CollaborationHistory",
-    "MsgHubBroadcaster",
-    "InMemoryMsgHub",
-    "ProjectMsgHubRegistry",
-    "AgentScopeMsgHubBroadcaster",
-    "RoundUpdate",
     "ArtifactDeliveryManager",
     "ArtifactDeliveryResult",
     "ArtifactAdapter",
@@ -347,15 +294,6 @@ __all__ = [
     "SmitheryRegistryClient",
     "SmitheryServerInfo",
     "search_and_get_mcp_configs",
-    # Modular Agent
-    "ModularAgent",
-    "AgentMemory",
-    "AgentKnowledge",
-    "ModularAgentTaskBoard",
-    "AgentPrompt",
-    "create_modular_agent_from_manifest",
-    "spawn_modular_agent",
-    "load_modular_agent",
     # Built-in Agents
     "BUILTIN_AGENTS_DIR",
     "load_builtin_agent_manifests",

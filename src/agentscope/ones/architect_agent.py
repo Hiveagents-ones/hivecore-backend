@@ -6,7 +6,7 @@ import json
 import textwrap
 from typing import Any, TYPE_CHECKING
 
-from ..agent import AgentBase
+from ._agent_base import OnesAgentBase
 from ..message import Msg, TextBlock
 from .memory import MemoryEntry, MemoryPool, ProjectMemory
 
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 CONTRACT_KEY_PREFIX = "architecture_contract:"
 
 
-class ArchitectAgent(AgentBase):
+class ArchitectAgent(OnesAgentBase):
     """Agent responsible for generating and broadcasting architecture contracts.
 
     The ArchitectAgent analyzes project requirements and generates a unified

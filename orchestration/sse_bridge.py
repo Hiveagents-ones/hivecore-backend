@@ -1,0 +1,383 @@
+# -*- coding: utf-8 -*-
+"""SSE Bridge — forward A2A streaming events to the frontend SSE system.
+
+Converts A2A protocol events (TaskStatusUpdateEvent, TaskArtifactUpdateEvent)
+into the existing frontend SSE event format via observability.pubsub.
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+class SSEBridge:
+    """Bridge A2A streaming events to the frontend via Redis PubSub.
+
+    Uses the existing observability.pubsub module to publish events
+    in the format the frontend already understands.
+
+    Args:
+        execution_round_id: UUID string of the current execution round.
+        tenant_id: UUID string of the tenant.
+        project_id: Optional project ID string.
+    """
+
+    def __init__(
+        self,
+        execution_round_id: str,
+        tenant_id: str,
+        project_id: str | None = None,
+    ) -> None:
+        self.execution_round_id = execution_round_id
+        self.tenant_id = tenant_id
+        self.project_id = project_id
+        self._started_agents: set[str] = set()
+
+    def on_agent_status(
+        self,
+        node_id: str,
+        agent_role: str,
+        state: str,
+        message: str = "",
+    ) -> None:
+        """Forward a TaskStatusUpdateEvent as an SSE event.
+
+        Maps A2A TaskState values to frontend-compatible event types.
+
+        Args:
+            node_id: TaskGraph node ID (e.g. "REQ-001").
+            agent_role: Agent role name (e.g. "backend").
+            state: A2A TaskState value (working, completed, failed, etc.).
+            message: Optional status message text.
+        """
+        from observability.pubsub import publish_event
+
+        if state == "working":
+            # Emit agent_started on first working state for this agent
+            if agent_role not in self._started_agents:
+                self._started_agents.add(agent_role)
+                publish_event(
+                    tenant_id=self.tenant_id,
+                    event_type="agent_started",
+                    data={
+                        "execution_round_id": self.execution_round_id,
+                        "agent_name": agent_role,
+                        "node_id": node_id,
+                        "task": message[:500] if message else "",
+                    },
+                    execution_round_id=self.execution_round_id,
+                    project_id=self.project_id,
+                )
+
+            # Emit thinking event with content
+            if message:
+                publish_event(
+                    tenant_id=self.tenant_id,
+                    event_type="agent_thinking",
+                    data={
+                        "execution_round_id": self.execution_round_id,
+                        "agent_name": agent_role,
+                        "thinking_content": message[:2000],
+                        "thinking_type": "reasoning",
+                        "node_id": node_id,
+                    },
+                    execution_round_id=self.execution_round_id,
+                    project_id=self.project_id,
+                )
+
+        elif state == "completed":
+            publish_event(
+                tenant_id=self.tenant_id,
+                event_type="agent_completed",
+                data={
+                    "execution_round_id": self.execution_round_id,
+                    "agent_name": agent_role,
+                    "node_id": node_id,
+                    "output": message[:500],
+                },
+                execution_round_id=self.execution_round_id,
+                project_id=self.project_id,
+            )
+
+        elif state == "failed":
+            publish_event(
+                tenant_id=self.tenant_id,
+                event_type="agent_error",
+                data={
+                    "execution_round_id": self.execution_round_id,
+                    "agent_name": agent_role,
+                    "node_id": node_id,
+                    "error": message[:500],
+                },
+                execution_round_id=self.execution_round_id,
+                project_id=self.project_id,
+            )
+
+    def on_agent_artifact(
+        self,
+        node_id: str,
+        agent_role: str,
+        artifact_data: dict[str, Any],
+    ) -> None:
+        """Forward a TaskArtifactUpdateEvent as an SSE event.
+
+        Args:
+            node_id: TaskGraph node ID.
+            agent_role: Agent role name.
+            artifact_data: Artifact metadata (files, success, elapsed, etc.).
+        """
+        from observability.pubsub import publish_event
+
+        files = artifact_data.get("files", [])
+        file_paths = [f.get("path", "") if isinstance(f, dict) else str(f)
+                      for f in files[:50]]
+
+        # Emit new A2A-style agent_artifact event
+        publish_event(
+            tenant_id=self.tenant_id,
+            event_type="agent_artifact",
+            data={
+                "execution_round_id": self.execution_round_id,
+                "agent_name": agent_role,
+                "node_id": node_id,
+                "files": file_paths,
+                "file_count": len(files),
+                "success": artifact_data.get("success", False),
+                "elapsed_seconds": artifact_data.get("elapsed_seconds", 0),
+            },
+            execution_round_id=self.execution_round_id,
+            project_id=self.project_id,
+        )
+
+        # Also emit artifact_created for backward compatibility
+        for fpath in file_paths[:20]:
+            publish_event(
+                tenant_id=self.tenant_id,
+                event_type="artifact_created",
+                data={
+                    "execution_round_id": self.execution_round_id,
+                    "fileName": fpath.split("/")[-1] if fpath else "",
+                    "filePath": fpath,
+                    "language": _guess_language(fpath),
+                    "sizeBytes": 0,
+                    "agent_name": agent_role,
+                    "node_id": node_id,
+                },
+                execution_round_id=self.execution_round_id,
+                project_id=self.project_id,
+            )
+
+    def on_tool_event(
+        self,
+        node_id: str,
+        agent_role: str,
+        tool_name: str,
+        tool_desc: str,
+        *,
+        subtype: str = "tool_call",
+        success: bool = True,
+    ) -> None:
+        """Forward a tool call/result event as an SSE event.
+
+        Args:
+            node_id: TaskGraph node ID.
+            agent_role: Agent role name.
+            tool_name: Name of the tool being called.
+            tool_desc: Human-readable description of the tool action.
+            subtype: "tool_call" or "tool_result".
+            success: Whether the tool call succeeded.
+        """
+        from observability.pubsub import publish_event
+
+        publish_event(
+            tenant_id=self.tenant_id,
+            event_type="tool_called",
+            data={
+                "execution_round_id": self.execution_round_id,
+                "tool_name": tool_name,
+                "agent_name": agent_role,
+                "description": tool_desc,
+                "subtype": subtype,
+                "success": success,
+                "node_id": node_id,
+            },
+            execution_round_id=self.execution_round_id,
+            project_id=self.project_id,
+        )
+
+    def on_progress(
+        self,
+        phase: str,
+        *,
+        current_agent: str = "",
+        progress_percent: int = 0,
+        completed_tasks: int = 0,
+        total_tasks: int = 0,
+        message: str = "",
+    ) -> None:
+        """Publish an execution progress event.
+
+        Args:
+            phase: Current phase (planning, executing, merging, etc.).
+            current_agent: Currently active agent role.
+            progress_percent: 0-100 progress.
+            completed_tasks: Number of completed graph nodes.
+            total_tasks: Total number of graph nodes.
+            message: Human-readable status message.
+        """
+        from observability.pubsub import publish_execution_progress
+
+        publish_execution_progress(
+            execution_round_id=self.execution_round_id,
+            tenant_id=self.tenant_id,
+            status="running",
+            phase=phase,
+            current_agent=current_agent,
+            progress_percent=progress_percent,
+            completed_tasks=completed_tasks,
+            total_tasks=total_tasks,
+            message=message,
+        )
+
+    def on_topology_init(
+        self,
+        graph_data: dict[str, Any],
+        agent_map: dict[str, str],
+    ) -> None:
+        """Emit topology_init event for the A2A task graph.
+
+        Builds a simplified pipeline: just the task nodes grouped by agent.
+
+        Args:
+            graph_data: TaskGraph dict with 'nodes' and 'node_dependencies'.
+            agent_map: Mapping of agent_id -> agent role.
+        """
+        from observability.pubsub import publish_event
+
+        nodes = graph_data.get("nodes", [])
+        dep_map = graph_data.get("node_dependencies", {})
+
+        # Build execution stage nodes
+        exec_nodes = []
+        for node in nodes:
+            nid = node.get("node_id", "")
+            req = node.get("requirement", "")
+            if isinstance(req, dict):
+                label = req.get("notes", "") or req.get("content", str(req))
+            else:
+                label = str(req) if req else nid
+            if len(label) > 80:
+                label = label[:77] + "..."
+
+            agent_ids = node.get("assigned_agent_ids", [])
+            agent_id = agent_ids[0] if agent_ids else ""
+            agent_name = agent_map.get(agent_id, agent_id)
+
+            exec_nodes.append({
+                "id": nid,
+                "label": label,
+                "status": "waiting",
+                "type": "task",
+                "agent_name": agent_name,
+            })
+
+        # Build edges from dependencies (use from/to to match frontend TopologyEdge)
+        edges = []
+        for nid, deps in dep_map.items():
+            for dep in deps:
+                edges.append({"from": dep, "to": nid})
+
+        total = len(exec_nodes)
+        topology = {
+            "execution_round_id": self.execution_round_id,
+            "round_number": 1,
+            "max_rounds": 1,
+            "status": "running",
+            "pipeline": [
+                {
+                    "id": "exec",
+                    "label": "执行",
+                    "nodes": exec_nodes,
+                },
+            ],
+            "edges": edges,
+            "progress": {
+                "completed_nodes": 0,
+                "total_nodes": total,
+                "percent": 0,
+            },
+        }
+
+        publish_event(
+            tenant_id=self.tenant_id,
+            event_type="topology_init",
+            data=topology,
+            execution_round_id=self.execution_round_id,
+            project_id=self.project_id,
+        )
+
+    def on_topology_update(
+        self,
+        node_id: str,
+        status: str,
+        *,
+        started_at: str = "",
+        completed_at: str = "",
+        completed_nodes: int = 0,
+        total_nodes: int = 0,
+    ) -> None:
+        """Emit topology_update event for a single node state change.
+
+        Args:
+            node_id: TaskGraph node ID.
+            status: New status (waiting, running, completed, failed).
+            started_at: ISO timestamp of when the node started.
+            completed_at: ISO timestamp of when the node completed.
+            completed_nodes: Count of completed nodes.
+            total_nodes: Total node count.
+        """
+        from observability.pubsub import publish_event
+
+        update: dict[str, Any] = {
+            "node_id": node_id,
+            "status": status,
+        }
+        if started_at:
+            update["started_at"] = started_at
+        if completed_at:
+            update["completed_at"] = completed_at
+
+        percent = int(completed_nodes / total_nodes * 100) if total_nodes else 0
+
+        publish_event(
+            tenant_id=self.tenant_id,
+            event_type="topology_update",
+            data={
+                "execution_round_id": self.execution_round_id,
+                "updates": [update],
+                "progress": {
+                    "completed_nodes": completed_nodes,
+                    "total_nodes": total_nodes,
+                    "percent": percent,
+                },
+            },
+            execution_round_id=self.execution_round_id,
+            project_id=self.project_id,
+        )
+
+
+def _guess_language(file_path: str) -> str:
+    """Guess programming language from file extension."""
+    ext_map = {
+        ".py": "python", ".js": "javascript", ".ts": "typescript",
+        ".tsx": "typescriptreact", ".jsx": "javascriptreact",
+        ".css": "css", ".html": "html", ".json": "json",
+        ".yml": "yaml", ".yaml": "yaml", ".md": "markdown",
+        ".sql": "sql", ".sh": "shell", ".go": "go",
+        ".rs": "rust", ".java": "java", ".rb": "ruby",
+    }
+    import os
+    _, ext = os.path.splitext(file_path)
+    return ext_map.get(ext.lower(), "")

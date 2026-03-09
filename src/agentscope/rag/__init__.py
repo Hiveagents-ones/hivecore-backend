@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""The retrieval-augmented generation (RAG) module in AgentScope."""
+"""The retrieval-augmented generation (RAG) module in AgentScope.
+
+KnowledgeBase and SimpleKnowledge are loaded lazily to avoid pulling in
+the deleted ``tool`` package.
+"""
 
 from ._document import (
     DocMetadata,
@@ -17,8 +21,16 @@ from ._store import (
     QdrantStore,
     MilvusLiteStore,
 )
-from ._knowledge_base import KnowledgeBase
-from ._simple_knowledge import SimpleKnowledge
+
+
+def __getattr__(name: str):
+    if name == "KnowledgeBase":
+        from ._knowledge_base import KnowledgeBase
+        return KnowledgeBase
+    if name == "SimpleKnowledge":
+        from ._simple_knowledge import SimpleKnowledge
+        return SimpleKnowledge
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [

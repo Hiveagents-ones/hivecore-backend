@@ -103,12 +103,12 @@ class AgentSelectionAdapter:
             return AgentSelectionAdapter._agentscope_base_path
 
         try:
-            import agentscope
+            import agentscope.ones as _ones
             from pathlib import Path
 
-            # agentscope.__file__ 指向 __init__.py
-            # 父目录的父目录就是 agentscope 仓库根目录
-            package_path = Path(agentscope.__file__).parent  # .../src/agentscope
+            # _ones.__file__ 指向 ones/__init__.py
+            # 父目录的父目录的父目录就是仓库根目录
+            package_path = Path(_ones.__file__).parent.parent  # .../src/agentscope
             repo_path = package_path.parent.parent  # .../agentscope
 
             AgentSelectionAdapter._agentscope_base_path = str(repo_path)

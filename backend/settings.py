@@ -121,6 +121,7 @@ INSTALLED_APPS = [
     'execution',
     'authentication',
     'admin_api',
+    'orchestration',
 ]
 
 MIDDLEWARE = [
@@ -364,7 +365,13 @@ CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_TASK_TRACK_STARTED = True
 CELERY_TASK_TIME_LIMIT = 3600  # 1 hour max per task
-CELERY_TASK_DEFAULT_QUEUE = 'default'  # Use 'default' instead of 'celery'
+
+# Queue isolation: staging/prod share the same Redis, so prefix queues by env
+# Set HIVECORE_ENV=staging on test server, production defaults to no prefix
+_HIVECORE_ENV = os.environ.get('HIVECORE_ENV', 'production')
+_QUEUE_PREFIX = f'{_HIVECORE_ENV}-' if _HIVECORE_ENV != 'production' else ''
+
+CELERY_TASK_DEFAULT_QUEUE = f'{_QUEUE_PREFIX}default'
 # Worker-level memory protection (matches deploy/Dockerfile.worker)
 # --max-memory-per-child: graceful recycle when a worker process exceeds 500MB
 # --max-tasks-per-child: recycle after 10 tasks to prevent memory leak buildup
@@ -377,7 +384,7 @@ CELERY_WORKER_CONCURRENCY = 2
 
 # Route file processing tasks to a dedicated queue
 CELERY_TASK_ROUTES = {
-    'api.tasks.file_processing.*': {'queue': 'file_processing'},
+    'api.tasks.file_processing.*': {'queue': f'{_QUEUE_PREFIX}file_processing'},
 }
 
 # Centrifugo real-time messaging

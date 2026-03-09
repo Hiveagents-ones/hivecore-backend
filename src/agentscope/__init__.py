@@ -1,33 +1,42 @@
 # -*- coding: utf-8 -*-
-"""The agentscope serialization module"""
+"""The agentscope serialization module — lazy-loading edition.
+
+Submodules are loaded on first access to avoid pulling in heavy
+dependencies (agent, model, pipeline, tool, …) when only lightweight
+modules like ``aa`` or ``ones`` are needed.
+"""
+import importlib
 import os
 
 import requests
-
-from . import exception
-from . import module
-from . import message
-from . import model
-from . import tool
-from . import formatter
-from . import memory
-from . import agent
-from . import session
-from . import embedding
-from . import token
-from . import evaluate
-from . import pipeline
-from . import tracing
-from . import rag
-from . import aa
-from . import ones
 
 from ._logging import (
     logger,
     setup_logger,
 )
-from .hooks import _equip_as_studio_hooks
 from ._version import __version__
+
+# Modules that are always loaded eagerly (lightweight, no heavy deps)
+from . import exception
+from . import module
+from . import message
+from . import aa
+from . import ones
+
+# All other modules are loaded lazily via __getattr__
+# agent, pipeline, tool — deleted in A2A migration
+_LAZY_MODULES = {
+    "model", "formatter", "memory", "session",
+    "embedding", "token", "evaluate", "tracing", "rag",
+}
+
+
+def __getattr__(name: str):
+    if name in _LAZY_MODULES:
+        mod = importlib.import_module(f".{name}", __name__)
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def init(
@@ -97,7 +106,8 @@ def init(
             ),
         )
 
-        _equip_as_studio_hooks(studio_url)
+        from .hooks import _equip_as_studio_hooks
+        _equip_as_studio_hooks(studio_url)  # noqa: F811
 
     if tracing_url:
         endpoint = tracing_url
@@ -111,26 +121,24 @@ def init(
 
 
 __all__ = [
-    # modules
+    # modules (eager)
     "exception",
     "module",
     "message",
+    "aa",
+    "ones",
+    # modules (lazy)
     "model",
-    "tool",
     "formatter",
     "memory",
-    "agent",
     "session",
-    "logger",
     "embedding",
     "token",
     "evaluate",
-    "pipeline",
     "tracing",
     "rag",
-    "aa",
-    "ones",
     # functions
+    "logger",
     "init",
     "setup_logger",
     "__version__",

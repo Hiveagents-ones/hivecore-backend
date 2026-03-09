@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """The tracing decorators for agent, formatter, toolkit, chat and embedding
 models."""
+from __future__ import annotations
+
 import inspect
 from functools import wraps
 from typing import (
@@ -17,12 +19,12 @@ import aioitertools
 
 from ._attributes import _serialize_to_str
 from .. import _config
-from ..embedding._embedding_base import EmbeddingModelBase
-from ..model._model_base import ChatModelBase
 from .._logging import logger
 from ._types import SpanKind, SpanAttributes
 
 if TYPE_CHECKING:
+    from ..embedding._embedding_base import EmbeddingModelBase
+    from ..model._model_base import ChatModelBase
     from ..agent import AgentBase
     from ..formatter import FormatterBase
     from ..tool import (
@@ -530,7 +532,8 @@ def trace_embedding(
         if not _check_tracing_enabled():
             return await func(self, *args, **kwargs)
 
-        if not isinstance(self, EmbeddingModelBase):
+        from ..embedding._embedding_base import EmbeddingModelBase as _EMB
+        if not isinstance(self, _EMB):
             logger.warning(
                 "Skipping tracing for %s as the first argument"
                 "is not an instance of EmbeddingModelBase, but %s",
@@ -708,7 +711,8 @@ def trace_llm(
         if not _check_tracing_enabled():
             return await func(self, *args, **kwargs)
 
-        if not isinstance(self, ChatModelBase):
+        from ..model._model_base import ChatModelBase as _CMB
+        if not isinstance(self, _CMB):
             logger.warning(
                 "Skipping tracing for %s as the first argument"
                 "is not an instance of ChatModelBase, but %s",

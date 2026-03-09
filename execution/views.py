@@ -541,9 +541,9 @@ class ProjectExecuteView(APIView):
             r = redis_lib.from_url(redis_url, socket_connect_timeout=2)
             r.ping()  # Test connection
 
-            # Redis is available, use Celery (v2 架构: Per-Tool-Call)
-            from .tasks import execute_project_task_v2
-            task = execute_project_task_v2.delay(
+            # Redis is available, use Celery (A2A 架构)
+            from orchestration.tasks import execute_project_a2a
+            task = execute_project_a2a.delay(
                 execution_round_id=str(execution_round.id),
             )
             task_id = task.id
@@ -556,57 +556,36 @@ class ProjectExecuteView(APIView):
             use_thread = True
 
             def run_in_thread():
-                """Run execution task in a background thread."""
+                """Run A2A execution in a background thread (no Celery)."""
+                import asyncio
                 try:
-                    # Import runner directly to avoid Celery self parameter issue
-                    from execution.runner import run_execution_for_api
-                    from execution.models import ExecutionRound, ExecutionProgress
+                    from orchestration.tasks import _execute_project_a2a_async
 
-                    exec_round = ExecutionRound.objects.select_related(
-                        'project', 'tenant'
-                    ).get(id=execution_round.id)
+                    class _FakeCeleryTask:
+                        class request:
+                            id = f'thread-{execution_round.id}'
 
-                    exec_round.start()
-
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
                     try:
-                        progress = exec_round.progress
-                    except ExecutionProgress.DoesNotExist:
-                        progress = ExecutionProgress.objects.create(
-                            execution_round=exec_round
+                        loop.run_until_complete(
+                            _execute_project_a2a_async(
+                                str(execution_round.id), _FakeCeleryTask()
+                            )
                         )
+                    finally:
+                        loop.close()
 
-                    progress.update_phase('executing', '', 'Starting execution')
-
-                    api_key = exec_round.tenant.api_key if exec_round.tenant else None
-                    options = exec_round.options or {}
-
-                    result = run_execution_for_api(
-                        execution_round_id=str(exec_round.id),
-                        project_id=str(exec_round.project.id),
-                        requirement=exec_round.requirement_text,
-                        api_key=api_key,
-                        backend_url='http://localhost:8000',
-                        max_rounds=options.get('max_rounds', 3),
-                        use_parallel=options.get('parallel', True),
-                        use_pr_mode=options.get('pr_mode', True),
-                        skip_validation=options.get('skip_validation', False),
-                        use_edit_mode=options.get('edit_mode', False),
-                    )
-
-                    exec_round.total_tokens = result.get('total_tokens', 0)
-                    exec_round.total_cost_usd = result.get('total_cost', 0)
-                    exec_round.total_llm_calls = result.get('total_llm_calls', 0)
-                    exec_round.complete(summary=result.get('summary', ''))
-                    progress.update_phase('completed', '', '')
-                    progress.update_progress(100)
-                    logger.info(f'Thread execution completed: {exec_round.id}')
+                    logger.info(f'Thread A2A execution completed: {execution_round.id}')
                 except Exception as ex:
                     import traceback
                     error_msg = f'{type(ex).__name__}: {str(ex)}'
-                    logger.error(f'Thread execution failed: {error_msg}')
+                    logger.error(f'Thread A2A execution failed: {error_msg}')
                     logger.error(traceback.format_exc())
                     try:
-                        exec_round.fail(error_msg)
+                        from execution.models import ExecutionRound as ER
+                        er = ER.objects.get(id=execution_round.id)
+                        er.fail(error_msg)
                     except Exception:
                         pass
 

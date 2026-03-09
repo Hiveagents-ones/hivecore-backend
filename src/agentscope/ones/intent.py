@@ -18,7 +18,10 @@ from ..aa import (
     TeamSelection,
     CollaborationMode,
 )
-from ..agent import spawn_metaso_agent
+def _lazy_spawn_metaso_agent(requirement, utterance):
+    """Lazy wrapper to avoid importing agent/ at module load time."""
+    from ..agent import spawn_metaso_agent
+    return spawn_metaso_agent(requirement, utterance)
 from ._system import SystemRegistry, UserProfile
 from .._logging import logger
 
@@ -120,7 +123,7 @@ class AssistantOrchestrator:
         self._candidates: list[AgentProfile] = []
         self._runtime_agents: dict[str, object] = {}
         self.spawn_factory = spawn_factory or (
-            lambda requirement, utterance: spawn_metaso_agent(requirement, utterance)
+            lambda requirement, utterance: _lazy_spawn_metaso_agent(requirement, utterance)
         )
         self.workspace_dir: str | None = None  # 工作目录，用于动态生成的 agent
 

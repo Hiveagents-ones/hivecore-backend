@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from typing import Callable, Sequence, TYPE_CHECKING
 
-from ..agent import AgentBase
+from ._agent_base import OnesAgentBase
 from ..message import Msg, TextBlock
 from ..aa import Requirement
-from .execution import ExecutionLoop
 from .intent import AcceptanceCriteria, AssistantOrchestrator, IntentRequest
 from ._system import UserProfile
 from .storage import AAMemoryStoreProtocol
@@ -26,7 +25,7 @@ def _default_metrics(_: str) -> tuple[float, float, float, float]:
     return (100.0, 30.0, 100.0, 30.0)
 
 
-class AASystemAgent(AgentBase):
+class AASystemAgent(OnesAgentBase):
     """Top-level AA agent that owns requirement routing and acceptance."""
 
     def __init__(

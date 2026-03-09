@@ -486,23 +486,5 @@ class TestDeliverableAssessment:
         assert "criterion" in RESULT_ANALYSIS_PROMPT.lower() or "标准" in RESULT_ANALYSIS_PROMPT
 
 
-class TestIntegrationWithExecutionLoop:
-    """Tests for integration with ExecutionLoop."""
 
-    def test_execution_report_has_acceptance_result(self):
-        """Test that ExecutionReport includes acceptance_result field."""
-        from agentscope.ones.execution import ExecutionReport
-        import dataclasses
-
-        fields = {f.name for f in dataclasses.fields(ExecutionReport)}
-        assert "acceptance_result" in fields
-
-    def test_execution_loop_accepts_acceptance_agent(self):
-        """Test that ExecutionLoop constructor accepts acceptance_agent."""
-        from agentscope.ones.execution import ExecutionLoop
-        import inspect
-
-        sig = inspect.signature(ExecutionLoop.__init__)
-        params = sig.parameters
-        assert "acceptance_agent" in params
-        assert "workspace_dir" in params
+# TestIntegrationWithExecutionLoop — removed in A2A migration (execution.py deleted)
