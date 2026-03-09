@@ -378,20 +378,24 @@ async def _build_graph_and_configs(
     # Extract unique agent roles from task graph nodes
     seen_roles: dict[str, dict] = {}
     for node in graph_data.get("nodes", []):
-        # Skip scaffold nodes — not executed by A2A agents
         meta = node.get("metadata", {}) or {}
-        if meta.get("is_scaffold"):
-            continue
         agent_ids = node.get("assigned_agent_ids") or node.get("agent_ids") or []
         for aid in agent_ids:
             if aid not in seen_roles:
-                # Derive role and prompt from agent config
-                role = _agent_id_to_role(aid)
-                seen_roles[aid] = {
-                    "agent_id": aid,
-                    "role": role,
-                    "system_prompt": _get_agent_prompt(role, requirement),
-                }
+                if meta.get("is_scaffold"):
+                    # Scaffold node gets a dedicated agent for project skeleton
+                    seen_roles[aid] = {
+                        "agent_id": aid,
+                        "role": "scaffold",
+                        "system_prompt": _get_scaffold_prompt(requirement),
+                    }
+                else:
+                    role = _agent_id_to_role(aid)
+                    seen_roles[aid] = {
+                        "agent_id": aid,
+                        "role": role,
+                        "system_prompt": _get_agent_prompt(role, requirement),
+                    }
 
     agent_configs = list(seen_roles.values())
 
@@ -422,6 +426,31 @@ def _agent_id_to_role(agent_id: str) -> str:
     # Remove trailing numbers
     role = role.rstrip("_-0123456789")
     return role or "developer"
+
+
+def _get_scaffold_prompt(requirement: str) -> str:
+    """Generate a system prompt for the scaffold agent.
+
+    The scaffold agent creates the project skeleton that other agents
+    build upon. It must produce a pluggable structure with clear
+    extension points.
+    """
+    return (
+        "You are a project architect. Your job is to create the initial "
+        "project skeleton (directory structure, entry files, config files) "
+        "that other agents will build upon.\n\n"
+        "Key requirements:\n"
+        "- Create a pluggable architecture: routes/navigation should use "
+        "dynamic loading so other agents only need to add files in "
+        "conventional directories.\n"
+        "- Entry files should have clear mount points / component slots.\n"
+        "- Config files (package.json, requirements.txt, etc.) should be "
+        "set up once; other agents should not need to modify them.\n"
+        "- If full pluggability is not possible, mark extension points "
+        "with comments.\n\n"
+        "Other agents will work in parallel on top of your skeleton. "
+        "Design for minimal merge conflicts."
+    )
 
 
 def _get_agent_prompt(role: str, requirement: str) -> str:

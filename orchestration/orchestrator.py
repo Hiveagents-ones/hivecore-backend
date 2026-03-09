@@ -227,36 +227,17 @@ class A2AOrchestrator:
         from datetime import datetime, timezone as tz
 
         nodes = graph_data.get("nodes", [])
-
-        # Auto-complete scaffold nodes: they are a legacy concept from the
-        # old ExecutionLoop. The A2A Orchestrator doesn't need them — each
-        # agent sets up its own project structure.
-        scaffold_ids: set[str] = set()
-        executable_nodes: list[dict[str, Any]] = []
-        for node in nodes:
-            meta = node.get("metadata", {}) or {}
-            if meta.get("is_scaffold"):
-                scaffold_ids.add(node.get("node_id", ""))
-            else:
-                executable_nodes.append(node)
-
-        node_ids = {n.get("node_id", "") for n in executable_nodes}
+        node_ids = {n.get("node_id", "") for n in nodes}
         dep_map: dict[str, set[str]] = {}
-        for node in executable_nodes:
+        for node in nodes:
             nid = node.get("node_id", "")
             raw_deps = set(graph_data.get("node_dependencies", {}).get(nid, []))
-            # Drop deps on scaffold or non-existent nodes
+            # Drop deps pointing to non-existent nodes
             dep_map[nid] = raw_deps & node_ids
 
         all_outputs: list[AgentOutput] = []
         completed: set[str] = set()
-        total = len(executable_nodes)
-
-        if scaffold_ids:
-            logger.info(
-                "Skipping scaffold nodes (auto-completed): %s",
-                scaffold_ids,
-            )
+        total = len(nodes)
 
         self.sse_bridge.on_progress(
             phase="executing",
@@ -271,7 +252,7 @@ class A2AOrchestrator:
         self.sse_bridge.on_topology_init(graph_data, agent_map)
 
         # Process levels until all nodes are done
-        remaining = {n["node_id"]: n for n in executable_nodes}
+        remaining = {n["node_id"]: n for n in nodes}
 
         while remaining:
             # Find ready nodes (all deps completed)
