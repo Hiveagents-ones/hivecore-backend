@@ -227,11 +227,13 @@ class A2AOrchestrator:
         from datetime import datetime, timezone as tz
 
         nodes = graph_data.get("nodes", [])
+        node_ids = {n.get("node_id", "") for n in nodes}
         dep_map: dict[str, set[str]] = {}
         for node in nodes:
             nid = node.get("node_id", "")
-            deps = set(graph_data.get("node_dependencies", {}).get(nid, []))
-            dep_map[nid] = deps
+            raw_deps = set(graph_data.get("node_dependencies", {}).get(nid, []))
+            # Drop deps pointing to non-existent nodes (e.g. scaffold)
+            dep_map[nid] = raw_deps & node_ids
 
         all_outputs: list[AgentOutput] = []
         completed: set[str] = set()
