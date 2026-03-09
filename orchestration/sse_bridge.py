@@ -35,6 +35,21 @@ class SSEBridge:
         self.project_id = project_id
         self._started_agents: set[str] = set()
 
+    def on_execution_started(self) -> None:
+        """Emit execution_started event at the beginning of orchestration."""
+        from observability.pubsub import publish_event
+
+        publish_event(
+            tenant_id=self.tenant_id,
+            event_type="execution_started",
+            data={
+                "execution_round_id": self.execution_round_id,
+                "status": "running",
+            },
+            execution_round_id=self.execution_round_id,
+            project_id=self.project_id,
+        )
+
     def on_agent_status(
         self,
         node_id: str,

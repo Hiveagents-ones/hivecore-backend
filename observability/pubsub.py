@@ -48,6 +48,7 @@ ExecutionEventType = Literal[
     'filetree_updated',  # Per-Tool-Call architecture: incremental filetree sync
     'topology_init',     # Full topology snapshot on SSE connect
     'topology_update',   # Incremental topology node status change
+    'requirement_changed',  # Requirement CRUD during execution
 ]
 
 

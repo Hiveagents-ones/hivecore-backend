@@ -19,6 +19,7 @@ class TaskItemStatus(Enum):
     BLOCKED = "blocked"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 @dataclass
@@ -57,6 +58,11 @@ class TaskItem:
         """Mark task as blocked."""
         self.status = TaskItemStatus.BLOCKED
         self.error = reason
+        self.updated_at = datetime.now(timezone.utc)
+
+    def cancel(self) -> None:
+        """Mark task as cancelled (skipped by agent, not deleted)."""
+        self.status = TaskItemStatus.CANCELLED
         self.updated_at = datetime.now(timezone.utc)
 
 
@@ -122,11 +128,17 @@ class AgentTaskBoard:
         ]
 
     def completion_rate(self) -> float:
-        """Calculate task completion rate."""
-        if not self.tasks:
+        """Calculate task completion rate (excludes cancelled tasks)."""
+        active = [
+            t for t in self.tasks.values()
+            if t.status != TaskItemStatus.CANCELLED
+        ]
+        if not active:
             return 0.0
-        completed = len(self.get_completed_tasks())
-        return completed / len(self.tasks)
+        completed = sum(
+            1 for t in active if t.status == TaskItemStatus.COMPLETED
+        )
+        return completed / len(active)
 
     def to_summary(self) -> str:
         """Generate a summary of this agent's task board."""
@@ -224,6 +236,7 @@ class ProjectTaskBoard:
             "completed": TaskItemStatus.COMPLETED,
             "failed": TaskItemStatus.FAILED,
             "blocked": TaskItemStatus.BLOCKED,
+            "cancelled": TaskItemStatus.CANCELLED,
         }
 
         for task_id, status_str in task_status.items():

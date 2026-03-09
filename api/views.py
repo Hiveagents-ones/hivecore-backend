@@ -1438,6 +1438,77 @@ class RequirementViewSet(viewsets.ModelViewSet):
             return RequirementCreateSerializer
         return RequirementSerializer
 
+    # ------------------------------------------------------------------
+    # Publish requirement_changed events during active execution
+    # ------------------------------------------------------------------
+
+    def _publish_requirement_event(
+        self, requirement: Requirement, change_type: str,
+    ) -> None:
+        """Publish requirement_changed event if an execution is running.
+
+        Traces: Requirement → Conversation → Project → ExecutionRound(running).
+        """
+        conversation = requirement.conversation
+        if not conversation:
+            return
+
+        try:
+            project = Project.objects.get(main_conversation=conversation)
+        except Project.DoesNotExist:
+            return
+
+        from execution.models import ExecutionRound
+
+        active_round = (
+            ExecutionRound.objects
+            .filter(project=project, status="running")
+            .order_by("-started_at")
+            .first()
+        )
+        if not active_round:
+            return
+
+        tenant = getattr(self.request, "tenant", None)
+        if not tenant:
+            return
+
+        from observability.pubsub import publish_event
+
+        data = {
+            "change_type": change_type,
+            "requirement_id": requirement.id,
+            "content": requirement.content if change_type != "deleted" else None,
+            "type": requirement.type,
+            "delivery_standards": list(
+                requirement.delivery_standards.values_list("content", flat=True)
+            ) if change_type != "deleted" else None,
+            "project_id": str(project.id),
+            "conversation_id": str(conversation.id),
+        }
+        publish_event(
+            tenant_id=str(tenant.id),
+            event_type="requirement_changed",
+            data=data,
+            project_id=str(project.id),
+            execution_round_id=str(active_round.id),
+        )
+
+    def perform_create(self, serializer):
+        """Publish requirement_changed on create."""
+        instance = serializer.save()
+        self._publish_requirement_event(instance, "created")
+
+    def perform_update(self, serializer):
+        """Publish requirement_changed on update."""
+        instance = serializer.save()
+        self._publish_requirement_event(instance, "updated")
+
+    def perform_destroy(self, instance):
+        """Publish requirement_changed on delete."""
+        self._publish_requirement_event(instance, "deleted")
+        instance.delete()
+
 
 @extend_schema_view(
     list=extend_schema(

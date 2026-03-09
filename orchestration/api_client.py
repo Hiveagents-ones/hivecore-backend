@@ -1,0 +1,365 @@
+# -*- coding: utf-8 -*-
+"""HiveCore Backend API Client — HTTP client for container→Django communication.
+
+Used by ContainerOrchestrator (running inside ECS) to fetch project data
+from the Django backend via REST API, instead of connecting to the DB directly.
+
+This keeps the database behind Django's auth/connection-pool layer and
+allows the container to remain a lightweight execution environment.
+
+Usage::
+
+    client = HiveCoreAPIClient(
+        base_url="https://mainapi.yisuitec.com",
+        auth_token="internal-service-token",
+    )
+    project = await client.get_project(project_id)
+    requirements = await client.get_requirements(conversation_id)
+    team_members = await client.get_team_members(project_id)
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+class HiveCoreAPIClient:
+    """Async HTTP client for the Django backend API.
+
+    All methods return parsed JSON dicts/lists. Raises on HTTP errors.
+
+    Args:
+        base_url: Django backend root URL (e.g. ``https://mainapi.yisuitec.com``).
+        auth_token: Internal service token for ``Authorization`` header.
+        timeout: HTTP request timeout in seconds.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        auth_token: str,
+        timeout: int = 30,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.auth_token = auth_token
+        self.timeout = timeout
+        self._client: Any = None  # lazy httpx.AsyncClient
+
+    async def _get_client(self) -> Any:
+        """Get or create the httpx async client."""
+        if self._client is None:
+            import httpx
+
+            self._client = httpx.AsyncClient(
+                base_url=self.base_url,
+                timeout=self.timeout,
+                headers={
+                    "Authorization": f"Bearer {self.auth_token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+            )
+        return self._client
+
+    async def close(self) -> None:
+        """Close the underlying HTTP client."""
+        if self._client:
+            await self._client.aclose()
+            self._client = None
+
+    # ------------------------------------------------------------------
+    # Generic helpers
+    # ------------------------------------------------------------------
+
+    async def _get(self, path: str, params: dict | None = None) -> Any:
+        """Send GET request and return parsed JSON."""
+        client = await self._get_client()
+        resp = await client.get(path, params=params)
+        resp.raise_for_status()
+        return resp.json()
+
+    async def _get_paginated(
+        self,
+        path: str,
+        params: dict | None = None,
+        max_items: int = 200,
+    ) -> list[dict]:
+        """Fetch all pages from a DRF paginated endpoint.
+
+        Handles both paginated (``results`` key) and non-paginated responses.
+
+        Args:
+            path: API path.
+            params: Query parameters.
+            max_items: Safety cap on total items fetched.
+
+        Returns:
+            List of result dicts.
+        """
+        params = dict(params or {})
+        all_items: list[dict] = []
+
+        while True:
+            data = await self._get(path, params)
+
+            # DRF pagination: {"count": N, "next": url, "results": [...]}
+            if isinstance(data, dict) and "results" in data:
+                all_items.extend(data["results"])
+                next_url = data.get("next")
+                if not next_url or len(all_items) >= max_items:
+                    break
+                # Extract query params from next URL for next request
+                from urllib.parse import urlparse, parse_qs
+
+                parsed = urlparse(next_url)
+                params.update(
+                    {k: v[0] for k, v in parse_qs(parsed.query).items()}
+                )
+            elif isinstance(data, list):
+                # Non-paginated response
+                all_items.extend(data)
+                break
+            else:
+                break
+
+        return all_items[:max_items]
+
+    async def _post(self, path: str, json_data: dict | None = None) -> Any:
+        """Send POST request and return parsed JSON."""
+        client = await self._get_client()
+        resp = await client.post(path, json=json_data)
+        resp.raise_for_status()
+        return resp.json()
+
+    async def _patch(self, path: str, json_data: dict) -> Any:
+        """Send PATCH request and return parsed JSON."""
+        client = await self._get_client()
+        resp = await client.patch(path, json=json_data)
+        resp.raise_for_status()
+        return resp.json()
+
+    # ------------------------------------------------------------------
+    # Execution Round
+    # ------------------------------------------------------------------
+
+    async def get_execution_round(self, round_id: str) -> dict:
+        """Fetch execution round details.
+
+        Returns:
+            Dict with keys: id, project, project_name, requirement_text,
+            options, status, parsed_spec, etc.
+        """
+        return await self._get(f"/api/v1/execution/rounds/{round_id}/")
+
+    async def update_execution_phase(
+        self,
+        round_id: str,
+        phase: str,
+        **extra: Any,
+    ) -> None:
+        """Update execution round phase via callback.
+
+        Uses the init-callback endpoint to update phase and optional fields.
+
+        Args:
+            round_id: Execution round UUID.
+            phase: New execution_phase value.
+            **extra: Additional fields to update.
+        """
+        try:
+            await self._post(
+                "/api/v1/execution/init-callback/",
+                {
+                    "execution_round_id": round_id,
+                    "phase": phase,
+                    **extra,
+                },
+            )
+        except Exception:
+            logger.warning(
+                "Failed to update execution phase to %s", phase,
+                exc_info=True,
+            )
+
+    # ------------------------------------------------------------------
+    # Project
+    # ------------------------------------------------------------------
+
+    async def get_project(self, project_id: str | int) -> dict:
+        """Fetch project details.
+
+        Returns:
+            Dict with keys: id, name, description, status, phase,
+            main_conversation, team_members, etc.
+        """
+        return await self._get(f"/api/v1/projects/{project_id}/")
+
+    async def get_project_context(self, project_id: str | int) -> dict:
+        """Fetch project context (used for agent prompts).
+
+        Returns:
+            Dict with project context data.
+        """
+        return await self._get(f"/api/v1/projects/{project_id}/context/")
+
+    # ------------------------------------------------------------------
+    # Requirements
+    # ------------------------------------------------------------------
+
+    async def get_requirements(self, conversation_id: str | int) -> list[dict]:
+        """Fetch all requirements for a conversation.
+
+        Each requirement dict contains:
+            id, content, type, delivery_standards, created_at
+
+        Args:
+            conversation_id: Conversation ID (from project.main_conversation).
+
+        Returns:
+            List of requirement dicts.
+        """
+        return await self._get_paginated(
+            "/api/v1/requirements/",
+            params={"conversation": str(conversation_id)},
+            max_items=100,
+        )
+
+    # ------------------------------------------------------------------
+    # Team Members
+    # ------------------------------------------------------------------
+
+    async def get_team_members(self, project_id: str | int) -> list[dict]:
+        """Fetch all team members for a project.
+
+        Each member dict contains:
+            id, agent (nested: id, name, agent_no, duty, avatar),
+            role, status, joined_at
+
+        Args:
+            project_id: Project ID.
+
+        Returns:
+            List of team member dicts.
+        """
+        return await self._get_paginated(
+            "/api/v1/team-members/",
+            params={"project": str(project_id)},
+            max_items=50,
+        )
+
+    # ------------------------------------------------------------------
+    # Files
+    # ------------------------------------------------------------------
+
+    async def get_project_files(self, project_id: str | int) -> list[dict]:
+        """Fetch all uploaded files for a project.
+
+        Each file dict contains:
+            id, name, file_type, size, url, content_status, etc.
+
+        Args:
+            project_id: Project ID.
+
+        Returns:
+            List of file dicts.
+        """
+        return await self._get_paginated(
+            "/api/v1/files/",
+            params={"project": str(project_id)},
+            max_items=50,
+        )
+
+    # ------------------------------------------------------------------
+    # Design Sessions
+    # ------------------------------------------------------------------
+
+    async def get_design_sessions(
+        self, project_id: str | int
+    ) -> list[dict]:
+        """Fetch design sessions for a project.
+
+        Each session dict contains:
+            id, status, epgz_s3_key, state_summary, etc.
+
+        Args:
+            project_id: Project ID.
+
+        Returns:
+            List of design session dicts.
+        """
+        return await self._get_paginated(
+            "/api/v1/design/sessions/",
+            params={
+                "project": str(project_id),
+                "status": "active",
+            },
+            max_items=10,
+        )
+
+    # ------------------------------------------------------------------
+    # Requirement change detection
+    # ------------------------------------------------------------------
+
+    async def check_requirement_changes(
+        self,
+        conversation_id: str | int,
+        known_requirement_ids: set[str | int],
+    ) -> dict[str, list[dict]]:
+        """Detect requirement changes by comparing with known state.
+
+        Fetches current requirements from DB and compares with the set
+        of IDs the orchestrator already knows about.
+
+        Args:
+            conversation_id: Conversation ID.
+            known_requirement_ids: Set of requirement IDs from initial fetch.
+
+        Returns:
+            Dict with keys:
+                added: List of new requirement dicts.
+                removed: List of IDs no longer present.
+                current: Full current requirement list.
+        """
+        current = await self.get_requirements(conversation_id)
+        current_ids = {str(r["id"]) for r in current}
+        known_ids = {str(rid) for rid in known_requirement_ids}
+
+        added = [r for r in current if str(r["id"]) not in known_ids]
+        removed = [rid for rid in known_ids if rid not in current_ids]
+
+        return {
+            "added": added,
+            "removed": removed,
+            "current": current,
+        }
+
+    # ------------------------------------------------------------------
+    # Finalize callback
+    # ------------------------------------------------------------------
+
+    async def finalize_execution(
+        self,
+        round_id: str,
+        result: dict,
+    ) -> None:
+        """Report execution completion to Django backend.
+
+        Args:
+            round_id: Execution round UUID.
+            result: Execution result dict (success, outputs, etc.).
+        """
+        try:
+            await self._post(
+                "/api/v1/execution/finalize-callback/",
+                {
+                    "execution_round_id": round_id,
+                    "result": result,
+                },
+            )
+        except Exception:
+            logger.warning(
+                "Failed to send finalize callback",
+                exc_info=True,
+            )

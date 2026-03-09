@@ -1,21 +1,25 @@
 # -*- coding: utf-8 -*-
-"""A2A Celery Tasks — replace 30+ Per-Tool-Call tasks with 3 clean tasks.
+"""A2A Celery Tasks — pure lifecycle management.
 
-Architecture comparison:
-    Before (Per-Tool-Call):
-        30+ Celery tasks in chain, each suspending/resuming workers.
-        10,021 lines in execution/tasks.py.
+Celery is responsible ONLY for:
+    1. Load ExecutionRound from DB
+    2. Build TaskGraph + agent configs (requires Django models)
+    3. Launch 1 ECS orchestrator container
+    4. Poll container status until completion
+    5. Read result from container
+    6. Update ExecutionRound in DB
 
-    After (A2A):
-        3 tasks. Each agent runs independently in ECS.
-        Orchestrator only does DAG scheduling + A2A client calls.
+ALL execution logic (DAG execution, acceptance, multi-round retry)
+lives inside the container (container_orchestrator.py).
 """
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
+import os
 import traceback
-from datetime import datetime
 
 from celery import shared_task
 
@@ -25,17 +29,7 @@ logger = logging.getLogger(__name__)
 @shared_task(bind=True, max_retries=0, time_limit=1800, soft_time_limit=1740,
              acks_late=True, reject_on_worker_lost=True)
 def execute_project_a2a(self, execution_round_id: str) -> dict:
-    """Main A2A execution task — replaces the entire Per-Tool-Call chain.
-
-    Flow:
-        1. Load ExecutionRound and Project from DB
-        2. Build TaskGraph (reuse existing planning)
-        3. Launch N ECS Agent containers (A2A Servers)
-        4. Execute TaskGraph via A2A Orchestrator
-        5. Collect artifacts
-        6. Run acceptance (optional)
-        7. Clean up ECS tasks
-        8. Update ExecutionRound status
+    """Main A2A execution task — lifecycle management only.
 
     Args:
         execution_round_id: UUID of the ExecutionRound to execute.
@@ -47,25 +41,23 @@ def execute_project_a2a(self, execution_round_id: str) -> dict:
     asyncio.set_event_loop(loop)
     try:
         return loop.run_until_complete(
-            _execute_project_a2a_async(execution_round_id, self)
+            _execute_a2a_async(execution_round_id, self)
         )
     finally:
         loop.close()
 
 
-async def _execute_project_a2a_async(
+async def _execute_a2a_async(
     execution_round_id: str, celery_task
 ) -> dict:
-    """Async implementation of the A2A execution flow."""
+    """Async implementation: plan → launch → wait → update."""
     from django.utils import timezone
 
     from execution.models import ExecutionRound
 
-    from .ecs_launcher import ECSAgentLauncher
-    from .orchestrator import A2AOrchestrator
     from .sse_bridge import SSEBridge
 
-    # ── 1. Load execution context ──────────────────────────────
+    # ── 1. Load ────────────────────────────────────────────
     try:
         execution_round = ExecutionRound.objects.select_related(
             "project"
@@ -76,6 +68,7 @@ async def _execute_project_a2a_async(
 
     project = execution_round.project
     tenant_id = str(execution_round.tenant_id)
+    project_id = str(project.id)
 
     execution_round.status = "running"
     execution_round.started_at = timezone.now()
@@ -90,128 +83,137 @@ async def _execute_project_a2a_async(
     sse = SSEBridge(
         execution_round_id=execution_round_id,
         tenant_id=tenant_id,
-        project_id=str(project.id),
+        project_id=project_id,
     )
 
-    launcher = ECSAgentLauncher()
-    orchestrator = A2AOrchestrator(launcher=launcher, sse_bridge=sse)
-
     try:
-        # ── 2. Build TaskGraph ─────────────────────────────────
-        sse.on_progress(phase="planning", message="Building task graph...")
-
-        graph_data, agent_configs = await _build_graph_and_configs(
-            project, execution_round
+        # ── 2. Build container config ────────────────────
+        options = execution_round.options or {}
+        use_in_container_planning = options.get(
+            "in_container_planning", False
         )
 
-        total_nodes = len(graph_data.get("nodes", []))
-        sse.on_progress(
-            phase="planning",
-            message=f"Task graph built: {total_nodes} task(s), "
-            f"{len(agent_configs)} agent(s)",
-            total_tasks=total_nodes,
-        )
+        if use_in_container_planning:
+            # New mode: container does its own AA analysis via API
+            sse.on_progress(
+                phase="planning",
+                message="Preparing container (in-container planning)...",
+            )
+
+            backend_api_url = os.environ.get(
+                "BACKEND_API_URL",
+                "https://mainapi.yisuitec.com",
+            )
+            backend_auth_token = _generate_internal_token(
+                execution_round_id, tenant_id
+            )
+
+            conversation_id = (
+                str(project.main_conversation_id)
+                if project.main_conversation_id else ""
+            )
+
+            container_config = {
+                "execution_round_id": execution_round_id,
+                "tenant_id": tenant_id,
+                "project_id": project_id,
+                "conversation_id": conversation_id,
+                "backend_api_url": backend_api_url,
+                "backend_auth_token": backend_auth_token,
+                "llm_config": _get_llm_config(project),
+            }
+        else:
+            # Legacy mode: Celery builds the graph
+            sse.on_progress(
+                phase="planning", message="Building task graph...",
+            )
+
+            graph_data, agent_configs = await _build_graph_and_configs(
+                project, execution_round
+            )
+
+            total_nodes = len(graph_data.get("nodes", []))
+            sse.on_progress(
+                phase="planning",
+                message=(
+                    f"Task graph built: {total_nodes} task(s), "
+                    f"{len(agent_configs)} agent(s)"
+                ),
+                total_tasks=total_nodes,
+            )
+
+            llm_config = _get_llm_config(project)
+
+            conversation_id = (
+                str(project.main_conversation_id)
+                if project.main_conversation_id else ""
+            )
+
+            container_config = {
+                "graph_data": graph_data,
+                "agent_configs": agent_configs,
+                "llm_config": llm_config,
+                "execution_round_id": execution_round_id,
+                "tenant_id": tenant_id,
+                "project_id": project_id,
+                "conversation_id": conversation_id,
+                "requirement": execution_round.requirement_text or "",
+                "max_rounds": options.get("max_rounds", 3),
+                "skip_acceptance": options.get("skip_validation", False),
+                "project_files": _collect_project_files(project),
+                "design_sessions": _collect_design_sessions(project),
+                "artifact_type": (
+                    getattr(project, "artifact_type", "") or ""
+                ),
+                "deliverables": (
+                    getattr(project, "deliverables", []) or []
+                ),
+            }
+
+            execution_round.task_graph_state = graph_data
 
         execution_round.execution_phase = "launching"
-        execution_round.save(update_fields=["execution_phase"])
-
-        # ── 3. Launch agents ───────────────────────────────────
-        # Get LLM config from project or environment
-        llm_config = _get_llm_config(project)
-
-        ready_agents = await orchestrator.setup_agents(
-            agent_configs,
-            common_kwargs={
-                "execution_id": execution_round_id,
-                "tenant_id": tenant_id,
-                **llm_config,
-            },
+        execution_round.save(
+            update_fields=["execution_phase"]
+            + (["task_graph_state"] if not use_in_container_planning else [])
         )
 
-        # Store ECS context for tracking
+        # ── 4. Launch container ────────────────────────────
+        sse.on_progress(
+            phase="launching",
+            message="Starting orchestrator container...",
+        )
+
+        from .ecs_launcher import ECSAgentLauncher
+
+        launcher = ECSAgentLauncher()
+        container = await _launch_orchestrator_container(
+            launcher, container_config, execution_round_id, tenant_id
+        )
+
+        if not container:
+            raise RuntimeError("Failed to launch orchestrator container")
+
         execution_round.ecs_context = {
-            "agents": [
-                {
-                    "agent_id": a.agent_id,
-                    "role": a.role,
-                    "task_arn": a.task_arn,
-                    "url": a.url,
-                }
-                for a in ready_agents
-            ],
-            "architecture": "a2a",
+            "task_arn": container.task_arn,
+            "architecture": "a2a-single-container",
         }
         execution_round.execution_phase = "executing"
         execution_round.save(
             update_fields=["ecs_context", "execution_phase"]
         )
 
-        # ── 4. Execute TaskGraph ───────────────────────────────
-        intent = execution_round.requirement_text or ""
-        outputs = await orchestrator.execute_task_graph(graph_data, intent)
-
-        # ── 5. Collect & merge artifacts ──────────────────────
-        succeeded = [o for o in outputs if o.success]
-        failed = [o for o in outputs if not o.success]
-
-        execution_round.execution_phase = "collecting"
-        execution_round.save(update_fields=["execution_phase"])
-
-        collection = await orchestrator.collect_artifacts(outputs)
-
-        # Upload merged files to S3
-        s3_keys: dict[str, str] = {}
-        if collection.success:
-            from .artifact_collector import ArtifactCollector
-
-            collector = ArtifactCollector()
-            s3_keys = await collector.upload_to_s3(
-                collection,
-                execution_round_id=execution_round_id,
-                tenant_id=tenant_id,
-                project_id=str(project.id),
-            )
-            collector.cleanup(collection)
-
-        # Aggregate usage
-        total_cost = sum(
-            o.usage.get("total_cost_usd", 0) for o in outputs
-        )
-        total_tokens = sum(
-            o.usage.get("input_tokens", 0) + o.usage.get("output_tokens", 0)
-            for o in outputs
+        # ── 5. Wait for container ──────────────────────────
+        result = await _wait_for_container(
+            launcher, container,
+            tenant_id, project_id, execution_round_id,
         )
 
-        execution_round.total_cost_usd = total_cost
-        execution_round.total_tokens = total_tokens
-
-        # ── 6. Determine final status ─────────────────────────
-        if failed and not succeeded:
-            execution_round.status = "failed"
-            execution_round.error_message = "; ".join(
-                f"[{o.role}] {o.error[:200]}" for o in failed
-            )
-        else:
-            execution_round.status = "completed"
-
-        file_count = len(collection.files) if collection.success else 0
-        conflict_count = len(collection.conflicts) if collection.success else 0
-
-        execution_round.summary = (
-            f"A2A execution: {len(succeeded)} succeeded, "
-            f"{len(failed)} failed, "
-            f"{file_count} files merged"
-            f"{f', {conflict_count} conflicts' if conflict_count else ''}, "
-            f"cost=${total_cost:.4f}"
-        )
-        execution_round.completed_at = timezone.now()
-        execution_round.execution_phase = "completed"
-        execution_round.save()
+        # ── 6. Update DB ───────────────────────────────────
+        _update_execution_round(execution_round, result)
 
         sse.on_progress(
             phase="completed",
-            completed_tasks=len(succeeded),
-            total_tasks=total_nodes,
             progress_percent=100,
             message=execution_round.summary,
         )
@@ -223,13 +225,9 @@ async def _execute_project_a2a_async(
         )
 
         return {
-            "success": execution_round.status == "completed",
+            "success": result.get("success", False),
             "summary": execution_round.summary,
-            "outputs": len(outputs),
-            "succeeded": len(succeeded),
-            "failed": len(failed),
-            "files_merged": file_count,
-            "s3_keys": len(s3_keys),
+            "total_rounds": result.get("total_rounds", 1),
         }
 
     except Exception as exc:
@@ -253,51 +251,422 @@ async def _execute_project_a2a_async(
             "traceback": traceback.format_exc()[:2000],
         }
 
-    finally:
-        # ── 7. Cleanup ECS tasks ───────────────────────────────
-        await orchestrator.teardown()
+
+# ---------------------------------------------------------------------------
+# Container lifecycle
+# ---------------------------------------------------------------------------
 
 
-@shared_task(time_limit=300, soft_time_limit=280)
-def acceptance_a2a(execution_round_id: str) -> dict:
-    """Run acceptance validation on completed execution.
+async def _launch_orchestrator_container(
+    launcher, config: dict, execution_round_id: str, tenant_id: str,
+):
+    """Launch a single ECS container with orchestrator config.
 
-    Can optionally use a dedicated QA agent via A2A.
-
-    Args:
-        execution_round_id: UUID of the ExecutionRound.
-
-    Returns:
-        dict with acceptance result.
+    Config is passed as a base64-encoded JSON env var.
     """
-    from execution.models import ExecutionRound
+    from .ecs_launcher import AgentInstance
+
+    config_b64 = base64.b64encode(
+        json.dumps(config, default=str).encode("utf-8")
+    ).decode("ascii")
+
+    redis_url = os.environ.get("REDIS_URL", "")
+    centrifugo_url = os.environ.get("CENTRIFUGO_URL", "")
+    centrifugo_key = os.environ.get("CENTRIFUGO_API_KEY", "")
+
+    instance = AgentInstance(
+        agent_id="orchestrator",
+        role="orchestrator",
+    )
+
+    # Build environment overrides
+    env_overrides = [
+        {"name": "ORCHESTRATOR_CONFIG_B64", "value": config_b64},
+        {"name": "REDIS_URL", "value": redis_url},
+        {"name": "EXECUTION_ROUND_ID", "value": execution_round_id},
+        {"name": "TENANT_ID", "value": tenant_id},
+    ]
+    # Pass backend API URL and auth token for in-container API calls
+    backend_api_url = config.get("backend_api_url", "")
+    backend_auth_token = config.get("backend_auth_token", "")
+    if backend_api_url:
+        env_overrides.append(
+            {"name": "BACKEND_API_URL", "value": backend_api_url}
+        )
+    if backend_auth_token:
+        env_overrides.append(
+            {"name": "BACKEND_AUTH_TOKEN", "value": backend_auth_token}
+        )
+    if centrifugo_url:
+        env_overrides.append(
+            {"name": "CENTRIFUGO_URL", "value": centrifugo_url}
+        )
+    if centrifugo_key:
+        env_overrides.append(
+            {"name": "CENTRIFUGO_API_KEY", "value": centrifugo_key}
+        )
 
     try:
-        er = ExecutionRound.objects.get(id=execution_round_id)
-    except ExecutionRound.DoesNotExist:
-        return {"success": False, "error": "ExecutionRound not found"}
+        response = await asyncio.to_thread(
+            launcher.ecs.run_task,
+            cluster=launcher.cluster,
+            taskDefinition=os.environ.get(
+                "ECS_ORCHESTRATOR_TASK_DEF", "hivecore-orchestrator"
+            ),
+            launchType="FARGATE",
+            count=1,
+            networkConfiguration={
+                "awsvpcConfiguration": {
+                    "subnets": launcher.subnets,
+                    "securityGroups": launcher.security_groups,
+                    "assignPublicIp": "DISABLED",
+                }
+            },
+            overrides={
+                "containerOverrides": [
+                    {
+                        "name": "orchestrator",
+                        "environment": env_overrides,
+                    }
+                ],
+            },
+            tags=[
+                {"key": "execution_id", "value": execution_round_id},
+                {"key": "tenant_id", "value": tenant_id},
+                {"key": "role", "value": "orchestrator"},
+            ],
+        )
 
-    if er.status != "completed":
-        return {"success": False, "error": f"Round not completed: {er.status}"}
+        tasks = response.get("tasks", [])
+        if not tasks:
+            failures = response.get("failures", [])
+            reason = failures[0]["reason"] if failures else "Unknown"
+            logger.error("Orchestrator launch failed: %s", reason)
+            return None
 
-    # TODO: Implement QA agent acceptance via A2A
-    # For now, auto-accept if execution succeeded
-    logger.info("Acceptance auto-passed for %s", execution_round_id)
-    return {"success": True, "accepted": True, "method": "auto"}
+        instance.task_arn = tasks[0]["taskArn"]
+        instance.status = "pending"
+        logger.info(
+            "Orchestrator container launched: %s", instance.task_arn
+        )
+        return instance
+
+    except Exception:
+        logger.exception("Failed to launch orchestrator container")
+        return None
+
+
+async def _wait_for_container(
+    launcher, container,
+    tenant_id: str, project_id: str, execution_round_id: str,
+) -> dict:
+    """Poll ECS task status until container stops, then read result."""
+    poll_interval = 15
+    max_wait = 1700  # ~28 min (margin for Celery 30 min timeout)
+
+    elapsed = 0
+    exit_code = None
+
+    while elapsed < max_wait:
+        try:
+            desc = await asyncio.to_thread(
+                launcher.ecs.describe_tasks,
+                cluster=launcher.cluster,
+                tasks=[container.task_arn],
+            )
+            tasks = desc.get("tasks", [])
+            if tasks:
+                task = tasks[0]
+                status = task.get("lastStatus", "")
+                if status == "STOPPED":
+                    containers = task.get("containers", [])
+                    if containers:
+                        exit_code = containers[0].get("exitCode")
+                    logger.info(
+                        "Orchestrator stopped: exit=%s, reason=%s",
+                        exit_code,
+                        task.get("stoppedReason", ""),
+                    )
+                    break
+        except Exception:
+            logger.debug("describe_tasks error, retrying...")
+
+        await asyncio.sleep(poll_interval)
+        elapsed += poll_interval
+
+    if elapsed >= max_wait:
+        try:
+            await asyncio.to_thread(
+                launcher.ecs.stop_task,
+                cluster=launcher.cluster,
+                task=container.task_arn,
+                reason="Timeout: Celery task limit approaching",
+            )
+        except Exception:
+            pass
+        return {"success": False, "summary": "Container execution timed out"}
+
+    # Read result from S3
+    result = _read_container_result(
+        container, tenant_id, project_id, execution_round_id
+    )
+
+    if exit_code is not None and exit_code != 0:
+        result.setdefault("success", False)
+        if not result.get("summary"):
+            result["summary"] = f"Container exited with code {exit_code}"
+
+    return result
+
+
+def _read_container_result(
+    container, tenant_id: str, project_id: str, execution_round_id: str,
+) -> dict:
+    """Read the container's final_result.json from S3.
+
+    Args:
+        container: AgentInstance with task_arn.
+        tenant_id: Tenant UUID string.
+        project_id: Project ID string.
+        execution_round_id: ExecutionRound UUID string.
+
+    Returns:
+        Result dict from the container.
+    """
+    import boto3
+
+    bucket = os.environ.get("S3_BUCKET", "hivecore-artifacts")
+    key = (
+        f"deliveries/{tenant_id}/{project_id}/"
+        f"{execution_round_id}/final_result.json"
+    )
+
+    try:
+        s3 = boto3.client("s3")
+        obj = s3.get_object(Bucket=bucket, Key=key)
+        data = json.loads(obj["Body"].read().decode("utf-8"))
+        logger.info("Read container result from s3://%s/%s", bucket, key)
+        return data
+    except Exception as exc:
+        logger.warning(
+            "Failed to read container result from S3 (%s): %s", key, exc
+        )
+        return {
+            "success": True,
+            "summary": "Container completed (result.json unavailable)",
+            "acceptance": {},
+            "total_rounds": 0,
+        }
+
+
+def _update_execution_round(execution_round, result: dict) -> None:
+    """Update ExecutionRound and Project with the container's result.
+
+    Handles:
+    1. ExecutionRound status/acceptance/summary
+    2. ExecutionArtifact DB records for delivered files
+    3. Project phase transition to 'delivery'
+    4. Project execution_snapshot + latest_execution_round_id
+    """
+    from django.utils import timezone
+
+    acceptance = result.get("acceptance", {})
+
+    if not result.get("success"):
+        execution_round.status = "failed"
+        execution_round.error_message = result.get("summary", "")[:500]
+    else:
+        execution_round.status = "completed"
+
+    execution_round.acceptance_map = acceptance
+    execution_round.summary = result.get("summary", "")
+    execution_round.completed_at = timezone.now()
+    execution_round.execution_phase = "completed"
+
+    total_rounds = result.get("total_rounds", 1)
+    execution_round.total_inner_rounds = total_rounds
+
+    execution_round.save()
+
+    # ── Persist final progress to ExecutionProgress model ────
+    _update_execution_progress(execution_round, result)
+
+    # ── Delivery: create artifact records + update project ────
+    if result.get("success"):
+        file_details = result.get("file_details", [])
+        if file_details:
+            _save_delivery_artifacts(execution_round, file_details)
+
+        _update_project_delivery(execution_round, result)
+
+
+def _update_execution_progress(execution_round, result: dict) -> None:
+    """Update ExecutionProgress model with final state.
+
+    The SSE view uses ExecutionProgress as a polling fallback when Redis
+    is unavailable. This ensures the DB reflects the final state.
+    """
+    from execution.models import ExecutionProgress
+
+    try:
+        progress, _ = ExecutionProgress.objects.get_or_create(
+            execution_round=execution_round,
+        )
+        status = "completed" if result.get("success") else "failed"
+        file_details = result.get("file_details", [])
+
+        progress.current_phase = status
+        progress.progress_percent = 100 if result.get("success") else 0
+        progress.completed_tasks = len(file_details)
+        progress.total_tasks = len(file_details)
+        progress.last_event = f"execution_{status}"
+        progress.last_event_data = {
+            "status": status,
+            "summary": result.get("summary", "")[:500],
+            "total_rounds": result.get("total_rounds", 1),
+        }
+        progress.save()
+    except Exception as exc:
+        logger.warning("Failed to update ExecutionProgress: %s", exc)
+
+
+def _save_delivery_artifacts(
+    execution_round, file_details: list[dict],
+) -> None:
+    """Create ExecutionArtifact DB records for files uploaded by container.
+
+    Args:
+        execution_round: ExecutionRound model instance.
+        file_details: List of dicts with keys: path, s3_key,
+            size_bytes, content_hash.
+    """
+    from execution.models import ExecutionArtifact
+
+    created_count = 0
+    for fd in file_details:
+        file_path = fd.get("path", "")
+        if not file_path:
+            continue
+
+        artifact_type = _infer_artifact_type(file_path)
+        language = _infer_language(file_path)
+        file_name = os.path.basename(file_path)
+
+        try:
+            ExecutionArtifact.objects.update_or_create(
+                execution_round=execution_round,
+                file_path=file_path,
+                defaults={
+                    "tenant": execution_round.tenant,
+                    "artifact_type": artifact_type,
+                    "file_name": file_name,
+                    "language": language,
+                    "content": "",  # content is in S3
+                    "content_hash": fd.get("content_hash", ""),
+                    "size_bytes": fd.get("size_bytes", 0),
+                    "s3_key": fd.get("s3_key", ""),
+                },
+            )
+            created_count += 1
+        except Exception as exc:
+            logger.warning(
+                "Failed to create artifact for %s: %s", file_path, exc
+            )
+
+    logger.info(
+        "Created %d artifact record(s) for execution %s",
+        created_count, execution_round.id,
+    )
+
+
+def _update_project_delivery(execution_round, result: dict) -> None:
+    """Update Project phase and snapshot after successful execution.
+
+    Args:
+        execution_round: ExecutionRound model instance (with project).
+        result: Container result dict.
+    """
+    project = execution_round.project
+    if not project:
+        return
+
+    project.phase = "delivery"
+    project.latest_execution_round_id = str(execution_round.id)
+
+    acceptance = result.get("acceptance", {})
+    file_details = result.get("file_details", [])
+    outputs_summary = result.get("outputs_summary", [])
+
+    project.execution_snapshot = {
+        "execution_round_id": str(execution_round.id),
+        "total_rounds": result.get("total_rounds", 1),
+        "acceptance_score": acceptance.get("score", 0),
+        "acceptance_status": acceptance.get("status", "unknown"),
+        "file_count": len(file_details),
+        "summary": result.get("summary", ""),
+        "outputs_summary": outputs_summary,
+        "completed_at": execution_round.completed_at.isoformat()
+        if execution_round.completed_at else "",
+    }
+
+    project.save(
+        update_fields=[
+            "phase", "latest_execution_round_id", "execution_snapshot",
+        ]
+    )
+    logger.info(
+        "Project %s transitioned to delivery phase", project.id
+    )
+
+
+def _infer_artifact_type(file_path: str) -> str:
+    """Infer artifact type from file extension."""
+    ext = os.path.splitext(file_path)[1].lower()
+    name = os.path.basename(file_path).lower()
+
+    if any(t in name for t in ("test", "spec", "_test.", ".test.")):
+        return "test"
+    if ext in (".css", ".scss", ".sass", ".less", ".styl"):
+        return "style"
+    if ext in (".json", ".yaml", ".yml", ".toml", ".ini", ".env"):
+        return "config"
+    if ext in (".md", ".txt", ".rst", ".adoc"):
+        return "document"
+    if ext in (".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp"):
+        return "asset"
+    if ext in (
+        ".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".go",
+        ".rs", ".rb", ".php", ".swift", ".kt", ".c", ".cpp",
+        ".h", ".cs", ".sh", ".sql", ".html", ".vue",
+    ):
+        return "code"
+    return "other"
+
+
+def _infer_language(file_path: str) -> str:
+    """Infer programming language from file extension."""
+    ext = os.path.splitext(file_path)[1].lower()
+    lang_map = {
+        ".py": "python", ".js": "javascript", ".ts": "typescript",
+        ".tsx": "typescript", ".jsx": "javascript", ".java": "java",
+        ".go": "go", ".rs": "rust", ".rb": "ruby", ".php": "php",
+        ".swift": "swift", ".kt": "kotlin", ".c": "c", ".cpp": "cpp",
+        ".h": "c", ".cs": "csharp", ".sh": "shell", ".sql": "sql",
+        ".html": "html", ".css": "css", ".scss": "scss",
+        ".json": "json", ".yaml": "yaml", ".yml": "yaml",
+        ".md": "markdown", ".vue": "vue",
+    }
+    return lang_map.get(ext, "")
+
+
+# ---------------------------------------------------------------------------
+# Cleanup
+# ---------------------------------------------------------------------------
 
 
 @shared_task(time_limit=120, soft_time_limit=100)
 def cleanup_ecs_agents(execution_round_id: str) -> dict:
-    """Clean up any remaining ECS agent tasks.
-
-    Safety net for cases where teardown didn't complete in the main task.
-
-    Args:
-        execution_round_id: UUID of the ExecutionRound.
-
-    Returns:
-        dict with cleanup result.
-    """
+    """Clean up any remaining ECS tasks for an execution round."""
     from execution.models import ExecutionRound
 
     from .ecs_launcher import ECSAgentLauncher
@@ -308,51 +677,45 @@ def cleanup_ecs_agents(execution_round_id: str) -> dict:
         return {"stopped": 0}
 
     ecs_context = er.ecs_context or {}
-    agents = ecs_context.get("agents", [])
-    if not agents:
-        return {"stopped": 0}
+    task_arn = ecs_context.get("task_arn", "")
+    if not task_arn:
+        agents = ecs_context.get("agents", [])
+        if not agents:
+            return {"stopped": 0}
+        task_arns = [
+            a.get("task_arn", "") for a in agents if a.get("task_arn")
+        ]
+    else:
+        task_arns = [task_arn]
 
     launcher = ECSAgentLauncher()
     stopped = 0
-
-    for agent in agents:
-        task_arn = agent.get("task_arn", "")
-        if task_arn:
-            try:
-                launcher.ecs.stop_task(
-                    cluster=launcher.cluster,
-                    task=task_arn,
-                    reason="Cleanup: execution complete",
-                )
-                stopped += 1
-            except Exception:
-                pass
+    for arn in task_arns:
+        try:
+            launcher.ecs.stop_task(
+                cluster=launcher.cluster,
+                task=arn,
+                reason="Cleanup: execution complete",
+            )
+            stopped += 1
+        except Exception:
+            pass
 
     logger.info(
-        "Cleanup: stopped %d/%d agent tasks for %s",
-        stopped, len(agents), execution_round_id,
+        "Cleanup: stopped %d task(s) for %s", stopped, execution_round_id
     )
-    return {"stopped": stopped, "total": len(agents)}
+    return {"stopped": stopped}
 
 
 # ---------------------------------------------------------------------------
-# Internal helpers
+# Planning helpers (require Django models — must stay in Celery)
 # ---------------------------------------------------------------------------
 
 
 async def _build_graph_and_configs(
     project, execution_round
 ) -> tuple[dict, list[dict]]:
-    """Build TaskGraph and extract agent configurations.
-
-    Reuses the existing HiveCore planning pipeline:
-    1. Initialize LLM and HiveCore components
-    2. Build TaskGraph from requirement
-    3. Extract unique roles and build agent configs
-
-    Returns:
-        (graph_data, agent_configs) tuple.
-    """
+    """Build TaskGraph and extract agent configurations."""
     from execution.hivecore_runner import (
         build_task_graph_from_requirement,
         initialize_hivecore_components_for_task,
@@ -379,11 +742,14 @@ async def _build_graph_and_configs(
     seen_roles: dict[str, dict] = {}
     for node in graph_data.get("nodes", []):
         meta = node.get("metadata", {}) or {}
-        agent_ids = node.get("assigned_agent_ids") or node.get("agent_ids") or []
+        agent_ids = (
+            node.get("assigned_agent_ids")
+            or node.get("agent_ids")
+            or []
+        )
         for aid in agent_ids:
             if aid not in seen_roles:
                 if meta.get("is_scaffold"):
-                    # Scaffold node gets a dedicated agent for project skeleton
                     seen_roles[aid] = {
                         "agent_id": aid,
                         "role": "scaffold",
@@ -394,12 +760,13 @@ async def _build_graph_and_configs(
                     seen_roles[aid] = {
                         "agent_id": aid,
                         "role": role,
-                        "system_prompt": _get_agent_prompt(role, requirement),
+                        "system_prompt": _get_agent_prompt(
+                            role, requirement
+                        ),
                     }
 
     agent_configs = list(seen_roles.values())
 
-    # Fallback: if no agents assigned, create a single general agent
     if not agent_configs:
         agent_configs = [
             {
@@ -413,37 +780,25 @@ async def _build_graph_and_configs(
 
 
 def _agent_id_to_role(agent_id: str) -> str:
-    """Convert an agent ID to a role name.
-
-    Examples:
-        "backend_agent_1" -> "backend"
-        "frontend-specialist" -> "frontend"
-        "agent-general" -> "developer"
-    """
+    """Convert an agent ID to a role name."""
     role = agent_id.lower()
     for suffix in ("_agent", "-agent", "_specialist", "-specialist"):
         role = role.replace(suffix, "")
-    # Remove trailing numbers
     role = role.rstrip("_-0123456789")
     return role or "developer"
 
 
 def _get_scaffold_prompt(requirement: str) -> str:
-    """Generate a system prompt for the scaffold agent.
-
-    The scaffold agent outputs a collaboration specification document
-    (not deliverables). This spec is passed via A2A messages to all
-    subsequent agents as their working guide.
-    """
+    """Generate a system prompt for the scaffold agent."""
     return (
         "You are a project planner. Your job is to analyze the "
         "requirements and output a **collaboration specification** "
         "in plain text.\n\n"
         "IMPORTANT: Do NOT produce final deliverables yourself. Your "
         "output is a text document that will be forwarded to other "
-        "agents as their working guide. Each agent works in an isolated "
-        "environment and cannot see your files — they can only read "
-        "your text output.\n\n"
+        "agents as their working guide. Each agent works on its own "
+        "git branch and can see your committed files on the main "
+        "branch, plus your text output.\n\n"
         "Your specification must include:\n"
         "1. Requirement analysis — project type and key decisions\n"
         "2. Deliverable structure — overall layout of the final output\n"
@@ -481,16 +836,103 @@ def _get_agent_prompt(role: str, requirement: str) -> str:
     return role_prompts.get(role, f"You are a {role} developer.")
 
 
-def _get_llm_config(project) -> dict:
-    """Extract LLM configuration for agent containers.
+def _collect_project_files(project) -> list[dict]:
+    """Collect user-uploaded files associated with this project.
 
-    Reads from project settings or falls back to environment variables.
+    Returns:
+        List of dicts with file metadata and S3 URL for container
+        download. Only includes files with content_status='ready'
+        or 'uploaded'.
     """
-    import os
+    from api.models import File
 
+    files = File.objects.filter(
+        project=project,
+        content_status__in=["ready", "uploaded"],
+    ).order_by("-created_at")[:50]  # cap to avoid huge payloads
+
+    result = []
+    for f in files:
+        entry: dict = {
+            "name": f.name,
+            "file_type": f.file_type,
+            "url": f.url or "",
+            "size": f.size,
+        }
+        # Include extracted text / summary if available
+        if f.extracted_text:
+            entry["extracted_text"] = f.extracted_text[:5000]
+        if f.content_summary:
+            entry["content_summary"] = f.content_summary[:2000]
+        result.append(entry)
+
+    return result
+
+
+def _collect_design_sessions(project) -> list[dict]:
+    """Collect design session prototypes for this project.
+
+    Returns:
+        List of dicts with design session metadata and S3 keys
+        for the EPGZ files.
+    """
+    from api.models import DesignSession
+
+    sessions = DesignSession.objects.filter(
+        project=project,
+        status__in=["active", "completed"],
+    ).order_by("-updated_at")[:10]
+
+    result = []
+    for s in sessions:
+        state = s.current_state or {}
+        pages = state.get("pages", [])
+        entry: dict = {
+            "session_id": str(s.id),
+            "status": s.status,
+            "epgz_s3_key": s.epgz_s3_key or "",
+            "page_count": len(pages),
+            "page_names": [p.get("name", "") for p in pages[:20]],
+        }
+        # Include a compact state summary for agent context
+        summary = s.get_state_summary()
+        if summary:
+            entry["state_summary"] = summary
+        result.append(entry)
+
+    return result
+
+
+def _generate_internal_token(
+    execution_round_id: str, tenant_id: str
+) -> str:
+    """Generate a short-lived internal service token for container→API auth.
+
+    Uses Django's signing framework to create a signed, time-limited token
+    that the container can use to authenticate API requests.
+
+    Args:
+        execution_round_id: The execution round UUID.
+        tenant_id: The tenant UUID.
+
+    Returns:
+        Signed token string.
+    """
+    from django.core import signing
+
+    payload = {
+        "type": "internal_service",
+        "execution_round_id": execution_round_id,
+        "tenant_id": tenant_id,
+    }
+    # Token valid for 2 hours (containers shouldn't run longer)
+    return signing.dumps(payload, salt="hivecore-internal-api")
+
+
+def _get_llm_config(project) -> dict:
+    """Extract LLM configuration for agent containers."""
     config = {}
 
-    # Try project-level LLM config first
     project_config = getattr(project, "llm_config", None) or {}
     if isinstance(project_config, dict):
         if project_config.get("api_key"):
@@ -500,7 +942,6 @@ def _get_llm_config(project) -> dict:
         if project_config.get("model"):
             config["model"] = project_config["model"]
 
-    # Fall back to environment
     if "anthropic_api_key" not in config:
         config["anthropic_api_key"] = os.environ.get(
             "ANTHROPIC_API_KEY", ""

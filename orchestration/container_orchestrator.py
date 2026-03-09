@@ -1,0 +1,5121 @@
+# -*- coding: utf-8 -*-
+"""Container Orchestrator — main entry point for single-container execution.
+
+Runs inside a single ECS Fargate container and orchestrates the full
+multi-agent execution lifecycle via TaskBoard-driven architecture:
+
+    Phase A: Init git repo + create ProjectTaskBoard
+    Phase B: Start agent processes (scaffold on main, others on worktrees)
+    Phase B.5: Planning Phase — agents propose plans, AA reviews coverage
+    Phase C: Execute TaskGraph via A2A over localhost (agents see global context)
+    Phase D: Merge all agent branches
+    Phase E: Per-requirement acceptance validation
+    Phase F: Upload artifacts to S3
+    Phase G: Report result
+
+Configuration is passed via environment variables:
+    ORCHESTRATOR_CONFIG_B64: Base64-encoded JSON config
+    CONFIG_FILE: Path to JSON config file (alternative)
+    REDIS_URL: Redis URL for SSE event publishing
+    EXECUTION_ROUND_ID: UUID of the execution round
+    TENANT_ID: UUID of the tenant
+    PROJECT_ID: Project ID string
+
+Usage::
+
+    python -m orchestration.container_orchestrator
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+import sys
+import time
+import uuid
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="[Orchestrator] %(asctime)s %(levelname)s %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+
+# -----------------------------------------------------------------------
+# Lightweight SSE publisher (no Django dependency)
+# -----------------------------------------------------------------------
+
+class ContainerSSEBridge:
+    """Publish SSE events directly to Redis from inside the container.
+
+    Fully compatible with the frontend event format used by
+    ``observability.pubsub.publish_event`` and the EC2-side ``SSEBridge``.
+
+    Features:
+    - Publishes to Redis pub/sub channels (``sse:{tenant}`` + ``execution:{round}``)
+    - Appends to Redis history LIST (``stream_events:{round}``) for reconnection replay
+    - Optionally dual-writes to Centrifugo (if ``CENTRIFUGO_URL`` is set)
+    - Same method signatures as ``orchestration.sse_bridge.SSEBridge``
+
+    Args:
+        execution_round_id: UUID string of the execution round.
+        tenant_id: UUID string of the tenant.
+        project_id: Optional project ID string.
+        redis_url: Redis connection URL.
+    """
+
+    # Max events kept in history list (prevent unbounded memory use)
+    _HISTORY_MAX = 500
+    # TTL for history list (2 hours)
+    _HISTORY_TTL = 7200
+
+    def __init__(
+        self,
+        execution_round_id: str,
+        tenant_id: str,
+        project_id: str = "",
+        redis_url: str = "",
+    ) -> None:
+        self.execution_round_id = execution_round_id
+        self.tenant_id = tenant_id
+        self.project_id = project_id
+        self._redis_url = redis_url
+        self._redis = None
+        self._centrifugo = None
+        self._centrifugo_checked = False
+        self._started_agents: set[str] = set()
+        self._completed_nodes = 0
+        self._total_nodes = 0
+
+    def _get_redis(self):
+        """Lazy Redis client."""
+        if self._redis is None and self._redis_url:
+            try:
+                import redis
+                self._redis = redis.from_url(self._redis_url)
+            except Exception as exc:
+                logger.warning("Redis unavailable: %s", exc)
+        return self._redis
+
+    def _get_centrifugo(self):
+        """Lazy Centrifugo HTTP client (optional)."""
+        if self._centrifugo_checked:
+            return self._centrifugo
+        self._centrifugo_checked = True
+
+        url = os.environ.get("CENTRIFUGO_URL", "")
+        api_key = os.environ.get("CENTRIFUGO_API_KEY", "")
+        if not url or not api_key:
+            return None
+        try:
+            import httpx
+            self._centrifugo = {
+                "url": url.rstrip("/") + "/api/publish",
+                "key": api_key,
+                "client": httpx.Client(timeout=5),
+            }
+        except Exception as exc:
+            logger.debug("Centrifugo client init failed: %s", exc)
+        return self._centrifugo
+
+    def _publish(self, event_type: str, data: dict) -> None:
+        """Publish an event to Redis channels + history list + Centrifugo."""
+        client = self._get_redis()
+        if not client:
+            return
+        try:
+            message = {
+                "type": event_type,
+                "data": data,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "execution_round_id": self.execution_round_id,
+            }
+            if self.project_id:
+                message["project_id"] = self.project_id
+
+            payload = json.dumps(message)
+
+            # 1. Pub/sub channels (real-time)
+            client.publish(f"sse:{self.tenant_id}", payload)
+            client.publish(
+                f"execution:{self.execution_round_id}", payload
+            )
+
+            # 2. History list (reconnection replay)
+            history_key = f"stream_events:{self.execution_round_id}"
+            pipe = client.pipeline(transaction=False)
+            pipe.rpush(history_key, payload)
+            pipe.ltrim(history_key, -self._HISTORY_MAX, -1)
+            pipe.expire(history_key, self._HISTORY_TTL)
+            pipe.execute()
+        except Exception as exc:
+            logger.debug("SSE publish failed: %s", exc)
+
+        # 3. Centrifugo dual-write (best-effort)
+        try:
+            cfg = self._get_centrifugo()
+            if cfg:
+                centrifugo_data = {"type": event_type, **data}
+                cfg["client"].post(
+                    cfg["url"],
+                    json={
+                        "channel": f"execution:{self.execution_round_id}",
+                        "data": centrifugo_data,
+                    },
+                    headers={"Authorization": f"apikey {cfg['key']}"},
+                )
+        except Exception:
+            pass  # fire-and-forget
+
+    # -- High-level event methods (same interface as SSEBridge) --
+
+    def on_progress(
+        self,
+        phase: str = "",
+        *,
+        current_agent: str = "",
+        progress_percent: int = 0,
+        completed_tasks: int = 0,
+        total_tasks: int = 0,
+        message: str = "",
+        **kwargs: Any,
+    ) -> None:
+        """Emit a progress event.
+
+        Signature matches ``SSEBridge.on_progress()``.
+        """
+        self._publish("execution_progress", {
+            "execution_round_id": self.execution_round_id,
+            "status": "running",
+            "phase": phase,
+            "current_agent": current_agent,
+            "progress_percent": progress_percent,
+            "completed_tasks": completed_tasks,
+            "total_tasks": total_tasks,
+            "message": message,
+            **kwargs,
+        })
+
+    def on_agent_status(
+        self,
+        node_id: str,
+        agent_role: str,
+        state: str,
+        message: str = "",
+    ) -> None:
+        """Emit agent status event.
+
+        Maps A2A TaskState values to frontend-compatible event types.
+        """
+        if state == "working" and agent_role not in self._started_agents:
+            self._started_agents.add(agent_role)
+            self._publish("agent_started", {
+                "execution_round_id": self.execution_round_id,
+                "agent_name": agent_role,
+                "node_id": node_id,
+                "task": message[:500] if message else "",
+            })
+
+        if state == "working" and message:
+            self._publish("agent_thinking", {
+                "execution_round_id": self.execution_round_id,
+                "agent_name": agent_role,
+                "thinking_content": message[:2000],
+                "thinking_type": "reasoning",
+                "node_id": node_id,
+            })
+        elif state == "completed":
+            self._publish("agent_completed", {
+                "execution_round_id": self.execution_round_id,
+                "agent_name": agent_role,
+                "node_id": node_id,
+                "output": message[:500],
+            })
+        elif state == "failed":
+            # Use "agent_error" to match frontend expectation (not "agent_failed")
+            self._publish("agent_error", {
+                "execution_round_id": self.execution_round_id,
+                "agent_name": agent_role,
+                "node_id": node_id,
+                "error": message[:500],
+            })
+
+    def on_agent_artifact(
+        self,
+        node_id: str,
+        agent_role: str,
+        data: dict,
+    ) -> None:
+        """Emit agent artifact event with backward-compatible artifact_created."""
+        files = data.get("files", [])
+        file_paths = [
+            f.get("path", "") if isinstance(f, dict) else str(f)
+            for f in files[:50]
+        ]
+
+        # New A2A-style event
+        self._publish("agent_artifact", {
+            "execution_round_id": self.execution_round_id,
+            "agent_name": agent_role,
+            "node_id": node_id,
+            "files": file_paths,
+            "file_count": len(files),
+            "success": data.get("success", False),
+            "elapsed_seconds": data.get("elapsed_seconds", 0),
+        })
+
+        # Backward-compatible artifact_created per file
+        for fpath in file_paths[:20]:
+            self._publish("artifact_created", {
+                "execution_round_id": self.execution_round_id,
+                "fileName": fpath.split("/")[-1] if fpath else "",
+                "filePath": fpath,
+                "language": _guess_language(fpath),
+                "sizeBytes": 0,
+                "agent_name": agent_role,
+                "node_id": node_id,
+            })
+
+        # Notify frontend of filetree changes
+        if file_paths:
+            self.on_filetree_updated(
+                new_files=file_paths,
+                agent_name=agent_role,
+            )
+
+    def on_tool_event(
+        self,
+        node_id: str,
+        agent_role: str,
+        tool_name: str,
+        tool_desc: str,
+        *,
+        subtype: str = "tool_call",
+        success: bool = True,
+    ) -> None:
+        """Emit a tool_called event.
+
+        Matches ``SSEBridge.on_tool_event()`` signature.
+        """
+        self._publish("tool_called", {
+            "execution_round_id": self.execution_round_id,
+            "tool_name": tool_name,
+            "agent_name": agent_role,
+            "description": tool_desc,
+            "subtype": subtype,
+            "success": success,
+            "node_id": node_id,
+        })
+
+    def on_topology_init(
+        self, graph_data: dict, agent_map: dict,
+    ) -> None:
+        """Emit topology_init event.
+
+        Builds the same pipeline structure as ``SSEBridge.on_topology_init()``.
+        """
+        nodes = graph_data.get("nodes", [])
+        dep_map = graph_data.get("node_dependencies", {})
+
+        exec_nodes = []
+        for node in nodes:
+            nid = node.get("node_id", "")
+            req = node.get("requirement", "")
+            if isinstance(req, dict):
+                label = req.get("notes", "") or req.get("content", str(req))
+            else:
+                label = str(req) if req else nid
+            if len(label) > 80:
+                label = label[:77] + "..."
+
+            agent_ids = node.get("assigned_agent_ids", [])
+            agent_id = agent_ids[0] if agent_ids else ""
+            agent_name = agent_map.get(agent_id, agent_id)
+
+            exec_nodes.append({
+                "id": nid,
+                "label": label,
+                "status": "waiting",
+                "type": "task",
+                "agent_name": agent_name,
+            })
+
+        edges = []
+        for nid, deps in dep_map.items():
+            for dep in (deps if isinstance(deps, list) else []):
+                edges.append({"from": dep, "to": nid})
+
+        self._total_nodes = len(exec_nodes)
+        self._completed_nodes = 0
+
+        self._publish("topology_init", {
+            "execution_round_id": self.execution_round_id,
+            "round_number": 1,
+            "max_rounds": 1,
+            "status": "running",
+            "pipeline": [
+                {
+                    "id": "exec",
+                    "label": "执行",
+                    "nodes": exec_nodes,
+                },
+            ],
+            "edges": edges,
+            "progress": {
+                "completed_nodes": 0,
+                "total_nodes": self._total_nodes,
+                "percent": 0,
+            },
+        })
+
+    def on_topology_update(
+        self, node_id: str, status: str, **kwargs: Any,
+    ) -> None:
+        """Emit topology_update with updates array + progress.
+
+        Matches ``SSEBridge.on_topology_update()`` format expected by frontend.
+        """
+        if status in ("completed", "failed"):
+            self._completed_nodes += 1
+
+        update: dict[str, Any] = {"node_id": node_id, "status": status}
+        started_at = kwargs.get("started_at", "")
+        completed_at = kwargs.get("completed_at", "")
+        if started_at:
+            update["started_at"] = started_at
+        if completed_at:
+            update["completed_at"] = completed_at
+
+        total = self._total_nodes or 1
+        percent = int(self._completed_nodes / total * 100)
+
+        self._publish("topology_update", {
+            "execution_round_id": self.execution_round_id,
+            "updates": [update],
+            "progress": {
+                "completed_nodes": self._completed_nodes,
+                "total_nodes": self._total_nodes,
+                "percent": percent,
+            },
+        })
+
+    def on_execution_started(self) -> None:
+        """Emit execution_started event at the beginning of orchestration."""
+        self._publish("execution_started", {
+            "execution_round_id": self.execution_round_id,
+            "status": "running",
+        })
+
+    def on_execution_completed(self) -> None:
+        """Emit execution_completed terminal event."""
+        self._publish("execution_completed", {
+            "execution_round_id": self.execution_round_id,
+            "status": "completed",
+        })
+
+    def on_execution_failed(self, error: str = "") -> None:
+        """Emit execution_failed terminal event."""
+        self._publish("execution_failed", {
+            "execution_round_id": self.execution_round_id,
+            "status": "failed",
+            "error": error[:500],
+        })
+
+    def on_filetree_updated(
+        self,
+        new_files: list[str] | None = None,
+        modified_files: list[str] | None = None,
+        agent_name: str = "",
+    ) -> None:
+        """Emit filetree_updated event after artifacts are collected."""
+        self._publish("filetree_updated", {
+            "execution_round_id": self.execution_round_id,
+            "new_files": new_files or [],
+            "modified_files": modified_files or [],
+            "files_count": len(new_files or []) + len(modified_files or []),
+            "agent_name": agent_name,
+        })
+
+
+def _guess_language(file_path: str) -> str:
+    """Guess programming language from file extension."""
+    ext_map = {
+        ".py": "python", ".js": "javascript", ".ts": "typescript",
+        ".tsx": "typescriptreact", ".jsx": "javascriptreact",
+        ".css": "css", ".html": "html", ".json": "json",
+        ".yml": "yaml", ".yaml": "yaml", ".md": "markdown",
+        ".sql": "sql", ".sh": "shell", ".go": "go",
+        ".rs": "rust", ".java": "java", ".rb": "ruby",
+    }
+    _, ext = os.path.splitext(file_path)
+    return ext_map.get(ext.lower(), "")
+
+
+# -----------------------------------------------------------------------
+# A2A Orchestration (reuses protocol logic from orchestrator.py)
+# -----------------------------------------------------------------------
+
+class _A2AExecutor:
+    """Lightweight A2A task executor for in-container use.
+
+    Handles the A2A streaming protocol to communicate with local
+    agent processes. Extracted from A2AOrchestrator to avoid importing
+    the full Django-dependent orchestrator module.
+    """
+
+    def __init__(self, sse: ContainerSSEBridge) -> None:
+        self.sse = sse
+        self._httpx_clients: dict[str, Any] = {}
+
+    async def execute_node(
+        self,
+        node_id: str,
+        agent_url: str,
+        agent_role: str,
+        context: str,
+    ) -> dict[str, Any]:
+        """Send a task to a single A2A agent and collect the result.
+
+        Args:
+            node_id: TaskGraph node ID.
+            agent_url: Agent A2A URL (e.g. http://127.0.0.1:8001).
+            agent_role: Agent role name.
+            context: Full task context string.
+
+        Returns:
+            Dict with keys: success, output_text, artifacts, usage, error.
+        """
+        from a2a.client import A2AClient, A2ACardResolver
+        from a2a.types import (
+            Message,
+            MessageSendParams,
+            Part,
+            Role,
+            SendStreamingMessageRequest,
+            Task,
+            TaskArtifactUpdateEvent,
+            TaskStatusUpdateEvent,
+            TextPart,
+        )
+
+        output = {
+            "node_id": node_id,
+            "agent_role": agent_role,
+            "success": False,
+            "output_text": "",
+            "artifacts": [],
+            "usage": {},
+            "error": "",
+        }
+
+        self.sse.on_agent_status(node_id, agent_role, "working", "Starting...")
+
+        try:
+            # Get or create httpx client
+            if agent_url not in self._httpx_clients:
+                import httpx
+                self._httpx_clients[agent_url] = httpx.AsyncClient(
+                    timeout=600
+                )
+            http_client = self._httpx_clients[agent_url]
+
+            resolver = A2ACardResolver(
+                httpx_client=http_client, base_url=agent_url
+            )
+            card = await resolver.get_agent_card()
+            client = A2AClient(
+                httpx_client=http_client, agent_card=card, url=agent_url
+            )
+
+            request = SendStreamingMessageRequest(
+                id=str(uuid.uuid4()),
+                params=MessageSendParams(
+                    message=Message(
+                        role=Role.user,
+                        parts=[Part(root=TextPart(text=context))],
+                        messageId=str(uuid.uuid4()),
+                    ),
+                ),
+            )
+
+            async for event in client.send_message_streaming(request):
+                result = event.root
+                if hasattr(result, "error"):
+                    output["error"] = str(result.error)
+                    break
+
+                inner = result.result
+
+                if isinstance(inner, TaskStatusUpdateEvent):
+                    state = inner.status.state.value
+                    msg_text = ""
+                    if inner.status.message and inner.status.message.parts:
+                        for part in inner.status.message.parts:
+                            root = (
+                                part.root if hasattr(part, "root") else part
+                            )
+                            if hasattr(root, "text"):
+                                msg_text += root.text
+                    self.sse.on_agent_status(
+                        node_id, agent_role, state, msg_text
+                    )
+
+                elif isinstance(inner, TaskArtifactUpdateEvent):
+                    artifact = inner.artifact
+                    art_data = _parse_artifact(artifact)
+                    output["artifacts"].append(art_data)
+                    if art_data.get("data"):
+                        output["usage"] = art_data["data"].get("usage", {})
+                    self.sse.on_agent_artifact(
+                        node_id, agent_role, art_data.get("data", {})
+                    )
+
+                elif isinstance(inner, Task):
+                    state = inner.status.state.value
+                    output["success"] = state == "completed"
+                    if not output["success"]:
+                        output["error"] = f"Task ended: {state}"
+
+                elif isinstance(inner, Message):
+                    for part in inner.parts:
+                        root = (
+                            part.root if hasattr(part, "root") else part
+                        )
+                        if hasattr(root, "text"):
+                            output["output_text"] += root.text
+
+            if not output["error"] and output["artifacts"]:
+                output["success"] = True
+
+        except Exception as exc:
+            logger.exception("[%s] A2A request failed", agent_role)
+            output["error"] = str(exc)
+
+        status = "completed" if output["success"] else "failed"
+        msg = (
+            output["output_text"][:200]
+            if output["success"]
+            else output["error"][:200]
+        )
+        self.sse.on_agent_status(node_id, agent_role, status, msg)
+        return output
+
+    # ------------------------------------------------------------------
+    # Agent TaskBoard REST helpers
+    # ------------------------------------------------------------------
+
+    async def _get_http_client(self, agent_url: str) -> Any:
+        """Get or create an httpx client for the given agent URL."""
+        if agent_url not in self._httpx_clients:
+            import httpx
+
+            self._httpx_clients[agent_url] = httpx.AsyncClient(
+                timeout=600
+            )
+        return self._httpx_clients[agent_url]
+
+    async def push_tasks_to_agent(
+        self,
+        agent_url: str,
+        tasks: list[dict],
+    ) -> dict | None:
+        """Push tasks to an agent's task board via POST /taskboard/tasks.
+
+        Args:
+            agent_url: Agent's base URL (e.g. http://127.0.0.1:8001).
+            tasks: List of task dicts with keys: task_id, description,
+                metadata, parent_task_id, etc.
+
+        Returns:
+            Updated board state dict, or None on failure.
+        """
+        client = await self._get_http_client(agent_url)
+        try:
+            resp = await client.post(
+                f"{agent_url}/taskboard/tasks",
+                json={"tasks": tasks},
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except Exception:
+            logger.warning(
+                "Failed to push tasks to %s", agent_url, exc_info=True,
+            )
+            return None
+
+    async def update_agent_task(
+        self,
+        agent_url: str,
+        task_id: str,
+        status: str | None = None,
+        output: str | None = None,
+        error: str | None = None,
+        metadata: dict[str, str] | None = None,
+    ) -> dict | None:
+        """Update a task on agent's board via PATCH /taskboard/tasks/{id}.
+
+        Args:
+            agent_url: Agent's base URL.
+            task_id: Task ID to update.
+            status: New status (pending, in_progress, completed, failed, blocked).
+            output: Task output text.
+            error: Error message.
+            metadata: Additional metadata to merge.
+
+        Returns:
+            Updated task dict, or None on failure.
+        """
+        client = await self._get_http_client(agent_url)
+        body: dict[str, Any] = {}
+        if status is not None:
+            body["status"] = status
+        if output is not None:
+            body["output"] = output
+        if error is not None:
+            body["error"] = error
+        if metadata is not None:
+            body["metadata"] = metadata
+
+        try:
+            resp = await client.patch(
+                f"{agent_url}/taskboard/tasks/{task_id}",
+                json=body,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except Exception:
+            logger.warning(
+                "Failed to update task %s on %s",
+                task_id, agent_url, exc_info=True,
+            )
+            return None
+
+    async def insert_tasks_to_agent(
+        self,
+        agent_url: str,
+        tasks: list[dict],
+        after_task_id: str | None = None,
+    ) -> dict | None:
+        """Insert new tasks into agent's board via POST /taskboard/tasks/insert.
+
+        Used for mid-execution requirement changes.
+
+        Args:
+            agent_url: Agent's base URL.
+            tasks: List of task dicts to insert.
+            after_task_id: Insert after this task (None = append at end).
+
+        Returns:
+            Insert result dict, or None on failure.
+        """
+        client = await self._get_http_client(agent_url)
+        try:
+            resp = await client.post(
+                f"{agent_url}/taskboard/tasks/insert",
+                json={
+                    "after_task_id": after_task_id,
+                    "tasks": tasks,
+                },
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except Exception:
+            logger.warning(
+                "Failed to insert tasks to %s", agent_url, exc_info=True,
+            )
+            return None
+
+    async def get_agent_taskboard(
+        self,
+        agent_url: str,
+    ) -> dict | None:
+        """Fetch agent's task board state via GET /taskboard.
+
+        Returns:
+            Board state dict, or None on failure.
+        """
+        client = await self._get_http_client(agent_url)
+        try:
+            resp = await client.get(f"{agent_url}/taskboard")
+            resp.raise_for_status()
+            return resp.json()
+        except Exception:
+            logger.warning(
+                "Failed to get taskboard from %s", agent_url, exc_info=True,
+            )
+            return None
+
+    async def execute_board(
+        self,
+        agent_url: str,
+        agent_role: str,
+        context: str,
+        on_task_complete: Any = None,
+        on_task_failed: Any = None,
+    ) -> dict[str, Any]:
+        """Trigger board-driven execution on an agent.
+
+        Sends a single A2A message to the agent. Because the agent's board
+        already has tasks, the executor enters board mode and processes all
+        pending tasks sequentially.
+
+        Per-task progress is reported via ``board-task-*`` artifacts.
+        If *on_task_complete* / *on_task_failed* callbacks are provided
+        they are called with ``(board_task_id, artifact_data)`` for each
+        per-task artifact so the orchestrator can update its topology.
+
+        Args:
+            agent_url: Agent's A2A URL (e.g. ``http://127.0.0.1:8001``).
+            agent_role: Agent role name.
+            context: Supplementary context included in the A2A message.
+            on_task_complete: ``async (task_id, data) -> None`` callback.
+            on_task_failed: ``async (task_id, data) -> None`` callback.
+
+        Returns:
+            Dict with keys: success, task_results, usage, error.
+        """
+        from a2a.client import A2AClient, A2ACardResolver
+        from a2a.types import (
+            Message,
+            MessageSendParams,
+            Part,
+            Role,
+            SendStreamingMessageRequest,
+            Task,
+            TaskArtifactUpdateEvent,
+            TaskStatusUpdateEvent,
+            TextPart,
+        )
+
+        output: dict[str, Any] = {
+            "agent_role": agent_role,
+            "success": False,
+            "task_results": [],
+            "usage": {},
+            "error": "",
+        }
+
+        self.sse.on_agent_status("board", agent_role, "working", "Board execution started")
+
+        try:
+            if agent_url not in self._httpx_clients:
+                import httpx
+                self._httpx_clients[agent_url] = httpx.AsyncClient(
+                    timeout=1800  # board mode can run longer
+                )
+            http_client = self._httpx_clients[agent_url]
+
+            resolver = A2ACardResolver(
+                httpx_client=http_client, base_url=agent_url
+            )
+            card = await resolver.get_agent_card()
+            client = A2AClient(
+                httpx_client=http_client, agent_card=card, url=agent_url
+            )
+
+            request = SendStreamingMessageRequest(
+                id=str(uuid.uuid4()),
+                params=MessageSendParams(
+                    message=Message(
+                        role=Role.user,
+                        parts=[Part(root=TextPart(text=context or "Execute your task board."))],
+                        messageId=str(uuid.uuid4()),
+                    ),
+                ),
+            )
+
+            async for event in client.send_message_streaming(request):
+                result = event.root
+                if hasattr(result, "error"):
+                    output["error"] = str(result.error)
+                    break
+
+                inner = result.result
+
+                if isinstance(inner, TaskStatusUpdateEvent):
+                    state = inner.status.state.value
+                    msg_text = ""
+                    if inner.status.message and inner.status.message.parts:
+                        for part in inner.status.message.parts:
+                            root = (
+                                part.root if hasattr(part, "root") else part
+                            )
+                            if hasattr(root, "text"):
+                                msg_text += root.text
+                    self.sse.on_agent_status(
+                        "board", agent_role, state, msg_text
+                    )
+
+                elif isinstance(inner, TaskArtifactUpdateEvent):
+                    artifact = inner.artifact
+                    art_data = _parse_artifact(artifact)
+                    art_id = art_data.get("artifact_id", "")
+
+                    if art_id.startswith("board-task-"):
+                        # Per-task completion artifact
+                        data = art_data.get("data", {})
+                        board_tid = data.get("board_task_id", "")
+                        task_success = data.get("success", False)
+                        output["task_results"].append(data)
+
+                        if board_tid:
+                            if task_success and on_task_complete:
+                                await on_task_complete(board_tid, data)
+                            elif not task_success and on_task_failed:
+                                await on_task_failed(board_tid, data)
+
+                    elif art_id == "board-summary":
+                        # Final summary
+                        data = art_data.get("data", {})
+                        output["usage"] = data.get("usage", {})
+                        output["task_results"] = (
+                            data.get("task_results", output["task_results"])
+                        )
+
+                elif isinstance(inner, Task):
+                    state = inner.status.state.value
+                    output["success"] = state == "completed"
+                    if not output["success"]:
+                        output["error"] = f"Board execution ended: {state}"
+
+                elif isinstance(inner, Message):
+                    pass  # Final message — already captured in artifacts
+
+            if not output["error"] and output["task_results"]:
+                output["success"] = all(
+                    r.get("success") for r in output["task_results"]
+                )
+
+        except Exception as exc:
+            logger.exception("[%s] Board execution failed", agent_role)
+            output["error"] = str(exc)
+
+        status = "completed" if output["success"] else "failed"
+        self.sse.on_agent_status("board", agent_role, status, "")
+        return output
+
+    async def close(self) -> None:
+        """Close all httpx clients."""
+        for client in self._httpx_clients.values():
+            await client.aclose()
+        self._httpx_clients.clear()
+
+
+def _parse_artifact(artifact: Any) -> dict[str, Any]:
+    """Extract data from an A2A Artifact object."""
+    result: dict[str, Any] = {
+        "artifact_id": getattr(artifact, "artifact_id", ""),
+        "name": getattr(artifact, "name", ""),
+        "text": "",
+        "data": {},
+    }
+    for part in getattr(artifact, "parts", []):
+        root = part.root if hasattr(part, "root") else part
+        if hasattr(root, "text"):
+            result["text"] += root.text
+        elif hasattr(root, "data"):
+            result["data"].update(root.data)
+    return result
+
+
+# -----------------------------------------------------------------------
+# Requirement watcher context (shared mutable state for the watcher task)
+# -----------------------------------------------------------------------
+
+from dataclasses import dataclass, field as dc_field
+
+
+@dataclass
+class _RequirementWatcherContext:
+    """Mutable state shared between the requirement watcher and its handlers.
+
+    Passed by reference to ``_requirement_watcher`` and all ``_handle_*``
+    methods so they can update bookkeeping indices in-place.
+    """
+
+    conversation_id: str
+
+    # Existing graph indices (same objects used by board execution)
+    node_agent: dict[str, str]               # node_id -> agent_id
+    agent_tasks_map: dict[str, list[dict]]   # agent_id -> [task dicts]
+    dependents_map: dict[str, list[tuple[str, str]]]
+    cross_blocks: dict[str, set[str]]
+    completed: set[str]
+
+    # Known requirement state — populated on first change event
+    known_requirement_ids: set[str] = dc_field(default_factory=set)
+    known_requirements: dict[str, dict] = dc_field(default_factory=dict)
+
+    # requirement_id -> list of task_ids created for it
+    requirement_task_map: dict[str, list[str]] = dc_field(default_factory=dict)
+
+    # Tasks whose completion should trigger a rollback insertion
+    # key: in-progress task_id, value: {requirement_id, content, agent_id}
+    pending_rollbacks: dict[str, dict] = dc_field(default_factory=dict)
+
+
+# -----------------------------------------------------------------------
+# Main Container Orchestrator
+# -----------------------------------------------------------------------
+
+class ContainerOrchestrator:
+    """Orchestrate multi-agent execution inside a single container.
+
+    Manages the full lifecycle including multi-round retry:
+    repo init, agent process spawning, DAG execution, branch merging,
+    acceptance validation, retry on failure, and S3 upload.
+
+    All rounds execute within the same container — no need to
+    re-launch containers or involve Celery for retries.
+
+    Args:
+        config: Parsed configuration dict containing:
+            - graph_data: TaskGraph dict (nodes, node_dependencies)
+            - agent_configs: List of agent config dicts
+            - llm_config: LLM credentials and settings
+            - execution_round_id: UUID string
+            - tenant_id: UUID string
+            - project_id: Project ID string
+            - requirement: Original user requirement text
+            - max_rounds: Max retry rounds (default 3)
+            - skip_acceptance: Whether to skip acceptance (default False)
+    """
+
+    # Acceptance threshold: 90% required for PASSED
+    ACCEPTANCE_THRESHOLD = 0.9
+
+    def __init__(self, config: dict[str, Any]) -> None:
+        self.config = config
+        self.execution_round_id = config["execution_round_id"]
+        self.tenant_id = config["tenant_id"]
+        self.project_id = config.get("project_id", "")
+        self.requirement = config.get("requirement", "")
+        self.max_rounds = config.get("max_rounds", 3)
+        self.skip_acceptance = config.get("skip_acceptance", False)
+
+        from .workspace_manager import WorkspaceManager
+        from .process_launcher import ProcessLauncher
+
+        self.workspace = WorkspaceManager(
+            repo_dir="/workspace/repo",
+            worktree_base="/workspace",
+        )
+        self.launcher = ProcessLauncher()
+        self.sse = ContainerSSEBridge(
+            execution_round_id=self.execution_round_id,
+            tenant_id=self.tenant_id,
+            project_id=self.project_id,
+            redis_url=os.environ.get("REDIS_URL", ""),
+        )
+        self.executor = _A2AExecutor(sse=self.sse)
+
+        self._agent_instances: dict[str, Any] = {}
+
+        # --- API Client: for fetching data from Django backend ---
+        from .api_client import HiveCoreAPIClient
+
+        backend_url = config.get(
+            "backend_api_url",
+            os.environ.get("BACKEND_API_URL", ""),
+        )
+        auth_token = config.get(
+            "backend_auth_token",
+            os.environ.get("BACKEND_AUTH_TOKEN", ""),
+        )
+        self.api_client = HiveCoreAPIClient(
+            base_url=backend_url,
+            auth_token=auth_token,
+        ) if backend_url else None
+
+        # --- TaskBoard: project-level task board visible to all agents ---
+        from hivecore_core.ones.task_board import (
+            AgentTaskBoard,
+            ProjectTaskBoard,
+            TaskItem,
+            TaskItemStatus,
+        )
+        from hivecore_core.ones.intent import AcceptanceCriteria
+
+        self.task_board = ProjectTaskBoard(project_id=self.project_id)
+        self.task_board.set_acceptance_criteria(AcceptanceCriteria(
+            description=self.requirement[:500],
+            metrics={"quality": 0.9, "completion": 0.9},
+        ))
+
+        # Shared directory for inter-agent communication
+        self._shared_dir = "/workspace/shared"
+
+        # Subtask → requirement mapping (populated after B.5 expansion)
+        # Key: subtask node_id, Value: set of requirement node_ids
+        self._subtask_to_reqs: dict[str, set[str]] = {}
+        # Requirement → subtask mapping (reverse index)
+        self._req_to_subtasks: dict[str, set[str]] = {}
+
+        # Known requirement IDs — for change detection during execution
+        self._known_requirement_ids: set[str] = set()
+        # Conversation ID — resolved from project during Phase A-1
+        self._conversation_id: str | int = ""
+
+    # ------------------------------------------------------------------
+    # Phase A-1: Fetch project data via API + AA analysis
+    # ------------------------------------------------------------------
+
+    async def _fetch_and_plan(self) -> tuple[dict, list[dict], dict]:
+        """Fetch project data from Django API and build TaskGraph.
+
+        Replaces the Celery-side ``_build_graph_and_configs()``: all AA
+        analysis (requirement parsing, agent selection, graph construction)
+        happens inside the container.
+
+        Returns:
+            Tuple of (graph_data, agent_configs, llm_config).
+
+        Raises:
+            RuntimeError: If API client is not configured or fetch fails.
+        """
+        if not self.api_client:
+            raise RuntimeError(
+                "API client not configured — cannot fetch project data. "
+                "Set backend_api_url in config or BACKEND_API_URL env var."
+            )
+
+        self.sse.on_progress(
+            phase="planning",
+            message="Fetching project data from backend...",
+        )
+
+        # 1. Fetch execution round to get project_id + requirement
+        round_data = await self.api_client.get_execution_round(
+            self.execution_round_id
+        )
+        project_id = round_data.get("project")
+        self.project_id = str(project_id) if project_id else self.project_id
+        self.requirement = round_data.get("requirement_text", "") or self.requirement
+        options = round_data.get("options") or {}
+        self.max_rounds = options.get("max_rounds", self.max_rounds)
+        self.skip_acceptance = options.get("skip_validation", self.skip_acceptance)
+
+        # 2. Fetch project details
+        project_data = await self.api_client.get_project(self.project_id)
+        main_conv = project_data.get("main_conversation")
+        self._conversation_id = (
+            main_conv.get("id") if isinstance(main_conv, dict)
+            else main_conv or ""
+        )
+        artifact_type = project_data.get("artifact_type", "")
+        deliverables = project_data.get("deliverables", [])
+        project_description = project_data.get("description", "")
+
+        # Store in config for downstream phases (acceptance, etc.)
+        self.config["artifact_type"] = artifact_type
+        self.config["deliverables"] = deliverables
+
+        # 3. Fetch requirements
+        requirements_data: list[dict] = []
+        if self._conversation_id:
+            requirements_data = await self.api_client.get_requirements(
+                self._conversation_id
+            )
+        self._known_requirement_ids = {
+            str(r["id"]) for r in requirements_data
+        }
+
+        # 4. Fetch team members
+        team_members = await self.api_client.get_team_members(
+            self.project_id
+        )
+
+        # 5. Fetch files + design sessions (for reference materials)
+        project_files = await self.api_client.get_project_files(
+            self.project_id
+        )
+        design_sessions = await self.api_client.get_design_sessions(
+            self.project_id
+        )
+        self.config["project_files"] = project_files
+        self.config["design_sessions"] = design_sessions
+
+        logger.info(
+            "Fetched project data: %d requirements, %d team members, "
+            "%d files, %d design sessions",
+            len(requirements_data),
+            len(team_members),
+            len(project_files),
+            len(design_sessions),
+        )
+
+        self.sse.on_progress(
+            phase="planning",
+            message=(
+                f"Analyzing {len(requirements_data)} requirements "
+                f"with {len(team_members)} agents..."
+            ),
+        )
+
+        # 6. Build IntentRequest from API data (no Django ORM needed)
+        graph_data, agent_configs = self._build_graph_from_api_data(
+            requirements_data=requirements_data,
+            team_members=team_members,
+            project_description=project_description,
+            artifact_type=artifact_type,
+        )
+
+        # 7. LLM config from env (already available in container)
+        llm_config = self.config.get("llm_config", {})
+        if not llm_config:
+            llm_config = {
+                "anthropic_api_key": os.environ.get("ANTHROPIC_API_KEY", ""),
+                "anthropic_base_url": os.environ.get("ANTHROPIC_BASE_URL", ""),
+                "anthropic_auth_token": os.environ.get("ANTHROPIC_AUTH_TOKEN", ""),
+                "model": os.environ.get("CLAUDE_CODE_MODEL", ""),
+            }
+
+        total_nodes = len(graph_data.get("nodes", []))
+        self.sse.on_progress(
+            phase="planning",
+            message=(
+                f"Task graph built: {total_nodes} task(s), "
+                f"{len(agent_configs)} agent(s)"
+            ),
+            total_tasks=total_nodes,
+        )
+
+        return graph_data, agent_configs, llm_config
+
+    def _build_graph_from_api_data(
+        self,
+        requirements_data: list[dict],
+        team_members: list[dict],
+        project_description: str,
+        artifact_type: str,
+    ) -> tuple[dict, list[dict]]:
+        """Build TaskGraph and agent configs from API response data.
+
+        Equivalent to ``hivecore_runner.build_task_graph_from_requirement``
+        but operates on serialized dicts instead of Django ORM objects.
+
+        Args:
+            requirements_data: Requirements from API (id, content, type,
+                delivery_standards).
+            team_members: Team members from API (agent nested with
+                id, name, agent_no, duty).
+            project_description: Project description text.
+            artifact_type: Project artifact type.
+
+        Returns:
+            Tuple of (graph_data dict, agent_configs list).
+        """
+        from hivecore_core.aa import Requirement as HiveCoreRequirement
+        from hivecore_core.ones.intent import IntentRequest
+        from hivecore_core.ones.task_graph import TaskGraphBuilder
+
+        # --- Build IntentRequest from API data ---
+        requirements: dict[str, HiveCoreRequirement] = {}
+        utterance_parts: list[str] = []
+
+        actionable = [
+            r for r in requirements_data if r.get("type") == "requirement"
+        ]
+        constraints = [
+            r for r in requirements_data
+            if r.get("type") in ("constraint", "preference")
+        ]
+
+        for i, req in enumerate(actionable):
+            req_id = f"req-{req['id']}"
+            content = req.get("content", "")
+            utterance_parts.append(f"{i + 1}. {content}")
+
+            # Build delivery standards text
+            standards = req.get("delivery_standards", [])
+            standards_text = ""
+            if standards:
+                std_items = [
+                    s.get("content", "") if isinstance(s, dict) else str(s)
+                    for s in standards
+                ]
+                standards_text = "; ".join(std_items)
+
+            hc_req = HiveCoreRequirement(
+                tags=self._infer_tags(content, artifact_type),
+                domains=[],
+                notes=content + (
+                    f"\n\nDelivery standards: {standards_text}"
+                    if standards_text else ""
+                ),
+            )
+            requirements[req_id] = hc_req
+
+        # Add constraints to utterance
+        if constraints:
+            utterance_parts.append("\nConstraints:")
+            for c in constraints:
+                utterance_parts.append(f"- {c.get('content', '')}")
+
+        utterance = "\n".join(utterance_parts) or project_description or ""
+        self.requirement = utterance  # Update for downstream
+
+        intent = IntentRequest(
+            user_id=f"project-{self.project_id}",
+            utterance=utterance,
+            project_id=self.project_id,
+            notes=project_description or "",
+            requirements=requirements,
+        )
+
+        # --- Register team members as candidates ---
+        from hivecore_core.aa import (
+            AgentCapabilities,
+            AgentProfile,
+            StaticScore,
+        )
+        from hivecore_core.ones.intent import AssistantOrchestrator
+
+        orchestrator = AssistantOrchestrator()
+        candidate_profiles: list[AgentProfile] = []
+        for tm in team_members:
+            agent_data = tm.get("agent") or {}
+            agent_no = agent_data.get("agent_no", "")
+            agent_name = agent_data.get("name", "")
+            duty = agent_data.get("duty", "")
+
+            if not agent_no:
+                continue
+
+            duty_tags = {
+                t.strip() for t in duty.split(",") if t.strip()
+            }
+            candidate_profiles.append(AgentProfile(
+                agent_id=agent_no,
+                name=agent_name,
+                static_score=StaticScore(
+                    performance=0.5,
+                    recognition=0.5,
+                    brand_certified=0.0,
+                    metaso_generated=(
+                        1.0 if agent_no.startswith("metaso_") else 0.0
+                    ),
+                ),
+                capabilities=AgentCapabilities(
+                    tags=duty_tags,
+                    description=duty,
+                ),
+                is_cold_start=True,
+                s_base=0.8,
+            ))
+        orchestrator.register_candidates(candidate_profiles)
+
+        logger.info(
+            "Registered %d candidates for %d requirements",
+            len(orchestrator._candidates),
+            len(requirements),
+        )
+
+        # --- AA strategy planning ---
+        from hivecore_core.ones.intent import AcceptanceCriteria
+
+        acceptance = AcceptanceCriteria(
+            description=utterance[:500],
+            metrics={"quality": 0.9, "completion": 0.9},
+        )
+
+        try:
+            plan = orchestrator.plan_strategy(
+                intent=intent,
+                acceptance=acceptance,
+            )
+            logger.info(
+                "AA plan: rankings=%d, team_selections=%d, edges=%d",
+                len(plan.rankings),
+                len(plan.team_selections),
+                len(plan.edges),
+            )
+        except Exception as e:
+            logger.warning("AA plan_strategy failed: %s, using fallback", e)
+            plan = self._fallback_assignment(intent, team_members)
+
+        # --- Build TaskGraph ---
+        builder = TaskGraphBuilder()
+        edges = plan.edges
+        graph = builder.build(
+            requirements=plan.requirement_map,
+            rankings=plan.rankings,
+            edges=edges,
+            team_selections=plan.team_selections,
+        )
+
+        # --- Serialize to graph_data ---
+        # Build agent_no → display_name mapping
+        name_map = {}
+        for tm in team_members:
+            agent_data = tm.get("agent") or {}
+            if agent_data.get("agent_no"):
+                name_map[agent_data["agent_no"]] = agent_data.get("name", "")
+
+        nodes_data = []
+        node_dependencies: dict[str, list[str]] = {}
+        for node in graph.nodes():
+            agent_name = (
+                node.metadata.get("agent_name", node.assigned_agent_id)
+                if node.metadata else node.assigned_agent_id
+            )
+            # Resolve display name from team members
+            for tm_no, tm_name in name_map.items():
+                if (node.assigned_agent_id == tm_no
+                        or node.assigned_agent_id in tm_no):
+                    agent_name = tm_name
+                    break
+
+            node_data = {
+                "node_id": node.node_id,
+                "agent_id": node.assigned_agent_id,
+                "agent_no": node.assigned_agent_id,
+                "agent_name": agent_name,
+                "agent_ids": node.assigned_agent_ids,
+                "assigned_agent_ids": node.assigned_agent_ids,
+                "requirement": (
+                    node.requirement.to_dict()
+                    if hasattr(node.requirement, "to_dict")
+                    else str(node.requirement)
+                ),
+                "status": (
+                    node.status.value
+                    if hasattr(node.status, "value")
+                    else str(node.status)
+                ),
+                "metadata": node.metadata or {},
+            }
+            nodes_data.append(node_data)
+            node_dependencies[node.node_id] = sorted(node.dependencies)
+
+        graph_data = {
+            "nodes": nodes_data,
+            "node_dependencies": node_dependencies,
+            "topological_order": graph.topological_order(),
+            "completed_nodes": [],
+        }
+
+        # --- Build agent configs ---
+        seen_roles: dict[str, dict] = {}
+        for node_data in nodes_data:
+            agent_ids = node_data.get("assigned_agent_ids") or []
+            meta = node_data.get("metadata") or {}
+            for aid in agent_ids:
+                if aid not in seen_roles:
+                    if meta.get("is_scaffold"):
+                        seen_roles[aid] = {
+                            "agent_id": aid,
+                            "role": "scaffold",
+                            "system_prompt": self._get_scaffold_prompt(),
+                        }
+                    else:
+                        role = self._agent_id_to_role(aid)
+                        seen_roles[aid] = {
+                            "agent_id": aid,
+                            "role": role,
+                            "system_prompt": self._get_agent_prompt(role),
+                        }
+
+        agent_configs = list(seen_roles.values())
+        if not agent_configs:
+            agent_configs = [{
+                "agent_id": "agent-general",
+                "role": "developer",
+                "system_prompt": "You are a full-stack developer.",
+            }]
+
+        return graph_data, agent_configs
+
+    @staticmethod
+    def _infer_tags(content: str, artifact_type: str = "") -> list[str]:
+        """Infer capability tags from requirement content.
+
+        Args:
+            content: Requirement text.
+            artifact_type: Project artifact type.
+
+        Returns:
+            List of inferred tag strings.
+        """
+        tags: list[str] = []
+        lower = content.lower()
+
+        tag_keywords = {
+            "frontend": ["前端", "页面", "ui", "界面", "react", "vue", "css"],
+            "backend": ["后端", "api", "接口", "数据库", "服务端", "server"],
+            "design": ["设计", "原型", "视觉", "ux", "ui设计"],
+            "mobile": ["移动", "app", "ios", "android", "小程序"],
+            "devops": ["部署", "ci", "docker", "运维", "监控"],
+            "testing": ["测试", "qa", "自动化测试"],
+        }
+        for tag, keywords in tag_keywords.items():
+            if any(kw in lower for kw in keywords):
+                tags.append(tag)
+
+        if artifact_type:
+            tags.append(artifact_type)
+
+        return tags or ["general"]
+
+    @staticmethod
+    def _agent_id_to_role(agent_id: str) -> str:
+        """Convert agent ID to a role name."""
+        role = agent_id.lower()
+        for suffix in ("_agent", "-agent", "_specialist", "-specialist"):
+            role = role.replace(suffix, "")
+        role = role.rstrip("_-0123456789")
+        return role or "developer"
+
+    def _get_scaffold_prompt(self) -> str:
+        """Generate system prompt for the scaffold agent."""
+        return (
+            "You are a project planner. Your job is to analyze the "
+            "requirement and create the initial project structure "
+            "(directory layout, config files, dependencies). "
+            "Do NOT implement features — only scaffold.\n\n"
+            f"Requirement:\n{self.requirement[:2000]}"
+        )
+
+    def _get_agent_prompt(self, role: str) -> str:
+        """Generate system prompt for a work agent."""
+        return (
+            f"You are a {role} developer working on a team project. "
+            "Complete your assigned tasks, write clean code, and "
+            "commit your changes. Coordinate with other agents via "
+            "the shared directory if needed."
+        )
+
+    def _fallback_assignment(
+        self,
+        intent: Any,
+        team_members: list[dict],
+    ) -> Any:
+        """Fallback: round-robin assign requirements to team members.
+
+        Used when AA plan_strategy fails.
+
+        Args:
+            intent: IntentRequest with requirements.
+            team_members: Team member dicts from API.
+
+        Returns:
+            A StrategyPlan-compatible object.
+        """
+        from hivecore_core.aa import (
+            AgentCapabilities,
+            AgentProfile,
+            CandidateRanking,
+            RequirementFitBreakdown,
+            StaticScore,
+        )
+
+        default_score = StaticScore()
+        default_caps = AgentCapabilities()
+
+        agent_profiles: list[AgentProfile] = []
+        for tm in team_members:
+            agent_data = tm.get("agent") or {}
+            agent_no = agent_data.get("agent_no", "")
+            if agent_no:
+                agent_profiles.append(AgentProfile(
+                    agent_id=agent_no,
+                    name=agent_data.get("name", ""),
+                    static_score=default_score,
+                    capabilities=default_caps,
+                    is_cold_start=True,
+                    s_base=0.5,
+                ))
+
+        if not agent_profiles:
+            agent_profiles = [AgentProfile(
+                agent_id="agent-general",
+                name="General Developer",
+                static_score=default_score,
+                capabilities=default_caps,
+                is_cold_start=True,
+                s_base=0.5,
+            )]
+
+        # Simple round-robin
+        rankings: dict[str, CandidateRanking] = {}
+        req_keys = list(intent.requirements.keys())
+        for i, req_id in enumerate(req_keys):
+            profile = agent_profiles[i % len(agent_profiles)]
+            rankings[req_id] = CandidateRanking(
+                profile=profile,
+                s_base=0.5,
+                requirement_fit=RequirementFitBreakdown(
+                    score=0.5,
+                    matched={},
+                    missing={},
+                    partial_matches={},
+                    rationales=["fallback: round-robin assignment"],
+                ),
+                combined_score=0.5,
+                cold_start_slot_reserved=False,
+            )
+
+        # Build a plan-like object
+        class _FallbackPlan:
+            def __init__(self, requirement_map, rankings_, edges_):
+                self.requirement_map = requirement_map
+                self.rankings = rankings_
+                self.team_selections = {}
+                self.edges = edges_
+
+        return _FallbackPlan(
+            requirement_map=intent.requirements,
+            rankings_=rankings,
+            edges_=[],
+        )
+
+    # ------------------------------------------------------------------
+    # Phase A-0: Reference materials (user files + design prototypes)
+    # ------------------------------------------------------------------
+
+    def _prepare_reference_materials(self) -> None:
+        """Download user-uploaded files and design prototypes into shared dir.
+
+        Creates:
+        - /workspace/shared/references/   — user-uploaded documents
+        - /workspace/shared/prototypes/   — design session EPGZ files
+        - /workspace/shared/references/_index.md — manifest for agents
+        """
+        refs_dir = os.path.join(self._shared_dir, "references")
+        proto_dir = os.path.join(self._shared_dir, "prototypes")
+        os.makedirs(refs_dir, exist_ok=True)
+        os.makedirs(proto_dir, exist_ok=True)
+
+        index_lines: list[str] = ["# Reference Materials\n"]
+
+        # --- User-uploaded files ---
+        project_files = self.config.get("project_files", [])
+        if project_files:
+            index_lines.append("## User-Uploaded Files\n")
+
+        for finfo in project_files:
+            name = finfo.get("name", "unknown")
+
+            # Write extracted text as readable reference
+            extracted = finfo.get("extracted_text", "")
+            summary = finfo.get("content_summary", "")
+            if extracted or summary:
+                safe_name = name.replace("/", "_").replace("\\", "_")
+                ref_path = os.path.join(refs_dir, f"{safe_name}.md")
+                with open(ref_path, "w", encoding="utf-8") as f:
+                    f.write(f"# {name}\n\n")
+                    if summary:
+                        f.write(f"## Summary\n\n{summary}\n\n")
+                    if extracted:
+                        f.write(f"## Content\n\n{extracted}\n")
+                index_lines.append(
+                    f"- **{name}** ({finfo.get('file_type', '?')}): "
+                    f"`references/{safe_name}.md`"
+                )
+                logger.info("Reference file: %s → %s", name, ref_path)
+            else:
+                # No text content — just note the file in the index
+                url = finfo.get("url", "")
+                index_lines.append(
+                    f"- **{name}** ({finfo.get('file_type', '?')})"
+                    + (f" — URL: {url}" if url else " — no text content")
+                )
+
+            # Also try to download the raw file from S3 for binary refs
+            url = finfo.get("url", "")
+            if url and not extracted:
+                self._download_s3_url(url, refs_dir, name)
+
+        # --- Design prototypes ---
+        design_sessions = self.config.get("design_sessions", [])
+        if design_sessions:
+            index_lines.append("\n## Design Prototypes\n")
+
+        for ds in design_sessions:
+            sid = ds.get("session_id", "?")
+            pages = ds.get("page_names", [])
+            page_info = ", ".join(pages[:10]) if pages else "no pages"
+            index_lines.append(
+                f"- **Design {sid}** ({ds.get('page_count', 0)} pages: "
+                f"{page_info})"
+            )
+
+            # Write state summary as readable reference
+            state_summary = ds.get("state_summary", {})
+            if state_summary or pages:
+                summary_path = os.path.join(
+                    proto_dir, f"design_{sid[:8]}.md"
+                )
+                with open(summary_path, "w", encoding="utf-8") as f:
+                    f.write(f"# Design Prototype {sid}\n\n")
+                    f.write(f"Pages: {page_info}\n\n")
+                    if state_summary:
+                        f.write("## State Summary\n\n")
+                        f.write(json.dumps(
+                            state_summary, indent=2, ensure_ascii=False
+                        ))
+                        f.write("\n")
+
+            # Download EPGZ from S3 if available
+            epgz_key = ds.get("epgz_s3_key", "")
+            if epgz_key:
+                self._download_s3_key(
+                    epgz_key, proto_dir, f"design_{sid[:8]}.epgz"
+                )
+                index_lines.append(
+                    f"  - EPGZ file: `prototypes/design_{sid[:8]}.epgz`"
+                )
+
+        # Write index file
+        index_path = os.path.join(refs_dir, "_index.md")
+        with open(index_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(index_lines) + "\n")
+
+        total = len(project_files) + len(design_sessions)
+        if total:
+            logger.info(
+                "Prepared %d reference materials (%d files, %d prototypes)",
+                total, len(project_files), len(design_sessions),
+            )
+
+    @staticmethod
+    def _download_s3_url(url: str, target_dir: str, name: str) -> bool:
+        """Download a file from S3/CloudFront URL to target directory."""
+        try:
+            import httpx
+            safe = name.replace("/", "_").replace("\\", "_")
+            path = os.path.join(target_dir, safe)
+            with httpx.Client(timeout=30, follow_redirects=True) as client:
+                resp = client.get(url)
+                if resp.status_code == 200:
+                    with open(path, "wb") as f:
+                        f.write(resp.content)
+                    logger.debug("Downloaded %s → %s", url[:80], path)
+                    return True
+        except Exception as exc:
+            logger.debug("Failed to download %s: %s", url[:80], exc)
+        return False
+
+    @staticmethod
+    def _download_s3_key(
+        s3_key: str, target_dir: str, filename: str,
+    ) -> bool:
+        """Download a file from S3 by key to target directory."""
+        try:
+            import boto3
+            bucket = os.environ.get("S3_MEDIA_BUCKET", "hivecore-media")
+            s3 = boto3.client("s3")
+            path = os.path.join(target_dir, filename)
+            s3.download_file(bucket, s3_key, path)
+            logger.debug("Downloaded s3://%s/%s → %s", bucket, s3_key, path)
+            return True
+        except Exception as exc:
+            logger.debug(
+                "Failed to download s3 key %s: %s", s3_key[:80], exc
+            )
+        return False
+
+    async def run(self) -> dict[str, Any]:
+        """Execute the full orchestration pipeline with multi-round retry.
+
+        Runs up to ``max_rounds`` iterations of:
+            execute → merge → accept → (retry if score < 90%)
+
+        Returns:
+            Result dict with keys: success, summary, acceptance,
+            files, s3_keys, rounds, total_rounds.
+        """
+        # Phase A-1: Fetch data from API and build TaskGraph (new mode)
+        # Or use pre-built graph_data from config (legacy mode)
+        if "graph_data" in self.config:
+            # Legacy mode: Celery already built the graph
+            graph_data = self.config["graph_data"]
+            agent_configs = self.config["agent_configs"]
+            llm_config = self.config.get("llm_config", {})
+        else:
+            # New mode: fetch from API and build graph in-container
+            graph_data, agent_configs, llm_config = await self._fetch_and_plan()
+
+        # Phase A-0: Download user-uploaded files and design prototypes
+        self._prepare_reference_materials()
+
+        acceptance_feedback: list[str] | None = self.config.get(
+            "acceptance_feedback"
+        )
+        rounds_history: list[dict] = []
+        final_result: dict[str, Any] = {
+            "success": False,
+            "summary": "",
+            "acceptance": {},
+            "files": [],
+            "s3_keys": {},
+            "file_details": [],
+            "rounds": [],
+            "total_rounds": 0,
+        }
+
+        self.sse.on_execution_started()
+
+        try:
+            for round_num in range(1, self.max_rounds + 1):
+                self.sse.on_progress(
+                    phase="round_start",
+                    message=f"Round {round_num}/{self.max_rounds}",
+                )
+                logger.info(
+                    "=== Round %d/%d ===", round_num, self.max_rounds
+                )
+
+                round_result = await self._execute_single_round(
+                    graph_data,
+                    agent_configs,
+                    llm_config,
+                    acceptance_feedback,
+                    round_num,
+                )
+                rounds_history.append(round_result)
+
+                acceptance = round_result.get("acceptance", {})
+                score = acceptance.get("score", 0)
+                status = acceptance.get("status", "skipped")
+
+                # Check if passed
+                if (
+                    round_result.get("success")
+                    and (
+                        status in ("passed", "skipped")
+                        or score >= self.ACCEPTANCE_THRESHOLD
+                    )
+                ):
+                    logger.info(
+                        "Round %d passed (score=%.0f%%)",
+                        round_num, score * 100,
+                    )
+                    final_result.update({
+                        "success": True,
+                        "acceptance": acceptance,
+                        "files": round_result.get("files", []),
+                        "s3_keys": round_result.get("s3_keys", {}),
+                        "file_details": round_result.get("file_details", []),
+                        "outputs": round_result.get("outputs", []),
+                    })
+                    break
+
+                # Check if execution itself failed (not just acceptance)
+                if not round_result.get("execution_ok"):
+                    logger.error(
+                        "Round %d execution failed, stopping retries",
+                        round_num,
+                    )
+                    final_result["acceptance"] = acceptance
+                    final_result["outputs"] = round_result.get("outputs", [])
+                    break
+
+                # Not passed — prepare feedback for next round
+                if round_num < self.max_rounds:
+                    acceptance_feedback = acceptance.get(
+                        "recommendations", []
+                    )
+                    checks = acceptance.get("checks", [])
+                    failed_checks = [
+                        f"{c.get('name', '')}: {c.get('reason', '')}"
+                        for c in checks
+                        if not c.get("passed", True)
+                    ]
+                    acceptance_feedback = (acceptance_feedback or []) + failed_checks
+
+                    # Per-requirement feedback for targeted retry
+                    per_req = acceptance.get("per_requirement", {})
+                    for rid, rdata in per_req.items():
+                        if isinstance(rdata, dict) and not rdata.get("passed", True):
+                            reason = rdata.get("reason", "failed")
+                            acceptance_feedback.append(
+                                f"Requirement [{rid}]: {reason}"
+                            )
+
+                    if not acceptance_feedback:
+                        acceptance_feedback = [
+                            f"Round {round_num} scored {score:.0%}, "
+                            "below 90% threshold."
+                        ]
+
+                    self.sse.on_progress(
+                        phase="retrying",
+                        message=(
+                            f"Round {round_num} acceptance {score:.0%} "
+                            f"< 90%, retrying ({round_num + 1}/"
+                            f"{self.max_rounds})..."
+                        ),
+                    )
+                    logger.info(
+                        "Round %d scored %.0f%%, retrying with %d feedback items",
+                        round_num, score * 100, len(acceptance_feedback),
+                    )
+
+                    # Cleanup for next round.
+                    # Score >= 50%: keep code, fix incrementally.
+                    # Score < 50%: code is fundamentally broken, start fresh.
+                    await self._cleanup_round(preserve_code=score >= 0.5)
+                else:
+                    logger.info(
+                        "Round %d scored %.0f%%, max rounds reached",
+                        round_num, score * 100,
+                    )
+                    # Upload whatever we have from the last round
+                    final_result.update({
+                        "success": True,  # execution succeeded, just acceptance < threshold
+                        "acceptance": acceptance,
+                        "files": round_result.get("files", []),
+                        "s3_keys": round_result.get("s3_keys", {}),
+                        "file_details": round_result.get("file_details", []),
+                        "outputs": round_result.get("outputs", []),
+                    })
+
+            # Build summary
+            final_result["rounds"] = rounds_history
+            final_result["total_rounds"] = len(rounds_history)
+            acc = final_result.get("acceptance", {})
+            final_result["summary"] = (
+                f"{len(rounds_history)} round(s), "
+                f"final acceptance: {acc.get('score', 0):.0%} "
+                f"({acc.get('status', 'unknown')})"
+            )
+
+            self.sse.on_progress(
+                phase="completed",
+                message=final_result["summary"],
+                progress_percent=100,
+            )
+            # Terminal event: tells SSE view to close connection
+            self.sse.on_execution_completed()
+
+        except Exception as exc:
+            logger.exception("Container orchestration failed")
+            final_result["summary"] = (
+                f"{type(exc).__name__}: {str(exc)[:500]}"
+            )
+            self.sse.on_progress(
+                phase="failed", message=final_result["summary"]
+            )
+            self.sse.on_execution_failed(str(exc))
+
+        finally:
+            await self._cleanup()
+
+        return final_result
+
+    async def _execute_single_round(
+        self,
+        graph_data: dict,
+        agent_configs: list[dict],
+        llm_config: dict,
+        acceptance_feedback: list[str] | None,
+        round_num: int,
+    ) -> dict[str, Any]:
+        """Execute one complete round: init → execute → merge → accept → upload.
+
+        Returns:
+            Round result dict with keys: execution_ok, success,
+            outputs, acceptance, files, s3_keys.
+        """
+        round_result: dict[str, Any] = {
+            "round": round_num,
+            "execution_ok": False,
+            "success": False,
+            "outputs": [],
+            "acceptance": {},
+            "files": [],
+            "s3_keys": {},
+        }
+
+        # Inject feedback into config for context builder
+        self.config["acceptance_feedback"] = acceptance_feedback
+
+        # Phase A: Init repo
+        self.sse.on_progress(
+            phase="init",
+            message=f"[Round {round_num}] Initialising workspace...",
+        )
+        self.workspace.init_repo()
+
+        # Phase B + C: Execute TaskGraph
+        outputs = await self._execute_task_graph(
+            graph_data, agent_configs, llm_config
+        )
+        round_result["outputs"] = outputs
+
+        succeeded = [o for o in outputs if o["success"]]
+        failed = [o for o in outputs if not o["success"]]
+
+        if not succeeded:
+            round_result["acceptance"] = {
+                "status": "failed",
+                "score": 0,
+                "recommendations": [
+                    f"[{o['agent_role']}] {o['error'][:200]}"
+                    for o in failed
+                ],
+            }
+            return round_result
+
+        round_result["execution_ok"] = True
+
+        # Phase D: Smart Merge
+        self.sse.on_progress(
+            phase="merging",
+            message=f"[Round {round_num}] Merging agent branches...",
+        )
+        merge = await self._smart_merge(llm_config, round_num)
+
+        if not merge.success:
+            round_result["acceptance"] = {
+                "status": "failed",
+                "score": 0,
+                "recommendations": [
+                    f"Merge conflict in: {', '.join(merge.conflict_files[:10])}"
+                ],
+            }
+            return round_result
+
+        # Phase E: Acceptance
+        if self.skip_acceptance:
+            acceptance = {"status": "skipped", "score": 1.0, "recommendations": []}
+        else:
+            self.sse.on_progress(
+                phase="acceptance",
+                message=f"[Round {round_num}] Running acceptance...",
+            )
+            acceptance = await self._run_acceptance(llm_config)
+
+        round_result["acceptance"] = acceptance
+        score = acceptance.get("score", 0)
+
+        # Phase F: Upload (always upload, even if acceptance < threshold)
+        self.sse.on_progress(
+            phase="uploading",
+            message=f"[Round {round_num}] Uploading artifacts...",
+        )
+        files = self.workspace.list_merged_files()
+        round_result["files"] = files
+
+        s3_keys, file_details = await self._upload_to_s3(files)
+        round_result["s3_keys"] = s3_keys
+        round_result["file_details"] = file_details
+
+        # Determine success
+        round_result["success"] = (
+            acceptance.get("status") in ("passed", "skipped")
+            or score >= self.ACCEPTANCE_THRESHOLD
+        )
+
+        return round_result
+
+    async def _cleanup_round(self, *, preserve_code: bool = False) -> None:
+        """Clean up between retry rounds.
+
+        Args:
+            preserve_code: If True, keep the merged code on main and only
+                clean up worktrees/agents. Agents in the next round work
+                on top of existing code (incremental fix). If False,
+                delete everything and start from scratch.
+        """
+        # Stop all running agent processes
+        instances = list(self._agent_instances.values())
+        if instances:
+            await self.launcher.stop_all(instances)
+        self._agent_instances.clear()
+
+        # Reset launcher port counter
+        self.launcher._next_port = self.launcher.base_port
+
+        # Remove worktrees (always — agents get fresh worktrees each round)
+        self.workspace.cleanup()
+
+        if preserve_code:
+            # Keep repo_dir with merged code on main.
+            # Next round's scaffold will skip (already committed),
+            # and agents will branch from the existing main.
+            self.config["_incremental_round"] = True
+            logger.info("Incremental retry: preserving code on main branch")
+        else:
+            # Full reset — blow away everything
+            self.config.pop("_incremental_round", None)
+            import shutil
+            if os.path.exists(self.workspace.repo_dir):
+                shutil.rmtree(self.workspace.repo_dir)
+            os.makedirs(self.workspace.repo_dir, exist_ok=True)
+            logger.info("Full retry: repo wiped for fresh start")
+
+    # ------------------------------------------------------------------
+    # Phase B + C: Agent execution with worktree lifecycle
+    # ------------------------------------------------------------------
+
+    async def _execute_task_graph(
+        self,
+        graph_data: dict,
+        agent_configs: list[dict],
+        llm_config: dict,
+    ) -> list[dict]:
+        """Execute the TaskGraph with worktree-aware lifecycle.
+
+        1. Start scaffold agent on main branch
+        2. Execute scaffold node
+        3. Create worktrees for remaining agents
+        4. Start remaining agents on their worktrees
+        5. Execute remaining nodes in topological order
+        """
+        from hivecore_core.ones.task_board import TaskItem
+
+        nodes = graph_data.get("nodes", [])
+        node_ids = {n.get("node_id", "") for n in nodes}
+        dep_map: dict[str, set[str]] = {}
+        for node in nodes:
+            nid = node.get("node_id", "")
+            raw_deps = set(
+                graph_data.get("node_dependencies", {}).get(nid, [])
+            )
+            dep_map[nid] = raw_deps & node_ids
+
+        # Separate scaffold from non-scaffold nodes
+        scaffold_node = None
+        work_nodes = []
+        for node in nodes:
+            meta = node.get("metadata", {}) or {}
+            if meta.get("is_scaffold"):
+                scaffold_node = node
+            else:
+                work_nodes.append(node)
+
+        # Build agent_id -> config lookup
+        config_map = {c["agent_id"]: c for c in agent_configs}
+
+        # --- Phase 1: Populate ProjectTaskBoard from graph_data ---
+        for node in nodes:
+            nid = node.get("node_id", "")
+            req_text = node.get("requirement", "")
+            if isinstance(req_text, dict):
+                req_text = (
+                    req_text.get("description")
+                    or req_text.get("notes")
+                    or str(req_text)
+                )
+            agent_ids = (
+                node.get("assigned_agent_ids")
+                or node.get("agent_ids")
+                or []
+            )
+            agent_id = agent_ids[0] if agent_ids else "unassigned"
+            meta = node.get("metadata", {}) or {}
+            role = meta.get("agent_name", agent_id)
+
+            task_item = TaskItem(
+                task_id=nid, description=req_text[:300]
+            )
+            self.task_board.assign_task_to_agent(
+                task_item, agent_id, role
+            )
+
+        # Create shared directory for inter-agent communication
+        for subdir in ("contracts", "messages", "references", "prototypes"):
+            os.makedirs(
+                os.path.join(self._shared_dir, subdir), exist_ok=True
+            )
+
+        all_outputs: list[dict] = []
+        completed: set[str] = set()
+        total = len(nodes)
+
+        # Emit topology snapshot for frontend task graph visualisation
+        agent_map = {c["agent_id"]: c.get("role", c["agent_id"])
+                     for c in agent_configs}
+        self.sse.on_topology_init(graph_data, agent_map)
+
+        self.sse.on_progress(
+            phase="executing",
+            total_tasks=total,
+            message=f"Executing {total} task(s)...",
+        )
+
+        # --- Scaffold phase (on main branch) ---
+        # In incremental retry mode, scaffold already ran in a previous
+        # round — skip it.  We detect this by checking if repo has more
+        # than the initial empty commit.
+        skip_scaffold = False
+        if scaffold_node and self.config.get("_incremental_round"):
+            try:
+                ret = self.workspace._run_git(
+                    "rev-list", "--count", "HEAD", check=False,
+                )
+                commit_count = int(ret.stdout.strip() or "0")
+                if commit_count > 1:
+                    skip_scaffold = True
+                    nid = scaffold_node["node_id"]
+                    completed.add(nid)
+                    self.sse.on_topology_update(nid, "completed")
+                    all_outputs.append({
+                        "node_id": nid,
+                        "agent_role": "scaffold",
+                        "success": True,
+                        "output_text": "(reused from previous round)",
+                        "artifacts": [],
+                        "usage": {},
+                        "error": "",
+                    })
+                    logger.info(
+                        "Incremental round: skipping scaffold (already committed)"
+                    )
+            except Exception:
+                pass  # Fall through to normal scaffold execution
+
+        if scaffold_node and not skip_scaffold:
+            nid = scaffold_node["node_id"]
+            agent_ids = (
+                scaffold_node.get("assigned_agent_ids")
+                or scaffold_node.get("agent_ids")
+                or []
+            )
+            agent_id = agent_ids[0] if agent_ids else "scaffold"
+            cfg = config_map.get(agent_id, {})
+
+            self.sse.on_topology_update(
+                nid, "running",
+                started_at=datetime.now(timezone.utc).isoformat(),
+            )
+
+            # Start scaffold agent on main branch repo_dir
+            instance = await self.launcher.start_agent(
+                agent_id=agent_id,
+                role=cfg.get("role", "scaffold"),
+                system_prompt=cfg.get("system_prompt", ""),
+                workspace_dir=self.workspace.repo_dir,
+                **{k: v for k, v in llm_config.items()
+                   if k not in ("agent_id", "role", "system_prompt",
+                                "workspace_dir")},
+            )
+            ready = await self.launcher.wait_for_agents([instance])
+
+            if not ready:
+                all_outputs.append({
+                    "node_id": nid,
+                    "agent_role": "scaffold",
+                    "success": False,
+                    "output_text": "",
+                    "artifacts": [],
+                    "usage": {},
+                    "error": "Scaffold agent failed to start",
+                })
+                return all_outputs
+
+            self._agent_instances[agent_id] = instance
+
+            context = self._build_context(scaffold_node, self.requirement, [])
+            output = await self.executor.execute_node(
+                nid, instance.url, instance.role, context
+            )
+
+            # Task-level validation: check for errors and retry once
+            output = await self._validate_and_retry(
+                output, nid, instance, scaffold_node,
+            )
+            all_outputs.append(output)
+
+            if output["success"]:
+                completed.add(nid)
+                self.sse.on_topology_update(nid, "completed")
+                if nid in self.task_board.global_tasks:
+                    self.task_board.global_tasks[nid].complete(
+                        output.get("output_text", "")[:200]
+                    )
+            else:
+                self.sse.on_topology_update(nid, "failed")
+                if nid in self.task_board.global_tasks:
+                    self.task_board.global_tasks[nid].fail(
+                        output.get("error", "")[:200]
+                    )
+
+            # Stop scaffold agent (done with it)
+            await self.launcher.stop_agent(instance)
+
+        # --- Create worktrees and start work agents ---
+        work_agent_ids = set()
+        for node in work_nodes:
+            aids = (
+                node.get("assigned_agent_ids")
+                or node.get("agent_ids")
+                or []
+            )
+            work_agent_ids.update(aids)
+
+        # Pre-compute agent roles and ports for team_peers injection
+        agent_port_map: dict[str, dict] = {}
+        current_port = self.launcher._next_port
+        for aid in sorted(work_agent_ids):
+            cfg = config_map.get(aid, {})
+            agent_port_map[aid] = {
+                "url": f"http://127.0.0.1:{current_port}",
+                "role": cfg.get("role", aid),
+            }
+            current_port += 1
+
+        agent_instances: list = []
+        for aid in work_agent_ids:
+            cfg = config_map.get(aid, {})
+            role = cfg.get("role", aid)
+
+            wt_path = self.workspace.create_worktree(aid)
+
+            # Build team_peers excluding self
+            peers = {
+                k: v for k, v in agent_port_map.items() if k != aid
+            }
+            team_peers_json = json.dumps(peers, ensure_ascii=False)
+
+            inst = await self.launcher.start_agent(
+                agent_id=aid,
+                role=role,
+                system_prompt=cfg.get("system_prompt", ""),
+                workspace_dir=wt_path,
+                team_peers=team_peers_json,
+                **{k: v for k, v in llm_config.items()
+                   if k not in ("agent_id", "role", "system_prompt",
+                                "workspace_dir", "team_peers")},
+            )
+            agent_instances.append(inst)
+
+        ready_agents = await self.launcher.wait_for_agents(agent_instances)
+        for inst in ready_agents:
+            self._agent_instances[inst.agent_id] = inst
+
+        if not ready_agents and work_nodes:
+            logger.error("No work agents became ready")
+
+        # --- Phase B.5: Planning Phase (agents propose plans, AA reviews) ---
+        enable_planning = self.config.get("enable_planning", True)
+        if enable_planning and ready_agents and work_nodes:
+            self.sse.on_progress(
+                phase="planning",
+                message="Agents creating execution plans...",
+            )
+            agent_plans = await self._run_planning_phase(
+                work_nodes, config_map, llm_config,
+            )
+
+            if agent_plans:
+                approved, review_feedback = await self._run_aa_review(
+                    agent_plans, llm_config,
+                )
+                if not approved and review_feedback:
+                    logger.info("AA review requested adjustments, re-planning")
+                    agent_plans = await self._run_planning_phase(
+                        work_nodes, config_map, llm_config,
+                        review_feedback=review_feedback,
+                    )
+
+                # Merge confirmed plans into TaskBoard
+                for agent_id, board in agent_plans.items():
+                    self.task_board.agent_boards[agent_id] = board
+
+                # Expand graph: replace requirement nodes with subtask nodes
+                expanded_graph, expanded_work = (
+                    self._expand_graph_with_subtasks(
+                        graph_data, work_nodes, agent_plans, config_map,
+                    )
+                )
+                # Update graph_data and work_nodes for execution
+                graph_data = expanded_graph
+                work_nodes = expanded_work
+                # Rebuild dep_map from expanded graph
+                expanded_node_ids = {
+                    n.get("node_id", "") for n in graph_data["nodes"]
+                }
+                dep_map = {}
+                for n in graph_data["nodes"]:
+                    nid = n.get("node_id", "")
+                    raw = set(
+                        graph_data["node_dependencies"].get(nid, [])
+                    )
+                    dep_map[nid] = raw & expanded_node_ids
+
+                # Re-emit topology with expanded graph
+                self.sse.on_topology_init(graph_data, agent_map)
+
+                self.sse.on_progress(
+                    phase="planning",
+                    message=(
+                        f"Planning complete: {len(agent_plans)} agent(s), "
+                        f"{len(expanded_work)} subtask(s) to execute"
+                    ),
+                )
+
+        # --- Push tasks to agent task boards ---
+        # Group work nodes by assigned agent.  Tasks with unmet cross-agent
+        # dependencies start as "blocked"; the orchestrator will PATCH them
+        # to "pending" once their deps complete.
+        node_agent: dict[str, str] = {}   # node_id -> agent_id
+        agent_tasks_map: dict[str, list[dict]] = {}
+        for node in work_nodes:
+            nid = node.get("node_id", "")
+            aids = (
+                node.get("assigned_agent_ids")
+                or node.get("agent_ids")
+                or []
+            )
+            agent_id = aids[0] if aids else ""
+            if not agent_id:
+                continue
+            node_agent[nid] = agent_id
+
+            # Determine initial status: if all deps are completed or belong
+            # to the same agent (same board will order them), start as pending.
+            # If any dep is from a different agent and not yet completed, block.
+            deps = dep_map.get(nid, set())
+            cross_agent_deps = {
+                d for d in deps
+                if d not in completed
+                and node_agent.get(d, agent_id) != agent_id
+            }
+            initial_status = "blocked" if cross_agent_deps else "pending"
+
+            req_text = node.get("requirement", "")
+            if isinstance(req_text, dict):
+                req_text = (
+                    req_text.get("description")
+                    or req_text.get("notes")
+                    or str(req_text)
+                )
+            meta = node.get("metadata", {}) or {}
+            task_dict = {
+                "task_id": nid,
+                "description": req_text[:500],
+                "status": initial_status,
+                "parent_task_id": meta.get("parent_requirement_id"),
+                "metadata": {
+                    k: str(v) for k, v in meta.items()
+                    if k in (
+                        "is_subtask", "parent_requirement_id",
+                        "agent_name", "is_scaffold",
+                    )
+                },
+            }
+            agent_tasks_map.setdefault(agent_id, []).append(task_dict)
+
+        # Push to all agents
+        push_coros = []
+        for aid, task_list in agent_tasks_map.items():
+            inst = self._agent_instances.get(aid)
+            if inst:
+                push_coros.append(
+                    self.executor.push_tasks_to_agent(inst.url, task_list)
+                )
+        if push_coros:
+            await asyncio.gather(*push_coros, return_exceptions=True)
+            logger.info(
+                "Pushed tasks to %d agent board(s)", len(push_coros),
+            )
+
+        # --- Build cross-agent dependency index ---
+        # For each node, which nodes in OTHER agents are blocking it?
+        # When a node completes, look up who to unblock.
+        #   dependents_map[completed_nid] = [(blocked_nid, blocked_agent_id)]
+        dependents_map: dict[str, list[tuple[str, str]]] = {}
+        remaining_nodes = {n["node_id"]: n for n in work_nodes}
+        for nid, agent_id in node_agent.items():
+            for dep_nid in dep_map.get(nid, set()):
+                dep_agent = node_agent.get(dep_nid, "")
+                if dep_agent and dep_agent != agent_id:
+                    dependents_map.setdefault(dep_nid, []).append(
+                        (nid, agent_id)
+                    )
+
+        # Track which tasks are still blocked by cross-agent deps.
+        # Key: blocked_nid, Value: set of dep nids from other agents
+        # not yet completed.
+        cross_blocks: dict[str, set[str]] = {}
+        for nid, agent_id in node_agent.items():
+            deps = dep_map.get(nid, set())
+            x_deps = {
+                d for d in deps
+                if d not in completed
+                and node_agent.get(d, agent_id) != agent_id
+            }
+            if x_deps:
+                cross_blocks[nid] = x_deps
+
+        # --- Callbacks for board-mode per-task completion ---
+
+        async def _on_board_task_complete(
+            board_task_id: str, data: dict,
+        ) -> None:
+            """Called when an agent completes a board task."""
+            completed.add(board_task_id)
+            self.sse.on_topology_update(board_task_id, "completed")
+            if board_task_id in self.task_board.global_tasks:
+                self.task_board.global_tasks[board_task_id].complete(
+                    str(data.get("output", ""))[:200]
+                )
+            self._check_requirement_completion(board_task_id, completed)
+
+            # Unblock dependent tasks on OTHER agents
+            for blocked_nid, blocked_aid in dependents_map.get(
+                board_task_id, []
+            ):
+                if blocked_nid in cross_blocks:
+                    cross_blocks[blocked_nid].discard(board_task_id)
+                    if not cross_blocks[blocked_nid]:
+                        # All cross-agent deps met — unblock
+                        del cross_blocks[blocked_nid]
+                        inst = self._agent_instances.get(blocked_aid)
+                        if inst:
+                            logger.info(
+                                "Unblocking task %s on agent %s",
+                                blocked_nid, blocked_aid,
+                            )
+                            asyncio.create_task(
+                                self.executor.update_agent_task(
+                                    inst.url, blocked_nid,
+                                    status="pending",
+                                )
+                            )
+
+            # Check for pending rollbacks (requirement deleted/modified
+            # while this task was in_progress)
+            if hasattr(self, "_watcher_ctx") and self._watcher_ctx:
+                rb_info = self._watcher_ctx.pending_rollbacks.pop(
+                    board_task_id, None,
+                )
+                if rb_info:
+                    logger.info(
+                        "Task %s completed but requirement was "
+                        "removed/modified — inserting rollback",
+                        board_task_id,
+                    )
+                    asyncio.create_task(
+                        self._insert_rollback_task(
+                            rb_info["agent_id"],
+                            board_task_id,
+                            rb_info.get("requirement_content", ""),
+                            str(data.get("output", ""))[:300],
+                            self._watcher_ctx,
+                        )
+                    )
+
+            # Emit per-node output for downstream consumption
+            node = remaining_nodes.get(board_task_id, {})
+            aids = (
+                node.get("assigned_agent_ids")
+                or node.get("agent_ids")
+                or []
+            )
+            agent_role = aids[0] if aids else ""
+            all_outputs.append({
+                "node_id": board_task_id,
+                "agent_role": agent_role,
+                "success": True,
+                "output_text": str(data.get("output", ""))[:10_000],
+                "artifacts": [],
+                "usage": data.get("usage", {}),
+                "error": "",
+            })
+
+        async def _on_board_task_failed(
+            board_task_id: str, data: dict,
+        ) -> None:
+            """Called when an agent fails a board task."""
+            self.sse.on_topology_update(board_task_id, "failed")
+            if board_task_id in self.task_board.global_tasks:
+                self.task_board.global_tasks[board_task_id].fail(
+                    str(data.get("error", ""))[:200]
+                )
+            node = remaining_nodes.get(board_task_id, {})
+            aids = (
+                node.get("assigned_agent_ids")
+                or node.get("agent_ids")
+                or []
+            )
+            agent_role = aids[0] if aids else ""
+            all_outputs.append({
+                "node_id": board_task_id,
+                "agent_role": agent_role,
+                "success": False,
+                "output_text": "",
+                "artifacts": [],
+                "usage": data.get("usage", {}),
+                "error": str(data.get("error", ""))[:2000],
+            })
+
+        # --- Execute: board mode per agent, concurrently ---
+        board_coros = []
+        board_agents: list[str] = []
+        for aid in agent_tasks_map:
+            inst = self._agent_instances.get(aid)
+            if not inst:
+                # Mark all this agent's tasks as failed
+                for td in agent_tasks_map[aid]:
+                    all_outputs.append({
+                        "node_id": td["task_id"],
+                        "agent_role": aid,
+                        "success": False,
+                        "output_text": "",
+                        "artifacts": [],
+                        "usage": {},
+                        "error": f"Agent {aid} not found",
+                    })
+                continue
+
+            cfg = config_map.get(aid, {})
+
+            # Mark all pending (non-blocked) tasks as running in topology
+            for td in agent_tasks_map[aid]:
+                if td["status"] == "pending":
+                    self.sse.on_topology_update(
+                        td["task_id"], "running",
+                        started_at=datetime.now(timezone.utc).isoformat(),
+                    )
+
+            # Build supplementary context from the overall requirement
+            context = self._build_context(
+                {"requirement": self.requirement, "metadata": {}},
+                self.requirement,
+                all_outputs,
+            )
+
+            board_coros.append(
+                self.executor.execute_board(
+                    agent_url=inst.url,
+                    agent_role=inst.role,
+                    context=context,
+                    on_task_complete=_on_board_task_complete,
+                    on_task_failed=_on_board_task_failed,
+                )
+            )
+            board_agents.append(aid)
+
+        if board_coros:
+            self.sse.on_progress(
+                phase="executing",
+                message=(
+                    f"Board execution started for {len(board_coros)} agent(s)"
+                ),
+            )
+
+            # Start requirement change watcher concurrently
+            watcher_task: asyncio.Task | None = None
+            if self.api_client and self.config.get("conversation_id"):
+                watcher_ctx = _RequirementWatcherContext(
+                    conversation_id=str(self.config["conversation_id"]),
+                    node_agent=node_agent,
+                    agent_tasks_map=agent_tasks_map,
+                    dependents_map=dependents_map,
+                    cross_blocks=cross_blocks,
+                    completed=completed,
+                )
+                # Build initial requirement task mapping from graph metadata
+                for nid, tasks_list in agent_tasks_map.items():
+                    for td in tasks_list:
+                        meta = td.get("metadata", {})
+                        rid = meta.get("parent_requirement_id", "")
+                        if rid:
+                            watcher_ctx.requirement_task_map.setdefault(
+                                str(rid), [],
+                            ).append(td["task_id"])
+                # Make context accessible to callbacks
+                self._watcher_ctx = watcher_ctx
+                watcher_task = asyncio.create_task(
+                    self._requirement_watcher(watcher_ctx)
+                )
+            else:
+                self._watcher_ctx = None
+
+            board_results = await asyncio.gather(
+                *board_coros, return_exceptions=True
+            )
+
+            # --- Graceful watcher shutdown + post-execution rollback ---
+            if watcher_task is not None:
+                # Grace period: let watcher process any buffered events
+                # before cancelling.  The debounce is 3s, so 5s gives
+                # enough margin for the final event + API calls.
+                _WATCHER_GRACE_SECONDS = 5
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(watcher_task),
+                        timeout=_WATCHER_GRACE_SECONDS,
+                    )
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    pass
+                # Now cancel if still running
+                if not watcher_task.done():
+                    watcher_task.cancel()
+                    try:
+                        await watcher_task
+                    except asyncio.CancelledError:
+                        pass
+
+                # Post-execution: check for pending_rollbacks that were
+                # never consumed by _on_board_task_complete (race B).
+                if self._watcher_ctx:
+                    leftover = dict(self._watcher_ctx.pending_rollbacks)
+                    if leftover:
+                        logger.info(
+                            "Post-execution: %d pending rollback(s) from "
+                            "tasks that completed during watcher processing",
+                            len(leftover),
+                        )
+                        for tid, rb_info in leftover.items():
+                            await self._insert_rollback_task(
+                                rb_info["agent_id"],
+                                tid,
+                                rb_info.get("requirement_content", ""),
+                                "",  # output unavailable post-execution
+                                self._watcher_ctx,
+                            )
+
+                    # Collect all rollback task IDs that were inserted
+                    rollback_tids_by_agent: dict[str, list[str]] = {}
+                    for tid, aid in self._watcher_ctx.node_agent.items():
+                        if tid.startswith("rollback-"):
+                            rollback_tids_by_agent.setdefault(
+                                aid, [],
+                            ).append(tid)
+
+                    # Check which rollbacks are still pending (never
+                    # executed because the agent's board loop exited).
+                    for aid, rb_tids in rollback_tids_by_agent.items():
+                        inst = self._agent_instances.get(aid)
+                        if not inst:
+                            continue
+                        try:
+                            board_data = (
+                                await self.executor.get_agent_taskboard(
+                                    inst.url,
+                                )
+                            )
+                        except Exception:
+                            continue
+                        unexecuted = [
+                            t for t in board_data.get("tasks", [])
+                            if t["task_id"] in rb_tids
+                            and t.get("status") == "pending"
+                        ]
+                        if unexecuted:
+                            logger.info(
+                                "Re-triggering agent %s for %d unexecuted "
+                                "rollback task(s)",
+                                aid, len(unexecuted),
+                            )
+                            try:
+                                result = await asyncio.wait_for(
+                                    self.executor.execute_board(
+                                        agent_url=inst.url,
+                                        agent_role=inst.role,
+                                        context=(
+                                            "Follow-up: execute remaining "
+                                            "rollback tasks on your board."
+                                        ),
+                                        on_task_complete=(
+                                            _on_board_task_complete
+                                        ),
+                                        on_task_failed=(
+                                            _on_board_task_failed
+                                        ),
+                                    ),
+                                    timeout=300,
+                                )
+                            except asyncio.TimeoutError:
+                                logger.warning(
+                                    "Rollback re-trigger timed out for "
+                                    "agent %s", aid,
+                                )
+                            except Exception:
+                                logger.exception(
+                                    "Rollback re-trigger failed for "
+                                    "agent %s", aid,
+                                )
+
+            for aid, res in zip(board_agents, board_results):
+                if isinstance(res, Exception):
+                    logger.error(
+                        "Board execution failed for agent %s: %s", aid, res,
+                    )
+                elif isinstance(res, dict) and not res.get("success"):
+                    logger.warning(
+                        "Agent %s board completed with failures: %s",
+                        aid, res.get("error", ""),
+                    )
+
+        return all_outputs
+
+    # ------------------------------------------------------------------
+    # Requirement change watcher (Redis Pub/Sub)
+    # ------------------------------------------------------------------
+
+    async def _requirement_watcher(
+        self,
+        ctx: "_RequirementWatcherContext",
+    ) -> None:
+        """Subscribe to execution channel and handle requirement changes.
+
+        Runs as a concurrent asyncio task alongside board execution.
+        Filters for ``requirement_changed`` events and delegates to
+        :meth:`_handle_requirement_change`.
+        """
+        redis_url = os.environ.get("REDIS_URL", "")
+        if not redis_url:
+            logger.info("No REDIS_URL — requirement watcher disabled")
+            return
+
+        channel = f"execution:{self.execution_round_id}"
+        logger.info("Requirement watcher subscribing to %s", channel)
+
+        try:
+            import redis as _redis
+
+            client = _redis.from_url(redis_url)
+            pubsub = client.pubsub()
+            pubsub.subscribe(channel)
+        except Exception as exc:
+            logger.warning("Requirement watcher Redis connect failed: %s", exc)
+            return
+
+        # Debounce: wait before processing to batch rapid changes
+        _DEBOUNCE_SECONDS = 3.0
+        pending_event: dict | None = None
+        last_event_time: float = 0
+
+        try:
+            while True:
+                msg = await asyncio.to_thread(
+                    pubsub.get_message, ignore_subscribe_messages=True,
+                    timeout=2.0,
+                )
+                if msg and msg.get("type") == "message":
+                    try:
+                        event = json.loads(msg["data"])
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    if event.get("type") == "requirement_changed":
+                        pending_event = event
+                        last_event_time = time.monotonic()
+
+                # Process debounced event
+                if (
+                    pending_event is not None
+                    and time.monotonic() - last_event_time >= _DEBOUNCE_SECONDS
+                ):
+                    try:
+                        await self._handle_requirement_change(
+                            pending_event["data"], ctx,
+                        )
+                    except Exception:
+                        logger.exception("Failed to handle requirement change")
+                    pending_event = None
+
+        except asyncio.CancelledError:
+            # Process any remaining buffered event before exit
+            if pending_event is not None:
+                try:
+                    await self._handle_requirement_change(
+                        pending_event["data"], ctx,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to handle final requirement change"
+                    )
+            raise
+        finally:
+            try:
+                pubsub.unsubscribe()
+                pubsub.close()
+                client.close()
+            except Exception:
+                pass
+
+    async def _handle_requirement_change(
+        self,
+        event_data: dict,
+        ctx: "_RequirementWatcherContext",
+    ) -> None:
+        """Process a requirement change event.
+
+        Fetches the current requirement list from Django and diffs against
+        the known set.  Dispatches to specific handlers:
+        - created: assign to agent + insert new tasks
+        - deleted: cancel pending tasks + insert rollback tasks
+        - updated: cancel pending + rollback completed + insert new tasks
+
+        Args:
+            event_data: The ``data`` payload from the requirement_changed event.
+            ctx: Shared mutable context for the watcher.
+        """
+        if not self.api_client:
+            return
+
+        change_type = event_data.get("change_type", "")
+        req_id = str(event_data.get("requirement_id", ""))
+        logger.info(
+            "Requirement change: %s id=%s", change_type, req_id,
+        )
+
+        self.sse.on_progress(
+            phase="requirement_change",
+            message=f"Requirement {change_type}: {req_id}",
+        )
+
+        # Fetch current full requirement list for diff
+        try:
+            current_reqs = await self.api_client.get_requirements(
+                ctx.conversation_id,
+            )
+        except Exception:
+            logger.exception("Failed to fetch requirements for diff")
+            return
+
+        current_ids = {str(r["id"]) for r in current_reqs}
+        known_ids = set(ctx.known_requirement_ids)
+
+        added = [r for r in current_reqs if str(r["id"]) not in known_ids]
+        removed = [rid for rid in known_ids if rid not in current_ids]
+
+        if added:
+            await self._handle_new_requirements(added, ctx)
+        if removed:
+            await self._handle_removed_requirements(removed, ctx)
+
+        # Handle updated (known ID still exists but content may have changed)
+        if change_type == "updated" and req_id in known_ids and req_id in current_ids:
+            updated_req = next(
+                (r for r in current_reqs if str(r["id"]) == req_id), None,
+            )
+            if updated_req:
+                await self._handle_modified_requirement(updated_req, ctx)
+
+        # Update known state
+        ctx.known_requirement_ids = {str(r["id"]) for r in current_reqs}
+        ctx.known_requirements = {str(r["id"]): r for r in current_reqs}
+
+    async def _handle_new_requirements(
+        self,
+        new_reqs: list[dict],
+        ctx: "_RequirementWatcherContext",
+    ) -> None:
+        """Handle newly added requirements by creating tasks on agents.
+
+        Uses simple tag-matching against running agents (no full AA cycle).
+        """
+        for req in new_reqs:
+            req_id = str(req["id"])
+            content = req.get("content", "")
+            logger.info("New requirement %s: %s", req_id, content[:80])
+
+            # Simple agent selection: assign to the first available agent
+            # (container has limited agents; full AA is overkill here)
+            target_agent_id = self._select_agent_for_requirement(req, ctx)
+            if not target_agent_id:
+                logger.warning(
+                    "No agent available for new requirement %s", req_id,
+                )
+                continue
+
+            inst = self._agent_instances.get(target_agent_id)
+            if not inst:
+                continue
+
+            task_id = f"hotfix-req{req_id}-{target_agent_id}"
+            task_dict = {
+                "task_id": task_id,
+                "description": content[:500],
+                "status": "pending",
+                "metadata": {
+                    "requirement_id": req_id,
+                    "change_type": "new_requirement",
+                },
+            }
+
+            try:
+                await self.executor.insert_tasks_to_agent(
+                    inst.url, [task_dict], after_task_id=None,
+                )
+                # Track mapping
+                ctx.requirement_task_map.setdefault(req_id, []).append(task_id)
+                ctx.node_agent[task_id] = target_agent_id
+                logger.info(
+                    "Inserted task %s on agent %s for new requirement",
+                    task_id, target_agent_id,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to insert task for new requirement %s", req_id,
+                )
+
+    async def _handle_removed_requirements(
+        self,
+        removed_ids: list[str],
+        ctx: "_RequirementWatcherContext",
+    ) -> None:
+        """Handle removed requirements.
+
+        - pending/blocked tasks: mark cancelled (agent skips)
+        - completed tasks: insert rollback task on same agent
+        - in_progress tasks: leave alone, insert rollback after completion
+        """
+        for req_id in removed_ids:
+            task_ids = ctx.requirement_task_map.get(req_id, [])
+            if not task_ids:
+                # Try to find tasks by metadata scan on boards
+                task_ids = self._find_tasks_for_requirement(req_id, ctx)
+
+            req_content = ""
+            known_req = ctx.known_requirements.get(req_id)
+            if known_req:
+                req_content = known_req.get("content", "")
+
+            for tid in task_ids:
+                agent_id = ctx.node_agent.get(tid, "")
+                inst = self._agent_instances.get(agent_id)
+                if not inst:
+                    continue
+
+                # Get task status from agent board
+                try:
+                    board_data = await self.executor.get_agent_taskboard(
+                        inst.url,
+                    )
+                    task_info = next(
+                        (t for t in board_data.get("tasks", [])
+                         if t["task_id"] == tid),
+                        None,
+                    )
+                except Exception:
+                    logger.warning("Failed to get board for agent %s", agent_id)
+                    continue
+
+                if not task_info:
+                    continue
+
+                status = task_info.get("status", "")
+
+                if status in ("pending", "blocked"):
+                    # Cancel — agent will skip
+                    try:
+                        await self.executor.update_agent_task(
+                            inst.url, tid, status="cancelled",
+                        )
+                        logger.info("Cancelled task %s (was %s)", tid, status)
+                    except Exception:
+                        logger.warning("Failed to cancel task %s", tid)
+
+                elif status == "completed":
+                    # Insert rollback task
+                    output = task_info.get("output", "")
+                    await self._insert_rollback_task(
+                        agent_id, tid, req_content, output, ctx,
+                    )
+
+                elif status == "in_progress":
+                    # Check if the task actually completed during the
+                    # debounce window (race: board callback already fired
+                    # before watcher processed the event).
+                    if tid in ctx.completed:
+                        output = task_info.get("output", "")
+                        await self._insert_rollback_task(
+                            agent_id, tid, req_content, output, ctx,
+                        )
+                    else:
+                        # Genuinely in progress — defer rollback to the
+                        # _on_board_task_complete callback.
+                        ctx.pending_rollbacks.setdefault(tid, {
+                            "requirement_id": req_id,
+                            "requirement_content": req_content,
+                            "agent_id": agent_id,
+                        })
+
+    async def _handle_modified_requirement(
+        self,
+        updated_req: dict,
+        ctx: "_RequirementWatcherContext",
+    ) -> None:
+        """Handle a modified requirement.
+
+        - Cancel pending/blocked tasks for old version
+        - Insert rollback tasks for completed tasks
+        - Insert new tasks with updated content
+        """
+        req_id = str(updated_req["id"])
+        new_content = updated_req.get("content", "")
+
+        task_ids = ctx.requirement_task_map.get(req_id, [])
+        if not task_ids:
+            task_ids = self._find_tasks_for_requirement(req_id, ctx)
+
+        old_content = ""
+        known_req = ctx.known_requirements.get(req_id)
+        if known_req:
+            old_content = known_req.get("content", "")
+
+        # If content hasn't changed, skip
+        if old_content == new_content:
+            return
+
+        logger.info(
+            "Requirement %s modified, processing %d existing tasks",
+            req_id, len(task_ids),
+        )
+
+        rollback_needed = False
+        for tid in task_ids:
+            agent_id = ctx.node_agent.get(tid, "")
+            inst = self._agent_instances.get(agent_id)
+            if not inst:
+                continue
+
+            try:
+                board_data = await self.executor.get_agent_taskboard(inst.url)
+                task_info = next(
+                    (t for t in board_data.get("tasks", [])
+                     if t["task_id"] == tid),
+                    None,
+                )
+            except Exception:
+                continue
+
+            if not task_info:
+                continue
+
+            status = task_info.get("status", "")
+
+            if status in ("pending", "blocked"):
+                try:
+                    await self.executor.update_agent_task(
+                        inst.url, tid, status="cancelled",
+                    )
+                except Exception:
+                    pass
+
+            elif status == "completed":
+                rollback_needed = True
+                output = task_info.get("output", "")
+                await self._insert_rollback_task(
+                    agent_id, tid, old_content, output, ctx,
+                )
+
+            elif status == "in_progress":
+                if tid in ctx.completed:
+                    rollback_needed = True
+                    output = task_info.get("output", "")
+                    await self._insert_rollback_task(
+                        agent_id, tid, old_content, output, ctx,
+                    )
+                else:
+                    ctx.pending_rollbacks.setdefault(tid, {
+                        "requirement_id": req_id,
+                        "requirement_content": old_content,
+                        "agent_id": agent_id,
+                    })
+
+        # Insert new tasks with updated content
+        target_agent_id = self._select_agent_for_requirement(
+            updated_req, ctx,
+        )
+        if not target_agent_id:
+            return
+
+        inst = self._agent_instances.get(target_agent_id)
+        if not inst:
+            return
+
+        new_task_id = f"hotfix-req{req_id}-v2-{target_agent_id}"
+        task_dict = {
+            "task_id": new_task_id,
+            "description": new_content[:500],
+            "status": "pending",
+            "metadata": {
+                "requirement_id": req_id,
+                "change_type": "updated_requirement",
+            },
+        }
+
+        try:
+            await self.executor.insert_tasks_to_agent(
+                inst.url, [task_dict], after_task_id=None,
+            )
+            ctx.requirement_task_map.setdefault(req_id, []).append(
+                new_task_id,
+            )
+            ctx.node_agent[new_task_id] = target_agent_id
+        except Exception:
+            logger.exception(
+                "Failed to insert updated task for requirement %s", req_id,
+            )
+
+    async def _insert_rollback_task(
+        self,
+        agent_id: str,
+        original_task_id: str,
+        requirement_content: str,
+        task_output: str,
+        ctx: "_RequirementWatcherContext",
+    ) -> None:
+        """Insert a rollback task for a completed task whose requirement was
+        removed or modified.
+        """
+        inst = self._agent_instances.get(agent_id)
+        if not inst:
+            return
+
+        rollback_id = f"rollback-{original_task_id}"
+        description = (
+            f"Rollback task {original_task_id}.\n\n"
+            f"The original requirement has been removed or changed.\n"
+            f"Original requirement: {requirement_content[:300]}\n"
+            f"Original task output: {task_output[:300]}\n\n"
+            f"Please revert or remove the files and code changes "
+            f"produced by the original task."
+        )
+
+        task_dict = {
+            "task_id": rollback_id,
+            "description": description,
+            "status": "pending",
+            "metadata": {
+                "type": "rollback",
+                "rollback_for": original_task_id,
+            },
+        }
+
+        try:
+            await self.executor.insert_tasks_to_agent(
+                inst.url, [task_dict], after_task_id=None,
+            )
+            ctx.node_agent[rollback_id] = agent_id
+            logger.info(
+                "Inserted rollback task %s on agent %s",
+                rollback_id, agent_id,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to insert rollback task for %s", original_task_id,
+            )
+
+    def _select_agent_for_requirement(
+        self,
+        req: dict,
+        ctx: "_RequirementWatcherContext",
+    ) -> str | None:
+        """Simple agent selection for a hot-inserted requirement.
+
+        Uses the agent with the fewest tasks. Full AA is not run because
+        the container has a fixed set of agents.
+
+        Returns:
+            Agent ID or None.
+        """
+        if not ctx.agent_tasks_map:
+            return None
+        # Pick agent with fewest total tasks
+        best_aid = min(
+            ctx.agent_tasks_map.keys(),
+            key=lambda aid: len(ctx.agent_tasks_map.get(aid, [])),
+        )
+        return best_aid
+
+    @staticmethod
+    def _find_tasks_for_requirement(
+        req_id: str,
+        ctx: "_RequirementWatcherContext",
+    ) -> list[str]:
+        """Find task IDs associated with a requirement from the task map."""
+        return ctx.requirement_task_map.get(req_id, [])
+
+    # ------------------------------------------------------------------
+    # Task-level validation
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _check_output_errors(output_text: str) -> str | None:
+        """Check agent output for error markers.
+
+        Returns:
+            Error description if found, None if output looks clean.
+        """
+        if not output_text:
+            return None
+
+        if "[ERROR]" in output_text:
+            idx = output_text.find("[ERROR]")
+            snippet = output_text[idx : idx + 300].split("\n")[0]
+            return f"Agent reported error: {snippet}"
+
+        if "[TIMEOUT:STALLED]" in output_text:
+            idx = output_text.find("[TIMEOUT:STALLED]")
+            snippet = output_text[idx : idx + 300].split("\n")[0]
+            return f"Task stalled: {snippet}"
+
+        return None
+
+    async def _validate_and_retry(
+        self,
+        output: dict[str, Any],
+        node_id: str,
+        instance: Any,
+        node: dict,
+    ) -> dict[str, Any]:
+        """Validate task output and retry once if errors are detected.
+
+        Checks for [ERROR] or [TIMEOUT:STALLED] markers in the output.
+        If found, sends a fix prompt to the same agent and returns the
+        new output. Only retries once — not a loop.
+
+        Args:
+            output: Result dict from execute_node.
+            node_id: TaskGraph node ID.
+            instance: Running AgentInstance.
+            node: TaskGraph node dict.
+
+        Returns:
+            Original or fixed output dict.
+        """
+        if not output["success"]:
+            return output
+
+        error_desc = self._check_output_errors(output.get("output_text", ""))
+        if not error_desc:
+            return output
+
+        logger.info(
+            "[%s] Task-level validation failed: %s — sending fix task",
+            node_id, error_desc[:100],
+        )
+        self.sse.on_agent_status(
+            node_id, output.get("agent_role", ""),
+            "working", f"Fixing: {error_desc[:80]}...",
+        )
+
+        requirement = node.get("requirement", "")
+        if isinstance(requirement, dict):
+            requirement = (
+                requirement.get("description")
+                or requirement.get("notes")
+                or str(requirement)
+            )
+
+        fix_prompt = (
+            "## Fix Required\n\n"
+            f"Your previous output for task `{node_id}` contained an error:\n\n"
+            f"> {error_desc}\n\n"
+            f"## Original Requirement\n\n{requirement}\n\n"
+            "## Instructions\n\n"
+            "1. Analyze the error and fix the root cause\n"
+            "2. Run verification commands to confirm the fix works\n"
+            "3. Commit your changes\n\n"
+            "Only fix the error — do not rewrite unrelated code."
+        )
+
+        try:
+            fix_output = await self.executor.execute_node(
+                node_id=f"{node_id}-fix",
+                agent_url=instance.url,
+                agent_role=instance.role,
+                context=fix_prompt,
+            )
+            if fix_output["success"]:
+                # Check the fix output for errors too (but no more retries)
+                fix_error = self._check_output_errors(
+                    fix_output.get("output_text", "")
+                )
+                if fix_error:
+                    logger.warning(
+                        "[%s] Fix attempt still has errors: %s",
+                        node_id, fix_error[:100],
+                    )
+                    # Mark original as failed since fix didn't help
+                    output["success"] = False
+                    output["error"] = error_desc
+                    return output
+
+                logger.info("[%s] Fix succeeded", node_id)
+                # Merge fix info into original output
+                output["output_text"] += (
+                    "\n\n--- Fix Applied ---\n"
+                    + fix_output.get("output_text", "")
+                )
+                return output
+
+            logger.warning("[%s] Fix task failed", node_id)
+            output["success"] = False
+            output["error"] = error_desc
+            return output
+
+        except Exception as exc:
+            logger.warning(
+                "[%s] Fix task exception: %s", node_id, exc,
+            )
+            output["success"] = False
+            output["error"] = error_desc
+            return output
+
+    # ------------------------------------------------------------------
+    # Phase B.5: Agent Planning + AA Review
+    # ------------------------------------------------------------------
+
+    async def _run_planning_phase(
+        self,
+        work_nodes: list[dict],
+        config_map: dict[str, dict],
+        llm_config: dict,
+        review_feedback: str | None = None,
+    ) -> dict[str, "AgentTaskBoard"]:
+        """Ask each agent to create its own execution plan.
+
+        Each agent receives the full ProjectTaskBoard and proposes
+        subtasks. Plans are collected for AA review.
+
+        Args:
+            work_nodes: Non-scaffold task nodes.
+            config_map: agent_id -> config dict.
+            llm_config: LLM credentials.
+            review_feedback: Optional feedback from AA review (re-plan).
+
+        Returns:
+            Dict of agent_id -> AgentTaskBoard with proposed subtasks.
+        """
+        from hivecore_core.ones.task_board import AgentTaskBoard, TaskItem
+
+        project_summary = self.task_board.to_summary()
+        plans: dict[str, AgentTaskBoard] = {}
+
+        # Group nodes by agent
+        agent_nodes: dict[str, list[dict]] = {}
+        for node in work_nodes:
+            aids = (
+                node.get("assigned_agent_ids")
+                or node.get("agent_ids")
+                or []
+            )
+            agent_id = aids[0] if aids else ""
+            if agent_id:
+                agent_nodes.setdefault(agent_id, []).append(node)
+
+        # Build planning prompts and send concurrently
+        coros = []
+        agent_ids_ordered: list[str] = []
+
+        for agent_id, nodes in agent_nodes.items():
+            inst = self._agent_instances.get(agent_id)
+            if not inst:
+                continue
+
+            # Build requirement descriptions for this agent
+            req_parts = []
+            for node in nodes:
+                nid = node.get("node_id", "")
+                req_text = node.get("requirement", "")
+                if isinstance(req_text, dict):
+                    req_text = (
+                        req_text.get("description")
+                        or req_text.get("notes")
+                        or str(req_text)
+                    )
+                req_parts.append(f"- [{nid}] {req_text[:300]}")
+
+            # Team info
+            team_lines = []
+            for aid, other_inst in self._agent_instances.items():
+                if aid != agent_id:
+                    team_lines.append(
+                        f"- {other_inst.role} ({aid}): {other_inst.url}"
+                    )
+
+            prompt = (
+                "## Planning Phase\n\n"
+                "You are creating an execution plan. Do NOT write any code yet.\n\n"
+                f"## Project Task Board\n\n{project_summary}\n\n"
+                f"## Your Assigned Requirements\n\n"
+                + "\n".join(req_parts)
+                + "\n\n"
+            )
+
+            if team_lines:
+                prompt += (
+                    "## Team Members (A2A Endpoints)\n\n"
+                    + "\n".join(team_lines)
+                    + "\n\n"
+                )
+
+            prompt += (
+                "## Shared Directory\n\n"
+                f"- `{self._shared_dir}/contracts/` — API schemas and "
+                "interface agreements\n"
+                f"- `{self._shared_dir}/messages/` — notes to other agents\n"
+            )
+
+            # Reference materials — user-uploaded files
+            refs_index = os.path.join(
+                self._shared_dir, "references", "_index.md"
+            )
+            if os.path.isfile(refs_index):
+                prompt += (
+                    f"- `{self._shared_dir}/references/` — **User-uploaded "
+                    "reference files** (requirements docs, specs, images). "
+                    f"Read `{refs_index}` for the full manifest.\n"
+                    "\n**IMPORTANT**: Review the reference files BEFORE "
+                    "planning. They contain the user's original documents "
+                    "and may define requirements, constraints, or data "
+                    "schemas that affect your plan.\n"
+                )
+
+            # Design prototypes
+            proto_dir = os.path.join(self._shared_dir, "prototypes")
+            if os.path.isdir(proto_dir) and os.listdir(proto_dir):
+                prompt += (
+                    f"- `{proto_dir}/` — **UI/UX design prototypes** from "
+                    "the requirement phase. Review for visual design "
+                    "guidance, page layouts, and component specifications.\n"
+                )
+
+            prompt += "\n"
+
+            if review_feedback:
+                prompt += (
+                    "## AA Review Feedback (address these issues)\n\n"
+                    f"{review_feedback}\n\n"
+                )
+
+            prompt += (
+                '## Output Format\n\n'
+                'Output EXACTLY this JSON block:\n'
+                '```json\n'
+                '{\n'
+                '  "subtasks": [\n'
+                '    {"id": "sub-1", "description": "...", '
+                '"files": ["path/to/file.py"]},\n'
+                '    {"id": "sub-2", "description": "...", '
+                '"depends_on": ["sub-1"], "files": ["..."]}\n'
+                '  ],\n'
+                '  "dependencies_on_others": [\n'
+                '    {"agent": "agent-id", "what": "API schema", '
+                '"blocking": false}\n'
+                '  ],\n'
+                '  "estimated_files": ["src/models.py", "src/api.py"]\n'
+                '}\n'
+                '```\n\n'
+                'Rules:\n'
+                '- Only plan what is assigned to you\n'
+                '- Be specific about files you will create/modify\n'
+                '- Declare dependencies on other agents if any\n'
+            )
+
+            coros.append(
+                self.executor.execute_node(
+                    node_id=f"plan-{agent_id}",
+                    agent_url=inst.url,
+                    agent_role=inst.role,
+                    context=prompt,
+                )
+            )
+            agent_ids_ordered.append(agent_id)
+
+        if not coros:
+            return plans
+
+        results = await asyncio.gather(*coros, return_exceptions=True)
+
+        for agent_id, res in zip(agent_ids_ordered, results):
+            if isinstance(res, Exception) or not isinstance(res, dict):
+                logger.warning(
+                    "[%s] Planning failed: %s", agent_id, res
+                )
+                continue
+            if not res.get("success"):
+                logger.warning(
+                    "[%s] Planning task failed: %s",
+                    agent_id, res.get("error", "")[:200],
+                )
+                continue
+
+            # Parse plan from output
+            output_text = res.get("output_text", "")
+            plan_data = self._parse_plan_output(output_text)
+
+            cfg = config_map.get(agent_id, {})
+            board = AgentTaskBoard(
+                agent_id=agent_id,
+                agent_name=cfg.get("role", agent_id),
+                role=cfg.get("role", "developer"),
+            )
+
+            for st in plan_data.get("subtasks", []):
+                task = TaskItem(
+                    task_id=st.get("id", f"sub-{agent_id}"),
+                    description=st.get("description", ""),
+                    metadata={
+                        "files": ",".join(st.get("files", [])),
+                        "depends_on": ",".join(st.get("depends_on", [])),
+                    },
+                )
+                board.add_task(task)
+
+            # Store cross-agent dependencies in metadata
+            deps = plan_data.get("dependencies_on_others", [])
+            if deps:
+                board.tasks.setdefault("_meta", TaskItem(
+                    task_id="_meta",
+                    description="Agent dependencies metadata",
+                ))
+                board.tasks["_meta"].metadata["cross_deps"] = json.dumps(
+                    deps, ensure_ascii=False
+                )
+
+            plans[agent_id] = board
+            logger.info(
+                "[%s] Plan: %d subtasks, %d files",
+                agent_id,
+                len(plan_data.get("subtasks", [])),
+                len(plan_data.get("estimated_files", [])),
+            )
+
+        return plans
+
+    @staticmethod
+    def _parse_plan_output(output: str) -> dict[str, Any]:
+        """Extract JSON plan from agent output."""
+        import re
+
+        json_match = re.search(
+            r"```(?:json)?\s*\n(.*?)\n```", output, re.DOTALL
+        )
+        if json_match:
+            try:
+                return json.loads(json_match.group(1))
+            except json.JSONDecodeError:
+                pass
+
+        try:
+            return json.loads(output.strip())
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+        return {"subtasks": [], "estimated_files": []}
+
+    def _expand_graph_with_subtasks(
+        self,
+        graph_data: dict[str, Any],
+        work_nodes: list[dict],
+        agent_plans: dict[str, "AgentTaskBoard"],
+        config_map: dict[str, dict],
+    ) -> tuple[dict[str, Any], list[dict]]:
+        """Expand graph_data by replacing work nodes with subtask nodes.
+
+        Each agent's planned subtasks become individual executable nodes.
+        The original requirement nodes are removed from the execution graph
+        but tracked via _req_to_subtasks / _subtask_to_reqs mappings so
+        that requirement-level completion can be derived.
+
+        Subtask intra-agent dependencies (depends_on within the same agent)
+        are converted to graph edges. Cross-agent dependencies declared in
+        ``dependencies_on_others`` are resolved to the last subtask of the
+        target agent (conservative: wait until that agent finishes).
+
+        Nodes without plans (agent didn't produce subtasks) are kept as-is.
+
+        Args:
+            graph_data: Original graph dict with nodes + node_dependencies.
+            work_nodes: Non-scaffold nodes from the original graph.
+            agent_plans: agent_id -> AgentTaskBoard from B.5 planning.
+            config_map: agent_id -> config dict.
+
+        Returns:
+            Tuple of (expanded_graph_data, expanded_work_nodes).
+        """
+        original_deps = graph_data.get("node_dependencies", {})
+        work_node_map = {n["node_id"]: n for n in work_nodes}
+
+        # Group work nodes by agent
+        agent_work_nodes: dict[str, list[str]] = {}
+        for node in work_nodes:
+            aids = (
+                node.get("assigned_agent_ids")
+                or node.get("agent_ids")
+                or []
+            )
+            agent_id = aids[0] if aids else ""
+            if agent_id:
+                agent_work_nodes.setdefault(agent_id, []).append(
+                    node["node_id"]
+                )
+
+        expanded_nodes: list[dict] = []
+        expanded_deps: dict[str, list[str]] = {}
+        # Track last subtask per agent for cross-agent dependency resolution
+        agent_last_subtask: dict[str, str] = {}
+        # Track first subtask per agent (inherits original node's incoming deps)
+        agent_first_subtasks: dict[str, list[str]] = {}
+
+        # Nodes that had no plan — keep original
+        kept_node_ids: set[str] = set()
+
+        for agent_id, req_node_ids in agent_work_nodes.items():
+            board = agent_plans.get(agent_id)
+            subtasks = [
+                (tid, t) for tid, t in (board.tasks if board else {}).items()
+                if tid != "_meta"
+            ] if board else []
+
+            if not subtasks:
+                # No plan for this agent — keep original nodes
+                for nid in req_node_ids:
+                    kept_node_ids.add(nid)
+                    expanded_nodes.append(work_node_map[nid])
+                    # Preserve original dependencies
+                    orig = original_deps.get(nid, [])
+                    if orig:
+                        expanded_deps[nid] = list(orig)
+                continue
+
+            # Build subtask nodes
+            cfg = config_map.get(agent_id, {})
+            subtask_id_map: dict[str, str] = {}  # local id -> global id
+            first_ids: list[str] = []
+            last_id = ""
+
+            for task_id, task_item in subtasks:
+                # Global subtask node_id: agent_id/local_id
+                global_id = f"{agent_id}/{task_id}"
+                subtask_id_map[task_id] = global_id
+
+                subtask_node = {
+                    "node_id": global_id,
+                    "requirement": task_item.description,
+                    "assigned_agent_ids": [agent_id],
+                    "agent_ids": [agent_id],
+                    "metadata": {
+                        "agent_name": cfg.get("role", agent_id),
+                        "is_subtask": True,
+                        "parent_reqs": ",".join(req_node_ids),
+                        "files": task_item.metadata.get("files", ""),
+                    },
+                }
+                expanded_nodes.append(subtask_node)
+
+                # Map subtask → requirements
+                self._subtask_to_reqs[global_id] = set(req_node_ids)
+                for rid in req_node_ids:
+                    self._req_to_subtasks.setdefault(rid, set()).add(
+                        global_id
+                    )
+
+                # Intra-agent dependencies
+                local_deps = task_item.metadata.get("depends_on", "")
+                dep_ids = [
+                    d.strip() for d in local_deps.split(",") if d.strip()
+                ]
+                resolved = []
+                for d in dep_ids:
+                    if d in subtask_id_map:
+                        resolved.append(subtask_id_map[d])
+                if resolved:
+                    expanded_deps[global_id] = resolved
+                else:
+                    first_ids.append(global_id)
+
+                last_id = global_id
+
+            if not first_ids:
+                # All subtasks had depends_on — first created is the root
+                first_ids = [subtask_id_map[subtasks[0][0]]]
+
+            agent_first_subtasks[agent_id] = first_ids
+            agent_last_subtask[agent_id] = last_id
+
+        # Resolve original inter-node dependencies for expanded subtasks.
+        # If original REQ-B depended on REQ-A, then first subtasks of REQ-B's
+        # agent should depend on last subtask of REQ-A's agent.
+        node_to_agent: dict[str, str] = {}
+        for agent_id, nids in agent_work_nodes.items():
+            for nid in nids:
+                node_to_agent[nid] = agent_id
+
+        # Scaffold node IDs for dependency resolution
+        scaffold_ids = {
+            n["node_id"] for n in graph_data.get("nodes", [])
+            if (n.get("metadata") or {}).get("is_scaffold")
+        }
+
+        for agent_id, first_ids in agent_first_subtasks.items():
+            # Collect all original deps of this agent's requirement nodes
+            incoming_agents: set[str] = set()
+            for nid in agent_work_nodes.get(agent_id, []):
+                for dep_nid in original_deps.get(nid, []):
+                    dep_agent = node_to_agent.get(dep_nid, "")
+                    if dep_agent and dep_agent != agent_id:
+                        incoming_agents.add(dep_agent)
+                    elif dep_nid in kept_node_ids or dep_nid in scaffold_ids:
+                        # Depend on kept/scaffold node directly
+                        for fid in first_ids:
+                            expanded_deps.setdefault(fid, []).append(dep_nid)
+
+            for dep_agent in incoming_agents:
+                dep_last = agent_last_subtask.get(dep_agent)
+                if dep_last:
+                    for fid in first_ids:
+                        expanded_deps.setdefault(fid, []).append(dep_last)
+
+        # Resolve cross-agent dependencies from planning output
+        for agent_id, board in agent_plans.items():
+            meta = board.tasks.get("_meta")
+            if not meta:
+                continue
+            cross_deps_raw = meta.metadata.get("cross_deps", "")
+            if not cross_deps_raw:
+                continue
+            try:
+                cross_deps = json.loads(cross_deps_raw)
+            except (json.JSONDecodeError, ValueError):
+                continue
+
+            first_ids = agent_first_subtasks.get(agent_id, [])
+            for dep in cross_deps:
+                target_agent = dep.get("agent", "")
+                blocking = dep.get("blocking", False)
+                if not blocking or not target_agent:
+                    continue
+                dep_last = agent_last_subtask.get(target_agent)
+                if dep_last:
+                    for fid in first_ids:
+                        existing = expanded_deps.setdefault(fid, [])
+                        if dep_last not in existing:
+                            existing.append(dep_last)
+
+        # Merge scaffold node (unchanged) back into expanded graph
+        scaffold_nodes = [
+            n for n in graph_data.get("nodes", [])
+            if (n.get("metadata") or {}).get("is_scaffold")
+        ]
+
+        all_nodes = scaffold_nodes + expanded_nodes
+        # Scaffold deps stay as-is
+        for sn in scaffold_nodes:
+            sid = sn["node_id"]
+            orig = original_deps.get(sid, [])
+            if orig:
+                expanded_deps.setdefault(sid, list(orig))
+
+        expanded_graph = {
+            "nodes": all_nodes,
+            "node_dependencies": expanded_deps,
+        }
+
+        expanded_work = [
+            n for n in expanded_nodes
+            if not (n.get("metadata") or {}).get("is_scaffold")
+        ]
+
+        logger.info(
+            "Graph expanded: %d original nodes -> %d subtask nodes "
+            "(%d requirement mappings)",
+            len(work_nodes),
+            len(expanded_work),
+            len(self._req_to_subtasks),
+        )
+
+        return expanded_graph, expanded_work
+
+    def _check_requirement_completion(
+        self,
+        subtask_id: str,
+        completed: set[str],
+    ) -> None:
+        """Check if completing a subtask completes any parent requirements.
+
+        When all subtasks for a requirement are in ``completed``, marks
+        the requirement's global task as completed on the TaskBoard.
+
+        Args:
+            subtask_id: The subtask node_id that just completed.
+            completed: Set of all completed node_ids so far.
+        """
+        from hivecore_core.ones.task_board import TaskItemStatus
+
+        parent_reqs = self._subtask_to_reqs.get(subtask_id, set())
+        for req_id in parent_reqs:
+            sibling_subtasks = self._req_to_subtasks.get(req_id, set())
+            if not sibling_subtasks:
+                continue
+            if sibling_subtasks.issubset(completed):
+                # All subtasks for this requirement are done
+                if req_id in self.task_board.global_tasks:
+                    task = self.task_board.global_tasks[req_id]
+                    if task.status != TaskItemStatus.COMPLETED:
+                        task.complete(
+                            f"All {len(sibling_subtasks)} subtasks completed"
+                        )
+                        logger.info(
+                            "Requirement %s completed "
+                            "(%d/%d subtasks done)",
+                            req_id,
+                            len(sibling_subtasks),
+                            len(sibling_subtasks),
+                        )
+
+    async def _run_aa_review(
+        self,
+        agent_plans: dict[str, "AgentTaskBoard"],
+        llm_config: dict,
+    ) -> tuple[bool, str]:
+        """AA reviews all agent plans for coverage and conflicts.
+
+        Uses Claude Code CLI to analyze whether all requirements
+        are covered and no critical file conflicts exist.
+
+        Args:
+            agent_plans: agent_id -> AgentTaskBoard with proposed subtasks.
+            llm_config: LLM credentials.
+
+        Returns:
+            Tuple of (approved, feedback_string).
+        """
+        if not agent_plans:
+            return True, ""
+
+        # Build review context
+        plan_summaries = []
+        all_files: dict[str, list[str]] = {}  # file -> [agent_ids]
+
+        for agent_id, board in agent_plans.items():
+            tasks_desc = []
+            for tid, task in board.tasks.items():
+                if tid == "_meta":
+                    continue
+                files = task.metadata.get("files", "")
+                tasks_desc.append(
+                    f"  - {task.description}"
+                    + (f" (files: {files})" if files else "")
+                )
+
+                # Track file conflicts
+                for f in files.split(","):
+                    f = f.strip()
+                    if f:
+                        all_files.setdefault(f, []).append(agent_id)
+
+            plan_summaries.append(
+                f"### {board.agent_name} ({agent_id})\n"
+                + "\n".join(tasks_desc)
+            )
+
+        # Detect obvious file conflicts locally (no LLM needed)
+        conflicts = {
+            f: agents for f, agents in all_files.items()
+            if len(agents) > 1
+        }
+
+        # Build project requirements for coverage check
+        req_summary = []
+        for tid, task in self.task_board.global_tasks.items():
+            req_summary.append(f"- [{tid}] {task.description}")
+
+        prompt = (
+            "You are the AA (Acceptance Authority) reviewing agent plans.\n\n"
+            "## Project Requirements\n\n"
+            + "\n".join(req_summary)
+            + "\n\n## Agent Plans\n\n"
+            + "\n\n".join(plan_summaries)
+            + "\n\n"
+        )
+
+        if conflicts:
+            conflict_lines = [
+                f"- {f}: {', '.join(agents)}"
+                for f, agents in conflicts.items()
+            ]
+            prompt += (
+                "## File Conflicts Detected\n\n"
+                + "\n".join(conflict_lines)
+                + "\n\n"
+            )
+
+        # Reference materials context for AA review
+        refs_index = os.path.join(
+            self._shared_dir, "references", "_index.md"
+        )
+        if os.path.isfile(refs_index):
+            try:
+                with open(refs_index, encoding="utf-8") as f:
+                    index_content = f.read()
+                prompt += (
+                    "## User Reference Materials\n\n"
+                    "The user uploaded the following reference files. "
+                    "Verify that agent plans account for requirements "
+                    "and constraints from these documents.\n\n"
+                    f"{index_content}\n\n"
+                )
+            except OSError:
+                pass
+
+        proto_dir = os.path.join(self._shared_dir, "prototypes")
+        if os.path.isdir(proto_dir):
+            proto_files = [
+                f for f in os.listdir(proto_dir) if f.endswith(".md")
+            ]
+            if proto_files:
+                proto_parts = []
+                for pf in proto_files[:5]:
+                    try:
+                        with open(
+                            os.path.join(proto_dir, pf), encoding="utf-8"
+                        ) as f:
+                            proto_parts.append(f.read()[:2000])
+                    except OSError:
+                        pass
+                if proto_parts:
+                    prompt += (
+                        "## Design Prototypes\n\n"
+                        "UI/UX prototypes from the requirement phase. "
+                        "Verify that frontend/UI agent plans align with "
+                        "these designs.\n\n"
+                        + "\n\n---\n\n".join(proto_parts)
+                        + "\n\n"
+                    )
+
+        prompt += (
+            "## Review Criteria\n\n"
+            "1. Every requirement must be covered by at least one agent's subtasks\n"
+            "2. File conflicts (same file modified by multiple agents) should be minimized\n"
+            "3. Cross-agent dependencies should be reasonable\n"
+            "4. Plans should be consistent with user reference documents and design prototypes\n\n"
+            "## Output Format\n\n"
+            "```json\n"
+            "{\n"
+            '  "approved": true/false,\n'
+            '  "coverage_gaps": ["REQ-xxx not covered by any agent"],\n'
+            '  "file_conflicts": ["file.py claimed by agent-a and agent-b"],\n'
+            '  "suggestions": ["Agent-a should handle X instead of Y"]\n'
+            "}\n"
+            "```\n"
+        )
+
+        prompt_file = "/tmp/aa_review_prompt.txt"
+        with open(prompt_file, "w", encoding="utf-8") as f:
+            f.write(prompt)
+
+        cmd_parts = [
+            "claude",
+            "--print",
+            "--output-format", "text",
+            "--max-turns", "3",
+            "--dangerously-skip-permissions",
+        ]
+        model = llm_config.get("model", "")
+        if model:
+            cmd_parts.extend(["--model", model])
+
+        shell_cmd = " ".join(cmd_parts) + f' "$(cat {prompt_file})"'
+
+        env = {**os.environ}
+        if llm_config.get("anthropic_api_key"):
+            env["ANTHROPIC_API_KEY"] = llm_config["anthropic_api_key"]
+        if llm_config.get("anthropic_base_url"):
+            env["ANTHROPIC_BASE_URL"] = llm_config["anthropic_base_url"]
+
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                shell_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=self.workspace.repo_dir,
+                env=env,
+            )
+            stdout, _ = await asyncio.wait_for(
+                proc.communicate(), timeout=120
+            )
+            output = stdout.decode("utf-8", errors="replace")
+
+            review = self._parse_plan_output(output)
+            approved = review.get("approved", True)
+            feedback_parts = (
+                review.get("coverage_gaps", [])
+                + review.get("file_conflicts", [])
+                + review.get("suggestions", [])
+            )
+            feedback = "\n".join(f"- {f}" for f in feedback_parts)
+
+            logger.info(
+                "AA Review: approved=%s, gaps=%d, conflicts=%d",
+                approved,
+                len(review.get("coverage_gaps", [])),
+                len(review.get("file_conflicts", [])),
+            )
+            return approved, feedback
+
+        except asyncio.TimeoutError:
+            logger.warning("AA review timed out, auto-approving")
+            return True, ""
+        except Exception as exc:
+            logger.warning("AA review failed: %s, auto-approving", exc)
+            return True, ""
+
+    # ------------------------------------------------------------------
+    # Phase D: Smart Merge
+    # ------------------------------------------------------------------
+
+    # Max attempts per branch (1 merge agent try + 1 agent fix + retry)
+    _MAX_MERGE_ATTEMPTS = 2
+
+    async def _smart_merge(
+        self, llm_config: dict, round_num: int,
+    ) -> MergeResult:
+        """Merge all agent branches with intelligent conflict resolution.
+
+        Strategy:
+        1. Try octopus merge (fast path).
+        2. On failure, merge branches sequentially.
+        3. On per-branch conflict:
+           a. Run Merge Agent (Claude Code CLI) to resolve in-place.
+           b. If Merge Agent fails, ask the responsible Agent to fix
+              its code, then retry the merge for that branch.
+
+        Returns:
+            MergeResult with merged/conflicted branch details.
+        """
+        from .workspace_manager import MergeResult
+
+        result = MergeResult()
+        branches = self.workspace.get_branches()
+
+        if not branches:
+            result.success = True
+            return result
+
+        self.workspace.checkout_main()
+
+        # ── Fast path: octopus merge ──
+        initial = self.workspace.merge_all()
+        if initial.success:
+            return initial
+
+        # ── Sequential merge with conflict resolution ──
+        log_parts: list[str] = []
+
+        for branch in branches:
+            merged = False
+
+            for attempt in range(1, self._MAX_MERGE_ATTEMPTS + 1):
+                success, conflicts = self.workspace.merge_branch(branch)
+
+                if success:
+                    result.merged_branches.append(branch)
+                    log_parts.append(f"OK: {branch}")
+                    merged = True
+                    break
+
+                # ── Conflict detected ──
+                agent_id = self.workspace.get_agent_for_branch(branch)
+                conflict_info = self.workspace.get_conflict_details(branch)
+
+                self.sse.on_progress(
+                    phase="merging",
+                    message=(
+                        f"[Round {round_num}] Conflict in {branch}: "
+                        f"{len(conflicts)} file(s), "
+                        f"attempt {attempt}/{self._MAX_MERGE_ATTEMPTS}"
+                    ),
+                )
+
+                # ── Attempt A: Merge Agent resolves in-place ──
+                logger.info(
+                    "Running Merge Agent for %s (%d conflicts)",
+                    branch, len(conflicts),
+                )
+                resolved = await self._run_merge_agent(
+                    llm_config, conflict_info
+                )
+
+                if resolved:
+                    self.workspace.stage_and_commit_merge(
+                        f"Merge {branch} (resolved by Merge Agent)"
+                    )
+                    result.merged_branches.append(branch)
+                    log_parts.append(
+                        f"OK: {branch} (resolved by Merge Agent)"
+                    )
+                    merged = True
+                    break
+
+                # ── Merge Agent failed → abort merge ──
+                self.workspace.abort_merge()
+
+                if attempt >= self._MAX_MERGE_ATTEMPTS:
+                    break
+
+                # ── Attempt B: ask responsible Agent to fix ──
+                inst = self._agent_instances.get(agent_id)
+                if not inst:
+                    logger.warning(
+                        "Agent %s not running, cannot request fix",
+                        agent_id,
+                    )
+                    break
+
+                self.sse.on_progress(
+                    phase="merging",
+                    message=(
+                        f"[Round {round_num}] Asking {agent_id} "
+                        f"to fix conflicts..."
+                    ),
+                )
+                fixed = await self._request_agent_fix(
+                    agent_id, inst, conflict_info, llm_config
+                )
+                if not fixed:
+                    logger.warning(
+                        "Agent %s could not fix conflicts", agent_id
+                    )
+                    break
+                # Agent committed a fix — loop retries merge_branch()
+
+            if not merged:
+                result.conflict_branches.append(branch)
+                result.conflict_files.extend(conflicts)
+                log_parts.append(
+                    f"CONFLICT: {branch} ({len(conflicts)} files)"
+                )
+
+        result.merge_log = "\n".join(log_parts)
+        result.success = len(result.merged_branches) > 0
+        logger.info(
+            "Smart merge: %d merged, %d conflicted",
+            len(result.merged_branches),
+            len(result.conflict_branches),
+        )
+        return result
+
+    async def _run_merge_agent(
+        self, llm_config: dict, conflict: "ConflictInfo",
+    ) -> bool:
+        """Run Claude Code CLI to resolve merge conflicts in-place.
+
+        The repo is in a merge-conflict state with conflict markers in
+        files. Claude Code reads and edits the files to resolve them.
+
+        Args:
+            llm_config: LLM credentials for Claude Code CLI.
+            conflict: ConflictInfo with file paths and contents.
+
+        Returns:
+            True if all conflicts were resolved.
+        """
+        file_list = "\n".join(f"  - {f}" for f in conflict.files)
+        prompt = (
+            "You are a merge conflict resolver. The current git repository "
+            "has merge conflicts from merging branch "
+            f"`{conflict.branch}` into `main`.\n\n"
+            f"## Conflicting files\n\n{file_list}\n\n"
+            "Each file contains standard git conflict markers:\n"
+            "```\n<<<<<<< HEAD\n(main version)\n=======\n"
+            "(branch version)\n>>>>>>> branch\n```\n\n"
+            "## Your task\n\n"
+            "1. Read each conflicting file\n"
+            "2. Understand the intent from BOTH sides\n"
+            "3. Write a resolved version that preserves the best of both\n"
+            "4. Remove ALL conflict markers\n"
+            "5. After resolving each file, run `git add <file>`\n\n"
+            "IMPORTANT:\n"
+            "- Do NOT run `git commit` — the orchestrator handles that\n"
+            "- Do NOT delete code unless it is truly redundant\n"
+            "- When in doubt, keep both changes integrated together\n"
+        )
+
+        prompt_file = "/tmp/merge_agent_prompt.txt"
+        with open(prompt_file, "w", encoding="utf-8") as f:
+            f.write(prompt)
+
+        cmd_parts = [
+            "claude",
+            "--print",
+            "--output-format", "text",
+            "--max-turns", "15",
+            "--dangerously-skip-permissions",
+        ]
+        model = llm_config.get("model", "")
+        if model:
+            cmd_parts.extend(["--model", model])
+
+        shell_cmd = " ".join(cmd_parts) + f' "$(cat {prompt_file})"'
+
+        env = {**os.environ}
+        if llm_config.get("anthropic_api_key"):
+            env["ANTHROPIC_API_KEY"] = llm_config["anthropic_api_key"]
+        if llm_config.get("anthropic_base_url"):
+            env["ANTHROPIC_BASE_URL"] = llm_config["anthropic_base_url"]
+
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                shell_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=self.workspace.repo_dir,
+                env=env,
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=180)
+
+            # Check if conflicts are resolved
+            if not self.workspace.has_unresolved_conflicts():
+                logger.info(
+                    "Merge Agent resolved all conflicts for %s",
+                    conflict.branch,
+                )
+                return True
+
+            logger.warning(
+                "Merge Agent did not resolve all conflicts for %s",
+                conflict.branch,
+            )
+            return False
+
+        except asyncio.TimeoutError:
+            logger.warning("Merge Agent timed out for %s", conflict.branch)
+            return False
+        except Exception as exc:
+            logger.exception("Merge Agent failed for %s", conflict.branch)
+            return False
+
+    async def _request_agent_fix(
+        self,
+        agent_id: str,
+        instance: Any,
+        conflict: "ConflictInfo",
+        llm_config: dict,
+    ) -> bool:
+        """Ask a running agent to fix its code to avoid merge conflicts.
+
+        Sends a new A2A task to the agent with conflict context. The
+        agent modifies its worktree, commits, and we retry the merge.
+
+        Args:
+            agent_id: Agent identifier.
+            instance: Running AgentInstance with URL.
+            conflict: ConflictInfo with file paths and both-side contents.
+            llm_config: LLM config (unused, for future extension).
+
+        Returns:
+            True if the agent committed a fix.
+        """
+        # Build context showing what main has vs what the agent has
+        file_context_parts: list[str] = []
+        for fpath, content in list(conflict.file_contents.items())[:5]:
+            # Content has conflict markers — extract both sides
+            file_context_parts.append(
+                f"### {fpath}\n\n"
+                f"This file has a merge conflict. The content below "
+                f"shows the conflict markers. YOUR version is between "
+                f"`=======` and `>>>>>>> {conflict.branch}`.\n\n"
+                f"```\n{content[:3000]}\n```"
+            )
+
+        context = (
+            "## Merge Conflict — Fix Required\n\n"
+            f"Your branch `{conflict.branch}` conflicts with changes "
+            f"already merged into `main`.\n\n"
+            f"**Conflicting files:** {', '.join(conflict.files)}\n\n"
+            + "\n\n".join(file_context_parts)
+            + "\n\n## Your Task\n\n"
+            "Modify your versions of these files so they are compatible "
+            "with the main branch changes. After fixing:\n"
+            "1. `git add` the modified files\n"
+            "2. `git commit -m 'fix: resolve merge conflicts'`\n\n"
+            "Do NOT change files that don't have conflicts."
+        )
+
+        try:
+            output = await self.executor.execute_node(
+                node_id=f"merge-fix-{agent_id}",
+                agent_url=instance.url,
+                agent_role=instance.role,
+                context=context,
+            )
+            if output["success"]:
+                logger.info(
+                    "Agent %s committed a fix for merge conflicts",
+                    agent_id,
+                )
+                return True
+
+            logger.warning(
+                "Agent %s failed to fix conflicts: %s",
+                agent_id, output.get("error", "")[:200],
+            )
+            return False
+        except Exception as exc:
+            logger.exception(
+                "Failed to request fix from agent %s", agent_id
+            )
+            return False
+
+    # ------------------------------------------------------------------
+    # Context builder
+    # ------------------------------------------------------------------
+
+    def _build_context(
+        self,
+        node: dict,
+        intent: str,
+        previous_outputs: list[dict],
+    ) -> str:
+        """Build task context for an agent.
+
+        Includes: global TaskBoard, agent's own plan, scaffold spec,
+        team info, shared directory, previous outputs, and acceptance
+        feedback from prior rounds (if any).
+        """
+        parts: list[str] = []
+
+        requirement = node.get("requirement", "")
+        if isinstance(requirement, dict):
+            requirement = (
+                requirement.get("description")
+                or requirement.get("notes")
+                or str(requirement)
+            )
+
+        parts.append(f"## User Requirement\n\n{intent}")
+
+        if requirement and requirement != intent:
+            parts.append(f"## Your Specific Task\n\n{requirement}")
+
+        # --- Global TaskBoard: project-wide visibility ---
+        try:
+            board_summary = self.task_board.to_summary()
+            if board_summary:
+                parts.append(
+                    f"## Project Task Board (Global)\n\n{board_summary}"
+                )
+        except Exception:
+            pass
+
+        # --- Agent's own approved plan ---
+        agent_ids = (
+            node.get("assigned_agent_ids")
+            or node.get("agent_ids")
+            or []
+        )
+        agent_id = agent_ids[0] if agent_ids else ""
+        meta = node.get("metadata") or {}
+        is_subtask = meta.get("is_subtask", False)
+
+        if agent_id and agent_id in self.task_board.agent_boards:
+            agent_board = self.task_board.agent_boards[agent_id]
+            if is_subtask:
+                # Subtask-driven execution: show plan for context,
+                # but emphasize this specific subtask only.
+                files_hint = meta.get("files", "")
+                parts.append(
+                    "## Your Full Plan (for context)\n\n"
+                    f"{agent_board.to_summary()}\n\n"
+                    "## Current Subtask\n\n"
+                    f"You are executing **this subtask only**: "
+                    f"{requirement}\n"
+                    + (
+                        f"\nTarget files: {files_hint}\n"
+                        if files_hint else ""
+                    )
+                    + "\nComplete this subtask, commit your changes, "
+                    "then stop. Do NOT work on other subtasks."
+                )
+            else:
+                parts.append(
+                    "## Your Execution Plan (AA Approved)\n\n"
+                    f"{agent_board.to_summary()}\n\n"
+                    "Follow this plan step by step. "
+                    "Focus only on YOUR assigned files and tasks."
+                )
+
+        # --- Team members (A2A endpoints) ---
+        if self._agent_instances:
+            team_lines = []
+            for aid, inst in self._agent_instances.items():
+                if aid != agent_id:
+                    team_lines.append(
+                        f"- **{inst.role}** ({aid}): {inst.url}"
+                    )
+            if team_lines:
+                parts.append(
+                    "## Team Members\n\n"
+                    "Other agents working on this project:\n"
+                    + "\n".join(team_lines)
+                )
+
+        # --- Shared directory for inter-agent communication ---
+        shared_sections = [
+            "## Shared Directory\n",
+            f"- API contracts / schemas: `{self._shared_dir}/contracts/`",
+            f"- Messages to other agents: `{self._shared_dir}/messages/`",
+        ]
+
+        # Reference materials (user-uploaded files)
+        refs_index = os.path.join(
+            self._shared_dir, "references", "_index.md"
+        )
+        if os.path.isfile(refs_index):
+            shared_sections.append(
+                f"- **User reference files**: `{self._shared_dir}/references/`\n"
+                f"  Read `{refs_index}` for the full list of user-uploaded "
+                "documents. These contain the user's original requirements, "
+                "specifications, or reference materials."
+            )
+
+        # Design prototypes
+        proto_dir = os.path.join(self._shared_dir, "prototypes")
+        if os.path.isdir(proto_dir) and os.listdir(proto_dir):
+            shared_sections.append(
+                f"- **Design prototypes**: `{proto_dir}/`\n"
+                "  Contains UI/UX prototypes generated during the "
+                "requirement phase. Review these for visual design "
+                "guidance and layout specifications."
+            )
+
+        shared_sections.append(
+            "\nIf you define APIs that other agents will consume, write the "
+            "schema to the contracts directory. Check this directory for "
+            "schemas published by other agents."
+        )
+        parts.append("\n".join(shared_sections))
+
+        # Acceptance feedback from previous round
+        feedback = self.config.get("acceptance_feedback")
+        if feedback:
+            parts.append(
+                "## Feedback from Previous Round\n\n"
+                "The previous execution round did NOT pass acceptance. "
+                "You MUST address the following issues:\n\n"
+                + (
+                    "\n".join(f"- {f}" for f in feedback)
+                    if isinstance(feedback, list)
+                    else str(feedback)
+                )
+            )
+
+        # Prior outputs (scaffold spec + agent summaries)
+        if previous_outputs:
+            arch_spec = None
+            context_lines = []
+
+            for out in previous_outputs:
+                if not out.get("success"):
+                    continue
+
+                if out.get("agent_role") == "scaffold" and out.get("output_text"):
+                    arch_spec = out["output_text"]
+                    continue
+
+                if out.get("output_text"):
+                    summary = out["output_text"][:2000]
+                    context_lines.append(
+                        f"- **{out.get('agent_role', '?')}** "
+                        f"(node {out.get('node_id', '?')}): {summary}"
+                    )
+
+            if arch_spec:
+                parts.append(
+                    "## Project Specification\n\n"
+                    "The following specification was produced by the "
+                    "project planner. You MUST follow it exactly — "
+                    "produce only the parts assigned to your role, "
+                    "and follow the collaboration conventions.\n\n"
+                    + arch_spec
+                )
+
+            if context_lines:
+                parts.append(
+                    "## Previous Agent Outputs\n\n"
+                    + "\n".join(context_lines)
+                )
+
+        return "\n\n".join(parts)
+
+    # ------------------------------------------------------------------
+    # Phase E: Acceptance
+    # ------------------------------------------------------------------
+
+    def _build_acceptance_reference_context(self) -> str:
+        """Build reference materials context for acceptance prompt.
+
+        Reads the references index and prototype summaries so the
+        acceptance validator can check deliverables against original
+        user documents and design prototypes.
+
+        Returns:
+            Prompt section string (may be empty if no materials exist).
+        """
+        parts: list[str] = []
+
+        refs_index = os.path.join(
+            self._shared_dir, "references", "_index.md"
+        )
+        if os.path.isfile(refs_index):
+            try:
+                with open(refs_index, encoding="utf-8") as f:
+                    index_content = f.read()
+                parts.append(
+                    "## User Reference Materials\n\n"
+                    "The user provided the following reference documents. "
+                    "Verify that the delivered code fulfills requirements "
+                    "and constraints described in these documents.\n\n"
+                    f"{index_content}\n"
+                )
+            except OSError:
+                pass
+
+        proto_dir = os.path.join(self._shared_dir, "prototypes")
+        if os.path.isdir(proto_dir):
+            proto_files = [
+                f for f in os.listdir(proto_dir) if f.endswith(".md")
+            ]
+            if proto_files:
+                proto_parts = []
+                for pf in proto_files[:5]:
+                    try:
+                        with open(
+                            os.path.join(proto_dir, pf), encoding="utf-8"
+                        ) as f:
+                            proto_parts.append(f.read()[:2000])
+                    except OSError:
+                        pass
+                if proto_parts:
+                    parts.append(
+                        "## Design Prototypes\n\n"
+                        "UI/UX prototypes from the requirement phase. "
+                        "Verify that the frontend implementation matches "
+                        "these designs (pages, layout, components).\n\n"
+                        + "\n\n---\n\n".join(proto_parts)
+                        + "\n"
+                    )
+
+        if not parts:
+            return ""
+        return "\n".join(parts) + "\n"
+
+    async def _run_acceptance(
+        self, llm_config: dict
+    ) -> dict[str, Any]:
+        """Run per-requirement acceptance validation on the merged code.
+
+        Uses Claude Code CLI in interactive mode so it can actually execute
+        commands. Validates each requirement from the ProjectTaskBoard
+        individually, producing per-requirement scores.
+
+        Returns:
+            Dict with keys: status, score, checks, recommendations,
+            per_requirement.
+        """
+        skip = self.config.get("skip_acceptance", False)
+        if skip:
+            return {"status": "skipped", "score": 1.0, "recommendations": []}
+
+        files = self.workspace.list_merged_files()
+        if not files:
+            return {
+                "status": "skipped",
+                "score": 1.0,
+                "recommendations": [],
+                "reason": "No files to validate",
+            }
+
+        file_list = "\n".join(f"- {f['path']}" for f in files[:50])
+
+        # Build per-requirement acceptance criteria
+        req_sections = []
+        req_ids = []
+        for tid, task_item in self.task_board.global_tasks.items():
+            if tid.startswith("_"):
+                continue
+            req_ids.append(tid)
+            req_sections.append(
+                f"### Requirement [{tid}]\n{task_item.description}"
+            )
+
+        requirements_block = "\n\n".join(req_sections) if req_sections else (
+            f"### Single Requirement\n{self.requirement}"
+        )
+
+        # Project metadata for context-aware validation
+        artifact_type = self.config.get("artifact_type", "")
+        deliverables = self.config.get("deliverables", [])
+
+        artifact_desc = ""
+        if artifact_type:
+            artifact_desc = f"**Artifact type**: {artifact_type}\n"
+        if deliverables:
+            dl_lines = []
+            for d in deliverables[:10]:
+                if isinstance(d, dict):
+                    dl_lines.append(
+                        f"- {d.get('name', '?')} "
+                        f"({d.get('format', '?')}): "
+                        f"{d.get('description', '')}"
+                    )
+                else:
+                    dl_lines.append(f"- {d}")
+            artifact_desc += (
+                "**Expected deliverables**:\n"
+                + "\n".join(dl_lines)
+                + "\n"
+            )
+
+        prompt = (
+            "You are a QA acceptance validator. You MUST actually run "
+            "commands to verify the project works — do NOT just read files.\n\n"
+            f"## Original Requirement\n\n{self.requirement}\n\n"
+        )
+
+        if artifact_desc:
+            prompt += f"## Project Type\n\n{artifact_desc}\n\n"
+
+        prompt += (
+            f"## Requirements to Validate\n\n{requirements_block}\n\n"
+            f"## Files in Project\n\n{file_list}\n\n"
+            + self._build_acceptance_reference_context()
+            + "## Validation Approach\n\n"
+            "You must design and execute a validation plan appropriate "
+            "for THIS project's artifact type. Do NOT use a fixed checklist "
+            "— analyze the project and decide what checks make sense.\n\n"
+            "### Phase 1: Technical Validation (critical)\n\n"
+            "Verify the project can build and run. Adapt to the tech stack:\n"
+            "- Install dependencies (if any dependency manifest exists)\n"
+            "- Compile / syntax check (verify no import errors or build failures)\n"
+            "- Run tests (if test files exist)\n"
+            "- Start the application briefly (if it's a runnable app)\n\n"
+            "If technical validation fails at a critical step, stop early "
+            "and report — there is no point validating features on broken code.\n\n"
+            "### Phase 2: Per-Requirement Fulfillment\n\n"
+            "For EACH requirement listed above, verify its implementation. "
+            "Check for missing features, incomplete logic, and edge cases.\n\n"
+            "### Phase 3: User Experience Validation\n\n"
+            "Validate from the **end user's perspective**. Set up whatever "
+            "environment is needed to experience the deliverable as a user "
+            "would:\n\n"
+            "- **Web app**: start the server, open in a browser, take "
+            "screenshots, check layout/interaction/responsiveness\n"
+            "- **Mobile app / mini-program**: check build output, verify "
+            "the app structure matches platform conventions, validate "
+            "navigation flow and screen layouts from code\n"
+            "- **API / backend service**: start the server, make actual "
+            "HTTP requests to endpoints, verify responses match specs\n"
+            "- **Document / report**: check structure completeness, "
+            "section coverage, formatting, and content quality\n"
+            "- **Design / poster / visual**: check that output files exist "
+            "in correct formats, verify visual elements match requirements\n"
+            "- **CLI tool / script**: run with sample inputs, verify output "
+            "correctness\n\n"
+            "You decide the right approach — do NOT skip this phase. "
+            "The goal is to answer: \"Would a real user accept this "
+            "deliverable?\"\n\n"
+            "## Output Format\n\n"
+            "After running all checks, output EXACTLY this JSON block:\n"
+            "```json\n"
+            "{\n"
+            '  "score": <0-100>,\n'
+            '  "status": "passed" | "failed" | "partial",\n'
+            '  "checks": [\n'
+            '    {"name": "<check_name>", "phase": "<technical|fulfillment'
+            '|user_experience>", "passed": true/false, "reason": "..."}\n'
+            "  ],\n"
+            '  "per_requirement": {\n'
+            '    "<requirement_id>": {\n'
+            '      "score": <0-100>,\n'
+            '      "passed": true/false,\n'
+            '      "reason": "what was found / what is missing"\n'
+            "    }\n"
+            "  },\n"
+            '  "user_experience": {\n'
+            '    "environment": "<what you set up to test>",\n'
+            '    "findings": ["observation 1", "observation 2"],\n'
+            '    "score": <0-100>\n'
+            "  },\n"
+            '  "recommendations": ["specific fix 1", "specific fix 2"]\n'
+            "}\n"
+            "```\n\n"
+            "Rules:\n"
+            "- Overall score 90-100 = passed, 50-89 = partial, 0-49 = failed\n"
+            "- If critical technical checks fail, overall score must be < 50\n"
+            "- Each requirement gets its own score (0-100)\n"
+            "- user_experience score weighs 20% of the overall score\n"
+            "- Be specific in recommendations — include exact error messages\n"
+        )
+
+        # Write prompt to file to avoid shell escaping issues
+        prompt_file = "/tmp/acceptance_prompt.txt"
+        with open(prompt_file, "w", encoding="utf-8") as f:
+            f.write(prompt)
+
+        # Interactive mode: Claude Code can run bash commands
+        cmd_parts = [
+            "claude",
+            "--output-format", "stream-json",
+            "--max-turns", "15",
+            "--dangerously-skip-permissions",
+        ]
+        model = llm_config.get("model", "")
+        if model:
+            cmd_parts.extend(["--model", model])
+
+        shell_cmd = " ".join(cmd_parts) + f' "$(cat {prompt_file})"'
+
+        env = {**os.environ}
+        if llm_config.get("anthropic_api_key"):
+            env["ANTHROPIC_API_KEY"] = llm_config["anthropic_api_key"]
+        if llm_config.get("anthropic_base_url"):
+            env["ANTHROPIC_BASE_URL"] = llm_config["anthropic_base_url"]
+
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                shell_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=self.workspace.repo_dir,
+                env=env,
+            )
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=600
+            )
+            output = stdout.decode("utf-8", errors="replace")
+
+            # stream-json outputs one JSON per line; collect all text
+            # to find the final acceptance JSON block
+            full_text = self._extract_text_from_stream_json(output)
+
+            acceptance = self._parse_acceptance_output(full_text)
+
+            # Post-process per_requirement results
+            per_req = acceptance.get("per_requirement", {})
+            if per_req:
+                # Normalise per-requirement scores
+                for rid, rdata in per_req.items():
+                    if isinstance(rdata, dict):
+                        s = rdata.get("score", 0)
+                        if isinstance(s, (int, float)) and s > 1:
+                            rdata["score"] = s / 100.0
+
+                # Build targeted recommendations from failed requirements
+                failed_reqs = [
+                    f"[{rid}] {rdata.get('reason', 'failed')}"
+                    for rid, rdata in per_req.items()
+                    if isinstance(rdata, dict)
+                    and not rdata.get("passed", True)
+                ]
+                if failed_reqs:
+                    existing_recs = acceptance.get("recommendations", [])
+                    acceptance["recommendations"] = (
+                        failed_reqs + existing_recs
+                    )
+
+            logger.info(
+                "Acceptance result: score=%s, status=%s, "
+                "per_req=%d",
+                acceptance.get("score"),
+                acceptance.get("status"),
+                len(per_req),
+            )
+            return acceptance
+
+        except asyncio.TimeoutError:
+            logger.warning("Acceptance validation timed out")
+            return {
+                "status": "error",
+                "score": 0,
+                "recommendations": ["Acceptance validation timed out"],
+            }
+        except Exception as exc:
+            logger.exception("Acceptance validation failed")
+            return {
+                "status": "error",
+                "score": 0,
+                "recommendations": [str(exc)],
+            }
+
+    @staticmethod
+    def _extract_text_from_stream_json(raw: str) -> str:
+        """Extract assistant text from stream-json output.
+
+        Each line is a JSON object. We collect text from 'assistant'
+        type messages to reconstruct the full response.
+        """
+        texts: list[str] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                # Not JSON — might be plain text mixed in
+                texts.append(line)
+                continue
+
+            # stream-json format: {"type": "assistant", "message": {...}}
+            # or {"type": "result", "result": "..."}
+            msg_type = obj.get("type", "")
+            if msg_type == "assistant":
+                msg = obj.get("message", {})
+                content = msg.get("content", "")
+                if isinstance(content, str):
+                    texts.append(content)
+                elif isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict):
+                            texts.append(block.get("text", ""))
+                        elif isinstance(block, str):
+                            texts.append(block)
+            elif msg_type == "result":
+                result_text = obj.get("result", "")
+                if isinstance(result_text, str):
+                    texts.append(result_text)
+
+        return "\n".join(texts)
+
+    @staticmethod
+    def _parse_acceptance_output(output: str) -> dict[str, Any]:
+        """Extract JSON acceptance result from Claude Code output."""
+        import re
+
+        # Try to find JSON block
+        json_match = re.search(
+            r"```(?:json)?\s*\n(.*?)\n```", output, re.DOTALL
+        )
+        if json_match:
+            try:
+                data = json.loads(json_match.group(1))
+                # Normalise score to 0.0-1.0
+                score = data.get("score", 0)
+                if isinstance(score, (int, float)) and score > 1:
+                    score = score / 100.0
+                data["score"] = score
+                return data
+            except json.JSONDecodeError:
+                pass
+
+        # Fallback: try parsing entire output as JSON
+        try:
+            data = json.loads(output.strip())
+            score = data.get("score", 0)
+            if isinstance(score, (int, float)) and score > 1:
+                score = score / 100.0
+            data["score"] = score
+            return data
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+        # Could not parse — return cautious result
+        return {
+            "status": "error",
+            "score": 0.0,
+            "recommendations": [
+                "Could not parse acceptance output",
+                output[:500],
+            ],
+            "raw_output": output[:2000],
+        }
+
+    # ------------------------------------------------------------------
+    # Phase F: S3 upload
+    # ------------------------------------------------------------------
+
+    async def _upload_to_s3(
+        self, files: list[dict]
+    ) -> tuple[dict[str, str], list[dict]]:
+        """Upload merged files to S3.
+
+        Returns:
+            Tuple of (s3_keys mapping, file_details list).
+            s3_keys: ``{relative_path: s3_key}``
+            file_details: ``[{path, s3_key, size_bytes, content_hash}, ...]``
+        """
+        import hashlib
+
+        try:
+            import boto3
+        except ImportError:
+            logger.warning("boto3 not available, skipping S3 upload")
+            return {}, []
+
+        bucket = os.environ.get("S3_BUCKET", "hivecore-artifacts")
+        prefix = (
+            f"deliveries/{self.tenant_id}/{self.project_id}/"
+            f"{self.execution_round_id}"
+        )
+
+        s3 = boto3.client("s3")
+        s3_keys: dict[str, str] = {}
+        file_details: list[dict] = []
+
+        for file_info in files:
+            rel_path = file_info["path"]
+            full_path = os.path.join(self.workspace.repo_dir, rel_path)
+
+            try:
+                with open(full_path, "rb") as f:
+                    content = f.read()
+
+                content_hash = hashlib.sha256(content).hexdigest()
+                s3_key = f"{prefix}/{rel_path}"
+
+                s3.put_object(
+                    Bucket=bucket,
+                    Key=s3_key,
+                    Body=content,
+                )
+                s3_keys[rel_path] = s3_key
+                file_details.append({
+                    "path": rel_path,
+                    "s3_key": s3_key,
+                    "size_bytes": len(content),
+                    "content_hash": content_hash,
+                })
+
+            except Exception as exc:
+                logger.warning("Failed to upload %s: %s", rel_path, exc)
+
+        logger.info("Uploaded %d files to S3", len(s3_keys))
+        return s3_keys, file_details
+
+    def _upload_final_result(self, result: dict[str, Any]) -> None:
+        """Upload the full orchestration result to S3 for EC2 to read."""
+        try:
+            import boto3
+        except ImportError:
+            logger.warning("boto3 not available, skipping result upload")
+            return
+
+        bucket = os.environ.get("S3_BUCKET", "hivecore-artifacts")
+        key = (
+            f"deliveries/{self.tenant_id}/{self.project_id}/"
+            f"{self.execution_round_id}/final_result.json"
+        )
+
+        # Strip large fields to keep result.json reasonable
+        serializable = {
+            k: v for k, v in result.items()
+            if k != "outputs"
+        }
+        serializable["outputs_summary"] = [
+            {
+                "node_id": o.get("node_id"),
+                "agent_role": o.get("agent_role"),
+                "success": o.get("success"),
+                "error": o.get("error", "")[:200],
+            }
+            for o in result.get("outputs", [])
+        ]
+
+        try:
+            s3 = boto3.client("s3")
+            s3.put_object(
+                Bucket=bucket,
+                Key=key,
+                Body=json.dumps(serializable, indent=2, default=str),
+                ContentType="application/json",
+            )
+            logger.info("Final result uploaded to s3://%s/%s", bucket, key)
+        except Exception as exc:
+            logger.warning("Failed to upload final result: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Cleanup
+    # ------------------------------------------------------------------
+
+    async def _cleanup(self) -> None:
+        """Stop all agents and clean up worktrees."""
+        instances = list(self._agent_instances.values())
+        if instances:
+            await self.launcher.stop_all(instances)
+        self.workspace.cleanup()
+        await self.executor.close()
+
+
+# -----------------------------------------------------------------------
+# Entry point
+# -----------------------------------------------------------------------
+
+def _load_config() -> dict[str, Any]:
+    """Load orchestration config from environment or file.
+
+    Tries in order:
+    1. ORCHESTRATOR_CONFIG_B64 env var (base64-encoded JSON)
+    2. CONFIG_FILE env var (path to JSON file)
+    3. CONFIG_S3_KEY env var (S3 object key)
+    """
+    # Option 1: Base64 env var
+    b64 = os.environ.get("ORCHESTRATOR_CONFIG_B64", "")
+    if b64:
+        raw = base64.b64decode(b64).decode("utf-8")
+        return json.loads(raw)
+
+    # Option 2: Local file
+    config_file = os.environ.get("CONFIG_FILE", "")
+    if config_file and os.path.exists(config_file):
+        with open(config_file, encoding="utf-8") as f:
+            return json.load(f)
+
+    # Option 3: S3
+    s3_key = os.environ.get("CONFIG_S3_KEY", "")
+    if s3_key:
+        import boto3
+        bucket = os.environ.get("S3_BUCKET", "hivecore-artifacts")
+        s3 = boto3.client("s3")
+        obj = s3.get_object(Bucket=bucket, Key=s3_key)
+        return json.loads(obj["Body"].read().decode("utf-8"))
+
+    raise RuntimeError(
+        "No config found. Set ORCHESTRATOR_CONFIG_B64, CONFIG_FILE, "
+        "or CONFIG_S3_KEY."
+    )
+
+
+async def main() -> int:
+    """Main entry point for container orchestration."""
+    logger.info("Container Orchestrator starting...")
+
+    config = _load_config()
+    orchestrator = ContainerOrchestrator(config)
+    result = await orchestrator.run()
+
+    # Upload final result to S3 for EC2/Celery side to read
+    orchestrator._upload_final_result(result)
+
+    # Also write to local file for debugging
+    result_path = "/workspace/result.json"
+    try:
+        serializable = {
+            k: v for k, v in result.items()
+            if k != "outputs"
+        }
+        serializable["outputs_summary"] = [
+            {
+                "node_id": o.get("node_id"),
+                "agent_role": o.get("agent_role"),
+                "success": o.get("success"),
+                "error": o.get("error", "")[:200],
+            }
+            for o in result.get("outputs", [])
+        ]
+        with open(result_path, "w", encoding="utf-8") as f:
+            json.dump(serializable, f, indent=2, default=str)
+        logger.info("Result written to %s", result_path)
+    except Exception as exc:
+        logger.warning("Failed to write result file: %s", exc)
+
+    if result["success"]:
+        logger.info("Execution completed successfully: %s", result["summary"])
+        return 0
+    else:
+        logger.error("Execution failed: %s", result["summary"])
+        return 1
+
+
+if __name__ == "__main__":
+    exit_code = asyncio.run(main())
+    sys.exit(exit_code)
