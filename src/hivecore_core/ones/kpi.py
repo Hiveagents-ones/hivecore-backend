@@ -97,7 +97,7 @@ class KPITracker:
                 The real cost or fallback.
         """
         try:
-            from ..observability import ObservabilityHub
+            from agentscope.observability import ObservabilityHub
 
             hub = ObservabilityHub()
             summary = hub.get_project_summary(project_id)

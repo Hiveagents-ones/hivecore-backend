@@ -63,7 +63,7 @@ def _log_progress(
     # Record to ObservabilityHub if provided
     if hub is not None and event_type is not None:
         try:
-            from ..observability._types import TimelineEvent
+            from agentscope.observability._types import TimelineEvent
 
             event = TimelineEvent(
                 timestamp=datetime.now(),
@@ -77,7 +77,7 @@ def _log_progress(
             pass  # Don't fail on observability errors
 
 if TYPE_CHECKING:
-    from ..model import ChatModelBase
+    from agentscope.model import ChatModelBase
     from .sandbox_orchestrator import SandboxOrchestrator, SandboxTypeEnum
 
     # Forward reference for RuntimeWorkspace (defined in _sandbox.py)
@@ -477,7 +477,7 @@ class AcceptanceAgent:
 
         # Initialize ObservabilityHub for timeline tracking
         try:
-            from ..observability import ObservabilityHub
+            from agentscope.observability import ObservabilityHub
             self._hub = ObservabilityHub()
         except Exception:
             self._hub = None
@@ -727,7 +727,7 @@ class AcceptanceAgent:
         Handles different model types (OpenAIChatModel, etc.) with their
         expected input formats.
         """
-        from ..message import Msg
+        from agentscope.message import Msg
 
         msg = Msg(name="acceptance_agent", role="user", content=prompt)
 

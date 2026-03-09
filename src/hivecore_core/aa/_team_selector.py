@@ -37,7 +37,7 @@ from ._selector import RequirementFitScorer
 from .._logging import logger
 
 if TYPE_CHECKING:
-    from ..model import ModelResponse
+    from agentscope.model import ModelResponse
 
 
 class TeamRole(str, Enum):
@@ -490,7 +490,7 @@ class TeamSelector:
     def _get_model(self):
         """Lazy load the model for LLM analysis."""
         if self._model is None and self.model_config_name:
-            from ..model import load_model_by_config_name
+            from agentscope.model import load_model_by_config_name
             self._model = load_model_by_config_name(self.model_config_name)
         return self._model
 

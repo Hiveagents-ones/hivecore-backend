@@ -7,11 +7,11 @@ import textwrap
 from typing import Any, TYPE_CHECKING
 
 from ._agent_base import OnesAgentBase
-from ..message import Msg, TextBlock
 from .memory import MemoryEntry, MemoryPool, ProjectMemory
 
 if TYPE_CHECKING:
-    from ..model import ModelWrapperBase
+    from agentscope.message import Msg, TextBlock
+    from agentscope.model import ModelWrapperBase
 
 
 # Contract memory key pattern
@@ -117,12 +117,12 @@ class ArchitectAgent(OnesAgentBase):
             self._contract = self._parse_contract(contract_text)
 
             if verbose:
-                from ..scripts._observability import get_logger
+                from agentscope.scripts._observability import get_logger
                 get_logger().debug(f"[ARCH] Generated contract with {len(self._contract.get('api_endpoints', []))} endpoints")
 
         except Exception as e:
             if verbose:
-                from ..scripts._observability import get_logger
+                from agentscope.scripts._observability import get_logger
                 get_logger().warn(f"[ARCH] Contract generation failed: {e}")
             self._contract = {}
 
@@ -230,6 +230,8 @@ class ArchitectAgent(OnesAgentBase):
 
     def _create_contract_message(self, contract: dict[str, Any]) -> Msg:
         """Create a message containing the contract."""
+        from agentscope.message import Msg, TextBlock  # noqa: F811
+
         if not contract:
             content = "架构契约生成失败，将不使用契约约束。"
         else:

@@ -60,7 +60,7 @@ def _log_validation(
     if hub is not None and event_type is not None:
         try:
             from datetime import datetime
-            from ..observability._types import TimelineEvent
+            from agentscope.observability._types import TimelineEvent
 
             event = TimelineEvent(
                 timestamp=datetime.now(),

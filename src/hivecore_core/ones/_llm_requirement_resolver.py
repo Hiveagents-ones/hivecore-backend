@@ -175,7 +175,7 @@ class LLMRequirementResolver:
 
         # Models with async reply method
         if hasattr(self._model, "reply"):
-            from ..message import Msg
+            from agentscope.message import Msg
 
             msg = Msg(name="user", role="user", content=prompt)
             result = self._model.reply(msg)

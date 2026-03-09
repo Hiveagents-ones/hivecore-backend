@@ -20,7 +20,7 @@ from ..aa import (
 )
 def _lazy_spawn_metaso_agent(requirement, utterance):
     """Lazy wrapper to avoid importing agent/ at module load time."""
-    from ..agent import spawn_metaso_agent
+    from agentscope.agent import spawn_metaso_agent
     return spawn_metaso_agent(requirement, utterance)
 from ._system import SystemRegistry, UserProfile
 from .._logging import logger

@@ -5,13 +5,14 @@ from __future__ import annotations
 from typing import Callable, Sequence, TYPE_CHECKING
 
 from ._agent_base import OnesAgentBase
-from ..message import Msg, TextBlock
 from ..aa import Requirement
+
 from .intent import AcceptanceCriteria, AssistantOrchestrator, IntentRequest
 from ._system import UserProfile
 from .storage import AAMemoryStoreProtocol
 
 if TYPE_CHECKING:
+    from agentscope.message import Msg, TextBlock
     from .sandbox_orchestrator import SandboxOrchestrator
 
 RequirementResolver = Callable[[str], dict[str, Requirement]]
@@ -110,6 +111,8 @@ class AASystemAgent(OnesAgentBase):
         return intent
 
     async def reply(self, msg: Msg | list[Msg] | None = None, **kwargs) -> Msg:
+        from agentscope.message import Msg, TextBlock  # noqa: F811
+
         if msg is not None:
             await self.observe(msg)
         messages = self._ensure_messages(msg)
