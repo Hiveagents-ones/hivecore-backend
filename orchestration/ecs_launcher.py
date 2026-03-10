@@ -156,7 +156,7 @@ class ECSAgentLauncher:
                     "awsvpcConfiguration": {
                         "subnets": self.subnets,
                         "securityGroups": self.security_groups,
-                        "assignPublicIp": "DISABLED",
+                        "assignPublicIp": "ENABLED",
                     }
                 },
                 overrides={

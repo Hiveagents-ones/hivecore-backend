@@ -351,7 +351,7 @@ async def _launch_orchestrator_container(
                 "awsvpcConfiguration": {
                     "subnets": launcher.subnets,
                     "securityGroups": launcher.security_groups,
-                    "assignPublicIp": "DISABLED",
+                    "assignPublicIp": "ENABLED",
                 }
             },
             overrides={
