@@ -887,6 +887,7 @@ _AGENT_CLAUDE_MD = """\
 - 用 `git diff` 和 `git blame <file>` 理解冲突来源
 - 禁止: `git push --force`, `git rebase`, `git reset --hard`
 - 只 `git add` 你创建或修改的文件，不要 `git add -A`
+- 安装依赖后确认 node_modules/、__pycache__/ 等在 .gitignore 中
 """
 
 _DELIVER_COMMAND = """\
@@ -946,6 +947,24 @@ _SCAFFOLD_CLAUDE_MD = """\
 - `agents`: 负责该仓库的角色名列表（对应团队中其他 agent 的 role）
 
 如果项目简单（单页应用、纯文档等），不需要创建此文件，所有代码直接放在根目录。
+
+## .gitignore（必须）
+
+项目根目录必须包含 `.gitignore`，至少排除以下内容：
+
+```
+node_modules/
+__pycache__/
+dist/
+build/
+.next/
+*.pyc
+.env
+.venv/
+venv/
+.cache/
+*.log
+```
 """
 
 # ---------------------------------------------------------------------------
