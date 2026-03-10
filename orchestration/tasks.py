@@ -80,6 +80,11 @@ async def _execute_a2a_async(
         ]
     )
 
+    # Update project status to in_progress + working phase
+    project.status = "in_progress"
+    project.phase = "working"
+    project.save(update_fields=["status", "phase"])
+
     sse = SSEBridge(
         execution_round_id=execution_round_id,
         tenant_id=tenant_id,
@@ -622,6 +627,7 @@ def _update_project_delivery(execution_round, result: dict) -> None:
     if not project:
         return
 
+    project.status = "completed"
     project.phase = "delivery"
     project.latest_execution_round_id = str(execution_round.id)
 
@@ -643,7 +649,8 @@ def _update_project_delivery(execution_round, result: dict) -> None:
 
     project.save(
         update_fields=[
-            "phase", "latest_execution_round_id", "execution_snapshot",
+            "status", "phase", "latest_execution_round_id",
+            "execution_snapshot",
         ]
     )
     logger.info(
