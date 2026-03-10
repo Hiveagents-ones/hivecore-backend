@@ -178,11 +178,33 @@ class ProcessLauncher:
                 "[%s] Agent process started: pid=%d, port=%d, workspace=%s",
                 agent_id, process.pid, port, workspace_dir,
             )
+
+            # Drain stdout/stderr to parent logger so agent logs appear in
+            # CloudWatch alongside orchestrator logs.
+            asyncio.create_task(
+                self._drain_stream(agent_id, process.stderr, "stderr")
+            )
+            asyncio.create_task(
+                self._drain_stream(agent_id, process.stdout, "stdout")
+            )
         except Exception:
             logger.exception("[%s] Failed to start agent process", agent_id)
             instance.status = "failed"
 
         return instance
+
+    @staticmethod
+    async def _drain_stream(
+        agent_id: str, stream: asyncio.StreamReader, label: str
+    ) -> None:
+        """Read lines from a subprocess stream and log them."""
+        try:
+            async for line in stream:
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    logger.info("[%s:%s] %s", agent_id, label, text)
+        except Exception:
+            pass
 
     async def start_agents(
         self,

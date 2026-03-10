@@ -983,6 +983,14 @@ def _get_llm_config(project) -> dict:
         if base_url:
             config["anthropic_base_url"] = base_url
 
+    if "model" not in config:
+        model = os.environ.get(
+            "CLAUDE_CODE_MODEL",
+            os.environ.get("ZHIPU_ANTHROPIC_MODEL", ""),
+        )
+        if model:
+            config["model"] = model
+
     auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN", "")
     if auth_token:
         config["anthropic_auth_token"] = auth_token
