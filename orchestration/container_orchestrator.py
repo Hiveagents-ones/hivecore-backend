@@ -325,10 +325,14 @@ class ContainerSSEBridge:
         completed_nodes: set[str] | None = None,
         round_number: int = 1,
         max_rounds: int = 3,
+        stage_status: dict[str, str] | None = None,
     ) -> None:
-        """Emit topology_init event.
+        """Emit topology_init with full 5-stage pipeline.
 
-        Builds the same pipeline structure as ``SSEBridge.on_topology_init()``.
+        Builds env → plan → exec → accept → deliver pipeline.
+        The ``exec`` stage is populated from ``graph_data``; the other
+        four stages use fixed placeholder nodes whose status is set
+        via ``stage_status``.
 
         Args:
             graph_data: Task graph with nodes and node_dependencies.
@@ -337,14 +341,20 @@ class ContainerSSEBridge:
                 on re-init after graph expansion).
             round_number: Current execution round (1-based).
             max_rounds: Maximum number of retry rounds.
+            stage_status: Maps fixed node IDs (env-init, plan-main,
+                accept-main, deliver-main) to status strings.
         """
         done = completed_nodes or set()
+        ss = stage_status or {}
         nodes = graph_data.get("nodes", [])
         dep_map = graph_data.get("node_dependencies", {})
 
-        exec_nodes = []
+        # --- Build exec stage nodes ---
+        exec_nodes: list[dict[str, Any]] = []
+        exec_node_ids: set[str] = set()
         for node in nodes:
             nid = node.get("node_id", "")
+            exec_node_ids.add(nid)
             req = node.get("requirement", "")
             if isinstance(req, dict):
                 label = req.get("notes", "") or req.get("content", str(req))
@@ -357,39 +367,101 @@ class ContainerSSEBridge:
             agent_id = agent_ids[0] if agent_ids else ""
             agent_name = agent_map.get(agent_id, agent_id)
 
-            exec_nodes.append({
+            meta = node.get("metadata") or {}
+            parent_reqs_raw = meta.get("parent_reqs", "")
+            parent_reqs = (
+                [r.strip() for r in parent_reqs_raw.split(",") if r.strip()]
+                if parent_reqs_raw else []
+            )
+
+            entry: dict[str, Any] = {
                 "id": nid,
                 "label": label,
                 "status": "completed" if nid in done else "waiting",
                 "type": "task",
                 "agent_name": agent_name,
-            })
+            }
+            if parent_reqs:
+                entry["parent_reqs"] = parent_reqs
+            exec_nodes.append(entry)
 
-        edges = []
+        # --- Exec-internal edges ---
+        edges: list[dict[str, str]] = []
         for nid, deps in dep_map.items():
-            for dep in (deps if isinstance(deps, list) else []):
+            for dep in (deps if isinstance(deps, (list, set)) else []):
                 edges.append({"from": dep, "to": nid})
 
-        self._total_nodes = len(exec_nodes)
-        self._completed_nodes = len(done)
+        # --- Root / leaf exec nodes for inter-stage wiring ---
+        depended_on: set[str] = set()
+        root_exec: list[str] = []
+        for nid in exec_node_ids:
+            raw_deps = dep_map.get(nid, [])
+            has_exec_dep = False
+            for d in (raw_deps if isinstance(raw_deps, (list, set)) else []):
+                if d in exec_node_ids:
+                    depended_on.add(d)
+                    has_exec_dep = True
+            if not has_exec_dep:
+                root_exec.append(nid)
+        leaf_exec = [n for n in exec_node_ids if n not in depended_on]
+
+        # --- Inter-stage edges ---
+        edges.append({"from": "env-init", "to": "plan-main"})
+        for r in root_exec:
+            edges.append({"from": "plan-main", "to": r})
+        for lf in leaf_exec:
+            edges.append({"from": lf, "to": "accept-main"})
+        edges.append({"from": "accept-main", "to": "deliver-main"})
+
+        # --- Full 5-stage pipeline ---
+        pipeline = [
+            {
+                "id": "env", "label": "环境初始化",
+                "nodes": [{"id": "env-init", "label": "工作空间初始化",
+                           "status": ss.get("env-init", "waiting")}],
+            },
+            {
+                "id": "plan", "label": "需求规划",
+                "nodes": [{"id": "plan-main", "label": "任务图构建",
+                           "status": ss.get("plan-main", "waiting")}],
+            },
+            {"id": "exec", "label": "任务执行", "nodes": exec_nodes},
+            {
+                "id": "accept", "label": "验收",
+                "nodes": [{"id": "accept-main", "label": "合并与验收",
+                           "status": ss.get("accept-main", "waiting")}],
+            },
+            {
+                "id": "deliver", "label": "交付",
+                "nodes": [{"id": "deliver-main", "label": "打包与上传",
+                           "status": ss.get("deliver-main", "waiting")}],
+            },
+        ]
+
+        # --- Progress (exec nodes + 4 fixed nodes) ---
+        fixed_done = sum(1 for v in ss.values() if v == "completed")
+        self._total_nodes = len(exec_nodes) + 4
+        self._completed_nodes = len(done) + fixed_done
 
         self._publish("topology_init", {
             "execution_round_id": self.execution_round_id,
             "round_number": round_number,
             "max_rounds": max_rounds,
             "status": "running",
-            "pipeline": [
-                {
-                    "id": "exec",
-                    "label": "执行",
-                    "nodes": exec_nodes,
-                },
-            ],
+            "pipeline": pipeline,
             "edges": edges,
+            "retry_edge": {
+                "from": "accept-main",
+                "to": root_exec[0] if root_exec else "scaffold",
+                "label": "重试",
+            },
             "progress": {
-                "completed_nodes": 0,
+                "completed_nodes": self._completed_nodes,
                 "total_nodes": self._total_nodes,
-                "percent": 0,
+                "percent": (
+                    int(self._completed_nodes / self._total_nodes * 100)
+                    if self._total_nodes else 0
+                ),
             },
         })
 
@@ -1987,6 +2059,7 @@ class ContainerOrchestrator:
         round_result["execution_ok"] = True
 
         # Phase D: Smart Merge
+        self.sse.on_topology_update("accept-main", "running")
         self.sse.on_progress(
             phase="merging",
             message=f"[Round {round_num}] Merging agent branches...",
@@ -1994,6 +2067,7 @@ class ContainerOrchestrator:
         merge = await self._smart_merge(llm_config, round_num)
 
         if not merge.success:
+            self.sse.on_topology_update("accept-main", "failed")
             round_result["acceptance"] = {
                 "status": "failed",
                 "score": 0,
@@ -2013,10 +2087,12 @@ class ContainerOrchestrator:
             )
             acceptance = await self._run_acceptance(llm_config)
 
+        self.sse.on_topology_update("accept-main", "completed")
         round_result["acceptance"] = acceptance
         score = acceptance.get("score", 0)
 
         # Phase F: Upload (always upload, even if acceptance < threshold)
+        self.sse.on_topology_update("deliver-main", "running")
         self.sse.on_progress(
             phase="uploading",
             message=f"[Round {round_num}] Uploading artifacts...",
@@ -2027,6 +2103,7 @@ class ContainerOrchestrator:
         s3_keys, file_details = await self._upload_to_s3(files)
         round_result["s3_keys"] = s3_keys
         round_result["file_details"] = file_details
+        self.sse.on_topology_update("deliver-main", "completed")
 
         # Determine success
         round_result["success"] = (
@@ -2158,6 +2235,7 @@ class ContainerOrchestrator:
         self.sse.on_topology_init(
             graph_data, agent_map,
             round_number=rn, max_rounds=self.max_rounds,
+            stage_status={"env-init": "completed", "plan-main": "completed"},
         )
 
         self.sse.on_progress(
@@ -2371,6 +2449,7 @@ class ContainerOrchestrator:
                 self.sse.on_topology_init(
                     graph_data, agent_map, completed_nodes=completed,
                     round_number=rn, max_rounds=self.max_rounds,
+                    stage_status={"env-init": "completed", "plan-main": "completed"},
                 )
 
                 self.sse.on_progress(
