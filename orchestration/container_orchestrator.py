@@ -369,6 +369,7 @@ class ContainerSSEBridge:
         round_number: int = 1,
         max_rounds: int = 3,
         stage_status: dict[str, str] | None = None,
+        requirements_data: list[dict] | None = None,
     ) -> None:
         """Emit topology_init with full 5-stage pipeline.
 
@@ -386,6 +387,8 @@ class ContainerSSEBridge:
             max_rounds: Maximum number of retry rounds.
             stage_status: Maps fixed node IDs (env-init, plan-main,
                 accept-main, deliver-main) to status strings.
+            requirements_data: Original project requirements from API.
+                Each dict has id, content, type, delivery_standards.
         """
         done = completed_nodes or set()
         ss = stage_status or {}
@@ -481,6 +484,27 @@ class ContainerSSEBridge:
             },
         ]
 
+        # --- Requirement (project-level) nodes for bipartite graph ---
+        req_nodes: list[dict[str, Any]] = []
+        if requirements_data:
+            for req in requirements_data:
+                if req.get("type") != "requirement":
+                    continue
+                rid = f"req-{req['id']}"
+                label = req.get("content", "")
+                if len(label) > 60:
+                    label = label[:57] + "..."
+                req_nodes.append({
+                    "id": rid,
+                    "label": label,
+                    "status": "waiting",
+                })
+
+        # Req → subtask edges (many-to-many from parent_reqs)
+        for en in exec_nodes:
+            for rid in en.get("parent_reqs", []):
+                edges.append({"from": rid, "to": en["id"]})
+
         # --- Progress (exec nodes + 4 fixed nodes) ---
         fixed_done = sum(1 for v in ss.values() if v == "completed")
         self._total_nodes = len(exec_nodes) + 4
@@ -492,6 +516,7 @@ class ContainerSSEBridge:
             "max_rounds": max_rounds,
             "status": "running",
             "pipeline": pipeline,
+            "requirements": req_nodes,
             "edges": edges,
             "retry_edge": {
                 "from": "accept-main",
@@ -1259,6 +1284,7 @@ class ContainerOrchestrator:
         self._known_requirement_ids = {
             str(r["id"]) for r in requirements_data
         }
+        self._requirements_data = requirements_data
 
         # 4. Fetch team members
         team_members = await self.api_client.get_team_members(
@@ -2279,6 +2305,7 @@ class ContainerOrchestrator:
             graph_data, agent_map,
             round_number=rn, max_rounds=self.max_rounds,
             stage_status={"env-init": "completed", "plan-main": "completed"},
+            requirements_data=getattr(self, "_requirements_data", None),
         )
 
         self.sse.on_progress(
@@ -2493,6 +2520,7 @@ class ContainerOrchestrator:
                     graph_data, agent_map, completed_nodes=completed,
                     round_number=rn, max_rounds=self.max_rounds,
                     stage_status={"env-init": "completed", "plan-main": "completed"},
+                    requirements_data=getattr(self, "_requirements_data", None),
                 )
 
                 self.sse.on_progress(
