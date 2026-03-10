@@ -5440,11 +5440,13 @@ class ContainerOrchestrator:
             logger.warning("boto3 not available, skipping S3 upload")
             return {}, []
 
-        bucket = os.environ.get("S3_BUCKET", "hivecore-artifacts")
+        bucket = os.environ.get("S3_BUCKET", "hivecore-media-1766251565")
         prefix = (
             f"deliveries/{self.tenant_id}/{self.project_id}/"
             f"{self.execution_round_id}"
         )
+
+        import mimetypes
 
         s3 = boto3.client("s3")
         s3_keys: dict[str, str] = {}
@@ -5461,10 +5463,16 @@ class ContainerOrchestrator:
                 content_hash = hashlib.sha256(content).hexdigest()
                 s3_key = f"{prefix}/{rel_path}"
 
+                content_type, _ = mimetypes.guess_type(rel_path)
+                extra = {}
+                if content_type:
+                    extra["ContentType"] = content_type
+
                 s3.put_object(
                     Bucket=bucket,
                     Key=s3_key,
                     Body=content,
+                    **extra,
                 )
                 s3_keys[rel_path] = s3_key
                 file_details.append({
@@ -5488,7 +5496,7 @@ class ContainerOrchestrator:
             logger.warning("boto3 not available, skipping result upload")
             return
 
-        bucket = os.environ.get("S3_BUCKET", "hivecore-artifacts")
+        bucket = os.environ.get("S3_BUCKET", "hivecore-media-1766251565")
         key = (
             f"deliveries/{self.tenant_id}/{self.project_id}/"
             f"{self.execution_round_id}/final_result.json"
@@ -5562,7 +5570,7 @@ def _load_config() -> dict[str, Any]:
     s3_key = os.environ.get("CONFIG_S3_KEY", "")
     if s3_key:
         import boto3
-        bucket = os.environ.get("S3_BUCKET", "hivecore-artifacts")
+        bucket = os.environ.get("S3_BUCKET", "hivecore-media-1766251565")
         s3 = boto3.client("s3")
         obj = s3.get_object(Bucket=bucket, Key=s3_key)
         return json.loads(obj["Body"].read().decode("utf-8"))

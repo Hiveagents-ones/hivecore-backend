@@ -471,7 +471,7 @@ def _read_container_result(
     """
     import boto3
 
-    bucket = os.environ.get("S3_BUCKET", "hivecore-artifacts")
+    bucket = os.environ.get("S3_BUCKET", "hivecore-media-1766251565")
     key = (
         f"deliveries/{tenant_id}/{project_id}/"
         f"{execution_round_id}/final_result.json"
