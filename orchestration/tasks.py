@@ -962,9 +962,13 @@ def _generate_internal_token(
 
 
 def _get_llm_config(project) -> dict:
-    """Extract LLM configuration for agent containers."""
+    """Extract LLM configuration for agent containers.
+
+    Priority: project-level config > AWS Secret (sandbox-llm) > env vars.
+    """
     config = {}
 
+    # 1. Project-level override (if the model has this field)
     project_config = getattr(project, "llm_config", None) or {}
     if isinstance(project_config, dict):
         if project_config.get("api_key"):
@@ -974,6 +978,25 @@ def _get_llm_config(project) -> dict:
         if project_config.get("model"):
             config["model"] = project_config["model"]
 
+    if config:
+        return config
+
+    # 2. AWS Secret (same source as ECS sandbox containers)
+    try:
+        from agentscope.scripts._llm_config import get_sandbox_llm_config
+        sandbox = get_sandbox_llm_config()
+        if sandbox.get("ANTHROPIC_API_KEY"):
+            config["anthropic_api_key"] = sandbox["ANTHROPIC_API_KEY"]
+        if sandbox.get("ANTHROPIC_BASE_URL"):
+            config["anthropic_base_url"] = sandbox["ANTHROPIC_BASE_URL"]
+        if sandbox.get("ANTHROPIC_AUTH_TOKEN"):
+            config["anthropic_auth_token"] = sandbox["ANTHROPIC_AUTH_TOKEN"]
+        if sandbox.get("CLAUDE_CODE_MODEL"):
+            config["model"] = sandbox["CLAUDE_CODE_MODEL"]
+    except Exception:
+        logger.warning("Failed to load sandbox LLM config, falling back to env vars")
+
+    # 3. Env var fallback
     if "anthropic_api_key" not in config:
         config["anthropic_api_key"] = os.environ.get(
             "ANTHROPIC_API_KEY", ""
@@ -982,7 +1005,6 @@ def _get_llm_config(project) -> dict:
         base_url = os.environ.get("ANTHROPIC_BASE_URL", "")
         if base_url:
             config["anthropic_base_url"] = base_url
-
     if "model" not in config:
         model = os.environ.get(
             "CLAUDE_CODE_MODEL",
@@ -992,7 +1014,7 @@ def _get_llm_config(project) -> dict:
             config["model"] = model
 
     auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN", "")
-    if auth_token:
+    if auth_token and "anthropic_auth_token" not in config:
         config["anthropic_auth_token"] = auth_token
 
     return config
