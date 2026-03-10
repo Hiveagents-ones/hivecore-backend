@@ -4957,6 +4957,7 @@ class ContainerOrchestrator:
         cmd_parts = [
             "claude",
             "--print",
+            "--verbose",
             "--output-format", "stream-json",
             "--max-turns", "15",
             "--dangerously-skip-permissions",
