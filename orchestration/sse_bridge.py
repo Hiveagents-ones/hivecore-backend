@@ -34,6 +34,19 @@ class SSEBridge:
         self.tenant_id = tenant_id
         self.project_id = project_id
         self._started_agents: set[str] = set()
+        self._role_name_map: dict[str, str] = {}
+
+    def set_agent_names(self, mapping: dict[str, str]) -> None:
+        """Register a role → display-name mapping.
+
+        Args:
+            mapping: Dict of role to display name.
+        """
+        self._role_name_map.update(mapping)
+
+    def _resolve_name(self, agent_role: str) -> str:
+        """Translate agent role to display name if mapping exists."""
+        return self._role_name_map.get(agent_role, agent_role)
 
     def on_execution_started(self) -> None:
         """Emit execution_started event at the beginning of orchestration."""
@@ -69,6 +82,8 @@ class SSEBridge:
         """
         from observability.pubsub import publish_event
 
+        resolved = self._resolve_name(agent_role)
+
         if state == "working":
             # Emit agent_started on first working state for this agent
             if agent_role not in self._started_agents:
@@ -78,7 +93,7 @@ class SSEBridge:
                     event_type="agent_started",
                     data={
                         "execution_round_id": self.execution_round_id,
-                        "agent_name": agent_role,
+                        "agent_name": resolved,
                         "node_id": node_id,
                         "task": message[:500] if message else "",
                     },
@@ -100,7 +115,7 @@ class SSEBridge:
                         event_type="agent_thinking_delta",
                         data={
                             "execution_round_id": self.execution_round_id,
-                            "agent_name": agent_role,
+                            "agent_name": resolved,
                             "delta": delta[:2000],
                             "node_id": node_id,
                         },
@@ -116,7 +131,7 @@ class SSEBridge:
                         data={
                             "execution_round_id": self.execution_round_id,
                             "tool_name": tool_name,
-                            "agent_name": agent_role,
+                            "agent_name": resolved,
                             "description": tool_desc[:500],
                             "subtype": "tool_call",
                             "success": True,
@@ -133,7 +148,7 @@ class SSEBridge:
                         data={
                             "execution_round_id": self.execution_round_id,
                             "tool_name": "",
-                            "agent_name": agent_role,
+                            "agent_name": resolved,
                             "description": f"Result: {marker}",
                             "subtype": "tool_result",
                             "success": marker != "x",
@@ -148,7 +163,7 @@ class SSEBridge:
                         event_type="agent_thinking",
                         data={
                             "execution_round_id": self.execution_round_id,
-                            "agent_name": agent_role,
+                            "agent_name": resolved,
                             "thinking_content": message[:2000],
                             "thinking_type": "reasoning",
                             "node_id": node_id,
@@ -163,7 +178,7 @@ class SSEBridge:
                 event_type="agent_completed",
                 data={
                     "execution_round_id": self.execution_round_id,
-                    "agent_name": agent_role,
+                    "agent_name": resolved,
                     "node_id": node_id,
                     "output": message[:500],
                 },
@@ -177,7 +192,7 @@ class SSEBridge:
                 event_type="agent_error",
                 data={
                     "execution_round_id": self.execution_round_id,
-                    "agent_name": agent_role,
+                    "agent_name": resolved,
                     "node_id": node_id,
                     "error": message[:500],
                 },
@@ -200,6 +215,7 @@ class SSEBridge:
         """
         from observability.pubsub import publish_event
 
+        resolved = self._resolve_name(agent_role)
         files = artifact_data.get("files", [])
         file_paths = [f.get("path", "") if isinstance(f, dict) else str(f)
                       for f in files[:50]]
@@ -210,7 +226,7 @@ class SSEBridge:
             event_type="agent_artifact",
             data={
                 "execution_round_id": self.execution_round_id,
-                "agent_name": agent_role,
+                "agent_name": resolved,
                 "node_id": node_id,
                 "files": file_paths,
                 "file_count": len(files),
@@ -232,7 +248,7 @@ class SSEBridge:
                     "filePath": fpath,
                     "language": _guess_language(fpath),
                     "sizeBytes": 0,
-                    "agent_name": agent_role,
+                    "agent_name": resolved,
                     "node_id": node_id,
                 },
                 execution_round_id=self.execution_round_id,
@@ -267,7 +283,7 @@ class SSEBridge:
             data={
                 "execution_round_id": self.execution_round_id,
                 "tool_name": tool_name,
-                "agent_name": agent_role,
+                "agent_name": self._resolve_name(agent_role),
                 "description": tool_desc,
                 "subtype": subtype,
                 "success": success,

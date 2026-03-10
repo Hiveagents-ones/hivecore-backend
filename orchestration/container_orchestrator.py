@@ -92,6 +92,23 @@ class ContainerSSEBridge:
         self._started_agents: set[str] = set()
         self._completed_nodes = 0
         self._total_nodes = 0
+        self._role_name_map: dict[str, str] = {}
+
+    def set_agent_names(self, mapping: dict[str, str]) -> None:
+        """Register a role → display-name mapping.
+
+        Once set, all SSE events will use the display name instead of
+        the raw role string for ``agent_name``.
+
+        Args:
+            mapping: Dict of role (e.g. "backend") to display name
+                (e.g. "Astra").
+        """
+        self._role_name_map.update(mapping)
+
+    def _resolve_name(self, agent_role: str) -> str:
+        """Translate agent role to display name if mapping exists."""
+        return self._role_name_map.get(agent_role, agent_role)
 
     def _get_redis(self):
         """Lazy Redis client."""
@@ -220,11 +237,13 @@ class ContainerSSEBridge:
 
         Maps A2A TaskState values to frontend-compatible event types.
         """
+        resolved = self._resolve_name(agent_role)
+
         if state == "working" and agent_role not in self._started_agents:
             self._started_agents.add(agent_role)
             self._publish("agent_started", {
                 "execution_round_id": self.execution_round_id,
-                "agent_name": agent_role,
+                "agent_name": resolved,
                 "node_id": node_id,
                 "task": message[:500] if message else "",
             })
@@ -244,7 +263,7 @@ class ContainerSSEBridge:
                 delta = body[len("[thinking]"):]
                 self._publish("agent_thinking_delta", {
                     "execution_round_id": self.execution_round_id,
-                    "agent_name": agent_role,
+                    "agent_name": resolved,
                     "delta": delta[:2000],
                     "node_id": node_id,
                 })
@@ -254,7 +273,7 @@ class ContainerSSEBridge:
                 self._publish("tool_called", {
                     "execution_round_id": self.execution_round_id,
                     "tool_name": tool_name,
-                    "agent_name": agent_role,
+                    "agent_name": resolved,
                     "description": tool_desc[:500],
                     "subtype": "tool_call",
                     "success": True,
@@ -265,7 +284,7 @@ class ContainerSSEBridge:
                 self._publish("tool_called", {
                     "execution_round_id": self.execution_round_id,
                     "tool_name": "",
-                    "agent_name": agent_role,
+                    "agent_name": resolved,
                     "description": f"Result: {marker}",
                     "subtype": "tool_result",
                     "success": marker != "x",
@@ -275,7 +294,7 @@ class ContainerSSEBridge:
                 # Untyped working message (e.g. "Starting...", board status)
                 self._publish("agent_thinking", {
                     "execution_round_id": self.execution_round_id,
-                    "agent_name": agent_role,
+                    "agent_name": resolved,
                     "thinking_content": message[:2000],
                     "thinking_type": "reasoning",
                     "node_id": node_id,
@@ -283,7 +302,7 @@ class ContainerSSEBridge:
         elif state == "completed":
             self._publish("agent_completed", {
                 "execution_round_id": self.execution_round_id,
-                "agent_name": agent_role,
+                "agent_name": resolved,
                 "node_id": node_id,
                 "output": message[:500],
             })
@@ -291,7 +310,7 @@ class ContainerSSEBridge:
             # Use "agent_error" to match frontend expectation (not "agent_failed")
             self._publish("agent_error", {
                 "execution_round_id": self.execution_round_id,
-                "agent_name": agent_role,
+                "agent_name": resolved,
                 "node_id": node_id,
                 "error": message[:500],
             })
@@ -303,6 +322,7 @@ class ContainerSSEBridge:
         data: dict,
     ) -> None:
         """Emit agent artifact event with backward-compatible artifact_created."""
+        resolved = self._resolve_name(agent_role)
         files = data.get("files", [])
         file_paths = [
             f.get("path", "") if isinstance(f, dict) else str(f)
@@ -312,7 +332,7 @@ class ContainerSSEBridge:
         # New A2A-style event
         self._publish("agent_artifact", {
             "execution_round_id": self.execution_round_id,
-            "agent_name": agent_role,
+            "agent_name": resolved,
             "node_id": node_id,
             "files": file_paths,
             "file_count": len(files),
@@ -328,7 +348,7 @@ class ContainerSSEBridge:
                 "filePath": fpath,
                 "language": _guess_language(fpath),
                 "sizeBytes": 0,
-                "agent_name": agent_role,
+                "agent_name": resolved,
                 "node_id": node_id,
             })
 
@@ -336,7 +356,7 @@ class ContainerSSEBridge:
         if file_paths:
             self.on_filetree_updated(
                 new_files=file_paths,
-                agent_name=agent_role,
+                agent_name=resolved,
             )
 
     def on_tool_event(
@@ -356,7 +376,7 @@ class ContainerSSEBridge:
         self._publish("tool_called", {
             "execution_round_id": self.execution_round_id,
             "tool_name": tool_name,
-            "agent_name": agent_role,
+            "agent_name": self._resolve_name(agent_role),
             "description": tool_desc,
             "subtype": subtype,
             "success": success,
@@ -1592,6 +1612,16 @@ class ContainerOrchestrator:
                 "role": "developer",
                 "system_prompt": "You are a full-stack developer.",
             }]
+
+        # Build role → display_name mapping for SSE events
+        role_name_map: dict[str, str] = {}
+        for config in agent_configs:
+            agent_id = config["agent_id"]
+            role = config["role"]
+            display_name = name_map.get(agent_id, "")
+            if display_name:
+                role_name_map[role] = display_name
+        self.sse.set_agent_names(role_name_map)
 
         return graph_data, agent_configs
 
