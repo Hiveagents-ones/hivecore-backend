@@ -1,26 +1,32 @@
 # -*- coding: utf-8 -*-
-"""Workspace Manager — git repo + worktree lifecycle for multi-agent execution.
+"""Workspace Manager — git repo lifecycle for multi-agent execution.
 
-Manages a shared git repository where each agent works on its own branch
-via ``git worktree``. After all agents finish, branches are merged into
-main using octopus merge.
+Supports two modes:
 
-Typical lifecycle::
+**Delivery Repo mode** (push/pull — preferred)::
 
-    wm = WorkspaceManager("/workspace/repo")
+    wm = WorkspaceManager(worktree_base="/workspace")
+    wm.init_delivery_repo()
+
+    # Scaffold agent gets a clone, pushes initial structure
+    scaffold_dir = wm.create_agent_clone("scaffold", "scaffold")
+
+    # Work agents get clones — each pushes independently
+    wm.create_agent_clone("backend", "backend-developer")
+    wm.create_agent_clone("frontend", "frontend-developer")
+
+    # Agents push/pull via git (handled by Claude Code + CLAUDE.md)
+    # No merge phase needed — conflicts resolved at push time
+
+    delivery_dir = wm.clone_for_acceptance("/workspace/delivery")
+    files = wm.list_files(delivery_dir)
+
+**Legacy Worktree mode** (branch + merge)::
+
+    wm = WorkspaceManager(repo_dir="/workspace/repo")
     wm.init_repo()
-
-    # Scaffold works directly on main
-    scaffold_dir = wm.repo_dir  # /workspace/repo
-
-    # After scaffold commits, create worktrees for parallel agents
-    wm.create_worktree("backend")   # /workspace/wt-backend
-    wm.create_worktree("frontend")  # /workspace/wt-frontend
-
-    # After agents commit on their branches
-    result = wm.merge_all()  # octopus merge into main
-
-    files = wm.list_merged_files()
+    wm.create_worktree("backend")
+    result = wm.merge_all()
     wm.cleanup()
 """
 from __future__ import annotations
@@ -72,16 +78,21 @@ class ConflictInfo:
 
 
 class WorkspaceManager:
-    """Manage a git repository with worktrees for parallel agent execution.
+    """Manage git repositories for multi-agent execution.
 
-    Each agent gets its own worktree (branch) so they can write files
-    concurrently without locks or conflicts during execution. After all
-    agents complete, their branches are merged back into main.
+    Supports two modes:
+
+    1. **Delivery repo** (push/pull): A bare repo acts as shared remote.
+       Each agent gets an independent clone and pushes to main.
+       Conflicts are resolved by the agent at push time (via pull).
+
+    2. **Legacy worktree** (branch + merge): Agents work on branches,
+       merged by orchestrator after completion.
 
     Args:
-        repo_dir: Path to the main git repository.
-        worktree_base: Parent directory for worktree checkouts.
-            Defaults to sibling of repo_dir (e.g. /workspace/wt-*).
+        repo_dir: Path to the main git repository (legacy mode).
+        worktree_base: Parent directory for clones / worktrees.
+            Defaults to sibling of repo_dir (e.g. /workspace/).
     """
 
     def __init__(
@@ -93,6 +104,9 @@ class WorkspaceManager:
         self.worktree_base = worktree_base or str(
             Path(repo_dir).parent
         )
+        self.delivery_repo: str = ""  # default bare repo (single-repo compat)
+        self._delivery_repos: dict[str, str] = {}  # name -> bare repo path
+        self._clones: dict[str, str] = {}     # agent_id -> clone root
         self._worktrees: dict[str, str] = {}  # agent_id -> worktree path
         self._branches: dict[str, str] = {}   # agent_id -> branch name
 
@@ -121,7 +135,435 @@ class WorkspaceManager:
         logger.info("Initialised git repo at %s", self.repo_dir)
 
     # ------------------------------------------------------------------
-    # Worktree management
+    # Delivery repo (push/pull model)
+    # ------------------------------------------------------------------
+
+    def init_delivery_repo(self, name: str = "main") -> str:
+        """Create a bare git repository as a shared delivery remote.
+
+        Can be called multiple times with different names to create
+        separate repos (e.g. ``"frontend"``, ``"backend"``).
+        Single call with default ``"main"`` for monorepo projects.
+
+        Args:
+            name (``str``):
+                Repository name. Used as directory stem (``{name}.git``).
+
+        Returns:
+            ``str``:
+                Absolute path to the bare repository.
+        """
+        repos_dir = os.path.join(self.worktree_base, "repos")
+        os.makedirs(repos_dir, exist_ok=True)
+        bare_path = os.path.join(repos_dir, f"{name}.git")
+
+        if os.path.isdir(bare_path):
+            logger.info("Delivery repo '%s' already exists at %s", name, bare_path)
+            self._delivery_repos[name] = bare_path
+            if not self.delivery_repo:
+                self.delivery_repo = bare_path
+            return bare_path
+
+        os.makedirs(bare_path, exist_ok=True)
+        subprocess.run(
+            ["git", "init", "--bare", bare_path],
+            capture_output=True, text=True, check=True, timeout=30,
+        )
+        # Set default branch to main
+        subprocess.run(
+            ["git", "symbolic-ref", "HEAD", "refs/heads/main"],
+            cwd=bare_path,
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+
+        self._delivery_repos[name] = bare_path
+        # Backward compat: first repo created becomes the default
+        if not self.delivery_repo:
+            self.delivery_repo = bare_path
+        logger.info("Delivery repo '%s' created at %s", name, bare_path)
+        return bare_path
+
+    def create_agent_clone(
+        self,
+        agent_id: str,
+        role: str,
+        repos: list[str] | None = None,
+    ) -> str:
+        """Clone delivery repo(s) for an agent.
+
+        For single-repo projects, clones directly into the agent directory.
+        For multi-repo projects, clones each repo into a subdirectory.
+
+        Sets a unique git identity (user.name = role) so that
+        ``git blame`` can attribute changes to the correct agent.
+
+        Injects ``.claude/commands/deliver.md`` and ``CLAUDE.md``
+        with push/pull workflow instructions.
+
+        Args:
+            agent_id (``str``):
+                Unique agent identifier.
+            role (``str``):
+                Agent role name (used for git identity and blame).
+            repos (``list[str] | None``):
+                Names of delivery repos to clone. Defaults to all repos
+                if only one exists, or must be specified for multi-repo.
+
+        Returns:
+            ``str``:
+                Absolute path to the agent's working directory root.
+        """
+        if not self._delivery_repos:
+            raise RuntimeError(
+                "No delivery repos initialised. "
+                "Call init_delivery_repo() first."
+            )
+
+        # Determine which repos this agent gets
+        if repos is None:
+            repo_names = list(self._delivery_repos.keys())
+        else:
+            repo_names = repos
+
+        agent_root = os.path.join(self.worktree_base, f"agent-{agent_id}")
+
+        # Clean up existing
+        if os.path.exists(agent_root):
+            shutil.rmtree(agent_root, ignore_errors=True)
+
+        is_single = len(self._delivery_repos) == 1
+
+        if is_single:
+            # Single repo: clone directly into agent root
+            bare = self._delivery_repos[repo_names[0]]
+            subprocess.run(
+                ["git", "clone", bare, agent_root],
+                capture_output=True, text=True, check=True, timeout=60,
+            )
+            self._setup_clone_identity(agent_root, agent_id, role)
+            self._inject_claude_commands(agent_root, role)
+        else:
+            # Multi repo: each repo in a subdirectory
+            os.makedirs(agent_root, exist_ok=True)
+            for rname in repo_names:
+                bare = self._delivery_repos.get(rname)
+                if not bare:
+                    logger.warning(
+                        "Repo '%s' not found for agent %s", rname, agent_id,
+                    )
+                    continue
+                sub = os.path.join(agent_root, rname)
+                subprocess.run(
+                    ["git", "clone", bare, sub],
+                    capture_output=True, text=True, check=True, timeout=60,
+                )
+                self._setup_clone_identity(sub, agent_id, role)
+            # CLAUDE.md at agent root (above repo dirs)
+            self._inject_claude_commands(agent_root, role)
+
+        self._clones[agent_id] = agent_root
+        logger.info(
+            "Created clone for %s (%s): %s (repos: %s)",
+            agent_id, role, agent_root, repo_names,
+        )
+        return agent_root
+
+    def _setup_clone_identity(
+        self, clone_path: str, agent_id: str, role: str,
+    ) -> None:
+        """Set git user identity in a clone for blame attribution."""
+        self._run_git(
+            "config", "user.name", role, cwd=clone_path,
+        )
+        self._run_git(
+            "config", "user.email", f"{agent_id}@hivecore", cwd=clone_path,
+        )
+
+    def get_clone_path(self, agent_id: str) -> str | None:
+        """Get the clone directory for an agent.
+
+        Args:
+            agent_id (``str``):
+                Agent identifier.
+
+        Returns:
+            ``str | None``:
+                Clone path, or None if not created.
+        """
+        return self._clones.get(agent_id)
+
+    def clone_for_acceptance(self, target_dir: str) -> str:
+        """Clone all delivery repos for acceptance testing.
+
+        Single-repo: clones directly into ``target_dir``.
+        Multi-repo: clones each repo into ``target_dir/{name}/``.
+
+        Args:
+            target_dir (``str``):
+                Directory to clone into.
+
+        Returns:
+            ``str``:
+                Path to the acceptance root directory.
+        """
+        if not self._delivery_repos:
+            raise RuntimeError("No delivery repos initialised.")
+
+        if os.path.exists(target_dir):
+            shutil.rmtree(target_dir, ignore_errors=True)
+
+        is_single = len(self._delivery_repos) == 1
+
+        if is_single:
+            name, bare = next(iter(self._delivery_repos.items()))
+            subprocess.run(
+                ["git", "clone", bare, target_dir],
+                capture_output=True, text=True, check=True, timeout=60,
+            )
+        else:
+            os.makedirs(target_dir, exist_ok=True)
+            for name, bare in self._delivery_repos.items():
+                sub = os.path.join(target_dir, name)
+                subprocess.run(
+                    ["git", "clone", bare, sub],
+                    capture_output=True, text=True, check=True, timeout=60,
+                )
+
+        logger.info(
+            "Cloned %d delivery repo(s) for acceptance: %s",
+            len(self._delivery_repos), target_dir,
+        )
+        return target_dir
+
+    def distribute_scaffold_to_repos(
+        self, scaffold_clone: str,
+    ) -> dict[str, list[str]] | None:
+        """Read scaffold manifest and split into multiple delivery repos.
+
+        After scaffold finishes, checks for ``.hivecore/repos.json``.
+        If present, creates separate delivery repos from scaffold's
+        directory structure.
+
+        Manifest format::
+
+            [
+              {"name": "frontend", "path": "frontend", "agents": ["frontend"]},
+              {"name": "backend",  "path": "backend",  "agents": ["backend"]}
+            ]
+
+        ``agents`` lists the *roles* (not agent_ids) that should push
+        to this repo.
+
+        Args:
+            scaffold_clone (``str``):
+                Path to scaffold's clone directory.
+
+        Returns:
+            ``dict[str, list[str]] | None``:
+                Mapping of repo_name → list of role names.
+                None if single-repo (no manifest found).
+        """
+        import json as _json
+
+        # Read scaffold output (from the delivered repo)
+        temp = os.path.join(self.worktree_base, "_scaffold-read")
+        if os.path.exists(temp):
+            shutil.rmtree(temp)
+
+        # Clone the bootstrap repo to inspect scaffold's pushed code
+        bootstrap = self._delivery_repos.get("main")
+        if not bootstrap:
+            return None
+
+        subprocess.run(
+            ["git", "clone", bootstrap, temp],
+            capture_output=True, text=True, check=True, timeout=60,
+        )
+
+        manifest = os.path.join(temp, ".hivecore", "repos.json")
+        if not os.path.isfile(manifest):
+            shutil.rmtree(temp, ignore_errors=True)
+            return None  # single repo — no split needed
+
+        with open(manifest, encoding="utf-8") as f:
+            repos_config = _json.load(f)
+
+        agent_map: dict[str, list[str]] = {}
+        for repo_def in repos_config:
+            name = repo_def["name"]
+            path = repo_def.get("path", name)
+            agents = repo_def.get("agents", [])
+            agent_map[name] = agents
+
+            # Create the delivery repo
+            bare = self.init_delivery_repo(name)
+
+            # Clone it, copy scaffold files, push
+            init_clone = os.path.join(self.worktree_base, f"_init-{name}")
+            if os.path.exists(init_clone):
+                shutil.rmtree(init_clone)
+            subprocess.run(
+                ["git", "clone", bare, init_clone],
+                capture_output=True, text=True, check=True, timeout=60,
+            )
+            self._setup_clone_identity(init_clone, "scaffold", "scaffold")
+
+            # Copy relevant files from scaffold's subdirectory
+            src = os.path.join(temp, path)
+            if os.path.isdir(src):
+                for item in os.listdir(src):
+                    s = os.path.join(src, item)
+                    d = os.path.join(init_clone, item)
+                    if os.path.isdir(s):
+                        shutil.copytree(s, d, dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(s, d)
+
+            # Also copy root-level shared config files (.gitignore, etc.)
+            for shared_file in (".gitignore", ".editorconfig"):
+                sf = os.path.join(temp, shared_file)
+                if os.path.isfile(sf):
+                    shutil.copy2(sf, os.path.join(init_clone, shared_file))
+
+            self._run_git("add", "-A", cwd=init_clone)
+            self._run_git(
+                "commit", "-m", f"[scaffold] {name} initial structure",
+                "--allow-empty", check=False, cwd=init_clone,
+            )
+            self._run_git(
+                "push", "-u", "origin", "HEAD:main", cwd=init_clone,
+            )
+            shutil.rmtree(init_clone, ignore_errors=True)
+
+        # Remove the bootstrap "main" repo (code is now distributed)
+        old_main = self._delivery_repos.pop("main", None)
+        if old_main and os.path.exists(old_main):
+            shutil.rmtree(old_main)
+        if self._delivery_repos:
+            self.delivery_repo = next(iter(self._delivery_repos.values()))
+
+        shutil.rmtree(temp, ignore_errors=True)
+
+        logger.info(
+            "Distributed scaffold to %d repos: %s",
+            len(agent_map), list(agent_map.keys()),
+        )
+        return agent_map
+
+    # ------------------------------------------------------------------
+    # Claude Code configuration injection
+    # ------------------------------------------------------------------
+
+    def _inject_claude_commands(
+        self, clone_path: str, role: str,
+    ) -> None:
+        """Write CLAUDE.md and .claude/commands/deliver.md into a clone.
+
+        Auto-detects single-repo vs multi-repo layout and scaffold role.
+
+        Args:
+            clone_path (``str``):
+                Root of the agent's working directory.
+            role (``str``):
+                Agent role name.
+        """
+        # Detect sub-repos (multi-repo layout)
+        sub_repos = []
+        for item in sorted(os.listdir(clone_path)):
+            sub = os.path.join(clone_path, item)
+            if os.path.isdir(os.path.join(sub, ".git")):
+                sub_repos.append(item)
+
+        # Choose CLAUDE.md template
+        if sub_repos:
+            repos_list = "\n".join(f"- `{r}/`" for r in sub_repos)
+            claude_content = _AGENT_CLAUDE_MD_MULTI.format(
+                role=role, repos_list=repos_list,
+            )
+            deliver_content = _DELIVER_COMMAND_MULTI.format(
+                repos_list=repos_list,
+            )
+        elif role in ("scaffold", "architect", "planner"):
+            claude_content = _SCAFFOLD_CLAUDE_MD.format(role=role)
+            deliver_content = _DELIVER_COMMAND
+        else:
+            claude_content = _AGENT_CLAUDE_MD.format(role=role)
+            deliver_content = _DELIVER_COMMAND
+
+        # Ensure .gitignore excludes agent config files
+        # For multi-repo, add to each sub-repo's .gitignore
+        targets = (
+            [os.path.join(clone_path, r) for r in sub_repos]
+            if sub_repos else [clone_path]
+        )
+        for target in targets:
+            gitignore_path = os.path.join(target, ".gitignore")
+            ignore_entries = {"CLAUDE.md", ".claude/"}
+            existing = set()
+            if os.path.isfile(gitignore_path):
+                with open(gitignore_path, encoding="utf-8") as f:
+                    existing = {line.strip() for line in f if line.strip()}
+            missing = ignore_entries - existing
+            if missing:
+                with open(gitignore_path, "a", encoding="utf-8") as f:
+                    for entry in sorted(missing):
+                        f.write(f"{entry}\n")
+
+        # CLAUDE.md at working directory root (auto-loaded by Claude Code)
+        claude_md = os.path.join(clone_path, "CLAUDE.md")
+        with open(claude_md, "w", encoding="utf-8") as f:
+            f.write(claude_content)
+
+        # .claude/commands/deliver.md
+        commands_dir = os.path.join(clone_path, ".claude", "commands")
+        os.makedirs(commands_dir, exist_ok=True)
+        deliver_md = os.path.join(commands_dir, "deliver.md")
+        with open(deliver_md, "w", encoding="utf-8") as f:
+            f.write(deliver_content)
+
+    def list_files(self, directory: str) -> list[dict[str, str | int]]:
+        """List all files in a directory, skipping .git.
+
+        Args:
+            directory (``str``):
+                Root directory to walk.
+
+        Returns:
+            ``list[dict]``:
+                List of dicts with 'path' and 'size' keys.
+        """
+        files: list[dict[str, str | int]] = []
+        for root, dirs, filenames in os.walk(directory):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            for fname in filenames:
+                full = os.path.join(root, fname)
+                rel = os.path.relpath(full, directory)
+                try:
+                    size = os.path.getsize(full)
+                except OSError:
+                    size = 0
+                files.append({"path": rel, "size": size})
+        return files
+
+    def cleanup_clones(self) -> None:
+        """Remove all agent clones (keeps delivery repos for next round)."""
+        for agent_id, clone_path in list(self._clones.items()):
+            if os.path.exists(clone_path):
+                shutil.rmtree(clone_path, ignore_errors=True)
+        self._clones.clear()
+        logger.info("Agent clone cleanup complete")
+
+    def cleanup_delivery_repos(self) -> None:
+        """Remove all delivery bare repos (full reset)."""
+        repos_dir = os.path.join(self.worktree_base, "repos")
+        if os.path.exists(repos_dir):
+            shutil.rmtree(repos_dir, ignore_errors=True)
+        self._delivery_repos.clear()
+        self.delivery_repo = ""
+        logger.info("Delivery repos cleanup complete")
+
+    # ------------------------------------------------------------------
+    # Worktree management (legacy)
     # ------------------------------------------------------------------
 
     def create_worktree(self, agent_id: str) -> str:
@@ -420,3 +862,136 @@ class WorkspaceManager:
         except subprocess.TimeoutExpired:
             logger.error("git %s timed out", args[0])
             raise RuntimeError(f"git {args[0]} timed out after 60s")
+
+
+# ---------------------------------------------------------------------------
+# Templates injected into agent clones
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Single-repo templates
+# ---------------------------------------------------------------------------
+
+_AGENT_CLAUDE_MD = """\
+# 工作规范
+
+你是 **{role}** 角色。
+
+## Git 工作流
+
+工作目录是一个 git clone，remote origin 指向共享交付仓库。
+
+- 每完成一个子任务就提交并推送，保持小粒度
+- 推送: `git push origin main`
+- 被拒绝时: `git pull --no-rebase origin main` → 解决冲突 → 再推送
+- 用 `git diff` 和 `git blame <file>` 理解冲突来源
+- 禁止: `git push --force`, `git rebase`, `git reset --hard`
+- 只 `git add` 你创建或修改的文件，不要 `git add -A`
+"""
+
+_DELIVER_COMMAND = """\
+提交并推送当前工作到共享仓库。
+
+执行以下步骤：
+
+1. `git status` 检查改动
+2. `git add` 逐个添加你创建或修改的文件
+3. `git commit -m "简要描述改动"`
+4. `git push origin main`
+5. 如果 push 被拒绝（non-fast-forward）：
+   a. `git pull --no-rebase origin main`
+   b. 如有冲突，用 `git diff` 查看冲突内容
+   c. 用 `git blame <冲突文件>` 了解对方改动意图
+   d. 编辑文件解决冲突，移除所有 <<<<<<< ======= >>>>>>> 标记
+   e. `git add <已解决的文件>`
+   f. `git commit -m "resolve conflicts with <对方角色>"`
+   g. `git push origin main`
+   h. 如仍被拒绝，重复 a-g（最多 3 次）
+"""
+
+# ---------------------------------------------------------------------------
+# Scaffold template
+# ---------------------------------------------------------------------------
+
+_SCAFFOLD_CLAUDE_MD = """\
+# 工作规范
+
+你是 **{role}** 角色，负责创建项目初始结构。
+
+## Git 工作流
+
+工作目录是一个 git clone，remote origin 指向共享交付仓库。
+
+- 每完成一个子任务就提交并推送，保持小粒度
+- 推送: `git push origin main`
+- 只 `git add` 你创建或修改的文件，不要 `git add -A`
+
+## 仓库拆分（重要）
+
+如果项目需要拆分为多个独立模块（如前后端分离、微服务），请：
+
+1. 每个模块放在独立的顶层目录（如 `frontend/`、`backend/`）
+2. 创建 `.hivecore/repos.json` 声明仓库结构：
+
+```json
+[
+  {{"name": "frontend", "path": "frontend", "agents": ["frontend"]}},
+  {{"name": "backend",  "path": "backend",  "agents": ["backend"]}}
+]
+```
+
+字段说明：
+- `name`: 仓库名称
+- `path`: 对应的顶层目录
+- `agents`: 负责该仓库的角色名列表（对应团队中其他 agent 的 role）
+
+如果项目简单（单页应用、纯文档等），不需要创建此文件，所有代码直接放在根目录。
+"""
+
+# ---------------------------------------------------------------------------
+# Multi-repo templates
+# ---------------------------------------------------------------------------
+
+_AGENT_CLAUDE_MD_MULTI = """\
+# 工作规范
+
+你是 **{role}** 角色。
+
+## 工作目录结构
+
+你的工作目录包含以下仓库，每个子目录是一个独立的 git clone：
+{repos_list}
+
+## Git 工作流
+
+对每个有改动的仓库子目录：
+
+1. `cd` 到该目录
+2. `git add` 你修改的文件
+3. `git commit -m "简要描述"`
+4. `git push origin main`
+5. 被拒绝时: `git pull --no-rebase origin main` → 解决冲突 → 再推送
+6. `cd ..` 回到上级目录
+
+禁止: `git push --force`, `git rebase`, `git reset --hard`
+"""
+
+_DELIVER_COMMAND_MULTI = """\
+提交并推送所有仓库的改动。
+
+你的工作目录包含多个仓库子目录：
+{repos_list}
+
+对每个有改动的子目录执行：
+
+1. `cd <子目录>`
+2. `git status` 检查改动
+3. `git add` 逐个添加文件
+4. `git commit -m "简要描述"`
+5. `git push origin main`
+6. 如果 push 被拒绝：
+   - `git pull --no-rebase origin main`
+   - 如有冲突，用 `git diff` 和 `git blame` 理解后解决
+   - `git add` + `git commit` + `git push`
+7. `cd ..`
+"""

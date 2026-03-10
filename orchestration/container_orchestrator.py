@@ -1210,6 +1210,8 @@ class ContainerOrchestrator:
             repo_dir="/workspace/repo",
             worktree_base="/workspace",
         )
+        self._use_delivery_repo = config.get("use_delivery_repo", True)
+        self._repo_layout: dict[str, list[str]] | None = None
         self.launcher = ProcessLauncher()
         self.sse = ContainerSSEBridge(
             execution_round_id=self.execution_round_id,
@@ -2158,7 +2160,10 @@ class ContainerOrchestrator:
             phase="init",
             message=f"[Round {round_num}] Initialising workspace...",
         )
-        self.workspace.init_repo()
+        if self._use_delivery_repo:
+            self.workspace.init_delivery_repo()
+        else:
+            self.workspace.init_repo()
 
         # Phase B + C: Execute TaskGraph
         outputs = await self._execute_task_graph(
@@ -2182,24 +2187,39 @@ class ContainerOrchestrator:
 
         round_result["execution_ok"] = True
 
-        # Phase D: Smart Merge
-        self.sse.on_topology_update("accept-main", "running")
-        self.sse.on_progress(
-            phase="merging",
-            message=f"[Round {round_num}] Merging agent branches...",
-        )
-        merge = await self._smart_merge(llm_config, round_num)
+        if self._use_delivery_repo:
+            # Delivery repo mode: agents already pushed during execution.
+            # Clone delivery repo for acceptance.
+            self.sse.on_topology_update("accept-main", "running")
+            self.sse.on_progress(
+                phase="merging",
+                message=f"[Round {round_num}] Preparing delivery...",
+            )
+            delivery_dir = self.workspace.clone_for_acceptance(
+                "/workspace/delivery"
+            )
+            # Point repo_dir to delivery clone for acceptance + upload
+            self.workspace.repo_dir = delivery_dir
+        else:
+            # Legacy worktree mode: merge agent branches
+            self.sse.on_topology_update("accept-main", "running")
+            self.sse.on_progress(
+                phase="merging",
+                message=f"[Round {round_num}] Merging agent branches...",
+            )
+            merge = await self._smart_merge(llm_config, round_num)
 
-        if not merge.success:
-            self.sse.on_topology_update("accept-main", "failed")
-            round_result["acceptance"] = {
-                "status": "failed",
-                "score": 0,
-                "recommendations": [
-                    f"Merge conflict in: {', '.join(merge.conflict_files[:10])}"
-                ],
-            }
-            return round_result
+            if not merge.success:
+                self.sse.on_topology_update("accept-main", "failed")
+                round_result["acceptance"] = {
+                    "status": "failed",
+                    "score": 0,
+                    "recommendations": [
+                        f"Merge conflict in: "
+                        f"{', '.join(merge.conflict_files[:10])}"
+                    ],
+                }
+                return round_result
 
         # Phase E: Acceptance
         if self.skip_acceptance:
@@ -2221,7 +2241,10 @@ class ContainerOrchestrator:
             phase="uploading",
             message=f"[Round {round_num}] Uploading artifacts...",
         )
-        files = self.workspace.list_merged_files()
+        if self._use_delivery_repo:
+            files = self.workspace.list_files(self.workspace.repo_dir)
+        else:
+            files = self.workspace.list_merged_files()
         round_result["files"] = files
 
         s3_keys, file_details = await self._upload_to_s3(files)
@@ -2255,23 +2278,29 @@ class ContainerOrchestrator:
         # Reset launcher port counter
         self.launcher._next_port = self.launcher.base_port
 
-        # Remove worktrees (always — agents get fresh worktrees each round)
-        self.workspace.cleanup()
-
-        if preserve_code:
-            # Keep repo_dir with merged code on main.
-            # Next round's scaffold will skip (already committed),
-            # and agents will branch from the existing main.
-            self.config["_incremental_round"] = True
-            logger.info("Incremental retry: preserving code on main branch")
+        if self._use_delivery_repo:
+            self.workspace.cleanup_clones()
+            if preserve_code:
+                # Delivery repos retain all pushed commits — no action needed
+                self.config["_incremental_round"] = True
+                logger.info("Incremental retry: delivery repos preserved")
+            else:
+                self.config.pop("_incremental_round", None)
+                self.workspace.cleanup_delivery_repos()
+                logger.info("Full retry: delivery repos wiped")
         else:
-            # Full reset — blow away everything
-            self.config.pop("_incremental_round", None)
-            import shutil
-            if os.path.exists(self.workspace.repo_dir):
-                shutil.rmtree(self.workspace.repo_dir)
-            os.makedirs(self.workspace.repo_dir, exist_ok=True)
-            logger.info("Full retry: repo wiped for fresh start")
+            # Legacy worktree mode
+            self.workspace.cleanup()
+            if preserve_code:
+                self.config["_incremental_round"] = True
+                logger.info("Incremental retry: preserving code on main branch")
+            else:
+                self.config.pop("_incremental_round", None)
+                import shutil
+                if os.path.exists(self.workspace.repo_dir):
+                    shutil.rmtree(self.workspace.repo_dir)
+                os.makedirs(self.workspace.repo_dir, exist_ok=True)
+                logger.info("Full retry: repo wiped for fresh start")
 
     # ------------------------------------------------------------------
     # Phase B + C: Agent execution with worktree lifecycle
@@ -2415,12 +2444,18 @@ class ContainerOrchestrator:
                 started_at=datetime.now(timezone.utc).isoformat(),
             )
 
-            # Start scaffold agent on main branch repo_dir
+            # Start scaffold agent
+            if self._use_delivery_repo:
+                scaffold_dir = self.workspace.create_agent_clone(
+                    agent_id, cfg.get("role", "scaffold"),
+                )
+            else:
+                scaffold_dir = self.workspace.repo_dir
             instance = await self.launcher.start_agent(
                 agent_id=agent_id,
                 role=cfg.get("role", "scaffold"),
                 system_prompt=cfg.get("system_prompt", ""),
-                workspace_dir=self.workspace.repo_dir,
+                workspace_dir=scaffold_dir,
                 **{k: v for k, v in llm_config.items()
                    if k not in ("agent_id", "role", "system_prompt",
                                 "workspace_dir")},
@@ -2469,6 +2504,17 @@ class ContainerOrchestrator:
             # Stop scaffold agent (done with it)
             await self.launcher.stop_agent(instance)
 
+            # Check if scaffold created a multi-repo manifest
+            if self._use_delivery_repo and output.get("success"):
+                repo_layout = self.workspace.distribute_scaffold_to_repos(
+                    scaffold_dir,
+                )
+                if repo_layout:
+                    self._repo_layout = repo_layout
+                    logger.info(
+                        "Multi-repo layout from scaffold: %s", repo_layout,
+                    )
+
         # --- Create worktrees and start work agents ---
         work_agent_ids = set()
         for node in work_nodes:
@@ -2495,7 +2541,21 @@ class ContainerOrchestrator:
             cfg = config_map.get(aid, {})
             role = cfg.get("role", aid)
 
-            wt_path = self.workspace.create_worktree(aid)
+            if self._use_delivery_repo:
+                # Determine which repos this agent should access
+                if self._repo_layout:
+                    repos_for_agent = [
+                        name for name, roles
+                        in self._repo_layout.items()
+                        if role in roles or not roles
+                    ]
+                else:
+                    repos_for_agent = None  # single repo — clone all
+                work_dir = self.workspace.create_agent_clone(
+                    aid, role, repos=repos_for_agent,
+                )
+            else:
+                work_dir = self.workspace.create_worktree(aid)
 
             # Build team_peers excluding self
             peers = {
@@ -2507,7 +2567,7 @@ class ContainerOrchestrator:
                 agent_id=aid,
                 role=role,
                 system_prompt=cfg.get("system_prompt", ""),
-                workspace_dir=wt_path,
+                workspace_dir=work_dir,
                 team_peers=team_peers_json,
                 **{k: v for k, v in llm_config.items()
                    if k not in ("agent_id", "role", "system_prompt",
@@ -4845,7 +4905,10 @@ class ContainerOrchestrator:
         if skip:
             return {"status": "skipped", "score": 1.0, "recommendations": []}
 
-        files = self.workspace.list_merged_files()
+        if self._use_delivery_repo:
+            files = self.workspace.list_files(self.workspace.repo_dir)
+        else:
+            files = self.workspace.list_merged_files()
         if not files:
             return {
                 "status": "skipped",
