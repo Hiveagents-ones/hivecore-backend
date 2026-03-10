@@ -625,6 +625,28 @@ class ContainerSSEBridge:
         })
 
 
+def _format_acceptance_tool_desc(
+    tool_name: str, tool_input: dict[str, Any],
+) -> str:
+    """Build a short human-readable description for a tool call."""
+    if tool_name == "Bash" or tool_name == "bash":
+        cmd = tool_input.get("command", "")
+        return cmd[:300] if cmd else "执行命令"
+    if tool_name == "Read" or tool_name == "read":
+        return tool_input.get("file_path", "读取文件")[:200]
+    if tool_name in ("Edit", "Write"):
+        return tool_input.get("file_path", "编辑文件")[:200]
+    if tool_name == "Grep" or tool_name == "grep":
+        pattern = tool_input.get("pattern", "")
+        return f"搜索: {pattern[:100]}" if pattern else "搜索文件"
+    # Fallback: show first value
+    for v in tool_input.values():
+        s = str(v)[:200]
+        if s:
+            return s
+    return tool_name
+
+
 def _guess_language(file_path: str) -> str:
     """Guess programming language from file extension."""
     ext_map = {
@@ -4959,6 +4981,7 @@ class ContainerOrchestrator:
             "--print",
             "--verbose",
             "--output-format", "stream-json",
+            "--include-partial-messages",
             "--max-turns", "15",
             "--dangerously-skip-permissions",
         ]
@@ -4979,6 +5002,16 @@ class ContainerOrchestrator:
             len(prompt),
         )
 
+        # SSE identity for acceptance agent
+        _ACCEPT_NODE = "accept-main"
+        _ACCEPT_AGENT = "验收验证"
+
+        # Emit agent_started for acceptance
+        self.sse.on_agent_status(
+            _ACCEPT_NODE, _ACCEPT_AGENT, "working",
+            message="开始验收验证...",
+        )
+
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd_parts,
@@ -4991,30 +5024,88 @@ class ContainerOrchestrator:
             proc.stdin.write(prompt.encode("utf-8"))
             await proc.stdin.drain()
             proc.stdin.close()
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=600
-            )
-            output = stdout.decode("utf-8", errors="replace")
+
+            # Stream stdout line-by-line for real-time observability
+            output_lines: list[str] = []
+            text_chunks: list[str] = []
+
+            async def _read_stream() -> bytes:
+                """Read stdout line-by-line, emitting SSE events."""
+                stderr_chunks: list[bytes] = []
+
+                async def _drain_stderr() -> None:
+                    try:
+                        while True:
+                            chunk = await asyncio.wait_for(
+                                proc.stderr.read(4096), timeout=0.1
+                            )
+                            if not chunk:
+                                break
+                            stderr_chunks.append(chunk)
+                    except (asyncio.TimeoutError, Exception):
+                        pass
+
+                while True:
+                    line = await proc.stdout.readline()
+                    if not line:
+                        break
+                    decoded = line.decode("utf-8", errors="replace").rstrip()
+                    if not decoded:
+                        continue
+                    output_lines.append(decoded)
+
+                    # Parse stream-json event and emit SSE
+                    try:
+                        evt = json.loads(decoded)
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+                    self._emit_acceptance_sse(
+                        evt, text_chunks, _ACCEPT_NODE, _ACCEPT_AGENT,
+                    )
+
+                # Drain remaining stderr
+                await _drain_stderr()
+                await proc.wait()
+                return b"".join(stderr_chunks)
+
+            try:
+                stderr_bytes = await asyncio.wait_for(
+                    _read_stream(), timeout=600
+                )
+            except asyncio.TimeoutError:
+                proc.kill()
+                self.sse.on_agent_status(
+                    _ACCEPT_NODE, _ACCEPT_AGENT, "failed",
+                    message="验收超时",
+                )
+                return {
+                    "status": "error",
+                    "score": 0,
+                    "recommendations": ["Acceptance validation timed out"],
+                }
 
             if proc.returncode != 0:
-                stderr_text = stderr.decode("utf-8", errors="replace")
+                stderr_text = stderr_bytes.decode("utf-8", errors="replace")
                 logger.warning(
                     "Acceptance CLI returned rc=%d, stderr=%s",
                     proc.returncode,
                     stderr_text[:500],
                 )
 
-            # stream-json outputs one JSON per line; collect all text
-            # to find the final acceptance JSON block
-            full_text = self._extract_text_from_stream_json(output)
+            # Reconstruct full text from collected chunks
+            full_text = "\n".join(text_chunks)
 
             if not full_text.strip():
-                logger.warning(
-                    "Acceptance: extracted text is empty. "
-                    "Raw output (%d bytes): %s",
-                    len(output),
-                    output[:1000],
-                )
+                # Fallback: try the old extraction method on raw output
+                raw_output = "\n".join(output_lines)
+                full_text = self._extract_text_from_stream_json(raw_output)
+                if not full_text.strip():
+                    logger.warning(
+                        "Acceptance: extracted text is empty. "
+                        "Raw output (%d lines): %s",
+                        len(output_lines),
+                        raw_output[:1000],
+                    )
 
             acceptance = self._parse_acceptance_output(full_text)
 
@@ -5048,6 +5139,20 @@ class ContainerOrchestrator:
                         failed_reqs + existing_recs
                     )
 
+            # Emit final acceptance status via SSE
+            score = acceptance.get("score", 0)
+            status = acceptance.get("status", "error")
+            if status in ("passed", "partial"):
+                self.sse.on_agent_status(
+                    _ACCEPT_NODE, _ACCEPT_AGENT, "completed",
+                    message=f"验收完成: {status} ({int(score * 100)}%)",
+                )
+            else:
+                self.sse.on_agent_status(
+                    _ACCEPT_NODE, _ACCEPT_AGENT, "failed",
+                    message=f"验收失败: {status} ({int(score * 100)}%)",
+                )
+
             logger.info(
                 "Acceptance result: score=%s, status=%s, "
                 "per_req=%d",
@@ -5059,6 +5164,10 @@ class ContainerOrchestrator:
 
         except asyncio.TimeoutError:
             logger.warning("Acceptance validation timed out")
+            self.sse.on_agent_status(
+                _ACCEPT_NODE, _ACCEPT_AGENT, "failed",
+                message="验收超时",
+            )
             return {
                 "status": "error",
                 "score": 0,
@@ -5066,6 +5175,10 @@ class ContainerOrchestrator:
             }
         except Exception as exc:
             logger.exception("Acceptance validation failed")
+            self.sse.on_agent_status(
+                _ACCEPT_NODE, _ACCEPT_AGENT, "failed",
+                message=f"验收异常: {str(exc)[:200]}",
+            )
             return {
                 "status": "error",
                 "score": 0,
@@ -5111,6 +5224,87 @@ class ContainerOrchestrator:
                     texts.append(result_text)
 
         return "\n".join(texts)
+
+    def _emit_acceptance_sse(
+        self,
+        evt: dict[str, Any],
+        text_chunks: list[str],
+        node_id: str,
+        agent_name: str,
+    ) -> None:
+        """Parse a single stream-json event and emit SSE for observability.
+
+        Handles three event types from Claude Code stream-json output:
+        - ``assistant``: text (thinking) and tool_use blocks
+        - ``user``: tool_result blocks
+        - ``result``: final result text
+
+        Args:
+            evt: Parsed JSON event from stream-json output.
+            text_chunks: Accumulator for assistant text (for final parsing).
+            node_id: Topology node ID for SSE events.
+            agent_name: Display name for SSE events.
+        """
+        evt_type = evt.get("type", "")
+
+        if evt_type == "assistant" and evt.get("message"):
+            content = evt["message"].get("content", [])
+            if isinstance(content, str):
+                if content:
+                    text_chunks.append(content)
+                    self.sse.on_agent_status(
+                        node_id, agent_name, "working",
+                        message=f"[{agent_name}] [thinking]{content[:300]}",
+                    )
+                return
+
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                block_type = block.get("type", "")
+
+                if block_type == "text":
+                    text = block.get("text", "")
+                    if text:
+                        text_chunks.append(text)
+                        self.sse.on_agent_status(
+                            node_id, agent_name, "working",
+                            message=(
+                                f"[{agent_name}] [thinking]"
+                                f"{text[:300]}"
+                            ),
+                        )
+                elif block_type == "tool_use":
+                    tool_name = block.get("name", "unknown")
+                    tool_input = block.get("input", {})
+                    desc = _format_acceptance_tool_desc(
+                        tool_name, tool_input,
+                    )
+                    self.sse.on_tool_event(
+                        node_id, agent_name,
+                        tool_name, desc,
+                        subtype="tool_call",
+                    )
+
+        elif evt_type == "user" and evt.get("message"):
+            content = evt["message"].get("content", [])
+            for block in content:
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "tool_result"
+                ):
+                    is_error = block.get("is_error", False)
+                    self.sse.on_tool_event(
+                        node_id, agent_name,
+                        "", f"Result: {'error' if is_error else 'ok'}",
+                        subtype="tool_result",
+                        success=not is_error,
+                    )
+
+        elif evt_type == "result":
+            result_text = evt.get("result", "")
+            if isinstance(result_text, str) and result_text:
+                text_chunks.append(result_text)
 
     @staticmethod
     def _parse_acceptance_output(output: str) -> dict[str, Any]:
