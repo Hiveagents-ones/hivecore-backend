@@ -26,8 +26,7 @@ from celery import shared_task
 logger = logging.getLogger(__name__)
 
 
-@shared_task(bind=True, max_retries=0, time_limit=3600, soft_time_limit=3540,
-             acks_late=True, reject_on_worker_lost=True)
+@shared_task(bind=True, max_retries=0, time_limit=3600, soft_time_limit=3540)
 def execute_project_a2a(self, execution_round_id: str) -> dict:
     """Main A2A execution task — lifecycle management only.
 
