@@ -3879,6 +3879,9 @@ class ContainerOrchestrator:
         """Extract JSON plan from agent output."""
         import re
 
+        # Strip <think>...</think> blocks (reasoning models like MiniMax)
+        output = re.sub(r"<think>.*?</think>", "", output, flags=re.DOTALL).strip()
+
         json_match = re.search(
             r"```(?:json)?\s*\n(.*?)\n```", output, re.DOTALL
         )
@@ -5373,6 +5376,9 @@ class ContainerOrchestrator:
     def _parse_acceptance_output(output: str) -> dict[str, Any]:
         """Extract JSON acceptance result from Claude Code output."""
         import re
+
+        # Strip <think>...</think> blocks (reasoning models like MiniMax)
+        output = re.sub(r"<think>.*?</think>", "", output, flags=re.DOTALL).strip()
 
         # Try to find JSON block
         json_match = re.search(
