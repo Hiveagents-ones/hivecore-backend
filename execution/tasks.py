@@ -411,6 +411,10 @@ def _build_all_edges(task_graph_state: dict) -> list[dict]:
 def _build_full_topology(execution_round) -> dict | None:
     """Build complete topology data for SSE init or REST API.
 
+    First tries DB topology_state. If empty (e.g. container orchestrator
+    which publishes via Redis only), falls back to replaying the Redis
+    event history to reconstruct the latest topology snapshot.
+
     Args:
         execution_round: ExecutionRound instance.
 
@@ -427,6 +431,10 @@ def _build_full_topology(execution_round) -> dict | None:
 
     node_states = topo_state.get('nodes', {})
     if not node_states:
+        # Fallback: reconstruct from Redis event history (container orchestrator path)
+        rebuilt = _rebuild_topology_from_redis(str(execution_round.id))
+        if rebuilt:
+            return rebuilt
         return None
 
     pipeline = _build_pipeline(tgs, node_states)
@@ -447,6 +455,63 @@ def _build_full_topology(execution_round) -> dict | None:
         },
         'progress': progress_info,
     }
+
+
+def _rebuild_topology_from_redis(execution_round_id: str) -> dict | None:
+    """Reconstruct topology by replaying topology events from Redis history.
+
+    The container orchestrator publishes topology_init and topology_update
+    events to a Redis LIST but does not persist them in the DB. This
+    function replays those events to build the current topology snapshot.
+
+    Args:
+        execution_round_id: Execution round UUID string.
+
+    Returns:
+        `dict | None`:
+            Reconstructed topology dict, or None if no events found.
+    """
+    import json as _json
+
+    try:
+        from observability.pubsub import _get_redis_client
+        client = _get_redis_client()
+        if not client:
+            return None
+
+        history_key = f"stream_events:{execution_round_id}"
+        raw_events = client.lrange(history_key, 0, -1)
+        if not raw_events:
+            return None
+    except Exception:
+        return None
+
+    # Replay: last topology_init wins, then apply subsequent updates
+    current_topo = None
+    for raw in raw_events:
+        try:
+            event = _json.loads(raw)
+        except (_json.JSONDecodeError, TypeError):
+            continue
+        event_type = event.get('type', '')
+        data = event.get('data', {})
+
+        if event_type == 'topology_init':
+            current_topo = data
+        elif event_type == 'topology_update' and current_topo:
+            for update in data.get('updates', []):
+                for stage in current_topo.get('pipeline', []):
+                    for node in stage.get('nodes', []):
+                        if node.get('id') == update.get('node_id'):
+                            node['status'] = update.get('status', node['status'])
+                            if update.get('started_at'):
+                                node['started_at'] = update['started_at']
+                            if update.get('completed_at'):
+                                node['completed_at'] = update['completed_at']
+            if data.get('progress'):
+                current_topo['progress'] = data['progress']
+
+    return current_topo
 
 
 def _sync_team_members_from_taskgraph(

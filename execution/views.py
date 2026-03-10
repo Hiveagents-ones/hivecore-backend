@@ -2157,6 +2157,7 @@ class ExecutionTopologyView(APIView):
 
         from execution.tasks import (
             _build_pipeline, _build_all_edges, _calc_progress,
+            _rebuild_topology_from_redis,
         )
 
         tgs = er.task_graph_state or {}
@@ -2167,6 +2168,13 @@ class ExecutionTopologyView(APIView):
             topo_state = {}
 
         node_states = topo_state.get('nodes', {})
+
+        # If DB has no topology_state, try Redis history (container orchestrator path)
+        if not node_states:
+            rebuilt = _rebuild_topology_from_redis(str(er.id))
+            if rebuilt:
+                return Response(rebuilt)
+
         pipeline = _build_pipeline(tgs, node_states)
         edges = _build_all_edges(tgs)
         progress_info = _calc_progress(node_states)
