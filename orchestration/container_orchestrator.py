@@ -124,6 +124,10 @@ class ContainerSSEBridge:
             logger.debug("Centrifugo client init failed: %s", exc)
         return self._centrifugo
 
+    # Event types that are too noisy for the replay history list.
+    # They are still published via pub/sub for real-time display.
+    _HISTORY_SKIP_TYPES = frozenset({"agent_thinking"})
+
     def _publish(self, event_type: str, data: dict) -> None:
         """Publish an event to Redis channels + history list + Centrifugo."""
         client = self._get_redis()
@@ -148,12 +152,15 @@ class ContainerSSEBridge:
             )
 
             # 2. History list (reconnection replay)
-            history_key = f"stream_events:{self.execution_round_id}"
-            pipe = client.pipeline(transaction=False)
-            pipe.rpush(history_key, payload)
-            pipe.ltrim(history_key, -self._HISTORY_MAX, -1)
-            pipe.expire(history_key, self._HISTORY_TTL)
-            pipe.execute()
+            # Skip high-frequency events that would push out structural
+            # events (topology_init, topology_update, execution_*).
+            if event_type not in self._HISTORY_SKIP_TYPES:
+                history_key = f"stream_events:{self.execution_round_id}"
+                pipe = client.pipeline(transaction=False)
+                pipe.rpush(history_key, payload)
+                pipe.ltrim(history_key, -self._HISTORY_MAX, -1)
+                pipe.expire(history_key, self._HISTORY_TTL)
+                pipe.execute()
         except Exception as exc:
             logger.debug("SSE publish failed: %s", exc)
 
@@ -316,6 +323,8 @@ class ContainerSSEBridge:
     def on_topology_init(
         self, graph_data: dict, agent_map: dict,
         completed_nodes: set[str] | None = None,
+        round_number: int = 1,
+        max_rounds: int = 3,
     ) -> None:
         """Emit topology_init event.
 
@@ -326,6 +335,8 @@ class ContainerSSEBridge:
             agent_map: Mapping of agent_id to role name.
             completed_nodes: Set of node IDs already completed (preserved
                 on re-init after graph expansion).
+            round_number: Current execution round (1-based).
+            max_rounds: Maximum number of retry rounds.
         """
         done = completed_nodes or set()
         nodes = graph_data.get("nodes", [])
@@ -364,8 +375,8 @@ class ContainerSSEBridge:
 
         self._publish("topology_init", {
             "execution_round_id": self.execution_round_id,
-            "round_number": 1,
-            "max_rounds": 1,
+            "round_number": round_number,
+            "max_rounds": max_rounds,
             "status": "running",
             "pipeline": [
                 {
@@ -1946,6 +1957,7 @@ class ContainerOrchestrator:
         self.config["acceptance_feedback"] = acceptance_feedback
 
         # Phase A: Init repo
+        self._current_round = round_num
         self.sse.on_progress(
             phase="init",
             message=f"[Round {round_num}] Initialising workspace...",
@@ -2142,7 +2154,11 @@ class ContainerOrchestrator:
         # Emit topology snapshot for frontend task graph visualisation
         agent_map = {c["agent_id"]: c.get("role", c["agent_id"])
                      for c in agent_configs}
-        self.sse.on_topology_init(graph_data, agent_map)
+        rn = getattr(self, "_current_round", 1)
+        self.sse.on_topology_init(
+            graph_data, agent_map,
+            round_number=rn, max_rounds=self.max_rounds,
+        )
 
         self.sse.on_progress(
             phase="executing",
@@ -2354,6 +2370,7 @@ class ContainerOrchestrator:
                 # already-completed nodes (e.g. scaffold)
                 self.sse.on_topology_init(
                     graph_data, agent_map, completed_nodes=completed,
+                    round_number=rn, max_rounds=self.max_rounds,
                 )
 
                 self.sse.on_progress(
