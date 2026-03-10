@@ -3999,10 +3999,6 @@ class ContainerOrchestrator:
             "```\n"
         )
 
-        prompt_file = "/tmp/aa_review_prompt.txt"
-        with open(prompt_file, "w", encoding="utf-8") as f:
-            f.write(prompt)
-
         cmd_parts = [
             "claude",
             "--print",
@@ -4014,8 +4010,6 @@ class ContainerOrchestrator:
         if model:
             cmd_parts.extend(["--model", model])
 
-        shell_cmd = " ".join(cmd_parts) + f' "$(cat {prompt_file})"'
-
         env = {**os.environ}
         if llm_config.get("anthropic_api_key"):
             env["ANTHROPIC_API_KEY"] = llm_config["anthropic_api_key"]
@@ -4023,13 +4017,17 @@ class ContainerOrchestrator:
             env["ANTHROPIC_BASE_URL"] = llm_config["anthropic_base_url"]
 
         try:
-            proc = await asyncio.create_subprocess_shell(
-                shell_cmd,
+            proc = await asyncio.create_subprocess_exec(
+                *cmd_parts,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self.workspace.repo_dir,
                 env=env,
             )
+            proc.stdin.write(prompt.encode("utf-8"))
+            await proc.stdin.drain()
+            proc.stdin.close()
             stdout, _ = await asyncio.wait_for(
                 proc.communicate(), timeout=120
             )
@@ -4230,10 +4228,6 @@ class ContainerOrchestrator:
             "- When in doubt, keep both changes integrated together\n"
         )
 
-        prompt_file = "/tmp/merge_agent_prompt.txt"
-        with open(prompt_file, "w", encoding="utf-8") as f:
-            f.write(prompt)
-
         cmd_parts = [
             "claude",
             "--print",
@@ -4245,8 +4239,6 @@ class ContainerOrchestrator:
         if model:
             cmd_parts.extend(["--model", model])
 
-        shell_cmd = " ".join(cmd_parts) + f' "$(cat {prompt_file})"'
-
         env = {**os.environ}
         if llm_config.get("anthropic_api_key"):
             env["ANTHROPIC_API_KEY"] = llm_config["anthropic_api_key"]
@@ -4254,13 +4246,17 @@ class ContainerOrchestrator:
             env["ANTHROPIC_BASE_URL"] = llm_config["anthropic_base_url"]
 
         try:
-            proc = await asyncio.create_subprocess_shell(
-                shell_cmd,
+            proc = await asyncio.create_subprocess_exec(
+                *cmd_parts,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self.workspace.repo_dir,
                 env=env,
             )
+            proc.stdin.write(prompt.encode("utf-8"))
+            await proc.stdin.drain()
+            proc.stdin.close()
             await asyncio.wait_for(proc.communicate(), timeout=180)
 
             # Check if conflicts are resolved
@@ -4747,14 +4743,9 @@ class ContainerOrchestrator:
             "- Be specific in recommendations — include exact error messages\n"
         )
 
-        # Write prompt to file to avoid shell escaping issues
-        prompt_file = "/tmp/acceptance_prompt.txt"
-        with open(prompt_file, "w", encoding="utf-8") as f:
-            f.write(prompt)
-
-        # Interactive mode: Claude Code can run bash commands
         cmd_parts = [
             "claude",
+            "--print",
             "--output-format", "stream-json",
             "--max-turns", "15",
             "--dangerously-skip-permissions",
@@ -4763,32 +4754,64 @@ class ContainerOrchestrator:
         if model:
             cmd_parts.extend(["--model", model])
 
-        shell_cmd = " ".join(cmd_parts) + f' "$(cat {prompt_file})"'
-
         env = {**os.environ}
         if llm_config.get("anthropic_api_key"):
             env["ANTHROPIC_API_KEY"] = llm_config["anthropic_api_key"]
         if llm_config.get("anthropic_base_url"):
             env["ANTHROPIC_BASE_URL"] = llm_config["anthropic_base_url"]
 
+        logger.info(
+            "Acceptance CLI: cmd=%s, cwd=%s, prompt_len=%d",
+            " ".join(cmd_parts),
+            self.workspace.repo_dir,
+            len(prompt),
+        )
+
         try:
-            proc = await asyncio.create_subprocess_shell(
-                shell_cmd,
+            proc = await asyncio.create_subprocess_exec(
+                *cmd_parts,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self.workspace.repo_dir,
                 env=env,
             )
+            proc.stdin.write(prompt.encode("utf-8"))
+            await proc.stdin.drain()
+            proc.stdin.close()
             stdout, stderr = await asyncio.wait_for(
                 proc.communicate(), timeout=600
             )
             output = stdout.decode("utf-8", errors="replace")
 
+            if proc.returncode != 0:
+                stderr_text = stderr.decode("utf-8", errors="replace")
+                logger.warning(
+                    "Acceptance CLI returned rc=%d, stderr=%s",
+                    proc.returncode,
+                    stderr_text[:500],
+                )
+
             # stream-json outputs one JSON per line; collect all text
             # to find the final acceptance JSON block
             full_text = self._extract_text_from_stream_json(output)
 
+            if not full_text.strip():
+                logger.warning(
+                    "Acceptance: extracted text is empty. "
+                    "Raw output (%d bytes): %s",
+                    len(output),
+                    output[:1000],
+                )
+
             acceptance = self._parse_acceptance_output(full_text)
+
+            if acceptance.get("status") == "error":
+                logger.warning(
+                    "Acceptance parse failed. full_text (%d chars): %s",
+                    len(full_text),
+                    full_text[:1000],
+                )
 
             # Post-process per_requirement results
             per_req = acceptance.get("per_requirement", {})
