@@ -135,6 +135,9 @@ def suggest_agents_stream(
 
     parsed_plan = None
 
+    # Max retry attempts for LLM tool_use — MiniMax-M2.5 has ~40% success rate
+    _LLM_MAX_ATTEMPTS = 3
+
     # Use Tool Use for Anthropic-compatible providers
     if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
         from anthropic import Anthropic
@@ -148,76 +151,119 @@ def suggest_agents_stream(
         else:
             client = Anthropic(api_key=api_key, base_url=base_url, **extra_kwargs)
 
-        try:
-            stream = client.messages.create(
-                model=model,
-                system="你是一个专业的项目团队规划专家。",
-                messages=messages,
-                max_tokens=4000,
-                tools=[TEAM_PLANNING_TOOL],
-                tool_choice={"type": "any"},  # Force model to use tool
-                stream=True,
-            )
-        except Exception as e:
-            logger.error("Failed to create LLM stream: %s", e)
-            yield _format_sse_event("error", {"error": f"LLM stream creation failed: {str(e)}", "phase": "planning"})
-            return
+        last_error = None
 
-        # Process streaming tool_use events
-        tool_use_started = False
-        tool_use_json = ""
-        last_yield_time = time.time()
+        for attempt in range(1, _LLM_MAX_ATTEMPTS + 1):
+            parsed_plan = None
 
-        try:
-            for event in stream:
-                # Heartbeat: keep connection alive during non-tool text blocks
-                now = time.time()
-                if now - last_yield_time > _HEARTBEAT_INTERVAL:
+            try:
+                stream = client.messages.create(
+                    model=model,
+                    system="你是一个专业的项目团队规划专家。",
+                    messages=messages,
+                    max_tokens=4000,
+                    tools=[TEAM_PLANNING_TOOL],
+                    tool_choice={"type": "any"},  # Force model to use tool
+                    stream=True,
+                )
+            except Exception as e:
+                last_error = str(e)
+                logger.warning("[suggest_agents_stream] Attempt %d/%d: stream creation failed: %s", attempt, _LLM_MAX_ATTEMPTS, e)
+                if attempt < _LLM_MAX_ATTEMPTS:
+                    yield _format_sse_event("planning_progress", {
+                        "message": f"Retrying LLM call ({attempt}/{_LLM_MAX_ATTEMPTS})...",
+                    })
                     yield _heartbeat_event()
-                    last_yield_time = now
+                continue
 
-                event_type = getattr(event, 'type', None)
+            # Process streaming tool_use events
+            tool_use_started = False
+            tool_use_json = ""
+            last_yield_time = time.time()
 
-                if event_type == 'content_block_start':
-                    block = getattr(event, 'content_block', None)
-                    if block and getattr(block, 'type', None) == 'tool_use':
-                        tool_name = getattr(block, 'name', None)
-                        if tool_name == 'save_team_plan':
-                            tool_use_started = True
-                            tool_use_json = ""
-                            yield _format_sse_event("planning_progress", {
-                                "message": "Generating team structure...",
-                            })
-                            last_yield_time = time.time()
+            try:
+                for event in stream:
+                    # Heartbeat: keep connection alive during non-tool text blocks
+                    now = time.time()
+                    if now - last_yield_time > _HEARTBEAT_INTERVAL:
+                        yield _heartbeat_event()
+                        last_yield_time = now
 
-                elif event_type == 'content_block_delta':
-                    delta = getattr(event, 'delta', None)
-                    if delta and tool_use_started:
-                        # input_json_delta contains incremental JSON
-                        json_delta = getattr(delta, 'partial_json', None)
-                        if json_delta:
-                            tool_use_json += json_delta
-                            # Send progress event periodically
-                            if len(tool_use_json) % 200 == 0:
+                    event_type = getattr(event, 'type', None)
+
+                    if event_type == 'content_block_start':
+                        block = getattr(event, 'content_block', None)
+                        if block and getattr(block, 'type', None) == 'tool_use':
+                            tool_name = getattr(block, 'name', None)
+                            if tool_name == 'save_team_plan':
+                                tool_use_started = True
+                                tool_use_json = ""
                                 yield _format_sse_event("planning_progress", {
-                                    "bytesReceived": len(tool_use_json),
+                                    "message": "Generating team structure...",
                                 })
                                 last_yield_time = time.time()
 
-                elif event_type == 'content_block_stop':
-                    if tool_use_started:
-                        # Parse the complete tool_use JSON
-                        try:
-                            parsed_plan = json.loads(tool_use_json)
-                            logger.info("[suggest_agents_stream] Parsed tool_use: %d roles", len(parsed_plan.get('roles', [])))
-                        except json.JSONDecodeError as e:
-                            logger.error("Failed to parse tool_use JSON: %s", e)
+                    elif event_type == 'content_block_delta':
+                        delta = getattr(event, 'delta', None)
+                        if delta and tool_use_started:
+                            # input_json_delta contains incremental JSON
+                            json_delta = getattr(delta, 'partial_json', None)
+                            if json_delta:
+                                tool_use_json += json_delta
+                                # Send progress event periodically
+                                if len(tool_use_json) % 200 == 0:
+                                    yield _format_sse_event("planning_progress", {
+                                        "bytesReceived": len(tool_use_json),
+                                    })
+                                    last_yield_time = time.time()
 
-                        tool_use_started = False
+                    elif event_type == 'content_block_stop':
+                        if tool_use_started:
+                            # Parse the complete tool_use JSON
+                            try:
+                                parsed_plan = json.loads(tool_use_json)
+                                logger.info("[suggest_agents_stream] Parsed tool_use: %d roles", len(parsed_plan.get('roles', [])))
+                            except json.JSONDecodeError as e:
+                                logger.error("Failed to parse tool_use JSON: %s", e)
 
-        except Exception as e:
-            logger.error("Error during LLM streaming: %s", e)
-            yield _format_sse_event("error", {"error": f"LLM streaming error: {str(e)}", "phase": "planning"})
+                            tool_use_started = False
+
+            except Exception as e:
+                last_error = str(e)
+                logger.warning("[suggest_agents_stream] Attempt %d/%d: streaming error: %s", attempt, _LLM_MAX_ATTEMPTS, e)
+                if attempt < _LLM_MAX_ATTEMPTS:
+                    yield _format_sse_event("planning_progress", {
+                        "message": f"Retrying LLM call ({attempt}/{_LLM_MAX_ATTEMPTS})...",
+                    })
+                    yield _heartbeat_event()
+                continue
+
+            # Check if we got valid roles from this attempt
+            if parsed_plan and parsed_plan.get('roles'):
+                if attempt > 1:
+                    logger.info("[suggest_agents_stream] Succeeded on attempt %d/%d", attempt, _LLM_MAX_ATTEMPTS)
+                break
+
+            # No valid tool_use — retry
+            logger.warning(
+                "[suggest_agents_stream] Attempt %d/%d: no valid tool_use (json_len=%d)",
+                attempt, _LLM_MAX_ATTEMPTS, len(tool_use_json),
+            )
+            last_error = "LLM did not produce valid tool_use output"
+            if attempt < _LLM_MAX_ATTEMPTS:
+                yield _format_sse_event("planning_progress", {
+                    "message": f"LLM did not return structured output, retrying ({attempt}/{_LLM_MAX_ATTEMPTS})...",
+                })
+                yield _heartbeat_event()
+
+        # All attempts exhausted — check if we still failed
+        if not parsed_plan or not parsed_plan.get('roles'):
+            error_msg = last_error or "Failed to parse team plan from LLM response"
+            logger.error("[suggest_agents_stream] All %d attempts failed: %s", _LLM_MAX_ATTEMPTS, error_msg)
+            yield _format_sse_event("error", {
+                "error": f"Failed after {_LLM_MAX_ATTEMPTS} attempts: {error_msg}",
+                "phase": "planning",
+            })
             return
 
     elif provider in ("openai",):
