@@ -411,9 +411,12 @@ class ContainerSSEBridge:
 
             agent_ids = node.get("assigned_agent_ids", [])
             agent_id = agent_ids[0] if agent_ids else ""
-            agent_name = agent_map.get(agent_id, agent_id)
-
             meta = node.get("metadata") or {}
+            agent_name = (
+                node.get("agent_name")
+                or meta.get("agent_name")
+                or agent_map.get(agent_id, agent_id)
+            )
             parent_reqs_raw = meta.get("parent_reqs", "")
             parent_reqs = (
                 [r.strip() for r in parent_reqs_raw.split(",") if r.strip()]
