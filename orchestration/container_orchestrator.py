@@ -126,7 +126,7 @@ class ContainerSSEBridge:
 
     # Event types that are too noisy for the replay history list.
     # They are still published via pub/sub for real-time display.
-    _HISTORY_SKIP_TYPES = frozenset({"agent_thinking"})
+    _HISTORY_SKIP_TYPES = frozenset({"agent_thinking", "agent_thinking_delta"})
 
     def _publish(self, event_type: str, data: dict) -> None:
         """Publish an event to Redis channels + history list + Centrifugo."""
@@ -230,13 +230,56 @@ class ContainerSSEBridge:
             })
 
         if state == "working" and message:
-            self._publish("agent_thinking", {
-                "execution_round_id": self.execution_round_id,
-                "agent_name": agent_role,
-                "thinking_content": message[:2000],
-                "thinking_type": "reasoning",
-                "node_id": node_id,
-            })
+            # Parse typed message prefixes from executor:
+            #   [role] [thinking]text  → thinking delta (stream append)
+            #   [role] [tool_call]name|desc → tool call event
+            #   [role] [tool_result]ok/x → tool result event
+            # Strip the "[role] " prefix first — it's already in agent_role.
+            body = message
+            prefix_end = body.find("] ")
+            if body.startswith("[") and prefix_end != -1:
+                body = body[prefix_end + 2:]
+
+            if body.startswith("[thinking]"):
+                delta = body[len("[thinking]"):]
+                self._publish("agent_thinking_delta", {
+                    "execution_round_id": self.execution_round_id,
+                    "agent_name": agent_role,
+                    "delta": delta[:2000],
+                    "node_id": node_id,
+                })
+            elif body.startswith("[tool_call]"):
+                payload = body[len("[tool_call]"):]
+                tool_name, _, tool_desc = payload.partition("|")
+                self._publish("tool_called", {
+                    "execution_round_id": self.execution_round_id,
+                    "tool_name": tool_name,
+                    "agent_name": agent_role,
+                    "description": tool_desc[:500],
+                    "subtype": "tool_call",
+                    "success": True,
+                    "node_id": node_id,
+                })
+            elif body.startswith("[tool_result]"):
+                marker = body[len("[tool_result]"):]
+                self._publish("tool_called", {
+                    "execution_round_id": self.execution_round_id,
+                    "tool_name": "",
+                    "agent_name": agent_role,
+                    "description": f"Result: {marker}",
+                    "subtype": "tool_result",
+                    "success": marker != "x",
+                    "node_id": node_id,
+                })
+            else:
+                # Untyped working message (e.g. "Starting...", board status)
+                self._publish("agent_thinking", {
+                    "execution_round_id": self.execution_round_id,
+                    "agent_name": agent_role,
+                    "thinking_content": message[:2000],
+                    "thinking_type": "reasoning",
+                    "node_id": node_id,
+                })
         elif state == "completed":
             self._publish("agent_completed", {
                 "execution_round_id": self.execution_round_id,

@@ -86,21 +86,76 @@ class SSEBridge:
                     project_id=self.project_id,
                 )
 
-            # Emit thinking event with content
+            # Route typed message prefixes from executor
             if message:
-                publish_event(
-                    tenant_id=self.tenant_id,
-                    event_type="agent_thinking",
-                    data={
-                        "execution_round_id": self.execution_round_id,
-                        "agent_name": agent_role,
-                        "thinking_content": message[:2000],
-                        "thinking_type": "reasoning",
-                        "node_id": node_id,
-                    },
-                    execution_round_id=self.execution_round_id,
-                    project_id=self.project_id,
-                )
+                body = message
+                prefix_end = body.find("] ")
+                if body.startswith("[") and prefix_end != -1:
+                    body = body[prefix_end + 2:]
+
+                if body.startswith("[thinking]"):
+                    delta = body[len("[thinking]"):]
+                    publish_event(
+                        tenant_id=self.tenant_id,
+                        event_type="agent_thinking_delta",
+                        data={
+                            "execution_round_id": self.execution_round_id,
+                            "agent_name": agent_role,
+                            "delta": delta[:2000],
+                            "node_id": node_id,
+                        },
+                        execution_round_id=self.execution_round_id,
+                        project_id=self.project_id,
+                    )
+                elif body.startswith("[tool_call]"):
+                    payload = body[len("[tool_call]"):]
+                    tool_name, _, tool_desc = payload.partition("|")
+                    publish_event(
+                        tenant_id=self.tenant_id,
+                        event_type="tool_called",
+                        data={
+                            "execution_round_id": self.execution_round_id,
+                            "tool_name": tool_name,
+                            "agent_name": agent_role,
+                            "description": tool_desc[:500],
+                            "subtype": "tool_call",
+                            "success": True,
+                            "node_id": node_id,
+                        },
+                        execution_round_id=self.execution_round_id,
+                        project_id=self.project_id,
+                    )
+                elif body.startswith("[tool_result]"):
+                    marker = body[len("[tool_result]"):]
+                    publish_event(
+                        tenant_id=self.tenant_id,
+                        event_type="tool_called",
+                        data={
+                            "execution_round_id": self.execution_round_id,
+                            "tool_name": "",
+                            "agent_name": agent_role,
+                            "description": f"Result: {marker}",
+                            "subtype": "tool_result",
+                            "success": marker != "x",
+                            "node_id": node_id,
+                        },
+                        execution_round_id=self.execution_round_id,
+                        project_id=self.project_id,
+                    )
+                else:
+                    publish_event(
+                        tenant_id=self.tenant_id,
+                        event_type="agent_thinking",
+                        data={
+                            "execution_round_id": self.execution_round_id,
+                            "agent_name": agent_role,
+                            "thinking_content": message[:2000],
+                            "thinking_type": "reasoning",
+                            "node_id": node_id,
+                        },
+                        execution_round_id=self.execution_round_id,
+                        project_id=self.project_id,
+                    )
 
         elif state == "completed":
             publish_event(
