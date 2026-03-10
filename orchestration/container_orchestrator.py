@@ -315,11 +315,19 @@ class ContainerSSEBridge:
 
     def on_topology_init(
         self, graph_data: dict, agent_map: dict,
+        completed_nodes: set[str] | None = None,
     ) -> None:
         """Emit topology_init event.
 
         Builds the same pipeline structure as ``SSEBridge.on_topology_init()``.
+
+        Args:
+            graph_data: Task graph with nodes and node_dependencies.
+            agent_map: Mapping of agent_id to role name.
+            completed_nodes: Set of node IDs already completed (preserved
+                on re-init after graph expansion).
         """
+        done = completed_nodes or set()
         nodes = graph_data.get("nodes", [])
         dep_map = graph_data.get("node_dependencies", {})
 
@@ -341,7 +349,7 @@ class ContainerSSEBridge:
             exec_nodes.append({
                 "id": nid,
                 "label": label,
-                "status": "waiting",
+                "status": "completed" if nid in done else "waiting",
                 "type": "task",
                 "agent_name": agent_name,
             })
@@ -352,7 +360,7 @@ class ContainerSSEBridge:
                 edges.append({"from": dep, "to": nid})
 
         self._total_nodes = len(exec_nodes)
-        self._completed_nodes = 0
+        self._completed_nodes = len(done)
 
         self._publish("topology_init", {
             "execution_round_id": self.execution_round_id,
@@ -2342,8 +2350,11 @@ class ContainerOrchestrator:
                     )
                     dep_map[nid] = raw & expanded_node_ids
 
-                # Re-emit topology with expanded graph
-                self.sse.on_topology_init(graph_data, agent_map)
+                # Re-emit topology with expanded graph, preserving
+                # already-completed nodes (e.g. scaffold)
+                self.sse.on_topology_init(
+                    graph_data, agent_map, completed_nodes=completed,
+                )
 
                 self.sse.on_progress(
                     phase="planning",
