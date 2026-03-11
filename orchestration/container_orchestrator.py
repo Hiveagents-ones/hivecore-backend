@@ -5270,13 +5270,18 @@ class ContainerOrchestrator:
             "- user_experience score weighs 30% of overall score\n"
             "- Visual bugs (broken layout, misaligned elements) must "
             "reduce the UX score significantly\n"
-            "- Be specific in recommendations — include exact errors\n"
+            "- Be specific in recommendations — include exact errors\n\n"
+            "**CRITICAL**: You MUST output the JSON block above as your "
+            "FINAL output. Even if you run out of turns or cannot "
+            "complete all checks, ALWAYS output a JSON block with your "
+            "best assessment so far. If you skip this, the entire "
+            "acceptance will be marked as failed with score 0.\n"
         )
 
         try:
             full_text, val_rc = await self._run_claude_cli(
                 val_prompt, llm_config,
-                max_turns=15, timeout=600,
+                max_turns=20, timeout=600,
                 sse_node=_ACCEPT_NODE, sse_agent=_ACCEPT_AGENT,
             )
         except asyncio.TimeoutError:
@@ -5514,6 +5519,55 @@ class ContainerOrchestrator:
             return data
         except (json.JSONDecodeError, ValueError):
             pass
+
+        # Fallback: try to find any JSON object in output (without
+        # code fences) — models sometimes output bare JSON
+        json_obj_match = re.search(
+            r'\{\s*"score"\s*:', output, re.DOTALL
+        )
+        if json_obj_match:
+            # Find matching closing brace
+            start = json_obj_match.start()
+            depth = 0
+            for i in range(start, len(output)):
+                if output[i] == '{':
+                    depth += 1
+                elif output[i] == '}':
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            data = json.loads(output[start:i + 1])
+                            score = data.get("score", 0)
+                            if isinstance(score, (int, float)) and score > 1:
+                                score = score / 100.0
+                            data["score"] = score
+                            return data
+                        except json.JSONDecodeError:
+                            break
+
+        # Fallback: try to extract score from natural language
+        # e.g. "score: 85", "Score: 90/100", "Overall score is 75"
+        score_match = re.search(
+            r'(?:overall\s+)?score[:\s]+(\d+)', output, re.IGNORECASE
+        )
+        if score_match:
+            raw_score = int(score_match.group(1))
+            score = raw_score / 100.0 if raw_score > 1 else raw_score
+            status = (
+                "passed" if score >= 0.9
+                else "partial" if score >= 0.5
+                else "failed"
+            )
+            logger.info(
+                "Acceptance: extracted score %s from text fallback",
+                score,
+            )
+            return {
+                "status": status,
+                "score": score,
+                "recommendations": [],
+                "raw_output": output[:2000],
+            }
 
         # Could not parse — return cautious result
         return {
