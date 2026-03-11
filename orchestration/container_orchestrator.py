@@ -435,7 +435,11 @@ class ContainerSSEBridge:
             agent_name = (
                 node.get("agent_name")
                 or meta.get("agent_name")
-                or agent_map.get(agent_id, agent_id)
+                or agent_map.get(agent_id, "")
+                or agent_id
+                or meta.get("role")
+                or meta.get("agent_role")
+                or nid
             )
             parent_reqs_raw = meta.get("parent_reqs", "")
             parent_reqs = (
@@ -1568,21 +1572,42 @@ class ContainerOrchestrator:
         nodes_data = []
         node_dependencies: dict[str, list[str]] = {}
         for node in graph.nodes():
+            raw_agent_id = node.assigned_agent_id or ""
             agent_name = (
-                node.metadata.get("agent_name", node.assigned_agent_id)
-                if node.metadata else node.assigned_agent_id
+                (node.metadata.get("agent_name") if node.metadata else None)
+                or raw_agent_id
+                or ""
             )
             # Resolve display name from team members
-            for tm_no, tm_name in name_map.items():
-                if (node.assigned_agent_id == tm_no
-                        or node.assigned_agent_id in tm_no):
-                    agent_name = tm_name
-                    break
+            if raw_agent_id:
+                for tm_no, tm_name in name_map.items():
+                    if (raw_agent_id == tm_no
+                            or raw_agent_id in tm_no):
+                        agent_name = tm_name
+                        break
+                # Prefix matching fallback
+                if not any(
+                    raw_agent_id == tm_no or raw_agent_id in tm_no
+                    for tm_no in name_map
+                ):
+                    prefix = raw_agent_id.split("-")[0].split("_")[0]
+                    for tm_no, tm_name in name_map.items():
+                        if prefix and prefix == tm_no.split("_")[0]:
+                            agent_name = tm_name
+                            break
+
+            # Final fallback: use metadata role or node_id
+            if not agent_name:
+                agent_name = (
+                    (node.metadata.get("role") if node.metadata else None)
+                    or (node.metadata.get("agent_role") if node.metadata else None)
+                    or node.node_id
+                )
 
             node_data = {
                 "node_id": node.node_id,
-                "agent_id": node.assigned_agent_id,
-                "agent_no": node.assigned_agent_id,
+                "agent_id": raw_agent_id,
+                "agent_no": raw_agent_id,
                 "agent_name": agent_name,
                 "agent_ids": node.assigned_agent_ids,
                 "assigned_agent_ids": node.assigned_agent_ids,

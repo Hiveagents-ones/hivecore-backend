@@ -363,7 +363,11 @@ class SSEBridge:
             agent_name = (
                 node.get("agent_name")
                 or meta.get("agent_name")
-                or agent_map.get(agent_id, agent_id)
+                or agent_map.get(agent_id, "")
+                or agent_id
+                or meta.get("role")
+                or meta.get("agent_role")
+                or nid
             )
 
             exec_nodes.append({

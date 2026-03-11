@@ -507,16 +507,21 @@ def build_task_graph_from_requirement(
     for node in graph.nodes():
         # TaskNode 属性: node_id, assigned_agent_id (property), requirement, status, metadata
         # 从 metadata 中获取 agent_name（友好名称）
-        agent_name = node.metadata.get('agent_name', node.assigned_agent_id) if node.metadata else node.assigned_agent_id
+        raw_agent_id = node.assigned_agent_id or ''
+        agent_name = (
+            (node.metadata.get('agent_name') if node.metadata else None)
+            or raw_agent_id
+            or ''
+        )
 
         # 通过 TeamMember 解析前端显示名称和稳定 agent_no
         matched_agent_no = None  # 稳定的 TeamMember agent_no（用于前端事件匹配）
-        if team_member_name_map:
+        if team_member_name_map and raw_agent_id:
             matched = False
             # 1) 精确匹配 assigned_agent_id == tm_agent_no
             for tm_agent_no, tm_name in team_member_name_map.items():
-                if (node.assigned_agent_id == tm_agent_no
-                        or node.assigned_agent_id in tm_agent_no):
+                if (raw_agent_id == tm_agent_no
+                        or raw_agent_id in tm_agent_no):
                     agent_name = tm_name
                     matched_agent_no = tm_agent_no
                     matched = True
@@ -543,7 +548,7 @@ def build_task_graph_from_requirement(
             # 3) 前缀匹配: metaso-3QUcPbgi → metaso_17d12a5d
             #    runtime ID 格式: {type}-{random}, agent_no 格式: {type}_{hash}
             if not matched:
-                prefix = node.assigned_agent_id.split('-')[0].split('_')[0]
+                prefix = raw_agent_id.split('-')[0].split('_')[0]
                 for tm_agent_no, tm_name in team_member_name_map.items():
                     tm_prefix = tm_agent_no.split('_')[0]
                     if prefix and prefix == tm_prefix:
@@ -551,6 +556,16 @@ def build_task_graph_from_requirement(
                         matched_agent_no = tm_agent_no
                         matched = True
                         break
+
+        # 最终 fallback：如果 agent_name 仍为空，从 metadata 中提取角色
+        if not agent_name and node.metadata:
+            agent_name = (
+                node.metadata.get('role')
+                or node.metadata.get('agent_role')
+                or node.node_id
+            )
+        if not agent_name:
+            agent_name = node.node_id
         node_data = {
             'node_id': node.node_id,
             'agent_id': node.assigned_agent_id,  # 使用 property 获取主 agent

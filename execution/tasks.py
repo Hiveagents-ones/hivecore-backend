@@ -308,11 +308,18 @@ def _build_pipeline(task_graph_state: dict, node_states: dict) -> list[dict]:
         if len(label) > 80:
             label = label[:77] + '...'
 
+        # agent_name 可能为 None（key 存在但值为 None），需要用 or 兜底
+        resolved_agent_name = (
+            node.get('agent_name')
+            or node.get('agent_no')
+            or node.get('agent_id')
+            or nid
+        )
         exec_nodes.append(_node_info(
             nid, label,
             type='task',
             agent_id=node.get('agent_id', ''),
-            agent_name=node.get('agent_name', ''),
+            agent_name=resolved_agent_name,
             requirement_id=nid if nid.startswith('req') else None,
             requirement_content=label if nid.startswith('req') else None,
         ))
