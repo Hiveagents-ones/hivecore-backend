@@ -4497,7 +4497,18 @@ class ContainerOrchestrator:
                 # No plan for this agent — keep original nodes
                 for nid in req_node_ids:
                     kept_node_ids.add(nid)
-                    expanded_nodes.append(work_node_map[nid])
+                    node_copy = dict(work_node_map[nid])
+                    # Ensure parent_reqs is set so topology can map to
+                    # requirements (this node IS the requirement itself)
+                    meta = dict(node_copy.get("metadata") or {})
+                    if "parent_reqs" not in meta:
+                        meta["parent_reqs"] = nid
+                    node_copy["metadata"] = meta
+                    expanded_nodes.append(node_copy)
+                    # Map this node as its own "subtask" for requirement
+                    # completion tracking
+                    self._req_to_subtasks.setdefault(nid, set()).add(nid)
+                    self._subtask_to_reqs[nid] = {nid}
                     # Preserve original dependencies
                     orig = original_deps.get(nid, [])
                     if orig:
