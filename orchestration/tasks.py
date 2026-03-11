@@ -285,7 +285,7 @@ async def _launch_orchestrator_container(
 
     # Upload config to S3 if too large for ECS container overrides (8KB limit)
     s3_config_key = ""
-    s3_bucket = os.environ.get("S3_BUCKET", "hivecore-artifacts")
+    s3_bucket = os.environ.get("S3_BUCKET", "hivecore-media-1766251565")
     if len(config_b64) > 6000:
         import boto3
         s3_client = boto3.client("s3", region_name=os.environ.get(
