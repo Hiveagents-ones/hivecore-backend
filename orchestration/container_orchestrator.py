@@ -1902,49 +1902,89 @@ class ContainerOrchestrator:
             )
 
     # ------------------------------------------------------------------
-    # Phase A-1: Agent knowledge bases (Metaso pre-search)
+    # Phase A-1: Build agent skills (Metaso profile + search → SKILL.md)
     # ------------------------------------------------------------------
 
-    async def _build_agent_knowledge(
+    async def _build_agent_skills(
         self, agent_configs: list[dict],
     ) -> None:
-        """Pre-search domain knowledge for Metaso agents.
+        """Package Metaso agent profiles as Claude Code skills.
 
-        For each agent config with a ``search_query`` (typically Metaso
-        agents), calls the Metaso search API and writes results to
-        ``/workspace/shared/knowledge/{agent_id}.md``.
+        For each Metaso agent, generates a ``SKILL.md`` under
+        ``/home/node/.claude/skills/{agent_id}/`` containing:
+        - YAML frontmatter (name, description, tags)
+        - System prompt (role definition from LLM)
+        - Domain knowledge from Metaso search results
+        - Task scope from assigned requirements
 
-        This runs *before* agent processes start, so the knowledge files
-        are available on disk when agents begin working.  Agents also
-        have ``mcp-metaso`` available for on-demand follow-up searches.
+        Claude Code auto-discovers ``~/.claude/skills/*/SKILL.md``,
+        so agents can invoke these via ``/skill`` without extra config.
         """
-        metaso_api_key = os.environ.get("METASO_API_KEY", "")
-        if not metaso_api_key:
-            logger.info("No METASO_API_KEY — skipping knowledge build")
-            return
-
-        # Collect search queries from agent configs + team_members
-        queries: list[tuple[str, str]] = []  # (agent_id, search_query)
+        # Collect Metaso agent data from agent_configs + team_members
+        agents: list[dict] = []  # full profile dicts
         for cfg in agent_configs:
-            sq = cfg.get("search_query", "")
-            if sq:
-                queries.append((cfg["agent_id"], sq))
+            if cfg.get("source_type") == "metaso":
+                agents.append(cfg)
 
-        # Also check team_members in container config (Metaso profiles)
         for tm in self.config.get("team_members", []):
             if tm.get("source_type") != "metaso":
                 continue
-            profile = tm.get("profile", {})
-            sq = profile.get("search_query", "")
             aid = tm.get("agent_id", "")
-            if sq and aid and not any(a == aid for a, _ in queries):
-                queries.append((aid, sq))
+            if aid and not any(a.get("agent_id") == aid for a in agents):
+                profile = tm.get("profile", {})
+                agents.append({
+                    "agent_id": aid,
+                    "name": tm.get("name", aid),
+                    "role": tm.get("role", ""),
+                    "tags": profile.get("tags", tm.get("tags", [])),
+                    "domains": profile.get("domains", tm.get("domains", [])),
+                    "system_prompt": profile.get("system_prompt", ""),
+                    "search_query": profile.get("search_query", ""),
+                    "assigned_requirements": profile.get(
+                        "assigned_requirements", []
+                    ),
+                    "source_type": "metaso",
+                })
 
-        if not queries:
+        if not agents:
             return
 
-        knowledge_dir = os.path.join(self._shared_dir, "knowledge")
-        os.makedirs(knowledge_dir, exist_ok=True)
+        # Pre-search domain knowledge via Metaso API
+        search_results = await self._metaso_batch_search(agents)
+
+        skills_base = "/home/node/.claude/skills"
+        built = 0
+        for agent_data in agents:
+            aid = agent_data["agent_id"]
+            skill_md = self._format_skill_md(
+                agent_data, search_results.get(aid, {}),
+            )
+            if not skill_md:
+                continue
+
+            skill_dir = os.path.join(skills_base, aid)
+            os.makedirs(skill_dir, exist_ok=True)
+            path = os.path.join(skill_dir, "SKILL.md")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(skill_md)
+            built += 1
+            logger.info("Skill built: %s → %s", aid, path)
+
+        if built:
+            logger.info("Built %d agent skill(s)", built)
+
+    async def _metaso_batch_search(
+        self, agents: list[dict],
+    ) -> dict[str, dict]:
+        """Search Metaso for each agent that has a search_query.
+
+        Returns:
+            Dict mapping agent_id → raw Metaso API response.
+        """
+        metaso_api_key = os.environ.get("METASO_API_KEY", "")
+        if not metaso_api_key:
+            logger.info("No METASO_API_KEY — skipping Metaso search")
+            return {}
 
         import httpx
 
@@ -1954,91 +1994,120 @@ class ContainerOrchestrator:
             "Accept": "application/json",
         }
 
-        built = 0
+        results: dict[str, dict] = {}
         async with httpx.AsyncClient(timeout=30) as client:
-            for agent_id, search_query in queries:
+            for agent_data in agents:
+                sq = agent_data.get("search_query", "")
+                aid = agent_data["agent_id"]
+                if not sq:
+                    continue
                 try:
                     resp = await client.post(
                         "https://metaso.cn/api/v1/search",
                         headers=headers,
                         json={
-                            "q": search_query,
+                            "q": sq,
                             "scope": "webpage",
                             "includeSummary": True,
                             "size": "10",
                         },
                     )
                     resp.raise_for_status()
-                    data = resp.json()
+                    results[aid] = resp.json()
+                    logger.info(
+                        "Metaso search OK for %s: query=%s",
+                        aid, sq[:40],
+                    )
                 except Exception as exc:
                     logger.warning(
-                        "Metaso search failed for %s (query=%s): %s",
-                        agent_id, search_query[:60], exc,
+                        "Metaso search failed for %s: %s", aid, exc,
                     )
-                    continue
-
-                md = self._format_knowledge_md(
-                    agent_id, search_query, data,
-                )
-                if not md:
-                    continue
-
-                path = os.path.join(knowledge_dir, f"{agent_id}.md")
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write(md)
-                built += 1
-                logger.info(
-                    "Knowledge built for %s: %s → %s",
-                    agent_id, search_query[:40], path,
-                )
-
-        if built:
-            logger.info(
-                "Built knowledge files for %d/%d agents",
-                built, len(queries),
-            )
+        return results
 
     @staticmethod
-    def _format_knowledge_md(
-        agent_id: str, query: str, data: dict,
+    def _format_skill_md(
+        agent_data: dict, search_data: dict,
     ) -> str:
-        """Format Metaso search results as a Markdown knowledge file.
+        """Format a Metaso agent profile + search results as SKILL.md.
 
         Args:
-            agent_id: Agent identifier.
-            query: Original search query.
-            data: Raw JSON response from Metaso search API.
+            agent_data: Agent config dict with name, tags, system_prompt, etc.
+            search_data: Raw Metaso search API response (may be empty).
 
         Returns:
-            Markdown string, or empty string if no results.
+            SKILL.md content string.
         """
-        summary = data.get("summary", "")
-        items = data.get("webpageList", [])
-        if not items and not summary:
+        aid = agent_data.get("agent_id", "unknown")
+        name = agent_data.get("name", aid)
+        role = agent_data.get("role", "")
+        tags = agent_data.get("tags", [])
+        domains = agent_data.get("domains", [])
+        system_prompt = agent_data.get("system_prompt", "")
+        search_query = agent_data.get("search_query", "")
+        requirements = agent_data.get("assigned_requirements", [])
+
+        if not system_prompt and not search_data:
             return ""
 
+        # --- Frontmatter ---
+        all_tags = list(dict.fromkeys(tags + domains))  # dedupe, keep order
+        tags_str = ", ".join(all_tags) if all_tags else name
         lines = [
-            f"# 领域知识：{query}\n",
-            f"Agent: {agent_id}\n",
+            "---",
+            f"name: {aid}",
+            f'description: "{name} — {role}"' if role else f'description: "{name}"',
+            f"tags: [{tags_str}]",
+            "---",
+            "",
         ]
-        if summary:
-            lines.append(f"## 摘要\n\n{summary}\n")
 
-        if items:
-            lines.append("## 参考资料\n")
-            for i, item in enumerate(items, 1):
-                title = item.get("title", "无标题")
-                url = item.get("url", "")
-                snippet = item.get("snippet", "")
-                lines.append(f"### {i}. {title}\n")
-                if url:
-                    lines.append(f"来源: {url}\n")
-                if snippet:
-                    lines.append(f"{snippet}\n")
+        # --- Role definition (from LLM-generated system_prompt) ---
+        lines.append(f"# {name}\n")
+        if system_prompt:
+            lines.append(system_prompt)
+            lines.append("")
 
+        # --- Task scope ---
+        if requirements:
+            lines.append("## 任务范围\n")
+            for req in requirements:
+                if isinstance(req, str):
+                    lines.append(f"- {req}")
+                elif isinstance(req, dict):
+                    lines.append(f"- {req.get('title', req.get('id', ''))}")
+            lines.append("")
+
+        # --- Domain knowledge (Metaso search results) ---
+        summary = search_data.get("summary", "")
+        items = search_data.get("webpageList", [])
+
+        if summary or items:
+            lines.append("## 领域知识\n")
+            if search_query:
+                lines.append(f"*搜索关键词: {search_query}*\n")
+            if summary:
+                lines.append(f"{summary}\n")
+            if items:
+                lines.append("### 参考资料\n")
+                for i, item in enumerate(items, 1):
+                    title = item.get("title", "无标题")
+                    url = item.get("url", "")
+                    snippet = item.get("snippet", "")
+                    lines.append(f"**{i}. {title}**")
+                    if url:
+                        lines.append(f"来源: {url}")
+                    if snippet:
+                        lines.append(f"{snippet}")
+                    lines.append("")
+
+        # --- Search tool hint ---
+        lines.append("## 补充搜索\n")
         lines.append(
-            f"\n---\n*共 {len(items)} 条参考资料*\n"
+            "如果以上知识不够，可使用 `metaso_search` 工具"
+            "搜索更多领域资料。"
         )
+        lines.append("")
+
         return "\n".join(lines)
 
     @staticmethod
@@ -2102,8 +2171,8 @@ class ContainerOrchestrator:
         # Phase A-0: Download user-uploaded files and design prototypes
         self._prepare_reference_materials()
 
-        # Phase A-1: Build agent knowledge bases (Metaso search)
-        await self._build_agent_knowledge(agent_configs)
+        # Phase A-1: Build agent skills (Metaso profile → SKILL.md)
+        await self._build_agent_skills(agent_configs)
 
         acceptance_feedback: list[str] | None = self.config.get(
             "acceptance_feedback"
@@ -4911,15 +4980,6 @@ class ContainerOrchestrator:
                 "  Contains UI/UX prototypes generated during the "
                 "requirement phase. Review these for visual design "
                 "guidance and layout specifications."
-            )
-
-        # Domain knowledge files
-        knowledge_dir = os.path.join(self._shared_dir, "knowledge")
-        if os.path.isdir(knowledge_dir) and os.listdir(knowledge_dir):
-            shared_sections.append(
-                f"- **领域知识**: `{knowledge_dir}/`\n"
-                "  包含预搜索的领域参考资料。开始工作前请先阅读"
-                "与你相关的知识文件。"
             )
 
         shared_sections.append(
