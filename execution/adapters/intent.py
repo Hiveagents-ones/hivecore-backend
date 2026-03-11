@@ -165,7 +165,7 @@ class IntentRequestAdapter:
 
             # ✅ 只为功能需求创建 TaskNode
             for i, db_req in enumerate(actionable_reqs, 1):
-                req_id = f"req-{i:03d}"
+                req_id = f"req-{db_req.id}"
 
                 # 获取交付标准
                 delivery_standards = [

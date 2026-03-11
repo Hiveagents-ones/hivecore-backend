@@ -173,6 +173,7 @@ async def _execute_a2a_async(
                     getattr(project, "deliverables", []) or []
                 ),
                 "team_members": _collect_team_members(project),
+                "requirements_data": _collect_requirements_data(project),
             }
 
             execution_round.task_graph_state = graph_data
@@ -1032,6 +1033,31 @@ def _collect_team_members(project) -> list[dict]:
             result.append(entry)
     except Exception as e:
         logger.warning("Failed to collect team members: %s", e)
+    return result
+
+
+def _collect_requirements_data(project) -> list[dict]:
+    """Collect structured requirements for topology visualization."""
+    result: list[dict] = []
+    try:
+        conv = getattr(project, "main_conversation", None)
+        if not conv:
+            return result
+        for req in conv.requirements.prefetch_related(
+            "delivery_standards"
+        ).order_by("created_at"):
+            ds_list = [
+                {"content": ds.content}
+                for ds in req.delivery_standards.order_by("order")
+            ]
+            result.append({
+                "id": req.id,
+                "type": req.type,
+                "content": req.content,
+                "delivery_standards": ds_list,
+            })
+    except Exception as e:
+        logger.warning("Failed to collect requirements data: %s", e)
     return result
 
 

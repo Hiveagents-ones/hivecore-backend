@@ -2459,6 +2459,9 @@ class ContainerOrchestrator:
             graph_data = self.config["graph_data"]
             agent_configs = self.config["agent_configs"]
             llm_config = self.config.get("llm_config", {})
+            # Store requirements_data for topology visualization
+            if self.config.get("requirements_data"):
+                self._requirements_data = self.config["requirements_data"]
         else:
             # New mode: fetch from API and build graph in-container
             graph_data, agent_configs, llm_config = await self._fetch_and_plan()
