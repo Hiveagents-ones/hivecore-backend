@@ -1227,6 +1227,14 @@ class ContainerOrchestrator:
 
         self._agent_instances: dict[str, Any] = {}
 
+        # Cumulative token usage across all agents
+        self._cumulative_usage: dict[str, float] = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_cost_usd": 0.0,
+            "num_turns": 0,
+        }
+
         # --- API Client: for fetching data from Django backend ---
         from .api_client import HiveCoreAPIClient
 
@@ -1271,6 +1279,28 @@ class ContainerOrchestrator:
         self._known_requirement_ids: set[str] = set()
         # Conversation ID — resolved from project during Phase A-1
         self._conversation_id: str | int = ""
+
+    def _accumulate_usage(self, usage: dict) -> None:
+        """Accumulate agent usage data and emit a progress event with totals."""
+        if not usage:
+            return
+        for k, v in usage.items():
+            if isinstance(v, (int, float)):
+                self._cumulative_usage[k] = (
+                    self._cumulative_usage.get(k, 0) + v
+                )
+        total_tokens = int(
+            self._cumulative_usage.get("input_tokens", 0)
+            + self._cumulative_usage.get("output_tokens", 0)
+        )
+        self.sse.on_progress(
+            phase="usage_update",
+            total_tokens=total_tokens,
+            total_cost_usd=self._cumulative_usage.get("total_cost_usd", 0),
+            total_llm_calls=int(
+                self._cumulative_usage.get("num_turns", 0)
+            ),
+        )
 
     # ------------------------------------------------------------------
     # Phase A-1: Fetch project data via API + AA analysis
@@ -2963,6 +2993,7 @@ class ContainerOrchestrator:
                 output, nid, instance, scaffold_node,
             )
             all_outputs.append(output)
+            self._accumulate_usage(output.get("usage", {}))
 
             if output["success"]:
                 completed.add(nid)
@@ -3310,6 +3341,7 @@ class ContainerOrchestrator:
                 "usage": data.get("usage", {}),
                 "error": "",
             })
+            self._accumulate_usage(data.get("usage", {}))
 
         async def _on_board_task_failed(
             board_task_id: str, data: dict,
@@ -3336,6 +3368,7 @@ class ContainerOrchestrator:
                 "usage": data.get("usage", {}),
                 "error": str(data.get("error", ""))[:2000],
             })
+            self._accumulate_usage(data.get("usage", {}))
 
         # --- Execute: board mode per agent, concurrently ---
         board_coros = []
