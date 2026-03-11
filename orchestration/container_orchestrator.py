@@ -4891,14 +4891,151 @@ class ContainerOrchestrator:
             return ""
         return "\n".join(parts) + "\n"
 
+    async def _run_claude_cli(
+        self,
+        prompt: str,
+        llm_config: dict,
+        max_turns: int = 15,
+        timeout: int = 600,
+        sse_node: str = "",
+        sse_agent: str = "",
+    ) -> tuple[str, int]:
+        """Run Claude Code CLI and return (full_text, return_code).
+
+        Shared helper for acceptance preparation and validation phases.
+
+        Args:
+            prompt: The prompt to send to Claude CLI.
+            llm_config: LLM configuration dict.
+            max_turns: Max agentic turns for the CLI.
+            timeout: Timeout in seconds.
+            sse_node: SSE node identifier for status events.
+            sse_agent: SSE agent name for status events.
+
+        Returns:
+            Tuple of (extracted text output, process return code).
+        """
+        cmd_parts = [
+            "claude",
+            "--print",
+            "--verbose",
+            "--output-format", "stream-json",
+            "--include-partial-messages",
+            "--max-turns", str(max_turns),
+            "--dangerously-skip-permissions",
+        ]
+        model = llm_config.get("model", "")
+        if model:
+            cmd_parts.extend(["--model", model])
+
+        env = {**os.environ}
+        if llm_config.get("anthropic_api_key"):
+            env["ANTHROPIC_API_KEY"] = llm_config["anthropic_api_key"]
+        if llm_config.get("anthropic_base_url"):
+            env["ANTHROPIC_BASE_URL"] = llm_config["anthropic_base_url"]
+
+        logger.info(
+            "Claude CLI: max_turns=%d, timeout=%d, cwd=%s, prompt_len=%d",
+            max_turns, timeout, self.workspace.repo_dir, len(prompt),
+        )
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd_parts,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=self.workspace.repo_dir,
+            env=env,
+        )
+        proc.stdin.write(prompt.encode("utf-8"))
+        await proc.stdin.drain()
+        proc.stdin.close()
+
+        output_lines: list[str] = []
+        text_chunks: list[str] = []
+
+        async def _read_stream() -> bytes:
+            stderr_chunks: list[bytes] = []
+
+            async def _drain_stderr() -> None:
+                try:
+                    while True:
+                        chunk = await asyncio.wait_for(
+                            proc.stderr.read(4096), timeout=0.1
+                        )
+                        if not chunk:
+                            break
+                        stderr_chunks.append(chunk)
+                except (asyncio.TimeoutError, Exception):
+                    pass
+
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                decoded = line.decode("utf-8", errors="replace").rstrip()
+                if not decoded:
+                    continue
+                output_lines.append(decoded)
+
+                try:
+                    evt = json.loads(decoded)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                if sse_node and sse_agent:
+                    self._emit_acceptance_sse(
+                        evt, text_chunks, sse_node, sse_agent,
+                    )
+                else:
+                    # Still collect text chunks even without SSE
+                    etype = evt.get("type", "")
+                    if etype == "assistant" and "message" in evt:
+                        msg = evt["message"]
+                        for block in msg.get("content", []):
+                            if block.get("type") == "text":
+                                text_chunks.append(block["text"])
+
+            await _drain_stderr()
+            await proc.wait()
+            return b"".join(stderr_chunks)
+
+        try:
+            stderr_bytes = await asyncio.wait_for(
+                _read_stream(), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            proc.kill()
+            return "", -1
+
+        if proc.returncode != 0:
+            stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+            logger.warning(
+                "Claude CLI returned rc=%d, stderr=%s",
+                proc.returncode, stderr_text[:500],
+            )
+
+        full_text = "\n".join(text_chunks)
+        if not full_text.strip():
+            raw_output = "\n".join(output_lines)
+            full_text = self._extract_text_from_stream_json(raw_output)
+
+        return full_text, proc.returncode
+
     async def _run_acceptance(
         self, llm_config: dict
     ) -> dict[str, Any]:
-        """Run per-requirement acceptance validation on the merged code.
+        """Run two-phase acceptance: preparation then validation.
 
-        Uses Claude Code CLI in interactive mode so it can actually execute
-        commands. Validates each requirement from the ProjectTaskBoard
-        individually, producing per-requirement scores.
+        Phase 1 (Preparation): Analyze the project, install any tools
+        needed for validation (browsers, test runners, servers, etc.),
+        and start services. The AI decides what to install based on
+        the project type — no hardcoded tool list.
+
+        Phase 2 (Validation): Using the environment prepared in phase 1,
+        run multi-phase validation (technical, fulfillment, UX).
+
+        Both phases share the same working directory so the environment
+        persists across invocations.
 
         Returns:
             Dict with keys: status, score, checks, recommendations,
@@ -4961,54 +5098,143 @@ class ContainerOrchestrator:
                 + "\n"
             )
 
-        prompt = (
-            "You are a QA acceptance validator. You MUST actually run "
-            "commands to verify the project works — do NOT just read files.\n\n"
-            f"## Original Requirement\n\n{self.requirement}\n\n"
+        # SSE identity for acceptance agent
+        _ACCEPT_NODE = "accept-main"
+        _ACCEPT_AGENT = "验收验证"
+
+        # ── Phase 1: Acceptance Preparation ─────────────────────
+        self.sse.on_agent_status(
+            _ACCEPT_NODE, _ACCEPT_AGENT, "working",
+            message="验收准备：分析项目并搭建验证环境...",
         )
 
+        prep_prompt = (
+            "You are a QA environment engineer. Your job is to analyze "
+            "a project and set up everything needed for a THOROUGH "
+            "acceptance test — then hand off to a validator.\n\n"
+            f"## Original Requirement\n\n{self.requirement}\n\n"
+        )
         if artifact_desc:
-            prompt += f"## Project Type\n\n{artifact_desc}\n\n"
+            prep_prompt += f"## Project Type\n\n{artifact_desc}\n\n"
+        prep_prompt += (
+            f"## Files in Project\n\n{file_list}\n\n"
+            "## Your Task\n\n"
+            "Analyze the project files and set up a complete validation "
+            "environment. You MUST install tools and start services — "
+            "do NOT just read files.\n\n"
+            "### Step 1: Identify project type and tech stack\n"
+            "Read key files (package.json, requirements.txt, index.html, "
+            "etc.) to understand what this project is.\n\n"
+            "### Step 2: Install dependencies\n"
+            "If there are dependency manifests, install them. If not, "
+            "that's fine.\n\n"
+            "### Step 3: Install validation tools\n"
+            "Based on the project type, install appropriate tools. "
+            "Think about what a human QA engineer would need:\n\n"
+            "- For projects with **any visual output** (HTML, CSS, web "
+            "pages, dashboards, charts): install a headless browser so "
+            "you can render the page and take a screenshot to verify "
+            "layout. For example: `apt-get install -y chromium` or "
+            "`npx puppeteer browsers install chromium`, etc.\n"
+            "- For **API / backend**: install HTTP testing tools (curl "
+            "is likely available, but consider httpie, etc.)\n"
+            "- For **CLI tools**: ensure the runtime is available\n"
+            "- For **documents**: ensure you can read/parse the format\n\n"
+            "### Step 4: Start services\n"
+            "If the project is a web app or API, start it in the "
+            "background (e.g., `python -m http.server 8080 &` for "
+            "static sites, `npm start &` for Node apps, etc.).\n\n"
+            "### Step 5: Verify environment\n"
+            "Do a quick smoke test to confirm your environment works "
+            "(e.g., take a screenshot of the page, make a test API "
+            "call, etc.).\n\n"
+            "## Output\n\n"
+            "After setup, output a summary of what you set up:\n"
+            "```\n"
+            "PREP_COMPLETE\n"
+            "- Project type: <type>\n"
+            "- Tools installed: <list>\n"
+            "- Services running: <list>\n"
+            "- Validation approach: <what the validator should do>\n"
+            "- Smoke test: <passed/failed>\n"
+            "```\n"
+        )
 
-        prompt += (
+        try:
+            prep_text, prep_rc = await self._run_claude_cli(
+                prep_prompt, llm_config,
+                max_turns=10, timeout=300,
+            )
+        except Exception as exc:
+            logger.warning("Acceptance prep failed: %s", exc)
+            prep_text = ""
+
+        # Extract prep summary for the validation phase
+        prep_summary = ""
+        if prep_text and "PREP_COMPLETE" in prep_text:
+            idx = prep_text.index("PREP_COMPLETE")
+            prep_summary = prep_text[idx:idx + 500]
+        elif prep_text:
+            # Use last 500 chars as context
+            prep_summary = prep_text[-500:]
+        logger.info(
+            "Acceptance prep done (rc=%s): %s",
+            prep_rc if prep_text else "skipped",
+            prep_summary[:200],
+        )
+
+        # ── Phase 2: Acceptance Validation ──────────────────────
+        self.sse.on_agent_status(
+            _ACCEPT_NODE, _ACCEPT_AGENT, "working",
+            message="开始多阶段验收验证...",
+        )
+
+        val_prompt = (
+            "You are a QA acceptance validator. A preparation engineer "
+            "has already set up the validation environment for you. "
+            "You MUST use the installed tools to actually run and test "
+            "the project — do NOT just read code.\n\n"
+            f"## Original Requirement\n\n{self.requirement}\n\n"
+        )
+        if artifact_desc:
+            val_prompt += f"## Project Type\n\n{artifact_desc}\n\n"
+        if prep_summary:
+            val_prompt += (
+                f"## Environment Setup (done by prep engineer)\n\n"
+                f"{prep_summary}\n\n"
+            )
+        val_prompt += (
             f"## Requirements to Validate\n\n{requirements_block}\n\n"
             f"## Files in Project\n\n{file_list}\n\n"
             + self._build_acceptance_reference_context()
-            + "## Validation Approach\n\n"
-            "You must design and execute a validation plan appropriate "
-            "for THIS project's artifact type. Do NOT use a fixed checklist "
-            "— analyze the project and decide what checks make sense.\n\n"
+            + "## Validation Phases\n\n"
             "### Phase 1: Technical Validation (critical)\n\n"
-            "Verify the project can build and run. Adapt to the tech stack:\n"
-            "- Install dependencies (if any dependency manifest exists)\n"
-            "- Compile / syntax check (verify no import errors or build failures)\n"
-            "- Run tests (if test files exist)\n"
-            "- Start the application briefly (if it's a runnable app)\n\n"
-            "If technical validation fails at a critical step, stop early "
-            "and report — there is no point validating features on broken code.\n\n"
+            "Verify the project can build and run:\n"
+            "- Compile / syntax check (no import errors or build failures)\n"
+            "- Run tests if test files exist\n"
+            "- Start the application if it's runnable\n\n"
+            "If technical validation fails critically, stop and report.\n\n"
             "### Phase 2: Per-Requirement Fulfillment\n\n"
-            "For EACH requirement listed above, verify its implementation. "
-            "Check for missing features, incomplete logic, and edge cases.\n\n"
-            "### Phase 3: User Experience Validation\n\n"
-            "Validate from the **end user's perspective**. Set up whatever "
-            "environment is needed to experience the deliverable as a user "
-            "would:\n\n"
-            "- **Web app**: start the server, open in a browser, take "
-            "screenshots, check layout/interaction/responsiveness\n"
-            "- **Mobile app / mini-program**: check build output, verify "
-            "the app structure matches platform conventions, validate "
-            "navigation flow and screen layouts from code\n"
-            "- **API / backend service**: start the server, make actual "
-            "HTTP requests to endpoints, verify responses match specs\n"
-            "- **Document / report**: check structure completeness, "
-            "section coverage, formatting, and content quality\n"
-            "- **Design / poster / visual**: check that output files exist "
-            "in correct formats, verify visual elements match requirements\n"
-            "- **CLI tool / script**: run with sample inputs, verify output "
-            "correctness\n\n"
-            "You decide the right approach — do NOT skip this phase. "
-            "The goal is to answer: \"Would a real user accept this "
-            "deliverable?\"\n\n"
+            "For EACH requirement, verify its implementation. "
+            "Check for missing features, incomplete logic, edge cases.\n\n"
+            "### Phase 3: User Experience Validation (MANDATORY)\n\n"
+            "This is the most important phase. You must validate the "
+            "deliverable as a real end user would experience it.\n\n"
+            "The prep engineer has already installed the necessary tools. "
+            "USE THEM:\n"
+            "- If a headless browser was installed, use it to render "
+            "pages, take screenshots, and check for visual issues "
+            "(broken layouts, overlapping elements, misaligned buttons, "
+            "missing content, wrong colors).\n"
+            "- If an API server is running, make real HTTP requests and "
+            "verify response correctness.\n"
+            "- If it's a CLI tool, run it with various inputs.\n"
+            "- If it's a document, check structure and content quality.\n\n"
+            "**Visual validation is critical**: A page that 'works' in "
+            "code but looks broken to users is NOT acceptable. Check "
+            "layout correctness, element alignment, and responsive "
+            "behavior. If you can take a screenshot, DO IT and analyze "
+            "what you see.\n\n"
             "## Output Format\n\n"
             "After running all checks, output EXACTLY this JSON block:\n"
             "```json\n"
@@ -5016,7 +5242,7 @@ class ContainerOrchestrator:
             '  "score": <0-100>,\n'
             '  "status": "passed" | "failed" | "partial",\n'
             '  "checks": [\n'
-            '    {"name": "<check_name>", "phase": "<technical|fulfillment'
+            '    {"name": "<check>", "phase": "<technical|fulfillment'
             '|user_experience>", "passed": true/false, "reason": "..."}\n'
             "  ],\n"
             '  "per_requirement": {\n'
@@ -5027,207 +5253,32 @@ class ContainerOrchestrator:
             "    }\n"
             "  },\n"
             '  "user_experience": {\n'
-            '    "environment": "<what you set up to test>",\n'
+            '    "environment": "<what tools you used>",\n'
             '    "findings": ["observation 1", "observation 2"],\n'
+            '    "screenshots_taken": true/false,\n'
+            '    "visual_issues": ["issue 1", "issue 2"],\n'
             '    "score": <0-100>\n'
             "  },\n"
             '  "recommendations": ["specific fix 1", "specific fix 2"]\n'
             "}\n"
             "```\n\n"
             "Rules:\n"
-            "- Overall score 90-100 = passed, 50-89 = partial, 0-49 = failed\n"
-            "- If critical technical checks fail, overall score must be < 50\n"
+            "- Overall score 90-100 = passed, 50-89 = partial, "
+            "0-49 = failed\n"
+            "- If critical technical checks fail, overall score < 50\n"
             "- Each requirement gets its own score (0-100)\n"
-            "- user_experience score weighs 20% of the overall score\n"
-            "- Be specific in recommendations — include exact error messages\n"
-        )
-
-        cmd_parts = [
-            "claude",
-            "--print",
-            "--verbose",
-            "--output-format", "stream-json",
-            "--include-partial-messages",
-            "--max-turns", "15",
-            "--dangerously-skip-permissions",
-        ]
-        model = llm_config.get("model", "")
-        if model:
-            cmd_parts.extend(["--model", model])
-
-        env = {**os.environ}
-        if llm_config.get("anthropic_api_key"):
-            env["ANTHROPIC_API_KEY"] = llm_config["anthropic_api_key"]
-        if llm_config.get("anthropic_base_url"):
-            env["ANTHROPIC_BASE_URL"] = llm_config["anthropic_base_url"]
-
-        logger.info(
-            "Acceptance CLI: cmd=%s, cwd=%s, prompt_len=%d",
-            " ".join(cmd_parts),
-            self.workspace.repo_dir,
-            len(prompt),
-        )
-
-        # SSE identity for acceptance agent
-        _ACCEPT_NODE = "accept-main"
-        _ACCEPT_AGENT = "验收验证"
-
-        # Emit agent_started for acceptance
-        self.sse.on_agent_status(
-            _ACCEPT_NODE, _ACCEPT_AGENT, "working",
-            message="开始验收验证...",
+            "- user_experience score weighs 30% of overall score\n"
+            "- Visual bugs (broken layout, misaligned elements) must "
+            "reduce the UX score significantly\n"
+            "- Be specific in recommendations — include exact errors\n"
         )
 
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd_parts,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=self.workspace.repo_dir,
-                env=env,
+            full_text, val_rc = await self._run_claude_cli(
+                val_prompt, llm_config,
+                max_turns=15, timeout=600,
+                sse_node=_ACCEPT_NODE, sse_agent=_ACCEPT_AGENT,
             )
-            proc.stdin.write(prompt.encode("utf-8"))
-            await proc.stdin.drain()
-            proc.stdin.close()
-
-            # Stream stdout line-by-line for real-time observability
-            output_lines: list[str] = []
-            text_chunks: list[str] = []
-
-            async def _read_stream() -> bytes:
-                """Read stdout line-by-line, emitting SSE events."""
-                stderr_chunks: list[bytes] = []
-
-                async def _drain_stderr() -> None:
-                    try:
-                        while True:
-                            chunk = await asyncio.wait_for(
-                                proc.stderr.read(4096), timeout=0.1
-                            )
-                            if not chunk:
-                                break
-                            stderr_chunks.append(chunk)
-                    except (asyncio.TimeoutError, Exception):
-                        pass
-
-                while True:
-                    line = await proc.stdout.readline()
-                    if not line:
-                        break
-                    decoded = line.decode("utf-8", errors="replace").rstrip()
-                    if not decoded:
-                        continue
-                    output_lines.append(decoded)
-
-                    # Parse stream-json event and emit SSE
-                    try:
-                        evt = json.loads(decoded)
-                    except (json.JSONDecodeError, ValueError):
-                        continue
-                    self._emit_acceptance_sse(
-                        evt, text_chunks, _ACCEPT_NODE, _ACCEPT_AGENT,
-                    )
-
-                # Drain remaining stderr
-                await _drain_stderr()
-                await proc.wait()
-                return b"".join(stderr_chunks)
-
-            try:
-                stderr_bytes = await asyncio.wait_for(
-                    _read_stream(), timeout=600
-                )
-            except asyncio.TimeoutError:
-                proc.kill()
-                self.sse.on_agent_status(
-                    _ACCEPT_NODE, _ACCEPT_AGENT, "failed",
-                    message="验收超时",
-                )
-                return {
-                    "status": "error",
-                    "score": 0,
-                    "recommendations": ["Acceptance validation timed out"],
-                }
-
-            if proc.returncode != 0:
-                stderr_text = stderr_bytes.decode("utf-8", errors="replace")
-                logger.warning(
-                    "Acceptance CLI returned rc=%d, stderr=%s",
-                    proc.returncode,
-                    stderr_text[:500],
-                )
-
-            # Reconstruct full text from collected chunks
-            full_text = "\n".join(text_chunks)
-
-            if not full_text.strip():
-                # Fallback: try the old extraction method on raw output
-                raw_output = "\n".join(output_lines)
-                full_text = self._extract_text_from_stream_json(raw_output)
-                if not full_text.strip():
-                    logger.warning(
-                        "Acceptance: extracted text is empty. "
-                        "Raw output (%d lines): %s",
-                        len(output_lines),
-                        raw_output[:1000],
-                    )
-
-            acceptance = self._parse_acceptance_output(full_text)
-
-            if acceptance.get("status") == "error":
-                logger.warning(
-                    "Acceptance parse failed. full_text (%d chars): %s",
-                    len(full_text),
-                    full_text[:1000],
-                )
-
-            # Post-process per_requirement results
-            per_req = acceptance.get("per_requirement", {})
-            if per_req:
-                # Normalise per-requirement scores
-                for rid, rdata in per_req.items():
-                    if isinstance(rdata, dict):
-                        s = rdata.get("score", 0)
-                        if isinstance(s, (int, float)) and s > 1:
-                            rdata["score"] = s / 100.0
-
-                # Build targeted recommendations from failed requirements
-                failed_reqs = [
-                    f"[{rid}] {rdata.get('reason', 'failed')}"
-                    for rid, rdata in per_req.items()
-                    if isinstance(rdata, dict)
-                    and not rdata.get("passed", True)
-                ]
-                if failed_reqs:
-                    existing_recs = acceptance.get("recommendations", [])
-                    acceptance["recommendations"] = (
-                        failed_reqs + existing_recs
-                    )
-
-            # Emit final acceptance status via SSE
-            score = acceptance.get("score", 0)
-            status = acceptance.get("status", "error")
-            if status in ("passed", "partial"):
-                self.sse.on_agent_status(
-                    _ACCEPT_NODE, _ACCEPT_AGENT, "completed",
-                    message=f"验收完成: {status} ({int(score * 100)}%)",
-                )
-            else:
-                self.sse.on_agent_status(
-                    _ACCEPT_NODE, _ACCEPT_AGENT, "failed",
-                    message=f"验收失败: {status} ({int(score * 100)}%)",
-                )
-
-            logger.info(
-                "Acceptance result: score=%s, status=%s, "
-                "per_req=%d",
-                acceptance.get("score"),
-                acceptance.get("status"),
-                len(per_req),
-            )
-            return acceptance
-
         except asyncio.TimeoutError:
             logger.warning("Acceptance validation timed out")
             self.sse.on_agent_status(
@@ -5250,6 +5301,63 @@ class ContainerOrchestrator:
                 "score": 0,
                 "recommendations": [str(exc)],
             }
+
+        if not full_text.strip():
+            logger.warning("Acceptance: validation returned empty text")
+
+        acceptance = self._parse_acceptance_output(full_text)
+
+        if acceptance.get("status") == "error":
+            logger.warning(
+                "Acceptance parse failed. full_text (%d chars): %s",
+                len(full_text),
+                full_text[:1000],
+            )
+
+        # Post-process per_requirement results
+        per_req = acceptance.get("per_requirement", {})
+        if per_req:
+            # Normalise per-requirement scores
+            for rid, rdata in per_req.items():
+                if isinstance(rdata, dict):
+                    s = rdata.get("score", 0)
+                    if isinstance(s, (int, float)) and s > 1:
+                        rdata["score"] = s / 100.0
+
+            # Build targeted recommendations from failed requirements
+            failed_reqs = [
+                f"[{rid}] {rdata.get('reason', 'failed')}"
+                for rid, rdata in per_req.items()
+                if isinstance(rdata, dict)
+                and not rdata.get("passed", True)
+            ]
+            if failed_reqs:
+                existing_recs = acceptance.get("recommendations", [])
+                acceptance["recommendations"] = (
+                    failed_reqs + existing_recs
+                )
+
+        # Emit final acceptance status via SSE
+        score = acceptance.get("score", 0)
+        status = acceptance.get("status", "error")
+        if status in ("passed", "partial"):
+            self.sse.on_agent_status(
+                _ACCEPT_NODE, _ACCEPT_AGENT, "completed",
+                message=f"验收完成: {status} ({int(score * 100)}%)",
+            )
+        else:
+            self.sse.on_agent_status(
+                _ACCEPT_NODE, _ACCEPT_AGENT, "failed",
+                message=f"验收失败: {status} ({int(score * 100)}%)",
+            )
+
+        logger.info(
+            "Acceptance result: score=%s, status=%s, per_req=%d",
+            acceptance.get("score"),
+            acceptance.get("status"),
+            len(per_req),
+        )
+        return acceptance
 
     @staticmethod
     def _extract_text_from_stream_json(raw: str) -> str:
