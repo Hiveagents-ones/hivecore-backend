@@ -1902,6 +1902,124 @@ class ContainerOrchestrator:
             )
 
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Per-agent MCP configuration
+    # ------------------------------------------------------------------
+
+    def _build_agent_mcp_config(
+        self,
+        agent_cfg: dict,
+        peers: dict[str, dict],
+    ) -> str:
+        """Build per-agent MCP config JSON for ``--mcp-config``.
+
+        Combines:
+        1. **Base MCP servers** from container-level ``MCP_CONFIG`` env var
+           (e.g. mcp-metaso configured in start.sh)
+        2. **Manifest MCP servers** from agent's profile (role-specific tools)
+        3. **peer-comm** MCP server for A2A inter-agent communication
+
+        Returns:
+            JSON string for Claude CLI ``--mcp-config`` flag, or empty string.
+        """
+        servers: dict[str, dict] = {}
+
+        # 1. Base MCP servers (from container MCP_CONFIG)
+        global_mcp = os.environ.get("MCP_CONFIG", "")
+        if global_mcp:
+            try:
+                global_cfg = json.loads(global_mcp)
+                servers.update(global_cfg.get("mcpServers", {}))
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+        # 2. Manifest MCP servers (agent-specific)
+        manifest_mcp = agent_cfg.get("mcp_servers", {})
+        if isinstance(manifest_mcp, dict):
+            for name, cfg in manifest_mcp.items():
+                if isinstance(cfg, dict):
+                    servers[name] = {
+                        "command": cfg.get("command", ""),
+                        "args": cfg.get("args", []),
+                        **({"env": cfg["env"]} if cfg.get("env") else {}),
+                    }
+
+        # 3. peer-comm MCP server for A2A inter-agent communication
+        agent_id = agent_cfg.get("agent_id", "")
+        if peers:
+            peers_json = json.dumps(peers, ensure_ascii=False)
+            servers["peer-comm"] = {
+                "command": "python3",
+                "args": ["-m", "peer_comm.server"],
+                "env": {
+                    "TEAM_PEERS": peers_json,
+                    "AGENT_ID": agent_id,
+                },
+            }
+
+        if not servers:
+            return ""
+
+        return json.dumps({"mcpServers": servers}, ensure_ascii=False)
+
+    @staticmethod
+    def _build_identity_prompt(
+        agent_id: str,
+        role: str,
+        cfg: dict,
+        peers: dict[str, dict],
+    ) -> str:
+        """Build an identity preamble for the agent's system prompt.
+
+        Gives the agent self-awareness: who it is, what it's responsible
+        for, who its teammates are, and communication guidelines.
+        """
+        tags = cfg.get("tags", [])
+        domains = cfg.get("domains", [])
+        assigned = cfg.get("assigned_requirements", [])
+
+        lines = [f"# 身份: {role} ({agent_id})\n"]
+
+        # Expertise areas
+        expertise = list(dict.fromkeys(
+            (tags if isinstance(tags, list) else [])
+            + (domains if isinstance(domains, list) else [])
+        ))
+        if expertise:
+            lines.append(f"**专长**: {', '.join(expertise)}")
+
+        # Responsibility scope
+        if assigned:
+            lines.append("\n**职责范围**:")
+            for req in assigned:
+                if isinstance(req, str):
+                    lines.append(f"- {req}")
+                elif isinstance(req, dict):
+                    lines.append(
+                        f"- {req.get('title', req.get('id', ''))}"
+                    )
+
+        # Team awareness
+        if peers:
+            lines.append("\n**团队成员**:")
+            for pid, pinfo in peers.items():
+                prole = pinfo.get("role", pid)
+                lines.append(f"- {prole} (`{pid}`)")
+            lines.append(
+                "\n如果你需要其他成员的信息（如 API 格式、设计规范），"
+                "可以使用 `ask_peer` 工具直接询问，无需猜测。"
+            )
+
+        # Behavioral guidelines
+        lines.append(
+            "\n**行为准则**: 只做职责范围内的工作。"
+            "遇到不确定的跨领域决策时，通过 `ask_peer` 确认或"
+            "在 `/workspace/shared/messages/` 中留言。"
+        )
+
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------------
     # Phase A-1: Build agent skills (Metaso profile + search → SKILL.md)
     # ------------------------------------------------------------------
 
@@ -1952,23 +2070,58 @@ class ContainerOrchestrator:
         # Pre-search domain knowledge via Metaso API
         search_results = await self._metaso_batch_search(agents)
 
+        # Fetch full-text for each search result URL via Metaso reader
+        # reader_results: {agent_id: [{title, url, content}, ...]}
+        reader_results = await self._metaso_batch_read(search_results)
+
         skills_base = "/home/node/.claude/skills"
         built = 0
         for agent_data in agents:
             aid = agent_data["agent_id"]
+            search_data = search_results.get(aid, {})
+            articles = reader_results.get(aid, [])
+
+            skill_dir = os.path.join(skills_base, aid)
+            os.makedirs(skill_dir, exist_ok=True)
+
+            # Save full-text articles as references/*.md
+            ref_dir = os.path.join(skill_dir, "references")
+            if articles:
+                os.makedirs(ref_dir, exist_ok=True)
+            ref_files: list[dict] = []
+            for i, article in enumerate(articles, 1):
+                title = article.get("title", f"ref_{i}")
+                safe_title = (
+                    title[:60]
+                    .replace("/", "_").replace("\\", "_")
+                    .replace(":", "_").replace("?", "_")
+                    .replace('"', "").replace("*", "")
+                    .strip()
+                )
+                fname = f"{i}_{safe_title}.md"
+                fpath = os.path.join(ref_dir, fname)
+                content = article.get("content", "")
+                url = article.get("url", "")
+                with open(fpath, "w", encoding="utf-8") as f:
+                    f.write(f"# {title}\n\n")
+                    if url:
+                        f.write(f"来源: {url}\n\n")
+                    f.write(content)
+                ref_files.append({
+                    "title": title, "url": url, "file": fname,
+                })
+
             skill_md = self._format_skill_md(
-                agent_data, search_results.get(aid, {}),
+                agent_data, search_data, ref_files,
             )
             if not skill_md:
                 continue
 
-            skill_dir = os.path.join(skills_base, aid)
-            os.makedirs(skill_dir, exist_ok=True)
             path = os.path.join(skill_dir, "SKILL.md")
             with open(path, "w", encoding="utf-8") as f:
                 f.write(skill_md)
             built += 1
-            logger.info("Skill built: %s → %s", aid, path)
+            logger.info("Skill built: %s → %s (%d refs)", aid, path, len(ref_files))
 
         if built:
             logger.info("Built %d agent skill(s)", built)
@@ -2024,15 +2177,89 @@ class ContainerOrchestrator:
                     )
         return results
 
+    async def _metaso_batch_read(
+        self, search_results: dict[str, dict],
+    ) -> dict[str, list[dict]]:
+        """Fetch full-text content for search result URLs via Metaso reader.
+
+        Args:
+            search_results: Dict mapping agent_id → Metaso search response.
+
+        Returns:
+            Dict mapping agent_id → list of {title, url, content} dicts.
+        """
+        metaso_api_key = os.environ.get("METASO_API_KEY", "")
+        if not metaso_api_key:
+            return {}
+
+        import httpx
+
+        headers = {
+            "Authorization": f"Bearer {metaso_api_key}",
+            "Content-Type": "application/json",
+            "Accept": "text/plain",
+        }
+
+        all_articles: dict[str, list[dict]] = {}
+
+        async with httpx.AsyncClient(timeout=30) as client:
+            for aid, search_data in search_results.items():
+                items = search_data.get("webpageList", [])
+                if not items:
+                    continue
+
+                # Limit to top 5 articles to avoid excessive API calls
+                articles: list[dict] = []
+                for item in items[:5]:
+                    url = item.get("url", "")
+                    title = item.get("title", "无标题")
+                    if not url:
+                        continue
+                    try:
+                        resp = await client.post(
+                            "https://metaso.cn/api/v1/reader",
+                            headers=headers,
+                            json={"url": url},
+                        )
+                        resp.raise_for_status()
+                        articles.append({
+                            "title": title,
+                            "url": url,
+                            "content": resp.text,
+                        })
+                        logger.debug(
+                            "Metaso reader OK: %s (%d chars)",
+                            url[:60], len(resp.text),
+                        )
+                    except Exception as exc:
+                        logger.debug(
+                            "Metaso reader failed for %s: %s",
+                            url[:60], exc,
+                        )
+                if articles:
+                    all_articles[aid] = articles
+                    logger.info(
+                        "Fetched %d/%d articles for %s",
+                        len(articles), len(items), aid,
+                    )
+
+        return all_articles
+
     @staticmethod
     def _format_skill_md(
         agent_data: dict, search_data: dict,
+        ref_files: list[dict] | None = None,
     ) -> str:
         """Format a Metaso agent profile + search results as SKILL.md.
+
+        Domain knowledge full text is saved separately under ``references/``
+        and referenced from SKILL.md. Claude Code loads SKILL.md on skill
+        activation and reads reference files on demand, keeping context lean.
 
         Args:
             agent_data: Agent config dict with name, tags, system_prompt, etc.
             search_data: Raw Metaso search API response (may be empty).
+            ref_files: List of {title, url, file} dicts for saved references.
 
         Returns:
             SKILL.md content string.
@@ -2052,11 +2279,15 @@ class ContainerOrchestrator:
         # --- Frontmatter ---
         all_tags = list(dict.fromkeys(tags + domains))  # dedupe, keep order
         tags_str = ", ".join(all_tags) if all_tags else name
+        desc = f"{name} — {role}" if role else name
         lines = [
             "---",
             f"name: {aid}",
-            f'description: "{name} — {role}"' if role else f'description: "{name}"',
+            f'description: "{desc}"',
             f"tags: [{tags_str}]",
+            "user-invocable: false",
+            "allowed-tools: Read, Grep, Glob, Bash(python3 *), "
+            "mcp__mcp-metaso__metaso_search, mcp__mcp-metaso__metaso_reader",
             "---",
             "",
         ]
@@ -2077,27 +2308,36 @@ class ContainerOrchestrator:
                     lines.append(f"- {req.get('title', req.get('id', ''))}")
             lines.append("")
 
-        # --- Domain knowledge (Metaso search results) ---
+        # --- Domain knowledge ---
         summary = search_data.get("summary", "")
-        items = search_data.get("webpageList", [])
+        refs = ref_files or []
 
-        if summary or items:
+        if summary or refs:
             lines.append("## 领域知识\n")
             if search_query:
                 lines.append(f"*搜索关键词: {search_query}*\n")
             if summary:
                 lines.append(f"{summary}\n")
-            if items:
+
+            if refs:
                 lines.append("### 参考资料\n")
-                for i, item in enumerate(items, 1):
-                    title = item.get("title", "无标题")
-                    url = item.get("url", "")
-                    snippet = item.get("snippet", "")
-                    lines.append(f"**{i}. {title}**")
+                lines.append(
+                    "以下资料原文已保存在 "
+                    "`${CLAUDE_SKILL_DIR}/references/` 目录，"
+                    "需要时可直接读取：\n"
+                )
+                for i, ref in enumerate(refs, 1):
+                    title = ref.get("title", f"参考 {i}")
+                    url = ref.get("url", "")
+                    fname = ref.get("file", "")
+                    lines.append(f"{i}. **{title}**")
                     if url:
-                        lines.append(f"来源: {url}")
-                    if snippet:
-                        lines.append(f"{snippet}")
+                        lines.append(f"   来源: {url}")
+                    if fname:
+                        lines.append(
+                            f"   文件: "
+                            f"`${{CLAUDE_SKILL_DIR}}/references/{fname}`"
+                        )
                     lines.append("")
 
         # --- Search tool hint ---
@@ -2775,15 +3015,33 @@ class ContainerOrchestrator:
             }
             team_peers_json = json.dumps(peers, ensure_ascii=False)
 
+            # Build per-agent MCP config (base + peer-comm server)
+            cfg.setdefault("agent_id", aid)
+            agent_mcp_json = self._build_agent_mcp_config(
+                cfg, peers,
+            )
+
+            # Build enriched system prompt with identity context
+            base_prompt = cfg.get("system_prompt", "")
+            identity_prompt = self._build_identity_prompt(
+                aid, role, cfg, peers,
+            )
+            full_prompt = (
+                f"{identity_prompt}\n\n{base_prompt}"
+                if identity_prompt else base_prompt
+            )
+
             inst = await self.launcher.start_agent(
                 agent_id=aid,
                 role=role,
-                system_prompt=cfg.get("system_prompt", ""),
+                system_prompt=full_prompt,
                 workspace_dir=work_dir,
                 team_peers=team_peers_json,
+                mcp_config=agent_mcp_json,
                 **{k: v for k, v in llm_config.items()
                    if k not in ("agent_id", "role", "system_prompt",
-                                "workspace_dir", "team_peers")},
+                                "workspace_dir", "team_peers",
+                                "mcp_config")},
             )
             agent_instances.append(inst)
 

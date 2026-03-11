@@ -105,6 +105,7 @@ class ProcessLauncher:
         anthropic_base_url: str = "",
         anthropic_auth_token: str = "",
         team_peers: str = "",
+        mcp_config: str = "",
         **_extra: Any,
     ) -> AgentInstance:
         """Start a single A2A Agent as a subprocess.
@@ -119,6 +120,7 @@ class ProcessLauncher:
             anthropic_api_key: API key for Claude Code CLI.
             anthropic_base_url: Optional LLM base URL override.
             anthropic_auth_token: Optional auth token.
+            mcp_config: Per-agent MCP config JSON for ``--mcp-config``.
 
         Returns:
             AgentInstance with process handle and URL.
@@ -155,6 +157,8 @@ class ProcessLauncher:
             env["CLAUDE_CODE_MODEL"] = model
         if team_peers:
             env["TEAM_PEERS"] = team_peers
+        if mcp_config:
+            env["AGENT_MCP_CONFIG"] = mcp_config
 
         cmd = [
             "python3", "-m", "uvicorn",
