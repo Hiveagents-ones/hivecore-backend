@@ -172,6 +172,7 @@ async def _execute_a2a_async(
                 "deliverables": (
                     getattr(project, "deliverables", []) or []
                 ),
+                "team_members": _collect_team_members(project),
             }
 
             execution_round.task_graph_state = graph_data
@@ -753,7 +754,19 @@ def cleanup_ecs_agents(execution_round_id: str) -> dict:
 async def _build_graph_and_configs(
     project, execution_round
 ) -> tuple[dict, list[dict]]:
-    """Build TaskGraph and extract agent configurations."""
+    """Build TaskGraph and extract agent configurations.
+
+    The orchestrator's candidate pool includes both built-in agents
+    and Metaso agents registered from TeamMembers (done inside
+    ``build_task_graph_from_requirement`` via
+    ``TaskGraphAdapter.register_team_members_as_candidates``).
+
+    After the task graph is built, ``assigned_agent_ids`` on each node
+    reference the actual ``agent_no`` of the selected candidate — which
+    may be a Metaso agent like ``metaso_abc123``.  We look these IDs up
+    in the candidate pool and in the DB to build rich agent configs
+    instead of relying on hardcoded prompts.
+    """
     from execution.hivecore_runner import (
         build_task_graph_from_requirement,
         initialize_hivecore_components_for_task,
@@ -776,8 +789,17 @@ async def _build_graph_and_configs(
         requirement=requirement,
     )
 
-    # Extract unique agent roles from task graph nodes
-    seen_roles: dict[str, dict] = {}
+    # Build lookup: agent_id -> AgentProfile (from orchestrator candidates)
+    orchestrator = components["orchestrator"]
+    candidate_map: dict[str, object] = {
+        c.agent_id: c for c in getattr(orchestrator, "_candidates", [])
+    }
+
+    # Build lookup: agent_no -> DB Agent (for Metaso profile_json)
+    db_agent_map = _build_db_agent_map(project)
+
+    # Extract unique agent configs from task graph nodes
+    seen: dict[str, dict] = {}
     for node in graph_data.get("nodes", []):
         meta = node.get("metadata", {}) or {}
         agent_ids = (
@@ -786,24 +808,23 @@ async def _build_graph_and_configs(
             or []
         )
         for aid in agent_ids:
-            if aid not in seen_roles:
-                if meta.get("is_scaffold"):
-                    seen_roles[aid] = {
-                        "agent_id": aid,
-                        "role": "scaffold",
-                        "system_prompt": _get_scaffold_prompt(requirement),
-                    }
-                else:
-                    role = _agent_id_to_role(aid)
-                    seen_roles[aid] = {
-                        "agent_id": aid,
-                        "role": role,
-                        "system_prompt": _get_agent_prompt(
-                            role, requirement
-                        ),
-                    }
+            if aid in seen:
+                continue
 
-    agent_configs = list(seen_roles.values())
+            if meta.get("is_scaffold"):
+                seen[aid] = {
+                    "agent_id": aid,
+                    "role": "scaffold",
+                    "system_prompt": _get_scaffold_prompt(requirement),
+                }
+                continue
+
+            # Try candidate pool first, then DB, then fallback
+            seen[aid] = _build_agent_config(
+                aid, requirement, candidate_map, db_agent_map,
+            )
+
+    agent_configs = list(seen.values())
 
     if not agent_configs:
         agent_configs = [
@@ -815,6 +836,74 @@ async def _build_graph_and_configs(
         ]
 
     return graph_data, agent_configs
+
+
+def _build_db_agent_map(project) -> dict:
+    """Build agent_no -> Agent lookup from project TeamMembers."""
+    from api.models import Agent
+
+    result: dict[str, Agent] = {}
+    try:
+        for tm in project.team_members.select_related("agent").all():
+            agent = tm.agent
+            if agent and agent.agent_no:
+                result[agent.agent_no] = agent
+    except Exception as e:
+        logger.warning("Failed to build DB agent map: %s", e)
+    return result
+
+
+def _build_agent_config(
+    agent_id: str,
+    requirement: str,
+    candidate_map: dict,
+    db_agent_map: dict,
+) -> dict:
+    """Build a single agent config from the best available source.
+
+    Priority:
+    1. DB Agent with profile_json (Metaso agents have LLM-crafted prompts)
+    2. Orchestrator candidate metadata (has duty/detail from agent market)
+    3. Hardcoded fallback via _agent_id_to_role / _get_agent_prompt
+    """
+    config: dict = {"agent_id": agent_id}
+
+    db_agent = db_agent_map.get(agent_id)
+    candidate = candidate_map.get(agent_id)
+
+    # --- From DB Agent (authoritative for Metaso agents) ---
+    if db_agent:
+        profile = db_agent.profile_json or {}
+        config["db_agent_id"] = db_agent.id
+        config["source_type"] = db_agent.source_type or "predefined"
+        config["tags"] = db_agent.tags or []
+        config["domains"] = db_agent.domains or []
+        config["role"] = db_agent.duty or _agent_id_to_role(agent_id)
+
+        # Metaso agents: use their LLM-generated system_prompt
+        metaso_prompt = profile.get("system_prompt", "")
+        if db_agent.source_type == "metaso" and metaso_prompt:
+            config["system_prompt"] = metaso_prompt
+            logger.info(
+                "Agent config for '%s': using Metaso profile from DB agent %d (%s)",
+                agent_id, db_agent.id, db_agent.name,
+            )
+            return config
+
+    # --- From orchestrator candidate metadata ---
+    if candidate:
+        meta = getattr(candidate, "metadata", {}) or {}
+        config.setdefault("role", meta.get("duty") or _agent_id_to_role(agent_id))
+        detail = meta.get("detail", "")
+        if detail:
+            config["system_prompt"] = detail
+            return config
+
+    # --- Fallback: hardcoded role-based prompt ---
+    role = config.get("role") or _agent_id_to_role(agent_id)
+    config["role"] = role
+    config["system_prompt"] = _get_agent_prompt(role, requirement)
+    return config
 
 
 def _agent_id_to_role(agent_id: str) -> str:
@@ -872,6 +961,35 @@ def _get_agent_prompt(role: str, requirement: str) -> str:
         ),
     }
     return role_prompts.get(role, f"You are a {role} developer.")
+
+
+def _collect_team_members(project) -> list[dict]:
+    """Collect team member metadata for container context.
+
+    Returns:
+        List of dicts with agent info from the project's TeamMembers.
+    """
+    result = []
+    try:
+        for tm in project.team_members.select_related("agent").all():
+            agent = tm.agent
+            if not agent:
+                continue
+            entry = {
+                "agent_id": agent.agent_no or str(agent.id),
+                "db_agent_id": agent.id,
+                "name": agent.name,
+                "role": tm.role or agent.duty or "",
+                "source_type": agent.source_type or "predefined",
+                "tags": agent.tags or [],
+                "domains": agent.domains or [],
+            }
+            if agent.source_type == "metaso" and agent.profile_json:
+                entry["profile"] = agent.profile_json
+            result.append(entry)
+    except Exception as e:
+        logger.warning("Failed to collect team members: %s", e)
+    return result
 
 
 def _collect_project_files(project) -> list[dict]:
