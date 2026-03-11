@@ -1901,6 +1901,146 @@ class ContainerOrchestrator:
                 total, len(project_files), len(design_sessions),
             )
 
+    # ------------------------------------------------------------------
+    # Phase A-1: Agent knowledge bases (Metaso pre-search)
+    # ------------------------------------------------------------------
+
+    async def _build_agent_knowledge(
+        self, agent_configs: list[dict],
+    ) -> None:
+        """Pre-search domain knowledge for Metaso agents.
+
+        For each agent config with a ``search_query`` (typically Metaso
+        agents), calls the Metaso search API and writes results to
+        ``/workspace/shared/knowledge/{agent_id}.md``.
+
+        This runs *before* agent processes start, so the knowledge files
+        are available on disk when agents begin working.  Agents also
+        have ``mcp-metaso`` available for on-demand follow-up searches.
+        """
+        metaso_api_key = os.environ.get("METASO_API_KEY", "")
+        if not metaso_api_key:
+            logger.info("No METASO_API_KEY — skipping knowledge build")
+            return
+
+        # Collect search queries from agent configs + team_members
+        queries: list[tuple[str, str]] = []  # (agent_id, search_query)
+        for cfg in agent_configs:
+            sq = cfg.get("search_query", "")
+            if sq:
+                queries.append((cfg["agent_id"], sq))
+
+        # Also check team_members in container config (Metaso profiles)
+        for tm in self.config.get("team_members", []):
+            if tm.get("source_type") != "metaso":
+                continue
+            profile = tm.get("profile", {})
+            sq = profile.get("search_query", "")
+            aid = tm.get("agent_id", "")
+            if sq and aid and not any(a == aid for a, _ in queries):
+                queries.append((aid, sq))
+
+        if not queries:
+            return
+
+        knowledge_dir = os.path.join(self._shared_dir, "knowledge")
+        os.makedirs(knowledge_dir, exist_ok=True)
+
+        import httpx
+
+        headers = {
+            "Authorization": f"Bearer {metaso_api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+        built = 0
+        async with httpx.AsyncClient(timeout=30) as client:
+            for agent_id, search_query in queries:
+                try:
+                    resp = await client.post(
+                        "https://metaso.cn/api/v1/search",
+                        headers=headers,
+                        json={
+                            "q": search_query,
+                            "scope": "webpage",
+                            "includeSummary": True,
+                            "size": "10",
+                        },
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                except Exception as exc:
+                    logger.warning(
+                        "Metaso search failed for %s (query=%s): %s",
+                        agent_id, search_query[:60], exc,
+                    )
+                    continue
+
+                md = self._format_knowledge_md(
+                    agent_id, search_query, data,
+                )
+                if not md:
+                    continue
+
+                path = os.path.join(knowledge_dir, f"{agent_id}.md")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(md)
+                built += 1
+                logger.info(
+                    "Knowledge built for %s: %s → %s",
+                    agent_id, search_query[:40], path,
+                )
+
+        if built:
+            logger.info(
+                "Built knowledge files for %d/%d agents",
+                built, len(queries),
+            )
+
+    @staticmethod
+    def _format_knowledge_md(
+        agent_id: str, query: str, data: dict,
+    ) -> str:
+        """Format Metaso search results as a Markdown knowledge file.
+
+        Args:
+            agent_id: Agent identifier.
+            query: Original search query.
+            data: Raw JSON response from Metaso search API.
+
+        Returns:
+            Markdown string, or empty string if no results.
+        """
+        summary = data.get("summary", "")
+        items = data.get("webpageList", [])
+        if not items and not summary:
+            return ""
+
+        lines = [
+            f"# 领域知识：{query}\n",
+            f"Agent: {agent_id}\n",
+        ]
+        if summary:
+            lines.append(f"## 摘要\n\n{summary}\n")
+
+        if items:
+            lines.append("## 参考资料\n")
+            for i, item in enumerate(items, 1):
+                title = item.get("title", "无标题")
+                url = item.get("url", "")
+                snippet = item.get("snippet", "")
+                lines.append(f"### {i}. {title}\n")
+                if url:
+                    lines.append(f"来源: {url}\n")
+                if snippet:
+                    lines.append(f"{snippet}\n")
+
+        lines.append(
+            f"\n---\n*共 {len(items)} 条参考资料*\n"
+        )
+        return "\n".join(lines)
+
     @staticmethod
     def _download_s3_url(url: str, target_dir: str, name: str) -> bool:
         """Download a file from S3/CloudFront URL to target directory."""
@@ -1961,6 +2101,9 @@ class ContainerOrchestrator:
 
         # Phase A-0: Download user-uploaded files and design prototypes
         self._prepare_reference_materials()
+
+        # Phase A-1: Build agent knowledge bases (Metaso search)
+        await self._build_agent_knowledge(agent_configs)
 
         acceptance_feedback: list[str] | None = self.config.get(
             "acceptance_feedback"
@@ -4768,6 +4911,15 @@ class ContainerOrchestrator:
                 "  Contains UI/UX prototypes generated during the "
                 "requirement phase. Review these for visual design "
                 "guidance and layout specifications."
+            )
+
+        # Domain knowledge files
+        knowledge_dir = os.path.join(self._shared_dir, "knowledge")
+        if os.path.isdir(knowledge_dir) and os.listdir(knowledge_dir):
+            shared_sections.append(
+                f"- **领域知识**: `{knowledge_dir}/`\n"
+                "  包含预搜索的领域参考资料。开始工作前请先阅读"
+                "与你相关的知识文件。"
             )
 
         shared_sections.append(

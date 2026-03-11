@@ -306,12 +306,25 @@ async def _launch_orchestrator_container(
             s3_bucket, s3_config_key, len(config_json),
         )
 
+    # Build MCP config for agent tools (e.g. Metaso search)
+    mcp_config_json = _build_mcp_config()
+
     # Build environment overrides
     env_overrides = [
         {"name": "REDIS_URL", "value": redis_url},
         {"name": "EXECUTION_ROUND_ID", "value": execution_round_id},
         {"name": "TENANT_ID", "value": tenant_id},
     ]
+    if mcp_config_json:
+        env_overrides.append(
+            {"name": "MCP_CONFIG", "value": mcp_config_json}
+        )
+    # Pass Metaso API key for in-container knowledge building
+    metaso_api_key = os.environ.get("METASO_API_KEY", "")
+    if metaso_api_key:
+        env_overrides.append(
+            {"name": "METASO_API_KEY", "value": metaso_api_key}
+        )
     if s3_config_key:
         env_overrides.append(
             {"name": "CONFIG_S3_KEY", "value": s3_config_key}
@@ -883,6 +896,9 @@ def _build_agent_config(
         # Metaso agents: use their LLM-generated system_prompt
         metaso_prompt = profile.get("system_prompt", "")
         if db_agent.source_type == "metaso" and metaso_prompt:
+            search_query = profile.get("search_query", "")
+            if search_query:
+                config["search_query"] = search_query
             config["system_prompt"] = metaso_prompt
             logger.info(
                 "Agent config for '%s': using Metaso profile from DB agent %d (%s)",
@@ -904,6 +920,33 @@ def _build_agent_config(
     config["role"] = role
     config["system_prompt"] = _get_agent_prompt(role, requirement)
     return config
+
+
+def _build_mcp_config() -> str:
+    """Build MCP server config JSON for the container.
+
+    Currently includes the Metaso search MCP server if the API key
+    is available.  The returned JSON string is written to
+    ``/home/node/.claude/settings.json`` by ``start.sh`` so that
+    all Claude Code agents inside the container can use these tools.
+
+    Returns:
+        JSON string of the MCP config, or empty string if no servers.
+    """
+    mcp_servers: dict = {}
+
+    metaso_api_key = os.environ.get("METASO_API_KEY", "")
+    if metaso_api_key:
+        mcp_servers["mcp-metaso"] = {
+            "command": "python3",
+            "args": ["-m", "mcp_metaso", "server"],
+            "env": {"METASO_API_KEY": metaso_api_key},
+        }
+
+    if not mcp_servers:
+        return ""
+
+    return json.dumps({"mcpServers": mcp_servers}, ensure_ascii=False)
 
 
 def _agent_id_to_role(agent_id: str) -> str:
