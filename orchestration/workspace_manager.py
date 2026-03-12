@@ -311,23 +311,43 @@ class WorkspaceManager:
 
         if os.path.exists(target_dir):
             shutil.rmtree(target_dir, ignore_errors=True)
+            # Force-remove if rmtree failed (e.g. locked files from npm)
+            if os.path.exists(target_dir):
+                logger.warning(
+                    "rmtree failed for %s, retrying with subprocess",
+                    target_dir,
+                )
+                subprocess.run(
+                    ["rm", "-rf", target_dir],
+                    capture_output=True, timeout=30,
+                )
 
         is_single = len(self._delivery_repos) == 1
 
         if is_single:
             name, bare = next(iter(self._delivery_repos.items()))
-            subprocess.run(
+            result = subprocess.run(
                 ["git", "clone", bare, target_dir],
-                capture_output=True, text=True, check=True, timeout=60,
+                capture_output=True, text=True, timeout=60,
             )
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"git clone failed (rc={result.returncode}): "
+                    f"{result.stderr.strip()}"
+                )
         else:
             os.makedirs(target_dir, exist_ok=True)
             for name, bare in self._delivery_repos.items():
                 sub = os.path.join(target_dir, name)
-                subprocess.run(
+                result = subprocess.run(
                     ["git", "clone", bare, sub],
-                    capture_output=True, text=True, check=True, timeout=60,
+                    capture_output=True, text=True, timeout=60,
                 )
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        f"git clone '{name}' failed (rc={result.returncode}): "
+                        f"{result.stderr.strip()}"
+                    )
 
         logger.info(
             "Cloned %d delivery repo(s) for acceptance: %s",
