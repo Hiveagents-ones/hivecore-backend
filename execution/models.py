@@ -109,6 +109,17 @@ class ExecutionRound(TenantModelMixin):
     )
     user_accepted_at = models.DateTimeField(null=True, blank=True)
 
+    # Delivery manifest — LLM-analyzed user-facing deliverables
+    delivery_manifest = models.JSONField(
+        null=True,
+        blank=True,
+        help_text=(
+            'LLM-analyzed delivery manifest for user-facing display. '
+            'Two-layer structure: deliverables[] → items[]. '
+            'Status: pending | analyzing | analyzed | failed.'
+        ),
+    )
+
     # Metadata
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

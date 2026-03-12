@@ -563,6 +563,29 @@ def _update_execution_round(execution_round, result: dict) -> None:
 
         _update_project_delivery(execution_round, result)
 
+        # ── Trigger async delivery analysis (LLM-based) ────
+        _trigger_delivery_analysis(execution_round)
+
+
+def _trigger_delivery_analysis(execution_round) -> None:
+    """Mark manifest as analyzing and dispatch async Celery task."""
+    try:
+        execution_round.delivery_manifest = {
+            "version": 1,
+            "status": "analyzing",
+        }
+        execution_round.save(update_fields=["delivery_manifest"])
+
+        analyze_delivery.delay(str(execution_round.id))
+        logger.info(
+            "Triggered delivery analysis for round %s", execution_round.id
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to trigger delivery analysis for round %s: %s",
+            execution_round.id, exc,
+        )
+
 
 def _update_execution_progress(execution_round, result: dict) -> None:
     """Update ExecutionProgress model with final state.
@@ -723,6 +746,96 @@ def _infer_language(file_path: str) -> str:
         ".md": "markdown", ".vue": "vue",
     }
     return lang_map.get(ext, "")
+
+
+# ---------------------------------------------------------------------------
+# Delivery analysis
+# ---------------------------------------------------------------------------
+
+
+@shared_task(time_limit=120, soft_time_limit=100)
+def analyze_delivery(execution_round_id: str) -> dict:
+    """Analyze execution artifacts and generate user-facing delivery manifest.
+
+    Called asynchronously after execution completes. Uses LLM to analyze
+    all generated artifacts and produce a two-layer delivery manifest
+    (deliverables → items).
+
+    Args:
+        execution_round_id (`str`):
+            UUID of the completed ExecutionRound.
+
+    Returns:
+        `dict`:
+            Result with status and deliverable count.
+    """
+    from execution.delivery_analyzer import DeliveryAnalyzer
+    from execution.models import ExecutionRound
+
+    try:
+        execution_round = ExecutionRound.objects.select_related(
+            "project",
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        logger.warning(
+            "[analyze_delivery] ExecutionRound %s not found",
+            execution_round_id,
+        )
+        return {"status": "not_found"}
+
+    try:
+        analyzer = DeliveryAnalyzer()
+        manifest = analyzer.analyze(execution_round)
+
+        execution_round.delivery_manifest = manifest
+        execution_round.save(update_fields=["delivery_manifest"])
+
+        # Notify frontend via SSE
+        _notify_delivery_analyzed(execution_round, manifest)
+
+        return {
+            "status": manifest.get("status", "unknown"),
+            "deliverable_count": len(manifest.get("deliverables", [])),
+        }
+
+    except Exception as exc:
+        logger.exception(
+            "[analyze_delivery] Failed for round %s: %s",
+            execution_round_id, exc,
+        )
+        # Save failed status so frontend can degrade gracefully
+        execution_round.delivery_manifest = {
+            "version": 1,
+            "status": "failed",
+            "failure_reason": "analysis_error",
+            "failure_detail": str(exc)[:500],
+            "deliverables": [],
+        }
+        execution_round.save(update_fields=["delivery_manifest"])
+        return {"status": "failed", "error": str(exc)[:200]}
+
+
+def _notify_delivery_analyzed(execution_round, manifest: dict) -> None:
+    """Send SSE event to notify frontend that delivery analysis is done."""
+    try:
+        from observability.pubsub import publish_event
+
+        publish_event(
+            tenant_id=str(execution_round.tenant_id),
+            event_type="delivery_manifest_ready",
+            data={
+                "execution_round_id": str(execution_round.id),
+                "project_id": str(execution_round.project_id),
+                "status": manifest.get("status", "unknown"),
+                "deliverable_count": len(manifest.get("deliverables", [])),
+            },
+            execution_round_id=str(execution_round.id),
+            project_id=str(execution_round.project_id),
+        )
+    except Exception as exc:
+        logger.warning(
+            "[analyze_delivery] SSE notification failed: %s", exc
+        )
 
 
 # ---------------------------------------------------------------------------

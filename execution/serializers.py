@@ -102,6 +102,8 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
             'user_acceptance',
             'user_feedback',
             'user_accepted_at',
+            # Delivery manifest
+            'delivery_manifest',
             'created_at',
             'updated_at',
         ]

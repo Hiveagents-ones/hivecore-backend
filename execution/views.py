@@ -240,6 +240,41 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         serializer = ExecutionLogSerializer(logs, many=True)
         return Response(serializer.data)
 
+    @action(detail=True, methods=['post'], url_path='reanalyze-delivery')
+    def reanalyze_delivery(self, request, pk=None):
+        """Re-trigger delivery manifest analysis.
+
+        POST /api/v1/execution/rounds/{id}/reanalyze-delivery/
+
+        Useful when the initial analysis failed or the user wants to
+        regenerate the delivery view.
+        """
+        round_obj = self.get_object()
+
+        if round_obj.status != 'completed':
+            return Response(
+                {'error': 'Can only analyze completed execution rounds'},
+                status=400,
+            )
+
+        if not round_obj.artifacts.exists():
+            return Response(
+                {'error': 'No artifacts to analyze'},
+                status=400,
+            )
+
+        # Mark as analyzing and dispatch
+        round_obj.delivery_manifest = {"version": 1, "status": "analyzing"}
+        round_obj.save(update_fields=["delivery_manifest"])
+
+        from orchestration.tasks import analyze_delivery
+        analyze_delivery.delay(str(round_obj.id))
+
+        return Response({
+            'status': 'analyzing',
+            'message': 'Delivery analysis triggered',
+        })
+
 
 class AgentSelectionDecisionViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
     """ViewSet for agent selection decisions.
