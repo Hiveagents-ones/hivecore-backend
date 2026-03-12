@@ -557,6 +557,9 @@ def _update_execution_round(execution_round, result: dict) -> None:
     # ── Persist final progress to ExecutionProgress model ────
     _update_execution_progress(execution_round, result)
 
+    # ── Acceptance report artifact ────
+    _save_acceptance_report_artifact(execution_round, acceptance)
+
     # ── Delivery: create artifact records + update project ────
     if result.get("success"):
         file_details = result.get("file_details", [])
@@ -567,6 +570,47 @@ def _update_execution_round(execution_round, result: dict) -> None:
 
         # ── Trigger async delivery analysis (LLM-based) ────
         _trigger_delivery_analysis(execution_round)
+
+
+def _save_acceptance_report_artifact(execution_round, acceptance: dict) -> None:
+    """Create ExecutionArtifact for the acceptance report if uploaded to S3.
+
+    The container uploads a Markdown report to S3 and stores the key in
+    ``acceptance["report_s3_key"]``.  This function creates a DB record
+    so the serializer can find it via ``file_path__startswith='reports/acceptance_report_'``.
+    """
+    report_s3_key = acceptance.get("report_s3_key", "")
+    if not report_s3_key:
+        return
+
+    from execution.models import ExecutionArtifact
+
+    # file_path must start with "reports/acceptance_report_" to match serializer
+    file_path = report_s3_key.split("/reports/")[-1] if "/reports/" in report_s3_key else ""
+    if not file_path:
+        file_path = f"reports/acceptance_report_{acceptance.get('status', 'unknown')}.md"
+    else:
+        file_path = f"reports/{file_path}"
+
+    try:
+        ExecutionArtifact.objects.update_or_create(
+            execution_round=execution_round,
+            file_path=file_path,
+            defaults={
+                "tenant": execution_round.tenant,
+                "artifact_type": "document",
+                "file_name": os.path.basename(file_path),
+                "language": "markdown",
+                "content": "",
+                "s3_key": report_s3_key,
+            },
+        )
+        logger.info(
+            "Acceptance report artifact created: %s (s3: %s)",
+            file_path, report_s3_key,
+        )
+    except Exception as exc:
+        logger.warning("Failed to create acceptance report artifact: %s", exc)
 
 
 def _trigger_delivery_analysis(execution_round) -> None:

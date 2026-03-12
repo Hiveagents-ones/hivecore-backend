@@ -6251,6 +6251,14 @@ class ContainerOrchestrator:
             acceptance.get("status"),
             len(per_req),
         )
+
+        # Generate and upload Markdown acceptance report
+        report_s3_key = self._upload_acceptance_report(
+            full_text, acceptance, requirements_block,
+        )
+        if report_s3_key:
+            acceptance["report_s3_key"] = report_s3_key
+
         return acceptance
 
     @staticmethod
@@ -6755,6 +6763,135 @@ class ContainerOrchestrator:
 
         logger.info("Uploaded %d files to S3", len(s3_keys))
         return s3_keys, file_details
+
+    def _upload_acceptance_report(
+        self,
+        validation_text: str,
+        acceptance: dict[str, Any],
+        requirements_block: str,
+    ) -> str:
+        """Generate Markdown acceptance report and upload to S3.
+
+        Args:
+            validation_text: Raw text output from the validation CLI.
+            acceptance: Structured acceptance result dict.
+            requirements_block: Formatted requirements text.
+
+        Returns:
+            S3 key of the uploaded report, or empty string on failure.
+        """
+        try:
+            import boto3
+        except ImportError:
+            return ""
+
+        score = acceptance.get("score", 0)
+        status = acceptance.get("status", "unknown")
+        score_pct = int(score * 100) if isinstance(score, float) and score <= 1 else score
+
+        # Build Markdown report
+        lines = [
+            "# 验收报告",
+            "",
+            f"**总分**: {score_pct}% | **状态**: {status}",
+            "",
+            "---",
+            "",
+            "## 需求",
+            "",
+            requirements_block,
+            "",
+        ]
+
+        # Per-requirement results
+        per_req = acceptance.get("per_requirement", {})
+        if per_req:
+            lines.append("## 各需求验收结果")
+            lines.append("")
+            lines.append("| 需求 | 得分 | 通过 | 说明 |")
+            lines.append("|------|------|------|------|")
+            for rid, rdata in per_req.items():
+                if not isinstance(rdata, dict):
+                    continue
+                rscore = rdata.get("score", 0)
+                if isinstance(rscore, float) and rscore <= 1:
+                    rscore = int(rscore * 100)
+                passed = "✅" if rdata.get("passed") else "❌"
+                reason = rdata.get("reason", "").replace("|", "\\|")
+                lines.append(f"| {rid} | {rscore}% | {passed} | {reason} |")
+            lines.append("")
+
+        # Checks
+        checks = acceptance.get("checks", [])
+        if checks:
+            lines.append("## 检查项")
+            lines.append("")
+            lines.append("| 检查 | 阶段 | 通过 | 说明 |")
+            lines.append("|------|------|------|------|")
+            for c in checks:
+                name = c.get("name", "")
+                phase = c.get("phase", "")
+                passed = "✅" if c.get("passed") else "❌"
+                reason = c.get("reason", "").replace("|", "\\|")
+                lines.append(f"| {name} | {phase} | {passed} | {reason} |")
+            lines.append("")
+
+        # UX
+        ux = acceptance.get("user_experience", {})
+        if ux:
+            ux_score = ux.get("score", "N/A")
+            if isinstance(ux_score, float) and ux_score <= 1:
+                ux_score = int(ux_score * 100)
+            lines.append(f"## 用户体验 (得分: {ux_score}%)")
+            lines.append("")
+            if ux.get("environment"):
+                lines.append(f"**验证工具**: {ux['environment']}")
+                lines.append("")
+            for finding in ux.get("findings", []):
+                lines.append(f"- {finding}")
+            for issue in ux.get("visual_issues", []):
+                lines.append(f"- ⚠️ {issue}")
+            lines.append("")
+
+        # Recommendations
+        recs = acceptance.get("recommendations", [])
+        if recs:
+            lines.append("## 改进建议")
+            lines.append("")
+            for rec in recs:
+                lines.append(f"- {rec}")
+            lines.append("")
+
+        # Raw validation output (truncated)
+        if validation_text.strip():
+            lines.append("## 详细验证过程")
+            lines.append("")
+            lines.append("```")
+            lines.append(validation_text[-4000:])
+            lines.append("```")
+
+        md_content = "\n".join(lines)
+
+        bucket = os.environ.get("S3_BUCKET", "hivecore-media-1766251565")
+        key = (
+            f"deliveries/{self.tenant_id}/{self.project_id}/"
+            f"{self.execution_round_id}/"
+            f"reports/acceptance_report_{status}.md"
+        )
+
+        try:
+            s3 = boto3.client("s3")
+            s3.put_object(
+                Bucket=bucket,
+                Key=key,
+                Body=md_content.encode("utf-8"),
+                ContentType="text/markdown; charset=utf-8",
+            )
+            logger.info("Acceptance report uploaded: s3://%s/%s", bucket, key)
+            return key
+        except Exception as exc:
+            logger.warning("Failed to upload acceptance report: %s", exc)
+            return ""
 
     def _upload_final_result(self, result: dict[str, Any]) -> None:
         """Upload the full orchestration result to S3 for EC2 to read."""
