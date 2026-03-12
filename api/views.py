@@ -955,6 +955,18 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             full_content = ""
             requirements_data = []
 
+            # Phase 1: 发送"准备上下文"状态
+            status_data = {'phase': 'preparing', 'message': '正在准备上下文...'}
+            _cf_pub('status', status_data)
+            yield f"event: status\ndata: {json.dumps(status_data)}\n\n"
+
+            # Phase 2: 发送"分析需求"状态（LLM 即将开始推理）
+            status_data = {'phase': 'thinking', 'message': '正在分析需求...'}
+            _cf_pub('status', status_data)
+            yield f"event: status\ndata: {json.dumps(status_data)}\n\n"
+
+            first_token_sent = False
+
             try:
                 for event in chat_service.chat_stream(
                     history,
@@ -964,12 +976,23 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     existing_requirements=existing_requirements if existing_requirements else None,
                 ):
                     if event['type'] == 'token':
+                        if not first_token_sent:
+                            first_token_sent = True
+                            # Phase 3: 收到首个 token，切换到"生成回复"阶段
+                            status_data = {'phase': 'streaming', 'message': '正在生成回复...'}
+                            _cf_pub('status', status_data)
+                            yield f"event: status\ndata: {json.dumps(status_data)}\n\n"
                         full_content += event['content']
                         data = {'content': event['content']}
                         _cf_pub('token', data)
                         yield f"event: token\ndata: {json.dumps(data)}\n\n"
                     elif event['type'] == 'requirement_start':
                         index = event.get('index', 0)
+                        # Phase 4: 首次出现 requirement_start 时，切换到"提取需求"阶段
+                        if index == 0:
+                            status_data = {'phase': 'extracting', 'message': '正在提取需求列表...'}
+                            _cf_pub('status', status_data)
+                            yield f"event: status\ndata: {json.dumps(status_data)}\n\n"
                         data = {'index': index}
                         _cf_pub('requirement_start', data)
                         yield f"event: requirement_start\ndata: {json.dumps(data)}\n\n"
