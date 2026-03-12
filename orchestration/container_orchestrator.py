@@ -6152,51 +6152,15 @@ class ContainerOrchestrator:
             "interactive elements is NOT 95% — it is a failure.\n"
             "- Visual validation alone is not enough. You must also "
             "verify that the code actually runs without errors.\n\n"
-            "## Output Format\n\n"
-            "After running all checks, output EXACTLY this JSON block:\n"
-            "```json\n"
-            "{\n"
-            '  "score": <0-100>,\n'
-            '  "status": "passed" | "failed" | "partial",\n'
-            '  "checks": [\n'
-            '    {"name": "<check>", "phase": "<technical|fulfillment'
-            '|user_experience>", "passed": true/false, "reason": "..."}\n'
-            "  ],\n"
-            '  "per_requirement": {\n'
-            '    "<requirement_id>": {\n'
-            '      "score": <0-100>,\n'
-            '      "passed": true/false,\n'
-            '      "reason": "what was found / what is missing"\n'
-            "    }\n"
-            "  },\n"
-            '  "user_experience": {\n'
-            '    "environment": "<what tools you used>",\n'
-            '    "findings": ["observation 1", "observation 2"],\n'
-            '    "screenshots_taken": true/false,\n'
-            '    "visual_issues": ["issue 1", "issue 2"],\n'
-            '    "score": <0-100>\n'
-            "  },\n"
-            '  "recommendations": ["specific fix 1", "specific fix 2"]\n'
-            "}\n"
-            "```\n\n"
-            "Rules:\n"
-            "- Overall score 90-100 = passed, 50-89 = partial, "
-            "0-49 = failed\n"
-            "- Any runtime error (JS exceptions, Python tracebacks, "
-            "build failures) = overall score < 40\n"
-            "- If critical technical checks fail, overall score < 50\n"
-            "- Each requirement gets its own score (0-100)\n"
-            "- user_experience score weighs 30% of overall score\n"
-            "- Visual bugs (broken layout, misaligned elements) must "
-            "reduce the UX score significantly\n"
-            "- Non-functional interactive features must reduce the "
-            "UX score significantly\n"
-            "- Be specific in recommendations — include exact errors\n\n"
-            "**CRITICAL**: You MUST output the JSON block above as your "
-            "FINAL output. Even if you run out of turns or cannot "
-            "complete all checks, ALWAYS output a JSON block with your "
-            "best assessment so far. If you skip this, the entire "
-            "acceptance will be marked as failed with score 0.\n"
+            "## Output\n\n"
+            "After running all checks, write a detailed validation "
+            "report summarizing:\n"
+            "1. Technical validation results (build, tests, runtime)\n"
+            "2. Per-requirement fulfillment findings\n"
+            "3. User experience observations and issues found\n"
+            "4. Specific recommendations for fixing any problems\n\n"
+            "Be detailed about what you tested, what passed, what "
+            "failed, and include exact error messages.\n"
         )
 
         try:
@@ -6231,11 +6195,15 @@ class ContainerOrchestrator:
         if not full_text.strip():
             logger.warning("Acceptance: validation returned empty text")
 
-        acceptance = self._parse_acceptance_output(full_text)
+        # Score via tool call (structured output) instead of parsing
+        # free-form text.  Falls back to regex parsing on failure.
+        acceptance = await self._score_via_tool_call(
+            full_text, requirements_block, req_ids, llm_config,
+        )
 
         if acceptance.get("status") == "error":
             logger.warning(
-                "Acceptance parse failed. full_text (%d chars): %s",
+                "Acceptance scoring failed. full_text (%d chars): %s",
                 len(full_text),
                 full_text[:1000],
             )
@@ -6405,6 +6373,223 @@ class ContainerOrchestrator:
             result_text = evt.get("result", "")
             if isinstance(result_text, str) and result_text:
                 text_chunks.append(result_text)
+
+    async def _score_via_tool_call(
+        self,
+        validation_text: str,
+        requirements_block: str,
+        req_ids: list[str],
+        llm_config: dict,
+    ) -> dict[str, Any]:
+        """Score acceptance results via OpenAI-compatible function calling.
+
+        Sends the CLI validation output to the acceptance LLM with a
+        ``submit_acceptance_result`` tool, forcing structured output.
+        Falls back to ``_parse_acceptance_output`` on failure.
+
+        Args:
+            validation_text: Free-form text from the Claude Code CLI run.
+            requirements_block: Formatted requirements for context.
+            req_ids: List of requirement IDs.
+            llm_config: LLM config (should be acceptance-specific).
+
+        Returns:
+            Acceptance result dict with score, status, checks, etc.
+        """
+        if not validation_text.strip():
+            return {
+                "status": "error",
+                "score": 0,
+                "recommendations": ["No validation output to score"],
+            }
+
+        # Build per-requirement properties for the tool schema
+        per_req_props = {}
+        for rid in req_ids:
+            per_req_props[rid] = {
+                "type": "object",
+                "properties": {
+                    "score": {
+                        "type": "integer",
+                        "description": f"Score for requirement {rid} (0-100)",
+                    },
+                    "passed": {"type": "boolean"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["score", "passed", "reason"],
+            }
+
+        tool_def = {
+            "type": "function",
+            "function": {
+                "name": "submit_acceptance_result",
+                "description": (
+                    "Submit the structured acceptance validation result. "
+                    "You MUST call this function with the scoring."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "score": {
+                            "type": "integer",
+                            "description": (
+                                "Overall score 0-100. "
+                                "90-100=passed, 50-89=partial, 0-49=failed. "
+                                "Runtime errors → <40. "
+                                "Critical build failures → <50."
+                            ),
+                        },
+                        "status": {
+                            "type": "string",
+                            "enum": ["passed", "partial", "failed"],
+                        },
+                        "checks": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "phase": {
+                                        "type": "string",
+                                        "enum": [
+                                            "technical",
+                                            "fulfillment",
+                                            "user_experience",
+                                        ],
+                                    },
+                                    "passed": {"type": "boolean"},
+                                    "reason": {"type": "string"},
+                                },
+                                "required": [
+                                    "name", "phase", "passed", "reason",
+                                ],
+                            },
+                        },
+                        "per_requirement": {
+                            "type": "object",
+                            "properties": per_req_props,
+                        } if per_req_props else {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "object",
+                                "properties": {
+                                    "score": {"type": "integer"},
+                                    "passed": {"type": "boolean"},
+                                    "reason": {"type": "string"},
+                                },
+                            },
+                        },
+                        "user_experience": {
+                            "type": "object",
+                            "properties": {
+                                "environment": {"type": "string"},
+                                "findings": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "visual_issues": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "score": {"type": "integer"},
+                            },
+                            "required": ["score"],
+                        },
+                        "recommendations": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
+                    "required": [
+                        "score", "status", "checks", "recommendations",
+                    ],
+                },
+            },
+        }
+
+        scoring_prompt = (
+            "You are a QA scoring engine. Based on the validation report "
+            "below, call the `submit_acceptance_result` function with "
+            "accurate scores.\n\n"
+            f"## Requirements\n\n{requirements_block}\n\n"
+            f"## Validation Report\n\n{validation_text[-6000:]}\n\n"
+            "## Scoring Rules\n\n"
+            "- Overall score 90-100 = passed, 50-89 = partial, 0-49 = failed\n"
+            "- Runtime errors (JS exceptions, Python tracebacks, "
+            "build failures) → overall score < 40\n"
+            "- Critical technical failures → overall score < 50\n"
+            "- UX score weighs 30% of overall\n"
+            "- Non-functional interactive features = failure, not 95%\n"
+            "- Be specific in recommendations — include exact errors\n"
+        )
+
+        try:
+            from openai import AsyncOpenAI
+
+            base_url = llm_config.get("anthropic_base_url", "")
+            api_key = llm_config.get("anthropic_api_key", "")
+            model = llm_config.get("model", "")
+
+            if not base_url or not api_key or not model:
+                logger.warning(
+                    "Acceptance LLM config incomplete, falling back to parse"
+                )
+                return self._parse_acceptance_output(validation_text)
+
+            # SiliconFlow uses OpenAI-compatible endpoint at /v1
+            if not base_url.endswith("/v1") and not base_url.endswith("/v1/"):
+                base_url = base_url.rstrip("/") + "/v1"
+
+            client = AsyncOpenAI(base_url=base_url, api_key=api_key)
+
+            response = await asyncio.wait_for(
+                client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "user", "content": scoring_prompt},
+                    ],
+                    tools=[tool_def],
+                    tool_choice={
+                        "type": "function",
+                        "function": {"name": "submit_acceptance_result"},
+                    },
+                    temperature=0,
+                ),
+                timeout=60,
+            )
+
+            # Extract the tool call arguments
+            choice = response.choices[0]
+            tool_calls = getattr(choice.message, "tool_calls", None)
+            if not tool_calls:
+                logger.warning(
+                    "No tool_calls in response, falling back to parse. "
+                    "content=%s",
+                    getattr(choice.message, "content", "")[:500],
+                )
+                return self._parse_acceptance_output(validation_text)
+
+            args_str = tool_calls[0].function.arguments
+            data = json.loads(args_str)
+
+            # Normalise score to 0.0-1.0
+            score = data.get("score", 0)
+            if isinstance(score, (int, float)) and score > 1:
+                score = score / 100.0
+            data["score"] = score
+
+            logger.info(
+                "Acceptance scored via tool_call: score=%s, status=%s",
+                data.get("score"), data.get("status"),
+            )
+            return data
+
+        except Exception as exc:
+            logger.warning(
+                "Tool-call scoring failed (%s), falling back to parse",
+                exc,
+            )
+            return self._parse_acceptance_output(validation_text)
 
     @staticmethod
     def _parse_acceptance_output(output: str) -> dict[str, Any]:
