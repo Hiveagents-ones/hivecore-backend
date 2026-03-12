@@ -224,6 +224,13 @@ async def _execute_a2a_async(
             message=execution_round.summary,
         )
 
+        # Notify frontend that delivery artifacts are persisted in DB
+        # and it is safe to navigate to the delivery page.
+        sse.on_delivery_ready(
+            execution_round_id=execution_round_id,
+            project_id=project_id,
+        )
+
         logger.info(
             "Execution %s completed: %s",
             execution_round_id,

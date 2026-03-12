@@ -327,6 +327,34 @@ class SSEBridge:
             message=message,
         )
 
+    def on_delivery_ready(
+        self,
+        execution_round_id: str,
+        project_id: str,
+    ) -> None:
+        """Emit delivery_ready event after artifacts are persisted in DB.
+
+        The frontend should navigate to the delivery page only after
+        receiving this event, not on execution_completed (which is
+        emitted by the container before Celery saves artifacts to DB).
+
+        Args:
+            execution_round_id: The execution round UUID.
+            project_id: The project ID.
+        """
+        from observability.pubsub import publish_event
+
+        publish_event(
+            tenant_id=self.tenant_id,
+            event_type="delivery_ready",
+            data={
+                "execution_round_id": execution_round_id,
+                "project_id": project_id,
+            },
+            execution_round_id=self.execution_round_id,
+            project_id=self.project_id,
+        )
+
     def on_topology_init(
         self,
         graph_data: dict[str, Any],

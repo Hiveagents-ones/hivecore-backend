@@ -183,8 +183,13 @@ class ExecutionSSEView(APIView):
 
                 yield f"event: {event_type}\ndata: {json.dumps(event_data)}\n\n"
 
-                # Stop streaming if execution completed
-                if event_type in ['execution_completed', 'execution_failed', 'execution_cancelled']:
+                # Stop streaming if execution completed.
+                # For successful completions, keep the stream open
+                # until delivery_ready is sent (artifacts persisted
+                # in DB), so the frontend can navigate safely.
+                if event_type in ['execution_failed', 'execution_cancelled']:
+                    break
+                if event_type == 'delivery_ready':
                     break
 
         except GeneratorExit:
