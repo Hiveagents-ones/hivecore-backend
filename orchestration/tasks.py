@@ -314,8 +314,8 @@ async def _launch_orchestrator_container(
             s3_bucket, s3_config_key, len(config_json),
         )
 
-    # Build MCP config for agent tools (e.g. Metaso search)
-    mcp_config_json = _build_mcp_config()
+    # Build MCP config for agent tools (Metaso search + MiniMax multimodal)
+    mcp_config_json = _build_mcp_config(execution_round_id)
 
     # Build environment overrides
     env_overrides = [
@@ -930,13 +930,18 @@ def _build_agent_config(
     return config
 
 
-def _build_mcp_config() -> str:
+def _build_mcp_config(execution_round_id: str = "") -> str:
     """Build MCP server config JSON for the container.
 
-    Currently includes the Metaso search MCP server if the API key
-    is available.  The returned JSON string is written to
-    ``/home/node/.claude/settings.json`` by ``start.sh`` so that
-    all Claude Code agents inside the container can use these tools.
+    Currently includes the Metaso search MCP server and the MiniMax
+    multimodal MCP server (image/video/audio generation).  The returned
+    JSON string is written to ``/home/node/.claude/settings.json`` by
+    ``start.sh`` so that all Claude Code agents inside the container
+    can use these tools.
+
+    Args:
+        execution_round_id: UUID of the ExecutionRound.  Required for
+            generating the HMAC token used by the multimodal MCP server.
 
     Returns:
         JSON string of the MCP config, or empty string if no servers.
@@ -949,6 +954,19 @@ def _build_mcp_config() -> str:
             "command": "python3",
             "args": ["-m", "mcp_metaso", "server"],
             "env": {"METASO_API_KEY": metaso_api_key},
+        }
+
+    # MiniMax multimodal MCP (text_to_image, generate_video, text_to_audio, etc.)
+    if execution_round_id:
+        from execution.mcp_token import generate_mcp_token
+
+        token = generate_mcp_token(execution_round_id)
+        backend_url = os.environ.get(
+            "BACKEND_URL", "https://mainapi.yisuitec.com",
+        )
+        mcp_servers["multimodal"] = {
+            "type": "http",
+            "url": f"{backend_url}/mcp?token={token}",
         }
 
     if not mcp_servers:
