@@ -344,6 +344,12 @@ async def _launch_orchestrator_container(
         env_overrides.append(
             {"name": "ORCHESTRATOR_CONFIG_B64", "value": config_b64}
         )
+    # Pass Smithery API key for in-container MCP auto-discovery
+    smithery_api_key = os.environ.get("SMITHERY_API_KEY", "")
+    if smithery_api_key:
+        env_overrides.append(
+            {"name": "SMITHERY_API_KEY", "value": smithery_api_key}
+        )
     # Pass backend API URL and auth token for in-container API calls
     backend_api_url = config.get("backend_api_url", "")
     backend_auth_token = config.get("backend_auth_token", "")

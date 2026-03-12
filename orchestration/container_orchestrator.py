@@ -1961,6 +1961,49 @@ class ContainerOrchestrator:
     # Per-agent MCP configuration
     # ------------------------------------------------------------------
 
+    async def _discover_mcp_servers(self) -> None:
+        """Discover relevant MCP servers from Smithery based on requirement.
+
+        Results are cached in ``self._discovered_mcp_servers`` for injection
+        into each agent's MCP config via ``_build_agent_mcp_config``.
+        Only remote (websocket) servers are kept — no local install needed.
+        """
+        self._discovered_mcp_servers: dict[str, dict] = {}
+
+        if not self.requirement:
+            return
+
+        try:
+            from agentscope.scripts._mcp import discover_mcp_candidates
+
+            candidates = await discover_mcp_candidates(
+                self.requirement,
+                topk=3,
+                only_deployed=True,
+            )
+            for c in candidates:
+                # Only use remote servers (Smithery websocket → HTTP type)
+                if c.get("transport") != "websocket":
+                    continue
+                name = c.get("qualifiedName", "") or c.get("name", "")
+                url = c.get("url", "")
+                if not name or not url:
+                    continue
+                # Sanitize name for JSON key
+                safe_name = name.replace("/", "-")
+                self._discovered_mcp_servers[safe_name] = {
+                    "type": "http",
+                    "url": url,
+                }
+            if self._discovered_mcp_servers:
+                logger.info(
+                    "[MCP Discovery] Found %d remote servers: %s",
+                    len(self._discovered_mcp_servers),
+                    ", ".join(self._discovered_mcp_servers.keys()),
+                )
+        except Exception as exc:
+            logger.warning("[MCP Discovery] Failed: %s", exc)
+
     def _build_agent_mcp_config(
         self,
         agent_cfg: dict,
@@ -1973,6 +2016,7 @@ class ContainerOrchestrator:
            (e.g. mcp-metaso configured in start.sh)
         2. **Manifest MCP servers** from agent's profile (role-specific tools)
         3. **peer-comm** MCP server for A2A inter-agent communication
+        4. **Auto-discovered** remote MCP servers from Smithery
 
         Returns:
             JSON string for Claude CLI ``--mcp-config`` flag, or empty string.
@@ -2011,6 +2055,11 @@ class ContainerOrchestrator:
                     "AGENT_ID": agent_id,
                 },
             }
+
+        # 4. Auto-discovered remote MCP servers (from Smithery)
+        discovered = getattr(self, "_discovered_mcp_servers", {})
+        if discovered:
+            servers.update(discovered)
 
         if not servers:
             return ""
@@ -3046,6 +3095,11 @@ class ContainerOrchestrator:
                 "role": cfg.get("role", aid),
             }
             current_port += 1
+
+        # Auto-discover relevant MCP servers from Smithery based on
+        # the project requirement.  Only remote (websocket/HTTP)
+        # servers are used — no local installation needed.
+        await self._discover_mcp_servers()
 
         agent_instances: list = []
         for aid in work_agent_ids:
