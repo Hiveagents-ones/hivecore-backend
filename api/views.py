@@ -1814,7 +1814,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         """Search files by name."""
         query = request.query_params.get("q", "")
         project_id = request.query_params.get("project")
-        files = self.queryset.filter(name__icontains=query)
+        files = self.get_queryset().filter(name__icontains=query)
         if project_id:
             files = files.filter(project_id=project_id)
         serializer = self.get_serializer(files, many=True)
@@ -1848,7 +1848,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             extension_filter |= Q(name__iendswith=ext)
 
         # 组合条件：类型匹配 OR 扩展名匹配
-        files = self.queryset.filter(type_filter | extension_filter)
+        files = self.get_queryset().filter(type_filter | extension_filter)
 
         # 按项目筛选
         if project_id:
@@ -1883,7 +1883,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         for ext in self.PREVIEWABLE_EXTENSIONS:
             extension_filter |= Q(name__iendswith=ext)
 
-        files = self.queryset.filter(type_filter | extension_filter)
+        files = self.get_queryset().filter(type_filter | extension_filter)
 
         if project_id:
             files = files.filter(project_id=project_id)
