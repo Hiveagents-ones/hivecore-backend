@@ -3456,9 +3456,24 @@ class ContainerOrchestrator:
             else:
                 self._watcher_ctx = None
 
+            # Start AA chat loop (PokeBall) concurrently
+            aa_chat_task: asyncio.Task | None = None
+            if self.config.get("conversation_id"):
+                aa_chat_task = asyncio.create_task(
+                    self._aa_chat_loop(llm_config)
+                )
+
             board_results = await asyncio.gather(
                 *board_coros, return_exceptions=True
             )
+
+            # --- Cancel AA chat loop ---
+            if aa_chat_task is not None:
+                aa_chat_task.cancel()
+                try:
+                    await aa_chat_task
+                except asyncio.CancelledError:
+                    pass
 
             # --- Graceful watcher shutdown + post-execution rollback ---
             if watcher_task is not None:
@@ -3574,6 +3589,208 @@ class ContainerOrchestrator:
                     )
 
         return all_outputs
+
+    # ------------------------------------------------------------------
+    # AA Chat Loop (PokeBall execution-time chat)
+    # ------------------------------------------------------------------
+
+    async def _aa_chat_loop(self, llm_config: dict) -> None:
+        """Listen for user messages via Redis, query taskboard, call LLM, output proposal."""
+        redis_url = os.environ.get("REDIS_URL", "")
+        if not redis_url:
+            logger.info("No REDIS_URL — AA chat loop disabled")
+            return
+
+        queue_key = f"aa_chat:{self.execution_round_id}"
+        logger.info("AA chat loop listening on %s", queue_key)
+
+        try:
+            import redis as _redis
+
+            client = _redis.from_url(redis_url)
+            while True:
+                # BRPOP with 2s timeout to allow cooperative cancellation
+                result = await asyncio.to_thread(client.brpop, queue_key, timeout=2)
+                if not result:
+                    continue
+                try:
+                    msg = json.loads(result[1])
+                    await self._process_aa_chat(msg, llm_config)
+                except Exception:
+                    logger.exception("Error processing AA chat message")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("AA chat loop fatal error")
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    async def _process_aa_chat(self, msg: dict, llm_config: dict) -> None:
+        """Process a single user chat message: gather context, call LLM, cache proposal."""
+        user_content = msg["content"]
+        conversation_id = msg.get("conversation_id", "")
+
+        # 1. Gather execution context from agent taskboards
+        context = await self._gather_execution_context()
+
+        # 2. Fetch current requirements via API client
+        requirements: list[dict] = []
+        if self.api_client and conversation_id:
+            try:
+                requirements = await self.api_client.get_requirements(
+                    conversation_id,
+                )
+            except Exception:
+                logger.warning("Failed to fetch requirements for AA chat")
+
+        # 3. Call LLM to produce structured proposal
+        proposal = await asyncio.to_thread(
+            self._call_aa_llm, user_content, requirements, context, llm_config,
+        )
+
+        # 4. Cache proposal in Redis (TTL 30 minutes)
+        import uuid
+
+        proposal_id = str(uuid.uuid4())
+        proposal["proposal_id"] = proposal_id
+
+        redis_url = os.environ.get("REDIS_URL", "")
+        if redis_url:
+            import redis as _redis
+
+            client = _redis.from_url(redis_url)
+            client.setex(
+                f"aa_proposal:{proposal_id}", 1800, json.dumps(proposal),
+            )
+            client.close()
+
+        # 5. Publish proposal via SSE
+        self.sse._publish("aa_proposal", proposal)
+
+    async def _gather_execution_context(self) -> dict:
+        """Query agent taskboards for current execution state."""
+        context: dict[str, Any] = {"agents": {}}
+        for agent_id, inst in self._agent_instances.items():
+            try:
+                url = getattr(inst, "url", None) or getattr(inst, "base_url", "")
+                if url:
+                    board = await self.executor.get_agent_taskboard(url)
+                    context["agents"][agent_id] = {
+                        "role": getattr(inst, "role", ""),
+                        "tasks": board.get("tasks", []),
+                    }
+            except Exception:
+                pass
+        return context
+
+    def _call_aa_llm(
+        self,
+        user_content: str,
+        requirements: list[dict],
+        context: dict,
+        llm_config: dict,
+    ) -> dict:
+        """Call LLM with tool_use to generate a structured requirement change proposal."""
+        import anthropic
+
+        # Build requirement list for context
+        req_lines = []
+        for r in requirements:
+            rid = r.get("id", "?")
+            content = r.get("content", "")
+            ds = r.get("delivery_standards", [])
+            ds_str = "; ".join(
+                d.get("content", d) if isinstance(d, dict) else str(d)
+                for d in ds
+            )
+            req_lines.append(f"[REQ-{rid}] {content} (验收标准: {ds_str})")
+
+        # Build agent status for context
+        agent_lines = []
+        for aid, info in context.get("agents", {}).items():
+            role = info.get("role", aid)
+            tasks = info.get("tasks", [])
+            summary = f"{role}: {len(tasks)} tasks"
+            agent_lines.append(summary)
+
+        system_prompt = (
+            "你是执行中的 AA（Assistant Agent），负责分析用户的需求变更请求。\n"
+            "当前需求列表：\n" + "\n".join(req_lines) + "\n\n"
+            "当前 Agent 状态：\n" + "\n".join(agent_lines) + "\n\n"
+            "规则：\n"
+            "- action 只能是 create/update/cancel/keep\n"
+            "- cancel 必须提供 reason\n"
+            "- update 和 create 必须提供 new_content\n"
+            "- 每条变更可填写 impact 字段描述预估影响\n"
+            "- 你必须调用 requirement_changes 工具返回结构化方案\n"
+        )
+
+        tool_def = {
+            "name": "requirement_changes",
+            "description": "Output the structured requirement change proposal",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "explanation": {
+                        "type": "string",
+                        "description": "Brief explanation of the proposed changes",
+                    },
+                    "changes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "requirement_id": {"type": ["integer", "null"]},
+                                "action": {
+                                    "type": "string",
+                                    "enum": ["create", "update", "cancel", "keep"],
+                                },
+                                "current_content": {"type": "string"},
+                                "new_content": {"type": "string"},
+                                "new_delivery_standards": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "reason": {"type": "string"},
+                                "impact": {"type": "string"},
+                            },
+                            "required": ["action"],
+                        },
+                    },
+                },
+                "required": ["explanation", "changes"],
+            },
+        }
+
+        # Use model from llm config or default
+        model = llm_config.get("model", "claude-sonnet-4-20250514")
+        api_key = llm_config.get("api_key", os.environ.get("ANTHROPIC_API_KEY", ""))
+        base_url = llm_config.get("base_url")
+
+        client_kwargs: dict[str, Any] = {"api_key": api_key}
+        if base_url:
+            client_kwargs["base_url"] = base_url
+
+        client = anthropic.Anthropic(**client_kwargs)
+        response = client.messages.create(
+            model=model,
+            max_tokens=2048,
+            system=system_prompt,
+            messages=[{"role": "user", "content": user_content}],
+            tools=[tool_def],
+            tool_choice={"type": "tool", "name": "requirement_changes"},
+        )
+
+        # Extract tool_use result
+        for block in response.content:
+            if getattr(block, "type", "") == "tool_use":
+                return block.input  # type: ignore[return-value]
+
+        # Fallback: return empty proposal
+        return {"explanation": "无法生成变更方案", "changes": [], "version": 1}
 
     # ------------------------------------------------------------------
     # Requirement change watcher (Redis Pub/Sub)

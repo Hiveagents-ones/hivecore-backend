@@ -1398,6 +1398,201 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
         return Response(RequirementSerializer(requirements, many=True).data)
 
+    # ------------------------------------------------------------------
+    # Execution-time AA chat endpoints (PokeBall)
+    # ------------------------------------------------------------------
+
+    @extend_schema(
+        summary="Send message to AA during execution",
+        tags=["Conversations"],
+    )
+    @action(detail=True, methods=["post"], url_path="chat-exec")
+    def chat_exec(self, request, pk=None):
+        """Push user message to Redis queue for AA processing in ECS."""
+        import json
+
+        conversation = self.get_object()
+        content = request.data.get("content", "").strip()
+        if not content:
+            return Response(
+                {"error": "content is required"}, status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        project = Project.objects.filter(main_conversation=conversation).first()
+        if not project:
+            return Response(
+                {"error": "No project linked"}, status=status.HTTP_404_NOT_FOUND,
+            )
+
+        from execution.models import ExecutionRound
+
+        active_round = (
+            ExecutionRound.objects
+            .filter(project=project, status="running")
+            .order_by("-started_at")
+            .first()
+        )
+        if not active_round:
+            return Response(
+                {"error": "No active execution"}, status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Save user message to DB
+        Message.objects.create(
+            conversation=conversation, type="user", content=content,
+        )
+
+        # Push to Redis queue for AA chat loop in ECS
+        from observability.pubsub import _get_redis_client
+
+        redis_client = _get_redis_client()
+        if redis_client:
+            tenant = getattr(request, "tenant", None)
+            redis_client.lpush(
+                f"aa_chat:{active_round.id}",
+                json.dumps({
+                    "content": content,
+                    "conversation_id": str(conversation.id),
+                    "project_id": str(project.id),
+                    "tenant_id": str(tenant.id) if tenant else "",
+                }),
+            )
+
+        return Response({"status": "sent"}, status=status.HTTP_202_ACCEPTED)
+
+    @extend_schema(
+        summary="Confirm an AA proposal for requirement changes",
+        tags=["Conversations"],
+    )
+    @action(detail=True, methods=["post"], url_path="confirm-proposal")
+    def confirm_proposal(self, request, pk=None):
+        """Apply a cached AA proposal: create/update/cancel requirements."""
+        import json
+
+        from django.db import transaction
+        from django.utils import timezone
+        from observability.pubsub import _get_redis_client, publish_event
+
+        conversation = self.get_object()
+        proposal_id = request.data.get("proposal_id", "")
+        if not proposal_id:
+            return Response(
+                {"error": "proposal_id is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        redis_client = _get_redis_client()
+        if not redis_client:
+            return Response(
+                {"error": "Redis unavailable"},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        proposal_json = redis_client.get(f"aa_proposal:{proposal_id}")
+        if not proposal_json:
+            return Response(
+                {"error": "Proposal expired or not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        proposal = json.loads(proposal_json)
+
+        # Resolve project + active round for event publishing
+        project = Project.objects.filter(main_conversation=conversation).first()
+        active_round = None
+        tenant = getattr(request, "tenant", None)
+        if project:
+            from execution.models import ExecutionRound
+
+            active_round = (
+                ExecutionRound.objects
+                .filter(project=project, status="running")
+                .order_by("-started_at")
+                .first()
+            )
+
+        def _publish_req_event(req, change_type):
+            if not project or not active_round or not tenant:
+                return
+            data = {
+                "change_type": change_type,
+                "requirement_id": req.id,
+                "content": req.content if change_type != "deleted" else None,
+                "type": req.type,
+                "delivery_standards": list(
+                    req.delivery_standards.values_list("content", flat=True)
+                ) if change_type != "deleted" else None,
+                "project_id": str(project.id),
+                "conversation_id": str(conversation.id),
+            }
+            publish_event(
+                tenant_id=str(tenant.id),
+                event_type="requirement_changed",
+                data=data,
+                project_id=str(project.id),
+                execution_round_id=str(active_round.id),
+            )
+
+        with transaction.atomic():
+            for change in proposal.get("changes", []):
+                act = change.get("action")
+                req_id = change.get("requirement_id")
+
+                if act == "keep":
+                    continue
+
+                elif act == "cancel":
+                    req = Requirement.objects.get(
+                        id=req_id, conversation=conversation,
+                    )
+                    req.status = "cancelled"
+                    req.cancelled_at = timezone.now()
+                    req.cancelled_reason = change.get("reason", "")
+                    req.save(update_fields=[
+                        "status", "cancelled_at", "cancelled_reason",
+                    ])
+                    _publish_req_event(req, "deleted")
+
+                elif act == "update":
+                    req = Requirement.objects.get(
+                        id=req_id, conversation=conversation,
+                    )
+                    req.content = change.get("new_content", req.content)
+                    req.save(update_fields=["content"])
+                    req.delivery_standards.all().delete()
+                    for idx, ds in enumerate(
+                        change.get("new_delivery_standards", [])
+                    ):
+                        DeliveryStandard.objects.create(
+                            requirement=req, content=ds, order=idx,
+                        )
+                    _publish_req_event(req, "updated")
+
+                elif act == "create":
+                    req = Requirement.objects.create(
+                        conversation=conversation,
+                        content=change.get("new_content", ""),
+                        type=change.get("type", "requirement"),
+                    )
+                    for idx, ds in enumerate(
+                        change.get("new_delivery_standards", [])
+                    ):
+                        DeliveryStandard.objects.create(
+                            requirement=req, content=ds, order=idx,
+                        )
+                    _publish_req_event(req, "created")
+
+        # Save AA explanation as assistant message
+        explanation = proposal.get("explanation", "")
+        if explanation:
+            Message.objects.create(
+                conversation=conversation,
+                type="assistant",
+                content=explanation,
+            )
+
+        redis_client.delete(f"aa_proposal:{proposal_id}")
+        return Response({"status": "confirmed"})
+
 
 @extend_schema_view(
     list=extend_schema(summary="List all messages", tags=["Messages"]),
@@ -1437,6 +1632,14 @@ class RequirementViewSet(viewsets.ModelViewSet):
         if self.action in ["create", "update", "partial_update"]:
             return RequirementCreateSerializer
         return RequirementSerializer
+
+    def get_queryset(self):
+        """Default to active requirements; pass ?include_cancelled=true for all."""
+        qs = super().get_queryset()
+        include_cancelled = self.request.query_params.get("include_cancelled", "").lower()
+        if include_cancelled not in ("true", "1", "yes"):
+            qs = qs.filter(status="active")
+        return qs
 
     # ------------------------------------------------------------------
     # Publish requirement_changed events during active execution
@@ -1505,9 +1708,13 @@ class RequirementViewSet(viewsets.ModelViewSet):
         self._publish_requirement_event(instance, "updated")
 
     def perform_destroy(self, instance):
-        """Publish requirement_changed on delete."""
+        """Soft-delete: set status='cancelled' instead of physical delete."""
+        from django.utils import timezone
+
+        instance.status = "cancelled"
+        instance.cancelled_at = timezone.now()
+        instance.save(update_fields=["status", "cancelled_at"])
         self._publish_requirement_event(instance, "deleted")
-        instance.delete()
 
 
 @extend_schema_view(

@@ -402,6 +402,10 @@ class Requirement(models.Model):
         CONSTRAINT = "constraint", "Constraint"
         PREFERENCE = "preference", "Preference"
 
+    class RequirementStatus(models.TextChoices):
+        ACTIVE = "active", "Active"
+        CANCELLED = "cancelled", "Cancelled"
+
     conversation = models.ForeignKey(
         Conversation,
         on_delete=models.CASCADE,
@@ -415,6 +419,14 @@ class Requirement(models.Model):
         choices=RequirementType.choices,
         default=RequirementType.REQUIREMENT,
     )
+    status = models.CharField(
+        max_length=20,
+        choices=RequirementStatus.choices,
+        default=RequirementStatus.ACTIVE,
+        verbose_name="Requirement status",
+    )
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancelled_reason = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

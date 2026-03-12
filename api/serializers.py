@@ -83,7 +83,11 @@ class RequirementSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Requirement
-        fields = ["id", "content", "type", "delivery_standards", "created_at"]
+        fields = [
+            "id", "content", "type", "status",
+            "cancelled_at", "cancelled_reason",
+            "delivery_standards", "created_at",
+        ]
         read_only_fields = ["id", "created_at"]
 
 

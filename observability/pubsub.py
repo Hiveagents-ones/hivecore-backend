@@ -49,6 +49,8 @@ ExecutionEventType = Literal[
     'topology_init',     # Full topology snapshot on SSE connect
     'topology_update',   # Incremental topology node status change
     'requirement_changed',  # Requirement CRUD during execution
+    'aa_proposal',          # AA proposal for requirement changes
+    'aa_chat_token',        # AA streaming chat token
 ]
 
 
