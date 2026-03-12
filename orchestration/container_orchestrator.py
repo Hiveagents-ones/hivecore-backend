@@ -1961,48 +1961,116 @@ class ContainerOrchestrator:
     # Per-agent MCP configuration
     # ------------------------------------------------------------------
 
-    async def _discover_mcp_servers(self) -> None:
-        """Discover relevant MCP servers from Smithery based on requirement.
+    async def _start_mcp_agent(
+        self,
+        agent_port_map: dict[str, dict],
+        llm_config: dict,
+    ) -> str | None:
+        """Start the dedicated MCP Agent as a service agent.
 
-        Results are cached in ``self._discovered_mcp_servers`` for injection
-        into each agent's MCP config via ``_build_agent_mcp_config``.
-        Only remote (websocket) servers are kept — no local install needed.
+        The MCP Agent runs alongside work agents and provides dynamic MCP
+        server discovery, installation, and hot-reload for the team.  Other
+        agents communicate with it via ``ask_peer("mcp-agent", ...)``.
+
+        Args:
+            agent_port_map: Pre-computed port map (will be mutated to
+                include the MCP Agent entry).
+            llm_config: LLM config dict (api key, model, etc.).
+
+        Returns:
+            The MCP Agent's agent_id, or ``None`` if startup failed.
         """
-        self._discovered_mcp_servers: dict[str, dict] = {}
+        mcp_agent_id = "mcp-agent"
+        mcp_agent_role = "mcp-manager"
 
-        if not self.requirement:
-            return
+        # Build peers: MCP Agent can see all work agents
+        peers = {
+            k: v for k, v in agent_port_map.items() if k != mcp_agent_id
+        }
+        peers_json = json.dumps(peers, ensure_ascii=False)
+
+        # MCP Agent's own MCP config: mcp_manager tools + peer-comm
+        mcp_servers: dict = {}
+
+        # mcp-manager: provides search/install/push tools
+        mcp_servers["mcp-manager"] = {
+            "command": "python3",
+            "args": ["-m", "mcp_manager.server"],
+            "env": {
+                "TEAM_PEERS": peers_json,
+                "AGENT_ID": mcp_agent_id,
+                "SMITHERY_API_KEY": os.environ.get("SMITHERY_API_KEY", ""),
+                "GITHUB_TOKEN": os.environ.get("GITHUB_TOKEN", ""),
+            },
+        }
+
+        # peer-comm: so MCP Agent can also query work agents
+        mcp_servers["peer-comm"] = {
+            "command": "python3",
+            "args": ["-m", "peer_comm.server"],
+            "env": {
+                "TEAM_PEERS": peers_json,
+                "AGENT_ID": mcp_agent_id,
+            },
+        }
+
+        mcp_config_json = json.dumps(
+            {"mcpServers": mcp_servers}, ensure_ascii=False,
+        )
+
+        system_prompt = (
+            "You are the **MCP Manager Agent** for this team. "
+            "Your sole responsibility is to help team members get the "
+            "MCP (Model Context Protocol) tool servers they need.\n\n"
+            "When a team member asks for a new capability:\n"
+            "1. Use `search_mcp_servers` to find relevant MCP servers.\n"
+            "2. Evaluate the options (prefer Smithery websocket servers "
+            "   — they need no local installation).\n"
+            "3. Use `install_mcp_for_agent` to push the config to the "
+            "   requesting agent.\n"
+            "4. Confirm what was installed and that it will be available "
+            "   for their next task.\n\n"
+            "You can also proactively check what MCPs agents have via "
+            "`list_agent_mcps` and suggest additions if you see gaps.\n\n"
+            "IMPORTANT: You do NOT write code or modify files. "
+            "You only manage MCP server configurations."
+        )
+
+        # MCP Agent uses a temp workspace (it doesn't produce code)
+        mcp_work_dir = os.path.join(
+            os.environ.get("WORKSPACE_DIR", "/workspace"),
+            "mcp-agent",
+        )
+        os.makedirs(mcp_work_dir, exist_ok=True)
 
         try:
-            from agentscope.scripts._mcp import discover_mcp_candidates
-
-            candidates = await discover_mcp_candidates(
-                self.requirement,
-                topk=3,
-                only_deployed=True,
+            inst = await self.launcher.start_agent(
+                agent_id=mcp_agent_id,
+                role=mcp_agent_role,
+                system_prompt=system_prompt,
+                workspace_dir=mcp_work_dir,
+                team_peers=peers_json,
+                mcp_config=mcp_config_json,
+                **{k: v for k, v in llm_config.items()
+                   if k not in ("agent_id", "role", "system_prompt",
+                                "workspace_dir", "team_peers",
+                                "mcp_config")},
             )
-            for c in candidates:
-                # Only use remote servers (Smithery websocket → HTTP type)
-                if c.get("transport") != "websocket":
-                    continue
-                name = c.get("qualifiedName", "") or c.get("name", "")
-                url = c.get("url", "")
-                if not name or not url:
-                    continue
-                # Sanitize name for JSON key
-                safe_name = name.replace("/", "-")
-                self._discovered_mcp_servers[safe_name] = {
-                    "type": "http",
-                    "url": url,
-                }
-            if self._discovered_mcp_servers:
+            ready = await self.launcher.wait_for_agents([inst])
+            if ready:
+                self._agent_instances[mcp_agent_id] = ready[0]
                 logger.info(
-                    "[MCP Discovery] Found %d remote servers: %s",
-                    len(self._discovered_mcp_servers),
-                    ", ".join(self._discovered_mcp_servers.keys()),
+                    "[MCP Agent] Started with %d peers: %s",
+                    len(peers), list(peers.keys()),
                 )
+                return mcp_agent_id
+            else:
+                logger.warning("[MCP Agent] Failed to become ready")
+                return None
+
         except Exception as exc:
-            logger.warning("[MCP Discovery] Failed: %s", exc)
+            logger.warning("[MCP Agent] Failed to start: %s", exc)
+            return None
 
     def _build_agent_mcp_config(
         self,
@@ -2016,7 +2084,9 @@ class ContainerOrchestrator:
            (e.g. mcp-metaso configured in start.sh)
         2. **Manifest MCP servers** from agent's profile (role-specific tools)
         3. **peer-comm** MCP server for A2A inter-agent communication
-        4. **Auto-discovered** remote MCP servers from Smithery
+
+        Additional MCP servers can be pushed dynamically by the MCP Agent
+        via the ``PATCH /agent/mcp-config`` hot-reload endpoint.
 
         Returns:
             JSON string for Claude CLI ``--mcp-config`` flag, or empty string.
@@ -2055,11 +2125,6 @@ class ContainerOrchestrator:
                     "AGENT_ID": agent_id,
                 },
             }
-
-        # 4. Auto-discovered remote MCP servers (from Smithery)
-        discovered = getattr(self, "_discovered_mcp_servers", {})
-        if discovered:
-            servers.update(discovered)
 
         if not servers:
             return ""
@@ -2120,6 +2185,19 @@ class ContainerOrchestrator:
             "遇到不确定的跨领域决策时，通过 `ask_peer` 确认或"
             "在 `/workspace/shared/messages/` 中留言。"
         )
+
+        # MCP dynamic install protocol
+        if any(
+            p.get("role") == "mcp-manager" for p in peers.values()
+        ):
+            lines.append(
+                "\n**MCP 动态安装**: 如果你的任务需要某种外部工具"
+                "（如图片生成、数据库访问、PDF 解析等）但当前没有对应"
+                "的 MCP 服务器，请通过 `ask_peer` 联系 `mcp-agent`，"
+                "描述你需要的能力。MCP Agent 会搜索并安装到你的环境。"
+                "安装完成后，在你的输出中包含标记 `[MCP_RELOAD]`，"
+                "系统会自动用新的 MCP 重新执行当前任务。"
+            )
 
         return "\n".join(lines)
 
@@ -3085,7 +3163,9 @@ class ContainerOrchestrator:
             )
             work_agent_ids.update(aids)
 
-        # Pre-compute agent roles and ports for team_peers injection
+        # Pre-compute agent roles and ports for team_peers injection.
+        # Port order must match the start order: work agents first,
+        # then MCP Agent.
         agent_port_map: dict[str, dict] = {}
         current_port = self.launcher._next_port
         for aid in sorted(work_agent_ids):
@@ -3096,10 +3176,12 @@ class ContainerOrchestrator:
             }
             current_port += 1
 
-        # Auto-discover relevant MCP servers from Smithery based on
-        # the project requirement.  Only remote (websocket/HTTP)
-        # servers are used — no local installation needed.
-        await self._discover_mcp_servers()
+        # Pre-compute MCP Agent port (comes after all work agents).
+        # Added to agent_port_map so work agents see it in TEAM_PEERS.
+        agent_port_map["mcp-agent"] = {
+            "url": f"http://127.0.0.1:{current_port}",
+            "role": "mcp-manager",
+        }
 
         agent_instances: list = []
         for aid in work_agent_ids:
@@ -3164,6 +3246,11 @@ class ContainerOrchestrator:
 
         if not ready_agents and work_nodes:
             logger.error("No work agents became ready")
+
+        # Start the dedicated MCP Agent AFTER work agents so that the
+        # port allocation order matches the pre-computation above.
+        # Work agents can reach it via ask_peer("mcp-agent", ...).
+        await self._start_mcp_agent(agent_port_map, llm_config)
 
         # --- Phase B.5: Planning Phase (agents propose plans, AA reviews) ---
         enable_planning = self.config.get("enable_planning", True)
