@@ -5937,10 +5937,18 @@ class ContainerOrchestrator:
         Both phases share the same working directory so the environment
         persists across invocations.
 
+        Uses acceptance-specific LLM config (e.g. SiliconFlow Kimi) if
+        available, falling back to the standard llm_config.
+
         Returns:
             Dict with keys: status, score, checks, recommendations,
             per_requirement.
         """
+        # Prefer acceptance-specific model (vision-capable, better at
+        # structured output) over the default coding model.
+        accept_cfg = self.config.get("acceptance_llm_config")
+        if accept_cfg:
+            llm_config = accept_cfg
         skip = self.config.get("skip_acceptance", False)
         if skip:
             return {"status": "skipped", "score": 1.0, "recommendations": []}

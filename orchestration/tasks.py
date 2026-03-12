@@ -125,6 +125,7 @@ async def _execute_a2a_async(
                 "backend_api_url": backend_api_url,
                 "backend_auth_token": backend_auth_token,
                 "llm_config": _get_llm_config(project),
+                "acceptance_llm_config": _get_acceptance_llm_config(),
             }
         else:
             # Legacy mode: Celery builds the graph
@@ -157,6 +158,7 @@ async def _execute_a2a_async(
                 "graph_data": graph_data,
                 "agent_configs": agent_configs,
                 "llm_config": llm_config,
+                "acceptance_llm_config": _get_acceptance_llm_config(),
                 "execution_round_id": execution_round_id,
                 "tenant_id": tenant_id,
                 "project_id": project_id,
@@ -1296,6 +1298,30 @@ def _generate_internal_token(
     }
     # Token valid for 2 hours (containers shouldn't run longer)
     return signing.dumps(payload, salt="hivecore-internal-api")
+
+
+def _get_acceptance_llm_config() -> dict:
+    """Get LLM config for acceptance validation (e.g. SiliconFlow Kimi).
+
+    Falls back to sandbox config if acceptance-specific secret is not set.
+    """
+    try:
+        from agentscope.scripts._llm_config import get_acceptance_llm_config
+        raw = get_acceptance_llm_config()
+    except Exception:
+        logger.warning("Failed to load acceptance LLM config")
+        return {}
+
+    config = {}
+    if raw.get("ANTHROPIC_API_KEY"):
+        config["anthropic_api_key"] = raw["ANTHROPIC_API_KEY"]
+    if raw.get("ANTHROPIC_BASE_URL"):
+        config["anthropic_base_url"] = raw["ANTHROPIC_BASE_URL"]
+    if raw.get("ANTHROPIC_AUTH_TOKEN"):
+        config["anthropic_auth_token"] = raw["ANTHROPIC_AUTH_TOKEN"]
+    if raw.get("CLAUDE_CODE_MODEL"):
+        config["model"] = raw["CLAUDE_CODE_MODEL"]
+    return config
 
 
 def _get_llm_config(project) -> dict:
