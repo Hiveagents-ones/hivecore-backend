@@ -5937,18 +5937,13 @@ class ContainerOrchestrator:
         Both phases share the same working directory so the environment
         persists across invocations.
 
-        Uses acceptance-specific LLM config (e.g. SiliconFlow Kimi) if
-        available, falling back to the standard llm_config.
+        Uses acceptance-specific LLM config for the scoring step only
+        (via function calling), while CLI phases use the standard llm_config.
 
         Returns:
             Dict with keys: status, score, checks, recommendations,
             per_requirement.
         """
-        # Prefer acceptance-specific model (vision-capable, better at
-        # structured output) over the default coding model.
-        accept_cfg = self.config.get("acceptance_llm_config")
-        if accept_cfg:
-            llm_config = accept_cfg
         skip = self.config.get("skip_acceptance", False)
         if skip:
             return {"status": "skipped", "score": 1.0, "recommendations": []}
@@ -6534,9 +6529,12 @@ class ContainerOrchestrator:
         try:
             from openai import AsyncOpenAI
 
-            base_url = llm_config.get("anthropic_base_url", "")
-            api_key = llm_config.get("anthropic_api_key", "")
-            model = llm_config.get("model", "")
+            # Use acceptance-specific LLM (e.g. SiliconFlow Kimi) for
+            # scoring, falling back to the standard llm_config.
+            accept_cfg = self.config.get("acceptance_llm_config") or llm_config
+            base_url = accept_cfg.get("anthropic_base_url", "")
+            api_key = accept_cfg.get("anthropic_api_key", "")
+            model = accept_cfg.get("model", "")
 
             if not base_url or not api_key or not model:
                 logger.warning(
@@ -6550,6 +6548,10 @@ class ContainerOrchestrator:
 
             client = AsyncOpenAI(base_url=base_url, api_key=api_key)
 
+            # Use tool_choice="auto" because some providers
+            # (e.g. SiliconFlow) don't support "required" or
+            # specific function names.  The prompt strongly
+            # instructs the model to call the tool.
             response = await asyncio.wait_for(
                 client.chat.completions.create(
                     model=model,
@@ -6557,10 +6559,7 @@ class ContainerOrchestrator:
                         {"role": "user", "content": scoring_prompt},
                     ],
                     tools=[tool_def],
-                    tool_choice={
-                        "type": "function",
-                        "function": {"name": "submit_acceptance_result"},
-                    },
+                    tool_choice="auto",
                     temperature=0,
                 ),
                 timeout=60,
