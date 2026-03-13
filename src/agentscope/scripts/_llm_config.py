@@ -205,6 +205,10 @@ def get_acceptance_llm_config() -> dict[str, str]:
             secret.get("CLAUDE_CODE_MODEL")
             or os.getenv("ACCEPTANCE_LLM_MODEL", "")
         ),
+        "SCORING_MODEL": (
+            secret.get("SCORING_MODEL")
+            or os.getenv("ACCEPTANCE_SCORING_MODEL", "")
+        ),
     }
 
 

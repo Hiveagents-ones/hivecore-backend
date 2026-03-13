@@ -1365,6 +1365,8 @@ def _get_acceptance_llm_config() -> dict:
         config["anthropic_auth_token"] = raw["ANTHROPIC_AUTH_TOKEN"]
     if raw.get("CLAUDE_CODE_MODEL"):
         config["model"] = raw["CLAUDE_CODE_MODEL"]
+    if raw.get("SCORING_MODEL"):
+        config["scoring_model"] = raw["SCORING_MODEL"]
     return config
 
 

@@ -5937,8 +5937,9 @@ class ContainerOrchestrator:
         Both phases share the same working directory so the environment
         persists across invocations.
 
-        Uses acceptance-specific LLM config for the scoring step only
-        (via function calling), while CLI phases use the standard llm_config.
+        Uses acceptance-specific LLM (e.g. Qwen3-VL multimodal) for
+        CLI phases so the model can install tools and visually verify
+        deliverables.  Scoring uses a separate model via function calling.
 
         Returns:
             Dict with keys: status, score, checks, recommendations,
@@ -6063,9 +6064,18 @@ class ContainerOrchestrator:
             "```\n"
         )
 
+        # Use acceptance LLM (multimodal, e.g. Qwen3-VL) for CLI phases
+        # so the model can install tools and visually validate.
+        accept_cfg = self.config.get("acceptance_llm_config") or {}
+        cli_config = {
+            "anthropic_api_key": accept_cfg.get("anthropic_api_key", ""),
+            "anthropic_base_url": accept_cfg.get("anthropic_base_url", ""),
+            "model": accept_cfg.get("model", ""),
+        } if accept_cfg.get("model") else llm_config
+
         try:
             prep_text, prep_rc = await self._run_claude_cli(
-                prep_prompt, llm_config,
+                prep_prompt, cli_config,
                 max_turns=10, timeout=300,
             )
         except Exception as exc:
@@ -6160,7 +6170,7 @@ class ContainerOrchestrator:
 
         try:
             full_text, val_rc = await self._run_claude_cli(
-                val_prompt, llm_config,
+                val_prompt, cli_config,
                 max_turns=20, timeout=600,
                 sse_node=_ACCEPT_NODE, sse_agent=_ACCEPT_AGENT,
             )
@@ -6529,12 +6539,16 @@ class ContainerOrchestrator:
         try:
             from openai import AsyncOpenAI
 
-            # Use acceptance-specific LLM (e.g. SiliconFlow Kimi) for
-            # scoring, falling back to the standard llm_config.
+            # Use acceptance-specific LLM for scoring.  The scoring
+            # model (e.g. Kimi-K2.5) may differ from the CLI model
+            # (e.g. Qwen3-VL) since scoring needs reliable tool calling.
             accept_cfg = self.config.get("acceptance_llm_config") or llm_config
             base_url = accept_cfg.get("anthropic_base_url", "")
             api_key = accept_cfg.get("anthropic_api_key", "")
-            model = accept_cfg.get("model", "")
+            model = (
+                accept_cfg.get("scoring_model")
+                or accept_cfg.get("model", "")
+            )
 
             if not base_url or not api_key or not model:
                 logger.warning(
