@@ -1,7 +1,7 @@
 """
 Payment service integrations for Alipay and WeChat Pay.
 
-AlipayService wraps the alipay-sdk-python v3 for face-to-face (precreate) flow.
+AlipayService wraps the alipay-sdk-python v3 for desktop website payment flow.
 WechatPayService is a placeholder until merchant registration is complete.
 """
 
@@ -16,9 +16,9 @@ logger = logging.getLogger(__name__)
 
 
 class AlipayService:
-    """Alipay face-to-face payment (当面付) service.
+    """Alipay desktop website payment (电脑网站支付) service.
 
-    Uses alipay.trade.precreate to generate a QR code URL,
+    Uses alipay.trade.page.pay to generate a payment URL (rendered as QR code),
     and alipay.trade.query to check payment status.
     """
 
@@ -86,13 +86,17 @@ class AlipayService:
         )
         return self._client
 
-    def precreate(
+    def page_pay(
         self,
         order_no: str,
         amount_cny: Decimal,
         subject: str,
+        return_url: str = '',
     ) -> str:
-        """Create a precreate order and return the QR code URL.
+        """Create a desktop website payment and return the redirect URL.
+
+        Uses alipay.trade.page.pay to generate a full payment URL.
+        Frontend renders this URL as a QR code for users to scan.
 
         Args:
             order_no (`str`):
@@ -101,51 +105,47 @@ class AlipayService:
                 Payment amount in CNY.
             subject (`str`):
                 Order subject/description.
+            return_url (`str`, optional):
+                URL to redirect user to after payment.
 
         Returns:
             `str`:
-                The QR code URL for the payment.
+                The full payment URL.
 
         Raises:
-            RuntimeError: If the API call fails.
+            RuntimeError: If the URL generation fails.
         """
-        from alipay.aop.api.request.AlipayTradePrecreateRequest import (
-            AlipayTradePrecreateRequest,
+        from alipay.aop.api.request.AlipayTradePagePayRequest import (
+            AlipayTradePagePayRequest,
         )
-        from alipay.aop.api.domain.AlipayTradePrecreateModel import (
-            AlipayTradePrecreateModel,
+        from alipay.aop.api.domain.AlipayTradePagePayModel import (
+            AlipayTradePagePayModel,
         )
 
-        model = AlipayTradePrecreateModel()
+        model = AlipayTradePagePayModel()
         model.out_trade_no = order_no
         model.total_amount = str(amount_cny)
         model.subject = subject
+        model.product_code = 'FAST_INSTANT_TRADE_PAY'
 
-        request = AlipayTradePrecreateRequest(biz_model=model)
+        request = AlipayTradePagePayRequest(biz_model=model)
 
         notify_url = getattr(settings, 'ALIPAY_NOTIFY_URL', '')
         if notify_url:
             request.notify_url = notify_url
 
-        response = self._get_client().execute(request)
+        if return_url:
+            request.return_url = return_url
 
-        logger.info(
-            f"[Alipay] precreate response for {order_no}: "
-            f"code={getattr(response, 'code', 'N/A')}"
-        )
+        pay_url = self._get_client().page_execute(request, http_method='GET')
 
-        # The SDK returns an object; extract qr_code
-        if hasattr(response, 'qr_code') and response.qr_code:
-            return response.qr_code
+        logger.info(f"[Alipay] page_pay URL generated for {order_no}")
 
-        # Fallback: response might be a dict-like
-        if isinstance(response, dict):
-            qr_code = response.get('qr_code', '')
-            if qr_code:
-                return qr_code
+        if pay_url:
+            return pay_url
 
         raise RuntimeError(
-            f"Alipay precreate failed for order {order_no}: {response}"
+            f"Alipay page_pay failed for order {order_no}"
         )
 
     def verify_notify(self, params: dict) -> bool:
