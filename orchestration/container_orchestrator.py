@@ -5946,9 +5946,9 @@ class ContainerOrchestrator:
         Both phases share the same working directory so the environment
         persists across invocations.
 
-        Uses acceptance-specific LLM (e.g. Qwen3-VL multimodal) for
-        CLI phases so the model can install tools and visually verify
-        deliverables.  Scoring uses a separate model via function calling.
+        CLI phases use the sandbox model (proven to work with Claude
+        Code CLI's tool protocol).  Scoring uses the acceptance-specific
+        model via OpenAI-compatible function calling.
 
         Returns:
             Dict with keys: status, score, checks, recommendations,
@@ -6073,15 +6073,11 @@ class ContainerOrchestrator:
             "```\n"
         )
 
-        # Use acceptance LLM (multimodal, e.g. Qwen3-VL) for CLI phases
-        # so the model can install tools and visually validate.
-        accept_cfg = self.config.get("acceptance_llm_config") or {}
-        cli_config = {
-            "anthropic_api_key": accept_cfg.get("anthropic_api_key", ""),
-            "anthropic_base_url": accept_cfg.get("anthropic_base_url", ""),
-            "model": accept_cfg.get("model", ""),
-            "disable_thinking": True,
-        } if accept_cfg.get("model") else llm_config
+        # Use the sandbox model (proven to work with Claude Code CLI)
+        # for CLI phases.  Acceptance-specific model is used only for
+        # scoring via API.  Third-party providers need thinking disabled.
+        cli_config = dict(llm_config)
+        cli_config["disable_thinking"] = True
 
         try:
             prep_text, prep_rc = await self._run_claude_cli(
