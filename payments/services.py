@@ -1,0 +1,231 @@
+"""
+Payment service integrations for Alipay and WeChat Pay.
+
+AlipayService wraps the alipay-sdk-python v3 for face-to-face (precreate) flow.
+WechatPayService is a placeholder until merchant registration is complete.
+"""
+
+import logging
+import time
+import uuid
+from decimal import Decimal
+
+from django.conf import settings
+
+logger = logging.getLogger(__name__)
+
+
+class AlipayService:
+    """Alipay face-to-face payment (当面付) service.
+
+    Uses alipay.trade.precreate to generate a QR code URL,
+    and alipay.trade.query to check payment status.
+    """
+
+    def __init__(self):
+        self._client = None
+
+    def _get_client(self):
+        """Lazy-initialize the Alipay client.
+
+        Returns:
+            Alipay client instance.
+        """
+        if self._client is not None:
+            return self._client
+
+        from alipay.aop.api.AlipayClientConfig import AlipayClientConfig
+        from alipay.aop.api.DefaultAlipayClient import DefaultAlipayClient
+
+        config = AlipayClientConfig()
+        config.server_url = getattr(
+            settings,
+            'ALIPAY_SERVER_URL',
+            'https://openapi.alipay.com/gateway.do',
+        )
+        config.app_id = settings.ALIPAY_APP_ID
+        config.app_private_key = settings.ALIPAY_PRIVATE_KEY
+        config.alipay_public_key = settings.ALIPAY_PLATFORM_PUBLIC_KEY
+        config.sign_type = 'RSA2'
+
+        self._client = DefaultAlipayClient(
+            alipay_client_config=config,
+        )
+        return self._client
+
+    def precreate(
+        self,
+        order_no: str,
+        amount_cny: Decimal,
+        subject: str,
+    ) -> str:
+        """Create a precreate order and return the QR code URL.
+
+        Args:
+            order_no (`str`):
+                Business order number (out_trade_no).
+            amount_cny (`Decimal`):
+                Payment amount in CNY.
+            subject (`str`):
+                Order subject/description.
+
+        Returns:
+            `str`:
+                The QR code URL for the payment.
+
+        Raises:
+            RuntimeError: If the API call fails.
+        """
+        from alipay.aop.api.request.AlipayTradePrecreateRequest import (
+            AlipayTradePrecreateRequest,
+        )
+        from alipay.aop.api.domain.AlipayTradePrecreateModel import (
+            AlipayTradePrecreateModel,
+        )
+
+        model = AlipayTradePrecreateModel()
+        model.out_trade_no = order_no
+        model.total_amount = str(amount_cny)
+        model.subject = subject
+
+        request = AlipayTradePrecreateRequest(biz_model=model)
+
+        notify_url = getattr(settings, 'ALIPAY_NOTIFY_URL', '')
+        if notify_url:
+            request.notify_url = notify_url
+
+        response = self._get_client().execute(request)
+
+        logger.info(
+            f"[Alipay] precreate response for {order_no}: "
+            f"code={getattr(response, 'code', 'N/A')}"
+        )
+
+        # The SDK returns an object; extract qr_code
+        if hasattr(response, 'qr_code') and response.qr_code:
+            return response.qr_code
+
+        # Fallback: response might be a dict-like
+        if isinstance(response, dict):
+            qr_code = response.get('qr_code', '')
+            if qr_code:
+                return qr_code
+
+        raise RuntimeError(
+            f"Alipay precreate failed for order {order_no}: {response}"
+        )
+
+    def verify_notify(self, params: dict) -> bool:
+        """Verify the async notification signature from Alipay.
+
+        Args:
+            params (`dict`):
+                The POST parameters from Alipay callback.
+
+        Returns:
+            `bool`:
+                True if signature is valid.
+        """
+        from alipay.aop.api.util.SignatureUtils import verify_with_rsa
+
+        sign = params.pop('sign', '')
+        sign_type = params.pop('sign_type', 'RSA2')
+
+        # Build the string to verify
+        sorted_params = sorted(params.items())
+        unsigned_str = '&'.join(
+            f'{k}={v}' for k, v in sorted_params if v is not None and v != ''
+        )
+
+        alipay_public_key = settings.ALIPAY_PLATFORM_PUBLIC_KEY
+
+        try:
+            return verify_with_rsa(
+                unsigned_str,
+                sign,
+                alipay_public_key,
+            )
+        except Exception as e:
+            logger.error(f"[Alipay] Signature verification failed: {e}")
+            return False
+
+    def query_trade(self, order_no: str) -> dict:
+        """Query trade status from Alipay.
+
+        Args:
+            order_no (`str`):
+                The business order number.
+
+        Returns:
+            `dict`:
+                Trade status info with keys: trade_status, trade_no, etc.
+        """
+        from alipay.aop.api.request.AlipayTradeQueryRequest import (
+            AlipayTradeQueryRequest,
+        )
+        from alipay.aop.api.domain.AlipayTradeQueryModel import (
+            AlipayTradeQueryModel,
+        )
+
+        model = AlipayTradeQueryModel()
+        model.out_trade_no = order_no
+
+        request = AlipayTradeQueryRequest(biz_model=model)
+        response = self._get_client().execute(request)
+
+        if isinstance(response, dict):
+            return response
+
+        # Convert response object to dict
+        result = {}
+        for attr in ('trade_status', 'trade_no', 'out_trade_no',
+                      'total_amount', 'buyer_logon_id'):
+            if hasattr(response, attr):
+                result[attr] = getattr(response, attr)
+        return result
+
+
+class WechatPayService:
+    """WeChat Pay service placeholder.
+
+    WeChat Pay requires merchant registration at pay.weixin.qq.com.
+    This class stubs out the interface for future implementation.
+    """
+
+    @staticmethod
+    def is_enabled() -> bool:
+        """Check if WeChat Pay is enabled."""
+        return getattr(settings, 'WECHAT_PAY_ENABLED', False)
+
+    def precreate(self, order_no: str, amount_cny: Decimal, subject: str):
+        """Create a native payment order (placeholder).
+
+        Raises:
+            NotImplementedError: Always, until merchant registration is done.
+        """
+        raise NotImplementedError(
+            "WeChat Pay is not yet available. "
+            "Merchant registration at pay.weixin.qq.com is required."
+        )
+
+    def verify_notify(self, headers: dict, body: bytes) -> bool:
+        """Verify WeChat Pay callback (placeholder).
+
+        Raises:
+            NotImplementedError: Always.
+        """
+        raise NotImplementedError("WeChat Pay notify verification not implemented.")
+
+
+def generate_order_no() -> str:
+    """Generate a unique business order number.
+
+    Format: HC{timestamp}{random_hex} (max 32 chars).
+
+    Returns:
+        `str`:
+            Unique order number.
+    """
+    ts = str(int(time.time() * 1000))
+    rand = uuid.uuid4().hex[:8]
+    return f"HC{ts}{rand}"

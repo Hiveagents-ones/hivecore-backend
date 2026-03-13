@@ -1,0 +1,299 @@
+"""
+Payment views for HiveCore.
+
+Provides endpoints for creating orders, handling async notifications,
+and polling order status.
+"""
+
+import logging
+from decimal import Decimal
+
+from django.conf import settings
+from django.db import transaction
+from django.http import HttpResponse
+from django.utils import timezone
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_exempt
+from rest_framework import status
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from .models import PaymentOrder
+from .serializers import (
+    CreateOrderSerializer,
+    OrderStatusSerializer,
+    PaymentOrderSerializer,
+)
+from .services import AlipayService, WechatPayService, generate_order_no
+
+logger = logging.getLogger(__name__)
+
+
+class CreateOrderView(APIView):
+    """Create a payment order and return the QR code URL.
+
+    POST /api/v1/payments/create-order/
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        """Create a new payment order.
+
+        Args:
+            request: HTTP request with amount_cny and payment_method.
+
+        Returns:
+            Response with order details including qr_code_url.
+        """
+        serializer = CreateOrderSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        amount_cny = serializer.validated_data['amount_cny']
+        payment_method = serializer.validated_data['payment_method']
+
+        # Get tenant from request (set by TenantMiddleware)
+        tenant = getattr(request, 'tenant', None)
+        if not tenant:
+            return Response(
+                {'error': 'Tenant not found.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Calculate USD amount
+        exchange_rate = getattr(
+            settings, 'PAYMENT_CNY_TO_USD_RATE', Decimal('0.14'),
+        )
+        amount_usd = amount_cny * exchange_rate
+
+        # Generate order number
+        order_no = generate_order_no()
+
+        # Create order record
+        order = PaymentOrder.objects.create(
+            order_no=order_no,
+            tenant=tenant,
+            user=request.user,
+            amount_cny=amount_cny,
+            amount_usd=amount_usd,
+            exchange_rate=exchange_rate,
+            payment_method=payment_method,
+            status=PaymentOrder.Status.PENDING,
+        )
+
+        # Call payment platform SDK
+        try:
+            if payment_method == 'alipay':
+                service = AlipayService()
+                qr_code_url = service.precreate(
+                    order_no=order_no,
+                    amount_cny=amount_cny,
+                    subject=f'HiveCore recharge {amount_cny} CNY',
+                )
+                order.qr_code_url = qr_code_url
+                order.save(update_fields=['qr_code_url', 'updated_at'])
+            elif payment_method == 'wechat':
+                return Response(
+                    {'error': 'WeChat Pay is not yet available.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        except Exception as e:
+            logger.error(f"[Payment] SDK call failed for {order_no}: {e}")
+            order.status = PaymentOrder.Status.FAILED
+            order.save(update_fields=['status', 'updated_at'])
+            return Response(
+                {'error': 'Failed to create payment. Please try again.'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        return Response(
+            PaymentOrderSerializer(order).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+@method_decorator(csrf_exempt, name='dispatch')
+class AlipayNotifyView(APIView):
+    """Handle Alipay async notification callback.
+
+    POST /api/v1/payments/alipay/notify/
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        """Process Alipay payment notification.
+
+        Verifies signature, checks idempotency, validates amount,
+        and credits the tenant wallet atomically.
+
+        Args:
+            request: HTTP request with Alipay callback parameters.
+
+        Returns:
+            HttpResponse 'success' or 'failure'.
+        """
+        params = request.POST.dict() or request.data
+        if isinstance(params, bytes):
+            from urllib.parse import parse_qs
+            params = {k: v[0] for k, v in parse_qs(params.decode()).items()}
+
+        logger.info(f"[Alipay] Notify received: out_trade_no={params.get('out_trade_no')}")
+
+        # Verify signature
+        service = AlipayService()
+        params_copy = dict(params)
+        if not service.verify_notify(params_copy):
+            logger.warning("[Alipay] Signature verification failed")
+            return HttpResponse('failure', content_type='text/plain')
+
+        out_trade_no = params.get('out_trade_no', '')
+        trade_status = params.get('trade_status', '')
+        trade_no = params.get('trade_no', '')
+        total_amount = params.get('total_amount', '')
+
+        # Only process successful payments
+        if trade_status not in ('TRADE_SUCCESS', 'TRADE_FINISHED'):
+            logger.info(f"[Alipay] Ignored status: {trade_status}")
+            return HttpResponse('success', content_type='text/plain')
+
+        try:
+            order = PaymentOrder.objects.get(order_no=out_trade_no)
+        except PaymentOrder.DoesNotExist:
+            logger.error(f"[Alipay] Order not found: {out_trade_no}")
+            return HttpResponse('failure', content_type='text/plain')
+
+        # Idempotency: already paid
+        if order.status == PaymentOrder.Status.PAID:
+            logger.info(f"[Alipay] Order already paid: {out_trade_no}")
+            return HttpResponse('success', content_type='text/plain')
+
+        # Validate amount
+        if Decimal(total_amount) != order.amount_cny:
+            logger.error(
+                f"[Alipay] Amount mismatch for {out_trade_no}: "
+                f"expected={order.amount_cny}, got={total_amount}"
+            )
+            return HttpResponse('failure', content_type='text/plain')
+
+        # Atomic update: mark paid + credit wallet
+        try:
+            with transaction.atomic():
+                # Re-fetch with lock
+                order = PaymentOrder.objects.select_for_update().get(
+                    order_no=out_trade_no,
+                )
+                # Double-check idempotency under lock
+                if order.status == PaymentOrder.Status.PAID:
+                    return HttpResponse('success', content_type='text/plain')
+
+                order.status = PaymentOrder.Status.PAID
+                order.trade_no = trade_no
+                order.paid_at = timezone.now()
+                order.callback_raw = params
+                order.save(update_fields=[
+                    'status', 'trade_no', 'paid_at',
+                    'callback_raw', 'updated_at',
+                ])
+
+                # Credit wallet
+                from tenants.wallet import add_balance
+                wallet_txn = add_balance(
+                    tenant=order.tenant,
+                    amount=order.amount_usd,
+                    description=(
+                        f"Alipay recharge: {order.amount_cny} CNY "
+                        f"(order: {order.order_no})"
+                    ),
+                    source='payment',
+                    transaction_type='deposit',
+                )
+                order.wallet_transaction = wallet_txn
+                order.save(update_fields=['wallet_transaction', 'updated_at'])
+
+            logger.info(
+                f"[Alipay] Payment success: {out_trade_no}, "
+                f"credited {order.amount_usd} USD"
+            )
+
+        except Exception as e:
+            logger.exception(f"[Alipay] Error processing {out_trade_no}: {e}")
+            return HttpResponse('failure', content_type='text/plain')
+
+        return HttpResponse('success', content_type='text/plain')
+
+
+@method_decorator(csrf_exempt, name='dispatch')
+class WechatNotifyView(APIView):
+    """Handle WeChat Pay async notification callback (placeholder).
+
+    POST /api/v1/payments/wechat/notify/
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        """Placeholder for WeChat Pay notification.
+
+        Args:
+            request: HTTP request.
+
+        Returns:
+            HttpResponse indicating not implemented.
+        """
+        logger.warning("[WechatPay] Notify received but not implemented")
+        return HttpResponse(
+            '{"code": "FAIL", "message": "Not implemented"}',
+            content_type='application/json',
+            status=200,
+        )
+
+
+class OrderStatusView(APIView):
+    """Query payment order status for frontend polling.
+
+    GET /api/v1/payments/order-status/<order_no>/
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, order_no):
+        """Get the current status of a payment order.
+
+        Validates that the order belongs to the requesting tenant.
+
+        Args:
+            request: HTTP request.
+            order_no (`str`):
+                The business order number.
+
+        Returns:
+            Response with order status.
+        """
+        tenant = getattr(request, 'tenant', None)
+        if not tenant:
+            return Response(
+                {'error': 'Tenant not found.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            order = PaymentOrder.objects.get(
+                order_no=order_no,
+                tenant=tenant,
+            )
+        except PaymentOrder.DoesNotExist:
+            return Response(
+                {'error': 'Order not found.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Auto-expire if past expiration time
+        if order.status == PaymentOrder.Status.PENDING and order.is_expired:
+            order.status = PaymentOrder.Status.EXPIRED
+            order.save(update_fields=['status', 'updated_at'])
+
+        return Response(OrderStatusSerializer(order).data)

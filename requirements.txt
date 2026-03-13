@@ -32,3 +32,6 @@ httpx>=0.27,<1.0
 
 # MarkItDown (document-to-Markdown for LLM context)
 markitdown[all]>=0.1
+
+# Alipay SDK (face-to-face payment / precreate)
+alipay-sdk-python>=3.7,<4.0

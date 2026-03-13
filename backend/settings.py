@@ -122,6 +122,7 @@ INSTALLED_APPS = [
     'authentication',
     'admin_api',
     'orchestration',
+    'payments',
 ]
 
 MIDDLEWARE = [
@@ -633,6 +634,26 @@ WALLET_INITIAL_BALANCE = Decimal(os.environ.get('WALLET_INITIAL_BALANCE', '1.00'
 WALLET_DEFAULT_OVERDRAFT = Decimal(os.environ.get('WALLET_DEFAULT_OVERDRAFT', '0.50'))
 
 # Per-tier wallet configuration
+# =============================================================================
+# Payment Configuration
+# =============================================================================
+PAYMENT_CNY_TO_USD_RATE = Decimal(os.environ.get('PAYMENT_CNY_TO_USD_RATE', '0.14'))
+PAYMENT_ORDER_EXPIRE_SECONDS = int(os.environ.get('PAYMENT_ORDER_EXPIRE_SECONDS', '7200'))
+PAYMENT_MIN_AMOUNT_CNY = Decimal(os.environ.get('PAYMENT_MIN_AMOUNT_CNY', '1.00'))
+PAYMENT_MAX_AMOUNT_CNY = Decimal(os.environ.get('PAYMENT_MAX_AMOUNT_CNY', '10000.00'))
+WECHAT_PAY_ENABLED = os.environ.get('WECHAT_PAY_ENABLED', 'false').lower() == 'true'
+
+# Alipay credentials (local dev fallback)
+if not USE_AWS:
+    ALIPAY_APP_ID = os.environ.get('ALIPAY_APP_ID', '')
+    ALIPAY_PRIVATE_KEY = os.environ.get('ALIPAY_PRIVATE_KEY', '')
+    ALIPAY_PLATFORM_PUBLIC_KEY = os.environ.get('ALIPAY_PLATFORM_PUBLIC_KEY', '')
+    ALIPAY_NOTIFY_URL = os.environ.get('ALIPAY_NOTIFY_URL', '')
+ALIPAY_SERVER_URL = os.environ.get(
+    'ALIPAY_SERVER_URL',
+    'https://openapi.alipay.com/gateway.do',
+)
+
 WALLET_TIER_CONFIG = {
     'free': {
         'initial_balance': Decimal(os.environ.get('WALLET_FREE_INITIAL', '1.00')),
@@ -680,6 +701,13 @@ if USE_AWS:
     _agent_llm_secret = _get_aws_secret('hivecore/agent-llm')
     if _agent_llm_secret.get('AGENT_LLM_API_KEY'):
         os.environ.setdefault('MINIMAX_API_KEY', _agent_llm_secret['AGENT_LLM_API_KEY'])
+
+    # Alipay credentials from AWS Secrets Manager
+    _alipay_secret = _get_aws_secret('hivecore/alipay-credentials')
+    ALIPAY_APP_ID = _alipay_secret.get('app_id', '')
+    ALIPAY_PRIVATE_KEY = _alipay_secret.get('private_key', '')
+    ALIPAY_PLATFORM_PUBLIC_KEY = _alipay_secret.get('alipay_public_key', '')
+    ALIPAY_NOTIFY_URL = _alipay_secret.get('notify_url', '')
 
     # Note: LLM keys (Agent LLM, Claude Code) are now loaded on-demand
     # via agentscope.scripts._llm_config from AWS Secrets:

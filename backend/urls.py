@@ -79,6 +79,7 @@ urlpatterns = [
     # API endpoints (includes with routers)
     path('api/v1/', include('api.urls')),
     path('api/v1/tenant/', include('tenants.urls')),
+    path('api/v1/payments/', include('payments.urls')),
     path('api/v1/observability/', include('observability.urls')),
     path('api/v1/execution/', include('execution.urls')),
     # JWT authentication endpoints
