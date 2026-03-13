@@ -78,9 +78,9 @@ class PaymentOrder(models.Model):
         verbose_name='Order status',
     )
     qr_code_url = models.URLField(
-        max_length=2048,
+        max_length=512,
         blank=True,
-        verbose_name='Payment URL (redirect or QR code)',
+        verbose_name='QR code URL from payment platform',
     )
     trade_no = models.CharField(
         max_length=128,
