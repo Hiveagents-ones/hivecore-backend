@@ -25,6 +25,39 @@ class AlipayService:
     def __init__(self):
         self._client = None
 
+    @staticmethod
+    def _to_pkcs1(private_key: str) -> str:
+        """Convert a PKCS#8 private key to PKCS#1 format.
+
+        The alipay-sdk-python uses python-rsa which only accepts PKCS#1,
+        but Alipay issues keys in PKCS#8. This converts between formats.
+
+        Args:
+            private_key (`str`):
+                Raw Base64 private key (no PEM headers).
+
+        Returns:
+            `str`:
+                PKCS#1 private key as raw Base64 (no PEM headers).
+        """
+        from Crypto.PublicKey import RSA
+
+        # Add PKCS#8 PEM headers if missing
+        pem = private_key.strip()
+        if not pem.startswith('-----'):
+            pem = (
+                '-----BEGIN PRIVATE KEY-----\n'
+                + pem
+                + '\n-----END PRIVATE KEY-----'
+            )
+
+        key = RSA.import_key(pem)
+        # Export as PKCS#1 PEM, then strip headers
+        pkcs1_pem = key.export_key(format='PEM', pkcs=1).decode()
+        lines = pkcs1_pem.strip().split('\n')
+        # Remove BEGIN/END lines
+        return ''.join(lines[1:-1])
+
     def _get_client(self):
         """Lazy-initialize the Alipay client.
 
@@ -44,7 +77,7 @@ class AlipayService:
             'https://openapi.alipay.com/gateway.do',
         )
         config.app_id = settings.ALIPAY_APP_ID
-        config.app_private_key = settings.ALIPAY_PRIVATE_KEY
+        config.app_private_key = self._to_pkcs1(settings.ALIPAY_PRIVATE_KEY)
         config.alipay_public_key = settings.ALIPAY_PLATFORM_PUBLIC_KEY
         config.sign_type = 'RSA2'
 
