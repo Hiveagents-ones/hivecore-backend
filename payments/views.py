@@ -92,12 +92,11 @@ class CreateOrderView(APIView):
         try:
             if payment_method == 'alipay':
                 service = AlipayService()
-                pay_url = service.wap_pay(
+                pay_url = service.page_pay(
                     order_no=order_no,
                     amount_cny=amount_cny,
                     subject=f'HiveCore recharge {amount_cny} CNY',
                     return_url=return_url,
-                    quit_url=frontend_origin + '/pricing',
                 )
                 order.qr_code_url = pay_url
                 order.save(update_fields=['qr_code_url', 'updated_at'])
