@@ -814,14 +814,25 @@ class SuggestAgentsStreamView(APIView):
         def _dual_write_stream():
             for chunk in suggest_agents_stream(requirements):
                 yield chunk
-                # Parse SSE string and publish to Centrifugo
-                if cf_channel and isinstance(chunk, str):
+                # Parse SSE string: persist team_plan + publish to Centrifugo
+                if isinstance(chunk, str):
                     m = _sse_re.match(chunk)
                     if m:
-                        try:
-                            _cf_pub(m.group(1), _json.loads(m.group(2)))
-                        except Exception:
-                            pass
+                        event_type = m.group(1)
+                        # Save team_plan when SSE completes
+                        if event_type == "done":
+                            try:
+                                data = _json.loads(m.group(2))
+                                project.team_plan = data.get("suggestions", [])
+                                project.save(update_fields=["team_plan", "updated_at"])
+                            except Exception:
+                                pass
+                        # Publish to Centrifugo
+                        if cf_channel:
+                            try:
+                                _cf_pub(event_type, _json.loads(m.group(2)))
+                            except Exception:
+                                pass
 
         # Return streaming response
         response = StreamingHttpResponse(

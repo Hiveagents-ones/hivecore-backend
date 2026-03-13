@@ -431,6 +431,7 @@ def suggest_agents_stream(
             "library_agent": library_agent,
             "default_is_metaso": default_is_metaso,
             "default_agent_id": default_agent_id,
+            "parent_requirement_indices": parent_indices,
         }
         suggestions.append(suggestion)
 

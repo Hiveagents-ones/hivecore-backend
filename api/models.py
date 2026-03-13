@@ -257,6 +257,12 @@ class Project(models.Model):
         verbose_name="Requirement dependencies",
         help_text='需求间依赖关系 [{"from": "REQ-001", "to": "REQ-002"}, ...]'
     )
+    team_plan = models.JSONField(
+        default=list,
+        blank=True,
+        verbose_name="Team plan from suggest-agents",
+        help_text="suggest-agents-stream 生成的团队推荐方案快照"
+    )
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

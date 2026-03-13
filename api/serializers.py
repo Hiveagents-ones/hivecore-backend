@@ -239,6 +239,7 @@ class ProjectSerializer(serializers.ModelSerializer):
             "latest_execution_round_id",
             "execution_snapshot",
             "team_members",
+            "team_plan",
             "created_at",
             "updated_at",
         ]
