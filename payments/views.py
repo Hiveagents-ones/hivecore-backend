@@ -82,16 +82,21 @@ class CreateOrderView(APIView):
             status=PaymentOrder.Status.PENDING,
         )
 
+        # Build return URL (frontend pricing page with order_no)
+        frontend_origin = request.headers.get('Origin', 'https://bit.yisuitec.com')
+        return_url = f'{frontend_origin}/pricing?order_no={order_no}'
+
         # Call payment platform SDK
         try:
             if payment_method == 'alipay':
                 service = AlipayService()
-                qr_code_url = service.precreate(
+                pay_url = service.page_pay(
                     order_no=order_no,
                     amount_cny=amount_cny,
                     subject=f'HiveCore recharge {amount_cny} CNY',
+                    return_url=return_url,
                 )
-                order.qr_code_url = qr_code_url
+                order.qr_code_url = pay_url
                 order.save(update_fields=['qr_code_url', 'updated_at'])
             elif payment_method == 'wechat':
                 return Response(
