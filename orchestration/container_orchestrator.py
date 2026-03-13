@@ -2721,9 +2721,13 @@ class ContainerOrchestrator:
                         "Round %d scored %.0f%%, max rounds reached",
                         round_num, score * 100,
                     )
-                    # Upload whatever we have from the last round
+                    # Max rounds exhausted — only deliver if score is
+                    # at least 50% (partial).  Below 50% means the
+                    # deliverable is fundamentally broken and should
+                    # NOT be shipped to the user.
+                    is_deliverable = score >= 0.5
                     final_result.update({
-                        "success": True,  # execution succeeded, just acceptance < threshold
+                        "success": is_deliverable,
                         "acceptance": acceptance,
                         "files": round_result.get("files", []),
                         "s3_keys": round_result.get("s3_keys", {}),
