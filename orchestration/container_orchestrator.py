@@ -5837,10 +5837,15 @@ class ContainerOrchestrator:
             env["ANTHROPIC_API_KEY"] = llm_config["anthropic_api_key"]
         if llm_config.get("anthropic_base_url"):
             env["ANTHROPIC_BASE_URL"] = llm_config["anthropic_base_url"]
+        # Disable extended thinking for third-party API providers
+        # that don't support Anthropic's thinking parameter format.
+        if llm_config.get("disable_thinking"):
+            env["CLAUDE_CODE_DISABLE_THINKING"] = "1"
 
         logger.info(
-            "Claude CLI: max_turns=%d, timeout=%d, cwd=%s, prompt_len=%d",
-            max_turns, timeout, self.workspace.repo_dir, len(prompt),
+            "Claude CLI: max_turns=%d, timeout=%d, cwd=%s, model=%s, prompt_len=%d",
+            max_turns, timeout, self.workspace.repo_dir,
+            llm_config.get("model", ""), len(prompt),
         )
 
         proc = await asyncio.create_subprocess_exec(
@@ -6075,6 +6080,7 @@ class ContainerOrchestrator:
             "anthropic_api_key": accept_cfg.get("anthropic_api_key", ""),
             "anthropic_base_url": accept_cfg.get("anthropic_base_url", ""),
             "model": accept_cfg.get("model", ""),
+            "disable_thinking": True,
         } if accept_cfg.get("model") else llm_config
 
         try:
