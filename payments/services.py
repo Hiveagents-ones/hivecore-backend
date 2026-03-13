@@ -16,9 +16,10 @@ logger = logging.getLogger(__name__)
 
 
 class AlipayService:
-    """Alipay desktop website payment (电脑网站支付) service.
+    """Alipay mobile website payment (手机网站支付) service.
 
-    Uses alipay.trade.page.pay to generate a payment URL (rendered as QR code),
+    Uses alipay.trade.wap.pay to generate a mobile payment URL
+    (rendered as QR code, invokes Alipay app when scanned),
     and alipay.trade.query to check payment status.
     """
 
@@ -86,16 +87,18 @@ class AlipayService:
         )
         return self._client
 
-    def page_pay(
+    def wap_pay(
         self,
         order_no: str,
         amount_cny: Decimal,
         subject: str,
         return_url: str = '',
+        quit_url: str = '',
     ) -> str:
-        """Create a desktop website payment and return the redirect URL.
+        """Create a mobile website payment and return the payment URL.
 
-        Uses alipay.trade.page.pay to generate a full payment URL.
+        Uses alipay.trade.wap.pay to generate a mobile payment URL.
+        When scanned on phone, this URL will invoke the Alipay app.
         Frontend renders this URL as a QR code for users to scan.
 
         Args:
@@ -106,29 +109,34 @@ class AlipayService:
             subject (`str`):
                 Order subject/description.
             return_url (`str`, optional):
-                URL to redirect user to after payment.
+                URL to redirect user to after payment completes.
+            quit_url (`str`, optional):
+                URL to redirect if user cancels payment.
 
         Returns:
             `str`:
-                The full payment URL.
+                The full mobile payment URL.
 
         Raises:
             RuntimeError: If the URL generation fails.
         """
-        from alipay.aop.api.request.AlipayTradePagePayRequest import (
-            AlipayTradePagePayRequest,
+        from alipay.aop.api.request.AlipayTradeWapPayRequest import (
+            AlipayTradeWapPayRequest,
         )
-        from alipay.aop.api.domain.AlipayTradePagePayModel import (
-            AlipayTradePagePayModel,
+        from alipay.aop.api.domain.AlipayTradeWapPayModel import (
+            AlipayTradeWapPayModel,
         )
 
-        model = AlipayTradePagePayModel()
+        model = AlipayTradeWapPayModel()
         model.out_trade_no = order_no
         model.total_amount = str(amount_cny)
         model.subject = subject
-        model.product_code = 'FAST_INSTANT_TRADE_PAY'
+        model.product_code = 'QUICK_WAP_WAY'
 
-        request = AlipayTradePagePayRequest(biz_model=model)
+        if quit_url:
+            model.quit_url = quit_url
+
+        request = AlipayTradeWapPayRequest(biz_model=model)
 
         notify_url = getattr(settings, 'ALIPAY_NOTIFY_URL', '')
         if notify_url:
@@ -139,13 +147,13 @@ class AlipayService:
 
         pay_url = self._get_client().page_execute(request, http_method='GET')
 
-        logger.info(f"[Alipay] page_pay URL generated for {order_no}")
+        logger.info(f"[Alipay] wap_pay URL generated for {order_no}")
 
         if pay_url:
             return pay_url
 
         raise RuntimeError(
-            f"Alipay page_pay failed for order {order_no}"
+            f"Alipay wap_pay failed for order {order_no}"
         )
 
     def verify_notify(self, params: dict) -> bool:
