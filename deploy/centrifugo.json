@@ -3,44 +3,16 @@
   "api_key": "<CENTRIFUGO_API_KEY>",
   "admin": false,
   "port": 8602,
-  "api": {
-    "port": 8601,
-    "address": "127.0.0.1"
-  },
+  "internal_port": 8601,
   "allowed_origins": [
     "https://bit.yisuitec.com",
     "http://localhost:5173"
   ],
   "namespaces": [
-    {
-      "name": "execution",
-      "history_size": 200,
-      "history_ttl": "3600s",
-      "recover": true
-    },
-    {
-      "name": "design",
-      "history_size": 100,
-      "history_ttl": "600s",
-      "recover": true
-    },
-    {
-      "name": "chat",
-      "history_size": 50,
-      "history_ttl": "300s",
-      "recover": true
-    },
-    {
-      "name": "suggest",
-      "history_size": 20,
-      "history_ttl": "300s",
-      "recover": true
-    },
-    {
-      "name": "sse",
-      "history_size": 100,
-      "history_ttl": "600s",
-      "recover": true
-    }
+    {"name": "execution", "history_size": 200, "history_ttl": "3600s"},
+    {"name": "design", "history_size": 100, "history_ttl": "600s"},
+    {"name": "chat", "history_size": 50, "history_ttl": "300s"},
+    {"name": "suggest", "history_size": 20, "history_ttl": "300s"},
+    {"name": "sse", "history_size": 100, "history_ttl": "600s"}
   ]
 }
