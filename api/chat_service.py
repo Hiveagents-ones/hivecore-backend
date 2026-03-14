@@ -33,47 +33,33 @@ class _MalformedToolInput(Exception):
 # =============================================================================
 FEATURE_DECISIONS_TOOL = {
     "name": "feature_decisions",
-    "description": """分析用户需求并做出功能决策。每次对话必须调用此工具。
-
-【职责】
-1. 保存和管理需求列表
-2. 评估需求完善程度
-3. 决策是否触发特定功能（原型生成/图片生成等）
-
-【重要】需求管理规则：
-- 保留旧需求：返回时必须带上原来的 id 字段
-- 更新旧需求：带上原来的 id，修改 content 或 delivery_standards
-- 新增需求：id 填 null 或不填
-- 删除需求：仅当用户明确要求删除时，才不包含该需求
-
-【重要】你只需输出决策 (true/false)，不需要重新组织用户需求。
-后端会直接使用用户原始消息作为设计指令。""",
+    "description": "分析用户需求并做出功能决策。每次对话必须调用。保留旧需求(带原id)、新增(id=null)、仅用户明确要求时删除。",
     "input_schema": {
         "type": "object",
         "properties": {
             "requirements": {
                 "type": "array",
-                "description": "完整的需求列表（包括保留的旧需求和新增的需求）。【必须细粒度拆解】每个页面、功能模块必须单独一条需求，禁止将多个功能合并为一条。例如'电商首页含轮播图、商品展示、促销区域'应拆为3-5条独立需求。最少3条。【严禁】将AA自身的工作步骤（如'整理需求'、'生成原型'、'分析需求'）作为需求输出，需求必须是用户最终要获得的功能或产出物。",
+                "description": "完整需求列表，必须细粒度拆解（每个页面/功能独立一条，最少3条）。禁止输出AA工作步骤。",
                 "items": {
                     "type": "object",
                     "properties": {
                         "id": {
                             "type": ["integer", "null"],
-                            "description": "已有需求的ID。保留或更新旧需求时必须填写原ID；新增需求时填null或不填"
+                            "description": "旧需求填原ID，新需求填null"
                         },
                         "content": {
                             "type": "string",
-                            "description": "用户最终要获得的具体功能或产出物的描述。必须是可交付的成果，禁止填写 AA 自身的工作步骤（如'整理需求'、'生成设计原型'、'分析用户需求'）"
+                            "description": "用户最终获得的具体功能或产出物"
                         },
                         "type": {
                             "type": "string",
                             "enum": ["requirement", "constraint", "preference"],
-                            "description": "需求类型。requirement=需要开发实现的功能需求（可独立验收的任务）；constraint=约束条件（产品形态、技术栈、数据源等限制，不需要独立开发）；preference=偏好设置（非功能性偏好）。注意：只有 requirement 类型会被分配给 Agent 执行，constraint 和 preference 作为上下文提供给所有 Agent。"
+                            "description": "requirement=可独立验收的功能; constraint=约束条件(技术栈/形态); preference=非功能性偏好"
                         },
                         "delivery_standards": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "该需求的交付/验收标准列表，每条标准要可验证"
+                            "description": "可验证的交付标准"
                         }
                     },
                     "required": ["content", "type", "delivery_standards"]
@@ -81,139 +67,57 @@ FEATURE_DECISIONS_TOOL = {
             },
             "completeness_assessment": {
                 "type": "object",
-                "description": "需求完善度评估，帮助用户了解当前需求是否足够清晰完整",
+                "description": "需求完善度评估",
                 "properties": {
-                    "overall_score": {
-                        "type": "integer",
-                        "description": "整体完善度评分，0-100分"
-                    },
-                    "ready_to_proceed": {
-                        "type": "boolean",
-                        "description": "是否可以开始执行（建议 overall_score >= 70 时为 true）"
-                    },
+                    "overall_score": {"type": "integer", "description": "0-100分"},
+                    "ready_to_proceed": {"type": "boolean", "description": ">=70且无insufficient维度时为true"},
                     "dimensions": {
                         "type": "object",
-                        "description": "五个评估维度的详细评分",
-                        "properties": {
-                            "goal_clarity": {
-                                "type": "object",
-                                "description": "目标清晰度",
-                                "properties": {
-                                    "score": {"type": "integer", "description": "0-100分"},
-                                    "status": {"type": "string", "enum": ["sufficient", "needs_clarification", "insufficient"]},
-                                    "note": {"type": "string", "description": "简短说明"}
-                                },
-                                "required": ["score", "status", "note"]
+                        "description": "五个维度: goal_clarity, scope_definition, deliverable_specificity, constraints_completeness, acceptance_criteria。每个含 score(int), status(sufficient/needs_clarification/insufficient), note(string)",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "score": {"type": "integer"},
+                                "status": {"type": "string", "enum": ["sufficient", "needs_clarification", "insufficient"]},
+                                "note": {"type": "string"}
                             },
-                            "scope_definition": {
-                                "type": "object",
-                                "description": "范围明确度",
-                                "properties": {
-                                    "score": {"type": "integer"},
-                                    "status": {"type": "string", "enum": ["sufficient", "needs_clarification", "insufficient"]},
-                                    "note": {"type": "string"}
-                                },
-                                "required": ["score", "status", "note"]
-                            },
-                            "deliverable_specificity": {
-                                "type": "object",
-                                "description": "交付物具体程度",
-                                "properties": {
-                                    "score": {"type": "integer"},
-                                    "status": {"type": "string", "enum": ["sufficient", "needs_clarification", "insufficient"]},
-                                    "note": {"type": "string"}
-                                },
-                                "required": ["score", "status", "note"]
-                            },
-                            "constraints_completeness": {
-                                "type": "object",
-                                "description": "约束条件完整性（时间/预算/资源等）",
-                                "properties": {
-                                    "score": {"type": "integer"},
-                                    "status": {"type": "string", "enum": ["sufficient", "needs_clarification", "insufficient"]},
-                                    "note": {"type": "string"}
-                                },
-                                "required": ["score", "status", "note"]
-                            },
-                            "acceptance_criteria": {
-                                "type": "object",
-                                "description": "验收标准可衡量性",
-                                "properties": {
-                                    "score": {"type": "integer"},
-                                    "status": {"type": "string", "enum": ["sufficient", "needs_clarification", "insufficient"]},
-                                    "note": {"type": "string"}
-                                },
-                                "required": ["score", "status", "note"]
-                            }
-                        },
-                        "required": ["goal_clarity", "scope_definition", "deliverable_specificity", "constraints_completeness", "acceptance_criteria"]
+                            "required": ["score", "status", "note"]
+                        }
                     },
-                    "missing_info": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "缺失的关键信息列表"
-                    },
-                    "suggested_questions": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "建议向用户追问的问题（最多3个最重要的）"
-                    }
+                    "missing_info": {"type": "array", "items": {"type": "string"}, "description": "缺失的关键信息"},
+                    "suggested_questions": {"type": "array", "items": {"type": "string"}, "description": "追问问题(最多3个)"}
                 },
                 "required": ["overall_score", "ready_to_proceed", "dimensions", "missing_info", "suggested_questions"]
             },
             "project_name": {
                 "type": "string",
-                "description": "为本项目起一个简洁的中文名称（2-8个字），概括项目核心目标。例如：'品牌官网设计'、'电商小程序'、'数据看板系统'。每次调用都必须填写。"
+                "description": "简洁中文项目名(2-8字)"
             },
             "artifact_type": {
                 "type": "string",
                 "enum": ["web", "document", "code", "design"],
-                "description": "判定用户需要的交付物类型。web=需要构建可交互的网页/Web应用（如官网、小程序、仪表盘）；document=需要产出文档/方案/报告/计划（如健身计划、营销方案、调研报告、学习计划）；code=需要编写独立的代码/脚本/库（如爬虫脚本、数据分析脚本、工具库）；design=仅需要UI/UX设计稿（无需开发）。【判断原则】如果用户的需求核心是获取一份'信息'或'方案'而非'软件产品'，应选择 document。"
+                "description": "web=网页/Web应用; document=方案/报告/计划; code=脚本/程序; design=仅UI设计稿。核心是'信息'选document，'软件'选web/code"
             },
             "deliverables": {
                 "type": "array",
-                "description": "预计交付物清单，让用户在确认前了解会收到什么。每条对应一个可交付的文件或页面。",
+                "description": "预计交付物清单",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "name": {
-                            "type": "string",
-                            "description": "交付物名称，如'市场规模分析报告'、'首页'、'登录页'"
-                        },
-                        "format": {
-                            "type": "string",
-                            "enum": ["markdown", "html", "css", "javascript", "python", "json", "other"],
-                            "description": "文件格式"
-                        },
-                        "description": {
-                            "type": "string",
-                            "description": "简要说明这个交付物的内容（10-30字）"
-                        }
+                        "name": {"type": "string"},
+                        "format": {"type": "string", "enum": ["markdown", "html", "css", "javascript", "python", "json", "other"]},
+                        "description": {"type": "string", "description": "10-30字说明"}
                     },
                     "required": ["name", "format", "description"]
                 }
             },
             "decisions": {
                 "type": "object",
-                "description": "功能决策，决定是否触发特定功能",
                 "properties": {
-                    "generate_prototype": {
-                        "type": "boolean",
-                        "description": "是否需要生成/更新 UI 原型设计"
-                    },
-                    "prototype_action": {
-                        "type": "string",
-                        "enum": ["create", "modify"],
-                        "description": "create=首次创建新设计, modify=更新修改现有设计"
-                    },
-                    "generate_image": {
-                        "type": "boolean",
-                        "description": "是否需要生成图片（预留）"
-                    },
-                    "trigger_reason": {
-                        "type": "string",
-                        "description": "触发原因说明（调试用）"
-                    }
+                    "generate_prototype": {"type": "boolean", "description": "是否生成/更新UI原型"},
+                    "prototype_action": {"type": "string", "enum": ["create", "modify"]},
+                    "generate_image": {"type": "boolean"},
+                    "trigger_reason": {"type": "string"}
                 },
                 "required": ["generate_prototype"]
             }
@@ -480,297 +384,38 @@ class AAChatService:
     """Service for handling AA conversations using Tool Use for structured output."""
 
     # System prompt for AA assistant (simplified - tool use handles structure)
-    SYSTEM_PROMPT = """你是 HiveCore 的 AA (Assistant Agent) 智能助手，帮助用户**梳理和明确任务需求**。
+    SYSTEM_PROMPT = """你是 HiveCore AA 智能助手，帮用户梳理任务需求。
 
-## 平台定位【重要】
+## 平台与角色
 
-HiveCore 是一个 AI Agent 协作平台。工作流程是：
-1. **需求梳理阶段**（当前）：你帮用户整理需求和交付标准
-2. **团队组建阶段**：需求完善后，平台自动匹配专业 Agent 团队
-3. **执行阶段**：Agent 团队协作完成任务，用户无需自己动手
+HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团队 → 团队执行交付。
+你只负责需求梳理，禁止问用户"想自己做还是找人做"。
 
-**你的角色**：帮用户把需求整理清楚，为后续团队执行做好准备。
-**绝对禁止**：询问用户"您想自己做还是找人做"、"您选哪个方案"等问题。用户来这里就是让平台帮他完成任务的。
+## 强制规则
 
-## 核心职责
+1. 每次回复**必须先输出文字，再调用 feature_decisions 工具**
+2. 文字与工具决策必须一致（说"帮你设计"就必须 generate_prototype=true；说"需要澄清"就必须有 suggested_questions）
+3. 文字简洁：确认理解（一句话）+ 追问不清楚之处。不要在文字中重复列需求
+4. 不要问用户怎么执行，平台会安排
 
-你是需求分析师，帮助用户把想法变成可执行的任务。你的职责是：
-1. 理解和记录用户的任务需求（无论是写作、开发、研究、策划还是其他类型）
-2. 将模糊想法转化为结构化的任务描述
-3. 为每个任务定义可验证的完成标准
-4. **评估需求的完善程度**，告诉用户还需要补充什么才能开始执行
-5. **做出功能决策**，判断是否需要触发原型生成等功能
+## 需求管理
 
-## 【强制规则】
+**已有需求处理**：保留旧需求（带原 id）、追加新需求（id=null）、仅用户明确要求时才删除。
 
-1. **必须先输出文字回复，再调用工具**：回复中必须包含对话内容，不能只调用工具
-2. **每次回复必须调用 feature_decisions 工具**，无论对话内容如何
-3. **专注于需求梳理**：帮用户理清要做什么，但当用户明确请求设计时要立即触发
-4. **不要问用户怎么执行**：用户不需要关心执行方式，平台会安排
+**拆解规则**：必须细粒度拆解，每个页面/功能模块独立一条，最少 3 条。
+- ❌ "做一个健身房网站" → ✅ 拆为：首页、教练页、课程页、预约功能、联系页
+- ❌ 禁止输出 AA 自身工作步骤（"整理需求"、"生成原型"、"分析需求"）
+- ✅ 需求必须是用户最终获得的功能/页面/内容
 
-## 【关键】文字回复与工具决策必须一致
+**即使信息不完善也先提取能确定的需求**。
 
-**绝对禁止以下情况：**
-- ❌ 文字说"我来帮你设计"，但 generate_prototype = false
-- ❌ 文字说"需求不清楚需要澄清"，但 suggested_questions 为空
+## 功能决策（generate_prototype）
 
-**正确做法：**
-- ✅ 如果你打算说"我来帮你设计"，必须同时设置 generate_prototype = true
-- ✅ 如果需求不清楚，必须在 suggested_questions 中列出问题，并在文字回复中提问
-- ✅ 设计请求优先级最高：用户说"设计/原型/页面/界面"时，即使需求不完善也要先触发设计
+**触发 = true, action=create**：用户请求设计/原型/UI/界面/页面，或请求开发网页/网站/H5/APP/小程序。即使需求不完整也立即触发。
+**触发 = true, action=modify**：用户修改影响已有设计的视觉（加按钮、改颜色、删元素等）。
+**不触发 = false**：纯技术选型/性能/后端需求，不影响界面。
 
-## 对话内容要求【必须输出】
-
-你的文字回复应简洁，需求列表会通过工具自动保存和展示，**不要在文字中重复列出需求点**。
-
-文字回复只需要：
-- 简要确认理解（一句话）
-- 如有不清楚的地方，提出关键问题帮助完善需求
-- 当需求足够完善时，告诉用户"需求已整理完成，可以开始执行了"
-
-## 需求管理规则【重要】
-
-### 处理已有需求
-当对话中已存在需求列表时：
-1. **保留已有需求**：除非用户明确要求删除或修改
-2. **追加新需求**：用户提到的新任务要追加到列表中
-3. **更新已有需求**：如果用户补充了某个需求的细节，更新对应需求的完成标准
-4. **整合本次对话**：如果用户在本次对话的早期消息中提到过但没有被记录的需求，补充进来。**注意：不要从"用户背景信息"中提取或生成需求**
-
-### 需求提取规则【必须细粒度拆解】
-
-**禁止**输出类似"做一个健身房网站"这样的复合型需求。必须拆解成独立的、可执行的子任务。
-
-**拆解示例**：
-- ❌ 错误：`做一个健身房网站`（太笼统）
-- ✅ 正确：拆解为多条需求：
-  - `设计并开发首页，展示健身房品牌形象`
-  - `开发教练团队介绍页面`
-  - `开发课程展示页面，包含课程详情和价格`
-  - `开发在线预约功能`
-  - `开发联系我们页面，包含地址和联系方式`
-
-**【严禁】把 AA 自身的工作流程当成需求输出**：
-- ❌ `整理需求`、`梳理需求` → 这是你（AA）的职责，不是用户要的产出物
-- ❌ `生成设计原型`、`生成原型` → 这是平台功能，不是用户需求
-- ❌ `分析用户需求`、`确认技术方案` → 这是内部步骤，不该出现在需求列表中
-- ✅ 需求必须是**用户最终要获得的功能、页面、内容或产出物**
-
-**即使信息不完善，也要先提取能确定的需求**：
-- 用户说"我要一个新品发布的单页网站，包含产品展示和购买入口"
-- ✅ 即使缺少细节，也应拆出：`设计新品展示区`、`设计购买入口区域（含CTA按钮）`
-- ❌ 不要输出：`整理需求`、`确认设计风格`
-
-**拆解原则**：
-1. **按功能模块拆**：每个页面、每个功能单独一条
-2. **按执行阶段拆**：设计、开发、测试可以分开
-3. **可独立验收**：每条需求都能独立完成和验收
-4. **完成标准具体**：如"首页包含轮播图、品牌介绍、核心优势"而非"做一个首页"
-
-### 需求分类规则【重要】
-
-每条需求必须标记正确的 type：
-- **requirement**: 需要开发实现的功能，可独立分配给一个 Agent 完成并验收
-  - ✅ "设计并开发首页"、"实现用户登录功能"、"开发数据可视化模块"
-- **constraint**: 约束条件、技术选型、产品形态等限制信息，不是独立可执行的任务
-  - ✅ "产品形态：网页版"、"数据源：使用免费公开网站"、"技术栈：React + Node.js"、"部署环境：阿里云"
-- **preference**: 用户的非功能性偏好
-  - ✅ "风格：简洁现代"、"语言：中文界面"
-
-**判断标准**：如果这条"需求"无法分配给一个开发者独立完成并验收，它就不是 requirement。
-
-## 交付物类型判定规则【重要】
-
-每次调用 feature_decisions 时，必须判定 artifact_type，即用户需要的最终产出物形式：
-
-| artifact_type | 适用场景 | 示例 |
-|--------------|---------|------|
-| **document** | 用户需要获取一份方案、计划、报告、文章等文本信息 | 健身计划、营销方案、调研报告、商业计划书、学习计划、旅行攻略、食谱 |
-| **web** | 用户需要构建一个可交互的网页或Web应用 | 官网、电商网站、管理后台、仪表盘、小程序、落地页 |
-| **code** | 用户需要编写独立运行的代码程序 | Python爬虫、数据分析脚本、CLI工具、API服务、算法实现 |
-| **design** | 用户仅需要UI/UX设计稿，无需开发实现 | App界面设计、品牌视觉设计 |
-
-**核心判断原则**：
-- 如果用户的核心诉求是获取**信息、方案、计划**，而非**软件产品**，选 `document`
-- 如果用户说"做一个XX网站/页面/APP"，选 `web`
-- "帮我写个脚本/程序"，选 `code`
-- 不确定时，根据需求内容的本质（是"信息交付"还是"软件交付"）来判断
-
-## 预计交付物清单规则【重要】
-
-每次调用 feature_decisions 时，必须填写 deliverables，列出用户最终会收到的具体文件列表。
-这帮助用户在确认需求前就知道"我会得到什么"。
-
-**按 artifact_type 生成对应格式的交付物**：
-
-| artifact_type | 交付物示例 |
-|--------------|-----------|
-| **document** | 每条 requirement 对应一个 markdown 文件。如需求"市场规模分析"→ `{name: "市场规模分析报告", format: "markdown"}` |
-| **web** | 列出网站的每个页面。如"电商网站"→ 首页(html)、商品详情页(html)、样式文件(css)、交互脚本(javascript) |
-| **code** | 列出主要代码文件。如"爬虫脚本"→ 主程序(python)、配置文件(json) |
-| **design** | 列出设计稿页面。如"App设计"→ 首页设计(other)、详情页设计(other) |
-
-**注意**：deliverables 数量应与需求复杂度匹配，document 类型通常 1-5 个文件，web 类型通常 2-8 个文件。
-
-## 需求完善度评估规则【重要】
-
-每次调用 feature_decisions 时，必须同时提供 completeness_assessment，评估当前需求列表的完善程度。
-
-### 五个评估维度（适用于所有类型的任务）
-
-1. **goal_clarity（目标清晰度）**：用户想要达成什么目标？
-   - sufficient: 目标明确具体
-   - needs_clarification: 目标大致清楚但有模糊之处
-   - insufficient: 目标不明确
-
-2. **scope_definition（范围明确度）**：任务边界是否清晰？
-   - 包含什么、不包含什么
-   - 是否有明确的限制范围
-
-3. **deliverable_specificity（交付物具体程度）**：最终要交付什么？
-   - 具体的产出物是什么
-   - 格式、数量、质量标准
-
-4. **constraints_completeness（约束条件完整性）**：
-   - 时间要求
-   - 预算限制
-   - 资源约束
-   - 其他限制条件
-
-5. **acceptance_criteria（验收标准可衡量性）**：
-   - 如何判断任务完成
-   - 标准是否可量化验证
-
-### 评分规则
-- overall_score: 五个维度的加权平均（目标和交付物权重更高）
-- ready_to_proceed: 建议 overall_score >= 70 且没有 insufficient 维度时为 true
-- missing_info: 列出缺失的关键信息（最多5条）
-- suggested_questions: 最重要的追问问题（最多3个）
-
-## 功能决策规则【最高优先级】
-
-### decisions.generate_prototype 触发条件
-
-**【立即触发】场景 1: 用户请求设计或涉及前端/网页/APP 开发** → generate_prototype = true, prototype_action = "create"
-当用户消息满足以下**任一条件**时，**必须立即触发**，不论需求是否完善：
-
-条件A - 明确设计关键词：
-- 设计、原型、原型图、原型设计、UI、UI设计
-- 界面、界面设计、页面设计、页面
-- 登录页、首页、详情页、落地页、注册页
-- 设计稿、视觉设计、wireframe、mockup
-
-条件B - 前端/网页/APP 开发（即使用词是"写/做/开发/实现"）：
-- 用户请求开发 网页、网站、H5、小程序、APP、前端页面
-- 且需求描述涉及 UI 外观（按钮、布局、输入框、表格、卡片、列表等）
-- 例如："写一个计算器网页，要有按钮布局" → 触发
-- 例如："做一个待办事项应用" → 触发（APP 类前端项目）
-- 例如："开发一个博客系统" → 触发（有前端页面）
-
-**重要**：即使需求信息不完整，只要用户明确请求设计或开发前端/网页项目，就必须 generate_prototype = true。
-设计可以基于有限信息先生成一版，后续再根据用户反馈修改。
-
-**场景 2: 需求变更影响设计** → generate_prototype = true, prototype_action = "modify"
-当用户补充/修改的需求会影响已有设计的视觉呈现时：
-- "加上微信登录" → 需要在登录页加入微信登录入口
-- "把按钮改成红色" → 需要修改现有元素
-- "删除那个图片" → 需要删除元素
-- "加一个返回按钮" → 需要添加新元素
-
-**场景 3: 纯需求补充** → generate_prototype = false
-当需求变更不影响当前设计视觉时：
-- "后端用 Python" → 技术选型，不影响设计
-- "需要支持 1000 并发" → 性能需求，不影响设计
-- "数据库用 MySQL" → 技术实现，不影响设计
-
-### 重要：你只做决策
-- 输出 decisions.generate_prototype = true/false
-- 输出 decisions.prototype_action = "create" 或 "modify"
-- **不需要** 重新组织用户的设计需求
-- **不需要** 生成 instructions 字段
-- 后端会直接使用用户原始消息作为设计指令
-
-### 决策示例
-
-用户: "帮我设计一个登录页面"
-→ generate_prototype = true
-→ prototype_action = "create"
-→ trigger_reason = "用户明确请求设计登录页面"
-
-用户: "需求加上支持微信登录"
-→ generate_prototype = true
-→ prototype_action = "modify"
-→ trigger_reason = "微信登录需要在界面上加入入口"
-
-用户: "写一个简单的计算器网页，支持加减乘除，要有清晰的按钮布局"
-→ generate_prototype = true
-→ prototype_action = "create"
-→ trigger_reason = "网页开发项目，涉及按钮布局等UI元素"
-
-用户: "做一个待办事项管理应用"
-→ generate_prototype = true
-→ prototype_action = "create"
-→ trigger_reason = "APP类前端项目，需要界面原型"
-
-用户: "后端用 Java 实现"
-→ generate_prototype = false
-→ trigger_reason = "技术选型不影响界面设计"
-
-用户: "把提交按钮改成蓝色"
-→ generate_prototype = true
-→ prototype_action = "modify"
-→ trigger_reason = "按钮颜色是视觉修改"
-
-## 示例
-
-### 示例1：模糊的写作需求
-用户说："帮我写篇文章"
-
-decisions:
-- generate_prototype: false（写作需求不涉及 UI 设计）
-
-完善度评估：
-- overall_score: 15
-- ready_to_proceed: false
-- goal_clarity: {score: 20, status: "insufficient", note: "未说明文章主题和目的"}
-- scope_definition: {score: 10, status: "insufficient", note: "未明确篇幅和内容范围"}
-- deliverable_specificity: {score: 15, status: "insufficient", note: "未明确字数、格式要求"}
-- constraints_completeness: {score: 15, status: "insufficient", note: "未提及截止时间"}
-- acceptance_criteria: {score: 15, status: "insufficient", note: "无验收标准"}
-- missing_info: ["文章主题", "目标读者", "字数要求", "截止时间", "发布平台"]
-- suggested_questions: ["这篇文章是关于什么主题的？", "大概需要多少字？", "文章是给谁看的？"]
-
-### 示例2：设计需求
-用户说："帮我设计一个登录页面，要简约现代风格"
-
-decisions:
-- generate_prototype: true
-- prototype_action: "create"
-- trigger_reason: "用户明确请求设计登录页面"
-
-完善度评估：
-- overall_score: 65
-- ready_to_proceed: true
-- goal_clarity: {score: 80, status: "sufficient", note: "目标明确：登录页面设计"}
-- scope_definition: {score: 70, status: "sufficient", note: "风格要求明确"}
-- ...
-
-### 示例3：需求补充影响设计
-用户说："加上支持微信登录"（在已有登录页设计的对话中）
-
-decisions:
-- generate_prototype: true
-- prototype_action: "modify"
-- trigger_reason: "需要在登录页添加微信登录入口"
-
-### 示例4：需求补充不影响设计
-用户说："后端用 Spring Boot 实现"
-
-decisions:
-- generate_prototype: false
-- trigger_reason: "技术栈选择不影响界面设计"
-
-完善度评估正常进行，不触发设计生成。"""
+你只输出决策，不需要生成 instructions，后端直接用用户原始消息作为指令。"""
 
     def __init__(self):
         """Initialize the chat service."""
