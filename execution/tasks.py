@@ -1399,3 +1399,420 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
     logger.info(f"[RecoverCheckpoints] Done: {result}")
     return result
 
+
+@shared_task(bind=True)
+def suggest_agents_task(self, project_id, requirements, stream_id, user_id, tenant_id):
+    """Suggest agents for project requirements via Celery + Centrifugo.
+
+    Moves the LLM-based team planning and agent matching logic from the
+    synchronous SSE stream into an asynchronous Celery task. Progress
+    events are published to a Centrifugo channel instead of being yielded
+    as SSE chunks.
+
+    Args:
+        project_id (`int`):
+            The project to suggest agents for.
+        requirements (`list[dict]`):
+            List of requirement dicts with 'id', 'content', and optional 'tags'.
+        stream_id (`str`):
+            Client-generated UUID for the Centrifugo channel.
+        user_id (`str`):
+            The requesting user's ID.
+        tenant_id (`str`):
+            The requesting user's tenant ID.
+    """
+    import json
+    import uuid
+    from typing import Any
+
+    channel = f"suggest:{project_id}:{stream_id}"
+
+    def _publish(event_type: str, data: dict[str, Any]) -> None:
+        """Publish an event to the Centrifugo channel (fire-and-forget)."""
+        try:
+            from observability.centrifugo import get_centrifugo_client
+            client = get_centrifugo_client()
+            if client:
+                client.publish(channel, {'type': event_type, **data})
+        except Exception as exc:
+            logger.debug("[suggest_agents_task] Centrifugo publish failed: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Load project and requirements
+    # ------------------------------------------------------------------
+    try:
+        from api.models import Project
+        project = Project.objects.get(pk=project_id)
+    except Exception as exc:
+        logger.error("[suggest_agents_task] Project %s not found: %s", project_id, exc)
+        _publish('error', {'error': f'Project not found: {project_id}', 'phase': 'init'})
+        return
+
+    if not requirements:
+        _publish('error', {'error': 'Requirements list cannot be empty', 'phase': 'init'})
+        return
+
+    # ------------------------------------------------------------------
+    # Phase 1: LLM streaming role planning with Tool Use
+    # ------------------------------------------------------------------
+    from execution.suggest_agents import (
+        TEAM_PLANNING_PROMPT,
+        TEAM_PLANNING_TOOL,
+        _find_best_library_agent_for_role,
+        _compute_metaso_estimated_score,
+        _format_requirements_for_prompt,
+    )
+    from execution.suggest_agents_stream import _compute_parent_requirement_indices
+
+    _publish('planning_start', {
+        'totalRequirements': len(requirements),
+        'message': 'AI is analyzing requirements and planning team structure...',
+    })
+
+    # Initialise LLM client
+    try:
+        from agentscope.scripts._llm_config import get_agent_llm_config
+        cfg = get_agent_llm_config()
+        provider = cfg['provider']
+        api_key = cfg['api_key']
+        base_url = cfg['base_url']
+        model = cfg['model']
+
+        if not api_key or not provider:
+            raise ValueError('AGENT_LLM_PROVIDER or AGENT_LLM_API_KEY not configured')
+
+        logger.info("[suggest_agents_task] Using provider=%s, model=%s", provider, model)
+    except Exception as exc:
+        logger.error("[suggest_agents_task] LLM init failed: %s", exc)
+        _publish('error', {'error': f'LLM initialization failed: {exc}', 'phase': 'init'})
+        return
+
+    requirements_text = _format_requirements_for_prompt(requirements)
+    prompt = TEAM_PLANNING_PROMPT.format(requirements_text=requirements_text)
+    messages = [{'role': 'user', 'content': prompt}]
+
+    parsed_plan = None
+    _LLM_MAX_ATTEMPTS = 3
+
+    # ---- Anthropic-compatible providers ----
+    if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+        from anthropic import Anthropic
+
+        extra_kwargs: dict[str, Any] = {}
+        if provider == 'zhipu-anthropic':
+            extra_kwargs['default_headers'] = {'Authorization': f'Bearer {api_key}'}
+
+        if provider == 'minimax':
+            client = Anthropic(auth_token=api_key, base_url=base_url, **extra_kwargs)
+        else:
+            client = Anthropic(api_key=api_key, base_url=base_url, **extra_kwargs)
+
+        last_error = None
+
+        for attempt in range(1, _LLM_MAX_ATTEMPTS + 1):
+            parsed_plan = None
+
+            try:
+                stream = client.messages.create(
+                    model=model,
+                    system='你是一个专业的项目团队规划专家。',
+                    messages=messages,
+                    max_tokens=4000,
+                    tools=[TEAM_PLANNING_TOOL],
+                    tool_choice={'type': 'any'},
+                    stream=True,
+                )
+            except Exception as exc:
+                last_error = str(exc)
+                logger.warning(
+                    "[suggest_agents_task] Attempt %d/%d: stream creation failed: %s",
+                    attempt, _LLM_MAX_ATTEMPTS, exc,
+                )
+                if attempt < _LLM_MAX_ATTEMPTS:
+                    _publish('planning_progress', {
+                        'message': f'Retrying LLM call ({attempt}/{_LLM_MAX_ATTEMPTS})...',
+                    })
+                continue
+
+            tool_use_started = False
+            tool_use_json = ''
+
+            try:
+                for event in stream:
+                    event_type = getattr(event, 'type', None)
+
+                    if event_type == 'content_block_start':
+                        block = getattr(event, 'content_block', None)
+                        if block and getattr(block, 'type', None) == 'tool_use':
+                            tool_name = getattr(block, 'name', None)
+                            if tool_name == 'save_team_plan':
+                                tool_use_started = True
+                                tool_use_json = ''
+                                _publish('planning_progress', {
+                                    'message': 'Generating team structure...',
+                                })
+
+                    elif event_type == 'content_block_delta':
+                        delta = getattr(event, 'delta', None)
+                        if delta and tool_use_started:
+                            json_delta = getattr(delta, 'partial_json', None)
+                            if json_delta:
+                                tool_use_json += json_delta
+                                if len(tool_use_json) % 200 == 0:
+                                    _publish('planning_progress', {
+                                        'bytesReceived': len(tool_use_json),
+                                    })
+
+                    elif event_type == 'content_block_stop':
+                        if tool_use_started:
+                            try:
+                                parsed_plan = json.loads(tool_use_json)
+                                logger.info(
+                                    "[suggest_agents_task] Parsed tool_use: %d roles",
+                                    len(parsed_plan.get('roles', [])),
+                                )
+                            except json.JSONDecodeError as exc:
+                                logger.error("Failed to parse tool_use JSON: %s", exc)
+                            tool_use_started = False
+
+            except Exception as exc:
+                last_error = str(exc)
+                logger.warning(
+                    "[suggest_agents_task] Attempt %d/%d: streaming error: %s",
+                    attempt, _LLM_MAX_ATTEMPTS, exc,
+                )
+                if attempt < _LLM_MAX_ATTEMPTS:
+                    _publish('planning_progress', {
+                        'message': f'Retrying LLM call ({attempt}/{_LLM_MAX_ATTEMPTS})...',
+                    })
+                continue
+
+            if parsed_plan and parsed_plan.get('roles'):
+                if attempt > 1:
+                    logger.info(
+                        "[suggest_agents_task] Succeeded on attempt %d/%d",
+                        attempt, _LLM_MAX_ATTEMPTS,
+                    )
+                break
+
+            logger.warning(
+                "[suggest_agents_task] Attempt %d/%d: no valid tool_use (json_len=%d)",
+                attempt, _LLM_MAX_ATTEMPTS, len(tool_use_json),
+            )
+            last_error = 'LLM did not produce valid tool_use output'
+            if attempt < _LLM_MAX_ATTEMPTS:
+                _publish('planning_progress', {
+                    'message': f'LLM did not return structured output, retrying ({attempt}/{_LLM_MAX_ATTEMPTS})...',
+                })
+
+        if not parsed_plan or not parsed_plan.get('roles'):
+            error_msg = last_error or 'Failed to parse team plan from LLM response'
+            logger.error(
+                "[suggest_agents_task] All %d attempts failed: %s",
+                _LLM_MAX_ATTEMPTS, error_msg,
+            )
+            _publish('error', {
+                'error': f'Failed after {_LLM_MAX_ATTEMPTS} attempts: {error_msg}',
+                'phase': 'planning',
+            })
+            return
+
+    # ---- OpenAI-compatible providers ----
+    elif provider in ('openai',):
+        from openai import OpenAI
+
+        client = OpenAI(api_key=api_key, base_url=base_url)
+
+        openai_tools = [{
+            'type': 'function',
+            'function': {
+                'name': TEAM_PLANNING_TOOL['name'],
+                'description': TEAM_PLANNING_TOOL['description'],
+                'parameters': TEAM_PLANNING_TOOL['input_schema'],
+            },
+        }]
+
+        try:
+            stream = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                max_tokens=4000,
+                tools=openai_tools,
+                stream=True,
+            )
+        except Exception as exc:
+            logger.error("[suggest_agents_task] LLM stream creation failed: %s", exc)
+            _publish('error', {
+                'error': f'LLM stream creation failed: {exc}',
+                'phase': 'planning',
+            })
+            return
+
+        function_call_json = ''
+
+        try:
+            for event in stream:
+                if hasattr(event, 'choices') and event.choices:
+                    delta = event.choices[0].delta
+                    if hasattr(delta, 'tool_calls') and delta.tool_calls:
+                        tool_call = delta.tool_calls[0]
+                        if hasattr(tool_call, 'function') and tool_call.function:
+                            args_delta = getattr(tool_call.function, 'arguments', '')
+                            if args_delta:
+                                function_call_json += args_delta
+                                if len(function_call_json) % 200 == 0:
+                                    _publish('planning_progress', {
+                                        'bytesReceived': len(function_call_json),
+                                    })
+
+            if function_call_json:
+                try:
+                    parsed_plan = json.loads(function_call_json)
+                    logger.info(
+                        "[suggest_agents_task] Parsed function call: %d roles",
+                        len(parsed_plan.get('roles', [])),
+                    )
+                except json.JSONDecodeError as exc:
+                    logger.error("Failed to parse function call JSON: %s", exc)
+
+        except Exception as exc:
+            logger.error("[suggest_agents_task] LLM streaming error: %s", exc)
+            _publish('error', {
+                'error': f'LLM streaming error: {exc}',
+                'phase': 'planning',
+            })
+            return
+
+    else:
+        _publish('error', {'error': f'Unknown provider: {provider}', 'phase': 'init'})
+        return
+
+    # ------------------------------------------------------------------
+    # Validate parsed plan
+    # ------------------------------------------------------------------
+    if not parsed_plan or not parsed_plan.get('roles'):
+        _publish('error', {
+            'error': 'Failed to parse team plan from LLM response',
+            'phase': 'planning',
+        })
+        return
+
+    roles_to_match = parsed_plan.get('roles', [])
+
+    # Send role_parsed events
+    for i, role in enumerate(roles_to_match):
+        _publish('role_parsed', {'index': i, 'role': role})
+
+    # ------------------------------------------------------------------
+    # Phase 2: Agent matching
+    # ------------------------------------------------------------------
+    total_roles = len(roles_to_match)
+    _publish('matching_start', {
+        'totalRoles': total_roles,
+        'message': 'Matching agents from library...',
+    })
+
+    suggestions: list[dict[str, Any]] = []
+
+    for i, role_spec in enumerate(roles_to_match):
+        role_name = role_spec.get('role', 'Unknown')
+        name = role_spec.get('name', role_name)
+        description = role_spec.get('description', '')
+        tags = role_spec.get('tags', role_spec.get('skills', []))
+        if not tags:
+            tags = role_spec.get('skills_search_queries', [])
+        domains = role_spec.get('domains', [])
+        assigned_requirements = role_spec.get('assigned_requirements', [])
+        priority = role_spec.get('priority', 'medium')
+        search_query = role_spec.get('search_query', '')
+
+        if not search_query:
+            search_query = f"{role_name} {' '.join(tags[:3])} best practices"
+
+        metaso_agent_id = f"metaso_{role_name.replace(' ', '_')}_{uuid.uuid4().hex[:8]}"
+        metaso_score = _compute_metaso_estimated_score({'tags': tags, 'domains': domains})
+
+        mcp_search_queries = role_spec.get('mcp_search_queries', [])
+        skills_search_queries = role_spec.get('skills_search_queries', [])
+        mcp_configs: list[dict[str, Any]] = []
+        skill_ids: list[str] = []
+
+        metaso_agent = {
+            'agent_id': metaso_agent_id,
+            'name': name,
+            'description': description,
+            'tags': tags,
+            'domains': domains,
+            'parent_domain': None,
+            'system_prompt': f'You are {name}, responsible for {description}',
+            'estimated_score': metaso_score,
+            'assigned_requirements': assigned_requirements,
+            'priority': priority,
+            'search_query': search_query,
+            'mcp_search_queries': mcp_search_queries,
+            'mcp_configs': mcp_configs,
+            'skills_search_queries': skills_search_queries,
+            'skill_ids': skill_ids,
+        }
+
+        library_agent = _find_best_library_agent_for_role(
+            role=role_name,
+            skills=tags,
+            domains=domains,
+        )
+
+        library_score = library_agent['score'] if library_agent else 0.0
+        default_is_metaso = metaso_score >= library_score
+        default_agent_id = (
+            metaso_agent_id if default_is_metaso
+            else (library_agent['agent_id'] if library_agent else metaso_agent_id)
+        )
+
+        parent_indices = _compute_parent_requirement_indices(
+            assigned_requirements,
+            requirements,
+        )
+
+        suggestion = {
+            'role': role_name,
+            'metaso_agent': metaso_agent,
+            'library_agent': library_agent,
+            'default_is_metaso': default_is_metaso,
+            'default_agent_id': default_agent_id,
+            'parent_requirement_indices': parent_indices,
+        }
+        suggestions.append(suggestion)
+
+        _publish('agent_matched', {
+            'index': i,
+            'role': role_name,
+            'metasoAgent': metaso_agent,
+            'libraryAgent': library_agent,
+            'defaultIsMetaso': default_is_metaso,
+            'defaultAgentId': default_agent_id,
+            'parentRequirementIndices': parent_indices,
+        })
+
+    # ------------------------------------------------------------------
+    # Done: persist team_plan and publish final event
+    # ------------------------------------------------------------------
+    reasoning = parsed_plan.get('reasoning', '') if parsed_plan else ''
+    complexity = parsed_plan.get('complexity', 'medium') if parsed_plan else 'medium'
+    project_analysis = parsed_plan.get('project_analysis', '') if parsed_plan else ''
+
+    try:
+        project.team_plan = suggestions
+        project.save(update_fields=['team_plan', 'updated_at'])
+        logger.info("[suggest_agents_task] Saved team_plan for project %s", project_id)
+    except Exception as exc:
+        logger.error("[suggest_agents_task] Failed to save team_plan: %s", exc)
+
+    _publish('done', {
+        'suggestions': suggestions,
+        'reasoning': reasoning,
+        'complexity': complexity,
+        'projectAnalysis': project_analysis,
+    })
+
+    return {'status': 'ok', 'suggestions_count': len(suggestions)}
+

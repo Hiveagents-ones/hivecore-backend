@@ -29,8 +29,6 @@ from .views import (
     UserAssistantMemoryView,
     UserAssistantView,
 )
-from .services.design.sse_view import DesignSSEView
-
 router = DefaultRouter()
 # Core resources
 router.register(r"agents", AgentViewSetExtended, basename="agent")
@@ -72,6 +70,4 @@ urlpatterns = [
     # User Assistant endpoints
     path("assistant/", UserAssistantView.as_view(), name="user-assistant"),
     path("assistant/memory/", UserAssistantMemoryView.as_view(), name="user-assistant-memory"),
-    # Design session SSE stream
-    path("design/sessions/<uuid:pk>/stream/", DesignSSEView.as_view(), name="design-session-stream"),
 ]

@@ -1,0 +1,47 @@
+# HiveCore Celery Chat Worker - systemd service
+# Dedicated gevent worker for chat and suggest-agents tasks (I/O-bound LLM calls).
+# Deploy to: /etc/systemd/system/celery-chat.service
+# After update: sudo systemctl daemon-reload && sudo systemctl restart celery-chat
+#
+# Uses gevent pool (-P gevent) for efficient concurrent I/O.
+# CELERY_WORKER_POOL=gevent triggers monkey-patch in backend/celery.py:5-7.
+# Queue name includes HIVECORE_ENV prefix for staging/prod isolation.
+
+[Unit]
+Description=HiveCore Celery Chat Worker (gevent)
+After=network.target redis.service postgresql.service
+Wants=redis.service
+
+[Service]
+Type=simple
+User=ec2-user
+Group=ec2-user
+WorkingDirectory=/opt/hivecore
+Environment=DJANGO_SETTINGS_MODULE=backend.settings
+Environment=DJANGO_ALLOW_ASYNC_UNSAFE=true
+Environment=C_FORCE_ROOT=0
+Environment=CELERY_WORKER_POOL=gevent
+Environment=HOME=/home/ec2-user
+Environment=PATH=/home/ec2-user/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+EnvironmentFile=/opt/hivecore/.env
+
+ExecStart=/bin/bash -c '/opt/hivecore/venv-uv/bin/celery -A backend worker \
+    --loglevel=INFO \
+    -Q ${HIVECORE_ENV:+${HIVECORE_ENV}-}chat \
+    -c 8 \
+    -P gevent \
+    -n chat-worker@%%h \
+    --max-memory-per-child=512000 \
+    --without-mingle --without-gossip'
+
+MemoryMax=4G
+
+Restart=always
+RestartSec=5
+
+# Graceful shutdown: allow workers to finish current task
+TimeoutStopSec=900
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

@@ -130,7 +130,7 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
     def _get_usage_stats(self, obj):
         """Get usage stats from UsageRecord as fallback.
 
-        来源: execution/sse.py:255-268
+        Fallback to UsageRecord when model fields are 0.
         """
         if not hasattr(self, '_usage_stats_cache'):
             self._usage_stats_cache = {}

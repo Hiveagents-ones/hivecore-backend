@@ -29,9 +29,6 @@ urlpatterns = [
     # Project stats
     path('project/<str:project_id>/stats/', views.ProjectStatsView.as_view(), name='project-stats'),
 
-    # SSE stream
-    path('stream/', views.SSEStreamView.as_view(), name='stream'),
-
     # Centrifugo connection token
     path('centrifugo/token/', views.CentrifugoTokenView.as_view(), name='centrifugo-token'),
 ]

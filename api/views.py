@@ -807,14 +807,17 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         return Response(response_data, status=status.HTTP_201_CREATED)
 
     @extend_schema(
-        summary="Stream chat with AA assistant",
+        summary="Start async chat with AA assistant",
         description="""
-        Stream chat response from AA assistant using Server-Sent Events (SSE).
+        Kick off an asynchronous chat with the AA assistant.
 
-        The response is streamed as a series of SSE events:
-        - event: token - Contains a text chunk
-        - event: done - Contains the final message and extracted requirements
-        - event: error - Contains error information
+        The endpoint validates the request, persists the user message,
+        and dispatches a Celery task that streams events via Centrifugo.
+
+        Returns immediately with a JSON payload containing:
+        - stream_id: identifier to subscribe to the Centrifugo channel
+        - user_message: the persisted user message
+        - channel: the Centrifugo channel name for real-time updates
         """,
         tags=["Conversations"],
         request=ChatRequestSerializer,
@@ -822,20 +825,14 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     )
     @action(detail=True, methods=["post"], url_path="chat-stream")
     def chat_stream(self, request, pk=None):
-        """Stream chat with AA assistant using SSE."""
-        import json
+        """Dispatch chat to Celery task; return stream coordinates."""
         import logging
-        from django.http import StreamingHttpResponse
-        from .chat_service import get_chat_service, FileAttachment as ServiceFileAttachment
+        import uuid
+
         from .services import DBAAMemoryStore
+        from .tasks.chat_tasks import chat_stream_task
 
         conversation = self.get_object()
-
-        # Initialize AA memory store for the current user
-        user_id = str(request.user.id)
-        session_id = f"conv_{conversation.id}"
-        project_id = conversation.project_id if hasattr(conversation, 'project_id') else None
-        memory_store = DBAAMemoryStore(session_id=session_id, project_id=project_id)
 
         # Validate request
         serializer = ChatRequestSerializer(data=request.data)
@@ -844,23 +841,11 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
         user_content = serializer.validated_data['content']
         file_ids = serializer.validated_data.get('file_ids', [])
-        stream_id = serializer.validated_data.get('stream_id', '')
+        stream_id = serializer.validated_data.get('stream_id', '') or str(uuid.uuid4())
 
-        # Build Centrifugo channel for dual-write (if stream_id provided)
-        centrifugo_channel = f"chat:{conversation.id}:{stream_id}" if stream_id else ''
+        user_id = str(request.user.id)
 
-        # Get conversation history with tool_use data for proper API message reconstruction
-        history = [
-            {
-                'type': msg.type,
-                'content': msg.content,
-                'tool_use_id': msg.tool_use_id,
-                'tool_use_input': msg.tool_use_input,
-            }
-            for msg in conversation.messages.order_by('created_at')
-        ]
-
-        # Create user message
+        # Create user message synchronously so client gets the ID immediately
         user_message = Message.objects.create(
             conversation=conversation,
             type='user',
@@ -868,498 +853,39 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         )
 
         # Save user message to AA memory
+        session_id = f"conv_{conversation.id}"
+        project_id = conversation.project_id if hasattr(conversation, 'project_id') else None
+        memory_store = DBAAMemoryStore(session_id=session_id, project_id=project_id)
         try:
             memory_store.append(user_id, 'user', user_content)
         except Exception as e:
             logging.getLogger(__name__).warning(f"Failed to save user message to AA memory: {e}")
 
-        # Process file attachments
-        attachments = []
-        if file_ids:
-            files = File.objects.filter(id__in=file_ids)
-            for file in files:
-                # If extraction is still processing, wait briefly
-                if file.content_status == "processing":
-                    import time
-                    for _ in range(6):
-                        time.sleep(1)
-                        file.refresh_from_db(fields=["content_status", "extracted_text", "content_summary"])
-                        if file.content_status != "processing":
-                            break
+        # Resolve tenant_id for potential design project auto-creation
+        tenant = getattr(request, 'tenant', None)
+        tenant_id = str(tenant.id) if tenant else None
 
-                # If still not ready, extract synchronously as fallback
-                if file.content_status in ("uploaded", "processing"):
-                    try:
-                        from api.tasks.file_processing import extract_file_content
-                        extract_file_content.apply(args=[file.id])
-                        file.refresh_from_db()
-                    except Exception as e:
-                        logging.getLogger(__name__).warning(
-                            f"Sync file extraction failed for {file.id}: {e}"
-                        )
-
-                text_content = file.extracted_text or ""
-                summary = file.content_summary or ""
-
-                attachment = MessageAttachment.objects.create(
-                    message=user_message,
-                    file=file,
-                    filename=file.name,
-                    file_type=file.file_type,
-                    text_content=text_content,
-                    summary=summary,
-                )
-                attachments.append(ServiceFileAttachment(
-                    id=file.id,
-                    filename=file.name,
-                    file_type=file.file_type,
-                    content=text_content or None,
-                    summary=summary or None,
-                ))
-
-        # Load AA memory from previous conversations for context
-        aa_memory_context = None
-        try:
-            aa_memory_context = memory_store.get_memory_for_context(
-                user_id,
-                session_limit=10,
-                exclude_session_id=session_id,
-            )
-        except Exception as e:
-            logging.getLogger(__name__).warning(f"Failed to load AA memory context: {e}")
-
-        # Get existing requirements for this conversation (include ID for incremental updates)
-        existing_requirements = []
-        for req in conversation.requirements.prefetch_related('delivery_standards').all():
-            existing_requirements.append({
-                'id': req.id,
-                'content': req.content,
-                'type': req.type,
-                'delivery_standards': [ds.content for ds in req.delivery_standards.all()],
-            })
-
-        def _cf_pub(event_type, data):
-            """Best-effort dual-write to Centrifugo."""
-            if not centrifugo_channel:
-                return
-            try:
-                from observability.centrifugo import get_centrifugo_client
-                client = get_centrifugo_client()
-                if client:
-                    client.publish(centrifugo_channel, {'type': event_type, **data})
-            except Exception:
-                pass
-
-        def event_stream():
-            chat_service = get_chat_service()
-            full_content = ""
-            requirements_data = []
-
-            # Phase 1: 发送"准备上下文"状态
-            status_data = {'phase': 'preparing', 'message': '正在准备上下文...'}
-            _cf_pub('status', status_data)
-            yield f"event: status\ndata: {json.dumps(status_data)}\n\n"
-
-            # Phase 2: 发送"分析需求"状态（LLM 即将开始推理）
-            status_data = {'phase': 'thinking', 'message': '正在分析需求...'}
-            _cf_pub('status', status_data)
-            yield f"event: status\ndata: {json.dumps(status_data)}\n\n"
-
-            first_token_sent = False
-
-            try:
-                for event in chat_service.chat_stream(
-                    history,
-                    user_content,
-                    attachments=attachments if attachments else None,
-                    aa_memory_context=aa_memory_context if aa_memory_context else None,
-                    existing_requirements=existing_requirements if existing_requirements else None,
-                ):
-                    if event['type'] == 'token':
-                        if not first_token_sent:
-                            first_token_sent = True
-                            # Phase 3: 收到首个 token，切换到"生成回复"阶段
-                            status_data = {'phase': 'streaming', 'message': '正在生成回复...'}
-                            _cf_pub('status', status_data)
-                            yield f"event: status\ndata: {json.dumps(status_data)}\n\n"
-                        full_content += event['content']
-                        data = {'content': event['content']}
-                        _cf_pub('token', data)
-                        yield f"event: token\ndata: {json.dumps(data)}\n\n"
-                    elif event['type'] == 'requirement_start':
-                        index = event.get('index', 0)
-                        # Phase 4: 首次出现 requirement_start 时，切换到"提取需求"阶段
-                        if index == 0:
-                            status_data = {'phase': 'extracting', 'message': '正在提取需求列表...'}
-                            _cf_pub('status', status_data)
-                            yield f"event: status\ndata: {json.dumps(status_data)}\n\n"
-                        data = {'index': index}
-                        _cf_pub('requirement_start', data)
-                        yield f"event: requirement_start\ndata: {json.dumps(data)}\n\n"
-                    elif event['type'] == 'requirement_token':
-                        content = event.get('content', '')
-                        index = event.get('index', 0)
-                        data = {'content': content, 'index': index}
-                        _cf_pub('requirement_token', data)
-                        yield f"event: requirement_token\ndata: {json.dumps(data)}\n\n"
-                    elif event['type'] == 'requirement_end':
-                        index = event.get('index', 0)
-                        data = {'index': index}
-                        _cf_pub('requirement_end', data)
-                        yield f"event: requirement_end\ndata: {json.dumps(data)}\n\n"
-                    elif event['type'] == 'requirement':
-                        requirement = event.get('requirement', {})
-                        index = event.get('index', 0)
-                        data = {'requirement': requirement, 'index': index}
-                        _cf_pub('requirement', data)
-                        yield f"event: requirement\ndata: {json.dumps(data)}\n\n"
-                    elif event['type'] == 'requirements':
-                        requirements_data = event.get('requirements', [])
-                        data = {'requirements': requirements_data}
-                        _cf_pub('requirements', data)
-                        yield f"event: requirements\ndata: {json.dumps(data)}\n\n"
-                    elif event['type'] == 'done':
-                        full_content = event['content']
-                        requirements_data = event.get('requirements', [])
-                        completeness_assessment = event.get('completeness_assessment')
-                        tool_use_id = event.get('tool_use_id', '')
-                        tool_use_input = event.get('tool_use_input')
-
-                        # Resolve project: conversation.project may be None if FK
-                        # wasn't set at creation. Fall back to reverse OneToOne lookup.
-                        project = conversation.project
-                        if project is None:
-                            project = getattr(conversation, 'as_main_project', None)
-                            if project:
-                                # Fix the missing FK for future lookups
-                                conversation.project = project
-                                conversation.save(update_fields=['project'])
-                                logging.getLogger(__name__).info(
-                                    f"Fixed conversation {conversation.id} project FK → {project.id}"
-                                )
-
-                        # Create assistant message with clean content and tool_use data
-                        assistant_message = Message.objects.create(
-                            conversation=conversation,
-                            type='assistant',
-                            content=full_content,
-                            tool_use_id=tool_use_id,
-                            tool_use_input=tool_use_input,
-                        )
-                        # Save assistant message to AA memory
-                        try:
-                            memory_store.append(user_id, 'assistant', full_content)
-                        except Exception as e:
-                            logging.getLogger(__name__).warning(f"Failed to save assistant message to AA memory: {e}")
-                        # Process requirements - incremental update based on ID
-                        requirements_created = []
-                        requirements_updated = []
-                        returned_ids = set()
-
-                        if requirements_data:
-                            for req in requirements_data:
-                                if not req.get('content'):
-                                    continue
-
-                                req_id = req.get('id')  # 从 LLM 返回的数据获取 ID
-
-                                if req_id:
-                                    # 更新已有需求
-                                    returned_ids.add(req_id)
-                                    try:
-                                        requirement = Requirement.objects.get(id=req_id, conversation=conversation)
-                                        requirement.content = req['content']
-                                        requirement.type = req.get('type', 'requirement')
-                                        requirement.save()
-                                        # 更新交付标准：先删除旧的，再创建新的
-                                        requirement.delivery_standards.all().delete()
-                                        for idx, ds_content in enumerate(req.get('delivery_standards', [])):
-                                            DeliveryStandard.objects.create(
-                                                requirement=requirement,
-                                                content=ds_content,
-                                                order=idx,
-                                            )
-                                        requirements_updated.append({
-                                            'id': requirement.id,
-                                            'content': requirement.content,
-                                            'type': requirement.type,
-                                            'delivery_standards': [
-                                                {'id': ds.id, 'content': ds.content, 'order': ds.order}
-                                                for ds in requirement.delivery_standards.all()
-                                            ],
-                                        })
-                                    except Requirement.DoesNotExist:
-                                        # ID 无效，当作新需求处理
-                                        req_id = None
-
-                                if not req_id:
-                                    # 去重：检查该对话中是否已有相同内容的需求
-                                    existing_req = Requirement.objects.filter(
-                                        conversation=conversation,
-                                        content=req['content'],
-                                    ).first()
-                                    if existing_req:
-                                        # 更新已有需求而非重复创建
-                                        existing_req.type = req.get('type', 'requirement')
-                                        existing_req.save()
-                                        existing_req.delivery_standards.all().delete()
-                                        for idx, ds_content in enumerate(req.get('delivery_standards', [])):
-                                            DeliveryStandard.objects.create(
-                                                requirement=existing_req,
-                                                content=ds_content,
-                                                order=idx,
-                                            )
-                                        requirements_updated.append({
-                                            'id': existing_req.id,
-                                            'content': existing_req.content,
-                                            'type': existing_req.type,
-                                            'delivery_standards': [
-                                                {'id': ds.id, 'content': ds.content, 'order': ds.order}
-                                                for ds in existing_req.delivery_standards.all()
-                                            ],
-                                        })
-                                    else:
-                                        # 真正的新需求，创建
-                                        requirement = Requirement.objects.create(
-                                            conversation=conversation,
-                                            content=req['content'],
-                                            type=req.get('type', 'requirement'),
-                                        )
-                                        for idx, ds_content in enumerate(req.get('delivery_standards', [])):
-                                            DeliveryStandard.objects.create(
-                                                requirement=requirement,
-                                                content=ds_content,
-                                                order=idx,
-                                            )
-                                        requirements_created.append({
-                                            'id': requirement.id,
-                                            'content': requirement.content,
-                                            'type': requirement.type,
-                                            'delivery_standards': [
-                                                {'id': ds.id, 'content': ds.content, 'order': ds.order}
-                                                for ds in requirement.delivery_standards.all()
-                                            ],
-                                        })
-
-                        # 注意：不删除未返回的需求（防止丢失）
-
-                        # 回填 tool_use_input 中 id=None 的需求为真实 DB ID
-                        if tool_use_input and isinstance(tool_use_input, dict) and 'requirements' in tool_use_input:
-                            id_updated = False
-                            all_processed = requirements_created + requirements_updated
-                            for req_input in tool_use_input['requirements']:
-                                if req_input.get('id') is None and req_input.get('content'):
-                                    for processed in all_processed:
-                                        if processed['content'] == req_input['content']:
-                                            req_input['id'] = processed['id']
-                                            id_updated = True
-                                            break
-                            if id_updated:
-                                assistant_message.tool_use_input = tool_use_input
-                                assistant_message.save(update_fields=['tool_use_input'])
-
-                        # Ensure project.main_conversation is set
-                        if project and not project.main_conversation_id:
-                            project.main_conversation = conversation
-                            project.save(update_fields=['main_conversation'])
-
-                        # Save completeness assessment to conversation
-                        # Also persist artifact_type and project_name here so
-                        # they survive until the Project is created (which
-                        # happens AFTER the conversation finishes).
-                        artifact_type = event.get('artifact_type')
-                        project_name = event.get('project_name')
-                        deliverables = event.get('deliverables')
-                        assessment = completeness_assessment or conversation.completeness_assessment or {}
-                        if artifact_type:
-                            assessment['artifact_type'] = artifact_type
-                        if project_name:
-                            assessment['project_name'] = project_name
-                        if deliverables:
-                            assessment['deliverables'] = deliverables
-                        if assessment:
-                            conversation.completeness_assessment = assessment
-                            conversation.save(update_fields=['completeness_assessment', 'updated_at'])
-
-                        # If project already exists, copy directly
-                        if project_name and project:
-                            current_name = project.name
-                            if current_name.startswith('项目 ') or not current_name:
-                                project.name = project_name
-                                project.save(update_fields=['name'])
-                                logging.getLogger(__name__).info(f"Updated project name to: {project_name}")
-
-                        if artifact_type and project:
-                            valid_types = {'web', 'document', 'code', 'design'}
-                            if artifact_type in valid_types:
-                                project.artifact_type = artifact_type
-                                project.save(update_fields=['artifact_type', 'updated_at'])
-                                logging.getLogger(__name__).info(f"Updated project artifact_type to: {artifact_type}")
-
-                        done_data = {
-                            'user_message': {'id': user_message.id, 'type': 'user', 'content': user_content},
-                            'assistant_message': {'id': assistant_message.id, 'type': 'assistant', 'content': full_content},
-                            'requirements_created': requirements_created,
-                            'requirements_updated': requirements_updated,
-                            'completeness_assessment': completeness_assessment,
-                            'project_name': project_name,
-                            'deliverables': deliverables,
-                        }
-                        _cf_pub('done', done_data)
-                        yield f"event: done\ndata: {json.dumps(done_data)}\n\n"
-                    elif event['type'] == 'feature_decisions':
-                        decisions = event.get('decisions', {})
-
-                        data = {'decisions': decisions}
-                        _cf_pub('feature_decisions', data)
-                        yield f"event: feature_decisions\ndata: {json.dumps(data)}\n\n"
-
-                        # 2. 根据决策分发任务
-                        if decisions.get('generate_prototype'):
-                            # 使用用户原始消息作为设计指令（核心改动！）
-                            instructions = user_content  # 直接使用用户输入，不用 AA 重组
-                            action = decisions.get('prototype_action', 'create')
-
-                            # For modify, look up existing design session from conversation
-                            session_id = None
-                            if action == 'modify':
-                                from api.models import DesignSession as _DS
-                                try:
-                                    existing = _DS.objects.filter(
-                                        conversation=conversation,
-                                        status__in=['active', 'completed'],
-                                    ).latest('updated_at')
-                                    session_id = str(existing.id)
-                                    logging.getLogger(__name__).info(f"[feature_decisions] Reusing existing design session: {session_id}")
-                                except _DS.DoesNotExist:
-                                    logging.getLogger(__name__).info("[feature_decisions] No existing session for modify, falling back to create")
-                                    action = 'create'
-
-                            try:
-                                from api.services.design.tools import design_prototype_tool
-                                import asyncio
-
-                                logging.getLogger(__name__).info(f"[feature_decisions] Triggering design: action={action}, instructions={instructions[:50]}...")
-
-                                # Get project and tenant info, create if needed
-                                project = conversation.project
-                                tenant = getattr(request, 'tenant', None)
-                                if not project:
-                                    # Auto-create project for design
-                                    logging.getLogger(__name__).info("[feature_decisions] Creating project for conversation")
-                                    project = Project.objects.create(
-                                        name=f"设计项目 {conversation.id}",
-                                        description="自动创建的设计项目",
-                                        tenant=tenant,
-                                    )
-                                    conversation.project = project
-                                    conversation.save(update_fields=['project'])
-                                    logging.getLogger(__name__).info(f"[feature_decisions] Created project {project.id}")
-
-                                tenant_id = str(project.tenant_id) if project.tenant_id else (str(tenant.id) if tenant else None)
-                                project_id = str(project.id)
-
-                                # Notify frontend that design is starting
-                                ds_data = {'action': action, 'instructions': instructions}
-                                _cf_pub('design_start', ds_data)
-                                yield f"event: design_start\ndata: {json.dumps(ds_data)}\n\n"
-
-                                # Execute design tool in background thread with keepalive
-                                import threading
-                                import queue as queue_mod
-
-                                result_queue = queue_mod.Queue()
-
-                                def _run_design_thread():
-                                    try:
-                                        _loop = asyncio.new_event_loop()
-                                        asyncio.set_event_loop(_loop)
-                                        try:
-                                            async def _collect():
-                                                async for resp in design_prototype_tool(
-                                                    action=action,
-                                                    instructions=instructions,
-                                                    conversation_id=str(conversation.id),
-                                                    project_id=project_id,
-                                                    tenant_id=tenant_id,
-                                                    session_id=session_id,
-                                                ):
-                                                    result_queue.put(('result', resp))
-                                                result_queue.put(('done', None))
-                                            _loop.run_until_complete(_collect())
-                                        finally:
-                                            _loop.close()
-                                    except Exception as _e:
-                                        result_queue.put(('error', _e))
-
-                                design_thread = threading.Thread(target=_run_design_thread, daemon=True)
-                                design_thread.start()
-
-                                # Process results with keepalive heartbeats
-                                while True:
-                                    try:
-                                        item = result_queue.get(timeout=15)
-                                        msg_type, payload = item
-                                        if msg_type == 'result':
-                                            response = payload
-                                            if response.content == "design_session_ready" and response.metadata:
-                                                # Session created, send sessionId to frontend early
-                                                ready_session_id = response.metadata.get('session_id')
-                                                logging.getLogger(__name__).info(f"[design_session_ready] session_id={ready_session_id}")
-                                                dsr_data = {'session_id': ready_session_id, 'action': action}
-                                                _cf_pub('design_session_ready', dsr_data)
-                                                yield f"event: design_session_ready\ndata: {json.dumps(dsr_data)}\n\n"
-                                            elif response.is_last:
-                                                design_data = {
-                                                    'content': response.content,
-                                                    'session_id': response.metadata.get('session_id') if response.metadata else None,
-                                                    'epgz_url': response.metadata.get('epgz_url') if response.metadata else None,
-                                                }
-                                                logging.getLogger(__name__).info(f"[design_done] session_id={design_data.get('session_id')}, epgz_url={design_data.get('epgz_url')[:50] if design_data.get('epgz_url') else None}")
-                                                _cf_pub('design_done', design_data)
-                                                yield f"event: design_done\ndata: {json.dumps(design_data)}\n\n"
-                                            else:
-                                                do_data = {'operation': response.content}
-                                                _cf_pub('design_operation', do_data)
-                                                yield f"event: design_operation\ndata: {json.dumps(do_data)}\n\n"
-                                        elif msg_type == 'done':
-                                            break
-                                        elif msg_type == 'error':
-                                            raise payload
-                                    except queue_mod.Empty:
-                                        # Send SSE keepalive comment to prevent ALB idle timeout
-                                        yield f": keepalive\n\n"
-
-                            except ImportError as e:
-                                logging.getLogger(__name__).warning(f"[feature_decisions] Design tools not available: {e}")
-                                de_data = {'error': 'Design tools not available'}
-                                _cf_pub('design_error', de_data)
-                                yield f"event: design_error\ndata: {json.dumps(de_data)}\n\n"
-                            except Exception as e:
-                                logging.getLogger(__name__).exception("[feature_decisions] Error executing design tool")
-                                de_data = {'error': str(e)}
-                                _cf_pub('design_error', de_data)
-                                yield f"event: design_error\ndata: {json.dumps(de_data)}\n\n"
-
-                        # 预留：处理 generate_image
-                        if decisions.get('generate_image'):
-                            # TODO: 调用生图服务
-                            logging.getLogger(__name__).info("[feature_decisions] generate_image=true (not implemented yet)")
-
-                    elif event['type'] == 'error':
-                        err_data = {'error': event['content']}
-                        _cf_pub('error', err_data)
-                        yield f"event: error\ndata: {json.dumps(err_data)}\n\n"
-            except Exception as e:
-                yield f"event: error\ndata: {json.dumps({'error': str(e)})}\n\n"
-
-        response = StreamingHttpResponse(
-            event_stream(),
-            content_type='text/event-stream',
+        # Dispatch background task
+        chat_stream_task.delay(
+            conversation_id=conversation.id,
+            content=user_content,
+            file_ids=file_ids,
+            stream_id=stream_id,
+            user_id=user_id,
+            user_message_id=user_message.id,
+            tenant_id=tenant_id,
         )
-        response['Cache-Control'] = 'no-cache'
-        response['X-Accel-Buffering'] = 'no'
-        return response
+
+        channel = f"chat:{conversation.id}:{stream_id}"
+        return Response({
+            'stream_id': stream_id,
+            'user_message': {
+                'id': user_message.id,
+                'type': 'user',
+                'content': user_content,
+            },
+            'channel': channel,
+        })
 
     @extend_schema(
         summary="Extract requirements from conversation",
@@ -2830,7 +2356,6 @@ class DesignSessionViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         GET /api/v1/design/sessions/                    - List sessions
         GET /api/v1/design/sessions/{id}/               - Get session details
         POST /api/v1/design/sessions/                   - Create session
-        GET /api/v1/design/sessions/{id}/stream/        - SSE stream (via sse_view)
         POST /api/v1/design/sessions/{id}/apply-op/     - Apply single operation
     """
 

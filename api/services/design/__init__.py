@@ -4,7 +4,6 @@
 This module provides:
 - DesignStateManager: Manages design state and operations
 - PencilGenerator: Generates EPGZ files from design state
-- DesignSSEView: SSE endpoint for streaming design updates
 - design_prototype_tool: Tool for LLM to generate/modify designs
 """
 

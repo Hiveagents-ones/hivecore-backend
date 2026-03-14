@@ -16,7 +16,6 @@ from .views import (
     InfoGatherCallbackView,
     ExecutionTopologyView,
 )
-from .sse import ExecutionSSEView, ActiveExecutionsSSEView
 from .preview_views import (
     PreviewStatusView,
     PreviewStopView,
@@ -34,9 +33,6 @@ router.register(r'selections', AgentSelectionDecisionViewSet, basename='agent-se
 urlpatterns = [
     path('', include(router.urls)),
     path('active/', ActiveExecutionsView.as_view(), name='execution-active'),
-    # SSE endpoints for real-time updates
-    path('stream/', ActiveExecutionsSSEView.as_view(), name='execution-stream'),
-    path('rounds/<uuid:pk>/stream/', ExecutionSSEView.as_view(), name='execution-round-stream'),
     # Topology endpoint for monitoring flow diagram
     path('rounds/<uuid:pk>/topology/', ExecutionTopologyView.as_view(), name='execution-topology'),
     # Internal callback for async tool execution

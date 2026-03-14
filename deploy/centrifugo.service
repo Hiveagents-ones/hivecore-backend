@@ -1,0 +1,22 @@
+# Centrifugo real-time messaging server - systemd service
+# Deploy to: /etc/systemd/system/centrifugo.service
+# After update: sudo systemctl daemon-reload && sudo systemctl restart centrifugo
+#
+# Config file must have actual secrets (Centrifugo v5 does NOT support ${ENV_VAR}).
+# Generate secrets: openssl rand -hex 32
+
+[Unit]
+Description=Centrifugo Real-time Messaging Server
+After=network.target
+
+[Service]
+Type=simple
+User=ec2-user
+Group=ec2-user
+ExecStart=/usr/local/bin/centrifugo -c /opt/hivecore/deploy/centrifugo.json
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

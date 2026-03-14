@@ -760,20 +760,21 @@ class SuggestAgentsView(APIView):
 
 
 class SuggestAgentsStreamView(APIView):
-    """Stream agent suggestions for project requirements using SSE.
+    """Trigger async agent suggestion via Celery + Centrifugo.
 
     POST /api/v1/projects/{id}/suggest-agents-stream/
+
+    Returns 202 Accepted with a ``stream_id`` and ``channel`` that the
+    frontend uses to subscribe to Centrifugo for real-time progress events.
     """
 
     permission_classes = [IsAuthenticatedOrAPIKey]
 
     def post(self, request, project_id):
-        import json as _json
-        import re as _re
         from api.models import Project
-        from django.http import StreamingHttpResponse
+        from django.http import JsonResponse
         from .serializers import SuggestAgentsRequestSerializer
-        from .suggest_agents_stream import suggest_agents_stream
+        from .tasks import suggest_agents_task
 
         # Get project
         project = get_object_or_404(Project, pk=project_id)
@@ -783,7 +784,7 @@ class SuggestAgentsStreamView(APIView):
         if tenant and project.tenant and project.tenant != tenant:
             return Response(
                 {'error': 'Access denied'},
-                status=status.HTTP_403_FORBIDDEN
+                status=status.HTTP_403_FORBIDDEN,
             )
 
         # Validate input
@@ -794,55 +795,28 @@ class SuggestAgentsStreamView(APIView):
         requirements = serializer.validated_data['requirements']
         stream_id = serializer.validated_data.get('stream_id', '')
 
-        # Build Centrifugo channel for dual-write
-        cf_channel = f"suggest:{project_id}:{stream_id}" if stream_id else ''
+        if not stream_id:
+            import uuid as _uuid
+            stream_id = str(_uuid.uuid4())
 
-        def _cf_pub(event_type, data):
-            if not cf_channel:
-                return
-            try:
-                from observability.centrifugo import get_centrifugo_client
-                client = get_centrifugo_client()
-                if client:
-                    client.publish(cf_channel, {'type': event_type, **data})
-            except Exception:
-                pass
+        channel = f"suggest:{project_id}:{stream_id}"
 
-        # SSE event regex: "event: xxx\ndata: {...}\n\n"
-        _sse_re = _re.compile(r'^event: (\S+)\ndata: (.+)\n\n$', _re.DOTALL)
+        user_id = str(request.user.pk) if request.user and request.user.is_authenticated else ''
+        tenant_id = str(tenant.pk) if tenant else ''
 
-        def _dual_write_stream():
-            for chunk in suggest_agents_stream(requirements):
-                yield chunk
-                # Parse SSE string: persist team_plan + publish to Centrifugo
-                if isinstance(chunk, str):
-                    m = _sse_re.match(chunk)
-                    if m:
-                        event_type = m.group(1)
-                        # Save team_plan when SSE completes
-                        if event_type == "done":
-                            try:
-                                data = _json.loads(m.group(2))
-                                project.team_plan = data.get("suggestions", [])
-                                project.save(update_fields=["team_plan", "updated_at"])
-                            except Exception:
-                                pass
-                        # Publish to Centrifugo
-                        if cf_channel:
-                            try:
-                                _cf_pub(event_type, _json.loads(m.group(2)))
-                            except Exception:
-                                pass
-
-        # Return streaming response
-        response = StreamingHttpResponse(
-            _dual_write_stream(),
-            content_type='text/event-stream',
+        # Dispatch Celery task
+        suggest_agents_task.delay(
+            project_id=project_id,
+            requirements=requirements,
+            stream_id=stream_id,
+            user_id=user_id,
+            tenant_id=tenant_id,
         )
-        response['Cache-Control'] = 'no-cache'
-        response['X-Accel-Buffering'] = 'no'
-        response['Connection'] = 'keep-alive'
-        return response
+
+        return JsonResponse(
+            {'stream_id': stream_id, 'channel': channel},
+            status=202,
+        )
 
 
 class GenerateAvatarsView(APIView):

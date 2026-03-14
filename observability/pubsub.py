@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """Redis pub/sub utilities for real-time event streaming.
 
-This module provides a unified interface for publishing and subscribing
-to real-time events via Redis pub/sub.
+This module provides a unified interface for publishing real-time events
+via Redis pub/sub and Centrifugo. SSE subscribe functions have been removed
+in favour of Centrifugo WebSocket delivery.
 
 Usage:
     # Publishing events
@@ -10,12 +11,6 @@ Usage:
 
     publish_event(tenant_id, 'agent_start', {'agent': 'Builder', 'task': 'Create component'})
     publish_execution_progress(execution_round_id, 'running', progress=50)
-
-    # Subscribing (in SSE view)
-    from observability.pubsub import subscribe_events
-
-    for event in subscribe_events(tenant_id):
-        yield f"event: {event['type']}\\ndata: {json.dumps(event['data'])}\\n\\n"
 """
 import json
 import logging
@@ -136,11 +131,16 @@ def publish_event(
 
         # Dual-write to Centrifugo
         centrifugo_data = {'type': event_type, **data}
+        if project_id:
+            centrifugo_data['project_id'] = project_id
         if execution_round_id:
+            centrifugo_data['execution_round_id'] = execution_round_id
             _publish_to_centrifugo(
                 f"execution:{execution_round_id}",
                 centrifugo_data,
             )
+        # Publish to tenant-level observability channel
+        _publish_to_centrifugo(f"sse:{tenant_id}", centrifugo_data)
 
         return True
 
@@ -1161,86 +1161,6 @@ def publish_artifact_event(
     )
 
 
-def subscribe_events(
-    tenant_id: str,
-    timeout: float = 0,
-) -> Generator[dict[str, Any], None, None]:
-    """Subscribe to events for a tenant.
-
-    Args:
-        tenant_id: Tenant UUID string.
-        timeout: Timeout in seconds (0 = no timeout).
-
-    Yields:
-        dict: Event messages with 'type' and 'data' keys.
-    """
-    client = _get_redis_client()
-    if not client:
-        return
-
-    try:
-        pubsub = client.pubsub()
-        pubsub.subscribe(f"sse:{tenant_id}")
-
-        for message in pubsub.listen():
-            if message['type'] == 'message':
-                try:
-                    yield json.loads(message['data'])
-                except json.JSONDecodeError:
-                    pass
-
-    except Exception as e:
-        logger.warning(f"Error in subscribe_events: {e}")
-
-
-def subscribe_execution(
-    execution_round_id: str,
-    timeout: float = 15.0,
-) -> Generator[dict[str, Any] | None, None, None]:
-    """Subscribe to events for a specific execution round.
-
-    Args:
-        execution_round_id: Execution round UUID string.
-        timeout: Timeout in seconds for get_message. When timeout occurs,
-                 yields None to allow caller to send heartbeat. Default 15s.
-
-    Yields:
-        dict | None: Event messages with 'type' and 'data' keys,
-                     or None on timeout (for heartbeat).
-    """
-    client = _get_redis_client()
-    if not client:
-        return
-
-    try:
-        pubsub = client.pubsub()
-        pubsub.subscribe(f"execution:{execution_round_id}")
-
-        while True:
-            # Use get_message with timeout instead of blocking listen()
-            message = pubsub.get_message(timeout=timeout)
-
-            if message is None:
-                # Timeout - yield None to signal heartbeat needed
-                yield None
-                continue
-
-            if message['type'] == 'message':
-                try:
-                    yield json.loads(message['data'])
-                except json.JSONDecodeError:
-                    pass
-            # Ignore subscribe/unsubscribe confirmation messages
-
-    except GeneratorExit:
-        # Client disconnected, clean up
-        try:
-            pubsub.unsubscribe()
-            pubsub.close()
-        except Exception:
-            pass
-    except Exception as e:
-        logger.warning(f"Error in subscribe_execution: {e}")
 
 
 def publish_filetree_updated(
@@ -1439,51 +1359,3 @@ def publish_design_completed(
     )
 
 
-def subscribe_design_session(
-    design_session_id: str,
-    timeout: float = 15.0,
-) -> Generator[dict[str, Any] | None, None, None]:
-    """Subscribe to events for a specific design session.
-
-    Args:
-        design_session_id: Design session UUID string.
-        timeout: Timeout in seconds for get_message. When timeout occurs,
-                 yields None to allow caller to send heartbeat. Default 15s.
-
-    Yields:
-        dict | None: Event messages with 'type' and 'data' keys,
-                     or None on timeout (for heartbeat).
-    """
-    client = _get_redis_client()
-    if not client:
-        return
-
-    try:
-        pubsub = client.pubsub()
-        pubsub.subscribe(f"design:{design_session_id}")
-
-        while True:
-            # Use get_message with timeout instead of blocking listen()
-            message = pubsub.get_message(timeout=timeout)
-
-            if message is None:
-                # Timeout - yield None to signal heartbeat needed
-                yield None
-                continue
-
-            if message['type'] == 'message':
-                try:
-                    yield json.loads(message['data'])
-                except json.JSONDecodeError:
-                    pass
-            # Ignore subscribe/unsubscribe confirmation messages
-
-    except GeneratorExit:
-        # Client disconnected, clean up
-        try:
-            pubsub.unsubscribe()
-            pubsub.close()
-        except Exception:
-            pass
-    except Exception as e:
-        logger.warning(f"Error in subscribe_design_session: {e}")

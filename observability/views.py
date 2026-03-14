@@ -16,7 +16,6 @@ from django.conf import settings
 from observability.pubsub import _extract_user_friendly_message
 
 logger = logging.getLogger(__name__)
-from django.http import StreamingHttpResponse
 from django.db.models import Sum, Avg, Count, Q
 from django.db.models.functions import TruncHour, TruncDay
 from django.utils import timezone
@@ -1073,74 +1072,6 @@ class ProjectStatsView(APIView):
             },
             'active_agents': active_agents,
         })
-
-
-# =============================================================================
-# SSE Stream (for real-time updates)
-# =============================================================================
-
-class SSEStreamView(APIView):
-    """Server-Sent Events stream for real-time updates.
-
-    GET /api/v1/observability/stream/?project=xxx
-
-    Requires Redis for pub/sub. Falls back to polling if Redis unavailable.
-    """
-
-    permission_classes = [IsAuthenticatedOrAPIKey]
-
-    def get(self, request):
-        tenant = getattr(request, 'tenant', None)
-        if not tenant:
-            return Response({'error': 'No tenant'}, status=status.HTTP_401_UNAUTHORIZED)
-
-        project_id = request.GET.get('project')
-
-        response = StreamingHttpResponse(
-            self._event_stream(tenant, project_id),
-            content_type='text/event-stream'
-        )
-        response['Cache-Control'] = 'no-cache'
-        response['X-Accel-Buffering'] = 'no'
-        return response
-
-    def _event_stream(self, tenant, project_id=None):
-        """Generate SSE event stream."""
-        import time
-
-        # Send initial connection event
-        yield f"event: connected\ndata: {json.dumps({'status': 'ok'})}\n\n"
-
-        # Try Redis pub/sub
-        try:
-            import redis
-            redis_url = getattr(settings, 'REDIS_URL', None)
-            if redis_url:
-                r = redis.from_url(redis_url)
-                pubsub = r.pubsub()
-                pubsub.subscribe(f"sse:{tenant.id}")
-
-                for message in pubsub.listen():
-                    if message['type'] == 'message':
-                        try:
-                            data = json.loads(message['data'])
-
-                            # Filter by project if specified
-                            if project_id:
-                                msg_project = data.get('data', {}).get('project_id')
-                                if msg_project and msg_project != project_id:
-                                    continue
-
-                            event_type = data.get('type', 'message')
-                            yield f"event: {event_type}\ndata: {json.dumps(data['data'])}\n\n"
-                        except (json.JSONDecodeError, KeyError):
-                            pass
-
-        except Exception:
-            # Redis not available, use simple heartbeat
-            while True:
-                yield f"event: heartbeat\ndata: {json.dumps({'time': timezone.now().isoformat()})}\n\n"
-                time.sleep(30)
 
 
 class CentrifugoTokenView(APIView):
