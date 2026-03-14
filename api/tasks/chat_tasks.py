@@ -6,6 +6,7 @@ Each event is published to Centrifugo instead of yielded as an SSE line.
 """
 import json
 import logging
+import time
 
 from celery import shared_task
 
@@ -87,6 +88,8 @@ def chat_stream_task(
     def pub(event_type: str, data: dict) -> None:
         _publish(cf_client, channel, event_type, data)
 
+    t_task_start = time.monotonic()
+
     try:
         conversation = Conversation.objects.get(pk=conversation_id)
     except Conversation.DoesNotExist:
@@ -104,6 +107,7 @@ def chat_stream_task(
     memory_store = DBAAMemoryStore(session_id=session_id, project_id=project_id)
 
     # ── Build conversation history ──────────────────────────────────
+    t0 = time.monotonic()
     history = [
         {
             'type': msg.type,
@@ -113,17 +117,21 @@ def chat_stream_task(
         }
         for msg in conversation.messages.order_by('created_at')
     ]
+    history_tokens_estimate = sum(len(json.dumps(m, ensure_ascii=False)) for m in history) // 2
+    logger.info(
+        "[chat_task][perf] build_history: %.2fs, messages=%d, est_tokens=%d",
+        time.monotonic() - t0, len(history), history_tokens_estimate,
+    )
 
     # ── Process file attachments ────────────────────────────────────
+    t0 = time.monotonic()
     attachments = []
     if file_ids:
-        import time as _time
-
         files = File.objects.filter(id__in=file_ids)
         for file in files:
             if file.content_status == "processing":
                 for _ in range(6):
-                    _time.sleep(1)
+                    time.sleep(1)
                     file.refresh_from_db(fields=["content_status", "extracted_text", "content_summary"])
                     if file.content_status != "processing":
                         break
@@ -154,8 +162,13 @@ def chat_stream_task(
                 content=text_content or None,
                 summary=summary or None,
             ))
+    logger.info(
+        "[chat_task][perf] file_attachments: %.2fs, count=%d",
+        time.monotonic() - t0, len(attachments),
+    )
 
     # ── Load AA memory context ──────────────────────────────────────
+    t0 = time.monotonic()
     aa_memory_context = None
     try:
         aa_memory_context = memory_store.get_memory_for_context(
@@ -165,8 +178,10 @@ def chat_stream_task(
         )
     except Exception as e:
         logger.warning("Failed to load AA memory context: %s", e)
+    logger.info("[chat_task][perf] aa_memory: %.2fs", time.monotonic() - t0)
 
     # ── Existing requirements ───────────────────────────────────────
+    t0 = time.monotonic()
     existing_requirements = []
     for req in conversation.requirements.prefetch_related('delivery_standards').all():
         existing_requirements.append({
@@ -175,6 +190,16 @@ def chat_stream_task(
             'type': req.type,
             'delivery_standards': [ds.content for ds in req.delivery_standards.all()],
         })
+    logger.info(
+        "[chat_task][perf] existing_requirements: %.2fs, count=%d",
+        time.monotonic() - t0, len(existing_requirements),
+    )
+
+    t_prepare_done = time.monotonic()
+    logger.info(
+        "[chat_task][perf] PREPARE_TOTAL: %.2fs (conv=%d)",
+        t_prepare_done - t_task_start, conversation_id,
+    )
 
     # ── Stream from chat service & publish via Centrifugo ───────────
     chat_service = get_chat_service()
@@ -188,6 +213,9 @@ def chat_stream_task(
     pub('status', {'phase': 'thinking', 'message': '正在分析需求...'})
 
     first_token_sent = False
+    t_stream_start = time.monotonic()
+    t_first_token = None
+    t_first_requirement = None
 
     try:
         for event in chat_service.chat_stream(
@@ -200,6 +228,11 @@ def chat_stream_task(
             if event['type'] == 'token':
                 if not first_token_sent:
                     first_token_sent = True
+                    t_first_token = time.monotonic()
+                    logger.info(
+                        "[chat_task][perf] TTFT (time-to-first-token): %.2fs (conv=%d)",
+                        t_first_token - t_stream_start, conversation_id,
+                    )
                     pub('status', {'phase': 'streaming', 'message': '正在生成回复...'})
                 full_content += event['content']
                 pub('token', {'content': event['content']})
@@ -207,6 +240,11 @@ def chat_stream_task(
             elif event['type'] == 'requirement_start':
                 index = event.get('index', 0)
                 if index == 0:
+                    t_first_requirement = time.monotonic()
+                    logger.info(
+                        "[chat_task][perf] first_requirement_start: %.2fs from stream_start (conv=%d)",
+                        t_first_requirement - t_stream_start, conversation_id,
+                    )
                     pub('status', {'phase': 'extracting', 'message': '正在提取需求列表...'})
                 pub('requirement_start', {'index': index})
 
@@ -230,6 +268,15 @@ def chat_stream_task(
                 pub('requirements', {'requirements': requirements_data})
 
             elif event['type'] == 'done':
+                t_stream_done = time.monotonic()
+                logger.info(
+                    "[chat_task][perf] LLM_STREAM_TOTAL: %.2fs, text_len=%d, reqs=%d (conv=%d)",
+                    t_stream_done - t_stream_start,
+                    len(event.get('content', '')),
+                    len(event.get('requirements', [])),
+                    conversation_id,
+                )
+
                 full_content = event['content']
                 requirements_data = event.get('requirements', [])
                 completeness_assessment = event.get('completeness_assessment')
@@ -246,6 +293,7 @@ def chat_stream_task(
                         logger.info("Fixed conversation %s project FK -> %s", conversation.id, project.id)
 
                 # ── Create assistant message ────────────────────────
+                t_db_start = time.monotonic()
                 assistant_message = Message.objects.create(
                     conversation=conversation,
                     type='assistant',
@@ -392,6 +440,22 @@ def chat_stream_task(
                         project.artifact_type = artifact_type
                         project.save(update_fields=['artifact_type', 'updated_at'])
                         logger.info("Updated project artifact_type to: %s", artifact_type)
+
+                t_db_done = time.monotonic()
+                logger.info(
+                    "[chat_task][perf] DB_SAVE: %.2fs, created=%d, updated=%d (conv=%d)",
+                    t_db_done - t_db_start,
+                    len(requirements_created), len(requirements_updated),
+                    conversation_id,
+                )
+                logger.info(
+                    "[chat_task][perf] TASK_TOTAL: %.2fs | prepare=%.2fs llm=%.2fs db=%.2fs (conv=%d)",
+                    t_db_done - t_task_start,
+                    t_prepare_done - t_task_start,
+                    t_stream_done - t_stream_start,
+                    t_db_done - t_db_start,
+                    conversation_id,
+                )
 
                 # ── Publish done event ──────────────────────────────
                 done_data = {

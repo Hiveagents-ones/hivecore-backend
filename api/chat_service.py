@@ -1501,6 +1501,7 @@ decisions:
             - type='error': content is error message
         """
         import re
+        import time as _time
 
         client, provider = self._get_llm()
 
@@ -1521,8 +1522,18 @@ decisions:
             }
             return
 
+        t_build = _time.monotonic()
         messages = self._build_messages(
             conversation_history, user_message, attachments, aa_memory_context, existing_requirements
+        )
+        # Estimate input tokens: system + messages
+        _sys_len = len(messages[0]['content']) if messages else 0
+        _msgs_len = sum(
+            len(json.dumps(m, ensure_ascii=False)) for m in messages[1:]
+        )
+        logger.info(
+            "[chat_service][perf] build_messages: %.2fs, system_chars=%d, history_chars=%d, total_msgs=%d",
+            _time.monotonic() - t_build, _sys_len, _msgs_len, len(messages),
         )
 
         try:
@@ -1535,6 +1546,7 @@ decisions:
                 # Build tools list - 使用新的 feature_decisions 工具
                 tools = [FEATURE_DECISIONS_TOOL]
 
+                t_api_call = _time.monotonic()
                 stream = client.messages.create(
                     model=self._model,
                     system=system_message,
@@ -1544,6 +1556,10 @@ decisions:
                     stream=True,
                     tool_choice={"type": "any"},
                 )
+                logger.info(
+                    "[chat_service][perf] api_create: %.2fs (model=%s, provider=%s)",
+                    _time.monotonic() - t_api_call, self._model, provider,
+                )
 
                 full_text = ""
                 tool_use_json = ""
@@ -1551,6 +1567,9 @@ decisions:
                 current_block_type = None
                 current_tool_name = None
                 requirement_index = 0
+                _t_first_event = None
+                _t_first_text = None
+                _t_tool_use_start = None
 
                 # Variables to collect results from multiple tool calls
                 collected_requirements = []
@@ -1564,6 +1583,12 @@ decisions:
 
                 # Process Anthropic stream events
                 for event in stream:
+                    if _t_first_event is None:
+                        _t_first_event = _time.monotonic()
+                        logger.info(
+                            "[chat_service][perf] first_stream_event: %.2fs from api_create",
+                            _t_first_event - t_api_call,
+                        )
                     if not hasattr(event, 'type'):
                         continue
 
@@ -1578,11 +1603,22 @@ decisions:
                                 current_tool_name = block.name
                                 tool_use_id = getattr(block, 'id', '')  # Capture tool_use ID
                                 tool_use_json = ""
+                                _t_tool_use_start = _time.monotonic()
+                                logger.info(
+                                    "[chat_service][perf] tool_use_block_start: %.2fs from api_create (tool=%s)",
+                                    _t_tool_use_start - t_api_call, block.name,
+                                )
 
                     elif event.type == 'content_block_delta':
                         if hasattr(event, 'delta'):
                             delta = event.delta
                             if delta.type == 'text_delta' and hasattr(delta, 'text'):
+                                if _t_first_text is None:
+                                    _t_first_text = _time.monotonic()
+                                    logger.info(
+                                        "[chat_service][perf] TTFT: %.2fs from api_create",
+                                        _t_first_text - t_api_call,
+                                    )
                                 # Stream text content
                                 token = delta.text
                                 full_text += token
@@ -1754,6 +1790,16 @@ decisions:
                         current_block_type = None
 
                     elif event.type == 'message_stop':
+                        t_msg_stop = _time.monotonic()
+                        logger.info(
+                            "[chat_service][perf] message_stop: %.2fs total | text=%.2fs tool_use=%.2fs | text_len=%d tool_json_len=%d reqs=%d",
+                            t_msg_stop - t_api_call,
+                            (_t_tool_use_start or t_msg_stop) - t_api_call,
+                            t_msg_stop - (_t_tool_use_start or t_msg_stop),
+                            len(full_text),
+                            len(tool_use_json),
+                            len(collected_requirements),
+                        )
                         # Message complete - yield collected requirements if any
                         if collected_requirements or collected_tool_use_input:
                             content = full_text.strip()
@@ -1811,6 +1857,7 @@ decisions:
 
             else:
                 # OpenAI-compatible API with function calling (streaming)
+                t_api_call = _time.monotonic()
                 stream = client.chat.completions.create(
                     model=self._model,
                     messages=messages,
@@ -1820,13 +1867,24 @@ decisions:
                     tools=_OPENAI_FEATURE_DECISIONS_TOOLS,
                     tool_choice={"type": "function", "function": {"name": "feature_decisions"}},
                 )
+                logger.info(
+                    "[chat_service][perf] openai_api_create: %.2fs (model=%s, provider=%s)",
+                    _time.monotonic() - t_api_call, self._model, provider,
+                )
 
                 full_text = ""
                 tool_call_args = ""
                 tool_call_id = ""
                 has_tool_call = False
+                _t_first_chunk = None
 
                 for chunk in stream:
+                    if _t_first_chunk is None:
+                        _t_first_chunk = _time.monotonic()
+                        logger.info(
+                            "[chat_service][perf] openai_first_chunk: %.2fs from api_create",
+                            _t_first_chunk - t_api_call,
+                        )
                     if not chunk.choices:
                         continue
                     delta = chunk.choices[0].delta
@@ -1846,6 +1904,11 @@ decisions:
                                 tool_call_args += tc.function.arguments
 
                 # Parse function call result
+                t_openai_stream_done = _time.monotonic()
+                logger.info(
+                    "[chat_service][perf] openai_stream_total: %.2fs, text_len=%d, tool_args_len=%d",
+                    t_openai_stream_done - t_api_call, len(full_text), len(tool_call_args),
+                )
                 if has_tool_call and tool_call_args:
                     try:
                         tool_input = json.loads(tool_call_args)
