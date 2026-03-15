@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """Views for execution app."""
 import logging
+from decimal import Decimal
 
+from django.conf import settings
 from django.shortcuts import get_object_or_404
 from django.db import models
 
@@ -1361,7 +1363,7 @@ class ToolCallbackView(APIView):
                         total_cost_usd=total_cost_usd,
                         total_llm_calls=total_llm_calls,
                     )
-                    logger.info(f"[ToolCallback] Published execution_progress with usage: tokens={total_tokens}, cost=${total_cost_usd:.4f}")
+                    logger.info(f"[ToolCallback] Published execution_progress with usage: tokens={total_tokens}, cost=¥{total_cost_usd:.4f}")
                 except Exception as usage_err:
                     logger.debug(f"[ToolCallback] Failed to publish usage progress: {usage_err}")
 
@@ -1537,17 +1539,17 @@ class ToolCallbackView(APIView):
             logger.info(
                 f"[ToolCallback] Saved ClaudeCode UsageRecord: "
                 f"model={model_name}, input={input_tokens}, output={output_tokens}, "
-                f"cost=${total_cost_usd:.6f}"
+                f"cost_usd=${total_cost_usd:.6f}"
             )
 
-            # 从钱包扣除
+            # 从钱包扣除 (cost is already in CNY from pricing)
             if total_cost_usd > 0 and execution_round.tenant:
                 try:
                     from decimal import Decimal
                     from tenants.wallet import deduct_for_usage
                     deduct_for_usage(
                         tenant=execution_round.tenant,
-                        cost_usd=Decimal(str(total_cost_usd)),
+                        amount=Decimal(str(total_cost_usd)),
                         usage_record=usage_record,
                         execution_round=execution_round,
                         description=(
@@ -2119,7 +2121,7 @@ class InfoGatherCallbackView(APIView):
             logger.info(
                 f"[InfoGatherCallback] Saved UsageRecord: "
                 f"model={model_name}, in={input_tokens}, "
-                f"out={output_tokens}, cost=${total_cost_usd:.6f}"
+                f"out={output_tokens}, cost_usd=${total_cost_usd:.6f}"
             )
 
             if total_cost_usd > 0 and execution_round.tenant:
@@ -2128,7 +2130,7 @@ class InfoGatherCallbackView(APIView):
                     from tenants.wallet import deduct_for_usage
                     deduct_for_usage(
                         tenant=execution_round.tenant,
-                        cost_usd=Decimal(str(total_cost_usd)),
+                        amount=Decimal(str(total_cost_usd)),
                         usage_record=usage_record,
                         execution_round=execution_round,
                         description=(

@@ -160,7 +160,7 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
         return stats.get('total_tokens') or 0
 
     def get_total_cost_usd(self, obj):
-        """Get total cost with UsageRecord fallback."""
+        """Get total cost in CNY with UsageRecord fallback."""
         if obj.total_cost_usd:
             return float(obj.total_cost_usd)
         stats = self._get_usage_stats(obj)

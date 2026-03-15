@@ -202,7 +202,7 @@ def publish_execution_progress(
         'completed_tasks': completed_tasks,
         'total_tasks': total_tasks,
         'message': message,
-        # Usage statistics (snake_case to match frontend transformProgressData)
+        # Usage statistics (cost is in CNY from pricing)
         'total_tokens': total_tokens,
         'total_cost_usd': total_cost_usd,
         'total_llm_calls': total_llm_calls,

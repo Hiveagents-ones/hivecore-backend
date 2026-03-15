@@ -2,6 +2,7 @@
 Wallet service module for HiveCore.
 
 Provides wallet operations: deduction, deposit, balance check, initialization.
+All amounts are in CNY.
 """
 
 import logging
@@ -25,7 +26,7 @@ class InsufficientBalanceError(Exception):
 
 def deduct_for_usage(
     tenant: "Tenant",
-    cost_usd: Decimal,
+    amount: Decimal,
     usage_record=None,
     execution_round=None,
     description: str = "",
@@ -36,13 +37,13 @@ def deduct_for_usage(
 
     Args:
         tenant: Tenant instance.
-        cost_usd: Amount to deduct (USD).
+        amount: Amount to deduct (CNY).
         usage_record: Related UsageRecord (optional).
         execution_round: Related ExecutionRound (optional).
         description: Transaction description.
 
     Returns:
-        WalletTransaction record, or None if cost_usd <= 0.
+        WalletTransaction record, or None if amount <= 0.
 
     Note:
         This function does NOT reject deduction due to insufficient balance.
@@ -50,30 +51,30 @@ def deduct_for_usage(
     """
     from .models import Tenant, WalletTransaction
 
-    if cost_usd <= 0:
+    if amount <= 0:
         return None
 
     with transaction.atomic():
         # Lock tenant row to prevent concurrent deductions
         tenant = Tenant.objects.select_for_update().get(pk=tenant.pk)
 
-        tenant.wallet_balance -= cost_usd
+        tenant.wallet_balance -= amount
         tenant.save(update_fields=["wallet_balance", "updated_at"])
 
         txn = WalletTransaction.objects.create(
             tenant=tenant,
             transaction_type=WalletTransaction.TransactionType.DEDUCTION,
-            amount=-cost_usd,
+            amount=-amount,
             balance_after=tenant.wallet_balance,
             usage_record=usage_record,
             execution_round=execution_round,
-            description=description or f"Toolkit usage: ${cost_usd:.6f}",
+            description=description or f"Toolkit usage: ¥{amount:.6f}",
             source="toolkit",
         )
 
         logger.info(
-            f"[Wallet] Deducted ${cost_usd:.6f} from tenant {tenant.id}, "
-            f"balance: ${tenant.wallet_balance:.6f}"
+            f"[Wallet] Deducted ¥{amount:.6f} from tenant {tenant.id}, "
+            f"balance: ¥{tenant.wallet_balance:.6f}"
         )
 
         return txn
@@ -90,7 +91,7 @@ def add_balance(
 
     Args:
         tenant: Tenant instance.
-        amount: Amount to add (must be positive).
+        amount: Amount to add in CNY (must be positive).
         description: Transaction description.
         source: Transaction source (manual, payment, refund, etc.).
         transaction_type: Type of transaction (deposit, refund, adjustment).
@@ -117,13 +118,13 @@ def add_balance(
             transaction_type=transaction_type,
             amount=amount,
             balance_after=tenant.wallet_balance,
-            description=description or f"Deposit: ${amount:.2f}",
+            description=description or f"Deposit: ¥{amount:.2f}",
             source=source,
         )
 
         logger.info(
-            f"[Wallet] Added ${amount:.2f} to tenant {tenant.id}, "
-            f"balance: ${tenant.wallet_balance:.2f}"
+            f"[Wallet] Added ¥{amount:.2f} to tenant {tenant.id}, "
+            f"balance: ¥{tenant.wallet_balance:.2f}"
         )
 
         return txn
@@ -141,12 +142,12 @@ def check_balance_for_new_task(tenant: "Tenant") -> tuple[bool, str]:
     available = tenant.get_available_balance()
 
     if available > 0:
-        return True, f"Available balance: ${available:.2f}"
+        return True, f"Available balance: ¥{available:.2f}"
     else:
         return False, (
             f"Insufficient balance to start new task. "
-            f"Current balance: ${tenant.wallet_balance:.2f}, "
-            f"Overdraft limit: ${tenant.overdraft_limit:.2f}"
+            f"Current balance: ¥{tenant.wallet_balance:.2f}, "
+            f"Overdraft limit: ¥{tenant.overdraft_limit:.2f}"
         )
 
 
@@ -157,6 +158,7 @@ def initialize_wallet_for_tenant(
     """Initialize wallet for a new tenant.
 
     Sets initial balance and overdraft limit based on tier configuration.
+    All amounts are in CNY.
 
     Args:
         tenant: Tenant instance.
@@ -174,11 +176,11 @@ def initialize_wallet_for_tenant(
 
     initial_balance = tier_config.get(
         "initial_balance",
-        getattr(settings, "WALLET_INITIAL_BALANCE", Decimal("1.00")),
+        getattr(settings, "WALLET_INITIAL_BALANCE", Decimal("7.00")),
     )
     overdraft_limit = tier_config.get(
         "overdraft_limit",
-        getattr(settings, "WALLET_DEFAULT_OVERDRAFT", Decimal("0.50")),
+        getattr(settings, "WALLET_DEFAULT_OVERDRAFT", Decimal("3.50")),
     )
 
     with transaction.atomic():
@@ -199,7 +201,7 @@ def initialize_wallet_for_tenant(
 
         logger.info(
             f"[Wallet] Initialized wallet for tenant {tenant.id}: "
-            f"balance=${initial_balance}, overdraft=${overdraft_limit}"
+            f"balance=¥{initial_balance}, overdraft=¥{overdraft_limit}"
         )
 
         return txn

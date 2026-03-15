@@ -122,21 +122,21 @@ def _check_and_deduct_sync(tool_name: str, char_count: int = 0) -> None:
         available = tenant.get_available_balance()
         if available <= 0:
             raise ValueError(
-                f"Insufficient balance: ${tenant.wallet_balance:.2f} "
-                f"(required ~${cost_usd:.4f})"
+                f"Insufficient balance: ¥{tenant.wallet_balance:.2f} "
+                f"(required ~¥{cost_usd:.4f})"
             )
 
-        # 来源: tenants/wallet.py:26
+        # 来源: tenants/wallet.py:27
         from tenants.wallet import deduct_for_usage
 
         deduct_for_usage(
             tenant=tenant,
-            cost_usd=Decimal(str(cost_usd)),
+            amount=Decimal(str(cost_usd)),
             execution_round=execution_round,
             description=f"Multimodal minimax/{tool_name}",
         )
         logger.info(
-            f"[MCP Server] Deducted ${cost_usd:.6f} for {tool_name} "
+            f"[MCP Server] Deducted ¥{cost_usd:.6f} for {tool_name} "
             f"(tenant={tenant.id})"
         )
 

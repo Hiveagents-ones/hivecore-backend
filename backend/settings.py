@@ -629,16 +629,17 @@ LOGGING = {
 # =============================================================================
 from decimal import Decimal
 
-# Default initial balance for new users (USD)
-WALLET_INITIAL_BALANCE = Decimal(os.environ.get('WALLET_INITIAL_BALANCE', '1.00'))
+# Default initial balance for new users (CNY)
+WALLET_INITIAL_BALANCE = Decimal(os.environ.get('WALLET_INITIAL_BALANCE', '7.00'))
 
-# Default overdraft limit (USD)
-WALLET_DEFAULT_OVERDRAFT = Decimal(os.environ.get('WALLET_DEFAULT_OVERDRAFT', '0.50'))
+# Default overdraft limit (CNY)
+WALLET_DEFAULT_OVERDRAFT = Decimal(os.environ.get('WALLET_DEFAULT_OVERDRAFT', '3.50'))
 
 # Per-tier wallet configuration
 # =============================================================================
 # Payment Configuration
 # =============================================================================
+# Exchange rate for PaymentOrder record (CNY to USD reference)
 PAYMENT_CNY_TO_USD_RATE = Decimal(os.environ.get('PAYMENT_CNY_TO_USD_RATE', '0.14'))
 PAYMENT_ORDER_EXPIRE_SECONDS = int(os.environ.get('PAYMENT_ORDER_EXPIRE_SECONDS', '7200'))
 PAYMENT_MIN_AMOUNT_CNY = Decimal(os.environ.get('PAYMENT_MIN_AMOUNT_CNY', '1.00'))
@@ -658,16 +659,16 @@ ALIPAY_SERVER_URL = os.environ.get(
 
 WALLET_TIER_CONFIG = {
     'free': {
-        'initial_balance': Decimal(os.environ.get('WALLET_FREE_INITIAL', '1.00')),
-        'overdraft_limit': Decimal(os.environ.get('WALLET_FREE_OVERDRAFT', '0.50')),
+        'initial_balance': Decimal(os.environ.get('WALLET_FREE_INITIAL', '7.00')),
+        'overdraft_limit': Decimal(os.environ.get('WALLET_FREE_OVERDRAFT', '3.50')),
     },
     'team': {
-        'initial_balance': Decimal(os.environ.get('WALLET_TEAM_INITIAL', '10.00')),
-        'overdraft_limit': Decimal(os.environ.get('WALLET_TEAM_OVERDRAFT', '5.00')),
+        'initial_balance': Decimal(os.environ.get('WALLET_TEAM_INITIAL', '70.00')),
+        'overdraft_limit': Decimal(os.environ.get('WALLET_TEAM_OVERDRAFT', '35.00')),
     },
     'business': {
-        'initial_balance': Decimal(os.environ.get('WALLET_BUSINESS_INITIAL', '100.00')),
-        'overdraft_limit': Decimal(os.environ.get('WALLET_BUSINESS_OVERDRAFT', '50.00')),
+        'initial_balance': Decimal(os.environ.get('WALLET_BUSINESS_INITIAL', '700.00')),
+        'overdraft_limit': Decimal(os.environ.get('WALLET_BUSINESS_OVERDRAFT', '350.00')),
     },
 }
 

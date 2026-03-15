@@ -133,13 +133,13 @@ class IngestUsageView(APIView):
             span_id=data.get('span_id', ''),
         )
 
-        # Deduct from wallet
+        # Deduct from wallet (cost is already in CNY from pricing)
         if cost_usd_decimal > 0:
             try:
                 from tenants.wallet import deduct_for_usage
                 deduct_for_usage(
                     tenant=tenant,
-                    cost_usd=cost_usd_decimal,
+                    amount=cost_usd_decimal,
                     usage_record=usage,
                     description=f"LLM: {data['model_name']} ({data['total_tokens']} tokens)",
                 )
@@ -192,7 +192,7 @@ class IngestUsageView(APIView):
                     total_tokens = stats['total_tokens'] or 0
                     total_cost = float(stats['total_cost'] or 0)
                     total_calls = stats['total_calls'] or 0
-                    
+
                     # 发布 progress 事件（使用 'type' 而非 'event' 以匹配 _redis_stream 期望的格式）
                     channel = f"execution:{execution_round_id}"
                     progress_data = {

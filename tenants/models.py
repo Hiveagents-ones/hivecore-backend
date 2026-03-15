@@ -54,18 +54,18 @@ class Tenant(models.Model):
         verbose_name='Max agents per project'
     )
 
-    # Wallet
+    # Wallet (CNY)
     wallet_balance = models.DecimalField(
         max_digits=20,
         decimal_places=10,
         default=Decimal('0'),
-        verbose_name='Wallet balance (USD)'
+        verbose_name='Wallet balance (CNY)'
     )
     overdraft_limit = models.DecimalField(
         max_digits=20,
         decimal_places=10,
         default=Decimal('0'),
-        verbose_name='Overdraft limit (USD)'
+        verbose_name='Overdraft limit (CNY)'
     )
 
     # Status

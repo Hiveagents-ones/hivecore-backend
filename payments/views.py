@@ -205,13 +205,13 @@ class AlipayNotifyView(APIView):
                     'callback_raw', 'updated_at',
                 ])
 
-                # Credit wallet
+                # Credit wallet (directly in CNY)
                 from tenants.wallet import add_balance
                 wallet_txn = add_balance(
                     tenant=order.tenant,
-                    amount=order.amount_usd,
+                    amount=order.amount_cny,
                     description=(
-                        f"Alipay recharge: {order.amount_cny} CNY "
+                        f"Alipay recharge: ¥{order.amount_cny} "
                         f"(order: {order.order_no})"
                     ),
                     source='payment',
@@ -222,7 +222,7 @@ class AlipayNotifyView(APIView):
 
             logger.info(
                 f"[Alipay] Payment success: {out_trade_no}, "
-                f"credited {order.amount_usd} USD"
+                f"credited ¥{order.amount_cny} CNY"
             )
 
         except Exception as e:
