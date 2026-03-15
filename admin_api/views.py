@@ -7,36 +7,68 @@ Cross-tenant admin endpoints. All views require is_staff=True.
 from decimal import Decimal
 
 from django.contrib.auth.models import User
-from django.db.models import Sum, Count, Q
+from django.db.models import Sum
 from django.utils import timezone
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from api.models import Agent, Project
+from api.models import (
+    Agent, Project, Conversation, Message, Requirement,
+    TeamMember, Task, File, Folder, DesignSession, Ticket,
+    UserAssistant, AssistantMemoryEntry,
+)
 from tenants.models import Tenant, WalletTransaction
-from execution.models import ExecutionRound
-from observability.models import UsageRecord
+from execution.models import (
+    ExecutionRound, AgentSelectionDecision, ExecutionArtifact,
+    ExecutionLog, ExecutionProgress, PreviewSession,
+)
+from observability.models import UsageRecord, ExecutionRecord, TimelineEvent
+from authentication.models import SocialAccount, InvitationCode
+from payments.models import PaymentOrder
 
 from .permissions import IsAdminUser
 from .serializers import (
     DashboardStatsSerializer,
     AdminUserSerializer,
     AdminTenantSerializer,
+    AdminInvitationCodeSerializer,
+    AdminSocialAccountSerializer,
     AdminProjectSerializer,
+    AdminConversationSerializer,
+    AdminMessageSerializer,
+    AdminRequirementSerializer,
+    AdminFileSerializer,
+    AdminFolderSerializer,
+    AdminDesignSessionSerializer,
+    AdminTicketSerializer,
     AdminAgentSerializer,
+    AdminTeamMemberSerializer,
+    AdminTaskSerializer,
+    AdminAgentSelectionDecisionSerializer,
     AdminExecutionRoundSerializer,
+    AdminExecutionArtifactSerializer,
+    AdminExecutionLogSerializer,
+    AdminExecutionProgressSerializer,
+    AdminPreviewSessionSerializer,
     AdminWalletTransactionSerializer,
+    AdminPaymentOrderSerializer,
+    AdminUsageRecordSerializer,
+    AdminExecutionRecordSerializer,
+    AdminTimelineEventSerializer,
+    AdminUserAssistantSerializer,
+    AdminAssistantMemoryEntrySerializer,
 )
 
+
+# ============ Auth & Profile ============
 
 class AdminMeView(APIView):
     """Admin user profile check.
 
     GET /api/admin/me/
     Returns current user info with is_staff flag and must_change_password.
-    Used by admin frontend to verify admin access after JWT login.
     """
 
     permission_classes = [IsAdminUser]
@@ -66,7 +98,6 @@ class ChangePasswordView(APIView):
 
     POST /api/admin/change-password/
     Body: {"old_password": "...", "new_password": "..."}
-    Clears must_change_password flag after success.
     """
 
     permission_classes = [IsAdminUser]
@@ -94,7 +125,6 @@ class ChangePasswordView(APIView):
         user.set_password(new_password)
         user.save(update_fields=['password'])
 
-        # Clear must_change_password flag
         try:
             profile = user.admin_profile
             profile.must_change_password = False
@@ -105,11 +135,12 @@ class ChangePasswordView(APIView):
         return Response({'detail': '密码修改成功'})
 
 
+# ============ Dashboard ============
+
 class DashboardView(APIView):
     """Admin dashboard overview statistics.
 
     GET /api/admin/dashboard/
-    Returns aggregated stats across all tenants.
     """
 
     permission_classes = [IsAdminUser]
@@ -121,7 +152,6 @@ class DashboardView(APIView):
             timezone.datetime.combine(today, timezone.datetime.min.time())
         )
 
-        # Aggregate cost
         total_cost = UsageRecord.objects.aggregate(
             total=Sum('cost_usd')
         )['total'] or Decimal('0')
@@ -144,6 +174,15 @@ class DashboardView(APIView):
             'executions_today': ExecutionRound.objects.filter(
                 created_at__gte=today_start
             ).count(),
+            'running_executions': ExecutionRound.objects.filter(
+                status='running'
+            ).count(),
+            'failed_executions': ExecutionRound.objects.filter(
+                status='failed'
+            ).count(),
+            'active_projects': Project.objects.filter(
+                status='in_progress'
+            ).count(),
             'total_cost_usd': total_cost,
             'cost_today_usd': cost_today,
         }
@@ -152,13 +191,10 @@ class DashboardView(APIView):
         return Response(serializer.data)
 
 
-class UserViewSet(viewsets.ModelViewSet):
-    """Admin user management.
+# ============ Users & Auth ============
 
-    GET    /api/admin/users/          - List all users
-    GET    /api/admin/users/{id}/     - User detail
-    PATCH  /api/admin/users/{id}/     - Update user (toggle is_active, etc.)
-    """
+class UserViewSet(viewsets.ModelViewSet):
+    """Admin user management."""
 
     permission_classes = [IsAdminUser]
     serializer_class = AdminUserSerializer
@@ -170,12 +206,7 @@ class UserViewSet(viewsets.ModelViewSet):
 
 
 class TenantViewSet(viewsets.ModelViewSet):
-    """Admin tenant management.
-
-    GET    /api/admin/tenants/           - List all tenants
-    GET    /api/admin/tenants/{id}/      - Tenant detail
-    PATCH  /api/admin/tenants/{id}/      - Update tenant (tier, quotas, etc.)
-    """
+    """Admin tenant management."""
 
     permission_classes = [IsAdminUser]
     serializer_class = AdminTenantSerializer
@@ -220,28 +251,123 @@ class TenantViewSet(viewsets.ModelViewSet):
         })
 
 
-class ProjectViewSet(viewsets.ReadOnlyModelViewSet):
-    """Admin project monitoring (read-only).
+class InvitationCodeViewSet(viewsets.ModelViewSet):
+    """Admin invitation code management."""
 
-    GET  /api/admin/projects/          - List all projects
-    GET  /api/admin/projects/{id}/     - Project detail
-    """
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminInvitationCodeSerializer
+    queryset = InvitationCode.objects.all()
+    filterset_fields = ['is_active']
+    search_fields = ['code']
+    ordering = ['-created_at']
+
+
+class SocialAccountViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin social account monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminSocialAccountSerializer
+    queryset = SocialAccount.objects.select_related('user').all()
+    filterset_fields = ['provider']
+    search_fields = ['user__username', 'provider_uid']
+    ordering = ['-created_at']
+
+
+# ============ Project Center ============
+
+class ProjectViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin project monitoring (read-only)."""
 
     permission_classes = [IsAdminUser]
     serializer_class = AdminProjectSerializer
     queryset = Project.objects.select_related('tenant').all()
-    filterset_fields = ['status', 'phase']
+    filterset_fields = ['status', 'phase', 'artifact_type']
     search_fields = ['name', 'description']
     ordering_fields = ['created_at', 'updated_at', 'total_cost']
     ordering = ['-created_at']
 
 
-class AgentViewSet(viewsets.ReadOnlyModelViewSet):
-    """Admin agent monitoring (read-only).
+class ConversationViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin conversation monitoring (read-only)."""
 
-    GET  /api/admin/agents/          - List all agents
-    GET  /api/admin/agents/{id}/     - Agent detail
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminConversationSerializer
+    queryset = Conversation.objects.select_related('project').all()
+    filterset_fields = ['source_type']
+    search_fields = ['title', 'first_user_message']
+    ordering = ['-created_at']
+
+
+class MessageViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin message monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminMessageSerializer
+    queryset = Message.objects.all()
+    filterset_fields = ['conversation', 'type']
+    ordering = ['-created_at']
+
+
+class RequirementViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin requirement monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminRequirementSerializer
+    queryset = Requirement.objects.select_related('conversation').all()
+    filterset_fields = ['type', 'status']
+    search_fields = ['content', 'role']
+    ordering = ['-created_at']
+
+
+class FileViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin file monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminFileSerializer
+    queryset = File.objects.select_related('project').all()
+    filterset_fields = ['file_type', 'content_status']
+    search_fields = ['name', 'description']
+    ordering = ['-created_at']
+
+
+class FolderViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin folder monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminFolderSerializer
+    queryset = Folder.objects.select_related('project', 'parent').all()
+    search_fields = ['name']
+    ordering = ['name']
+
+
+class DesignSessionViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin design session monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminDesignSessionSerializer
+    queryset = DesignSession.objects.select_related('project').all()
+    filterset_fields = ['status', 'is_streaming']
+    ordering = ['-created_at']
+
+
+class TicketViewSet(viewsets.ModelViewSet):
+    """Admin ticket management.
+
+    Supports updating ticket status.
     """
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminTicketSerializer
+    queryset = Ticket.objects.select_related('user').all()
+    filterset_fields = ['status']
+    search_fields = ['description']
+    ordering = ['-created_at']
+
+
+# ============ Agent Center ============
+
+class AgentViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin agent monitoring (read-only)."""
 
     permission_classes = [IsAdminUser]
     serializer_class = AdminAgentSerializer
@@ -252,32 +378,176 @@ class AgentViewSet(viewsets.ReadOnlyModelViewSet):
     ordering = ['agent_no']
 
 
-class ExecutionRoundViewSet(viewsets.ReadOnlyModelViewSet):
-    """Admin execution monitoring (read-only).
+class TeamMemberViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin team member monitoring (read-only)."""
 
-    GET  /api/admin/executions/          - List all execution rounds
-    GET  /api/admin/executions/{id}/     - Execution detail
-    """
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminTeamMemberSerializer
+    queryset = TeamMember.objects.select_related('project', 'agent').all()
+    filterset_fields = ['status']
+    search_fields = ['project__name', 'agent__name', 'role']
+    ordering = ['-joined_at']
+
+
+class TaskViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin task monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminTaskSerializer
+    queryset = Task.objects.select_related('project', 'agent').all()
+    filterset_fields = ['status', 'agent_type']
+    search_fields = ['title', 'project__name']
+    ordering = ['-created_at']
+
+
+class AgentSelectionViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin agent selection decision monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminAgentSelectionDecisionSerializer
+    queryset = AgentSelectionDecision.objects.all()
+    filterset_fields = ['is_selected']
+    search_fields = ['agent_name']
+    ordering = ['-created_at']
+
+
+# ============ Execution Engine ============
+
+class ExecutionRoundViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin execution monitoring (read-only)."""
 
     permission_classes = [IsAdminUser]
     serializer_class = AdminExecutionRoundSerializer
     queryset = ExecutionRound.objects.select_related(
         'project', 'tenant'
     ).all()
-    filterset_fields = ['status']
+    filterset_fields = ['status', 'execution_phase', 'user_acceptance']
     search_fields = ['project__name']
     ordering_fields = ['created_at', 'total_cost_usd']
     ordering = ['-created_at']
 
 
-class WalletTransactionViewSet(viewsets.ReadOnlyModelViewSet):
-    """Admin wallet transaction history (read-only).
+class ExecutionArtifactViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin execution artifact monitoring (read-only)."""
 
-    GET  /api/admin/wallets/          - List all wallet transactions
-    """
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminExecutionArtifactSerializer
+    queryset = ExecutionArtifact.objects.select_related(
+        'generated_by_agent'
+    ).all()
+    filterset_fields = ['artifact_type']
+    search_fields = ['file_path', 'file_name']
+    ordering = ['-created_at']
+
+
+class ExecutionLogViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin execution log monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminExecutionLogSerializer
+    queryset = ExecutionLog.objects.select_related('agent').all()
+    filterset_fields = ['level', 'execution_round']
+    search_fields = ['message', 'source']
+    ordering = ['-timestamp']
+
+
+class ExecutionProgressViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin execution progress monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminExecutionProgressSerializer
+    queryset = ExecutionProgress.objects.select_related('execution_round').all()
+    ordering = ['-updated_at']
+
+
+class PreviewSessionViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin preview session monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminPreviewSessionSerializer
+    queryset = PreviewSession.objects.all()
+    filterset_fields = ['status', 'preview_type']
+    ordering = ['-created_at']
+
+
+# ============ Finance ============
+
+class WalletTransactionViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin wallet transaction history (read-only)."""
 
     permission_classes = [IsAdminUser]
     serializer_class = AdminWalletTransactionSerializer
-    queryset = WalletTransaction.objects.select_related('tenant').all()
+    queryset = WalletTransaction.objects.select_related(
+        'tenant', 'execution_round'
+    ).all()
     filterset_fields = ['transaction_type']
+    search_fields = ['tenant__name', 'description']
+    ordering = ['-created_at']
+
+
+class PaymentOrderViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin payment order monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminPaymentOrderSerializer
+    queryset = PaymentOrder.objects.select_related('tenant', 'user').all()
+    filterset_fields = ['status', 'payment_method']
+    search_fields = ['order_no', 'trade_no', 'tenant__name']
+    ordering = ['-created_at']
+
+
+class UsageRecordViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin usage record monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminUsageRecordSerializer
+    queryset = UsageRecord.objects.select_related('project').all()
+    filterset_fields = ['model_name']
+    search_fields = ['agent_name', 'model_name']
+    ordering = ['-timestamp']
+
+
+# ============ Observability ============
+
+class ExecutionRecordViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin execution record monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminExecutionRecordSerializer
+    queryset = ExecutionRecord.objects.select_related('project').all()
+    filterset_fields = ['status']
+    search_fields = ['agent_name']
+    ordering = ['-start_time']
+
+
+class TimelineEventViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin timeline event monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminTimelineEventSerializer
+    queryset = TimelineEvent.objects.all()
+    filterset_fields = ['event_type']
+    search_fields = ['message']
+    ordering = ['-timestamp']
+
+
+# ============ AI Assistant ============
+
+class UserAssistantViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin user assistant monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminUserAssistantSerializer
+    queryset = UserAssistant.objects.select_related('user').all()
+    search_fields = ['user__username', 'name']
+    ordering = ['-created_at']
+
+
+class AssistantMemoryViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin assistant memory monitoring (read-only)."""
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminAssistantMemoryEntrySerializer
+    queryset = AssistantMemoryEntry.objects.all()
+    filterset_fields = ['entry_type', 'role']
     ordering = ['-created_at']
