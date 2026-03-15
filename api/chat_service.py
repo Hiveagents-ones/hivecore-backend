@@ -60,9 +60,13 @@ FEATURE_DECISIONS_TOOL = {
                             "type": "array",
                             "items": {"type": "string"},
                             "description": "可验证的交付标准"
+                        },
+                        "role": {
+                            "type": ["string", "null"],
+                            "description": "负责该需求的角色(如前端开发、后端开发、UI设计师、内容创作者)。constraint/preference填null"
                         }
                     },
-                    "required": ["content", "type", "delivery_standards"]
+                    "required": ["content", "type", "delivery_standards", "role"]
                 }
             },
             "completeness_assessment": {
@@ -408,6 +412,14 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
 - ✅ 需求必须是用户最终获得的功能/页面/内容
 
 **即使信息不完善也先提取能确定的需求**。
+
+## 角色分配（role 字段）
+
+每条 type=requirement 的需求必须填 role：
+- 精准具体的角色名（前端开发、后端开发、UI设计师、内容创作者、活动策划师），禁止用"全栈"
+- 相关需求分配同一角色（多个前端页面都给"前端开发"）
+- 一条需求只分配一个主要角色
+- constraint/preference 填 null
 
 ## 功能决策（generate_prototype）
 

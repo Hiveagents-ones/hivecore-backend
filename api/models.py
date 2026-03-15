@@ -431,6 +431,13 @@ class Requirement(models.Model):
         default=RequirementStatus.ACTIVE,
         verbose_name="Requirement status",
     )
+    role = models.CharField(
+        max_length=100,
+        blank=True,
+        default="",
+        verbose_name="Assigned role",
+        help_text="Role name assigned during requirement analysis (e.g. 前端开发)",
+    )
     cancelled_at = models.DateTimeField(null=True, blank=True)
     cancelled_reason = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)

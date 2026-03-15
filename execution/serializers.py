@@ -399,6 +399,11 @@ class RequirementItemSerializer(serializers.Serializer):
         default='requirement',
         help_text='Requirement type: requirement, constraint, or preference',
     )
+    role = serializers.CharField(
+        required=False,
+        default='',
+        help_text='Assigned role name (e.g. 前端开发)',
+    )
 
 
 class SuggestAgentsRequestSerializer(serializers.Serializer):

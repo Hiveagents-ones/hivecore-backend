@@ -326,6 +326,7 @@ def chat_stream_task(
                                 requirement = Requirement.objects.get(id=req_id, conversation=conversation)
                                 requirement.content = req['content']
                                 requirement.type = req.get('type', 'requirement')
+                                requirement.role = req.get('role') or ''
                                 requirement.save()
                                 requirement.delivery_standards.all().delete()
                                 for idx, ds_content in enumerate(req.get('delivery_standards', [])):
@@ -338,6 +339,7 @@ def chat_stream_task(
                                     'id': requirement.id,
                                     'content': requirement.content,
                                     'type': requirement.type,
+                                    'role': requirement.role,
                                     'delivery_standards': [
                                         {'id': ds.id, 'content': ds.content, 'order': ds.order}
                                         for ds in requirement.delivery_standards.all()
@@ -353,6 +355,7 @@ def chat_stream_task(
                             ).first()
                             if existing_req:
                                 existing_req.type = req.get('type', 'requirement')
+                                existing_req.role = req.get('role') or ''
                                 existing_req.save()
                                 existing_req.delivery_standards.all().delete()
                                 for idx, ds_content in enumerate(req.get('delivery_standards', [])):
@@ -375,6 +378,7 @@ def chat_stream_task(
                                     conversation=conversation,
                                     content=req['content'],
                                     type=req.get('type', 'requirement'),
+                                    role=req.get('role') or '',
                                 )
                                 for idx, ds_content in enumerate(req.get('delivery_standards', [])):
                                     DeliveryStandard.objects.create(
@@ -386,6 +390,7 @@ def chat_stream_task(
                                     'id': requirement.id,
                                     'content': requirement.content,
                                     'type': requirement.type,
+                                    'role': requirement.role,
                                     'delivery_standards': [
                                         {'id': ds.id, 'content': ds.content, 'order': ds.order}
                                         for ds in requirement.delivery_standards.all()
