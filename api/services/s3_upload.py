@@ -24,8 +24,14 @@ TICKET_PREFIX = "tickets"
 # Presigned URL expiration (1 hour)
 PRESIGNED_URL_EXPIRES = 3600
 
-# Max file size (100MB)
-MAX_FILE_SIZE = 100 * 1024 * 1024
+# Max file size (2GB)
+MAX_FILE_SIZE = 2 * 1024 * 1024 * 1024
+
+# Multipart upload threshold (100MB, use multipart above this)
+MULTIPART_THRESHOLD = 100 * 1024 * 1024
+
+# Multipart part size (10MB per part)
+MULTIPART_PART_SIZE = 10 * 1024 * 1024
 
 
 @lru_cache(maxsize=1)
@@ -345,3 +351,191 @@ def upload_bytes_to_s3(
     except Exception as e:
         logger.error(f"Failed to upload bytes to S3: {e}")
         return None
+
+
+def create_multipart_upload(s3_key: str, content_type: str) -> Optional[str]:
+    """Create a multipart upload and return the upload ID.
+
+    Calls S3 create_multipart_upload to initiate a multipart upload session.
+
+    Args:
+        s3_key (`str`):
+            S3 key path for the file
+        content_type (`str`):
+            MIME type of the file
+
+    Returns:
+        `str | None`:
+            Upload ID string, or None on failure
+    """
+    if not _is_s3_enabled():
+        logger.warning("S3 storage not enabled, cannot create multipart upload")
+        return None
+
+    try:
+        client = _get_s3_client()
+        bucket = _get_bucket_name()
+
+        response = client.create_multipart_upload(
+            Bucket=bucket,
+            Key=s3_key,
+            ContentType=content_type,
+        )
+
+        upload_id = response["UploadId"]
+        logger.info(
+            f"Created multipart upload for s3://{bucket}/{s3_key}, "
+            f"upload_id={upload_id}"
+        )
+        return upload_id
+
+    except Exception as e:
+        logger.error(f"Failed to create multipart upload: {e}")
+        return None
+
+
+def generate_presigned_part_urls(
+    s3_key: str,
+    upload_id: str,
+    part_count: int,
+    expires_in: int = PRESIGNED_URL_EXPIRES,
+) -> Optional[list[str]]:
+    """Generate presigned URLs for each part of a multipart upload.
+
+    For each part (1..part_count), generates a presigned URL for the
+    upload_part operation.
+
+    Args:
+        s3_key (`str`):
+            S3 key path for the file
+        upload_id (`str`):
+            Multipart upload ID from create_multipart_upload
+        part_count (`int`):
+            Number of parts to generate URLs for
+        expires_in (`int`, optional):
+            URL expiration time in seconds. Defaults to 3600
+
+    Returns:
+        `list[str] | None`:
+            List of presigned URLs (index 0 = part 1), or None on failure
+    """
+    if not _is_s3_enabled():
+        logger.warning(
+            "S3 storage not enabled, cannot generate part URLs"
+        )
+        return None
+
+    try:
+        client = _get_s3_client()
+        bucket = _get_bucket_name()
+
+        urls = []
+        for part_number in range(1, part_count + 1):
+            url = client.generate_presigned_url(
+                "upload_part",
+                Params={
+                    "Bucket": bucket,
+                    "Key": s3_key,
+                    "UploadId": upload_id,
+                    "PartNumber": part_number,
+                },
+                ExpiresIn=expires_in,
+            )
+            urls.append(url)
+
+        logger.info(
+            f"Generated {part_count} presigned part URLs for "
+            f"s3://{bucket}/{s3_key}"
+        )
+        return urls
+
+    except Exception as e:
+        logger.error(f"Failed to generate presigned part URLs: {e}")
+        return None
+
+
+def complete_multipart_upload(
+    s3_key: str,
+    upload_id: str,
+    parts: list[dict],
+) -> bool:
+    """Complete a multipart upload.
+
+    Finalizes the multipart upload by assembling all uploaded parts.
+
+    Args:
+        s3_key (`str`):
+            S3 key path for the file
+        upload_id (`str`):
+            Multipart upload ID
+        parts (`list[dict]`):
+            List of part descriptors, each with "PartNumber" (int) and
+            "ETag" (str)
+
+    Returns:
+        `bool`:
+            True on success, False on failure
+    """
+    if not _is_s3_enabled():
+        logger.warning(
+            "S3 storage not enabled, cannot complete multipart upload"
+        )
+        return False
+
+    try:
+        client = _get_s3_client()
+        bucket = _get_bucket_name()
+
+        client.complete_multipart_upload(
+            Bucket=bucket,
+            Key=s3_key,
+            UploadId=upload_id,
+            MultipartUpload={"Parts": parts},
+        )
+
+        logger.info(
+            f"Completed multipart upload for s3://{bucket}/{s3_key}, "
+            f"parts={len(parts)}"
+        )
+        return True
+
+    except Exception as e:
+        logger.error(f"Failed to complete multipart upload: {e}")
+        return False
+
+
+def abort_multipart_upload(s3_key: str, upload_id: str) -> bool:
+    """Abort a multipart upload and clean up uploaded parts.
+
+    Args:
+        s3_key (`str`):
+            S3 key path for the file
+        upload_id (`str`):
+            Multipart upload ID
+
+    Returns:
+        `bool`:
+            True on success, False on failure
+    """
+    if not _is_s3_enabled():
+        return False
+
+    try:
+        client = _get_s3_client()
+        bucket = _get_bucket_name()
+
+        client.abort_multipart_upload(
+            Bucket=bucket,
+            Key=s3_key,
+            UploadId=upload_id,
+        )
+
+        logger.info(
+            f"Aborted multipart upload for s3://{bucket}/{s3_key}, "
+            f"upload_id={upload_id}"
+        )
+        return True
+
+    except Exception as e:
+        logger.error(f"Failed to abort multipart upload: {e}")
+        return False

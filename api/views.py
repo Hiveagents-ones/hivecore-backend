@@ -343,6 +343,7 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
 
         project = self.get_object()
         selections = request.data.get("selections", [])
+        conversation_id = request.data.get("conversation_id")
 
         if not selections:
             return Response(
@@ -440,7 +441,18 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
             # Update project
             project.phase = Project.Phase.WORKING
             project.member_count = len(team_members)
-            project.save(update_fields=["phase", "member_count", "updated_at"])
+            update_fields = ["phase", "member_count", "updated_at"]
+
+            # Set main_conversation if provided and not already set
+            if conversation_id and not project.main_conversation_id:
+                try:
+                    conv = Conversation.objects.get(id=conversation_id)
+                    project.main_conversation = conv
+                    update_fields.append("main_conversation")
+                except Conversation.DoesNotExist:
+                    pass
+
+            project.save(update_fields=update_fields)
 
         return Response({
             "message": f"Team confirmed with {len(team_members)} members ({len(created_agents)} new Metaso agents)",
@@ -1784,6 +1796,302 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             return Response(
                 {"error": "File not found in S3. Upload may have failed."},
                 status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Update file with final URL
+        file_url = get_file_url(s3_key)
+        file_obj.url = file_url or s3_key
+        file_obj.description = ""  # Clear temporary s3_key storage
+        file_obj.content_status = "uploaded"
+        file_obj.save(
+            update_fields=[
+                "url", "description", "content_status", "updated_at",
+            ]
+        )
+
+        # Trigger async content extraction
+        try:
+            from api.tasks.file_processing import extract_file_content
+            extract_file_content.delay(file_obj.id)
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(
+                f"Failed to queue file extraction for {file_obj.id}: {e}"
+            )
+
+        serializer = self.get_serializer(file_obj)
+        return Response(serializer.data)
+
+    @extend_schema(
+        summary="Initialize multipart upload",
+        tags=["Files"],
+        request={
+            "application/json": {
+                "type": "object",
+                "properties": {
+                    "filename": {"type": "string", "description": "Original filename"},
+                    "content_type": {"type": "string", "description": "MIME type"},
+                    "size": {"type": "integer", "description": "File size in bytes"},
+                    "conversation_id": {"type": "integer", "description": "Conversation ID"},
+                },
+                "required": ["filename", "content_type", "size", "conversation_id"],
+            }
+        },
+        responses={
+            200: {
+                "type": "object",
+                "properties": {
+                    "file_id": {"type": "integer"},
+                    "upload_id": {"type": "string"},
+                    "s3_key": {"type": "string"},
+                    "part_count": {"type": "integer"},
+                    "part_size": {"type": "integer"},
+                },
+            }
+        },
+    )
+    @action(detail=False, methods=["post"], url_path="multipart-upload/init")
+    def multipart_init(self, request):
+        """Initialize a multipart upload to S3.
+
+        Creates a pending File record and returns multipart upload details.
+        Use multipart-presign to get presigned URLs for each part, then
+        call multipart-complete to finalize.
+        """
+        import math
+
+        from .services.s3_upload import (
+            generate_upload_key,
+            create_multipart_upload,
+            MAX_FILE_SIZE,
+            MULTIPART_PART_SIZE,
+        )
+
+        filename = request.data.get("filename")
+        content_type = request.data.get("content_type", "application/octet-stream")
+        size = request.data.get("size", 0)
+        conversation_id = request.data.get("conversation_id")
+
+        if not filename:
+            return Response(
+                {"error": "filename is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not conversation_id:
+            return Response(
+                {"error": "conversation_id is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if size > MAX_FILE_SIZE:
+            return Response(
+                {"error": f"File too large. Max size is {MAX_FILE_SIZE // (1024*1024)}MB"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Get conversation to find project
+        try:
+            conversation = Conversation.objects.get(id=conversation_id)
+        except Conversation.DoesNotExist:
+            return Response(
+                {"error": "Conversation not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Generate S3 key
+        s3_key = generate_upload_key(conversation_id, filename)
+
+        # Create multipart upload
+        upload_id = create_multipart_upload(s3_key, content_type)
+        if not upload_id:
+            return Response(
+                {"error": "Failed to create multipart upload. S3 may not be configured."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        # Calculate part count
+        part_count = math.ceil(size / MULTIPART_PART_SIZE)
+
+        # Determine file type from extension/mime
+        file_type = self._detect_file_type(filename, content_type)
+
+        # Create pending File record (url empty = pending)
+        file_obj = File.objects.create(
+            project=conversation.project,
+            name=filename,
+            file_type=file_type,
+            size=size,
+            mime_type=content_type,
+            url="",  # Empty = pending upload
+            description=s3_key,  # Temporarily store s3_key in description
+        )
+
+        return Response({
+            "file_id": file_obj.id,
+            "upload_id": upload_id,
+            "s3_key": s3_key,
+            "part_count": part_count,
+            "part_size": MULTIPART_PART_SIZE,
+        })
+
+    @extend_schema(
+        summary="Get presigned URLs for multipart upload parts",
+        tags=["Files"],
+        request={
+            "application/json": {
+                "type": "object",
+                "properties": {
+                    "s3_key": {"type": "string", "description": "S3 key from multipart-init"},
+                    "upload_id": {"type": "string", "description": "Upload ID from multipart-init"},
+                    "part_numbers": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "List of part numbers to get URLs for",
+                    },
+                },
+                "required": ["s3_key", "upload_id", "part_numbers"],
+            }
+        },
+        responses={
+            200: {
+                "type": "object",
+                "properties": {
+                    "urls": {
+                        "type": "object",
+                        "description": "Mapping of part number to presigned URL",
+                    },
+                },
+            }
+        },
+    )
+    @action(detail=False, methods=["post"], url_path="multipart-upload/presign")
+    def multipart_presign(self, request):
+        """Get presigned URLs for uploading parts of a multipart upload.
+
+        Returns a mapping of part number to presigned PUT URL.
+        """
+        from .services.s3_upload import generate_presigned_part_urls
+
+        s3_key = request.data.get("s3_key")
+        upload_id = request.data.get("upload_id")
+        part_numbers = request.data.get("part_numbers")
+
+        if not s3_key or not upload_id or not part_numbers:
+            return Response(
+                {"error": "s3_key, upload_id, and part_numbers are required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not isinstance(part_numbers, list) or not part_numbers:
+            return Response(
+                {"error": "part_numbers must be a non-empty list of integers"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        part_count = max(part_numbers)
+        urls = generate_presigned_part_urls(s3_key, upload_id, part_count)
+        if urls is None:
+            return Response(
+                {"error": "Failed to generate presigned URLs. S3 may not be configured."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        # Build mapping: part_number -> url (only for requested parts)
+        urls_map = {
+            pn: urls[pn - 1] for pn in part_numbers if pn <= len(urls)
+        }
+
+        return Response({"urls": urls_map})
+
+    @extend_schema(
+        summary="Complete multipart upload",
+        tags=["Files"],
+        request={
+            "application/json": {
+                "type": "object",
+                "properties": {
+                    "file_id": {"type": "integer", "description": "File ID from multipart-init"},
+                    "s3_key": {"type": "string", "description": "S3 key from multipart-init"},
+                    "upload_id": {"type": "string", "description": "Upload ID from multipart-init"},
+                    "parts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "part_number": {"type": "integer"},
+                                "etag": {"type": "string"},
+                            },
+                        },
+                        "description": "List of uploaded parts with part_number and etag",
+                    },
+                },
+                "required": ["file_id", "s3_key", "upload_id", "parts"],
+            }
+        },
+        responses={200: FileSerializer},
+    )
+    @action(detail=False, methods=["post"], url_path="multipart-upload/complete")
+    def multipart_complete(self, request):
+        """Complete a multipart upload and finalize the File record.
+
+        Assembles all uploaded parts in S3 and updates the File record
+        with the final URL. Triggers async content extraction.
+        """
+        from .services.s3_upload import (
+            complete_multipart_upload,
+            check_file_exists,
+            get_file_url,
+        )
+
+        file_id = request.data.get("file_id")
+        s3_key = request.data.get("s3_key")
+        upload_id = request.data.get("upload_id")
+        parts_data = request.data.get("parts")
+
+        if not file_id or not s3_key or not upload_id or not parts_data:
+            return Response(
+                {"error": "file_id, s3_key, upload_id, and parts are required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Look up the pending File record
+        try:
+            file_obj = File.objects.get(pk=file_id)
+        except File.DoesNotExist:
+            return Response(
+                {"error": "File not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Verify file is still in pending state
+        if file_obj.description != s3_key:
+            return Response(
+                {"error": "Invalid file state or s3_key mismatch"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Convert parts to S3 format
+        s3_parts = [
+            {
+                "PartNumber": p["part_number"],
+                "ETag": p["etag"],
+            }
+            for p in parts_data
+        ]
+
+        # Complete the multipart upload in S3
+        if not complete_multipart_upload(s3_key, upload_id, s3_parts):
+            return Response(
+                {"error": "Failed to complete multipart upload in S3"},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        # Verify file exists in S3
+        if not check_file_exists(s3_key):
+            return Response(
+                {"error": "File not found in S3 after completing upload"},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
         # Update file with final URL
