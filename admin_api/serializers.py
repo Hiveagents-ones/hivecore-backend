@@ -64,6 +64,7 @@ class DashboardStatsSerializer(serializers.Serializer):
 class AdminUserSerializer(serializers.ModelSerializer):
     """User serializer for admin panel."""
 
+    tenant_id = serializers.SerializerMethodField()
     tenant_name = serializers.SerializerMethodField()
     tenant_role = serializers.SerializerMethodField()
     generated_password = serializers.SerializerMethodField(read_only=True)
@@ -73,7 +74,7 @@ class AdminUserSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'username', 'email', 'first_name', 'last_name',
             'is_active', 'is_staff', 'date_joined', 'last_login',
-            'tenant_name', 'tenant_role', 'generated_password',
+            'tenant_id', 'tenant_name', 'tenant_role', 'generated_password',
         ]
         read_only_fields = ['id', 'date_joined', 'last_login']
 
@@ -91,6 +92,13 @@ class AdminUserSerializer(serializers.ModelSerializer):
     def get_generated_password(self, obj):
         """Return generated password only on creation response."""
         return getattr(obj, '_generated_password', None)
+
+    def get_tenant_id(self, obj):
+        """Get tenant id from user's tenant profile."""
+        try:
+            return str(obj.tenant_profile.tenant_id)
+        except (TenantUser.DoesNotExist, AttributeError):
+            return None
 
     def get_tenant_name(self, obj):
         """Get tenant name from user's tenant profile."""
@@ -175,7 +183,7 @@ class AdminProjectSerializer(serializers.ModelSerializer):
             'id', 'name', 'description', 'status', 'phase', 'artifact_type',
             'member_count', 'progress', 'total_cost', 'credits_usage',
             'latest_execution_round_id',
-            'tenant_name',
+            'tenant_id', 'tenant_name',
             'created_at', 'updated_at',
         ]
         read_only_fields = ['id', 'created_at', 'updated_at']
@@ -194,7 +202,7 @@ class AdminConversationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Conversation
         fields = [
-            'id', 'project_name', 'title', 'source_type',
+            'id', 'project_id', 'project_name', 'title', 'source_type',
             'first_user_message', 'message_count',
             'created_at', 'updated_at',
         ]
@@ -247,7 +255,7 @@ class AdminFileSerializer(serializers.ModelSerializer):
     class Meta:
         model = File
         fields = [
-            'id', 'project_name', 'name', 'file_type', 'size',
+            'id', 'project_id', 'project_name', 'name', 'file_type', 'size',
             'content_status', 'url', 'created_at',
         ]
 
@@ -273,7 +281,7 @@ class AdminDesignSessionSerializer(serializers.ModelSerializer):
     class Meta:
         model = DesignSession
         fields = [
-            'id', 'project_name', 'status', 'version', 'is_streaming',
+            'id', 'project_id', 'project_name', 'status', 'version', 'is_streaming',
             'created_at', 'updated_at',
         ]
 
@@ -328,7 +336,7 @@ class AdminTeamMemberSerializer(serializers.ModelSerializer):
     class Meta:
         model = TeamMember
         fields = [
-            'id', 'project_name', 'agent_name', 'agent_no',
+            'id', 'project_id', 'project_name', 'agent_name', 'agent_no',
             'role', 'status', 'cost', 'progress', 'progress_total',
             'joined_at',
         ]
@@ -343,7 +351,7 @@ class AdminTaskSerializer(serializers.ModelSerializer):
     class Meta:
         model = Task
         fields = [
-            'id', 'project_name', 'agent_name', 'title', 'status',
+            'id', 'project_id', 'project_name', 'agent_name', 'title', 'status',
             'agent_type', 'cost', 'progress', 'progress_total',
             'created_at',
         ]
@@ -384,7 +392,7 @@ class AdminExecutionRoundSerializer(serializers.ModelSerializer):
             'total_requirements', 'passed_requirements', 'failed_requirements',
             'user_acceptance',
             'error_message', 'summary',
-            'project_name', 'tenant_name',
+            'project_id', 'project_name', 'tenant_id', 'tenant_name',
             'created_at',
         ]
 
@@ -480,7 +488,7 @@ class AdminWalletTransactionSerializer(serializers.ModelSerializer):
     class Meta:
         model = WalletTransaction
         fields = [
-            'id', 'transaction_type', 'amount', 'balance_after',
+            'id', 'tenant_id', 'transaction_type', 'amount', 'balance_after',
             'description', 'source', 'execution_round_id',
             'tenant_name',
             'created_at',
@@ -500,7 +508,7 @@ class AdminPaymentOrderSerializer(serializers.ModelSerializer):
     class Meta:
         model = PaymentOrder
         fields = [
-            'id', 'order_no', 'tenant_name', 'username',
+            'id', 'order_no', 'tenant_id', 'tenant_name', 'username',
             'amount_cny', 'amount_usd', 'exchange_rate',
             'payment_method', 'status', 'trade_no',
             'created_at', 'paid_at',
@@ -519,7 +527,7 @@ class AdminUsageRecordSerializer(serializers.ModelSerializer):
     class Meta:
         model = UsageRecord
         fields = [
-            'id', 'project_name', 'agent_name', 'model_name',
+            'id', 'project_id', 'project_name', 'agent_name', 'model_name',
             'input_tokens', 'output_tokens', 'total_tokens',
             'cost_usd', 'duration_ms', 'timestamp',
         ]
@@ -539,7 +547,7 @@ class AdminExecutionRecordSerializer(serializers.ModelSerializer):
     class Meta:
         model = ExecutionRecord
         fields = [
-            'id', 'project_name', 'agent_name', 'node_id',
+            'id', 'project_id', 'project_name', 'agent_name', 'node_id',
             'status', 'duration_ms', 'llm_calls',
             'total_tokens', 'total_cost_usd',
             'start_time', 'end_time',
