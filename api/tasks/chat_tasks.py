@@ -216,7 +216,7 @@ def chat_stream_task(
     t_stream_start = time.monotonic()
     t_first_token = None
     t_first_requirement = None
-    _pending_decisions = None
+    _pending_design_decisions = None
 
     try:
         for event in chat_service.chat_stream(
@@ -475,14 +475,23 @@ def chat_stream_task(
                 }
                 pub('done', done_data)
 
+                # ── Design prototype: after done so requirements are saved,
+                # but still inside the stream loop so Centrifugo subscription
+                # is alive for design_session_ready / design_done events ──
+                if _pending_design_decisions and _pending_design_decisions.get('generate_prototype'):
+                    _handle_design_prototype(
+                        decisions=_pending_design_decisions,
+                        user_content=content,
+                        conversation=conversation,
+                        tenant_id=tenant_id,
+                        pub=pub,
+                    )
+                    _pending_design_decisions = None
+
             elif event['type'] == 'feature_decisions':
                 decisions = event.get('decisions', {})
                 pub('feature_decisions', {'decisions': decisions})
-
-                # ── Trigger design prototype AFTER done (non-blocking) ──
-                # Store decisions for post-done processing instead of
-                # blocking the event loop here for minutes.
-                _pending_decisions = decisions
+                _pending_design_decisions = decisions
 
             elif event['type'] == 'error':
                 pub('error', {'error': event['content']})
@@ -491,19 +500,6 @@ def chat_stream_task(
         logger.exception("[chat_task] Error in chat stream processing")
         pub('error', {'error': str(e)})
         raise
-
-    # ── Post-done: trigger design prototype (no longer blocks done event) ──
-    if _pending_decisions and _pending_decisions.get('generate_prototype'):
-        _handle_design_prototype(
-            decisions=_pending_decisions,
-            user_content=content,
-            conversation=conversation,
-            tenant_id=tenant_id,
-            pub=pub,
-        )
-
-    if _pending_decisions and _pending_decisions.get('generate_image'):
-        logger.info("[chat_task] generate_image=true (not implemented yet)")
 
 
 def _handle_design_prototype(
