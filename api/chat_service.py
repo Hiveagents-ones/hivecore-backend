@@ -302,6 +302,7 @@ class ExtractedRequirement:
     delivery_standards: list[str] = field(default_factory=list)
     source_files: list[str] = field(default_factory=list)  # Referenced file names
     id: int | None = None  # 已有需求的数据库 ID，新增需求为 None
+    role: str = ''  # 负责该需求的角色名称
 
 
 @dataclass
@@ -794,6 +795,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                     type=req_data.get("type", "requirement"),
                     delivery_standards=req_data.get("delivery_standards", []),
                     id=req_id,
+                    role=req_data.get("role") or "",
                 ))
 
         assessment_data = tool_input.get("completeness_assessment")
@@ -1172,7 +1174,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                 'type': 'done',
                 'content': mock_resp.content,
                 'requirements': [
-                    {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                    {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards, 'role': r.role}
                     for r in mock_resp.requirements
                 ],
                 'completeness_assessment': mock_resp.completeness_assessment.to_dict() if mock_resp.completeness_assessment else None,
@@ -1359,6 +1361,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                                             'content': req_data.get('content', ''),
                                             'type': req_data.get('type', 'requirement'),
                                             'delivery_standards': req_data.get('delivery_standards', []),
+                                            'role': req_data.get('role') or '',
                                         })
                                 logger.info(f"[stream] Extracted {len(pending_requirements)} requirements from {current_tool_name}")
 
@@ -1573,7 +1576,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
 
                         # Extract requirements as dicts for the done event
                         reqs_data = [
-                            {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                            {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards, 'role': r.role}
                             for r in parsed.requirements
                         ]
 
@@ -1630,7 +1633,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                             'type': 'done',
                             'content': clean_content,
                             'requirements': [
-                                {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                                {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards, 'role': r.role}
                                 for r in parsed.requirements
                             ],
                             'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
@@ -1645,7 +1648,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                         'type': 'done',
                         'content': clean_content,
                         'requirements': [
-                            {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards}
+                            {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards, 'role': r.role}
                             for r in parsed.requirements
                         ],
                         'completeness_assessment': parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None,
