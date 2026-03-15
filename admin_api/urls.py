@@ -57,11 +57,5 @@ urlpatterns = [
     path('me/', views.AdminMeView.as_view(), name='admin-me'),
     path('change-password/', views.ChangePasswordView.as_view(), name='admin-change-password'),
     path('dashboard/', views.DashboardView.as_view(), name='admin-dashboard'),
-    # Aggregation detail views
-    path('users/<int:pk>/detail/', views.UserDetailView.as_view(), name='admin-user-detail'),
-    path('projects/<int:pk>/detail/', views.ProjectDetailView.as_view(), name='admin-project-detail'),
-    path('executions/<uuid:pk>/detail/', views.ExecutionDetailView.as_view(), name='admin-execution-detail'),
-    path('operations/overview/', views.OperationsOverviewView.as_view(), name='admin-operations-overview'),
-    path('finance/overview/', views.FinanceOverviewView.as_view(), name='admin-finance-overview'),
     path('', include(router.urls)),
 ]
