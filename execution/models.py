@@ -120,6 +120,12 @@ class ExecutionRound(TenantModelMixin):
         ),
     )
 
+    # ============ ECS 持续计费 ============
+    ecs_last_billed_at = models.DateTimeField(
+        null=True, blank=True,
+        help_text='Last time ECS container cost was billed (for periodic billing)',
+    )
+
     # Metadata
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

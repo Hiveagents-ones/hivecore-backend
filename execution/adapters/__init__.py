@@ -6,7 +6,6 @@
 from .intent import IntentRequestAdapter, AcceptanceCriteriaAdapter
 from .memory import ProjectMemoryAdapter
 from .report import ExecutionReportAdapter
-from .acceptance import AcceptanceAgentAdapter
 from .selection import AgentSelectionAdapter
 from .taskgraph import TaskGraphAdapter
 
@@ -15,7 +14,6 @@ __all__ = [
     "AcceptanceCriteriaAdapter",
     "ProjectMemoryAdapter",
     "ExecutionReportAdapter",
-    "AcceptanceAgentAdapter",
     "AgentSelectionAdapter",
     "TaskGraphAdapter",
 ]

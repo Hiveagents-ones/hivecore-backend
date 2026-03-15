@@ -554,6 +554,9 @@ def _update_execution_round(execution_round, result: dict) -> None:
 
     execution_round.save()
 
+    # ── Deduct ECS container cost from tenant wallet ────
+    _deduct_ecs_cost(execution_round)
+
     # ── Persist final progress to ExecutionProgress model ────
     _update_execution_progress(execution_round, result)
 
@@ -570,6 +573,75 @@ def _update_execution_round(execution_round, result: dict) -> None:
 
         # ── Trigger async delivery analysis (LLM-based) ────
         _trigger_delivery_analysis(execution_round)
+
+
+def _deduct_ecs_cost(execution_round) -> None:
+    """Deduct ECS Fargate container cost from the tenant's wallet.
+
+    Supports incremental billing: only charges for the period since
+    ``ecs_last_billed_at`` (or ``started_at`` on first bill).
+    Called both at container completion and by the periodic billing task.
+    """
+    from decimal import Decimal
+
+    from django.conf import settings as django_settings
+    from django.utils import timezone
+
+    if not execution_round.started_at:
+        return
+
+    # Determine the unbilled window
+    billing_start = execution_round.ecs_last_billed_at or execution_round.started_at
+    billing_end = execution_round.completed_at or timezone.now()
+    unbilled_seconds = (billing_end - billing_start).total_seconds()
+
+    if unbilled_seconds <= 0:
+        return
+
+    # Calculate cost
+    override = getattr(django_settings, "ECS_COST_PER_HOUR_CNY", Decimal("0"))
+    if override and override > 0:
+        billable_seconds = max(unbilled_seconds, 60)
+        cost_cny = float(override) * billable_seconds / 3600
+    else:
+        from agentscope.observability._pricing import calculate_ecs_cost
+
+        task_def = os.environ.get(
+            "ECS_ORCHESTRATOR_TASK_DEF", "hivecore-orchestrator"
+        )
+        cost_cny = calculate_ecs_cost(unbilled_seconds, task_def)
+
+    if cost_cny <= 0:
+        return
+
+    try:
+        from tenants.wallet import deduct_for_usage
+
+        cost_decimal = Decimal(str(round(cost_cny, 6)))
+        minutes = round(unbilled_seconds / 60, 1)
+
+        deduct_for_usage(
+            tenant=execution_round.tenant,
+            amount=cost_decimal,
+            execution_round=execution_round,
+            description=(
+                f"ECS container: {minutes}min, ¥{cost_decimal:.4f}"
+            ),
+        )
+
+        # Advance billing checkpoint
+        execution_round.ecs_last_billed_at = billing_end
+        execution_round.save(update_fields=["ecs_last_billed_at"])
+
+        logger.info(
+            "ECS cost deducted for execution %s: ¥%.4f (%s min)",
+            execution_round.id, cost_cny, minutes,
+        )
+    except Exception:
+        logger.exception(
+            "Failed to deduct ECS cost for execution %s",
+            execution_round.id,
+        )
 
 
 def _save_acceptance_report_artifact(execution_round, acceptance: dict) -> None:
@@ -1427,3 +1499,46 @@ def _get_llm_config(project) -> dict:
         config["anthropic_auth_token"] = auth_token
 
     return config
+
+
+# ---------------------------------------------------------------------------
+# Periodic ECS billing
+# ---------------------------------------------------------------------------
+
+
+@shared_task(bind=True, max_retries=0, time_limit=120)
+def bill_running_ecs_containers(self) -> dict:
+    """Periodic task: bill all running ECS containers incrementally.
+
+    Finds ExecutionRounds with active containers (running status, has
+    ecs_context) and deducts cost for the period since last billing.
+
+    Returns:
+        dict with billing summary.
+    """
+    from execution.models import ExecutionRound
+
+    active_rounds = ExecutionRound.objects.select_related("tenant").filter(
+        status="running",
+        ecs_context__isnull=False,
+        started_at__isnull=False,
+    )
+
+    billed = 0
+    errors = 0
+    for er in active_rounds:
+        try:
+            _deduct_ecs_cost(er)
+            billed += 1
+        except Exception:
+            logger.exception(
+                "Periodic ECS billing failed for execution %s", er.id,
+            )
+            errors += 1
+
+    if billed or errors:
+        logger.info(
+            "Periodic ECS billing: %d billed, %d errors", billed, errors,
+        )
+
+    return {"billed": billed, "errors": errors}

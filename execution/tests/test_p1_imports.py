@@ -21,15 +21,7 @@ def test_imports():
     """测试所有 P1 新增的导入"""
     print("Testing P1 imports...")
 
-    # 1. AcceptanceAgentAdapter
-    print("\n1. Testing AcceptanceAgentAdapter...")
-    try:
-        from execution.adapters.acceptance import AcceptanceAgentAdapter
-        print("   ✓ AcceptanceAgentAdapter imported successfully")
-        print(f"   - Methods: {[m for m in dir(AcceptanceAgentAdapter) if not m.startswith('_')]}")
-    except Exception as e:
-        print(f"   ✗ Failed to import AcceptanceAgentAdapter: {e}")
-        return False
+    # 1. (AcceptanceAgentAdapter removed — dead code cleanup)
 
     # 2. AgentSelectionAdapter
     print("\n2. Testing AgentSelectionAdapter...")
@@ -65,7 +57,6 @@ def test_imports():
     print("\n5. Testing updated __init__.py...")
     try:
         from execution.adapters import (
-            AcceptanceAgentAdapter,
             AgentSelectionAdapter,
             TaskGraphAdapter,
         )

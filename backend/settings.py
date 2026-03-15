@@ -437,6 +437,11 @@ CELERY_BEAT_SCHEDULE = {
         'schedule': crontab(minute='*/30'),
         'kwargs': {'max_age_minutes': 90},
     },
+    # Bill running ECS containers every 5 minutes
+    'bill-running-ecs-containers': {
+        'task': 'orchestration.tasks.bill_running_ecs_containers',
+        'schedule': crontab(minute='*/5'),
+    },
 }
 
 # Execution settings
@@ -671,6 +676,13 @@ WALLET_TIER_CONFIG = {
         'overdraft_limit': Decimal(os.environ.get('WALLET_BUSINESS_OVERDRAFT', '350.00')),
     },
 }
+
+# =============================================================================
+# ECS Fargate Billing Configuration
+# =============================================================================
+# Per-second billing for ECS container execution, charged to user wallet.
+# Override via environment variables (CNY per hour).
+ECS_COST_PER_HOUR_CNY = Decimal(os.environ.get('ECS_COST_PER_HOUR_CNY', '0'))
 
 # =============================================================================
 # Design Cache Configuration (for hierarchical context extraction)
