@@ -576,11 +576,12 @@ def _update_execution_round(execution_round, result: dict) -> None:
     _save_acceptance_report_artifact(execution_round, acceptance)
 
     # ── Delivery: create artifact records + update project ────
-    if result.get("success"):
-        file_details = result.get("file_details", [])
-        if file_details:
-            _save_delivery_artifacts(execution_round, file_details)
+    # Save artifacts even on failure so users can inspect generated code
+    file_details = result.get("file_details", [])
+    if file_details:
+        _save_delivery_artifacts(execution_round, file_details)
 
+    if result.get("success"):
         _update_project_delivery(execution_round, result)
 
         # ── Trigger async delivery analysis (LLM-based) ────
