@@ -577,6 +577,26 @@ def _handle_design_prototype(
             conversation.save(update_fields=['project'])
             logger.info("[chat_task] Created project %s", project.id)
 
+            # Back-fill artifact_type and deployment_topology from assessment
+            # (they were extracted before project existed)
+            assessment = conversation.completeness_assessment or {}
+            _update_fields = []
+            _at = assessment.get('artifact_type')
+            if _at and _at in {'web', 'document', 'code', 'design'}:
+                project.artifact_type = _at
+                _update_fields.append('artifact_type')
+            _dt = assessment.get('deployment_topology')
+            if _dt and _dt in {'static', 'server', 'multi_service'}:
+                project.deployment_topology = _dt
+                _update_fields.append('deployment_topology')
+            _name = assessment.get('project_name')
+            if _name:
+                project.name = _name
+                _update_fields.append('name')
+            if _update_fields:
+                project.save(update_fields=_update_fields)
+                logger.info("[chat_task] Back-filled project fields: %s", _update_fields)
+
         resolved_tenant_id = str(project.tenant_id) if project.tenant_id else tenant_id
         project_id = str(project.id)
 
