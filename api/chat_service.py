@@ -102,6 +102,11 @@ FEATURE_DECISIONS_TOOL = {
                 "enum": ["web", "document", "code", "design"],
                 "description": "web=网页/Web应用; document=方案/报告/计划; code=脚本/程序; design=仅UI设计稿。核心是'信息'选document，'软件'选web/code"
             },
+            "deployment_topology": {
+                "type": "string",
+                "enum": ["static", "server", "multi_service"],
+                "description": "项目运行时需要什么环境。static=纯浏览器即可运行，无需服务端进程; server=需要至少一个服务端进程（有数据存取、用户认证、API、实时通信等语义即选此项）; multi_service=需要多个独立服务协作（如前端+后端+管理后台）。依据需求语义判断，而非技术栈名称"
+            },
             "deliverables": {
                 "type": "array",
                 "description": "预计交付物清单",
@@ -126,7 +131,7 @@ FEATURE_DECISIONS_TOOL = {
                 "required": ["generate_prototype"]
             }
         },
-        "required": ["requirements", "completeness_assessment", "artifact_type", "deliverables", "decisions", "project_name"]
+        "required": ["requirements", "completeness_assessment", "artifact_type", "deployment_topology", "deliverables", "decisions", "project_name"]
     }
 }
 
@@ -380,6 +385,7 @@ class ChatResponse:
     completeness_assessment: CompletenessAssessment | None = None
     project_name: str | None = None
     artifact_type: str | None = None
+    deployment_topology: str | None = None
     deliverables: list[dict[str, str]] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     referenced_files: list[str] = field(default_factory=list)  # Files mentioned in response
@@ -421,6 +427,24 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
 - 相关需求分配同一角色（多个前端页面都给"前端开发"）
 - 一条需求只分配一个主要角色
 - constraint/preference 填 null
+
+## 隐含需求识别
+
+分析用户需求时，主动识别用户未明确提出但逻辑上必要的配套需求：
+- 有数据存储/持久化 → 通常需要管理数据的后台界面
+- 有用户体系/账号 → 通常需要认证和权限管理
+- 有内容发布/文章 → 通常需要内容编辑和管理后台
+- 有业务流程/订单 → 通常需要状态监控和管理面板
+
+识别到隐含需求后，以追问形式向用户确认，不要直接添加。
+例："博客系统通常需要一个管理后台来管理文章和标签，是否需要加上？"
+
+## 部署拓扑判定（deployment_topology）
+
+根据需求的语义判定项目运行时需要什么环境，不要依据技术栈名称判断：
+- **static**：纯浏览器即可，无服务端进程（计算器、动画、纯展示页、静态文档站）
+- **server**：需要至少一个服务端进程（如有数据存取、用户认证、API 调用、实时通信、文件上传等语义）
+- **multi_service**：需要多个独立服务协作（如前端+后端+管理后台、微服务架构）
 
 ## 功能决策（generate_prototype）
 
@@ -875,15 +899,17 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
         if completeness_assessment is None:
             completeness_assessment = CompletenessAssessment.empty() if not requirements else None
 
-        # Extract project name and artifact_type
+        # Extract project name, artifact_type, deployment_topology
         project_name = None
         artifact_type = None
+        deployment_topology = None
         for block in response.content:
             if block.type == "tool_use" and block.name == "feature_decisions":
                 tool_input = block.input
                 if isinstance(tool_input, dict):
                     project_name = tool_input.get("project_name")
                     artifact_type = tool_input.get("artifact_type")
+                    deployment_topology = tool_input.get("deployment_topology")
                     deliverables = tool_input.get("deliverables")
                 break
 
@@ -894,6 +920,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
             completeness_assessment=completeness_assessment,
             project_name=project_name,
             artifact_type=artifact_type,
+            deployment_topology=deployment_topology,
             deliverables=deliverables,
             metadata={"extraction_method": "tool_use"},
         )
@@ -1238,6 +1265,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                 collected_decisions = None  # 新增：收集功能决策
                 collected_project_name = None  # 收集项目名称
                 collected_artifact_type = None  # 收集交付物类型
+                collected_deployment_topology = None  # 收集部署拓扑
                 collected_deliverables = None  # 收集预计交付物清单
 
                 # Process Anthropic stream events
@@ -1397,6 +1425,11 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                                 if collected_artifact_type:
                                     logger.info(f"[stream] Extracted artifact_type: {collected_artifact_type}")
 
+                                # Extract deployment_topology (部署拓扑判定)
+                                collected_deployment_topology = tool_input.get('deployment_topology')
+                                if collected_deployment_topology:
+                                    logger.info(f"[stream] Extracted deployment_topology: {collected_deployment_topology}")
+
                                 # Extract deliverables (预计交付物清单)
                                 collected_deliverables = tool_input.get('deliverables')
 
@@ -1490,6 +1523,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                                 'decisions': collected_decisions,  # 包含功能决策
                                 'project_name': collected_project_name,
                                 'artifact_type': collected_artifact_type,
+                                'deployment_topology': collected_deployment_topology,
                                 'deliverables': collected_deliverables,
                                 'extraction_method': 'tool_use',
                                 'tool_use_id': collected_tool_use_id,

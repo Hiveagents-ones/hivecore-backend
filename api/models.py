@@ -190,6 +190,12 @@ class Project(models.Model):
         verbose_name='Tenant'
     )
 
+    class DeploymentTopology(models.TextChoices):
+        """Runtime topology of the project."""
+        STATIC = "static", "纯静态"              # Browser-only, no server process
+        SERVER = "server", "需要服务端"           # At least one server process
+        MULTI_SERVICE = "multi_service", "多服务"  # Multiple cooperating services
+
     artifact_type = models.CharField(
         max_length=20,
         choices=ArtifactType.choices,
@@ -197,6 +203,14 @@ class Project(models.Model):
         default="",
         verbose_name="Deliverable type",
         help_text="AA 在对话阶段判定的交付物类型 (web/document/code/design)，空值表示尚未判定"
+    )
+    deployment_topology = models.CharField(
+        max_length=20,
+        choices=DeploymentTopology.choices,
+        blank=True,
+        default="",
+        verbose_name="Deployment topology",
+        help_text="AA 在对话阶段判定的部署拓扑 (static/server/multi_service)，空值表示尚未判定"
     )
     deliverables = models.JSONField(
         default=list,

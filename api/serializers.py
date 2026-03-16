@@ -231,6 +231,8 @@ class ProjectSerializer(serializers.ModelSerializer):
             "status",
             "phase",
             "main_conversation",
+            "artifact_type",
+            "deployment_topology",
             "member_count",
             "run_time",
             "credits_usage",

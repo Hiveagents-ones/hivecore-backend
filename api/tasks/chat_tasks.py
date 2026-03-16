@@ -420,11 +420,14 @@ def chat_stream_task(
 
                 # ── Completeness assessment / project metadata ──────
                 artifact_type = event.get('artifact_type')
+                deployment_topology = event.get('deployment_topology')
                 project_name = event.get('project_name')
                 deliverables = event.get('deliverables')
                 assessment = completeness_assessment or conversation.completeness_assessment or {}
                 if artifact_type:
                     assessment['artifact_type'] = artifact_type
+                if deployment_topology:
+                    assessment['deployment_topology'] = deployment_topology
                 if project_name:
                     assessment['project_name'] = project_name
                 if deliverables:
@@ -446,6 +449,13 @@ def chat_stream_task(
                         project.artifact_type = artifact_type
                         project.save(update_fields=['artifact_type', 'updated_at'])
                         logger.info("Updated project artifact_type to: %s", artifact_type)
+
+                if deployment_topology and project:
+                    valid_topologies = {'static', 'server', 'multi_service'}
+                    if deployment_topology in valid_topologies:
+                        project.deployment_topology = deployment_topology
+                        project.save(update_fields=['deployment_topology', 'updated_at'])
+                        logger.info("Updated project deployment_topology to: %s", deployment_topology)
 
                 t_db_done = time.monotonic()
                 logger.info(

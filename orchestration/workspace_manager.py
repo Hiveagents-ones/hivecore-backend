@@ -542,17 +542,50 @@ class WorkspaceManager:
             f.write(deliver_content)
 
     def list_files(self, directory: str) -> list[dict[str, str | int]]:
-        """List all files in a directory, skipping .git.
+        """List deliverable files in a directory, respecting .gitignore.
+
+        Uses ``git ls-files`` so that node_modules, __pycache__, build
+        artifacts and other ignored paths are automatically excluded.
+        Falls back to os.walk (skipping .git) if git is unavailable.
 
         Args:
             directory (``str``):
-                Root directory to walk.
+                Root directory to walk (must be inside a git repo).
 
         Returns:
             ``list[dict]``:
                 List of dicts with 'path' and 'size' keys.
         """
         files: list[dict[str, str | int]] = []
+
+        # Prefer git ls-files: only tracked + untracked-but-not-ignored
+        try:
+            result = subprocess.run(
+                ["git", "ls-files", "--cached", "--others",
+                 "--exclude-standard"],
+                cwd=directory,
+                capture_output=True, text=True, timeout=30,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                for rel in result.stdout.strip().split("\n"):
+                    rel = rel.strip()
+                    if not rel:
+                        continue
+                    full = os.path.join(directory, rel)
+                    try:
+                        size = os.path.getsize(full)
+                    except OSError:
+                        size = 0
+                    files.append({"path": rel, "size": size})
+                logger.info(
+                    "list_files via git: %d files (gitignore respected)",
+                    len(files),
+                )
+                return files
+        except Exception as exc:
+            logger.debug("git ls-files failed, falling back to walk: %s", exc)
+
+        # Fallback: os.walk skipping .git
         for root, dirs, filenames in os.walk(directory):
             dirs[:] = [d for d in dirs if d != ".git"]
             for fname in filenames:

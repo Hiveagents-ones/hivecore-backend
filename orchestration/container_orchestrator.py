@@ -1327,11 +1327,13 @@ class ContainerOrchestrator:
             else main_conv or ""
         )
         artifact_type = project_data.get("artifact_type", "")
+        deployment_topology = project_data.get("deployment_topology", "")
         deliverables = project_data.get("deliverables", [])
         project_description = project_data.get("description", "")
 
         # Store in config for downstream phases (acceptance, etc.)
         self.config["artifact_type"] = artifact_type
+        self.config["deployment_topology"] = deployment_topology
         self.config["deliverables"] = deliverables
 
         # 3. Fetch requirements
@@ -1383,6 +1385,7 @@ class ContainerOrchestrator:
             team_members=team_members,
             project_description=project_description,
             artifact_type=artifact_type,
+            deployment_topology=deployment_topology,
         )
 
         # 7. LLM config from env (already available in container)
@@ -1413,6 +1416,7 @@ class ContainerOrchestrator:
         team_members: list[dict],
         project_description: str,
         artifact_type: str,
+        deployment_topology: str = "",
     ) -> tuple[dict, list[dict]]:
         """Build TaskGraph and agent configs from API response data.
 
@@ -1426,6 +1430,8 @@ class ContainerOrchestrator:
                 id, name, agent_no, duty).
             project_description: Project description text.
             artifact_type: Project artifact type.
+            deployment_topology: Project deployment topology
+                (static/server/multi_service).
 
         Returns:
             Tuple of (graph_data dict, agent_configs list).
@@ -1495,8 +1501,13 @@ class ContainerOrchestrator:
             StaticScore,
         )
         from hivecore_core.ones.intent import AssistantOrchestrator
+        from hivecore_core.ones import SystemRegistry
 
-        orchestrator = AssistantOrchestrator()
+        orchestrator = AssistantOrchestrator(
+            system_registry=SystemRegistry(),
+            spawn_factory=None,
+            enable_multi_agent=True,
+        )
         candidate_profiles: list[AgentProfile] = []
         for tm in team_members:
             agent_data = tm.get("agent") or {}
@@ -1722,24 +1733,89 @@ class ContainerOrchestrator:
         role = role.rstrip("_-0123456789")
         return role or "developer"
 
+    def _get_topology_constraint(self) -> str:
+        """Build deployment topology constraint text from config.
+
+        Returns:
+            str: Topology constraint paragraph, or empty string if static/unset.
+        """
+        topology = self.config.get("deployment_topology", "")
+        if topology == "server":
+            return (
+                "\n\n## Deployment topology: server\n"
+                "This project requires at least one server-side process. "
+                "You MUST produce a runnable backend service (API server, "
+                "database access, etc.). Do NOT use localStorage or "
+                "in-memory data to fake persistence — the project needs "
+                "real server-side storage."
+            )
+        elif topology == "multi_service":
+            return (
+                "\n\n## Deployment topology: multi_service\n"
+                "This project requires multiple cooperating services "
+                "(e.g. frontend + backend API + admin panel). "
+                "Each service must be independently startable. "
+                "Do NOT use localStorage or in-memory data to fake "
+                "persistence — the project needs real server-side storage."
+            )
+        return ""
+
+    def _get_manifest_instruction(self) -> str:
+        """Build hivecore.run.json manifest instruction.
+
+        Returns:
+            str: Manifest instruction paragraph.
+        """
+        topology = self.config.get("deployment_topology", "")
+        if topology in ("server", "multi_service"):
+            return (
+                "\n\n## Runtime manifest (REQUIRED)\n"
+                "After coding, create `hivecore.run.json` in the project "
+                "root to declare how to run the project:\n"
+                "```json\n"
+                '{\n'
+                '  "services": [\n'
+                '    {\n'
+                '      "name": "service name",\n'
+                '      "root": "./relative/path",\n'
+                '      "install": "dependency install command (optional)",\n'
+                '      "build": "build command (optional)",\n'
+                '      "start": "start command, must bind 0.0.0.0:${PORT}",\n'
+                '      "port": 8081,\n'
+                '      "healthcheck": "/health",\n'
+                '      "entry": true\n'
+                '    }\n'
+                '  ]\n'
+                '}\n'
+                "```\n"
+                "- `entry: true` means this service has a user-facing UI "
+                "(generates a 'visit' button in delivery page).\n"
+                "- Each service gets its own port (8081, 8082, ..., 8085 max).\n"
+                "- Use `${PORT}` placeholder in start command; system replaces it.\n"
+                "- Start command must run in foreground, bind 0.0.0.0."
+            )
+        return ""
+
     def _get_scaffold_prompt(self) -> str:
         """Generate system prompt for the scaffold agent."""
-        return (
+        base = (
             "You are a project planner. Your job is to analyze the "
             "requirement and create the initial project structure "
             "(directory layout, config files, dependencies). "
             "Do NOT implement features — only scaffold.\n\n"
             f"Requirement:\n{self.requirement[:2000]}"
         )
+        return base + self._get_topology_constraint()
 
     def _get_agent_prompt(self, role: str) -> str:
         """Generate system prompt for a work agent."""
-        return (
+        base = (
             f"You are a {role} developer working on a team project. "
             "Complete your assigned tasks, write clean code, and "
             "commit your changes. Coordinate with other agents via "
             "the shared directory if needed."
         )
+        return base + self._get_topology_constraint() + self._get_manifest_instruction()
 
     def _fallback_assignment(
         self,

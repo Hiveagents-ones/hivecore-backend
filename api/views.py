@@ -129,8 +129,14 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                 project.artifact_type = artifact_type
                 update_fields.append('artifact_type')
 
+        deployment_topology = assessment.get('deployment_topology')
+        if deployment_topology and deployment_topology in {'static', 'server', 'multi_service'}:
+            if not project.deployment_topology:
+                project.deployment_topology = deployment_topology
+                update_fields.append('deployment_topology')
+
         project_name = assessment.get('project_name')
-        if project_name and (project.name.startswith('项目 ') or not project.name):
+        if project_name and (project.name.startswith('项目 ') or project.name.startswith('设计项目 ') or not project.name):
             project.name = project_name
             update_fields.append('name')
 
@@ -783,7 +789,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         if project_name and conversation.project:
             # Only update if current name is a temporary placeholder
             current_name = conversation.project.name
-            if current_name.startswith('项目 ') or not current_name:
+            if current_name.startswith('项目 ') or current_name.startswith('设计项目 ') or not current_name:
                 conversation.project.name = project_name
                 conversation.project.save(update_fields=['name'])
                 import logging
@@ -798,11 +804,22 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 import logging
                 logging.getLogger(__name__).info(f"Updated project artifact_type to: {chat_response.artifact_type}")
 
+        # Update deployment_topology if AA classified it
+        if chat_response.deployment_topology and conversation.project:
+            valid_topologies = {'static', 'server', 'multi_service'}
+            if chat_response.deployment_topology in valid_topologies:
+                conversation.project.deployment_topology = chat_response.deployment_topology
+                conversation.project.save(update_fields=['deployment_topology', 'updated_at'])
+                import logging
+                logging.getLogger(__name__).info(f"Updated project deployment_topology to: {chat_response.deployment_topology}")
+
         # Save deliverables and other decisions to completeness_assessment
         deliverables = chat_response.deliverables
         assessment = conversation.completeness_assessment or {}
         if chat_response.artifact_type:
             assessment['artifact_type'] = chat_response.artifact_type
+        if chat_response.deployment_topology:
+            assessment['deployment_topology'] = chat_response.deployment_topology
         if project_name:
             assessment['project_name'] = project_name
         if deliverables:

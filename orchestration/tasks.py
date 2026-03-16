@@ -94,7 +94,7 @@ async def _execute_a2a_async(
         # ── 2. Build container config ────────────────────
         options = execution_round.options or {}
         use_in_container_planning = options.get(
-            "in_container_planning", False
+            "in_container_planning", True
         )
 
         if use_in_container_planning:
@@ -170,6 +170,9 @@ async def _execute_a2a_async(
                 "design_sessions": _collect_design_sessions(project),
                 "artifact_type": (
                     getattr(project, "artifact_type", "") or ""
+                ),
+                "deployment_topology": (
+                    getattr(project, "deployment_topology", "") or ""
                 ),
                 "deliverables": (
                     getattr(project, "deliverables", []) or []
@@ -434,43 +437,130 @@ async def _launch_orchestrator_container(
         return None
 
 
+async def _relay_redis_to_centrifugo(execution_round_id: str) -> None:
+    """Subscribe to Redis execution channel and forward events to Centrifugo.
+
+    The ECS container publishes events to Redis only (it has no direct
+    access to the Centrifugo internal API).  This coroutine bridges the
+    gap by subscribing to the same Redis pub/sub channel and relaying
+    every message to Centrifugo so the frontend receives real-time
+    updates over WebSocket.
+
+    Runs as a background ``asyncio.Task`` during ``_wait_for_container``
+    and is cancelled once the container stops.
+    """
+    redis_url = os.environ.get("REDIS_URL", "")
+    if not redis_url:
+        return
+
+    try:
+        from observability.centrifugo import get_centrifugo_client
+    except ImportError:
+        return
+
+    client = get_centrifugo_client()
+    if not client:
+        return
+
+    channel = f"execution:{execution_round_id}"
+
+    try:
+        import redis as redis_lib
+
+        r = redis_lib.from_url(redis_url)
+        pubsub = r.pubsub()
+        pubsub.subscribe(channel)
+    except Exception as exc:
+        logger.warning("Redis subscribe failed for relay: %s", exc)
+        return
+
+    logger.info("Started Redis→Centrifugo relay for %s", channel)
+    try:
+        while True:
+            msg = await asyncio.to_thread(
+                pubsub.get_message,
+                ignore_subscribe_messages=True,
+                timeout=1.0,
+            )
+            if msg and msg["type"] == "message":
+                try:
+                    redis_msg = json.loads(msg["data"])
+                    event_type = redis_msg.get("type", "")
+                    event_data = redis_msg.get("data", {})
+                    centrifugo_data = {"type": event_type, **event_data}
+                    if "execution_round_id" not in centrifugo_data:
+                        centrifugo_data["execution_round_id"] = (
+                            execution_round_id
+                        )
+                    client.publish(channel, centrifugo_data)
+                except Exception:
+                    pass  # best-effort, never block the relay loop
+    except asyncio.CancelledError:
+        pass
+    finally:
+        try:
+            pubsub.unsubscribe()
+            pubsub.close()
+            r.close()
+        except Exception:
+            pass
+        logger.info("Stopped Redis→Centrifugo relay for %s", channel)
+
+
 async def _wait_for_container(
     launcher, container,
     tenant_id: str, project_id: str, execution_round_id: str,
 ) -> dict:
-    """Poll ECS task status until container stops, then read result."""
+    """Poll ECS task status until container stops, then read result.
+
+    While polling, a background task relays Redis pub/sub events from
+    the container to Centrifugo so the frontend receives real-time
+    updates without the container needing direct Centrifugo access.
+    """
+    # Bridge container Redis events → Centrifugo for real-time frontend.
+    relay = asyncio.create_task(
+        _relay_redis_to_centrifugo(execution_round_id)
+    )
+
     poll_interval = 15
     max_wait = 3400  # ~56 min (margin for Celery 60 min timeout)
 
     elapsed = 0
     exit_code = None
 
-    while elapsed < max_wait:
-        try:
-            desc = await asyncio.to_thread(
-                launcher.ecs.describe_tasks,
-                cluster=launcher.cluster,
-                tasks=[container.task_arn],
-            )
-            tasks = desc.get("tasks", [])
-            if tasks:
-                task = tasks[0]
-                status = task.get("lastStatus", "")
-                if status == "STOPPED":
-                    containers = task.get("containers", [])
-                    if containers:
-                        exit_code = containers[0].get("exitCode")
-                    logger.info(
-                        "Orchestrator stopped: exit=%s, reason=%s",
-                        exit_code,
-                        task.get("stoppedReason", ""),
-                    )
-                    break
-        except Exception:
-            logger.debug("describe_tasks error, retrying...")
+    try:
+        while elapsed < max_wait:
+            try:
+                desc = await asyncio.to_thread(
+                    launcher.ecs.describe_tasks,
+                    cluster=launcher.cluster,
+                    tasks=[container.task_arn],
+                )
+                tasks = desc.get("tasks", [])
+                if tasks:
+                    task = tasks[0]
+                    status = task.get("lastStatus", "")
+                    if status == "STOPPED":
+                        containers = task.get("containers", [])
+                        if containers:
+                            exit_code = containers[0].get("exitCode")
+                        logger.info(
+                            "Orchestrator stopped: exit=%s, reason=%s",
+                            exit_code,
+                            task.get("stoppedReason", ""),
+                        )
+                        break
+            except Exception:
+                logger.debug("describe_tasks error, retrying...")
 
-        await asyncio.sleep(poll_interval)
-        elapsed += poll_interval
+            await asyncio.sleep(poll_interval)
+            elapsed += poll_interval
+    finally:
+        relay.cancel()
+        try:
+            await relay
+        except asyncio.CancelledError:
+            pass
 
     if elapsed >= max_wait:
         try:
@@ -592,7 +682,10 @@ def _update_execution_round(execution_round, result: dict) -> None:
 
 
 def _update_requirement_statuses(execution_round, acceptance: dict) -> None:
-    """Update Requirement.status based on acceptance per_requirement results.
+    """Update Requirement.status and ExecutionRound requirement counts.
+
+    Also enriches ``acceptance["per_requirement"]`` with the original
+    requirement content so the frontend can display it.
 
     Args:
         execution_round: ExecutionRound model instance.
@@ -601,6 +694,23 @@ def _update_requirement_statuses(execution_round, acceptance: dict) -> None:
     per_req = acceptance.get("per_requirement", {})
     if not per_req:
         return
+
+    # ── Update ExecutionRound counts from per_requirement ────
+    total = len(per_req)
+    passed = sum(
+        1 for r in per_req.values()
+        if isinstance(r, dict) and r.get("passed")
+    )
+    execution_round.total_requirements = total
+    execution_round.passed_requirements = passed
+    execution_round.failed_requirements = total - passed
+    execution_round.save(
+        update_fields=[
+            "total_requirements",
+            "passed_requirements",
+            "failed_requirements",
+        ],
+    )
 
     from api.models import Requirement
 
@@ -612,9 +722,12 @@ def _update_requirement_statuses(execution_round, acceptance: dict) -> None:
         requirements = Requirement.objects.filter(
             conversation_id=project.main_conversation_id,
         )
+        # Build id→content lookup for enrichment
+        req_content_map: dict[str, str] = {}
         updated = 0
         for req in requirements:
             req_key = f"req-{req.id}"
+            req_content_map[req_key] = req.content
             if req_key in per_req:
                 result = per_req[req_key]
                 if isinstance(result, dict):
@@ -623,6 +736,16 @@ def _update_requirement_statuses(execution_round, acceptance: dict) -> None:
                         req.status = new_status
                         req.save(update_fields=["status"])
                         updated += 1
+
+        # Enrich per_requirement with original content
+        for rid, rdata in per_req.items():
+            if isinstance(rdata, dict) and rid in req_content_map:
+                rdata["content"] = req_content_map[rid]
+
+        # Persist enriched acceptance_map back to DB
+        execution_round.acceptance_map = acceptance
+        execution_round.save(update_fields=["acceptance_map"])
+
         if updated:
             logger.info(
                 "Updated %d requirement statuses for project %s",

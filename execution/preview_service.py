@@ -134,8 +134,6 @@ class PreviewStartupService:
         Returns:
             str: Prompt for ClaudeCode execution
         """
-        ports_str = ", ".join(str(p) for p in AVAILABLE_SERVICE_PORTS)
-
         port = config.port or DEFAULT_SERVICE_PORT
 
         prompt = f"""你需要为 /workspace/delivery 中的项目准备预览环境。
@@ -145,88 +143,54 @@ class PreviewStartupService:
 **禁止** 执行 npm run dev、python -m http.server、nohup 等任何启动服务的命令。
 
 ## 操作
-1. 探查 /workspace/delivery 的目录结构（ls -R、find、cat package.json 等），判断项目类型
-2. 根据项目类型执行对应操作：
 
-### 有 package.json 的项目（Node.js / 前端框架）
-   - 安装依赖：npm install
-   - **必须执行生产构建**：npm run build（或对应的构建命令）
-   - 确认构建输出目录存在（通常是 dist/、build/、out/、.next/）
-   - 如果构建失败，排查错误并修复后重试
-   - 用静态文件服务器提供构建产物
+### 步骤 1：检查 hivecore.run.json（优先）
 
-### 纯静态 HTML 项目（没有 package.json，直接有 .html 文件）
-   - 无需安装或构建
-   - 直接用 HTTP 服务器提供服务
+检查 /workspace/delivery/hivecore.run.json 是否存在：
+- **如果存在**：读取内容，按声明的 services 列表执行安装/构建，然后跳到"生成 start.sh"
+- **如果不存在**：继续步骤 2 自行分析
 
-### Python Web 项目（有 requirements.txt 或 setup.py）
-   - 安装依赖：pip install -r requirements.txt
-   - 用 gunicorn/uvicorn 启动
+### 步骤 2：自行分析项目（Fallback）
 
-### 纯文档项目（只有 .md / .docx / .pdf / .txt 等文档文件，没有任何可运行代码）
-   - 输出 success: false，reason 说明是纯文档项目不需要预览
+探查 /workspace/delivery 的目录结构，判断项目类型并执行对应操作：
 
-3. **必须** 在 /workspace/delivery/ 下创建 start.sh 启动脚本（纯文档项目除外）
+- **有 package.json**：npm install → npm run build → 静态文件服务器提供构建产物
+- **纯静态 HTML**：无需安装，直接 HTTP 服务器
+- **Python Web 项目**（requirements.txt）：pip install → gunicorn/uvicorn
+- **纯文档项目**：输出 success: false
+
+### 步骤 3：生成 start.sh
+
+**如果有 hivecore.run.json**：
+- 按 services 数组中声明的每个 service 生成启动命令
+- 将 ${{PORT}} 替换为实际端口（第一个用 {port}，后续递增：{port+1}, {port+2}...）
+- 多个 service 用 `&` 并行启动，最后加 `wait`
+- 示例：
+```bash
+#!/bin/bash
+cd /workspace/delivery/backend && gunicorn -b 0.0.0.0:{port} app:app &
+cd /workspace/delivery && npx serve -s dist -l {port+1} &
+wait
+```
+
+**如果无 hivecore.run.json**：
+- 按自行分析结果生成单服务启动脚本
 
 ## start.sh 脚本要求
-- 必须写入 /workspace/delivery/start.sh
-- 必须有 #!/bin/bash 头
-- 必须用 chmod +x 设置可执行权限
-- 服务端口：使用 {port}
+- 写入 /workspace/delivery/start.sh，chmod +x
 - 服务必须绑定 0.0.0.0（不是 localhost）
-- 脚本应该是前台运行（不要在脚本里用 nohup 或 &），守护进程由系统管理
-
-### 重要：禁止使用开发模式
-**绝对不要** 使用 `npm run dev`、`vite`、`next dev` 等开发模式启动命令。
-开发模式依赖 HMR WebSocket 和虚拟模块路由（如 /@vite/client），在容器预览环境中不稳定。
-**必须** 先执行生产构建，再用静态文件服务器提供服务。
-
-### start.sh 示例
-
-纯静态 HTML:
-```bash
-#!/bin/bash
-cd /workspace/delivery
-python3 -m http.server {port} --bind 0.0.0.0
-```
-
-React/Vue/Vite 项目（构建后）:
-```bash
-#!/bin/bash
-cd /workspace/delivery
-npx serve -s dist -l {port}
-# 注意：构建产物目录可能是 dist/、build/、out/，请根据实际情况调整
-```
-
-Next.js:
-```bash
-#!/bin/bash
-cd /workspace/delivery
-npm run start -- -H 0.0.0.0 -p {port}
-# 注意：构建应在写 start.sh 前完成（npm run build）
-```
-
-Python Flask/FastAPI:
-```bash
-#!/bin/bash
-cd /workspace/delivery
-gunicorn -b 0.0.0.0:{port} app:app
-```
-
-Express/Node.js 后端:
-```bash
-#!/bin/bash
-cd /workspace/delivery
-node server.js
-# 确保代码中监听 0.0.0.0:{port}
-```
+- 脚本前台运行，守护进程由系统管理
+- **禁止** 使用 npm run dev、vite、next dev 等开发模式
+- **必须** 先执行生产构建，再用服务器提供服务
 
 ## 输出
 完成后输出 JSON（用 ```json 包裹），然后停止：
 ```json
 {{{{
     "success": true,
-    "service_port": {port},
+    "services": [
+        {{"name": "服务名", "port": {port}, "entry": true}}
+    ],
     "preview_type": "static 或 frontend 或 backend 或 fullstack",
     "start_script": "/workspace/delivery/start.sh",
     "entry_files": ["index.html"],
@@ -234,17 +198,9 @@ node server.js
 }}}}
 ```
 
-preview_type 取值：
-- "static": 纯静态 HTML/CSS/JS，无需构建
-- "frontend": 前端框架项目（React/Vue/Angular/Svelte 等）
-- "backend": 后端服务（Flask/Django/Express/FastAPI 等）
-- "fullstack": 前后端一体
-
-entry_files 要求：
-- 列出**所有可在浏览器中直接访问的 HTML 入口页面**（相对于 /workspace/delivery 的路径）
-- 如果是构建后的项目，路径基于构建输出目录（如 dist/index.html）
-- 如果是 SPA 框架，通常只有一个入口
-- 如果是多页面站，列出所有 .html 文件
+- services: 每个启动的服务及其端口，entry=true 表示有用户界面
+- preview_type: static/frontend/backend/fullstack
+- entry_files: 所有可在浏览器访问的 HTML 入口（相对路径）
 
 不需要预览时（纯文档项目）：
 ```json
