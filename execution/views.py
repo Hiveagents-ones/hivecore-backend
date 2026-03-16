@@ -63,7 +63,7 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         status_filter = self.request.query_params.get('status')
         if status_filter:
             qs = qs.filter(status=status_filter)
-        return qs.select_related('project')
+        return qs.select_related('project').order_by('round_number')
 
     @action(detail=True, methods=['get'])
     def status(self, request, pk=None):
