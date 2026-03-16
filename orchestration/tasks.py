@@ -575,6 +575,9 @@ def _update_execution_round(execution_round, result: dict) -> None:
     # ── Acceptance report artifact ────
     _save_acceptance_report_artifact(execution_round, acceptance)
 
+    # ── Update Requirement status based on per_requirement results ────
+    _update_requirement_statuses(execution_round, acceptance)
+
     # ── Delivery: create artifact records + update project ────
     # Save artifacts even on failure so users can inspect generated code
     file_details = result.get("file_details", [])
@@ -586,6 +589,47 @@ def _update_execution_round(execution_round, result: dict) -> None:
 
         # ── Trigger async delivery analysis (LLM-based) ────
         _trigger_delivery_analysis(execution_round)
+
+
+def _update_requirement_statuses(execution_round, acceptance: dict) -> None:
+    """Update Requirement.status based on acceptance per_requirement results.
+
+    Args:
+        execution_round: ExecutionRound model instance.
+        acceptance: Acceptance result dict with per_requirement map.
+    """
+    per_req = acceptance.get("per_requirement", {})
+    if not per_req:
+        return
+
+    from api.models import Requirement
+
+    project = execution_round.project
+    if not project or not project.main_conversation_id:
+        return
+
+    try:
+        requirements = Requirement.objects.filter(
+            conversation_id=project.main_conversation_id,
+        )
+        updated = 0
+        for req in requirements:
+            req_key = f"req-{req.id}"
+            if req_key in per_req:
+                result = per_req[req_key]
+                if isinstance(result, dict):
+                    new_status = "passed" if result.get("passed") else "failed"
+                    if req.status != new_status:
+                        req.status = new_status
+                        req.save(update_fields=["status"])
+                        updated += 1
+        if updated:
+            logger.info(
+                "Updated %d requirement statuses for project %s",
+                updated, project.id,
+            )
+    except Exception as exc:
+        logger.warning("Failed to update requirement statuses: %s", exc)
 
 
 def _deduct_ecs_cost(execution_round) -> None:

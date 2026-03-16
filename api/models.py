@@ -410,6 +410,8 @@ class Requirement(models.Model):
 
     class RequirementStatus(models.TextChoices):
         ACTIVE = "active", "Active"
+        PASSED = "passed", "Passed"
+        FAILED = "failed", "Failed"
         CANCELLED = "cancelled", "Cancelled"
 
     conversation = models.ForeignKey(

@@ -125,7 +125,7 @@ class AcceptanceValidator:
         req_sections: list[str] = []
         req_ids: list[str] = []
         for tid, task_item in self.task_board.global_tasks.items():
-            if tid.startswith("_"):
+            if tid.startswith("_") or tid == "scaffold":
                 continue
             req_ids.append(tid)
             req_sections.append(
@@ -1042,7 +1042,7 @@ class AcceptanceValidator:
             lines.append("| 需求 | 得分 | 通过 | 说明 |")
             lines.append("|------|------|------|------|")
             for rid, rdata in per_req.items():
-                if not isinstance(rdata, dict):
+                if not isinstance(rdata, dict) or rid == "scaffold":
                     continue
                 rscore = rdata.get("score", 0)
                 if isinstance(rscore, float) and rscore <= 1:
