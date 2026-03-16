@@ -211,6 +211,18 @@ async def _execute_a2a_async(
             update_fields=["ecs_context", "execution_phase"]
         )
 
+        # Update progress to reflect container is running
+        try:
+            from execution.models import ExecutionProgress
+            ExecutionProgress.objects.filter(
+                execution_round=execution_round,
+            ).update(
+                current_phase="executing",
+                progress_percent=5,
+            )
+        except Exception:
+            pass
+
         # ── 5. Wait for container ──────────────────────────
         result = await _wait_for_container(
             launcher, container,
@@ -518,8 +530,8 @@ def _read_container_result(
             "Failed to read container result from S3 (%s): %s", key, exc
         )
         return {
-            "success": True,
-            "summary": "Container completed (result.json unavailable)",
+            "success": False,
+            "summary": "Container completed but final_result.json unavailable in S3",
             "acceptance": {},
             "total_rounds": 0,
         }
@@ -721,7 +733,8 @@ def _update_execution_progress(execution_round, result: dict) -> None:
         file_details = result.get("file_details", [])
 
         progress.current_phase = status
-        progress.progress_percent = 100 if result.get("success") else 0
+        # Keep existing progress on failure (don't reset to 0), set 100 on success
+        progress.progress_percent = 100 if result.get("success") else max(progress.progress_percent, 1)
         progress.completed_tasks = len(file_details)
         progress.total_tasks = len(file_details)
         progress.last_event = f"execution_{status}"

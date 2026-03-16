@@ -1434,8 +1434,10 @@ def suggest_agents_task(self, project_id, requirements, stream_id, user_id, tena
             client = get_centrifugo_client()
             if client:
                 client.publish(channel, {'type': event_type, **data})
+            else:
+                logger.warning("[suggest_agents_task] Centrifugo client not configured, event '%s' dropped", event_type)
         except Exception as exc:
-            logger.debug("[suggest_agents_task] Centrifugo publish failed: %s", exc)
+            logger.warning("[suggest_agents_task] Centrifugo publish failed for '%s': %s", event_type, exc)
 
     # ------------------------------------------------------------------
     # Load project and requirements
@@ -1455,11 +1457,16 @@ def suggest_agents_task(self, project_id, requirements, stream_id, user_id, tena
     # ------------------------------------------------------------------
     # Phase 1: Build roles from requirement.role (set during chat)
     # ------------------------------------------------------------------
-    from execution.suggest_agents import (
-        _find_best_library_agent_for_role,
-        _compute_metaso_estimated_score,
-    )
-    from execution.suggest_agents_stream import _compute_parent_requirement_indices
+    try:
+        from execution.suggest_agents import (
+            _find_best_library_agent_for_role,
+            _compute_metaso_estimated_score,
+        )
+        from execution.suggest_agents_stream import _compute_parent_requirement_indices
+    except Exception as exc:
+        logger.error("[suggest_agents_task] Failed to import agent matching modules: %s", exc)
+        _publish('error', {'error': f'Internal error: {exc}', 'phase': 'init'})
+        return
 
     _publish('planning_start', {
         'totalRequirements': len(requirements),
