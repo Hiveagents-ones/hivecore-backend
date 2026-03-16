@@ -417,7 +417,7 @@ class AcceptanceValidator:
 
         full_text, _val_rc = await self._run_claude_cli(
             val_prompt, cli_config,
-            max_turns=20, timeout=600,
+            max_turns=20, timeout=1200,
             sse_node=self._ACCEPT_NODE, sse_agent=self._ACCEPT_AGENT,
         )
         return full_text
@@ -1019,8 +1019,11 @@ class AcceptanceValidator:
             S3 key of the uploaded report, or empty string on failure.
         """
         try:
-            import boto3
+            from backend.cloud_storage import upload_object, is_cloud_storage_enabled
         except ImportError:
+            return ""
+
+        if not is_cloud_storage_enabled():
             return ""
 
         score = acceptance.get("score", 0)
@@ -1112,7 +1115,6 @@ class AcceptanceValidator:
         tenant_id = self.config.get("tenant_id", "")
         project_id = self.config.get("project_id", "")
         execution_round_id = self.config.get("execution_round_id", "")
-        bucket = os.environ.get("S3_BUCKET", "hivecore-media-1766251565")
         key = (
             f"deliveries/{tenant_id}/{project_id}/"
             f"{execution_round_id}/"
@@ -1120,15 +1122,10 @@ class AcceptanceValidator:
         )
 
         try:
-            s3 = boto3.client("s3")
-            s3.put_object(
-                Bucket=bucket,
-                Key=key,
-                Body=md_content.encode("utf-8"),
-                ContentType="text/markdown; charset=utf-8",
-            )
-            logger.info("Acceptance report uploaded: s3://%s/%s", bucket, key)
-            return key
+            if upload_object(key, md_content.encode("utf-8"), "text/markdown; charset=utf-8"):
+                logger.info("Acceptance report uploaded: %s", key)
+                return key
+            return ""
         except Exception as exc:
             logger.warning("Failed to upload acceptance report: %s", exc)
             return ""

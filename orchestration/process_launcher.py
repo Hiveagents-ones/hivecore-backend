@@ -144,6 +144,7 @@ class ProcessLauncher:
             "A2A_PORT": str(port),
             "WORKSPACE_DIR": workspace_dir,
             "CLAUDE_CODE_MAX_TURNS": str(max_turns),
+            "CLAUDE_CODE_TASK_TIMEOUT": os.environ.get("CLAUDE_CODE_TASK_TIMEOUT", "1200"),
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         }
 
