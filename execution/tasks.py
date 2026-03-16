@@ -1473,6 +1473,19 @@ def suggest_agents_task(self, project_id, requirements, stream_id, user_id, tena
         'message': 'Matching agents for your team...',
     })
 
+    # Enrich requirements with role from DB if missing
+    from api.models import Requirement as RequirementModel
+    for req in requirements:
+        if not req.get('role') and req.get('id'):
+            try:
+                db_req = RequirementModel.objects.filter(pk=req['id']).values('role', 'type').first()
+                if db_req:
+                    req['role'] = db_req.get('role', '')
+                    if not req.get('type'):
+                        req['type'] = db_req.get('type', '')
+            except Exception:
+                pass
+
     # Group requirements by role
     role_groups: dict[str, list[int]] = {}  # role_name -> [req indices]
     for i, req in enumerate(requirements):
