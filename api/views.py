@@ -773,6 +773,11 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         # 注意：不删除未返回的需求（防止丢失）
         # 如果需要支持删除，可以让 LLM 显式标记要删除的需求
 
+        # Ensure main_conversation is set on the project
+        if conversation.project and not conversation.project.main_conversation_id:
+            conversation.project.main_conversation = conversation
+            conversation.project.save(update_fields=['main_conversation'])
+
         # Update project name if AI generated one
         project_name = chat_response.project_name
         if project_name and conversation.project:
