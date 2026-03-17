@@ -302,7 +302,7 @@ class AcceptanceValidator:
         try:
             prep_text, prep_rc = await self._run_claude_cli(
                 prep_prompt, cli_config,
-                max_turns=10, timeout=300,
+                max_turns=5, timeout=120,
             )
         except Exception as exc:
             logger.warning("Acceptance prep failed: %s", exc)
@@ -417,7 +417,7 @@ class AcceptanceValidator:
 
         full_text, _val_rc = await self._run_claude_cli(
             val_prompt, cli_config,
-            max_turns=20, timeout=1200,
+            max_turns=10, timeout=300,
             sse_node=self._ACCEPT_NODE, sse_agent=self._ACCEPT_AGENT,
         )
         return full_text
