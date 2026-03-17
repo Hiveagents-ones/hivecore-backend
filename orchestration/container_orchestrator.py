@@ -48,6 +48,45 @@ logger = logging.getLogger(__name__)
 
 
 # -----------------------------------------------------------------------
+# Lightweight storage helper (S3 or OSS based on CLOUD_PROVIDER)
+# -----------------------------------------------------------------------
+
+def _upload_bytes(key: str, data: bytes, content_type: str = "") -> bool:
+    """Upload bytes to S3 or OSS depending on CLOUD_PROVIDER env."""
+    provider = os.environ.get("CLOUD_PROVIDER", "aws")
+    bucket = os.environ.get("S3_BUCKET") or os.environ.get("OSS_BUCKET_NAME", "")
+
+    if provider == "aliyun":
+        try:
+            import oss2
+            ak = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
+            sk = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
+            endpoint = os.environ.get("OSS_ENDPOINT", "https://oss-cn-hangzhou.aliyuncs.com")
+            auth = oss2.Auth(ak, sk)
+            bucket_obj = oss2.Bucket(auth, endpoint, bucket)
+            headers = {}
+            if content_type:
+                headers["Content-Type"] = content_type
+            bucket_obj.put_object(key, data, headers=headers or None)
+            return True
+        except Exception as exc:
+            logger.warning("OSS upload failed for %s: %s", key[:80], exc)
+            return False
+    else:
+        try:
+            import boto3
+            s3 = boto3.client("s3")
+            extra = {}
+            if content_type:
+                extra["ContentType"] = content_type
+            s3.put_object(Bucket=bucket, Key=key, Body=data, **extra)
+            return True
+        except Exception as exc:
+            logger.warning("S3 upload failed for %s: %s", key[:80], exc)
+            return False
+
+
+# -----------------------------------------------------------------------
 # Lightweight SSE publisher (no Django dependency)
 # -----------------------------------------------------------------------
 
@@ -5827,30 +5866,21 @@ class ContainerOrchestrator:
     async def _upload_to_s3(
         self, files: list[dict]
     ) -> tuple[dict[str, str], list[dict]]:
-        """Upload merged files to S3.
+        """Upload merged files to cloud storage (S3 or OSS).
 
         Returns:
             Tuple of (s3_keys mapping, file_details list).
-            s3_keys: ``{relative_path: s3_key}``
+            s3_keys: ``{relative_path: storage_key}``
             file_details: ``[{path, s3_key, size_bytes, content_hash}, ...]``
         """
         import hashlib
+        import mimetypes
 
-        try:
-            import boto3
-        except ImportError:
-            logger.warning("boto3 not available, skipping S3 upload")
-            return {}, []
-
-        bucket = os.environ.get("S3_BUCKET", "hivecore-media-1766251565")
         prefix = (
             f"deliveries/{self.tenant_id}/{self.project_id}/"
             f"{self.execution_round_id}"
         )
 
-        import mimetypes
-
-        s3 = boto3.client("s3")
         s3_keys: dict[str, str] = {}
         file_details: list[dict] = []
 
@@ -5864,41 +5894,25 @@ class ContainerOrchestrator:
 
                 content_hash = hashlib.sha256(content).hexdigest()
                 s3_key = f"{prefix}/{rel_path}"
-
                 content_type, _ = mimetypes.guess_type(rel_path)
-                extra = {}
-                if content_type:
-                    extra["ContentType"] = content_type
 
-                s3.put_object(
-                    Bucket=bucket,
-                    Key=s3_key,
-                    Body=content,
-                    **extra,
-                )
-                s3_keys[rel_path] = s3_key
-                file_details.append({
-                    "path": rel_path,
-                    "s3_key": s3_key,
-                    "size_bytes": len(content),
-                    "content_hash": content_hash,
-                })
+                if _upload_bytes(s3_key, content, content_type or ""):
+                    s3_keys[rel_path] = s3_key
+                    file_details.append({
+                        "path": rel_path,
+                        "s3_key": s3_key,
+                        "size_bytes": len(content),
+                        "content_hash": content_hash,
+                    })
 
             except Exception as exc:
                 logger.warning("Failed to upload %s: %s", rel_path, exc)
 
-        logger.info("Uploaded %d files to S3", len(s3_keys))
+        logger.info("Uploaded %d files to storage", len(s3_keys))
         return s3_keys, file_details
 
     def _upload_final_result(self, result: dict[str, Any]) -> None:
-        """Upload the full orchestration result to S3 for EC2 to read."""
-        try:
-            import boto3
-        except ImportError:
-            logger.warning("boto3 not available, skipping result upload")
-            return
-
-        bucket = os.environ.get("S3_BUCKET", "hivecore-media-1766251565")
+        """Upload the full orchestration result to cloud storage."""
         key = (
             f"deliveries/{self.tenant_id}/{self.project_id}/"
             f"{self.execution_round_id}/final_result.json"
@@ -5919,17 +5933,11 @@ class ContainerOrchestrator:
             for o in result.get("outputs", [])
         ]
 
-        try:
-            s3 = boto3.client("s3")
-            s3.put_object(
-                Bucket=bucket,
-                Key=key,
-                Body=json.dumps(serializable, indent=2, default=str),
-                ContentType="application/json",
-            )
-            logger.info("Final result uploaded to s3://%s/%s", bucket, key)
-        except Exception as exc:
-            logger.warning("Failed to upload final result: %s", exc)
+        data = json.dumps(serializable, indent=2, default=str).encode("utf-8")
+        if _upload_bytes(key, data, "application/json"):
+            logger.info("Final result uploaded: %s", key)
+        else:
+            logger.warning("Failed to upload final result")
 
     # ------------------------------------------------------------------
     # Cleanup

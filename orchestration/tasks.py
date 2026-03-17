@@ -374,7 +374,10 @@ async def _launch_orchestrator_eci(
     centrifugo_url = os.environ.get("CENTRIFUGO_URL", "")
     centrifugo_key = os.environ.get("CENTRIFUGO_API_KEY", "")
 
+    cloud_provider = os.environ.get("CLOUD_PROVIDER", "aws")
+
     env_pairs: list[tuple[str, str]] = [
+        ("CLOUD_PROVIDER", cloud_provider),
         ("REDIS_URL", redis_url),
         ("EXECUTION_ROUND_ID", execution_round_id),
         ("TENANT_ID", tenant_id),
@@ -384,6 +387,19 @@ async def _launch_orchestrator_eci(
         ("METASO_API_KEY", os.environ.get("METASO_API_KEY", "")),
         ("SMITHERY_API_KEY", os.environ.get("SMITHERY_API_KEY", "")),
     ]
+
+    # Pass cloud storage credentials for artifact upload
+    if cloud_provider == "aliyun":
+        env_pairs.extend([
+            ("OSS_BUCKET_NAME", os.environ.get("OSS_BUCKET_NAME", "pro-hive")),
+            ("OSS_ENDPOINT", os.environ.get("OSS_ENDPOINT", "https://oss-cn-hangzhou.aliyuncs.com")),
+            ("ALIBABA_CLOUD_ACCESS_KEY_ID", os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", "")),
+            ("ALIBABA_CLOUD_ACCESS_KEY_SECRET", os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")),
+        ])
+    else:
+        env_pairs.append(
+            ("S3_BUCKET", os.environ.get("S3_BUCKET", "hivecore-media-1766251565")),
+        )
 
     # Pass MCP config
     mcp_config_json = _build_mcp_config(execution_round_id)
