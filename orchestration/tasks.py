@@ -237,13 +237,28 @@ async def _execute_a2a_async(
                 tenant_id, project_id, execution_round_id,
             )
         else:
-            # Aliyun / local: run orchestrator as subprocess
+            # Aliyun: launch orchestrator via ECI
             sse.on_progress(
                 phase="launching",
-                message="Starting orchestrator process...",
+                message="Starting orchestrator container (ECI)...",
             )
+
+            container = await _launch_orchestrator_eci(
+                container_config, execution_round_id, tenant_id
+            )
+
+            if not container:
+                raise RuntimeError("Failed to launch ECI orchestrator container")
+
+            execution_round.ecs_context = {
+                "task_arn": container.container_group_id,
+                "architecture": "a2a-single-container-eci",
+            }
             execution_round.execution_phase = "executing"
-            execution_round.save(update_fields=["execution_phase"])
+            execution_round.save(
+                update_fields=["ecs_context", "execution_phase"]
+            )
+
             try:
                 from execution.models import ExecutionProgress
                 ExecutionProgress.objects.filter(
@@ -252,8 +267,8 @@ async def _execute_a2a_async(
             except Exception:
                 pass
 
-            result = await _run_orchestrator_subprocess(
-                container_config, execution_round_id, tenant_id,
+            result = await _wait_for_eci_container(
+                container, tenant_id, project_id, execution_round_id,
             )
 
         # ── 6. Update DB ───────────────────────────────────
@@ -311,104 +326,299 @@ async def _execute_a2a_async(
 # ---------------------------------------------------------------------------
 
 
-async def _run_orchestrator_subprocess(
-    config: dict, execution_round_id: str, tenant_id: str,
-) -> dict:
-    """Run orchestrator as a local subprocess (for non-AWS environments).
+def _get_acr_temp_token() -> dict | None:
+    """Get temporary ACR credentials for ECI image pulling."""
+    instance_id = os.environ.get("ACR_INSTANCE_ID", "")
+    if not instance_id:
+        return None
+    try:
+        from alibabacloud_cr20181201.client import Client
+        from alibabacloud_tea_openapi.models import Config
 
-    Instead of launching an ECS container, this runs
-    ``container_orchestrator.py`` directly as a subprocess with the config
-    passed via a temporary file and environment variables.
+        config = Config(
+            access_key_id=os.getenv("ALIBABA_CLOUD_ACCESS_KEY_ID", ""),
+            access_key_secret=os.getenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET", ""),
+            region_id=os.environ.get("ECI_REGION", "cn-hangzhou"),
+        )
+        client = Client(config)
+        from alibabacloud_cr20181201.models import (
+            GetAuthorizationTokenRequest,
+        )
+        request = GetAuthorizationTokenRequest(instance_id=instance_id)
+        response = client.get_authorization_token(request)
+        return {
+            "username": response.body.temp_username,
+            "password": response.body.authorization_token,
+        }
+    except Exception as e:
+        logger.warning("ACR token fetch failed: %s", e)
+        return None
+
+
+async def _launch_orchestrator_eci(
+    config: dict, execution_round_id: str, tenant_id: str,
+):
+    """Launch orchestrator as an Aliyun ECI ContainerGroup.
+
+    Mirrors ``_launch_orchestrator_container`` but uses ECI instead of ECS.
+    Config is passed via base64 env var (or OSS for large payloads).
     """
-    import tempfile
+    from .eci_launcher import ECIAgentLauncher, AgentInstance
+
+    launcher = ECIAgentLauncher()
 
     config_json = json.dumps(config, default=str)
+    config_b64 = base64.b64encode(config_json.encode("utf-8")).decode("ascii")
 
-    # Write config to a temp file
-    config_file = tempfile.NamedTemporaryFile(
-        mode="w", suffix=".json", prefix="orch_config_", delete=False,
-    )
-    config_file.write(config_json)
-    config_file.close()
+    redis_url = os.environ.get("REDIS_URL", "")
+    centrifugo_url = os.environ.get("CENTRIFUGO_URL", "")
+    centrifugo_key = os.environ.get("CENTRIFUGO_API_KEY", "")
 
-    env = {**os.environ}
-    env["CONFIG_FILE"] = config_file.name
-    env["EXECUTION_ROUND_ID"] = execution_round_id
-    env["TENANT_ID"] = tenant_id
-    env["REDIS_URL"] = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0")
-    env["CENTRIFUGO_URL"] = os.environ.get("CENTRIFUGO_URL", "")
-    env["CENTRIFUGO_API_KEY"] = os.environ.get("CENTRIFUGO_API_KEY", "")
-    env["METASO_API_KEY"] = os.environ.get("METASO_API_KEY", "")
-    env["SMITHERY_API_KEY"] = os.environ.get("SMITHERY_API_KEY", "")
-    env["BACKEND_API_URL"] = config.get("backend_api_url", "")
-    env["BACKEND_AUTH_TOKEN"] = config.get("backend_auth_token", "")
-    env["DJANGO_ALLOW_ASYNC_UNSAFE"] = "true"
+    env_pairs: list[tuple[str, str]] = [
+        ("REDIS_URL", redis_url),
+        ("EXECUTION_ROUND_ID", execution_round_id),
+        ("TENANT_ID", tenant_id),
+        ("ORCHESTRATOR_CONFIG_B64", config_b64),
+        ("CENTRIFUGO_URL", centrifugo_url),
+        ("CENTRIFUGO_API_KEY", centrifugo_key),
+        ("METASO_API_KEY", os.environ.get("METASO_API_KEY", "")),
+        ("SMITHERY_API_KEY", os.environ.get("SMITHERY_API_KEY", "")),
+    ]
+
     # Pass MCP config
     mcp_config_json = _build_mcp_config(execution_round_id)
     if mcp_config_json:
-        env["MCP_CONFIG"] = mcp_config_json
+        env_pairs.append(("MCP_CONFIG", mcp_config_json))
 
-    # Start relay task
+    # Pass backend API URL and auth token
+    backend_api_url = config.get("backend_api_url", "")
+    backend_auth_token = config.get("backend_auth_token", "")
+    if backend_api_url:
+        env_pairs.append(("BACKEND_API_URL", backend_api_url))
+    if backend_auth_token:
+        env_pairs.append(("BACKEND_AUTH_TOKEN", backend_auth_token))
+
+    # If config too large for env var (>6KB), upload to OSS
+    oss_config_key = ""
+    if len(config_b64) > 6000:
+        try:
+            from backend.cloud_storage import upload_object
+            oss_config_key = (
+                f"orchestrator-configs/{execution_round_id}/config.json"
+            )
+            upload_object(
+                oss_config_key,
+                config_json.encode("utf-8"),
+                content_type="application/json",
+            )
+            # Replace inline config with OSS reference
+            env_pairs = [
+                (k, v) for k, v in env_pairs
+                if k != "ORCHESTRATOR_CONFIG_B64"
+            ]
+            env_pairs.append(("CONFIG_S3_KEY", oss_config_key))
+            env_pairs.append(("S3_BUCKET", os.environ.get(
+                "OSS_BUCKET_NAME", "pro-hive"
+            )))
+            logger.info(
+                "Config uploaded to OSS: %s (%d bytes)",
+                oss_config_key, len(config_json),
+            )
+        except Exception as e:
+            logger.warning("Failed to upload config to OSS: %s", e)
+
+    # Build ECI container
+    from alibabacloud_eci20180808.models import (
+        CreateContainerGroupRequest,
+        CreateContainerGroupRequestContainer,
+    )
+
+    orchestrator_image = os.environ.get(
+        "ECI_ORCHESTRATOR_IMAGE",
+        "hivecore-registry.cn-hangzhou.cr.aliyuncs.com/hivecore/orchestrator:latest",
+    )
+
+    # ACR image credential for private registry
+    acr_registry_host = orchestrator_image.split("/")[0]
+    image_registry_credential = None
+    try:
+        acr_token = _get_acr_temp_token()
+        if acr_token:
+            from alibabacloud_eci20180808.models import (
+                CreateContainerGroupRequestImageRegistryCredential as ImageCred,
+            )
+            image_registry_credential = [ImageCred(
+                server=acr_registry_host,
+                user_name=acr_token["username"],
+                password=acr_token["password"],
+            )]
+    except Exception as e:
+        logger.warning("Failed to get ACR token: %s", e)
+
+    container = CreateContainerGroupRequestContainer(
+        name="orchestrator",
+        image=orchestrator_image,
+        environment_var=launcher._env_list(env_pairs),
+        cpu=2.0,
+        memory=8.0,
+    )
+
+    vswitch_id = launcher.vswitch_ids[0] if launcher.vswitch_ids else ""
+
+    request = CreateContainerGroupRequest(
+        region_id=launcher.region,
+        container_group_name=f"hivecore-orch-{execution_round_id[:8]}",
+        container=[container],
+        security_group_id=launcher.security_group_id,
+        v_switch_id=vswitch_id,
+        restart_policy="Never",
+        tag=[
+            {"Key": "execution_id", "Value": execution_round_id},
+            {"Key": "tenant_id", "Value": tenant_id},
+            {"Key": "role", "Value": "orchestrator"},
+        ],
+        image_registry_credential=image_registry_credential,
+    )
+
+    try:
+        response = await asyncio.to_thread(
+            launcher.eci.create_container_group, request
+        )
+        container_group_id = response.body.container_group_id
+        if not container_group_id:
+            logger.error("ECI CreateContainerGroup returned no ID")
+            return None
+
+        instance = AgentInstance(
+            agent_id="orchestrator",
+            role="orchestrator",
+            container_group_id=container_group_id,
+        )
+        logger.info(
+            "ECI orchestrator created: %s", container_group_id,
+        )
+        return instance
+
+    except Exception:
+        logger.exception("Failed to create ECI orchestrator")
+        return None
+
+
+async def _wait_for_eci_container(
+    container, tenant_id: str, project_id: str, execution_round_id: str,
+) -> dict:
+    """Poll ECI ContainerGroup status until it stops, then read result.
+
+    While polling, a background task relays Redis pub/sub events from
+    the container to Centrifugo.
+    """
+    from .eci_launcher import ECIAgentLauncher
+    from alibabacloud_eci20180808.models import (
+        DescribeContainerGroupsRequest,
+        DeleteContainerGroupRequest,
+    )
+
+    launcher = ECIAgentLauncher()
+
     relay = asyncio.create_task(
         _relay_redis_to_centrifugo(execution_round_id)
     )
 
+    poll_interval = 15
+    max_wait = 3400  # ~56 min
+    elapsed = 0
+    exit_code = None
+
     try:
-        import sys as _sys
-        python_exe = _sys.executable
-
-        proc = await asyncio.create_subprocess_exec(
-            python_exe, "-m", "orchestration.container_orchestrator",
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-
-        logger.info(
-            "Orchestrator subprocess started: pid=%s, round=%s",
-            proc.pid, execution_round_id,
-        )
-
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(), timeout=3400,
-        )
-
-        if proc.returncode != 0:
-            logger.error(
-                "Orchestrator subprocess failed (exit=%s): %s",
-                proc.returncode,
-                stderr.decode("utf-8", errors="replace")[-2000:],
-            )
-
-        # Read result from Redis (same as container mode)
-        result = _read_subprocess_result(execution_round_id)
-        if proc.returncode != 0:
-            result.setdefault("success", False)
-            if not result.get("summary"):
-                result["summary"] = (
-                    f"Orchestrator exited with code {proc.returncode}"
+        while elapsed < max_wait:
+            try:
+                request = DescribeContainerGroupsRequest(
+                    region_id=launcher.region,
+                    container_group_ids=json.dumps(
+                        [container.container_group_id]
+                    ),
                 )
-        return result
+                desc = await asyncio.to_thread(
+                    launcher.eci.describe_container_groups, request
+                )
+                groups = desc.body.container_groups or []
+                if groups:
+                    group = groups[0]
+                    status = group.status
 
-    except asyncio.TimeoutError:
-        logger.error("Orchestrator subprocess timed out: %s", execution_round_id)
-        if proc and proc.returncode is None:
-            proc.kill()
-        return {"success": False, "summary": "Orchestrator process timed out"}
+                    if status in ("Succeeded", "Failed"):
+                        # Get exit code from container status
+                        containers = getattr(group, "containers", []) or []
+                        if containers:
+                            prev_state = getattr(
+                                containers[0], "previous_state", None
+                            )
+                            current_state = getattr(
+                                containers[0], "current_state", None
+                            )
+                            state = current_state or prev_state
+                            if state:
+                                exit_code = getattr(
+                                    state, "exit_code", None
+                                )
+
+                        logger.info(
+                            "ECI orchestrator %s: exit=%s",
+                            status, exit_code,
+                        )
+                        break
+
+            except Exception:
+                logger.debug("DescribeContainerGroups error, retrying...")
+
+            await asyncio.sleep(poll_interval)
+            elapsed += poll_interval
     finally:
         relay.cancel()
         try:
             await relay
         except asyncio.CancelledError:
             pass
-        # Clean up temp file
+
+    if elapsed >= max_wait:
+        # Timeout — delete the container group
         try:
-            os.unlink(config_file.name)
-        except OSError:
+            del_req = DeleteContainerGroupRequest(
+                region_id=launcher.region,
+                container_group_id=container.container_group_id,
+            )
+            await asyncio.to_thread(
+                launcher.eci.delete_container_group, del_req
+            )
+        except Exception:
             pass
+        return {"success": False, "summary": "ECI orchestrator timed out"}
+
+    # Read result from Redis (same key as container_orchestrator writes)
+    result = _read_eci_result(execution_round_id)
+
+    if exit_code is not None and exit_code != 0:
+        result.setdefault("success", False)
+        if not result.get("summary"):
+            result["summary"] = f"ECI orchestrator exited with code {exit_code}"
+
+    # Clean up ECI container group
+    try:
+        del_req = DeleteContainerGroupRequest(
+            region_id=launcher.region,
+            container_group_id=container.container_group_id,
+        )
+        await asyncio.to_thread(
+            launcher.eci.delete_container_group, del_req
+        )
+        logger.info("ECI orchestrator deleted: %s", container.container_group_id)
+    except Exception:
+        logger.warning("Failed to delete ECI container: %s", container.container_group_id)
+
+    return result
 
 
-def _read_subprocess_result(execution_round_id: str) -> dict:
+def _read_eci_result(execution_round_id: str) -> dict:
     """Read orchestrator result from Redis (set by container_orchestrator)."""
     try:
         import redis as redis_lib
@@ -419,7 +629,7 @@ def _read_subprocess_result(execution_round_id: str) -> dict:
         if data:
             return json.loads(data)
     except Exception as e:
-        logger.warning("Failed to read subprocess result from Redis: %s", e)
+        logger.warning("Failed to read ECI result from Redis: %s", e)
     return {"success": False, "summary": "No result found from orchestrator"}
 
 

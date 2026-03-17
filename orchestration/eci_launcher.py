@@ -23,9 +23,10 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Configuration defaults (from environment)
 # ---------------------------------------------------------------------------
-ECI_REGION = os.environ.get("ECI_REGION", "cn-shanghai")
+ECI_REGION = os.environ.get("ECI_REGION", "cn-hangzhou")
 ECI_CONTAINER_REGISTRY = os.environ.get(
-    "ECI_CONTAINER_REGISTRY", "registry.cn-shanghai.aliyuncs.com/hivecore"
+    "ECI_CONTAINER_REGISTRY",
+    "hivecore-registry.cn-hangzhou.cr.aliyuncs.com/hivecore",
 )
 ECI_AGENT_IMAGE = os.environ.get("ECI_AGENT_IMAGE", "agent:latest")
 
