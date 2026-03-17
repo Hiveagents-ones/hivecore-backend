@@ -431,6 +431,7 @@ async def _launch_orchestrator_eci(
     from alibabacloud_eci20180808.models import (
         CreateContainerGroupRequest,
         CreateContainerGroupRequestContainer,
+        CreateContainerGroupRequestTag,
     )
 
     orchestrator_image = os.environ.get(
@@ -473,9 +474,9 @@ async def _launch_orchestrator_eci(
         v_switch_id=vswitch_id,
         restart_policy="Never",
         tag=[
-            {"Key": "execution_id", "Value": execution_round_id},
-            {"Key": "tenant_id", "Value": tenant_id},
-            {"Key": "role", "Value": "orchestrator"},
+            CreateContainerGroupRequestTag(key="execution_id", value=execution_round_id),
+            CreateContainerGroupRequestTag(key="tenant_id", value=tenant_id),
+            CreateContainerGroupRequestTag(key="role", value="orchestrator"),
         ],
         image_registry_credential=image_registry_credential,
     )
