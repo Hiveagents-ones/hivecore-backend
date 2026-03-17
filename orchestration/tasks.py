@@ -473,6 +473,8 @@ async def _launch_orchestrator_eci(
         security_group_id=launcher.security_group_id,
         v_switch_id=vswitch_id,
         restart_policy="Never",
+        auto_create_eip=True,
+        eip_bandwidth=5,
         tag=[
             CreateContainerGroupRequestTag(key="execution_id", value=execution_round_id),
             CreateContainerGroupRequestTag(key="tenant_id", value=tenant_id),
