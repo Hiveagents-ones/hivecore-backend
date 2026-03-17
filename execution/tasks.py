@@ -1105,22 +1105,154 @@ def cleanup_stale_ecs_tasks(
     task_family: str = 'hivecore-sandbox',
     dry_run: bool = False,
 ):
-    """Clean up stale ECS sandbox tasks that have been running too long.
+    """Clean up stale container tasks (ECS or ECI) that have been running too long.
 
-    This task scans for ECS tasks that:
-    - Belong to the hivecore-sandbox task family
-    - Have been running longer than max_age_hours
-    - Are likely orphaned due to execution crashes or timeouts
+    Routes to AWS ECS or Aliyun ECI cleanup based on CLOUD_PROVIDER.
 
     Args:
         max_age_hours: Maximum age in hours before a task is considered stale.
-                       Default is 24 hours.
-        cluster_name: ECS cluster name. Default is 'hivecore-cluster'.
-        task_family: Task definition family to filter. Default is 'hivecore-sandbox'.
-        dry_run: If True, only report what would be stopped without actually stopping.
+        cluster_name: ECS cluster name (AWS only).
+        task_family: Task definition family to filter (AWS only).
+        dry_run: If True, only report what would be stopped.
 
     Returns:
         dict: Summary of cleanup results.
+    """
+    import os
+    provider = os.environ.get("CLOUD_PROVIDER", "local")
+
+    if provider == "aliyun":
+        return _cleanup_stale_eci_tasks(max_age_hours, dry_run)
+    else:
+        return _cleanup_stale_ecs_tasks_aws(
+            max_age_hours, cluster_name, task_family, dry_run
+        )
+
+
+def _cleanup_stale_eci_tasks(
+    max_age_hours: int = 24,
+    dry_run: bool = False,
+) -> dict:
+    """Clean up stale Aliyun ECI container groups.
+
+    Args:
+        max_age_hours: Maximum age in hours.
+        dry_run: If True, only report.
+
+    Returns:
+        dict: Cleanup results.
+    """
+    import os
+    from datetime import datetime, timezone as dt_timezone
+
+    try:
+        from alibabacloud_eci20180808.client import Client
+        from alibabacloud_tea_openapi.models import Config
+        from alibabacloud_eci20180808.models import (
+            DescribeContainerGroupsRequest,
+            DeleteContainerGroupRequest,
+        )
+    except ImportError:
+        logger.warning("alibabacloud-eci SDK not installed, skipping ECI cleanup")
+        return {'status': 'skipped', 'reason': 'alibabacloud-eci not installed'}
+
+    try:
+        region = os.environ.get("ECI_REGION", "cn-shanghai")
+        config = Config(
+            access_key_id=os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", ""),
+            access_key_secret=os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", ""),
+            region_id=region,
+        )
+        client = Client(config)
+
+        request = DescribeContainerGroupsRequest(
+            region_id=region,
+            status="Running",
+            limit=100,
+        )
+        response = client.describe_container_groups(request)
+        groups = response.body.container_groups or []
+
+        if not groups:
+            logger.info("No running ECI container groups found")
+            return {'status': 'completed', 'stopped': 0, 'checked': 0}
+
+        stale = []
+        now = datetime.now(dt_timezone.utc)
+
+        for group in groups:
+            tags = {t.key: t.value for t in (group.tags or [])}
+            if "hivecore" not in tags.get("project", ""):
+                continue
+
+            created_at = group.creation_time
+            if not created_at:
+                continue
+
+            from datetime import datetime as dt
+            try:
+                create_time = dt.fromisoformat(created_at.replace("Z", "+00:00"))
+                age_hours = (now - create_time).total_seconds() / 3600
+            except Exception:
+                continue
+
+            if age_hours > max_age_hours:
+                stale.append({
+                    'container_group_id': group.container_group_id,
+                    'name': group.container_group_name,
+                    'age_hours': round(age_hours, 2),
+                })
+
+        if not stale:
+            logger.info("No stale ECI groups found (checked %d)", len(groups))
+            return {'status': 'completed', 'stopped': 0, 'checked': len(groups)}
+
+        if dry_run:
+            return {
+                'status': 'dry_run',
+                'would_stop': len(stale),
+                'checked': len(groups),
+                'stale_tasks': stale,
+            }
+
+        stopped = 0
+        failed = 0
+        for info in stale:
+            try:
+                del_request = DeleteContainerGroupRequest(
+                    region_id=region,
+                    container_group_id=info['container_group_id'],
+                )
+                client.delete_container_group(del_request)
+                stopped += 1
+                logger.info("Deleted stale ECI group %s (%sh)", info['name'], info['age_hours'])
+            except Exception as e:
+                failed += 1
+                logger.error("Failed to delete ECI group %s: %s", info['name'], e)
+
+        return {'status': 'completed', 'stopped': stopped, 'failed': failed, 'checked': len(groups)}
+
+    except Exception as e:
+        logger.error("ECI cleanup failed: %s", e)
+        return {'status': 'error', 'error': str(e)}
+
+
+def _cleanup_stale_ecs_tasks_aws(
+    max_age_hours: int = 24,
+    cluster_name: str = 'hivecore-cluster',
+    task_family: str = 'hivecore-sandbox',
+    dry_run: bool = False,
+) -> dict:
+    """Clean up stale AWS ECS Fargate tasks.
+
+    Args:
+        max_age_hours: Maximum age in hours.
+        cluster_name: ECS cluster name.
+        task_family: Task definition family to filter.
+        dry_run: If True, only report.
+
+    Returns:
+        dict: Cleanup results.
     """
     from datetime import datetime, timezone as dt_timezone
 
@@ -1133,7 +1265,6 @@ def cleanup_stale_ecs_tasks(
     try:
         ecs_client = boto3.client('ecs', region_name='ap-northeast-1')
 
-        # List all running tasks in the cluster
         running_tasks = []
         paginator = ecs_client.get_paginator('list_tasks')
         for page in paginator.paginate(cluster=cluster_name, desiredStatus='RUNNING'):
@@ -1143,8 +1274,6 @@ def cleanup_stale_ecs_tasks(
             logger.info("No running ECS tasks found")
             return {'status': 'completed', 'stopped': 0, 'checked': 0}
 
-        # Describe tasks to get details
-        # ECS describe_tasks supports max 100 tasks per call
         stale_tasks = []
         checked = 0
         now = datetime.now(dt_timezone.utc)
@@ -1157,11 +1286,9 @@ def cleanup_stale_ecs_tasks(
                 checked += 1
                 task_def_arn = task.get('taskDefinitionArn', '')
 
-                # Only process sandbox tasks
                 if task_family not in task_def_arn:
                     continue
 
-                # Check task age
                 started_at = task.get('startedAt')
                 if not started_at:
                     continue
@@ -1193,7 +1320,6 @@ def cleanup_stale_ecs_tasks(
                 'stale_tasks': stale_tasks,
             }
 
-        # Stop stale tasks
         stopped = 0
         failed = 0
         for task_info in stale_tasks:

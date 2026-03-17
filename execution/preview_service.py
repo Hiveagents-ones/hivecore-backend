@@ -248,7 +248,7 @@ wait
         prompt = self._build_preview_prompt(config)
 
         # Build callback URL
-        backend_url = getattr(settings, 'BACKEND_URL', 'https://mainapi.yisuitec.com')
+        backend_url = getattr(settings, 'BACKEND_PUBLIC_URL', 'https://mainapi.yisuitec.com')
         callback_url = f"{backend_url}/api/v1/execution/preview/callback/"
 
         # Build task request

@@ -82,8 +82,67 @@ def _get_aws_secret(secret_name: str, region: str = "ap-northeast-1") -> dict:
         return {}
 
 
-# Environment detection
-USE_AWS = os.environ.get("USE_AWS", "false").lower() == "true"
+def _get_aliyun_secret(secret_name: str, region: str = "cn-shanghai") -> dict:
+    """Retrieve secret from Aliyun KMS Secrets Manager.
+
+    Args:
+        secret_name (`str`):
+            The name of the secret in KMS
+        region (`str`, optional):
+            Aliyun region. Defaults to cn-shanghai
+
+    Returns:
+        `dict`:
+            The secret as a dictionary
+    """
+    try:
+        from alibabacloud_kms20160120.client import Client
+        from alibabacloud_tea_openapi.models import Config
+
+        config = Config(
+            access_key_id=os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", ""),
+            access_key_secret=os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", ""),
+            region_id=region,
+        )
+        client = Client(config)
+        from alibabacloud_kms20160120.models import GetSecretValueRequest
+        request = GetSecretValueRequest(secret_name=secret_name)
+        response = client.get_secret_value(request)
+        return json.loads(response.body.secret_data)
+    except Exception:
+        return {}
+
+
+def _get_secret(secret_name: str) -> dict:
+    """Retrieve secret from the configured cloud provider.
+
+    Routes to AWS Secrets Manager or Aliyun KMS based on CLOUD_PROVIDER.
+
+    Args:
+        secret_name (`str`):
+            The secret name (same naming convention across providers)
+
+    Returns:
+        `dict`:
+            The secret as a dictionary
+    """
+    if CLOUD_PROVIDER == "aliyun":
+        return _get_aliyun_secret(secret_name)
+    elif CLOUD_PROVIDER == "aws":
+        return _get_aws_secret(secret_name)
+    return {}
+
+
+# =============================================================================
+# Cloud Provider Detection
+# =============================================================================
+# CLOUD_PROVIDER controls which cloud services are used:
+#   "aws"    — S3, CloudFront, ECS Fargate, SES, Secrets Manager
+#   "aliyun" — OSS, CDN, ECI, DirectMail, KMS
+#   "local"  — Local storage, no cloud services
+CLOUD_PROVIDER = os.environ.get("CLOUD_PROVIDER", "local").lower()
+USE_AWS = CLOUD_PROVIDER == "aws"
+USE_ALIYUN = CLOUD_PROVIDER == "aliyun"
 
 
 # Quick-start development settings - unsuitable for production
@@ -176,9 +235,9 @@ if DATABASE_URL:
         DATABASES = {'default': _db_config}
     else:
         raise ValueError(f"Invalid DATABASE_URL format: {DATABASE_URL}")
-elif USE_AWS:
-    # Production: Use AWS RDS PostgreSQL with credentials from Secrets Manager
-    _db_secret = _get_aws_secret("hivecore/db-credentials")
+elif USE_AWS or USE_ALIYUN:
+    # Production: Use RDS PostgreSQL with credentials from Secrets Manager
+    _db_secret = _get_secret("hivecore/db-credentials")
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.postgresql',
@@ -256,7 +315,7 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/5.2/howto/static-files/
 
 if USE_AWS:
-    # Production: Use S3 for media files with CloudFront CDN
+    # Production (AWS): Use S3 for media files with CloudFront CDN
     # AWS credentials are obtained automatically from IAM role (no keys in code)
     AWS_S3_REGION_NAME = os.environ.get('AWS_S3_REGION', 'ap-northeast-1')
     AWS_STORAGE_BUCKET_NAME = os.environ.get('AWS_S3_BUCKET', 'hivecore-media-1766251565')
@@ -283,6 +342,34 @@ if USE_AWS:
 
     # CloudFront URL for avatars (used by load_data.py)
     AVATAR_BASE_URL = f'https://{AWS_CLOUDFRONT_DOMAIN}/avatars'
+
+elif USE_ALIYUN:
+    # Production (Aliyun): Use OSS for media files with CDN
+    OSS_ACCESS_KEY_ID = os.environ.get('ALIBABA_CLOUD_ACCESS_KEY_ID', '')
+    OSS_ACCESS_KEY_SECRET = os.environ.get('ALIBABA_CLOUD_ACCESS_KEY_SECRET', '')
+    OSS_BUCKET_NAME = os.environ.get('OSS_BUCKET', 'hivecore-media-prod')
+    OSS_ENDPOINT = os.environ.get('OSS_ENDPOINT', 'https://oss-cn-shanghai.aliyuncs.com')
+    OSS_CDN_DOMAIN = os.environ.get('OSS_CDN_DOMAIN', 'media.yisuitec.com')
+
+    # django-oss-storage configuration
+    DEFAULT_FILE_STORAGE = 'django_oss_storage.backends.OssMediaStorage'
+    OSS_MEDIA_URL = f'https://{OSS_CDN_DOMAIN}/'
+    MEDIA_URL = OSS_MEDIA_URL
+
+    # Static files still served locally
+    STATIC_URL = 'static/'
+    STATICFILES_DIRS = [
+        BASE_DIR / 'api' / 'static',
+    ]
+
+    # CDN URL for avatars
+    AVATAR_BASE_URL = f'https://{OSS_CDN_DOMAIN}/avatars'
+
+    # Unified aliases for cloud_storage.py abstraction layer
+    # These allow cloud_storage.py to use the same settings pattern
+    CLOUD_STORAGE_BUCKET = OSS_BUCKET_NAME
+    CLOUD_CDN_DOMAIN = OSS_CDN_DOMAIN
+
 else:
     # Development: Use local storage
     STATIC_URL = 'static/'
@@ -293,6 +380,11 @@ else:
     MEDIA_URL = '/media/'
     MEDIA_ROOT = BASE_DIR / 'media'
     AVATAR_BASE_URL = os.environ.get('AVATAR_BASE_URL', 'http://localhost:8000/static/avatars')
+
+# Unified cloud storage aliases (for AWS compatibility)
+if USE_AWS:
+    CLOUD_STORAGE_BUCKET = AWS_STORAGE_BUCKET_NAME
+    CLOUD_CDN_DOMAIN = AWS_CLOUDFRONT_DOMAIN
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
@@ -511,14 +603,20 @@ QQ_REDIRECT_URI = os.environ.get(
 FIREBASE_PROJECT_ID = os.environ.get('FIREBASE_PROJECT_ID', '')
 FIREBASE_PRIVATE_KEY = os.environ.get('FIREBASE_PRIVATE_KEY', '')
 
-# AWS SES Configuration for email verification
+# Email Configuration for verification
+# AWS SES (when CLOUD_PROVIDER=aws) or Aliyun DirectMail (when CLOUD_PROVIDER=aliyun)
 AWS_SES_REGION = os.environ.get('AWS_SES_REGION', 'ap-northeast-1')
 SES_SENDER_EMAIL = os.environ.get('SES_SENDER_EMAIL', 'noreply@yisuitec.com')
+# Aliyun DirectMail
+DIRECTMAIL_ACCESS_KEY_ID = os.environ.get('ALIBABA_CLOUD_ACCESS_KEY_ID', '')
+DIRECTMAIL_ACCESS_KEY_SECRET = os.environ.get('ALIBABA_CLOUD_ACCESS_KEY_SECRET', '')
+DIRECTMAIL_REGION = os.environ.get('DIRECTMAIL_REGION', 'cn-hangzhou')
+DIRECTMAIL_SENDER_EMAIL = os.environ.get('DIRECTMAIL_SENDER_EMAIL', 'noreply@yisuitec.com')
 
 # Tencent Cloud SMS Configuration for phone verification
-# Credentials are stored in AWS Secrets Manager (hivecore/tencent-sms)
-if USE_AWS:
-    _tencent_sms_secret = _get_aws_secret("hivecore/tencent-sms")
+# Credentials are stored in Secrets Manager (hivecore/tencent-sms)
+if USE_AWS or USE_ALIYUN:
+    _tencent_sms_secret = _get_secret("hivecore/tencent-sms")
     TENCENT_SMS_SDK_APP_ID = _tencent_sms_secret.get('sdk_app_id', '')
     TENCENT_SMS_APP_KEY = _tencent_sms_secret.get('app_key', '')
     TENCENT_SMS_SIGN_NAME = _tencent_sms_secret.get('sign_name', '')
@@ -652,7 +750,7 @@ PAYMENT_MAX_AMOUNT_CNY = Decimal(os.environ.get('PAYMENT_MAX_AMOUNT_CNY', '10000
 WECHAT_PAY_ENABLED = os.environ.get('WECHAT_PAY_ENABLED', 'false').lower() == 'true'
 
 # Alipay credentials (local dev fallback)
-if not USE_AWS:
+if not (USE_AWS or USE_ALIYUN):
     ALIPAY_APP_ID = os.environ.get('ALIPAY_APP_ID', '')
     ALIPAY_PRIVATE_KEY = os.environ.get('ALIPAY_PRIVATE_KEY', '')
     ALIPAY_PLATFORM_PUBLIC_KEY = os.environ.get('ALIPAY_PLATFORM_PUBLIC_KEY', '')
@@ -702,29 +800,43 @@ DESIGN_CACHE_ROOT = os.environ.get('DESIGN_CACHE_ROOT', '/var/cache/hivecore/des
 BACKEND_PUBLIC_URL = os.environ.get("BACKEND_PUBLIC_URL", "https://mainapi.yisuitec.com")
 
 # =============================================================================
-# API Keys from AWS Secrets Manager
+# API Keys from Secrets Manager (AWS or Aliyun)
 # =============================================================================
-# Load API keys from AWS Secrets Manager when running in AWS environment
-if USE_AWS:
+# Load API keys from Secrets Manager when running in cloud environment
+if USE_AWS or USE_ALIYUN:
     # Metaso Search API Key
-    _metaso_secret = _get_aws_secret('hivecore/metaso-key')
+    _metaso_secret = _get_secret('hivecore/metaso-key')
     if _metaso_secret.get('METASO_API_KEY'):
         os.environ.setdefault('METASO_API_KEY', _metaso_secret['METASO_API_KEY'])
 
     # MiniMax API Key (used by MCP Server for multimodal tools)
     # Reuses the Agent LLM key since the provider is MiniMax.
-    _agent_llm_secret = _get_aws_secret('hivecore/agent-llm')
+    _agent_llm_secret = _get_secret('hivecore/agent-llm')
     if _agent_llm_secret.get('AGENT_LLM_API_KEY'):
         os.environ.setdefault('MINIMAX_API_KEY', _agent_llm_secret['AGENT_LLM_API_KEY'])
 
-    # Alipay credentials from AWS Secrets Manager
-    _alipay_secret = _get_aws_secret('hivecore/alipay-credentials')
+    # Alipay credentials from Secrets Manager
+    _alipay_secret = _get_secret('hivecore/alipay-credentials')
     ALIPAY_APP_ID = _alipay_secret.get('app_id', '')
     ALIPAY_PRIVATE_KEY = _alipay_secret.get('private_key', '')
     ALIPAY_PLATFORM_PUBLIC_KEY = _alipay_secret.get('alipay_public_key', '')
     ALIPAY_NOTIFY_URL = _alipay_secret.get('notify_url', '')
 
     # Note: LLM keys (Agent LLM, Claude Code) are now loaded on-demand
-    # via agentscope.scripts._llm_config from AWS Secrets:
+    # via agentscope.scripts._llm_config from Secrets Manager:
     # - hivecore/agent-llm
     # - hivecore/claude-code-llm
+
+# =============================================================================
+# ECI (Elastic Container Instance) Configuration — Aliyun
+# =============================================================================
+if USE_ALIYUN:
+    ECI_REGION = os.environ.get('ECI_REGION', 'cn-shanghai')
+    ECI_VSWITCH_IDS = [
+        s for s in os.environ.get('ECI_VSWITCH_IDS', '').split(',') if s
+    ]
+    ECI_SECURITY_GROUP_ID = os.environ.get('ECI_SECURITY_GROUP_ID', '')
+    ECI_CONTAINER_REGISTRY = os.environ.get(
+        'ECI_CONTAINER_REGISTRY',
+        'registry.cn-shanghai.aliyuncs.com/hivecore',
+    )

@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """Centralized LLM provider configuration.
 
-All LLM configuration is sourced from AWS Secrets Manager:
+LLM configuration is sourced from a cloud Secrets Manager:
+- AWS Secrets Manager (default) or Aliyun KMS, based on ``CLOUD_PROVIDER``.
 - hivecore/agent-llm: Agent LLM (for reasoning/orchestration)
-- hivecore/sandbox-llm: Sandbox (ECS) Claude Code CLI env vars
+- hivecore/sandbox-llm: Sandbox (ECS/ECI) Claude Code CLI env vars
   Keys map 1:1 to Claude Code env vars:
     ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN
   Switching provider = update the Secret, zero code changes.
@@ -20,22 +21,85 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-_AWS_REGION = "ap-northeast-1"
+_AWS_REGION = os.getenv("AWS_DEFAULT_REGION", "ap-northeast-1")
 
 # TTL cache: refresh secrets every 60 seconds
 _SECRET_TTL = 60
 _secret_cache: dict[str, tuple[dict[str, str], float]] = {}
 
 
-def _load_secret(secret_name: str) -> dict[str, str]:
-    """Load configuration from AWS Secrets Manager with TTL cache.
+def _load_aliyun_secret(secret_name: str) -> dict[str, str]:
+    """Load from Aliyun KMS Secrets Manager.
 
-    Caches the result for 60 seconds, then re-fetches from AWS.
-    This allows hot-switching providers without restarting services.
+    Args:
+        secret_name (`str`):
+            The Aliyun KMS secret name.
+
+    Returns:
+        `dict[str, str]`:
+            Parsed secret key-value pairs, or empty dict on failure.
+    """
+    try:
+        from alibabacloud_kms20160120.client import Client
+        from alibabacloud_tea_openapi.models import Config
+
+        config = Config(
+            access_key_id=os.getenv("ALIBABA_CLOUD_ACCESS_KEY_ID", ""),
+            access_key_secret=os.getenv(
+                "ALIBABA_CLOUD_ACCESS_KEY_SECRET", ""
+            ),
+            region_id=os.getenv("ECI_REGION", "cn-shanghai"),
+        )
+        client = Client(config)
+
+        from alibabacloud_kms20160120.models import GetSecretValueRequest
+
+        request = GetSecretValueRequest(secret_name=secret_name)
+        response = client.get_secret_value(request)
+        return json.loads(response.body.secret_data)
+    except Exception as exc:
+        logger.debug(
+            "Could not load Aliyun secret '%s': %s", secret_name, exc
+        )
+        return {}
+
+
+def _load_aws_secret(secret_name: str) -> dict[str, str]:
+    """Load from AWS Secrets Manager.
 
     Args:
         secret_name (`str`):
             The AWS Secrets Manager secret ID.
+
+    Returns:
+        `dict[str, str]`:
+            Parsed secret key-value pairs, or empty dict on failure.
+    """
+    try:
+        import boto3
+
+        client = boto3.client("secretsmanager", region_name=_AWS_REGION)
+        response = client.get_secret_value(SecretId=secret_name)
+        return json.loads(response["SecretString"])
+    except Exception as exc:
+        logger.debug(
+            "Could not load AWS secret '%s': %s", secret_name, exc
+        )
+        return {}
+
+
+def _load_secret(secret_name: str) -> dict[str, str]:
+    """Load configuration from cloud Secrets Manager with TTL cache.
+
+    Selects AWS Secrets Manager or Aliyun KMS based on the
+    ``CLOUD_PROVIDER`` environment variable ("aliyun" or "aws"/default).
+
+    Caches the result for 60 seconds, then re-fetches.
+    This allows hot-switching providers without restarting services.
+
+    Args:
+        secret_name (`str`):
+            The secret ID / name.
 
     Returns:
         `dict[str, str]`:
@@ -48,25 +112,24 @@ def _load_secret(secret_name: str) -> dict[str, str]:
         if now - fetched_at < _SECRET_TTL:
             return value
 
-    try:
-        import boto3
+    provider = os.getenv("CLOUD_PROVIDER", "local")
+    if provider == "aliyun":
+        result = _load_aliyun_secret(secret_name)
+    else:
+        result = _load_aws_secret(secret_name)
 
-        client = boto3.client("secretsmanager", region_name=_AWS_REGION)
-        response = client.get_secret_value(SecretId=secret_name)
-        result = json.loads(response["SecretString"])
+    if result:
         _secret_cache[secret_name] = (result, now)
         return result
-    except Exception as exc:
+
+    # On error / empty result, keep using cached value if available
+    if cached is not None:
         logger.debug(
-            "Could not load AWS secret '%s': %s. "
-            "Falling back to environment variables.",
+            "Falling back to cached value for secret '%s'.",
             secret_name,
-            exc,
         )
-        # On error, keep using cached value if available
-        if cached is not None:
-            return cached[0]
-        return {}
+        return cached[0]
+    return {}
 
 
 def _load_env_file() -> None:

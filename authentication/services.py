@@ -141,7 +141,7 @@ class EmailVerificationService:
     def send_verification_email(cls, email: str, code: str) -> bool:
         """Send verification code via email.
 
-        Uses AWS SES in production environment, logs code in development.
+        Uses AWS SES or Aliyun DirectMail in production, logs code in dev.
 
         Args:
             email (`str`):
@@ -153,13 +153,13 @@ class EmailVerificationService:
             `bool`:
                 True if email was sent successfully.
         """
-        # Check if we should use AWS SES
-        use_ses = getattr(settings, 'USE_AWS', False)
+        cloud_provider = getattr(settings, 'CLOUD_PROVIDER', 'local')
 
-        if use_ses:
+        if cloud_provider == 'aws':
             return cls._send_via_ses(email, code)
+        elif cloud_provider == 'aliyun':
+            return cls._send_via_directmail(email, code)
         else:
-            # Development mode: just log the code
             logger.info(f"[DEV] Email verification code for {email}: {code}")
             return True
 
@@ -260,6 +260,91 @@ If you did not request this code, please ignore this email.
             return False
         except Exception as e:
             logger.exception(f"Unexpected error sending email to {email[:3]}***: {e}")
+            return False
+
+    @classmethod
+    def _send_via_directmail(cls, email: str, code: str) -> bool:
+        """Send email via Aliyun DirectMail.
+
+        Args:
+            email (`str`):
+                The recipient email address.
+            code (`str`):
+                The verification code.
+
+        Returns:
+            `bool`:
+                True if email was sent successfully.
+        """
+        try:
+            from alibabacloud_dm20151123.client import Client
+            from alibabacloud_tea_openapi.models import Config
+            from alibabacloud_dm20151123.models import SingleSendMailRequest
+
+            access_key_id = getattr(settings, 'DIRECTMAIL_ACCESS_KEY_ID', '')
+            access_key_secret = getattr(settings, 'DIRECTMAIL_ACCESS_KEY_SECRET', '')
+            region = getattr(settings, 'DIRECTMAIL_REGION', 'cn-hangzhou')
+            sender = getattr(settings, 'DIRECTMAIL_SENDER_EMAIL', 'noreply@yisuitec.com')
+
+            config = Config(
+                access_key_id=access_key_id,
+                access_key_secret=access_key_secret,
+                region_id=region,
+                endpoint=f"dm.{region}.aliyuncs.com",
+            )
+            client = Client(config)
+
+            subject = 'HiveCore - Email Verification Code'
+            body_html = f"""
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <style>
+        body {{ font-family: Arial, sans-serif; line-height: 1.6; color: #333; }}
+        .container {{ max-width: 600px; margin: 0 auto; padding: 20px; }}
+        .code {{ font-size: 32px; font-weight: bold; color: #007bff; letter-spacing: 4px; padding: 20px; background: #f8f9fa; text-align: center; border-radius: 8px; margin: 20px 0; }}
+        .footer {{ color: #666; font-size: 12px; margin-top: 30px; padding-top: 20px; border-top: 1px solid #eee; }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h2>Email Verification</h2>
+        <p>Your verification code is:</p>
+        <div class="code">{code}</div>
+        <p>This code will expire in <strong>5 minutes</strong>.</p>
+        <p>If you did not request this code, please ignore this email.</p>
+        <div class="footer">
+            <p>- HiveCore Team</p>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+            request = SingleSendMailRequest(
+                account_name=sender,
+                address_type=1,
+                reply_to_address=False,
+                to_address=email,
+                subject=subject,
+                html_body=body_html,
+            )
+
+            response = client.single_send_mail(request)
+            logger.info(
+                "Sent verification email via DirectMail to %s***, "
+                "RequestId: %s",
+                email[:3],
+                response.body.request_id if response.body else "unknown",
+            )
+            return True
+
+        except Exception as e:
+            logger.exception(
+                "Failed to send email via DirectMail to %s***: %s",
+                email[:3], e,
+            )
             return False
 
 

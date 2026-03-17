@@ -167,7 +167,7 @@ mcp = FastMCP(
         allowed_hosts=[
             "127.0.0.1",
             "127.0.0.1:9100",
-            "mainapi.yisuitec.com",
+            os.environ.get("BACKEND_PUBLIC_URL", "https://mainapi.yisuitec.com").replace("https://", "").replace("http://", ""),
         ],
     ),
 )

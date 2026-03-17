@@ -362,10 +362,10 @@ def _download_file(file_obj) -> bytes | None:
         `bytes | None`:
             File content bytes, or None on failure
     """
-    from django.conf import settings as django_settings
+    from backend.cloud_storage import is_cloud_storage_enabled, download_object
 
-    if not getattr(django_settings, "USE_AWS", False):
-        logger.warning("[FileProcessing] S3 not enabled, cannot download")
+    if not is_cloud_storage_enabled():
+        logger.warning("[FileProcessing] Cloud storage not enabled, cannot download")
         return None
 
     # Extract s3_key from URL
@@ -373,7 +373,7 @@ def _download_file(file_obj) -> bytes | None:
     if not url:
         return None
 
-    # CloudFront URL: https://domain/uploads/...
+    # CDN URL: https://domain/uploads/...
     # Parse the s3_key from URL path
     from urllib.parse import urlparse
 
@@ -384,17 +384,10 @@ def _download_file(file_obj) -> bytes | None:
         return None
 
     try:
-        import boto3
-
-        region = getattr(django_settings, "AWS_S3_REGION_NAME", "ap-northeast-1")
-        client = boto3.client("s3", region_name=region)
-        bucket = getattr(django_settings, "AWS_STORAGE_BUCKET_NAME", "hivecore-media")
-
-        response = client.get_object(Bucket=bucket, Key=s3_key)
-        return response["Body"].read()
-
+        content = download_object(s3_key)
+        return content
     except Exception as e:
-        logger.error(f"[FileProcessing] S3 download failed: {e}")
+        logger.error(f"[FileProcessing] Cloud download failed: {e}")
         return None
 
 

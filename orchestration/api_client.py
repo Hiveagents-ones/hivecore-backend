@@ -10,7 +10,7 @@ allows the container to remain a lightweight execution environment.
 Usage::
 
     client = HiveCoreAPIClient(
-        base_url="https://mainapi.yisuitec.com",
+        base_url=os.environ.get("BACKEND_PUBLIC_URL", "https://mainapi.yisuitec.com"),
         auth_token="internal-service-token",
     )
     project = await client.get_project(project_id)

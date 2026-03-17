@@ -1,24 +1,33 @@
 # -*- coding: utf-8 -*-
-"""S3 upload service for user file uploads.
+"""Cloud upload service for user file uploads.
 
-Provides presigned URL generation for direct browser-to-S3 uploads.
+Provides presigned URL generation for direct browser-to-cloud uploads.
+Supports S3 (AWS) and OSS (Aliyun) via the cloud_storage abstraction layer.
 """
 import logging
 import uuid
 from typing import Optional
-from functools import lru_cache
 
-from django.conf import settings
+from backend.cloud_storage import (
+    is_cloud_storage_enabled,
+    upload_object,
+    download_object,
+    delete_object,
+    check_object_exists,
+    get_cdn_url,
+    generate_presigned_upload_url as _generate_presigned_upload,
+    generate_presigned_download_url as _generate_presigned_download,
+    create_multipart_upload as _create_multipart,
+    generate_presigned_part_urls as _generate_part_urls,
+    complete_multipart_upload as _complete_multipart,
+    abort_multipart_upload as _abort_multipart,
+)
 
 logger = logging.getLogger(__name__)
 
-# S3 key prefix for user uploads
+# Key prefixes
 UPLOAD_PREFIX = "uploads"
-
-# S3 key prefix for user avatars
 AVATAR_PREFIX = "avatars"
-
-# S3 key prefix for ticket attachments
 TICKET_PREFIX = "tickets"
 
 # Presigned URL expiration (1 hour)
@@ -34,55 +43,11 @@ MULTIPART_THRESHOLD = 100 * 1024 * 1024
 MULTIPART_PART_SIZE = 10 * 1024 * 1024
 
 
-@lru_cache(maxsize=1)
-def _get_s3_client():
-    """Get boto3 S3 client with lazy initialization.
-
-    Returns:
-        `boto3.client`:
-            S3 client configured for the default region
-    """
-    import boto3
-
-    region = getattr(settings, 'AWS_S3_REGION_NAME', 'ap-northeast-1')
-    return boto3.client('s3', region_name=region)
-
-
-def _get_bucket_name() -> str:
-    """Get S3 bucket name from settings.
-
-    Returns:
-        `str`:
-            S3 bucket name
-    """
-    return getattr(settings, 'AWS_STORAGE_BUCKET_NAME', 'hivecore-media')
-
-
-def _get_cloudfront_domain() -> Optional[str]:
-    """Get CloudFront domain from settings.
-
-    Returns:
-        `str | None`:
-            CloudFront domain or None if not configured
-    """
-    return getattr(settings, 'AWS_CLOUDFRONT_DOMAIN', None)
-
-
-def _is_s3_enabled() -> bool:
-    """Check if S3 storage is enabled.
-
-    Returns:
-        `bool`:
-            True if USE_AWS is enabled
-    """
-    return getattr(settings, 'USE_AWS', False)
-
-
 def generate_upload_key(
     conversation_id: int,
     filename: str,
 ) -> str:
-    """Generate unique S3 key for uploaded file.
+    """Generate unique storage key for uploaded file.
 
     Format: uploads/conversations/{conversation_id}/{uuid}_{filename}
 
@@ -94,14 +59,10 @@ def generate_upload_key(
 
     Returns:
         `str`:
-            S3 key path
+            Storage key path
     """
-    # Generate unique prefix to avoid collisions
     unique_id = uuid.uuid4().hex[:8]
-
-    # Sanitize filename
     safe_filename = filename.replace('/', '_').replace('\\', '_')
-
     return f"{UPLOAD_PREFIX}/conversations/{conversation_id}/{unique_id}_{safe_filename}"
 
 
@@ -109,7 +70,7 @@ def generate_avatar_key(
     user_id: int,
     filename: str,
 ) -> str:
-    """Generate unique S3 key for user avatar.
+    """Generate unique storage key for user avatar.
 
     Format: avatars/{user_id}/{uuid}_{filename}
 
@@ -121,14 +82,10 @@ def generate_avatar_key(
 
     Returns:
         `str`:
-            S3 key path
+            Storage key path
     """
-    # Generate unique prefix to avoid collisions
     unique_id = uuid.uuid4().hex[:8]
-
-    # Sanitize filename and extract extension
     safe_filename = filename.replace('/', '_').replace('\\', '_')
-
     return f"{AVATAR_PREFIX}/{user_id}/{unique_id}_{safe_filename}"
 
 
@@ -137,7 +94,7 @@ def generate_ticket_key(
     ticket_id: str,
     filename: str,
 ) -> str:
-    """Generate S3 key for ticket attachment.
+    """Generate storage key for ticket attachment.
 
     Format: tickets/{user_id}/{ticket_id}/{filename}
 
@@ -151,7 +108,7 @@ def generate_ticket_key(
 
     Returns:
         `str`:
-            S3 key path
+            Storage key path
     """
     safe_filename = filename.replace('/', '_').replace('\\', '_')
     return f"{TICKET_PREFIX}/{user_id}/{ticket_id}/{safe_filename}"
@@ -162,11 +119,11 @@ def generate_presigned_upload_url(
     content_type: str,
     expires_in: int = PRESIGNED_URL_EXPIRES,
 ) -> Optional[str]:
-    """Generate presigned URL for uploading to S3.
+    """Generate presigned URL for uploading.
 
     Args:
         s3_key (`str`):
-            S3 key path
+            Storage key path
         content_type (`str`):
             MIME type of the file
         expires_in (`int`, optional):
@@ -176,41 +133,25 @@ def generate_presigned_upload_url(
         `str | None`:
             Presigned URL for PUT request, or None if failed
     """
-    if not _is_s3_enabled():
-        logger.warning("S3 storage not enabled, cannot generate upload URL")
+    if not is_cloud_storage_enabled():
+        logger.warning("Cloud storage not enabled, cannot generate upload URL")
         return None
 
-    try:
-        client = _get_s3_client()
-        bucket = _get_bucket_name()
-
-        url = client.generate_presigned_url(
-            'put_object',
-            Params={
-                'Bucket': bucket,
-                'Key': s3_key,
-                'ContentType': content_type,
-            },
-            ExpiresIn=expires_in,
-        )
-
-        logger.info(f"Generated presigned upload URL for s3://{bucket}/{s3_key}")
-        return url
-
-    except Exception as e:
-        logger.error(f"Failed to generate presigned upload URL: {e}")
-        return None
+    url = _generate_presigned_upload(s3_key, content_type, expires_in)
+    if url:
+        logger.info("Generated presigned upload URL for %s", s3_key)
+    return url
 
 
 def generate_presigned_download_url(
     s3_key: str,
     expires_in: int = PRESIGNED_URL_EXPIRES,
 ) -> Optional[str]:
-    """Generate presigned URL for downloading from S3.
+    """Generate presigned URL for downloading.
 
     Args:
         s3_key (`str`):
-            S3 key path
+            Storage key path
         expires_in (`int`, optional):
             URL expiration time in seconds. Defaults to 3600
 
@@ -218,97 +159,60 @@ def generate_presigned_download_url(
         `str | None`:
             Presigned URL for GET request, or None if failed
     """
-    if not _is_s3_enabled():
+    if not is_cloud_storage_enabled():
         return None
 
-    try:
-        client = _get_s3_client()
-        bucket = _get_bucket_name()
-
-        url = client.generate_presigned_url(
-            'get_object',
-            Params={'Bucket': bucket, 'Key': s3_key},
-            ExpiresIn=expires_in,
-        )
-
-        return url
-
-    except Exception as e:
-        logger.error(f"Failed to generate presigned download URL: {e}")
-        return None
+    return _generate_presigned_download(s3_key, expires_in)
 
 
 def get_file_url(s3_key: str) -> Optional[str]:
     """Get public URL for file.
 
-    Uses CloudFront if configured, otherwise presigned URL.
+    Uses CDN if configured, otherwise presigned URL.
 
     Args:
         s3_key (`str`):
-            S3 key path
+            Storage key path
 
     Returns:
         `str | None`:
             Public URL or None
     """
-    cloudfront_domain = _get_cloudfront_domain()
-
-    if cloudfront_domain:
-        return f"https://{cloudfront_domain}/{s3_key}"
-
-    return generate_presigned_download_url(s3_key)
+    return get_cdn_url(s3_key)
 
 
 def check_file_exists(s3_key: str) -> bool:
-    """Check if file exists in S3.
+    """Check if file exists in cloud storage.
 
     Args:
         s3_key (`str`):
-            S3 key path
+            Storage key path
 
     Returns:
         `bool`:
             True if file exists
     """
-    if not _is_s3_enabled():
+    if not is_cloud_storage_enabled():
         return False
 
-    try:
-        client = _get_s3_client()
-        bucket = _get_bucket_name()
-
-        client.head_object(Bucket=bucket, Key=s3_key)
-        return True
-
-    except Exception:
-        return False
+    return check_object_exists(s3_key)
 
 
 def delete_file(s3_key: str) -> bool:
-    """Delete file from S3.
+    """Delete file from cloud storage.
 
     Args:
         s3_key (`str`):
-            S3 key path
+            Storage key path
 
     Returns:
         `bool`:
             True if deletion succeeded
     """
-    if not _is_s3_enabled():
+    if not is_cloud_storage_enabled():
         return False
 
-    try:
-        client = _get_s3_client()
-        bucket = _get_bucket_name()
-
-        client.delete_object(Bucket=bucket, Key=s3_key)
-        logger.info(f"Deleted s3://{bucket}/{s3_key}")
-        return True
-
-    except Exception as e:
-        logger.error(f"Failed to delete from S3: {e}")
-        return False
+    return delete_object(s3_key)
 
 
 def upload_bytes_to_s3(
@@ -316,13 +220,13 @@ def upload_bytes_to_s3(
     s3_key: str,
     content_type: str = "application/octet-stream",
 ) -> Optional[str]:
-    """Upload bytes directly to S3.
+    """Upload bytes directly to cloud storage.
 
     Args:
         data (`bytes`):
             Bytes to upload
         s3_key (`str`):
-            S3 key path
+            Storage key path
         content_type (`str`, optional):
             MIME type of the file. Defaults to "application/octet-stream"
 
@@ -330,37 +234,21 @@ def upload_bytes_to_s3(
         `str | None`:
             Public URL of the uploaded file, or None if failed
     """
-    if not _is_s3_enabled():
-        logger.warning("S3 storage not enabled, cannot upload bytes")
+    if not is_cloud_storage_enabled():
+        logger.warning("Cloud storage not enabled, cannot upload bytes")
         return None
 
-    try:
-        client = _get_s3_client()
-        bucket = _get_bucket_name()
-
-        client.put_object(
-            Bucket=bucket,
-            Key=s3_key,
-            Body=data,
-            ContentType=content_type,
-        )
-
-        logger.info(f"Uploaded {len(data)} bytes to s3://{bucket}/{s3_key}")
+    if upload_object(s3_key, data, content_type):
         return get_file_url(s3_key)
-
-    except Exception as e:
-        logger.error(f"Failed to upload bytes to S3: {e}")
-        return None
+    return None
 
 
 def create_multipart_upload(s3_key: str, content_type: str) -> Optional[str]:
     """Create a multipart upload and return the upload ID.
 
-    Calls S3 create_multipart_upload to initiate a multipart upload session.
-
     Args:
         s3_key (`str`):
-            S3 key path for the file
+            Storage key path
         content_type (`str`):
             MIME type of the file
 
@@ -368,30 +256,11 @@ def create_multipart_upload(s3_key: str, content_type: str) -> Optional[str]:
         `str | None`:
             Upload ID string, or None on failure
     """
-    if not _is_s3_enabled():
-        logger.warning("S3 storage not enabled, cannot create multipart upload")
+    if not is_cloud_storage_enabled():
+        logger.warning("Cloud storage not enabled, cannot create multipart upload")
         return None
 
-    try:
-        client = _get_s3_client()
-        bucket = _get_bucket_name()
-
-        response = client.create_multipart_upload(
-            Bucket=bucket,
-            Key=s3_key,
-            ContentType=content_type,
-        )
-
-        upload_id = response["UploadId"]
-        logger.info(
-            f"Created multipart upload for s3://{bucket}/{s3_key}, "
-            f"upload_id={upload_id}"
-        )
-        return upload_id
-
-    except Exception as e:
-        logger.error(f"Failed to create multipart upload: {e}")
-        return None
+    return _create_multipart(s3_key, content_type)
 
 
 def generate_presigned_part_urls(
@@ -402,16 +271,13 @@ def generate_presigned_part_urls(
 ) -> Optional[list[str]]:
     """Generate presigned URLs for each part of a multipart upload.
 
-    For each part (1..part_count), generates a presigned URL for the
-    upload_part operation.
-
     Args:
         s3_key (`str`):
-            S3 key path for the file
+            Storage key path
         upload_id (`str`):
-            Multipart upload ID from create_multipart_upload
+            Multipart upload ID
         part_count (`int`):
-            Number of parts to generate URLs for
+            Number of parts
         expires_in (`int`, optional):
             URL expiration time in seconds. Defaults to 3600
 
@@ -419,39 +285,11 @@ def generate_presigned_part_urls(
         `list[str] | None`:
             List of presigned URLs (index 0 = part 1), or None on failure
     """
-    if not _is_s3_enabled():
-        logger.warning(
-            "S3 storage not enabled, cannot generate part URLs"
-        )
+    if not is_cloud_storage_enabled():
+        logger.warning("Cloud storage not enabled, cannot generate part URLs")
         return None
 
-    try:
-        client = _get_s3_client()
-        bucket = _get_bucket_name()
-
-        urls = []
-        for part_number in range(1, part_count + 1):
-            url = client.generate_presigned_url(
-                "upload_part",
-                Params={
-                    "Bucket": bucket,
-                    "Key": s3_key,
-                    "UploadId": upload_id,
-                    "PartNumber": part_number,
-                },
-                ExpiresIn=expires_in,
-            )
-            urls.append(url)
-
-        logger.info(
-            f"Generated {part_count} presigned part URLs for "
-            f"s3://{bucket}/{s3_key}"
-        )
-        return urls
-
-    except Exception as e:
-        logger.error(f"Failed to generate presigned part URLs: {e}")
-        return None
+    return _generate_part_urls(s3_key, upload_id, part_count, expires_in)
 
 
 def complete_multipart_upload(
@@ -461,47 +299,23 @@ def complete_multipart_upload(
 ) -> bool:
     """Complete a multipart upload.
 
-    Finalizes the multipart upload by assembling all uploaded parts.
-
     Args:
         s3_key (`str`):
-            S3 key path for the file
+            Storage key path
         upload_id (`str`):
             Multipart upload ID
         parts (`list[dict]`):
-            List of part descriptors, each with "PartNumber" (int) and
-            "ETag" (str)
+            List of part descriptors with PartNumber and ETag
 
     Returns:
         `bool`:
-            True on success, False on failure
+            True on success
     """
-    if not _is_s3_enabled():
-        logger.warning(
-            "S3 storage not enabled, cannot complete multipart upload"
-        )
+    if not is_cloud_storage_enabled():
+        logger.warning("Cloud storage not enabled, cannot complete multipart upload")
         return False
 
-    try:
-        client = _get_s3_client()
-        bucket = _get_bucket_name()
-
-        client.complete_multipart_upload(
-            Bucket=bucket,
-            Key=s3_key,
-            UploadId=upload_id,
-            MultipartUpload={"Parts": parts},
-        )
-
-        logger.info(
-            f"Completed multipart upload for s3://{bucket}/{s3_key}, "
-            f"parts={len(parts)}"
-        )
-        return True
-
-    except Exception as e:
-        logger.error(f"Failed to complete multipart upload: {e}")
-        return False
+    return _complete_multipart(s3_key, upload_id, parts)
 
 
 def abort_multipart_upload(s3_key: str, upload_id: str) -> bool:
@@ -509,33 +323,15 @@ def abort_multipart_upload(s3_key: str, upload_id: str) -> bool:
 
     Args:
         s3_key (`str`):
-            S3 key path for the file
+            Storage key path
         upload_id (`str`):
             Multipart upload ID
 
     Returns:
         `bool`:
-            True on success, False on failure
+            True on success
     """
-    if not _is_s3_enabled():
+    if not is_cloud_storage_enabled():
         return False
 
-    try:
-        client = _get_s3_client()
-        bucket = _get_bucket_name()
-
-        client.abort_multipart_upload(
-            Bucket=bucket,
-            Key=s3_key,
-            UploadId=upload_id,
-        )
-
-        logger.info(
-            f"Aborted multipart upload for s3://{bucket}/{s3_key}, "
-            f"upload_id={upload_id}"
-        )
-        return True
-
-    except Exception as e:
-        logger.error(f"Failed to abort multipart upload: {e}")
-        return False
+    return _abort_multipart(s3_key, upload_id)

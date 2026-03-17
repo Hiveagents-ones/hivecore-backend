@@ -8,12 +8,13 @@
 import asyncio
 import aiohttp
 import json
+import os
 import time
 from datetime import datetime
 from collections import defaultdict
 
 # 配置
-BASE_URL = "https://mainapi.yisuitec.com"  # 生产 API
+BASE_URL = os.environ.get("BACKEND_PUBLIC_URL", "https://mainapi.yisuitec.com")  # 生产 API
 # BASE_URL = "http://localhost:8000"  # 本地测试
 
 # API Key for authentication

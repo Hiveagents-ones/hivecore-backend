@@ -6,6 +6,7 @@ and polling order status.
 """
 
 import logging
+import os
 from decimal import Decimal
 
 from django.conf import settings
@@ -84,7 +85,7 @@ class CreateOrderView(APIView):
 
         # Build return URL (frontend pricing page with order_no)
         frontend_origin = request.headers.get(
-            'Origin', 'https://bit.yisuitec.com',
+            'Origin', os.environ.get('FRONTEND_PUBLIC_URL', 'https://bit.yisuitec.com'),
         )
         return_url = f'{frontend_origin}/pricing?order_no={order_no}'
 

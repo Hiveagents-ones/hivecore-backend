@@ -231,7 +231,7 @@ class AWSRuntimeWorkspace(GitWorktreeMixin):
         if redis_url:
             env_vars.append({"name": "REDIS_URL", "value": redis_url})
 
-        backend_url = os.getenv("BACKEND_URL", "https://mainapi.yisuitec.com")
+        backend_url = os.getenv("BACKEND_URL") or os.getenv("BACKEND_PUBLIC_URL", "https://mainapi.yisuitec.com")
         env_vars.append({"name": "BACKEND_URL", "value": backend_url})
 
         # LLM credentials for Claude Code CLI in container.

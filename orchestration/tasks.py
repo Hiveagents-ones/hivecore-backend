@@ -104,9 +104,11 @@ async def _execute_a2a_async(
                 message="Preparing container (in-container planning)...",
             )
 
+            from django.conf import settings as django_settings
+
             backend_api_url = os.environ.get(
                 "BACKEND_API_URL",
-                "https://mainapi.yisuitec.com",
+                getattr(django_settings, "BACKEND_PUBLIC_URL", "https://mainapi.yisuitec.com"),
             )
             backend_auth_token = _generate_internal_token(
                 execution_round_id, tenant_id
@@ -1379,8 +1381,11 @@ def _build_mcp_config(execution_round_id: str = "") -> str:
         from execution.mcp_token import generate_mcp_token
 
         token = generate_mcp_token(execution_round_id)
+        from django.conf import settings as django_settings
+
         backend_url = os.environ.get(
-            "BACKEND_URL", "https://mainapi.yisuitec.com",
+            "BACKEND_URL",
+            getattr(django_settings, "BACKEND_PUBLIC_URL", "https://mainapi.yisuitec.com"),
         )
         mcp_servers["multimodal"] = {
             "type": "http",
