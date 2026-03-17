@@ -213,19 +213,23 @@ def get_sandbox_llm_config() -> dict[str, str]:
     return {
         "ANTHROPIC_BASE_URL": (
             secret.get("ANTHROPIC_BASE_URL")
+            or os.getenv("SANDBOX_ANTHROPIC_BASE_URL")
             or os.getenv("ANTHROPIC_BASE_URL", "")
         ),
         "ANTHROPIC_API_KEY": (
             secret.get("ANTHROPIC_API_KEY")
             if "ANTHROPIC_API_KEY" in secret
-            else os.getenv("ANTHROPIC_API_KEY", "")
+            else os.getenv("SANDBOX_ANTHROPIC_API_KEY")
+            or os.getenv("ANTHROPIC_API_KEY", "")
         ),
         "ANTHROPIC_AUTH_TOKEN": (
             secret.get("ANTHROPIC_AUTH_TOKEN")
+            or os.getenv("SANDBOX_ANTHROPIC_AUTH_TOKEN")
             or os.getenv("ANTHROPIC_AUTH_TOKEN", "")
         ),
         "CLAUDE_CODE_MODEL": (
             secret.get("CLAUDE_CODE_MODEL")
+            or os.getenv("SANDBOX_CLAUDE_CODE_MODEL")
             or os.getenv("CLAUDE_CODE_MODEL", "")
         ),
     }
