@@ -251,8 +251,10 @@ def get_acceptance_llm_config() -> dict[str, str]:
             ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_MODEL.
     """
     _load_env_file()
-    secret = _load_secret("hivecore/acceptance-llm")
-    if not secret:
+    # Check env vars first, then secret, then fallback to sandbox
+    has_env = bool(os.getenv("ACCEPTANCE_LLM_API_KEY") or os.getenv("ACCEPTANCE_LLM_BASE_URL"))
+    secret = _load_secret("hivecore/acceptance-llm") if not has_env else {}
+    if not secret and not has_env:
         return get_sandbox_llm_config()
     return {
         "ANTHROPIC_BASE_URL": (
