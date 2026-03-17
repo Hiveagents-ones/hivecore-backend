@@ -613,8 +613,10 @@ async def _wait_for_eci_container(
             pass
         return {"success": False, "summary": "ECI orchestrator timed out"}
 
-    # Read result from Redis (same key as container_orchestrator writes)
-    result = _read_eci_result(execution_round_id)
+    # Read result from cloud storage (final_result.json uploaded by container)
+    result = _read_container_result_cloud(
+        tenant_id, project_id, execution_round_id
+    )
 
     if exit_code is not None and exit_code != 0:
         result.setdefault("success", False)
@@ -637,18 +639,37 @@ async def _wait_for_eci_container(
     return result
 
 
-def _read_eci_result(execution_round_id: str) -> dict:
-    """Read orchestrator result from Redis (set by container_orchestrator)."""
+def _read_container_result_cloud(
+    tenant_id: str, project_id: str, execution_round_id: str,
+) -> dict:
+    """Read orchestrator final_result.json from cloud storage (S3 or OSS)."""
+    key = (
+        f"deliveries/{tenant_id}/{project_id}/"
+        f"{execution_round_id}/final_result.json"
+    )
+    provider = os.environ.get("CLOUD_PROVIDER", "aws")
+
     try:
-        import redis as redis_lib
-        redis_url = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0")
-        r = redis_lib.from_url(redis_url)
-        key = f"orchestrator_result:{execution_round_id}"
-        data = r.get(key)
-        if data:
+        if provider == "aliyun":
+            import oss2
+            ak = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
+            sk = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
+            endpoint = os.environ.get("OSS_ENDPOINT", "https://oss-cn-hangzhou.aliyuncs.com")
+            bucket_name = os.environ.get("OSS_BUCKET_NAME", "pro-hive")
+            auth = oss2.Auth(ak, sk)
+            bucket = oss2.Bucket(auth, endpoint, bucket_name)
+            obj = bucket.get_object(key)
+            data = obj.read().decode("utf-8")
+            return json.loads(data)
+        else:
+            import boto3
+            s3 = boto3.client("s3")
+            bucket = os.environ.get("S3_BUCKET", "hivecore-media-1766251565")
+            obj = s3.get_object(Bucket=bucket, Key=key)
+            data = obj["Body"].read().decode("utf-8")
             return json.loads(data)
     except Exception as e:
-        logger.warning("Failed to read ECI result from Redis: %s", e)
+        logger.warning("Failed to read container result from storage: %s", e)
     return {"success": False, "summary": "No result found from orchestrator"}
 
 
