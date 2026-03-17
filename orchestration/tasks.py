@@ -191,48 +191,70 @@ async def _execute_a2a_async(
             + (["task_graph_state"] if not use_in_container_planning else [])
         )
 
-        # ── 4. Launch container ────────────────────────────
-        sse.on_progress(
-            phase="launching",
-            message="Starting orchestrator container...",
-        )
+        # ── 4. Launch container / subprocess ──────────────
+        cloud_provider = os.environ.get("CLOUD_PROVIDER", "aws")
 
-        from .ecs_launcher import ECSAgentLauncher
-
-        launcher = ECSAgentLauncher()
-        container = await _launch_orchestrator_container(
-            launcher, container_config, execution_round_id, tenant_id
-        )
-
-        if not container:
-            raise RuntimeError("Failed to launch orchestrator container")
-
-        execution_round.ecs_context = {
-            "task_arn": container.task_arn,
-            "architecture": "a2a-single-container",
-        }
-        execution_round.execution_phase = "executing"
-        execution_round.save(
-            update_fields=["ecs_context", "execution_phase"]
-        )
-
-        # Update progress to reflect container is running
-        try:
-            from execution.models import ExecutionProgress
-            ExecutionProgress.objects.filter(
-                execution_round=execution_round,
-            ).update(
-                current_phase="executing",
-                progress_percent=5,
+        if cloud_provider == "aws":
+            sse.on_progress(
+                phase="launching",
+                message="Starting orchestrator container...",
             )
-        except Exception:
-            pass
 
-        # ── 5. Wait for container ──────────────────────────
-        result = await _wait_for_container(
-            launcher, container,
-            tenant_id, project_id, execution_round_id,
-        )
+            from .ecs_launcher import ECSAgentLauncher
+
+            launcher = ECSAgentLauncher()
+            container = await _launch_orchestrator_container(
+                launcher, container_config, execution_round_id, tenant_id
+            )
+
+            if not container:
+                raise RuntimeError("Failed to launch orchestrator container")
+
+            execution_round.ecs_context = {
+                "task_arn": container.task_arn,
+                "architecture": "a2a-single-container",
+            }
+            execution_round.execution_phase = "executing"
+            execution_round.save(
+                update_fields=["ecs_context", "execution_phase"]
+            )
+
+            # Update progress to reflect container is running
+            try:
+                from execution.models import ExecutionProgress
+                ExecutionProgress.objects.filter(
+                    execution_round=execution_round,
+                ).update(
+                    current_phase="executing",
+                    progress_percent=5,
+                )
+            except Exception:
+                pass
+
+            # ── 5. Wait for container ──────────────────────────
+            result = await _wait_for_container(
+                launcher, container,
+                tenant_id, project_id, execution_round_id,
+            )
+        else:
+            # Aliyun / local: run orchestrator as subprocess
+            sse.on_progress(
+                phase="launching",
+                message="Starting orchestrator process...",
+            )
+            execution_round.execution_phase = "executing"
+            execution_round.save(update_fields=["execution_phase"])
+            try:
+                from execution.models import ExecutionProgress
+                ExecutionProgress.objects.filter(
+                    execution_round=execution_round,
+                ).update(current_phase="executing", progress_percent=5)
+            except Exception:
+                pass
+
+            result = await _run_orchestrator_subprocess(
+                container_config, execution_round_id, tenant_id,
+            )
 
         # ── 6. Update DB ───────────────────────────────────
         _update_execution_round(execution_round, result)
@@ -287,6 +309,118 @@ async def _execute_a2a_async(
 # ---------------------------------------------------------------------------
 # Container lifecycle
 # ---------------------------------------------------------------------------
+
+
+async def _run_orchestrator_subprocess(
+    config: dict, execution_round_id: str, tenant_id: str,
+) -> dict:
+    """Run orchestrator as a local subprocess (for non-AWS environments).
+
+    Instead of launching an ECS container, this runs
+    ``container_orchestrator.py`` directly as a subprocess with the config
+    passed via a temporary file and environment variables.
+    """
+    import tempfile
+
+    config_json = json.dumps(config, default=str)
+
+    # Write config to a temp file
+    config_file = tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", prefix="orch_config_", delete=False,
+    )
+    config_file.write(config_json)
+    config_file.close()
+
+    env = {**os.environ}
+    env["CONFIG_FILE"] = config_file.name
+    env["EXECUTION_ROUND_ID"] = execution_round_id
+    env["TENANT_ID"] = tenant_id
+    env["REDIS_URL"] = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0")
+    env["CENTRIFUGO_URL"] = os.environ.get("CENTRIFUGO_URL", "")
+    env["CENTRIFUGO_API_KEY"] = os.environ.get("CENTRIFUGO_API_KEY", "")
+    env["METASO_API_KEY"] = os.environ.get("METASO_API_KEY", "")
+    env["SMITHERY_API_KEY"] = os.environ.get("SMITHERY_API_KEY", "")
+    env["BACKEND_API_URL"] = config.get("backend_api_url", "")
+    env["BACKEND_AUTH_TOKEN"] = config.get("backend_auth_token", "")
+    env["DJANGO_ALLOW_ASYNC_UNSAFE"] = "true"
+    # Pass MCP config
+    mcp_config_json = _build_mcp_config(execution_round_id)
+    if mcp_config_json:
+        env["MCP_CONFIG"] = mcp_config_json
+
+    # Start relay task
+    relay = asyncio.create_task(
+        _relay_redis_to_centrifugo(execution_round_id)
+    )
+
+    try:
+        import sys as _sys
+        python_exe = _sys.executable
+
+        proc = await asyncio.create_subprocess_exec(
+            python_exe, "-m", "orchestration.container_orchestrator",
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        logger.info(
+            "Orchestrator subprocess started: pid=%s, round=%s",
+            proc.pid, execution_round_id,
+        )
+
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(), timeout=3400,
+        )
+
+        if proc.returncode != 0:
+            logger.error(
+                "Orchestrator subprocess failed (exit=%s): %s",
+                proc.returncode,
+                stderr.decode("utf-8", errors="replace")[-2000:],
+            )
+
+        # Read result from Redis (same as container mode)
+        result = _read_subprocess_result(execution_round_id)
+        if proc.returncode != 0:
+            result.setdefault("success", False)
+            if not result.get("summary"):
+                result["summary"] = (
+                    f"Orchestrator exited with code {proc.returncode}"
+                )
+        return result
+
+    except asyncio.TimeoutError:
+        logger.error("Orchestrator subprocess timed out: %s", execution_round_id)
+        if proc and proc.returncode is None:
+            proc.kill()
+        return {"success": False, "summary": "Orchestrator process timed out"}
+    finally:
+        relay.cancel()
+        try:
+            await relay
+        except asyncio.CancelledError:
+            pass
+        # Clean up temp file
+        try:
+            os.unlink(config_file.name)
+        except OSError:
+            pass
+
+
+def _read_subprocess_result(execution_round_id: str) -> dict:
+    """Read orchestrator result from Redis (set by container_orchestrator)."""
+    try:
+        import redis as redis_lib
+        redis_url = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0")
+        r = redis_lib.from_url(redis_url)
+        key = f"orchestrator_result:{execution_round_id}"
+        data = r.get(key)
+        if data:
+            return json.loads(data)
+    except Exception as e:
+        logger.warning("Failed to read subprocess result from Redis: %s", e)
+    return {"success": False, "summary": "No result found from orchestrator"}
 
 
 async def _launch_orchestrator_container(
