@@ -2963,7 +2963,13 @@ class ContainerOrchestrator:
                 phase="acceptance",
                 message=f"[Round {round_num}] Running acceptance...",
             )
-            acceptance = await self._run_acceptance(llm_config)
+            acceptance_config = self.config.get("acceptance_llm_config")
+            if acceptance_config and acceptance_config.get("anthropic_api_key"):
+                acceptance_llm = dict(llm_config)
+                acceptance_llm.update(acceptance_config)
+            else:
+                acceptance_llm = llm_config
+            acceptance = await self._run_acceptance(acceptance_llm)
 
         self.sse.on_topology_update("accept-main", "completed")
         round_result["acceptance"] = acceptance
