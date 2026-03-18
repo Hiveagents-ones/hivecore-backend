@@ -4900,8 +4900,10 @@ class ContainerOrchestrator:
             '{\n'
             '  "subtasks": [\n'
             '    {"id": "sub-1", "description": "...", '
+            '"parent_requirements": ["req-xxx"], '
             '"files": ["path/to/file.py"]},\n'
             '    {"id": "sub-2", "description": "...", '
+            '"parent_requirements": ["req-xxx", "req-yyy"], '
             '"depends_on": ["sub-1"], "files": ["..."]}\n'
             '  ],\n'
             '  "dependencies_on_others": [\n'
@@ -4914,6 +4916,9 @@ class ContainerOrchestrator:
             'Rules:\n'
             '- Only plan what is assigned to you\n'
             '- Be specific about files you will create/modify\n'
+            '- Each subtask MUST include `parent_requirements`: the list of '
+            'requirement IDs (e.g. ["req-123"]) that this subtask implements. '
+            'Use the exact IDs from "Your Assigned Requirements" above.\n'
             '- Declare dependencies on other agents if any\n'
         )
 
@@ -4960,6 +4965,9 @@ class ContainerOrchestrator:
                             "files": ",".join(st.get("files", [])),
                             "depends_on": ",".join(
                                 st.get("depends_on", [])
+                            ),
+                            "parent_requirements": ",".join(
+                                st.get("parent_requirements", [])
                             ),
                         },
                     )
@@ -5379,29 +5387,20 @@ class ContainerOrchestrator:
                 global_id = f"{agent_id}/{task_id}"
                 subtask_id_map[task_id] = global_id
 
-                # Determine which requirement(s) this subtask relates to.
-                # Match by checking if the subtask description mentions
-                # keywords from any of the agent's assigned requirements.
-                matched_reqs: list[str] = []
-                desc_lower = task_item.description.lower()
-                for rid in req_node_ids:
-                    # Get the original requirement text
-                    req_node = work_node_map.get(rid)
-                    if req_node:
-                        req_text = req_node.get("requirement", "")
-                        if isinstance(req_text, dict):
-                            req_text = req_text.get(
-                                "description",
-                                req_text.get("notes", str(req_text)),
-                            )
-                        # Check keyword overlap (simple heuristic)
-                        req_words = set(
-                            w for w in str(req_text).lower().split()
-                            if len(w) >= 2
-                        )
-                        if req_words & set(desc_lower.split()):
-                            matched_reqs.append(rid)
-                # Fallback: if no match, don't assign to any specific req
+                # Determine which requirement(s) this subtask implements.
+                # Primary: Agent declares parent_requirements in plan JSON
+                declared_parents = [
+                    p.strip()
+                    for p in task_item.metadata.get(
+                        "parent_requirements", ""
+                    ).split(",")
+                    if p.strip()
+                ]
+                # Filter to only valid req IDs assigned to this agent
+                matched_reqs = [
+                    r for r in declared_parents if r in req_node_ids
+                ]
+                # Fallback: if Agent didn't declare, leave empty
                 # (avoids "all subtasks → all reqs" problem)
 
                 subtask_node = {
@@ -5418,7 +5417,7 @@ class ContainerOrchestrator:
                 }
                 expanded_nodes.append(subtask_node)
 
-                # Map subtask → requirements (use matched or all)
+                # Map subtask → requirements
                 mapped_reqs = set(matched_reqs) if matched_reqs else set(req_node_ids)
                 self._subtask_to_reqs[global_id] = mapped_reqs
                 for rid in mapped_reqs:
