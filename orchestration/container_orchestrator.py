@@ -636,6 +636,49 @@ class ContainerSSEBridge:
             "status": "running",
         })
 
+    def on_round_completed(
+        self,
+        round_number: int,
+        max_rounds: int,
+        acceptance: dict,
+        success: bool,
+    ) -> None:
+        """Emit round_completed event after each inner round finishes.
+
+        Allows the frontend to display intermediate acceptance results
+        before the entire execution completes.
+        """
+        per_req = acceptance.get("per_requirement", {})
+        total_reqs = len(per_req) if per_req else 0
+        passed_reqs = sum(
+            1 for r in per_req.values()
+            if isinstance(r, dict) and r.get("passed")
+        ) if per_req else 0
+        score = acceptance.get("score", 0)
+
+        self._publish("round_completed", {
+            "execution_round_id": self.execution_round_id,
+            "roundNumber": round_number,
+            "maxRounds": max_rounds,
+            "status": "completed" if success else "failed",
+            "score": score,
+            "totalRequirements": total_reqs,
+            "passedRequirements": passed_reqs,
+            "failedRequirements": total_reqs - passed_reqs,
+            "summary": (
+                f"Round {round_number}/{max_rounds}: "
+                f"{score:.0%} ({'passed' if success else 'failed'})"
+            ),
+            "acceptance": {
+                "score": score,
+                "status": acceptance.get("status", "unknown"),
+                "checks": acceptance.get("checks", []),
+                "recommendations": acceptance.get("recommendations", []),
+                "per_requirement": per_req,
+                "report_s3_key": acceptance.get("report_s3_key", ""),
+            },
+        })
+
     def on_execution_completed(self) -> None:
         """Emit execution_completed terminal event."""
         self._publish("execution_completed", {
@@ -2728,6 +2771,14 @@ class ContainerOrchestrator:
                 )
                 rounds_history.append(round_result)
 
+                # Emit round_completed for frontend real-time visibility
+                self.sse.on_round_completed(
+                    round_number=round_num,
+                    max_rounds=self.max_rounds,
+                    acceptance=round_result.get("acceptance", {}),
+                    success=round_result.get("success", False),
+                )
+
                 acceptance = round_result.get("acceptance", {})
                 score = acceptance.get("score", 0)
                 status = acceptance.get("status", "skipped")
@@ -2875,6 +2926,9 @@ class ContainerOrchestrator:
             Round result dict with keys: execution_ok, success,
             outputs, acceptance, files, s3_keys.
         """
+        # Track current round for acceptance report naming
+        self.config["_current_round"] = round_num
+
         round_result: dict[str, Any] = {
             "round": round_num,
             "execution_ok": False,

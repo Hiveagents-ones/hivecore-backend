@@ -26,7 +26,7 @@ from celery import shared_task
 logger = logging.getLogger(__name__)
 
 
-@shared_task(bind=True, max_retries=0, time_limit=3600, soft_time_limit=3540)
+@shared_task(bind=True, max_retries=0, time_limit=7200, soft_time_limit=7100)
 def execute_project_a2a(self, execution_round_id: str) -> dict:
     """Main A2A execution task — lifecycle management only.
 
@@ -544,7 +544,7 @@ async def _wait_for_eci_container(
     )
 
     poll_interval = 15
-    max_wait = 3400  # ~56 min
+    max_wait = 7000  # ~116 min — container controls its own timeout via max_rounds
     elapsed = 0
     exit_code = None
 
@@ -909,7 +909,7 @@ async def _wait_for_container(
     )
 
     poll_interval = 15
-    max_wait = 3400  # ~56 min (margin for Celery 60 min timeout)
+    max_wait = 7000  # ~116 min — container controls its own timeout via max_rounds (margin for Celery 60 min timeout)
 
     elapsed = 0
     exit_code = None

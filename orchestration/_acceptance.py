@@ -417,7 +417,7 @@ class AcceptanceValidator:
 
         full_text, _val_rc = await self._run_claude_cli(
             val_prompt, cli_config,
-            max_turns=10, timeout=300,
+            max_turns=10, timeout=600,
             sse_node=self._ACCEPT_NODE, sse_agent=self._ACCEPT_AGENT,
         )
         return full_text
@@ -537,8 +537,17 @@ class AcceptanceValidator:
                 _read_stream(), timeout=timeout
             )
         except asyncio.TimeoutError:
+            logger.warning(
+                "Claude CLI timed out after %ds, collected %d text chunks so far",
+                timeout, len(text_chunks),
+            )
             proc.kill()
-            return "", -1
+            # Return whatever text was collected before timeout
+            partial = "\n".join(text_chunks)
+            if not partial.strip():
+                raw_output = "\n".join(output_lines)
+                partial = self._extract_text_from_stream_json(raw_output)
+            return partial, -1
 
         if proc.returncode != 0:
             stderr_text = stderr_bytes.decode("utf-8", errors="replace")
@@ -1115,10 +1124,11 @@ class AcceptanceValidator:
         tenant_id = self.config.get("tenant_id", "")
         project_id = self.config.get("project_id", "")
         execution_round_id = self.config.get("execution_round_id", "")
+        round_num = self.config.get("_current_round", 1)
         key = (
             f"deliveries/{tenant_id}/{project_id}/"
             f"{execution_round_id}/"
-            f"reports/acceptance_report_{status}.md"
+            f"reports/acceptance_report_round{round_num}_{status}.md"
         )
 
         try:
