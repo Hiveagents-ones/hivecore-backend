@@ -614,24 +614,35 @@ DIRECTMAIL_REGION = os.environ.get('DIRECTMAIL_REGION', 'cn-hangzhou')
 DIRECTMAIL_SENDER_EMAIL = os.environ.get('DIRECTMAIL_SENDER_EMAIL', 'noreply@yisuitec.com')
 
 # Tencent Cloud SMS Configuration for phone verification
-# Credentials are stored in Secrets Manager (hivecore/tencent-sms)
+# Priority: Secrets Manager > environment variables
+_tencent_sms_secret = {}
 if USE_AWS or USE_ALIYUN:
     _tencent_sms_secret = _get_secret("hivecore/tencent-sms")
-    TENCENT_SMS_SDK_APP_ID = _tencent_sms_secret.get('sdk_app_id', '')
-    TENCENT_SMS_APP_KEY = _tencent_sms_secret.get('app_key', '')
-    TENCENT_SMS_SIGN_NAME = _tencent_sms_secret.get('sign_name', '')
-    TENCENT_SMS_TEMPLATE_ID = _tencent_sms_secret.get('template_id', '')
-    # Optional: API Key auth (SecretId/SecretKey) for new SDK
-    TENCENT_SMS_SECRET_ID = _tencent_sms_secret.get('secret_id', '')
-    TENCENT_SMS_SECRET_KEY = _tencent_sms_secret.get('secret_key', '')
-else:
-    # Local development fallback
-    TENCENT_SMS_SDK_APP_ID = os.environ.get('TENCENT_SMS_SDK_APP_ID', '')
-    TENCENT_SMS_APP_KEY = os.environ.get('TENCENT_SMS_APP_KEY', '')
-    TENCENT_SMS_SIGN_NAME = os.environ.get('TENCENT_SMS_SIGN_NAME', '')
-    TENCENT_SMS_TEMPLATE_ID = os.environ.get('TENCENT_SMS_TEMPLATE_ID', '')
-    TENCENT_SMS_SECRET_ID = os.environ.get('TENCENT_SMS_SECRET_ID', '')
-    TENCENT_SMS_SECRET_KEY = os.environ.get('TENCENT_SMS_SECRET_KEY', '')
+
+TENCENT_SMS_SDK_APP_ID = (
+    _tencent_sms_secret.get('sdk_app_id')
+    or os.environ.get('TENCENT_SMS_SDK_APP_ID', '')
+)
+TENCENT_SMS_APP_KEY = (
+    _tencent_sms_secret.get('app_key')
+    or os.environ.get('TENCENT_SMS_APP_KEY', '')
+)
+TENCENT_SMS_SIGN_NAME = (
+    _tencent_sms_secret.get('sign_name')
+    or os.environ.get('TENCENT_SMS_SIGN_NAME', '')
+)
+TENCENT_SMS_TEMPLATE_ID = (
+    _tencent_sms_secret.get('template_id')
+    or os.environ.get('TENCENT_SMS_TEMPLATE_ID', '')
+)
+TENCENT_SMS_SECRET_ID = (
+    _tencent_sms_secret.get('secret_id')
+    or os.environ.get('TENCENT_SMS_SECRET_ID', '')
+)
+TENCENT_SMS_SECRET_KEY = (
+    _tencent_sms_secret.get('secret_key')
+    or os.environ.get('TENCENT_SMS_SECRET_KEY', '')
+)
 
 
 # Logging Configuration
