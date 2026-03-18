@@ -4984,6 +4984,56 @@ class ContainerOrchestrator:
                 )
             return boards, raw
 
+        # ── LLM-based planning (pure text, no tool use) ────────────
+        async def _call_planning_llm(prompt: str) -> dict:
+            """Call LLM directly via Anthropic SDK for planning.
+
+            Returns dict with keys: success, output_text, error.
+            """
+            try:
+                import anthropic
+
+                base_url = llm_config.get("anthropic_base_url", "")
+                api_key = llm_config.get("anthropic_api_key", "")
+                model = llm_config.get("model", "")
+
+                if not base_url or not api_key or not model:
+                    return {
+                        "success": False,
+                        "output_text": "",
+                        "error": "LLM config incomplete for planning",
+                    }
+
+                client = anthropic.AsyncAnthropic(
+                    base_url=base_url, api_key=api_key,
+                )
+                response = await asyncio.wait_for(
+                    client.messages.create(
+                        model=model,
+                        max_tokens=4096,
+                        thinking={"type": "disabled"},
+                        messages=[
+                            {"role": "user", "content": prompt},
+                        ],
+                    ),
+                    timeout=60,
+                )
+                text = " ".join(
+                    b.text for b in response.content if b.type == "text"
+                )
+                return {
+                    "success": True,
+                    "output_text": text,
+                    "error": "",
+                }
+            except Exception as exc:
+                logger.warning("Planning LLM call failed: %s", exc)
+                return {
+                    "success": False,
+                    "output_text": "",
+                    "error": str(exc),
+                }
+
         # ==============================================================
         # Round 1: Independent draft plans
         # ==============================================================
@@ -5003,15 +5053,12 @@ class ContainerOrchestrator:
             if not prompt:
                 continue
             prompt += _output_format
-            coros.append(
-                self.executor.execute_node(
-                    node_id=f"plan-{agent_id}",
-                    agent_url=inst.url,
-                    agent_role=inst.role,
-                    context=prompt,
-                    metadata={"type": "peer_query", "from_agent": "orchestrator"},
-                )
+
+            self.sse.on_agent_status(
+                f"plan-{agent_id}", inst.role, "working",
+                "Planning...",
             )
+            coros.append(_call_planning_llm(prompt))
             agent_ids_ordered.append(agent_id)
 
         if not coros:
@@ -5150,15 +5197,11 @@ class ContainerOrchestrator:
             )
             prompt += _output_format
 
-            coros2.append(
-                self.executor.execute_node(
-                    node_id=f"plan-{agent_id}",
-                    agent_url=inst.url,
-                    agent_role=inst.role,
-                    context=prompt,
-                    metadata={"type": "peer_query", "from_agent": "orchestrator"},
-                )
+            self.sse.on_agent_status(
+                f"plan-{agent_id}", inst.role, "working",
+                "Revising plan...",
             )
+            coros2.append(_call_planning_llm(prompt))
             agent_ids_ordered2.append(agent_id)
 
         if not coros2:
