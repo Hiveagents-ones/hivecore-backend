@@ -1002,6 +1002,21 @@ class AcceptanceValidator:
                     and block.get("type") == "tool_result"
                 ):
                     is_error = block.get("is_error", False)
+                    # Extract tool_result text for scoring context
+                    tr_content = block.get("content", "")
+                    if isinstance(tr_content, list):
+                        tr_text = "\n".join(
+                            b.get("text", "")
+                            for b in tr_content
+                            if isinstance(b, dict) and b.get("type") == "text"
+                        )
+                    elif isinstance(tr_content, str):
+                        tr_text = tr_content
+                    else:
+                        tr_text = ""
+                    if tr_text:
+                        # Cap each tool result to avoid bloating context
+                        text_chunks.append(tr_text[:2000])
                     self.sse.on_tool_event(
                         node_id, agent_name,
                         "", f"Result: {'error' if is_error else 'ok'}",

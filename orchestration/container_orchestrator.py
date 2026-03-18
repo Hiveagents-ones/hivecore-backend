@@ -2884,9 +2884,10 @@ class ContainerOrchestrator:
                         "outputs": round_result.get("outputs", []),
                     })
 
-            # Build summary
+            # Build summary and usage
             final_result["rounds"] = rounds_history
             final_result["total_rounds"] = len(rounds_history)
+            final_result["usage"] = dict(self._cumulative_usage)
             acc = final_result.get("acceptance", {})
             final_result["summary"] = (
                 f"{len(rounds_history)} round(s), "

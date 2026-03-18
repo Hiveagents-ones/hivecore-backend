@@ -1040,6 +1040,21 @@ def _update_execution_round(execution_round, result: dict) -> None:
     total_rounds = result.get("total_rounds", 1)
     execution_round.total_inner_rounds = total_rounds
 
+    # Extract token usage from container result
+    usage = result.get("usage", {})
+    if usage:
+        input_tokens = int(usage.get("input_tokens", 0))
+        output_tokens = int(usage.get("output_tokens", 0))
+        total_tokens = input_tokens + output_tokens
+        if total_tokens:
+            execution_round.total_tokens = total_tokens
+        cost = usage.get("total_cost_usd", 0)
+        if cost:
+            execution_round.total_cost_usd = cost
+        llm_calls = int(usage.get("num_turns", 0) or usage.get("llm_calls", 0))
+        if llm_calls:
+            execution_round.total_llm_calls = llm_calls
+
     execution_round.save()
 
     # ── Deduct ECS container cost from tenant wallet ────
