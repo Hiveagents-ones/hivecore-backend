@@ -4770,16 +4770,13 @@ class ContainerOrchestrator:
             if agent_id:
                 agent_nodes.setdefault(agent_id, []).append(node)
 
-        # Build planning prompts and send concurrently
-        coros = []
-        agent_ids_ordered: list[str] = []
-
-        for agent_id, nodes in agent_nodes.items():
+        # ── Helper: build base prompt for an agent ──────────────────
+        def _build_agent_prompt(agent_id: str, nodes: list[dict]) -> str:
+            """Build the planning prompt for a single agent."""
             inst = self._agent_instances.get(agent_id)
             if not inst:
-                continue
+                return ""
 
-            # Build requirement descriptions for this agent
             req_parts = []
             for node in nodes:
                 nid = node.get("node_id", "")
@@ -4792,7 +4789,6 @@ class ContainerOrchestrator:
                     )
                 req_parts.append(f"- [{nid}] {req_text[:300]}")
 
-            # Team info
             team_lines = []
             for aid, other_inst in self._agent_instances.items():
                 if aid != agent_id:
@@ -4823,7 +4819,6 @@ class ContainerOrchestrator:
                 f"- `{self._shared_dir}/messages/` — notes to other agents\n"
             )
 
-            # Reference materials — user-uploaded files
             refs_index = os.path.join(
                 self._shared_dir, "references", "_index.md"
             )
@@ -4838,7 +4833,6 @@ class ContainerOrchestrator:
                     "schemas that affect your plan.\n"
                 )
 
-            # Design prototypes
             proto_dir = os.path.join(self._shared_dir, "prototypes")
             if os.path.isdir(proto_dir) and os.listdir(proto_dir):
                 prompt += (
@@ -4849,7 +4843,6 @@ class ContainerOrchestrator:
 
             prompt += "\n"
 
-            # Inject previous-round acceptance feedback
             _acc_feedback = self.config.get("acceptance_feedback")
             if _acc_feedback:
                 prompt += (
@@ -4872,30 +4865,119 @@ class ContainerOrchestrator:
                     f"{review_feedback}\n\n"
                 )
 
-            prompt += (
-                '## Output Format\n\n'
-                'Output EXACTLY this JSON block:\n'
-                '```json\n'
-                '{\n'
-                '  "subtasks": [\n'
-                '    {"id": "sub-1", "description": "...", '
-                '"files": ["path/to/file.py"]},\n'
-                '    {"id": "sub-2", "description": "...", '
-                '"depends_on": ["sub-1"], "files": ["..."]}\n'
-                '  ],\n'
-                '  "dependencies_on_others": [\n'
-                '    {"agent": "agent-id", "what": "API schema", '
-                '"blocking": false}\n'
-                '  ],\n'
-                '  "estimated_files": ["src/models.py", "src/api.py"]\n'
-                '}\n'
-                '```\n\n'
-                'Rules:\n'
-                '- Only plan what is assigned to you\n'
-                '- Be specific about files you will create/modify\n'
-                '- Declare dependencies on other agents if any\n'
-            )
+            return prompt
 
+        # ── Helper: JSON output format instructions ─────────────
+        _output_format = (
+            '## Output Format\n\n'
+            'Output EXACTLY this JSON block:\n'
+            '```json\n'
+            '{\n'
+            '  "subtasks": [\n'
+            '    {"id": "sub-1", "description": "...", '
+            '"files": ["path/to/file.py"]},\n'
+            '    {"id": "sub-2", "description": "...", '
+            '"depends_on": ["sub-1"], "files": ["..."]}\n'
+            '  ],\n'
+            '  "dependencies_on_others": [\n'
+            '    {"agent": "agent-id", "what": "API schema", '
+            '"blocking": false}\n'
+            '  ],\n'
+            '  "estimated_files": ["src/models.py", "src/api.py"]\n'
+            '}\n'
+            '```\n\n'
+            'Rules:\n'
+            '- Only plan what is assigned to you\n'
+            '- Be specific about files you will create/modify\n'
+            '- Declare dependencies on other agents if any\n'
+        )
+
+        # ── Helper: parse results into AgentTaskBoard ───────────
+        def _results_to_boards(
+            agent_ids: list[str],
+            results: list,
+        ) -> tuple[dict[str, "AgentTaskBoard"], dict[str, dict]]:
+            """Parse planning results into AgentTaskBoards.
+
+            Returns:
+                (boards, raw_plans) where raw_plans maps agent_id
+                to the parsed JSON dict for sharing in Round 2.
+            """
+            boards: dict[str, AgentTaskBoard] = {}
+            raw: dict[str, dict] = {}
+            for agent_id, res in zip(agent_ids, results):
+                if isinstance(res, Exception) or not isinstance(res, dict):
+                    logger.warning("[%s] Planning failed: %s", agent_id, res)
+                    continue
+                if not res.get("success"):
+                    logger.warning(
+                        "[%s] Planning task failed: %s",
+                        agent_id, res.get("error", "")[:200],
+                    )
+                    continue
+
+                output_text = res.get("output_text", "")
+                plan_data = self._parse_plan_output(output_text)
+                raw[agent_id] = plan_data
+
+                cfg = config_map.get(agent_id, {})
+                board = AgentTaskBoard(
+                    agent_id=agent_id,
+                    agent_name=cfg.get("role", agent_id),
+                    role=cfg.get("role", "developer"),
+                )
+
+                for st in plan_data.get("subtasks", []):
+                    task = TaskItem(
+                        task_id=st.get("id", f"sub-{agent_id}"),
+                        description=st.get("description", ""),
+                        metadata={
+                            "files": ",".join(st.get("files", [])),
+                            "depends_on": ",".join(
+                                st.get("depends_on", [])
+                            ),
+                        },
+                    )
+                    board.add_task(task)
+
+                deps = plan_data.get("dependencies_on_others", [])
+                if deps:
+                    board.tasks.setdefault("_meta", TaskItem(
+                        task_id="_meta",
+                        description="Agent dependencies metadata",
+                    ))
+                    board.tasks["_meta"].metadata["cross_deps"] = (
+                        json.dumps(deps, ensure_ascii=False)
+                    )
+
+                boards[agent_id] = board
+                logger.info(
+                    "[%s] Plan: %d subtasks, %d files",
+                    agent_id,
+                    len(plan_data.get("subtasks", [])),
+                    len(plan_data.get("estimated_files", [])),
+                )
+            return boards, raw
+
+        # ==============================================================
+        # Round 1: Independent draft plans
+        # ==============================================================
+        self.sse.on_progress(
+            phase="planning",
+            message="Agents creating execution plans (draft)...",
+        )
+
+        coros = []
+        agent_ids_ordered: list[str] = []
+
+        for agent_id, nodes in agent_nodes.items():
+            inst = self._agent_instances.get(agent_id)
+            if not inst:
+                continue
+            prompt = _build_agent_prompt(agent_id, nodes)
+            if not prompt:
+                continue
+            prompt += _output_format
             coros.append(
                 self.executor.execute_node(
                     node_id=f"plan-{agent_id}",
@@ -4909,61 +4991,150 @@ class ContainerOrchestrator:
         if not coros:
             return plans
 
-        results = await asyncio.gather(*coros, return_exceptions=True)
+        draft_results = await asyncio.gather(
+            *coros, return_exceptions=True
+        )
+        draft_boards, draft_plans = _results_to_boards(
+            agent_ids_ordered, draft_results
+        )
 
-        for agent_id, res in zip(agent_ids_ordered, results):
-            if isinstance(res, Exception) or not isinstance(res, dict):
-                logger.warning(
-                    "[%s] Planning failed: %s", agent_id, res
+        # If only one agent, skip negotiation round
+        if len(draft_plans) <= 1:
+            plans.update(draft_boards)
+            return plans
+
+        # ==============================================================
+        # Round 2: Negotiation — each agent sees all other drafts
+        # ==============================================================
+        self.sse.on_progress(
+            phase="planning",
+            message="Agents reviewing each other's plans...",
+        )
+
+        # Build a summary of all draft plans for sharing
+        all_drafts_text = ""
+        for aid, plan_data in draft_plans.items():
+            cfg = config_map.get(aid, {})
+            role = cfg.get("role", aid)
+            subtasks = plan_data.get("subtasks", [])
+            files = plan_data.get("estimated_files", [])
+            cross_deps = plan_data.get("dependencies_on_others", [])
+            lines = [f"### {role} ({aid})"]
+            lines.append(f"Subtasks ({len(subtasks)}):")
+            for st in subtasks:
+                f_list = ", ".join(st.get("files", []))
+                lines.append(
+                    f"  - {st.get('id','?')}: "
+                    f"{st.get('description','')[:120]}"
+                    + (f" [{f_list}]" if f_list else "")
                 )
+            if files:
+                lines.append(f"Files: {', '.join(files)}")
+            if cross_deps:
+                for d in cross_deps:
+                    lines.append(
+                        f"Depends on {d.get('agent','?')}: "
+                        f"{d.get('what','')}"
+                    )
+            lines.append("")
+            all_drafts_text += "\n".join(lines)
+
+        coros2 = []
+        agent_ids_ordered2: list[str] = []
+
+        for agent_id, nodes in agent_nodes.items():
+            inst = self._agent_instances.get(agent_id)
+            if not inst or agent_id not in draft_plans:
                 continue
-            if not res.get("success"):
-                logger.warning(
-                    "[%s] Planning task failed: %s",
-                    agent_id, res.get("error", "")[:200],
-                )
-                continue
 
-            # Parse plan from output
-            output_text = res.get("output_text", "")
-            plan_data = self._parse_plan_output(output_text)
+            # Build other agents' plans (exclude self)
+            others_text = ""
+            for aid, plan_data in draft_plans.items():
+                if aid == agent_id:
+                    continue
+                cfg = config_map.get(aid, {})
+                role = cfg.get("role", aid)
+                subtasks = plan_data.get("subtasks", [])
+                files = plan_data.get("estimated_files", [])
+                lines = [f"### {role}"]
+                for st in subtasks:
+                    f_list = ", ".join(st.get("files", []))
+                    lines.append(
+                        f"  - {st.get('description','')[:120]}"
+                        + (f" [{f_list}]" if f_list else "")
+                    )
+                if files:
+                    lines.append(f"  Files: {', '.join(files)}")
+                lines.append("")
+                others_text += "\n".join(lines)
 
-            cfg = config_map.get(agent_id, {})
-            board = AgentTaskBoard(
-                agent_id=agent_id,
-                agent_name=cfg.get("role", agent_id),
-                role=cfg.get("role", "developer"),
+            # Own draft as full JSON for accurate revision
+            own_plan = draft_plans[agent_id]
+            own_json = json.dumps(
+                own_plan, indent=2, ensure_ascii=False
+            )[:3000]
+
+            prompt = _build_agent_prompt(agent_id, nodes)
+            prompt += (
+                "## Round 2: Plan Negotiation\n\n"
+                "You already created a draft plan. Now review your "
+                "teammates' plans and revise yours to avoid conflicts.\n\n"
+                "### Your Draft Plan\n\n"
+                "```json\n" + own_json + "\n```\n\n"
+                "### Other Agents' Plans\n\n"
+                + others_text + "\n"
+                "### Revision Guidelines\n\n"
+                "1. **No file conflicts**: If another agent plans to "
+                "create/modify the same file, coordinate — one of you "
+                "should own that file.\n"
+                "2. **API contracts**: If you depend on another agent's "
+                "output (API, data schema, shared component), explicitly "
+                "declare the interface in `dependencies_on_others`.\n"
+                "3. **Tech stack alignment**: Ensure your approach is "
+                "compatible with your teammates' (e.g., if frontend "
+                "expects REST API, backend should provide REST, not "
+                "GraphQL).\n"
+                "4. **Stay in your lane**: Only plan tasks that match "
+                "your role. If a task was assigned to you but clearly "
+                "belongs to another role, note it in "
+                "`dependencies_on_others` instead of implementing it "
+                "yourself.\n\n"
             )
+            prompt += _output_format
 
-            for st in plan_data.get("subtasks", []):
-                task = TaskItem(
-                    task_id=st.get("id", f"sub-{agent_id}"),
-                    description=st.get("description", ""),
-                    metadata={
-                        "files": ",".join(st.get("files", [])),
-                        "depends_on": ",".join(st.get("depends_on", [])),
-                    },
+            coros2.append(
+                self.executor.execute_node(
+                    node_id=f"plan-{agent_id}",
+                    agent_url=inst.url,
+                    agent_role=inst.role,
+                    context=prompt,
                 )
-                board.add_task(task)
-
-            # Store cross-agent dependencies in metadata
-            deps = plan_data.get("dependencies_on_others", [])
-            if deps:
-                board.tasks.setdefault("_meta", TaskItem(
-                    task_id="_meta",
-                    description="Agent dependencies metadata",
-                ))
-                board.tasks["_meta"].metadata["cross_deps"] = json.dumps(
-                    deps, ensure_ascii=False
-                )
-
-            plans[agent_id] = board
-            logger.info(
-                "[%s] Plan: %d subtasks, %d files",
-                agent_id,
-                len(plan_data.get("subtasks", [])),
-                len(plan_data.get("estimated_files", [])),
             )
+            agent_ids_ordered2.append(agent_id)
+
+        if not coros2:
+            plans.update(draft_boards)
+            return plans
+
+        revised_results = await asyncio.gather(
+            *coros2, return_exceptions=True
+        )
+        revised_boards, _ = _results_to_boards(
+            agent_ids_ordered2, revised_results
+        )
+
+        # Use revised plans; fall back to draft for agents that
+        # failed the revision round.
+        for agent_id in agent_ids_ordered:
+            if agent_id in revised_boards:
+                plans[agent_id] = revised_boards[agent_id]
+            elif agent_id in draft_boards:
+                plans[agent_id] = draft_boards[agent_id]
+
+        logger.info(
+            "Planning complete: %d drafted, %d revised",
+            len(draft_boards), len(revised_boards),
+        )
 
         return plans
 
