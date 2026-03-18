@@ -883,7 +883,7 @@ class _A2AExecutor:
                         if hasattr(root, "text"):
                             output["output_text"] += root.text
 
-            if not output["error"] and output["artifacts"]:
+            if not output["error"] and (output["artifacts"] or output["output_text"]):
                 output["success"] = True
 
         except Exception as exc:
