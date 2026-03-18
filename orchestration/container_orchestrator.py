@@ -709,6 +709,26 @@ class ContainerSSEBridge:
             "agent_name": agent_name,
         })
 
+    def on_collaboration(
+        self,
+        sender_agent_id: str,
+        sender_role: str,
+        msg_type: str,
+        content: str,
+        *,
+        target_role: str = "",
+        target_agent_id: str = "",
+    ) -> None:
+        """Emit collaboration_message event for inter-agent communication."""
+        self._publish("collaboration_message", {
+            "execution_round_id": self.execution_round_id,
+            "sender_agent_id": sender_agent_id,
+            "sender_role": self._resolve_name(sender_role),
+            "msg_type": msg_type,
+            "content": content[:500],
+            "target_role": target_role,
+            "target_agent_id": target_agent_id,
+        })
 
 
 def _guess_language(file_path: str) -> str:
