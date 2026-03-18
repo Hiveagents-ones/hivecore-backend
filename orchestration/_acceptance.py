@@ -1027,13 +1027,40 @@ class AcceptanceValidator:
         Returns:
             S3 key of the uploaded report, or empty string on failure.
         """
-        try:
-            from backend.cloud_storage import upload_object, is_cloud_storage_enabled
-        except ImportError:
-            return ""
-
-        if not is_cloud_storage_enabled():
-            return ""
+        # Upload using direct cloud SDK — container may not have backend.cloud_storage
+        def _upload_bytes(key: str, data: bytes, content_type: str) -> bool:
+            try:
+                from backend.cloud_storage import upload_object
+                return upload_object(key, data, content_type)
+            except ImportError:
+                pass
+            # Fallback: direct OSS/S3 upload (for container environment)
+            provider = os.environ.get("CLOUD_PROVIDER", "aws")
+            try:
+                if provider == "aliyun":
+                    import oss2
+                    auth = oss2.Auth(
+                        os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", ""),
+                        os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", ""),
+                    )
+                    bucket = oss2.Bucket(
+                        auth,
+                        os.environ.get("OSS_ENDPOINT", "https://oss-cn-hangzhou.aliyuncs.com"),
+                        os.environ.get("OSS_BUCKET_NAME", os.environ.get("S3_BUCKET", "pro-hive")),
+                    )
+                    bucket.put_object(key, data, headers={"Content-Type": content_type})
+                    return True
+                else:
+                    import boto3
+                    s3 = boto3.client("s3")
+                    s3.put_object(
+                        Bucket=os.environ.get("S3_BUCKET", "hivecore-media-1766251565"),
+                        Key=key, Body=data, ContentType=content_type,
+                    )
+                    return True
+            except Exception as exc:
+                logger.warning("Report upload failed: %s", exc)
+                return False
 
         score = acceptance.get("score", 0)
         status = acceptance.get("status", "unknown")
@@ -1132,7 +1159,7 @@ class AcceptanceValidator:
         )
 
         try:
-            if upload_object(key, md_content.encode("utf-8"), "text/markdown; charset=utf-8"):
+            if _upload_bytes(key, md_content.encode("utf-8"), "text/markdown; charset=utf-8"):
                 logger.info("Acceptance report uploaded: %s", key)
                 return key
             return ""
