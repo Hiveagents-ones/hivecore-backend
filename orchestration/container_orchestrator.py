@@ -5379,6 +5379,31 @@ class ContainerOrchestrator:
                 global_id = f"{agent_id}/{task_id}"
                 subtask_id_map[task_id] = global_id
 
+                # Determine which requirement(s) this subtask relates to.
+                # Match by checking if the subtask description mentions
+                # keywords from any of the agent's assigned requirements.
+                matched_reqs: list[str] = []
+                desc_lower = task_item.description.lower()
+                for rid in req_node_ids:
+                    # Get the original requirement text
+                    req_node = work_node_map.get(rid)
+                    if req_node:
+                        req_text = req_node.get("requirement", "")
+                        if isinstance(req_text, dict):
+                            req_text = req_text.get(
+                                "description",
+                                req_text.get("notes", str(req_text)),
+                            )
+                        # Check keyword overlap (simple heuristic)
+                        req_words = set(
+                            w for w in str(req_text).lower().split()
+                            if len(w) >= 2
+                        )
+                        if req_words & set(desc_lower.split()):
+                            matched_reqs.append(rid)
+                # Fallback: if no match, don't assign to any specific req
+                # (avoids "all subtasks → all reqs" problem)
+
                 subtask_node = {
                     "node_id": global_id,
                     "requirement": task_item.description,
@@ -5387,15 +5412,16 @@ class ContainerOrchestrator:
                     "metadata": {
                         "agent_name": cfg.get("role", agent_id),
                         "is_subtask": True,
-                        "parent_reqs": ",".join(req_node_ids),
+                        "parent_reqs": ",".join(matched_reqs),
                         "files": task_item.metadata.get("files", ""),
                     },
                 }
                 expanded_nodes.append(subtask_node)
 
-                # Map subtask → requirements
-                self._subtask_to_reqs[global_id] = set(req_node_ids)
-                for rid in req_node_ids:
+                # Map subtask → requirements (use matched or all)
+                mapped_reqs = set(matched_reqs) if matched_reqs else set(req_node_ids)
+                self._subtask_to_reqs[global_id] = mapped_reqs
+                for rid in mapped_reqs:
                     self._req_to_subtasks.setdefault(rid, set()).add(
                         global_id
                     )
