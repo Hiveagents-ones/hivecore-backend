@@ -491,6 +491,45 @@ class SSEBridge:
         )
 
 
+    def on_collaboration(
+        self,
+        sender_agent_id: str,
+        sender_role: str,
+        msg_type: str,
+        content: str,
+        *,
+        target_role: str = "",
+        target_agent_id: str = "",
+    ) -> None:
+        """Emit collaboration_message event for inter-agent communication.
+
+        Args:
+            sender_agent_id: ID of the sending agent.
+            sender_role: Role of the sending agent.
+            msg_type: Message type (e.g. 'plan_draft', 'plan_revision').
+            content: Message content.
+            target_role: Target role (empty = broadcast).
+            target_agent_id: Specific target agent ID.
+        """
+        from observability.pubsub import publish_event
+
+        publish_event(
+            tenant_id=self.tenant_id,
+            event_type="collaboration_message",
+            data={
+                "execution_round_id": self.execution_round_id,
+                "sender_agent_id": sender_agent_id,
+                "sender_role": self._resolve_name(sender_role),
+                "msg_type": msg_type,
+                "content": content[:500],
+                "target_role": target_role,
+                "target_agent_id": target_agent_id,
+            },
+            execution_round_id=self.execution_round_id,
+            project_id=self.project_id,
+        )
+
+
 def _guess_language(file_path: str) -> str:
     """Guess programming language from file extension."""
     ext_map = {

@@ -4998,6 +4998,28 @@ class ContainerOrchestrator:
             agent_ids_ordered, draft_results
         )
 
+        # Emit draft plans as collaboration events for frontend visibility
+        for aid, plan_data in draft_plans.items():
+            cfg = config_map.get(aid, {})
+            role = cfg.get("role", aid)
+            subtasks = plan_data.get("subtasks", [])
+            files = plan_data.get("estimated_files", [])
+            summary_lines = [f"计划 {len(subtasks)} 个子任务:"]
+            for st in subtasks[:8]:
+                f_list = ", ".join(st.get("files", []))
+                desc = st.get("description", "")[:80]
+                summary_lines.append(
+                    f"  • {desc}" + (f" [{f_list}]" if f_list else "")
+                )
+            if files:
+                summary_lines.append(f"涉及文件: {', '.join(files[:10])}")
+            self.sse.on_collaboration(
+                sender_agent_id=aid,
+                sender_role=role,
+                msg_type="plan_draft",
+                content="\n".join(summary_lines),
+            )
+
         # If only one agent, skip negotiation round
         if len(draft_plans) <= 1:
             plans.update(draft_boards)
@@ -5119,9 +5141,37 @@ class ContainerOrchestrator:
         revised_results = await asyncio.gather(
             *coros2, return_exceptions=True
         )
-        revised_boards, _ = _results_to_boards(
+        revised_boards, revised_plans = _results_to_boards(
             agent_ids_ordered2, revised_results
         )
+
+        # Emit revised plans as collaboration events
+        for aid, plan_data in revised_plans.items():
+            cfg = config_map.get(aid, {})
+            role = cfg.get("role", aid)
+            subtasks = plan_data.get("subtasks", [])
+            files = plan_data.get("estimated_files", [])
+            cross_deps = plan_data.get("dependencies_on_others", [])
+            summary_lines = [f"修订后 {len(subtasks)} 个子任务:"]
+            for st in subtasks[:8]:
+                f_list = ", ".join(st.get("files", []))
+                desc = st.get("description", "")[:80]
+                summary_lines.append(
+                    f"  • {desc}" + (f" [{f_list}]" if f_list else "")
+                )
+            if files:
+                summary_lines.append(f"涉及文件: {', '.join(files[:10])}")
+            if cross_deps:
+                for d in cross_deps:
+                    summary_lines.append(
+                        f"依赖 {d.get('agent','')}: {d.get('what','')}"
+                    )
+            self.sse.on_collaboration(
+                sender_agent_id=aid,
+                sender_role=role,
+                msg_type="plan_revision",
+                content="\n".join(summary_lines),
+            )
 
         # Use revised plans; fall back to draft for agents that
         # failed the revision round.
