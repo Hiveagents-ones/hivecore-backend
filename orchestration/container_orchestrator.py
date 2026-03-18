@@ -767,6 +767,8 @@ class _A2AExecutor:
         agent_url: str,
         agent_role: str,
         context: str,
+        *,
+        metadata: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Send a task to a single A2A agent and collect the result.
 
@@ -775,6 +777,7 @@ class _A2AExecutor:
             agent_url: Agent A2A URL (e.g. http://127.0.0.1:8001).
             agent_role: Agent role name.
             context: Full task context string.
+            metadata: Optional A2A message metadata (e.g. type=peer_query).
 
         Returns:
             Dict with keys: success, output_text, artifacts, usage, error.
@@ -821,15 +824,17 @@ class _A2AExecutor:
                 httpx_client=http_client, agent_card=card, url=agent_url
             )
 
+            msg = Message(
+                role=Role.user,
+                parts=[Part(root=TextPart(text=context))],
+                messageId=str(uuid.uuid4()),
+            )
+            if metadata:
+                msg.metadata = metadata
+
             request = SendStreamingMessageRequest(
                 id=str(uuid.uuid4()),
-                params=MessageSendParams(
-                    message=Message(
-                        role=Role.user,
-                        parts=[Part(root=TextPart(text=context))],
-                        messageId=str(uuid.uuid4()),
-                    ),
-                ),
+                params=MessageSendParams(message=msg),
             )
 
             async for event in client.send_message_streaming(request):
@@ -5004,6 +5009,7 @@ class ContainerOrchestrator:
                     agent_url=inst.url,
                     agent_role=inst.role,
                     context=prompt,
+                    metadata={"type": "peer_query", "from_agent": "orchestrator"},
                 )
             )
             agent_ids_ordered.append(agent_id)
@@ -5150,6 +5156,7 @@ class ContainerOrchestrator:
                     agent_url=inst.url,
                     agent_role=inst.role,
                     context=prompt,
+                    metadata={"type": "peer_query", "from_agent": "orchestrator"},
                 )
             )
             agent_ids_ordered2.append(agent_id)
