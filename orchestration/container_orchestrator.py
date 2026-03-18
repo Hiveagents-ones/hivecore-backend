@@ -4934,14 +4934,14 @@ class ContainerOrchestrator:
                 if isinstance(res, Exception) or not isinstance(res, dict):
                     logger.warning("[%s] Planning failed: %s", agent_id, res)
                     continue
-                if not res.get("success"):
+                output_text = res.get("output_text", "")
+                if not res.get("success") and not output_text.strip():
                     logger.warning(
                         "[%s] Planning task failed: %s",
                         agent_id, res.get("error", "")[:200],
                     )
                     continue
 
-                output_text = res.get("output_text", "")
                 plan_data = self._parse_plan_output(output_text)
                 raw[agent_id] = plan_data
 
