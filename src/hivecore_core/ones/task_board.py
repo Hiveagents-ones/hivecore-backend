@@ -307,6 +307,28 @@ class ProjectTaskBoard:
         lines.append(f"- 参与 Agent 数: {len(self.agent_boards)}")
         lines.append("")
 
+        # Global tasks with previous-round acceptance annotations
+        if self.global_tasks:
+            lines.append("## 全局任务")
+            for tid, task in self.global_tasks.items():
+                prev = task.metadata.get("prev_acceptance", "")
+                if prev == "passed":
+                    score = task.metadata.get("prev_score", "")
+                    lines.append(
+                        f"  - [{tid}] {task.description} "
+                        f"(上轮验收: 通过, {score})"
+                    )
+                elif prev == "failed":
+                    reason = task.metadata.get("prev_reason", "")
+                    score = task.metadata.get("prev_score", "")
+                    lines.append(
+                        f"  - [{tid}] {task.description} "
+                        f"(上轮验收: 未通过, {score}, 原因: {reason})"
+                    )
+                else:
+                    lines.append(f"  - [{tid}] {task.description}")
+            lines.append("")
+
         # Acceptance progress
         progress = self.get_acceptance_progress()
         if progress:

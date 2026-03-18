@@ -611,96 +611,93 @@ class AcceptanceValidator:
             }
 
         tool_def = {
-            "type": "function",
-            "function": {
-                "name": "submit_acceptance_result",
-                "description": (
-                    "Submit the structured acceptance validation result. "
-                    "You MUST call this function with the scoring."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "score": {
-                            "type": "integer",
-                            "description": (
-                                "Overall score 0-100. "
-                                "90-100=passed, 50-89=partial, 0-49=failed. "
-                                "Runtime errors → <40. "
-                                "Critical build failures → <50."
-                            ),
-                        },
-                        "status": {
-                            "type": "string",
-                            "enum": ["passed", "partial", "failed"],
-                        },
-                        "checks": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "name": {"type": "string"},
-                                    "phase": {
-                                        "type": "string",
-                                        "enum": [
-                                            "technical",
-                                            "fulfillment",
-                                            "user_experience",
-                                        ],
-                                    },
-                                    "passed": {"type": "boolean"},
-                                    "reason": {"type": "string"},
-                                },
-                                "required": [
-                                    "name", "phase", "passed", "reason",
-                                ],
-                            },
-                        },
-                        "per_requirement": {
-                            "type": "object",
-                            "properties": per_req_props,
-                        } if per_req_props else {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "object",
-                                "properties": {
-                                    "score": {"type": "integer"},
-                                    "passed": {"type": "boolean"},
-                                    "reason": {"type": "string"},
-                                },
-                            },
-                        },
-                        "user_experience": {
+            "name": "submit_acceptance_result",
+            "description": (
+                "Submit the structured acceptance validation result. "
+                "You MUST call this tool with the scoring."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "score": {
+                        "type": "integer",
+                        "description": (
+                            "Overall score 0-100. "
+                            "90-100=passed, 50-89=partial, 0-49=failed. "
+                            "Runtime errors → <40. "
+                            "Critical build failures → <50."
+                        ),
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["passed", "partial", "failed"],
+                    },
+                    "checks": {
+                        "type": "array",
+                        "items": {
                             "type": "object",
                             "properties": {
-                                "environment": {"type": "string"},
-                                "findings": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
+                                "name": {"type": "string"},
+                                "phase": {
+                                    "type": "string",
+                                    "enum": [
+                                        "technical",
+                                        "fulfillment",
+                                        "user_experience",
+                                    ],
                                 },
-                                "visual_issues": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                },
-                                "score": {"type": "integer"},
+                                "passed": {"type": "boolean"},
+                                "reason": {"type": "string"},
                             },
-                            "required": ["score"],
-                        },
-                        "recommendations": {
-                            "type": "array",
-                            "items": {"type": "string"},
+                            "required": [
+                                "name", "phase", "passed", "reason",
+                            ],
                         },
                     },
-                    "required": [
-                        "score", "status", "checks", "recommendations",
-                    ],
+                    "per_requirement": {
+                        "type": "object",
+                        "properties": per_req_props,
+                    } if per_req_props else {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "score": {"type": "integer"},
+                                "passed": {"type": "boolean"},
+                                "reason": {"type": "string"},
+                            },
+                        },
+                    },
+                    "user_experience": {
+                        "type": "object",
+                        "properties": {
+                            "environment": {"type": "string"},
+                            "findings": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "visual_issues": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "score": {"type": "integer"},
+                        },
+                        "required": ["score"],
+                    },
+                    "recommendations": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
                 },
+                "required": [
+                    "score", "status", "checks", "recommendations",
+                ],
             },
         }
 
         scoring_prompt = (
             "You are a QA scoring engine. Based on the validation report "
-            "below, call the `submit_acceptance_result` function with "
+            "below, call the `submit_acceptance_result` tool with "
             "accurate scores.\n\n"
             "**IMPORTANT: ALL text fields (reason, recommendations, "
             "check names, findings, visual_issues) MUST be written in "
@@ -719,7 +716,7 @@ class AcceptanceValidator:
         )
 
         try:
-            from openai import AsyncOpenAI
+            import anthropic
 
             accept_cfg = self.config.get("acceptance_llm_config") or llm_config
             base_url = accept_cfg.get("anthropic_base_url", "")
@@ -735,36 +732,46 @@ class AcceptanceValidator:
                 )
                 return self._parse_acceptance_output(validation_text)
 
-            if not base_url.endswith("/v1") and not base_url.endswith("/v1/"):
-                base_url = base_url.rstrip("/") + "/v1"
-
-            client = AsyncOpenAI(base_url=base_url, api_key=api_key)
+            client = anthropic.AsyncAnthropic(
+                base_url=base_url, api_key=api_key,
+            )
 
             response = await asyncio.wait_for(
-                client.chat.completions.create(
+                client.messages.create(
                     model=model,
+                    max_tokens=4096,
+                    thinking={"type": "disabled"},
                     messages=[
                         {"role": "user", "content": scoring_prompt},
                     ],
                     tools=[tool_def],
-                    tool_choice="auto",
-                    temperature=0,
+                    tool_choice={
+                        "type": "tool",
+                        "name": "submit_acceptance_result",
+                    },
                 ),
                 timeout=60,
             )
 
-            choice = response.choices[0]
-            tool_calls = getattr(choice.message, "tool_calls", None)
-            if not tool_calls:
+            # Extract tool_use block from response content
+            tool_input = None
+            for block in response.content:
+                if block.type == "tool_use" and block.name == "submit_acceptance_result":
+                    tool_input = block.input
+                    break
+
+            if not tool_input:
+                text_content = " ".join(
+                    b.text for b in response.content if b.type == "text"
+                )
                 logger.warning(
-                    "No tool_calls in response, falling back to parse. "
+                    "No tool_use in response, falling back to parse. "
                     "content=%s",
-                    getattr(choice.message, "content", "")[:500],
+                    text_content[:500],
                 )
                 return self._parse_acceptance_output(validation_text)
 
-            args_str = tool_calls[0].function.arguments
-            data = json.loads(args_str)
+            data = tool_input if isinstance(tool_input, dict) else json.loads(tool_input)
 
             # Normalise score to 0.0-1.0
             score = data.get("score", 0)
@@ -773,7 +780,7 @@ class AcceptanceValidator:
             data["score"] = score
 
             logger.info(
-                "Acceptance scored via tool_call: score=%s, status=%s",
+                "Acceptance scored via tool_use: score=%s, status=%s",
                 data.get("score"), data.get("status"),
             )
             return data

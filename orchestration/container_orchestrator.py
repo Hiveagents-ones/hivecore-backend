@@ -2843,6 +2843,11 @@ class ContainerOrchestrator:
                             "below 90% threshold."
                         ]
 
+                    # Persist per-requirement acceptance for next round
+                    self.config["_prev_acceptance_per_req"] = (
+                        acceptance.get("per_requirement", {})
+                    )
+
                     self.sse.on_progress(
                         phase="retrying",
                         message=(
@@ -3096,6 +3101,11 @@ class ContainerOrchestrator:
                 os.makedirs(self.workspace.repo_dir, exist_ok=True)
                 logger.info("Full retry: repo wiped for fresh start")
 
+        # Reset agent-level plans and subtask mappings for re-planning.
+        self.task_board.agent_boards.clear()
+        self._subtask_to_reqs.clear()
+        self._req_to_subtasks.clear()
+
     # ------------------------------------------------------------------
     # Phase B + C: Agent execution with worktree lifecycle
     # ------------------------------------------------------------------
@@ -3140,6 +3150,7 @@ class ContainerOrchestrator:
         config_map = {c["agent_id"]: c for c in agent_configs}
 
         # --- Phase 1: Populate ProjectTaskBoard from graph_data ---
+        _prev_acceptance = self.config.get("_prev_acceptance_per_req", {})
         for node in nodes:
             nid = node.get("node_id", "")
             req_text = node.get("requirement", "")
@@ -3161,6 +3172,24 @@ class ContainerOrchestrator:
             task_item = TaskItem(
                 task_id=nid, description=req_text[:300]
             )
+
+            # Annotate with previous round acceptance results
+            prev_req_data = _prev_acceptance.get(nid, {})
+            if isinstance(prev_req_data, dict) and prev_req_data:
+                if prev_req_data.get("passed"):
+                    task_item.metadata["prev_acceptance"] = "passed"
+                    task_item.metadata["prev_score"] = str(
+                        prev_req_data.get("score", "")
+                    )
+                else:
+                    task_item.metadata["prev_acceptance"] = "failed"
+                    task_item.metadata["prev_score"] = str(
+                        prev_req_data.get("score", "")
+                    )
+                    task_item.metadata["prev_reason"] = str(
+                        prev_req_data.get("reason", "")
+                    )[:200]
+
             self.task_board.assign_task_to_agent(
                 task_item, agent_id, role
             )
@@ -4818,6 +4847,23 @@ class ContainerOrchestrator:
                 )
 
             prompt += "\n"
+
+            # Inject previous-round acceptance feedback
+            _acc_feedback = self.config.get("acceptance_feedback")
+            if _acc_feedback:
+                prompt += (
+                    "## Previous Round Acceptance Feedback\n\n"
+                    "The previous execution round did NOT pass acceptance. "
+                    "Address these issues in your plan:\n\n"
+                )
+                if isinstance(_acc_feedback, list):
+                    prompt += "\n".join(f"- {f}" for f in _acc_feedback)
+                else:
+                    prompt += str(_acc_feedback)
+                prompt += (
+                    "\n\n**Focus on fixing failed items. "
+                    "Requirements that passed should be maintained.**\n\n"
+                )
 
             if review_feedback:
                 prompt += (
