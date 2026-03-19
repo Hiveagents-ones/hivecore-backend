@@ -34,6 +34,11 @@ _MODEL_PRICING: Dict[str, Dict[str, float]] = {
     "qwen-max": {"input_per_1k": 0.014, "output_per_1k": 0.042},
     "qwen2.5": {"input_per_1k": 0.0007, "output_per_1k": 0.0014},
     "qwen3": {"input_per_1k": 0.0007, "output_per_1k": 0.0014},
+    # DashScope 百炼 (2026-03 官方定价, 元/百万token → 元/千token)
+    "qwen3-coder-plus": {"input_per_1k": 0.004, "output_per_1k": 0.016},
+    "qwen3.5-plus": {"input_per_1k": 0.0008, "output_per_1k": 0.0048},
+    # Kimi K2.5 via DashScope (2026-03)
+    "kimi-k2.5": {"input_per_1k": 0.004, "output_per_1k": 0.021},
     # DeepSeek (SiliconFlow CNY 定价)
     "deepseek-chat": {"input_per_1k": 0.001, "output_per_1k": 0.002},
     "deepseek-coder": {"input_per_1k": 0.001, "output_per_1k": 0.002},
