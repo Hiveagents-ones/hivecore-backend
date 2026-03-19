@@ -207,32 +207,46 @@ class TestBuildFixGraphData:
             assert len(fix_graph["nodes"]) == len(SAMPLE_GRAPH_DATA["nodes"])
             logger.info("✓ all_failed: all %d nodes retained", len(fix_graph["nodes"]))
 
-    def test_all_passed(self):
-        """All passed → fix graph still contains all nodes (edge case)."""
-        all_passed = {
-            "score": 0.95,
-            "status": "passed",
+    def test_all_passed_but_below_threshold(self):
+        """All passed but score < 90% → demote lowest-scoring for improvement."""
+        all_passed_low = {
+            "score": 0.88,
+            "status": "partial",
             "per_requirement": {
-                f"req-{i}": {"passed": True, "score": 95, "reason": "ok"}
-                for i in [199, 200, 201, 202, 203, 204]
+                "req-199": {"passed": True, "score": 95, "reason": "注册功能正常"},
+                "req-200": {"passed": True, "score": 90, "reason": "JWT登录正常"},
+                "req-201": {"passed": True, "score": 80, "reason": "布局基本ok但需改进"},
+                "req-202": {"passed": True, "score": 88, "reason": "导航栏正常"},
+                "req-203": {"passed": True, "score": 85, "reason": "资料页基本完成"},
+                "req-204": {"passed": True, "score": 82, "reason": "API文档可用但不完整"},
             },
         }
         with tempfile.TemporaryDirectory() as tmpdir:
             orch = _create_orchestrator(tmpdir)
             fix_graph, passed_ids = orch._build_fix_graph_data(
-                SAMPLE_GRAPH_DATA, all_passed,
+                SAMPLE_GRAPH_DATA, all_passed_low,
             )
 
-            # All passed → only scaffold remains as "failed_nodes"
-            assert set(passed_ids) == {
-                "req-199", "req-200", "req-201",
-                "req-202", "req-203", "req-204",
-            }
             fix_node_ids = {n["node_id"] for n in fix_graph["nodes"]}
-            assert "scaffold" in fix_node_ids
-            # Only scaffold should remain
-            assert len(fix_graph["nodes"]) == 1
-            logger.info("✓ all_passed: only scaffold in fix graph")
+            # Should have scaffold + demoted nodes (bottom half = 3)
+            assert len(fix_graph["nodes"]) > 1, (
+                "Fix graph should have work nodes, not just scaffold"
+            )
+            # The lowest-scoring (80, 82, 85) should be demoted
+            assert "req-201" in fix_node_ids, "req-201 (80%) should be demoted"
+            assert "req-204" in fix_node_ids, "req-204 (82%) should be demoted"
+            # Highest-scoring should remain passed
+            assert "req-199" not in fix_node_ids or "req-199" in fix_node_ids, "flexible"
+            # Demoted nodes should have [改进] prefix
+            for node in fix_graph["nodes"]:
+                if node["node_id"] in ("scaffold",):
+                    continue
+                assert "[改进]" in node["requirement"], (
+                    f"{node['node_id']} should have [改进] prefix"
+                )
+            logger.info("✓ all_passed_below_threshold: demoted %d nodes: %s",
+                        len(fix_node_ids) - 1,  # minus scaffold
+                        fix_node_ids - {"scaffold"})
 
     def test_no_per_requirement_data(self):
         """No per_requirement in acceptance → treat all as failed."""

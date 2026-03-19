@@ -3215,7 +3215,9 @@ class ContainerOrchestrator:
         # Edge case: all requirements passed individually but overall
         # score is below threshold.  Keep the lowest-scoring ones for
         # improvement so the retry round has work to do.
-        if passed_ids and not failed_nodes:
+        work_failed = [n for n in failed_nodes
+                       if not (n.get("metadata", {}) or {}).get("is_scaffold")]
+        if passed_ids and not work_failed:
             # Only scaffold in failed_nodes — no work for agents.
             # Demote the lowest-scoring passed requirements.
             scored = []
