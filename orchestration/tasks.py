@@ -26,7 +26,7 @@ from celery import shared_task
 logger = logging.getLogger(__name__)
 
 
-@shared_task(bind=True, max_retries=0, time_limit=11400, soft_time_limit=11100)
+@shared_task(bind=True, max_retries=0, time_limit=21600, soft_time_limit=21300)
 def execute_project_a2a(self, execution_round_id: str) -> dict:
     """Main A2A execution task — lifecycle management only.
 
@@ -539,17 +539,23 @@ async def _wait_for_eci_container(
 
     launcher = ECIAgentLauncher()
 
+    # Shared activity tracker — relay updates this on every Redis
+    # message; polling loop uses it to detect inactivity.
+    activity = {"last_activity": time.time()}
+
     relay = asyncio.create_task(
-        _relay_redis_to_centrifugo(execution_round_id)
+        _relay_redis_to_centrifugo(execution_round_id, activity)
     )
 
     poll_interval = 15
-    max_wait = 10800  # 3 hours — enough for 3 rounds of medium/complex code
-    elapsed = 0
+    # Inactivity timeout: kill container only if no SSE events
+    # for this long.  As long as the container is producing events
+    # (progress, agent_status, topology_update, etc.) it stays alive.
+    inactivity_timeout = 1800  # 30 min of silence → assume stuck
     exit_code = None
 
     try:
-        while elapsed < max_wait:
+        while True:
             try:
                 request = DescribeContainerGroupsRequest(
                     region_id=launcher.region,
@@ -587,11 +593,25 @@ async def _wait_for_eci_container(
                         )
                         break
 
+                    # Container still Running — check for inactivity
+                    if status == "Running":
+                        idle = time.time() - activity["last_activity"]
+                        if idle > inactivity_timeout:
+                            logger.warning(
+                                "ECI orchestrator inactive for %ds "
+                                "(threshold %ds), killing",
+                                int(idle), inactivity_timeout,
+                            )
+                            break
+                else:
+                    # Container group not found (already deleted?)
+                    logger.warning("ECI container group not found")
+                    break
+
             except Exception:
                 logger.debug("DescribeContainerGroups error, retrying...")
 
             await asyncio.sleep(poll_interval)
-            elapsed += poll_interval
     finally:
         relay.cancel()
         try:
@@ -599,8 +619,9 @@ async def _wait_for_eci_container(
         except asyncio.CancelledError:
             pass
 
-    if elapsed >= max_wait:
-        # Timeout — delete the container group
+    # Check if we exited due to inactivity (not Succeeded/Failed)
+    if groups and groups[0].status == "Running":
+        # Inactivity timeout — kill the container
         try:
             del_req = DeleteContainerGroupRequest(
                 region_id=launcher.region,
@@ -611,7 +632,13 @@ async def _wait_for_eci_container(
             )
         except Exception:
             pass
-        return {"success": False, "summary": "ECI orchestrator timed out"}
+        return {
+            "success": False,
+            "summary": (
+                f"ECI orchestrator killed after {inactivity_timeout}s "
+                "of inactivity"
+            ),
+        }
 
     # Read result from cloud storage (final_result.json uploaded by container)
     result = _read_container_result_cloud(
@@ -823,7 +850,10 @@ async def _launch_orchestrator_container(
         return None
 
 
-async def _relay_redis_to_centrifugo(execution_round_id: str) -> None:
+async def _relay_redis_to_centrifugo(
+    execution_round_id: str,
+    activity_tracker: dict | None = None,
+) -> None:
     """Subscribe to Redis execution channel and forward events to Centrifugo.
 
     The ECS container publishes events to Redis only (it has no direct
@@ -831,6 +861,12 @@ async def _relay_redis_to_centrifugo(execution_round_id: str) -> None:
     gap by subscribing to the same Redis pub/sub channel and relaying
     every message to Centrifugo so the frontend receives real-time
     updates over WebSocket.
+
+    Args:
+        execution_round_id: The execution round to subscribe to.
+        activity_tracker: Optional shared dict with ``last_activity``
+            float timestamp.  Updated on every received Redis message
+            so the polling loop can detect container inactivity.
 
     Runs as a background ``asyncio.Task`` during ``_wait_for_container``
     and is cancelled once the container stops.
@@ -869,6 +905,8 @@ async def _relay_redis_to_centrifugo(execution_round_id: str) -> None:
                 timeout=1.0,
             )
             if msg and msg["type"] == "message":
+                if activity_tracker is not None:
+                    activity_tracker["last_activity"] = time.time()
                 try:
                     redis_msg = json.loads(msg["data"])
                     event_type = redis_msg.get("type", "")
@@ -904,18 +942,19 @@ async def _wait_for_container(
     updates without the container needing direct Centrifugo access.
     """
     # Bridge container Redis events → Centrifugo for real-time frontend.
+    # Shared activity tracker for inactivity detection.
+    activity = {"last_activity": time.time()}
     relay = asyncio.create_task(
-        _relay_redis_to_centrifugo(execution_round_id)
+        _relay_redis_to_centrifugo(execution_round_id, activity)
     )
 
     poll_interval = 15
-    max_wait = 10800  # 3 hours — enough for 3 rounds of medium/complex code
-
-    elapsed = 0
+    inactivity_timeout = 1800  # 30 min of silence → assume stuck
     exit_code = None
+    last_status = ""
 
     try:
-        while elapsed < max_wait:
+        while True:
             try:
                 desc = await asyncio.to_thread(
                     launcher.ecs.describe_tasks,
@@ -925,8 +964,8 @@ async def _wait_for_container(
                 tasks = desc.get("tasks", [])
                 if tasks:
                     task = tasks[0]
-                    status = task.get("lastStatus", "")
-                    if status == "STOPPED":
+                    last_status = task.get("lastStatus", "")
+                    if last_status == "STOPPED":
                         containers = task.get("containers", [])
                         if containers:
                             exit_code = containers[0].get("exitCode")
@@ -936,11 +975,24 @@ async def _wait_for_container(
                             task.get("stoppedReason", ""),
                         )
                         break
+
+                    # Check inactivity
+                    if last_status == "RUNNING":
+                        idle = time.time() - activity["last_activity"]
+                        if idle > inactivity_timeout:
+                            logger.warning(
+                                "ECS orchestrator inactive for %ds "
+                                "(threshold %ds), stopping",
+                                int(idle), inactivity_timeout,
+                            )
+                            break
+                else:
+                    logger.warning("ECS task not found")
+                    break
             except Exception:
                 logger.debug("describe_tasks error, retrying...")
 
             await asyncio.sleep(poll_interval)
-            elapsed += poll_interval
     finally:
         relay.cancel()
         try:
@@ -948,17 +1000,24 @@ async def _wait_for_container(
         except asyncio.CancelledError:
             pass
 
-    if elapsed >= max_wait:
+    if last_status == "RUNNING":
+        # Inactivity timeout — stop the task
         try:
             await asyncio.to_thread(
                 launcher.ecs.stop_task,
                 cluster=launcher.cluster,
                 task=container.task_arn,
-                reason="Timeout: Celery task limit approaching",
+                reason=f"Inactivity timeout ({inactivity_timeout}s)",
             )
         except Exception:
             pass
-        return {"success": False, "summary": "Container execution timed out"}
+        return {
+            "success": False,
+            "summary": (
+                f"Container killed after {inactivity_timeout}s "
+                "of inactivity"
+            ),
+        }
 
     # Read result from S3
     result = _read_container_result(
