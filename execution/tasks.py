@@ -493,8 +493,10 @@ def _rebuild_topology_from_redis(execution_round_id: str) -> dict | None:
     except Exception:
         return None
 
-    # Replay: last topology_init wins, then apply subsequent updates
+    # Replay: last topology_init wins, then apply subsequent updates.
+    # Also collect round_completed events for report URLs.
     current_topo = None
+    round_reports: list[dict] = []
     for raw in raw_events:
         try:
             event = _json.loads(raw)
@@ -517,6 +519,18 @@ def _rebuild_topology_from_redis(execution_round_id: str) -> dict | None:
                                 node['completed_at'] = update['completed_at']
             if data.get('progress'):
                 current_topo['progress'] = data['progress']
+        elif event_type == 'round_completed':
+            round_reports.append({
+                'roundNumber': data.get('roundNumber'),
+                'score': data.get('score'),
+                'status': data.get('status'),
+                'report_s3_key': (data.get('acceptance') or {}).get(
+                    'report_s3_key', ''
+                ),
+            })
+
+    if current_topo and round_reports:
+        current_topo['round_reports'] = round_reports
 
     return current_topo
 
