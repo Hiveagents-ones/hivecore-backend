@@ -3408,8 +3408,10 @@ class ContainerOrchestrator:
         total = len(nodes)
 
         # Emit topology snapshot for frontend task graph visualisation
-        agent_map = {c["agent_id"]: c.get("role", c["agent_id"])
-                     for c in agent_configs}
+        agent_map = {
+            c["agent_id"]: self.sse._resolve_name(c.get("role", c["agent_id"]))
+            for c in agent_configs
+        }
         rn = getattr(self, "_current_round", 1)
         self.sse.on_topology_init(
             graph_data, agent_map,
