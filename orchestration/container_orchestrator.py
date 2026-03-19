@@ -2763,6 +2763,8 @@ class ContainerOrchestrator:
         acceptance_feedback: list[str] | None = self.config.get(
             "acceptance_feedback"
         )
+        current_graph_data = graph_data
+        self.config["_original_graph_data"] = graph_data
         rounds_history: list[dict] = []
         final_result: dict[str, Any] = {
             "success": False,
@@ -2788,7 +2790,7 @@ class ContainerOrchestrator:
                 )
 
                 round_result = await self._execute_single_round(
-                    graph_data,
+                    current_graph_data,
                     agent_configs,
                     llm_config,
                     acceptance_feedback,
@@ -2872,6 +2874,13 @@ class ContainerOrchestrator:
                     self.config["_prev_acceptance_per_req"] = (
                         acceptance.get("per_requirement", {})
                     )
+
+                    # Build fix graph: only failed requirements
+                    fix_graph_data, passed_node_ids = (
+                        self._build_fix_graph_data(graph_data, acceptance)
+                    )
+                    current_graph_data = fix_graph_data
+                    self.config["_passed_node_ids"] = passed_node_ids
 
                     self.sse.on_progress(
                         phase="retrying",
@@ -3128,9 +3137,145 @@ class ContainerOrchestrator:
                 logger.info("Full retry: repo wiped for fresh start")
 
         # Reset agent-level plans and subtask mappings for re-planning.
+        self.task_board.global_tasks.clear()
         self.task_board.agent_boards.clear()
         self._subtask_to_reqs.clear()
         self._req_to_subtasks.clear()
+
+    # ------------------------------------------------------------------
+    # Fix graph construction for incremental retry
+    # ------------------------------------------------------------------
+
+    def _build_fix_graph_data(
+        self,
+        original_graph_data: dict,
+        acceptance: dict,
+    ) -> tuple[dict, list[str]]:
+        """Build a reduced graph containing only failed requirements.
+
+        For each failed requirement, the node's ``requirement`` field is
+        rewritten to a fix instruction that includes the failure reason.
+        Passed requirements are excluded from the graph so agents only
+        work on what needs fixing.
+
+        Args:
+            original_graph_data: The *original* full graph (not a
+                previously reduced one).
+            acceptance: Acceptance result dict with ``per_requirement``.
+
+        Returns:
+            Tuple of (fix_graph_data, passed_node_ids).
+        """
+        per_req = acceptance.get("per_requirement", {})
+        nodes = original_graph_data.get("nodes", [])
+        orig_deps = original_graph_data.get("node_dependencies", {})
+
+        passed_ids: list[str] = []
+        failed_nodes: list[dict] = []
+
+        for node in nodes:
+            nid = node.get("node_id", "")
+            meta = node.get("metadata", {}) or {}
+
+            # Always keep scaffold node
+            if meta.get("is_scaffold"):
+                failed_nodes.append(node)
+                continue
+
+            req_result = per_req.get(nid, {})
+            if isinstance(req_result, dict) and req_result.get("passed"):
+                passed_ids.append(nid)
+            else:
+                # Rewrite requirement to fix instruction
+                orig_req = node.get("requirement", "")
+                if isinstance(orig_req, dict):
+                    orig_req = (
+                        orig_req.get("description")
+                        or orig_req.get("notes")
+                        or str(orig_req)
+                    )
+                reason = (
+                    req_result.get("reason", "未通过验收")
+                    if isinstance(req_result, dict)
+                    else "未通过验收"
+                )
+                fix_req = (
+                    f"[修复] {orig_req}\n\n"
+                    f"失败原因: {reason}\n"
+                    "请针对以上问题在已有代码基础上修复，"
+                    "不要从头重写已有的正常代码。"
+                )
+                fix_node = {**node, "requirement": fix_req}
+                failed_nodes.append(fix_node)
+
+        # If nothing passed (or no per_req data), use all nodes
+        if not passed_ids:
+            logger.info(
+                "All requirements failed or no per_requirement data; "
+                "fix graph contains all %d nodes", len(nodes),
+            )
+            # Still rewrite requirements with fix prefix
+            return (
+                {
+                    **original_graph_data,
+                    "nodes": failed_nodes,
+                },
+                [],
+            )
+
+        # Filter dependencies to only include remaining node IDs
+        remaining_ids = {n.get("node_id", "") for n in failed_nodes}
+        fix_deps: dict[str, list[str]] = {}
+        for nid, deps in orig_deps.items():
+            if nid in remaining_ids:
+                fix_deps[nid] = [
+                    d for d in deps if d in remaining_ids
+                ]
+
+        fix_graph = {
+            **original_graph_data,
+            "nodes": failed_nodes,
+            "node_dependencies": fix_deps,
+        }
+
+        logger.info(
+            "Fix graph: %d failed nodes (passed: %s)",
+            len(failed_nodes),
+            ", ".join(passed_ids),
+        )
+        return fix_graph, passed_ids
+
+    def _get_workspace_file_list(self) -> str:
+        """Return a markdown-formatted list of files in the workspace.
+
+        Used in incremental rounds to show agents what code already
+        exists so they can fix rather than rewrite.
+
+        Returns:
+            Markdown string listing workspace files, or empty string.
+        """
+        try:
+            files = self.workspace.list_files(self.workspace.repo_dir)
+        except Exception:
+            return ""
+
+        if not files:
+            return ""
+
+        lines: list[str] = []
+        for f in files[:100]:
+            path = f.get("path", "")
+            size = f.get("size", 0)
+            if size >= 1024:
+                size_str = f"{size / 1024:.1f}KB"
+            else:
+                size_str = f"{size}B"
+            lines.append(f"- {path} ({size_str})")
+
+        if len(files) > 100:
+            lines.append(f"- ... and {len(files) - 100} more files")
+
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------
     # Phase B + C: Agent execution with worktree lifecycle
@@ -3218,6 +3363,34 @@ class ContainerOrchestrator:
 
             self.task_board.assign_task_to_agent(
                 task_item, agent_id, role
+            )
+
+        # Backfill passed requirements from previous round as completed
+        passed_node_ids = self.config.get("_passed_node_ids", [])
+        if passed_node_ids:
+            original_gd = self.config.get("_original_graph_data", {})
+            original_nodes = original_gd.get("nodes", [])
+            for orig_node in original_nodes:
+                onid = orig_node.get("node_id", "")
+                if onid not in passed_node_ids:
+                    continue
+                orig_req = orig_node.get("requirement", "")
+                if isinstance(orig_req, dict):
+                    orig_req = (
+                        orig_req.get("description")
+                        or orig_req.get("notes")
+                        or str(orig_req)
+                    )
+                passed_task = TaskItem(
+                    task_id=onid,
+                    description=orig_req[:300],
+                )
+                passed_task.complete("Passed in previous round")
+                passed_task.metadata["prev_acceptance"] = "passed"
+                self.task_board.add_global_task(passed_task)
+            logger.info(
+                "Backfilled %d passed requirements into global_tasks",
+                len(passed_node_ids),
             )
 
         # Create shared directory for inter-agent communication
@@ -4890,6 +5063,17 @@ class ContainerOrchestrator:
                     f"{review_feedback}\n\n"
                 )
 
+            # Show existing workspace files in incremental rounds
+            if self.config.get("_incremental_round"):
+                file_list = self._get_workspace_file_list()
+                if file_list:
+                    prompt += (
+                        "## 已有代码（来自上一轮）\n\n"
+                        "以下文件已存在于工作空间，你需要在此基础上修复，"
+                        "不要从头重写：\n"
+                        f"{file_list}\n\n"
+                    )
+
             return prompt
 
         # ── Helper: JSON output format instructions ─────────────
@@ -6210,6 +6394,17 @@ class ContainerOrchestrator:
                     else str(feedback)
                 )
             )
+
+        # Show existing workspace files in incremental rounds
+        if self.config.get("_incremental_round"):
+            file_list = self._get_workspace_file_list()
+            if file_list:
+                parts.append(
+                    "## 已有代码（来自上一轮）\n\n"
+                    "以下文件已存在于工作空间，你需要在此基础上修复，"
+                    "不要从头重写：\n"
+                    + file_list
+                )
 
         # Prior outputs (scaffold spec + agent summaries)
         if previous_outputs:
