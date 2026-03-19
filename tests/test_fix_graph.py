@@ -208,7 +208,7 @@ class TestBuildFixGraphData:
             logger.info("✓ all_failed: all %d nodes retained", len(fix_graph["nodes"]))
 
     def test_all_passed_but_below_threshold(self):
-        """All passed but score < 90% → demote lowest-scoring for improvement."""
+        """All passed but score < 90% → reuse full graph for improvement."""
         all_passed_low = {
             "score": 0.88,
             "status": "partial",
@@ -227,26 +227,20 @@ class TestBuildFixGraphData:
                 SAMPLE_GRAPH_DATA, all_passed_low,
             )
 
-            fix_node_ids = {n["node_id"] for n in fix_graph["nodes"]}
-            # Should have scaffold + demoted nodes (bottom half = 3)
-            assert len(fix_graph["nodes"]) > 1, (
-                "Fix graph should have work nodes, not just scaffold"
+            # All passed → return full original graph, no passed_ids
+            assert passed_ids == [], "No requirements should be marked as passed"
+            assert len(fix_graph["nodes"]) == len(SAMPLE_GRAPH_DATA["nodes"]), (
+                "Should return full original graph"
             )
-            # The lowest-scoring (80, 82, 85) should be demoted
-            assert "req-201" in fix_node_ids, "req-201 (80%) should be demoted"
-            assert "req-204" in fix_node_ids, "req-204 (82%) should be demoted"
-            # Highest-scoring should remain passed
-            assert "req-199" not in fix_node_ids or "req-199" in fix_node_ids, "flexible"
-            # Demoted nodes should have [改进] prefix
+            # Original requirements unchanged (no [修复] prefix)
             for node in fix_graph["nodes"]:
-                if node["node_id"] in ("scaffold",):
+                if node["node_id"] == "scaffold":
                     continue
-                assert "[改进]" in node["requirement"], (
-                    f"{node['node_id']} should have [改进] prefix"
+                assert "[修复]" not in node.get("requirement", ""), (
+                    f"{node['node_id']} should have original requirement text"
                 )
-            logger.info("✓ all_passed_below_threshold: demoted %d nodes: %s",
-                        len(fix_node_ids) - 1,  # minus scaffold
-                        fix_node_ids - {"scaffold"})
+            logger.info("✓ all_passed_below_threshold: full graph returned, "
+                        "agents use acceptance_feedback for improvement")
 
     def test_no_per_requirement_data(self):
         """No per_requirement in acceptance → treat all as failed."""

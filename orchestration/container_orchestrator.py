@@ -3213,50 +3213,19 @@ class ContainerOrchestrator:
                 failed_nodes.append(fix_node)
 
         # Edge case: all requirements passed individually but overall
-        # score is below threshold.  Keep the lowest-scoring ones for
-        # improvement so the retry round has work to do.
+        # score is below threshold (e.g., environment issues like
+        # missing pytest).  Use the full original graph so agents
+        # can address the acceptance feedback (recommendations +
+        # failed checks) without artificially demoting requirements.
         work_failed = [n for n in failed_nodes
                        if not (n.get("metadata", {}) or {}).get("is_scaffold")]
         if passed_ids and not work_failed:
-            # Only scaffold in failed_nodes — no work for agents.
-            # Demote the lowest-scoring passed requirements.
-            scored = []
-            for nid in passed_ids:
-                req_data = per_req.get(nid, {})
-                score = req_data.get("score", 100) if isinstance(req_data, dict) else 100
-                scored.append((nid, score))
-            scored.sort(key=lambda x: x[1])
-            # Demote bottom half (at least 1)
-            demote_count = max(1, len(scored) // 2)
-            demote_ids = {nid for nid, _ in scored[:demote_count]}
-            new_passed = [nid for nid in passed_ids if nid not in demote_ids]
-            # Move demoted back to failed_nodes
-            for node in nodes:
-                nid = node.get("node_id", "")
-                if nid not in demote_ids:
-                    continue
-                meta = node.get("metadata", {}) or {}
-                if meta.get("is_scaffold"):
-                    continue
-                orig_req = node.get("requirement", "")
-                if isinstance(orig_req, dict):
-                    orig_req = orig_req.get("description") or str(orig_req)
-                req_data = per_req.get(nid, {})
-                reason = req_data.get("reason", "") if isinstance(req_data, dict) else ""
-                score_val = req_data.get("score", 0) if isinstance(req_data, dict) else 0
-                fix_req = (
-                    f"[改进] {orig_req}\n\n"
-                    f"当前得分: {score_val}%，需要提高到 90% 以上。\n"
-                    + (f"改进建议: {reason}\n" if reason else "")
-                    + "请在已有代码基础上优化，不要从头重写。"
-                )
-                failed_nodes.append({**node, "requirement": fix_req})
-            passed_ids = new_passed
             logger.info(
                 "All requirements passed but score < threshold; "
-                "demoted %d lowest-scoring for improvement: %s",
-                demote_count, demote_ids,
+                "reusing full graph for targeted improvement via "
+                "acceptance feedback",
             )
+            return original_graph_data, []
 
         # If nothing passed (or no per_req data), use all nodes
         if not passed_ids:
