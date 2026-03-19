@@ -109,8 +109,6 @@ class ContainerSSEBridge:
         redis_url: Redis connection URL.
     """
 
-    # Max events kept in history list (prevent unbounded memory use)
-    _HISTORY_MAX = 500
     # TTL for history list (2 hours)
     _HISTORY_TTL = 7200
 
@@ -182,7 +180,13 @@ class ContainerSSEBridge:
 
     # Event types that are too noisy for the replay history list.
     # They are still published via pub/sub for real-time display.
-    _HISTORY_SKIP_TYPES = frozenset({"agent_thinking", "agent_thinking_delta"})
+    _HISTORY_SKIP_TYPES = frozenset({
+        "agent_thinking",
+        "agent_thinking_delta",
+        "tool_called",         # High-volume, not needed for state recovery
+        "collaboration_message",
+    })
+    _HISTORY_MAX = 2000  # Increased from 500 to retain topology_init
 
     def _publish(self, event_type: str, data: dict) -> None:
         """Publish an event to Redis channels + history list + Centrifugo."""
