@@ -548,11 +548,8 @@ async def _wait_for_eci_container(
     )
 
     poll_interval = 15
-    # Inactivity timeout: kill container only if no SSE events
-    # for this long.  As long as the container is producing events
-    # (progress, agent_status, topology_update, etc.) it stays alive.
-    inactivity_timeout = 1800  # 30 min of silence → assume stuck
     exit_code = None
+    final_status = ""
 
     try:
         while True:
@@ -569,9 +566,9 @@ async def _wait_for_eci_container(
                 groups = desc.body.container_groups or []
                 if groups:
                     group = groups[0]
-                    status = group.status
+                    final_status = group.status
 
-                    if status in ("Succeeded", "Failed"):
+                    if final_status in ("Succeeded", "Failed"):
                         # Get exit code from container status
                         containers = getattr(group, "containers", []) or []
                         if containers:
@@ -589,20 +586,16 @@ async def _wait_for_eci_container(
 
                         logger.info(
                             "ECI orchestrator %s: exit=%s",
-                            status, exit_code,
+                            final_status, exit_code,
                         )
                         break
 
-                    # Container still Running — check for inactivity
-                    if status == "Running":
-                        idle = time.time() - activity["last_activity"]
-                        if idle > inactivity_timeout:
-                            logger.warning(
-                                "ECI orchestrator inactive for %ds "
-                                "(threshold %ds), killing",
-                                int(idle), inactivity_timeout,
-                            )
-                            break
+                    # Container Running — it's alive, keep waiting.
+                    # Update activity tracker so inactivity is only
+                    # measured from when the container actually stops
+                    # producing any sign of life (Running IS a sign).
+                    activity["last_activity"] = time.time()
+
                 else:
                     # Container group not found (already deleted?)
                     logger.warning("ECI container group not found")
@@ -618,27 +611,6 @@ async def _wait_for_eci_container(
             await relay
         except asyncio.CancelledError:
             pass
-
-    # Check if we exited due to inactivity (not Succeeded/Failed)
-    if groups and groups[0].status == "Running":
-        # Inactivity timeout — kill the container
-        try:
-            del_req = DeleteContainerGroupRequest(
-                region_id=launcher.region,
-                container_group_id=container.container_group_id,
-            )
-            await asyncio.to_thread(
-                launcher.eci.delete_container_group, del_req
-            )
-        except Exception:
-            pass
-        return {
-            "success": False,
-            "summary": (
-                f"ECI orchestrator killed after {inactivity_timeout}s "
-                "of inactivity"
-            ),
-        }
 
     # Read result from cloud storage (final_result.json uploaded by container)
     result = _read_container_result_cloud(
@@ -949,9 +921,7 @@ async def _wait_for_container(
     )
 
     poll_interval = 15
-    inactivity_timeout = 1800  # 30 min of silence → assume stuck
     exit_code = None
-    last_status = ""
 
     try:
         while True:
@@ -964,8 +934,8 @@ async def _wait_for_container(
                 tasks = desc.get("tasks", [])
                 if tasks:
                     task = tasks[0]
-                    last_status = task.get("lastStatus", "")
-                    if last_status == "STOPPED":
+                    status = task.get("lastStatus", "")
+                    if status == "STOPPED":
                         containers = task.get("containers", [])
                         if containers:
                             exit_code = containers[0].get("exitCode")
@@ -976,16 +946,8 @@ async def _wait_for_container(
                         )
                         break
 
-                    # Check inactivity
-                    if last_status == "RUNNING":
-                        idle = time.time() - activity["last_activity"]
-                        if idle > inactivity_timeout:
-                            logger.warning(
-                                "ECS orchestrator inactive for %ds "
-                                "(threshold %ds), stopping",
-                                int(idle), inactivity_timeout,
-                            )
-                            break
+                    # Container RUNNING — it's alive, keep waiting
+                    activity["last_activity"] = time.time()
                 else:
                     logger.warning("ECS task not found")
                     break
@@ -999,25 +961,6 @@ async def _wait_for_container(
             await relay
         except asyncio.CancelledError:
             pass
-
-    if last_status == "RUNNING":
-        # Inactivity timeout — stop the task
-        try:
-            await asyncio.to_thread(
-                launcher.ecs.stop_task,
-                cluster=launcher.cluster,
-                task=container.task_arn,
-                reason=f"Inactivity timeout ({inactivity_timeout}s)",
-            )
-        except Exception:
-            pass
-        return {
-            "success": False,
-            "summary": (
-                f"Container killed after {inactivity_timeout}s "
-                "of inactivity"
-            ),
-        }
 
     # Read result from S3
     result = _read_container_result(
