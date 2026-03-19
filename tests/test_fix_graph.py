@@ -208,18 +208,26 @@ class TestBuildFixGraphData:
             logger.info("✓ all_failed: all %d nodes retained", len(fix_graph["nodes"]))
 
     def test_all_passed_but_below_threshold(self):
-        """All passed but score < 90% → reuse full graph for improvement."""
+        """All passed but score < 90% → create fix tasks from acceptance feedback."""
         all_passed_low = {
             "score": 0.88,
             "status": "partial",
             "per_requirement": {
                 "req-199": {"passed": True, "score": 95, "reason": "注册功能正常"},
                 "req-200": {"passed": True, "score": 90, "reason": "JWT登录正常"},
-                "req-201": {"passed": True, "score": 80, "reason": "布局基本ok但需改进"},
+                "req-201": {"passed": True, "score": 80, "reason": "布局基本ok"},
                 "req-202": {"passed": True, "score": 88, "reason": "导航栏正常"},
-                "req-203": {"passed": True, "score": 85, "reason": "资料页基本完成"},
-                "req-204": {"passed": True, "score": 82, "reason": "API文档可用但不完整"},
+                "req-203": {"passed": True, "score": 85, "reason": "资料页完成"},
+                "req-204": {"passed": True, "score": 82, "reason": "API文档可用"},
             },
+            "checks": [
+                {"name": "pytest依赖", "passed": False, "reason": "pytest未安装"},
+                {"name": "功能验证", "passed": True, "reason": "全部通过"},
+            ],
+            "recommendations": [
+                "使用 pip install --break-system-packages pytest 安装",
+                "优化前端响应式布局",
+            ],
         }
         with tempfile.TemporaryDirectory() as tmpdir:
             orch = _create_orchestrator(tmpdir)
@@ -227,20 +235,25 @@ class TestBuildFixGraphData:
                 SAMPLE_GRAPH_DATA, all_passed_low,
             )
 
-            # All passed → return full original graph, no passed_ids
-            assert passed_ids == [], "No requirements should be marked as passed"
-            assert len(fix_graph["nodes"]) == len(SAMPLE_GRAPH_DATA["nodes"]), (
-                "Should return full original graph"
+            # All original requirements should be in passed_ids
+            assert set(passed_ids) == {
+                "req-199", "req-200", "req-201",
+                "req-202", "req-203", "req-204",
+            }
+            # Fix graph should have scaffold + 1 fix node (not 6 original nodes)
+            fix_node_ids = {n["node_id"] for n in fix_graph["nodes"]}
+            assert "fix-acceptance" in fix_node_ids, (
+                "Should have a fix-acceptance node"
             )
-            # Original requirements unchanged (no [修复] prefix)
-            for node in fix_graph["nodes"]:
-                if node["node_id"] == "scaffold":
-                    continue
-                assert "[修复]" not in node.get("requirement", ""), (
-                    f"{node['node_id']} should have original requirement text"
-                )
-            logger.info("✓ all_passed_below_threshold: full graph returned, "
-                        "agents use acceptance_feedback for improvement")
+            assert len(fix_graph["nodes"]) == 2, (
+                f"Should have scaffold + fix node, got {fix_node_ids}"
+            )
+            # Fix node contains acceptance feedback
+            fix_node = [n for n in fix_graph["nodes"]
+                        if n["node_id"] == "fix-acceptance"][0]
+            assert "pytest" in fix_node["requirement"]
+            assert "验收问题" in fix_node["requirement"]
+            logger.info("✓ all_passed_below_threshold: 1 fix task from feedback")
 
     def test_no_per_requirement_data(self):
         """No per_requirement in acceptance → treat all as failed."""
