@@ -44,6 +44,7 @@ def chat_stream_task(
     user_id: str,
     user_message_id: int,
     tenant_id: str | None = None,
+    selected_elements: list[dict] | None = None,
 ):
     """Execute chat streaming logic as a background Celery task.
 
@@ -112,8 +113,6 @@ def chat_stream_task(
         {
             'type': msg.type,
             'content': msg.content,
-            'tool_use_id': msg.tool_use_id,
-            'tool_use_input': msg.tool_use_input,
         }
         for msg in conversation.messages.order_by('created_at')
     ]
@@ -225,6 +224,8 @@ def chat_stream_task(
             attachments=attachments if attachments else None,
             aa_memory_context=aa_memory_context if aa_memory_context else None,
             existing_requirements=existing_requirements if existing_requirements else None,
+            conversation_id=conversation.id,
+            selected_elements=selected_elements,
         ):
             if event['type'] == 'token':
                 if not first_token_sent:
@@ -248,6 +249,13 @@ def chat_stream_task(
                     )
                     pub('status', {'phase': 'extracting', 'message': '正在提取需求列表...'})
                 pub('requirement_start', {'index': index})
+
+            elif event['type'] == 'status':
+                # Forward status events from agentic loop (design query phases)
+                pub('status', {
+                    'phase': event.get('phase', 'thinking'),
+                    'message': event.get('message', ''),
+                })
 
             elif event['type'] == 'requirement_token':
                 pub('requirement_token', {
@@ -540,8 +548,17 @@ def _handle_design_prototype(
 
     from api.models import Project
 
-    instructions = user_content
     action = decisions.get('prototype_action', 'create')
+    target_elements = decisions.get('target_elements')
+
+    # Build instructions: if target_elements is provided, add precise element info
+    if action == 'modify' and target_elements:
+        parts = [f"用户要求: {user_content}", "", "目标元素:"]
+        for t in target_elements:
+            parts.append(f"  - {t.get('element_id', '?')}: {t.get('modification', '')}")
+        instructions = "\n".join(parts)
+    else:
+        instructions = user_content
 
     # For modify, look up existing design session
     session_id = None

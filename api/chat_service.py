@@ -126,7 +126,22 @@ FEATURE_DECISIONS_TOOL = {
                     "generate_prototype": {"type": "boolean", "description": "是否生成/更新UI原型"},
                     "prototype_action": {"type": "string", "enum": ["create", "modify"]},
                     "generate_image": {"type": "boolean"},
-                    "trigger_reason": {"type": "string"}
+                    "trigger_reason": {"type": "string"},
+                    "target_elements": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "element_id": {"type": "string"},
+                                "modification": {"type": "string"},
+                            },
+                        },
+                        "description": "modify 时需要修改的目标元素列表（从查询工具获取）",
+                    },
+                    "target_page_id": {
+                        "type": ["string", "null"],
+                        "description": "目标页面 ID",
+                    }
                 },
                 "required": ["generate_prototype"]
             }
@@ -145,6 +160,52 @@ _OPENAI_FEATURE_DECISIONS_TOOLS = [{
         "parameters": FEATURE_DECISIONS_TOOL["input_schema"],
     },
 }]
+
+# =============================================================================
+# Design Query Tools — read-only tools for Chat LLM agentic loop
+# =============================================================================
+_DESIGN_QUERY_TOOLS = [
+    {
+        "name": "get_design_overview",
+        "description": "查看当前设计原型的概览：页面列表及每页元素数量。用于了解有哪些设计页面。",
+        "input_schema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "get_page_elements",
+        "description": "查看指定页面的所有元素列表（id/type/name/位置）。用于找到目标元素。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "page_id": {
+                    "type": "string",
+                    "description": "页面 ID（从 get_design_overview 获取）",
+                },
+            },
+            "required": ["page_id"],
+        },
+    },
+    {
+        "name": "get_element_details",
+        "description": "查看指定元素的完整属性。用于确认元素的精确信息（颜色、文字等）。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "element_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "元素 ID 列表（最多 10 个）",
+                    "maxItems": 10,
+                },
+            },
+            "required": ["element_ids"],
+        },
+    },
+]
+
+_DESIGN_QUERY_TOOL_NAMES = frozenset(t["name"] for t in _DESIGN_QUERY_TOOLS)
 
 # 精简提取工具：重试时只提取需求列表和交付标准
 _REQUIREMENTS_EXTRACTION_TOOL = {
@@ -452,7 +513,17 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
 **触发 = true, action=modify**：用户修改影响已有设计的视觉（加按钮、改颜色、删元素等）。
 **不触发 = false**：纯技术选型/性能/后端需求，不影响界面。
 
-你只输出决策，不需要生成 instructions，后端直接用用户原始消息作为指令。"""
+你只输出决策，不需要生成 instructions，后端直接用用户原始消息作为指令。
+
+## 设计感知工具
+
+当用户提到修改设计/原型/界面/页面元素时，你可以查询当前设计状态：
+1. 先调 get_design_overview 查看有哪些页面
+2. 确定页面后调 get_page_elements 查看该页面的元素列表
+3. 需要精确修改时调 get_element_details 确认元素属性（颜色、文字等）
+4. 最后调 feature_decisions，在 decisions.target_elements 中填入目标元素的 element_id 和 modification
+
+如果用户没提设计相关的事，直接调 feature_decisions 即可，无需查询设计。"""
 
     def __init__(self):
         """Initialize the chat service."""
@@ -520,6 +591,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
         attachments: list[FileAttachment] | None = None,
         aa_memory_context: dict | None = None,
         existing_requirements: list[dict[str, Any]] | None = None,
+        selected_elements: list[dict] | None = None,
     ) -> list[dict[str, str]]:
         """Build messages list for LLM call.
 
@@ -529,6 +601,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
             attachments: Optional file attachments for the current message
             aa_memory_context: Optional user profile context from previous conversations
             existing_requirements: Current requirements in this conversation
+            selected_elements: Design elements selected by user on prototype preview
         """
         # Build system prompt with AA memory context
         system_content = self.SYSTEM_PROMPT
@@ -586,68 +659,30 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
 
         messages = [{'role': 'system', 'content': system_content}]
 
-        # Add conversation history with proper tool_use/tool_result handling
-        # For Anthropic API, if assistant used a tool, we need to include:
-        # 1. assistant message with tool_use block
-        # 2. user message with tool_result block
-        for i, msg in enumerate(conversation_history):
+        # Pure-text sliding window: no tool_use/tool_result replay.
+        # Current requirement state is already in system prompt, so history
+        # only needs conversational context (last N rounds).
+        _MAX_HISTORY_ROUNDS = 5  # 5 rounds = 10 messages
+        text_pairs: list[tuple[str, str | None]] = []
+        idx = 0
+        while idx < len(conversation_history):
+            msg = conversation_history[idx]
             if msg['type'] == 'user':
-                messages.append({
-                    'role': 'user',
-                    'content': msg['content'],
-                })
-            else:  # assistant
-                tool_use_id = msg.get('tool_use_id', '')
-                tool_use_input = msg.get('tool_use_input')
-
-                if tool_use_id and tool_use_input:
-                    # Assistant message with tool_use block
-                    content_blocks = []
-                    if msg['content']:
-                        content_blocks.append({
-                            'type': 'text',
-                            'text': msg['content'],
-                        })
-                    content_blocks.append({
-                        'type': 'tool_use',
-                        'id': tool_use_id,
-                        'name': 'feature_decisions',
-                        'input': tool_use_input,
-                    })
-                    messages.append({
-                        'role': 'assistant',
-                        'content': content_blocks,
-                    })
-
-                    # Add tool_result in next user message
-                    # Check if there's a following user message
-                    if i + 1 < len(conversation_history) and conversation_history[i + 1]['type'] == 'user':
-                        # Will be handled in next iteration with tool_result prepended
-                        # For now, add a synthetic tool_result
-                        messages.append({
-                            'role': 'user',
-                            'content': [{
-                                'type': 'tool_result',
-                                'tool_use_id': tool_use_id,
-                                'content': '已保存需求',
-                            }],
-                        })
-                    else:
-                        # No following user message, still need tool_result
-                        messages.append({
-                            'role': 'user',
-                            'content': [{
-                                'type': 'tool_result',
-                                'tool_use_id': tool_use_id,
-                                'content': '已保存需求',
-                            }],
-                        })
+                user_content = msg['content']
+                assistant_content = None
+                if idx + 1 < len(conversation_history) and conversation_history[idx + 1]['type'] == 'assistant':
+                    assistant_content = conversation_history[idx + 1]['content']
+                    idx += 2
                 else:
-                    # Plain text assistant message (no tool use)
-                    messages.append({
-                        'role': 'assistant',
-                        'content': msg['content'],
-                    })
+                    idx += 1
+                text_pairs.append((user_content, assistant_content))
+            else:
+                idx += 1
+
+        for user_content, assistant_content in text_pairs[-_MAX_HISTORY_ROUNDS:]:
+            messages.append({'role': 'user', 'content': user_content})
+            if assistant_content:
+                messages.append({'role': 'assistant', 'content': assistant_content})
 
         # Build user message with attachments (with context budget)
         if attachments:
@@ -659,6 +694,26 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
 {attachment_context}"""
         else:
             full_message = user_message
+
+        # Append selected design elements (from prototype click)
+        if selected_elements:
+            elements_section = "\n\n## 用户选中的设计元素\n\n"
+            elements_section += "用户在原型预览中选中了以下元素，请在修改设计时精确针对这些元素：\n"
+            for el in selected_elements:
+                el_id = el.get('id', '?')
+                el_type = el.get('type', '')
+                el_text = el.get('text', '')
+                x, y = el.get('x', 0), el.get('y', 0)
+                w, h = el.get('w', 0), el.get('h', 0)
+                fill = el.get('fill', '')
+                desc = f"- [{el_id}] {el_type}"
+                if el_text:
+                    desc += f' "{el_text}"'
+                desc += f" ({x},{y} {w}x{h})"
+                if fill:
+                    desc += f" fill={fill}"
+                elements_section += desc + "\n"
+            full_message += elements_section
 
         messages.append({'role': 'user', 'content': full_message})
 
@@ -1075,6 +1130,88 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
         # Should not reach here, but return empty response just in case
         return ChatResponse(content="处理请求时出现未知错误，请重试。")
 
+    def _execute_design_query_tool(
+        self,
+        tool_name: str,
+        tool_input: dict,
+        conversation_id: int | None,
+    ) -> str:
+        """Execute a design query tool and return a plain-text result.
+
+        Args:
+            tool_name (`str`): One of get_design_overview / get_page_elements / get_element_details.
+            tool_input (`dict`): The tool input from LLM.
+            conversation_id (`int | None`): Conversation PK for DB lookup.
+
+        Returns:
+            `str`: Plain-text result for the LLM to read.
+        """
+        if not conversation_id:
+            return "无法查询设计状态：缺少 conversation_id"
+
+        try:
+            from api.models import DesignSession
+            session = DesignSession.objects.filter(
+                conversation_id=conversation_id,
+            ).latest('updated_at')
+        except Exception:
+            return "当前对话没有关联的设计会话"
+
+        state = session.current_state or {}
+        pages = state.get("pages", [])
+        elements = state.get("elements", {})
+
+        if tool_name == "get_design_overview":
+            if not pages:
+                return "当前设计为空，没有任何页面"
+            lines = ["当前设计概览："]
+            for p in pages:
+                page_id = p.get("id", "?")
+                page_name = p.get("name", "未命名")
+                el_count = sum(1 for e in elements.values() if e.get("pageId") == page_id)
+                lines.append(f"  - 页面「{page_name}」(id={page_id}): {el_count} 个元素")
+            return "\n".join(lines)
+
+        elif tool_name == "get_page_elements":
+            page_id = tool_input.get("page_id", "")
+            page_elements = [
+                (eid, e) for eid, e in elements.items()
+                if e.get("pageId") == page_id
+            ]
+            if not page_elements:
+                return f"页面 {page_id} 没有元素（或页面不存在）"
+            lines = [f"页面 {page_id} 的元素列表（共 {len(page_elements)} 个）："]
+            for eid, e in page_elements:
+                etype = e.get("type", "?")
+                ename = e.get("name", "")
+                x, y = e.get("x", 0), e.get("y", 0)
+                w, h = e.get("width", e.get("w", 0)), e.get("height", e.get("h", 0))
+                text = e.get("text", "")
+                desc = f"  - [{eid}] {etype}"
+                if ename:
+                    desc += f" name=\"{ename}\""
+                if text:
+                    desc += f" text=\"{text[:30]}\""
+                desc += f" ({x},{y} {w}x{h})"
+                lines.append(desc)
+            return "\n".join(lines)
+
+        elif tool_name == "get_element_details":
+            element_ids = tool_input.get("element_ids", [])[:10]
+            if not element_ids:
+                return "未指定元素 ID"
+            lines = ["元素详情："]
+            for eid in element_ids:
+                el = elements.get(eid)
+                if not el:
+                    lines.append(f"  - [{eid}] 不存在")
+                    continue
+                import json as _json
+                lines.append(f"  - [{eid}]: {_json.dumps(el, ensure_ascii=False)}")
+            return "\n".join(lines)
+
+        return f"未知的查询工具: {tool_name}"
+
     def _retry_extract_requirements(
         self,
         client,
@@ -1168,8 +1305,15 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
         attachments: list[FileAttachment] | None = None,
         aa_memory_context: dict | None = None,
         existing_requirements: list[dict[str, Any]] | None = None,
+        conversation_id: int | None = None,
+        selected_elements: list[dict] | None = None,
     ):
-        """Stream chat response with Tool Use for structured requirement extraction.
+        """Stream chat response with Tool Use and agentic design-query loop.
+
+        The LLM may call read-only design query tools (get_design_overview,
+        get_page_elements, get_element_details) before calling the terminal
+        feature_decisions tool. Each query round appends the tool result to
+        api_messages and re-invokes the LLM, up to MAX_TOOL_LOOPS times.
 
         Args:
             conversation_history: Previous messages in format [{'type': 'user'|'assistant', 'content': str}]
@@ -1177,10 +1321,12 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
             attachments: Optional file attachments for context
             aa_memory_context: Optional user profile context from previous conversations
             existing_requirements: Current requirements in this conversation (for incremental updates)
+            conversation_id: Conversation PK for design state queries
 
         Yields:
             dict with 'type' and 'content':
             - type='token': content is a text chunk
+            - type='status': phase and message for frontend status indicator
             - type='requirement_start': signals start of a requirement (index field)
             - type='requirement_end': signals end of a requirement (index field)
             - type='done': content is the full response, requirements is the list
@@ -1210,7 +1356,8 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
 
         t_build = _time.monotonic()
         messages = self._build_messages(
-            conversation_history, user_message, attachments, aa_memory_context, existing_requirements
+            conversation_history, user_message, attachments, aa_memory_context,
+            existing_requirements, selected_elements=selected_elements,
         )
         # Estimate input tokens: system + messages
         _sys_len = len(messages[0]['content']) if messages else 0
@@ -1223,334 +1370,371 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
         )
 
         try:
-            # Stream response with Tool Use
+            # Stream response with Tool Use + agentic design-query loop
             if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
                 # Anthropic API with Tool Use
                 system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                 api_messages = [m for m in messages if m['role'] != 'system']
 
-                # Build tools list - 使用新的 feature_decisions 工具
-                tools = [FEATURE_DECISIONS_TOOL]
+                # Build tools list — feature_decisions + design query tools
+                all_tools = [FEATURE_DECISIONS_TOOL] + list(_DESIGN_QUERY_TOOLS)
 
-                t_api_call = _time.monotonic()
-                stream = client.messages.create(
-                    model=self._model,
-                    system=system_message,
-                    messages=api_messages,
-                    max_tokens=4096,
-                    tools=tools,
-                    stream=True,
-                    tool_choice={"type": "any"},
-                )
-                logger.info(
-                    "[chat_service][perf] api_create: %.2fs (model=%s, provider=%s)",
-                    _time.monotonic() - t_api_call, self._model, provider,
-                )
+                _MAX_TOOL_LOOPS = 6
+                full_text = ""  # accumulated across all loop rounds
+                loop_count = 0
 
-                full_text = ""
-                tool_use_json = ""
-                tool_use_id = ""  # Capture tool_use ID for message history
-                current_block_type = None
-                current_tool_name = None
-                requirement_index = 0
-                _t_first_event = None
-                _t_first_text = None
-                _t_tool_use_start = None
+                while loop_count < _MAX_TOOL_LOOPS:
+                    loop_count += 1
 
-                # Variables to collect results from multiple tool calls
-                collected_requirements = []
-                collected_tool_use_id = ""
-                collected_tool_use_input = None
-                collected_completeness_assessment = None
-                collected_decisions = None  # 新增：收集功能决策
-                collected_project_name = None  # 收集项目名称
-                collected_artifact_type = None  # 收集交付物类型
-                collected_deployment_topology = None  # 收集部署拓扑
-                collected_deliverables = None  # 收集预计交付物清单
-
-                # Process Anthropic stream events
-                for event in stream:
-                    if _t_first_event is None:
-                        _t_first_event = _time.monotonic()
-                        logger.info(
-                            "[chat_service][perf] first_stream_event: %.2fs from api_create",
-                            _t_first_event - t_api_call,
-                        )
-                    if not hasattr(event, 'type'):
-                        continue
-
-                    if event.type == 'content_block_start':
-                        # New content block starting
-                        if hasattr(event, 'content_block'):
-                            block = event.content_block
-                            if block.type == 'text':
-                                current_block_type = 'text'
-                            elif block.type == 'tool_use':
-                                current_block_type = 'tool_use'
-                                current_tool_name = block.name
-                                tool_use_id = getattr(block, 'id', '')  # Capture tool_use ID
-                                tool_use_json = ""
-                                _t_tool_use_start = _time.monotonic()
-                                logger.info(
-                                    "[chat_service][perf] tool_use_block_start: %.2fs from api_create (tool=%s)",
-                                    _t_tool_use_start - t_api_call, block.name,
-                                )
-
-                    elif event.type == 'content_block_delta':
-                        if hasattr(event, 'delta'):
-                            delta = event.delta
-                            if delta.type == 'text_delta' and hasattr(delta, 'text'):
-                                if _t_first_text is None:
-                                    _t_first_text = _time.monotonic()
-                                    logger.info(
-                                        "[chat_service][perf] TTFT: %.2fs from api_create",
-                                        _t_first_text - t_api_call,
-                                    )
-                                # Stream text content
-                                token = delta.text
-                                full_text += token
-                                yield {'type': 'token', 'content': token}
-
-                            elif delta.type == 'input_json_delta' and hasattr(delta, 'partial_json'):
-                                # Accumulate tool input JSON
-                                tool_use_json += delta.partial_json
-
-                                # Try to parse incrementally for real-time requirement streaming
-                                # Look for complete requirement objects in the JSON
-                                try:
-                                    # Check if we can parse requirements array
-                                    if '"requirements"' in tool_use_json:
-                                        # Try to extract complete requirement objects
-                                        match = re.search(
-                                            r'"requirements"\s*:\s*\[(.*)',
-                                            tool_use_json,
-                                            re.DOTALL
-                                        )
-                                        if match:
-                                            array_content = match.group(1)
-                                            # Count complete objects by balanced braces
-                                            brace_depth = 0
-                                            obj_start = -1
-                                            complete_objects = 0
-
-                                            for i, char in enumerate(array_content):
-                                                if char == '{':
-                                                    if brace_depth == 0:
-                                                        obj_start = i
-                                                    brace_depth += 1
-                                                elif char == '}':
-                                                    brace_depth -= 1
-                                                    if brace_depth == 0 and obj_start >= 0:
-                                                        complete_objects += 1
-                                                        if complete_objects > requirement_index:
-                                                            # Parse the complete requirement object and send its content
-                                                            obj_text = array_content[obj_start:i + 1]
-                                                            try:
-                                                                obj_data = json.loads(obj_text)
-                                                                yield {
-                                                                    'type': 'requirement',
-                                                                    'index': requirement_index,
-                                                                    'requirement': {
-                                                                        'content': obj_data.get('content', ''),
-                                                                        'type': obj_data.get('type', 'requirement'),
-                                                                        'delivery_standards': obj_data.get('delivery_standards', []),
-                                                                    }
-                                                                }
-                                                            except (json.JSONDecodeError, ValueError):
-                                                                pass
-                                                            yield {'type': 'requirement_end', 'index': requirement_index}
-                                                            requirement_index += 1
-                                                        obj_start = -1
-
-                                            # Signal requirement start if we're in a new object
-                                            if brace_depth > 0 and complete_objects == requirement_index:
-                                                yield {'type': 'requirement_start', 'index': requirement_index}
-                                except Exception:
-                                    pass  # Ignore parsing errors during streaming
-
-                    elif event.type == 'content_block_stop':
-                        # Block finished - collect tool results without returning early
-                        if current_block_type == 'tool_use' and current_tool_name == 'feature_decisions':
-                            # Parse the complete tool input
-                            try:
-                                tool_input = json.loads(tool_use_json)
-                                pending_requirements = []
-                                for req_data in tool_input.get('requirements', []):
-                                    if req_data.get('content'):
-                                        # 解析 id 字段
-                                        req_id = req_data.get('id')
-                                        if req_id is not None:
-                                            try:
-                                                req_id = int(req_id)
-                                            except (ValueError, TypeError):
-                                                req_id = None
-                                        pending_requirements.append({
-                                            'id': req_id,
-                                            'content': req_data.get('content', ''),
-                                            'type': req_data.get('type', 'requirement'),
-                                            'delivery_standards': req_data.get('delivery_standards', []),
-                                            'role': req_data.get('role') or '',
-                                        })
-                                logger.info(f"[stream] Extracted {len(pending_requirements)} requirements from {current_tool_name}")
-
-                                # Store for later - don't yield done yet
-                                collected_requirements = pending_requirements
-                                collected_tool_use_id = tool_use_id
-                                collected_tool_use_input = tool_input
-
-                                # Extract completeness assessment
-                                collected_completeness_assessment = None
-                                assessment_data = tool_input.get('completeness_assessment')
-                                if assessment_data:
-                                    # 兼容 LLM 返回字符串的情况
-                                    if isinstance(assessment_data, str):
-                                        try:
-                                            assessment_data = json.loads(assessment_data)
-                                        except json.JSONDecodeError:
-                                            assessment_data = None
-                                    if isinstance(assessment_data, dict):
-                                        try:
-                                            collected_completeness_assessment = CompletenessAssessment.from_dict(assessment_data).to_dict()
-                                            logger.info(f"[stream] Extracted completeness assessment: score={assessment_data.get('overall_score')}")
-                                        except Exception as e:
-                                            logger.warning(f"[stream] Failed to parse completeness assessment: {e}")
-
-                                # Extract project name
-                                collected_project_name = tool_input.get('project_name')
-                                if collected_project_name:
-                                    logger.info(f"[stream] Extracted project_name: {collected_project_name}")
-
-                                # Extract artifact_type (交付物类型判定)
-                                collected_artifact_type = tool_input.get('artifact_type')
-                                if collected_artifact_type:
-                                    logger.info(f"[stream] Extracted artifact_type: {collected_artifact_type}")
-
-                                # Extract deployment_topology (部署拓扑判定)
-                                collected_deployment_topology = tool_input.get('deployment_topology')
-                                if collected_deployment_topology:
-                                    logger.info(f"[stream] Extracted deployment_topology: {collected_deployment_topology}")
-
-                                # Extract deliverables (预计交付物清单)
-                                collected_deliverables = tool_input.get('deliverables')
-
-                                # Extract decisions (新架构的功能决策)
-                                decisions_data = tool_input.get('decisions')
-                                if decisions_data:
-                                    # 确保 decisions_data 是字典
-                                    if isinstance(decisions_data, str):
-                                        try:
-                                            decisions_data = json.loads(decisions_data)
-                                        except json.JSONDecodeError:
-                                            logger.warning(f"[stream] decisions_data is a string but not valid JSON: {decisions_data[:100]}")
-                                            decisions_data = None
-
-                                if decisions_data and isinstance(decisions_data, dict):
-                                    collected_decisions = decisions_data
-                                    logger.info(f"[stream] Extracted decisions: generate_prototype={decisions_data.get('generate_prototype')}, action={decisions_data.get('prototype_action')}")
-
-                                    # 如果决策需要生成原型，yield feature_decisions 事件
-                                    # 注意：这里不再 yield design_tool_call，改为 feature_decisions
-                                    # views.py 会根据决策分发任务
-                                    yield {
-                                        'type': 'feature_decisions',
-                                        'decisions': decisions_data,
-                                        'content': full_text.strip(),
-                                    }
-
-                                # 检测 tool_input 格式异常：LLM 调用了工具但 requirements 为空
-                                # 这通常是 LLM 返回了格式错误的 tool_input（如 XML 标签混入 JSON）
-                                _tool_input_malformed = (
-                                    len(pending_requirements) == 0
-                                    and collected_completeness_assessment is None
-                                    and len(tool_use_json) > 200  # tool_input 有内容但解析不出东西
-                                )
-                                if _tool_input_malformed:
-                                    logger.warning(f"[stream] Malformed tool_input detected (0 requirements, no assessment, json_len={len(tool_use_json)}), triggering retry...")
-                                    raise _MalformedToolInput()
-
-                            except (json.JSONDecodeError, _MalformedToolInput) as e:
-                                logger.warning(f"[stream] Tool input parsing issue: {type(e).__name__}, retrying with focused extraction...")
-                                extracted = self._retry_extract_requirements(
-                                    client, full_text, existing_requirements,
-                                )
-                                if extracted:
-                                    collected_requirements = extracted
-                                    collected_tool_use_id = tool_use_id
-                                    collected_tool_use_input = {'requirements': extracted}
-                                else:
-                                    logger.error("[stream] Retry extraction also failed")
-
-                        current_block_type = None
-
-                    elif event.type == 'message_stop':
-                        t_msg_stop = _time.monotonic()
-                        logger.info(
-                            "[chat_service][perf] message_stop: %.2fs total | text=%.2fs tool_use=%.2fs | text_len=%d tool_json_len=%d reqs=%d",
-                            t_msg_stop - t_api_call,
-                            (_t_tool_use_start or t_msg_stop) - t_api_call,
-                            t_msg_stop - (_t_tool_use_start or t_msg_stop),
-                            len(full_text),
-                            len(tool_use_json),
-                            len(collected_requirements),
-                        )
-                        # Message complete - yield collected requirements if any
-                        if collected_requirements or collected_tool_use_input:
-                            content = full_text.strip()
-                            # If LLM only called tool without producing text, generate a brief reply
-                            if not content and collected_completeness_assessment:
-                                assessment = collected_completeness_assessment
-                                parts = []
-                                parts.append("好的，我已收到您的需求。")
-                                if isinstance(assessment, dict):
-                                    missing = assessment.get('missing_info', [])
-                                    questions = assessment.get('suggested_questions', [])
-                                    if questions:
-                                        parts.append("为了更好地完善方案，想和您确认几个问题：")
-                                        for q in questions[:3]:
-                                            parts.append(f"- {q}")
-                                    elif missing:
-                                        parts.append("以下信息如果能补充会更好：")
-                                        for m in missing[:3]:
-                                            parts.append(f"- {m}")
-                                content = "\n".join(parts)
-                                # Also stream the generated text to frontend
-                                yield {'type': 'token', 'content': content}
-                            yield {
-                                'type': 'done',
-                                'content': content,
-                                'requirements': collected_requirements,
-                                'completeness_assessment': collected_completeness_assessment,
-                                'decisions': collected_decisions,  # 包含功能决策
-                                'project_name': collected_project_name,
-                                'artifact_type': collected_artifact_type,
-                                'deployment_topology': collected_deployment_topology,
-                                'deliverables': collected_deliverables,
-                                'extraction_method': 'tool_use',
-                                'tool_use_id': collected_tool_use_id,
-                                'tool_use_input': collected_tool_use_input,
-                            }
-                            return
-
-                # Fallback: no tool_use found, retry with focused extraction
-                if not collected_requirements and not collected_tool_use_input:
-                    logger.warning("[stream] No tool_use found, retrying with focused extraction...")
-                    extracted = self._retry_extract_requirements(
-                        client, full_text, existing_requirements,
+                    t_api_call = _time.monotonic()
+                    stream = client.messages.create(
+                        model=self._model,
+                        system=system_message,
+                        messages=api_messages,
+                        max_tokens=4096,
+                        tools=all_tools,
+                        stream=True,
+                        tool_choice={"type": "any"},
+                    )
+                    logger.info(
+                        "[chat_service][perf] api_create loop=%d: %.2fs (model=%s, provider=%s)",
+                        loop_count, _time.monotonic() - t_api_call, self._model, provider,
                     )
 
-                    clean_content = full_text
-                    clean_content = re.sub(r'```json[\s\S]*?```', '', clean_content)
-                    clean_content = clean_content.strip()
+                    # Per-round state
+                    round_text = ""
+                    tool_use_json = ""
+                    tool_use_id = ""
+                    current_block_type = None
+                    current_tool_name = None
+                    requirement_index = 0
+                    _t_first_event = None
+                    _t_first_text = None
+                    _t_tool_use_start = None
 
-                    yield {
-                        'type': 'done',
-                        'content': clean_content,
-                        'requirements': extracted,
-                        'extraction_method': 'retry_extraction',
-                    }
+                    # Collected across all tool_use blocks in this round
+                    round_tool_calls: list[tuple[str, str, str]] = []  # (name, id, json)
+                    collected_requirements: list[dict] = []
+                    collected_tool_use_id = ""
+                    collected_tool_use_input = None
+                    collected_completeness_assessment = None
+                    collected_decisions = None
+                    collected_project_name = None
+                    collected_artifact_type = None
+                    collected_deployment_topology = None
+                    collected_deliverables = None
+                    feature_decisions_called = False
+
+                    for event in stream:
+                        if _t_first_event is None:
+                            _t_first_event = _time.monotonic()
+                            logger.info(
+                                "[chat_service][perf] first_stream_event loop=%d: %.2fs from api_create",
+                                loop_count, _t_first_event - t_api_call,
+                            )
+                        if not hasattr(event, 'type'):
+                            continue
+
+                        if event.type == 'content_block_start':
+                            if hasattr(event, 'content_block'):
+                                block = event.content_block
+                                if block.type == 'text':
+                                    current_block_type = 'text'
+                                elif block.type == 'tool_use':
+                                    current_block_type = 'tool_use'
+                                    current_tool_name = block.name
+                                    tool_use_id = getattr(block, 'id', '')
+                                    tool_use_json = ""
+                                    _t_tool_use_start = _time.monotonic()
+                                    logger.info(
+                                        "[chat_service][perf] tool_use_block_start loop=%d: %.2fs (tool=%s)",
+                                        loop_count, _t_tool_use_start - t_api_call, block.name,
+                                    )
+
+                        elif event.type == 'content_block_delta':
+                            if hasattr(event, 'delta'):
+                                delta = event.delta
+                                if delta.type == 'text_delta' and hasattr(delta, 'text'):
+                                    if _t_first_text is None:
+                                        _t_first_text = _time.monotonic()
+                                        logger.info(
+                                            "[chat_service][perf] TTFT loop=%d: %.2fs from api_create",
+                                            loop_count, _t_first_text - t_api_call,
+                                        )
+                                    token = delta.text
+                                    round_text += token
+                                    full_text += token
+                                    yield {'type': 'token', 'content': token}
+
+                                elif delta.type == 'input_json_delta' and hasattr(delta, 'partial_json'):
+                                    tool_use_json += delta.partial_json
+
+                                    # Incremental requirement streaming (only for feature_decisions)
+                                    if current_tool_name == 'feature_decisions':
+                                        try:
+                                            if '"requirements"' in tool_use_json:
+                                                match = re.search(
+                                                    r'"requirements"\s*:\s*\[(.*)',
+                                                    tool_use_json,
+                                                    re.DOTALL,
+                                                )
+                                                if match:
+                                                    array_content = match.group(1)
+                                                    brace_depth = 0
+                                                    obj_start = -1
+                                                    complete_objects = 0
+
+                                                    for ci, char in enumerate(array_content):
+                                                        if char == '{':
+                                                            if brace_depth == 0:
+                                                                obj_start = ci
+                                                            brace_depth += 1
+                                                        elif char == '}':
+                                                            brace_depth -= 1
+                                                            if brace_depth == 0 and obj_start >= 0:
+                                                                complete_objects += 1
+                                                                if complete_objects > requirement_index:
+                                                                    obj_text = array_content[obj_start:ci + 1]
+                                                                    try:
+                                                                        obj_data = json.loads(obj_text)
+                                                                        yield {
+                                                                            'type': 'requirement',
+                                                                            'index': requirement_index,
+                                                                            'requirement': {
+                                                                                'content': obj_data.get('content', ''),
+                                                                                'type': obj_data.get('type', 'requirement'),
+                                                                                'delivery_standards': obj_data.get('delivery_standards', []),
+                                                                            },
+                                                                        }
+                                                                    except (json.JSONDecodeError, ValueError):
+                                                                        pass
+                                                                    yield {'type': 'requirement_end', 'index': requirement_index}
+                                                                    requirement_index += 1
+                                                                obj_start = -1
+
+                                                    if brace_depth > 0 and complete_objects == requirement_index:
+                                                        yield {'type': 'requirement_start', 'index': requirement_index}
+                                        except Exception:
+                                            pass
+
+                        elif event.type == 'content_block_stop':
+                            if current_block_type == 'tool_use':
+                                round_tool_calls.append((current_tool_name or '', tool_use_id, tool_use_json))
+
+                                if current_tool_name == 'feature_decisions':
+                                    feature_decisions_called = True
+                                    # Parse the complete tool input
+                                    try:
+                                        tool_input = json.loads(tool_use_json)
+                                        pending_requirements = []
+                                        for req_data in tool_input.get('requirements', []):
+                                            if req_data.get('content'):
+                                                req_id = req_data.get('id')
+                                                if req_id is not None:
+                                                    try:
+                                                        req_id = int(req_id)
+                                                    except (ValueError, TypeError):
+                                                        req_id = None
+                                                pending_requirements.append({
+                                                    'id': req_id,
+                                                    'content': req_data.get('content', ''),
+                                                    'type': req_data.get('type', 'requirement'),
+                                                    'delivery_standards': req_data.get('delivery_standards', []),
+                                                    'role': req_data.get('role') or '',
+                                                })
+                                        logger.info(f"[stream] Extracted {len(pending_requirements)} requirements from feature_decisions")
+
+                                        collected_requirements = pending_requirements
+                                        collected_tool_use_id = tool_use_id
+                                        collected_tool_use_input = tool_input
+
+                                        # Extract completeness assessment
+                                        assessment_data = tool_input.get('completeness_assessment')
+                                        if assessment_data:
+                                            if isinstance(assessment_data, str):
+                                                try:
+                                                    assessment_data = json.loads(assessment_data)
+                                                except json.JSONDecodeError:
+                                                    assessment_data = None
+                                            if isinstance(assessment_data, dict):
+                                                try:
+                                                    collected_completeness_assessment = CompletenessAssessment.from_dict(assessment_data).to_dict()
+                                                    logger.info(f"[stream] Extracted completeness assessment: score={assessment_data.get('overall_score')}")
+                                                except Exception as e:
+                                                    logger.warning(f"[stream] Failed to parse completeness assessment: {e}")
+
+                                        collected_project_name = tool_input.get('project_name')
+                                        collected_artifact_type = tool_input.get('artifact_type')
+                                        collected_deployment_topology = tool_input.get('deployment_topology')
+                                        collected_deliverables = tool_input.get('deliverables')
+
+                                        # Extract decisions
+                                        decisions_data = tool_input.get('decisions')
+                                        if decisions_data:
+                                            if isinstance(decisions_data, str):
+                                                try:
+                                                    decisions_data = json.loads(decisions_data)
+                                                except json.JSONDecodeError:
+                                                    logger.warning(f"[stream] decisions_data is a string but not valid JSON: {decisions_data[:100]}")
+                                                    decisions_data = None
+
+                                        if decisions_data and isinstance(decisions_data, dict):
+                                            collected_decisions = decisions_data
+                                            logger.info(f"[stream] Extracted decisions: generate_prototype={decisions_data.get('generate_prototype')}, action={decisions_data.get('prototype_action')}")
+                                            yield {
+                                                'type': 'feature_decisions',
+                                                'decisions': decisions_data,
+                                                'content': full_text.strip(),
+                                            }
+
+                                        # Detect malformed tool_input
+                                        _tool_input_malformed = (
+                                            len(pending_requirements) == 0
+                                            and collected_completeness_assessment is None
+                                            and len(tool_use_json) > 200
+                                        )
+                                        if _tool_input_malformed:
+                                            logger.warning(f"[stream] Malformed tool_input detected (0 reqs, json_len={len(tool_use_json)}), retrying...")
+                                            raise _MalformedToolInput()
+
+                                    except (json.JSONDecodeError, _MalformedToolInput) as e:
+                                        logger.warning(f"[stream] Tool input parsing issue: {type(e).__name__}, retrying with focused extraction...")
+                                        extracted = self._retry_extract_requirements(
+                                            client, full_text, existing_requirements,
+                                        )
+                                        if extracted:
+                                            collected_requirements = extracted
+                                            collected_tool_use_id = tool_use_id
+                                            collected_tool_use_input = {'requirements': extracted}
+                                        else:
+                                            logger.error("[stream] Retry extraction also failed")
+
+                            current_block_type = None
+
+                        elif event.type == 'message_stop':
+                            t_msg_stop = _time.monotonic()
+                            logger.info(
+                                "[chat_service][perf] message_stop loop=%d: %.2fs total | text_len=%d tool_json_len=%d reqs=%d",
+                                loop_count, t_msg_stop - t_api_call,
+                                len(round_text), len(tool_use_json), len(collected_requirements),
+                            )
+
+                    # ── End of stream for this loop round ──
+
+                    if feature_decisions_called:
+                        # Terminal tool called — yield done and return
+                        content = full_text.strip()
+                        if not content and collected_completeness_assessment:
+                            assessment = collected_completeness_assessment
+                            parts = ["好的，我已收到您的需求。"]
+                            if isinstance(assessment, dict):
+                                missing = assessment.get('missing_info', [])
+                                questions = assessment.get('suggested_questions', [])
+                                if questions:
+                                    parts.append("为了更好地完善方案，想和您确认几个问题：")
+                                    for q in questions[:3]:
+                                        parts.append(f"- {q}")
+                                elif missing:
+                                    parts.append("以下信息如果能补充会更好：")
+                                    for m in missing[:3]:
+                                        parts.append(f"- {m}")
+                            content = "\n".join(parts)
+                            yield {'type': 'token', 'content': content}
+                        yield {
+                            'type': 'done',
+                            'content': content,
+                            'requirements': collected_requirements,
+                            'completeness_assessment': collected_completeness_assessment,
+                            'decisions': collected_decisions,
+                            'project_name': collected_project_name,
+                            'artifact_type': collected_artifact_type,
+                            'deployment_topology': collected_deployment_topology,
+                            'deliverables': collected_deliverables,
+                            'extraction_method': 'tool_use',
+                            'tool_use_id': collected_tool_use_id,
+                            'tool_use_input': collected_tool_use_input,
+                        }
+                        return
+
+                    # Not terminal — process design query tool calls
+                    query_calls = [
+                        (name, tid, tj) for name, tid, tj in round_tool_calls
+                        if name in _DESIGN_QUERY_TOOL_NAMES
+                    ]
+                    if not query_calls:
+                        # No feature_decisions and no query tools — unexpected, fallback
+                        logger.warning("[stream] No tool_use found in loop %d, falling back", loop_count)
+                        extracted = self._retry_extract_requirements(
+                            client, full_text, existing_requirements,
+                        )
+                        clean_content = re.sub(r'```json[\s\S]*?```', '', full_text).strip()
+                        yield {
+                            'type': 'done',
+                            'content': clean_content,
+                            'requirements': extracted,
+                            'extraction_method': 'retry_extraction',
+                        }
+                        return
+
+                    # Build assistant message (text + tool_use blocks) for context
+                    assistant_content_blocks = []
+                    if round_text:
+                        assistant_content_blocks.append({'type': 'text', 'text': round_text})
+                    for name, tid, tj in query_calls:
+                        try:
+                            parsed_input = json.loads(tj) if tj else {}
+                        except json.JSONDecodeError:
+                            parsed_input = {}
+                        assistant_content_blocks.append({
+                            'type': 'tool_use',
+                            'id': tid,
+                            'name': name,
+                            'input': parsed_input,
+                        })
+                    api_messages.append({'role': 'assistant', 'content': assistant_content_blocks})
+
+                    # Execute query tools and build tool_result blocks
+                    tool_result_blocks = []
+                    for name, tid, tj in query_calls:
+                        # Yield status for frontend
+                        _phase_map = {
+                            'get_design_overview': 'inspecting_design',
+                            'get_page_elements': 'inspecting_page',
+                            'get_element_details': 'inspecting_element',
+                        }
+                        yield {
+                            'type': 'status',
+                            'phase': _phase_map.get(name, 'thinking'),
+                            'message': f'正在执行 {name}...',
+                        }
+
+                        try:
+                            parsed_input = json.loads(tj) if tj else {}
+                        except json.JSONDecodeError:
+                            parsed_input = {}
+                        result_text = self._execute_design_query_tool(name, parsed_input, conversation_id)
+                        logger.info("[stream] Design query %s result: %s", name, result_text[:200])
+                        tool_result_blocks.append({
+                            'type': 'tool_result',
+                            'tool_use_id': tid,
+                            'content': result_text,
+                        })
+
+                    api_messages.append({'role': 'user', 'content': tool_result_blocks})
+                    # Continue loop — next round LLM will see the query results
+
+                # Exceeded MAX_TOOL_LOOPS without feature_decisions
+                logger.warning("[stream] Exceeded MAX_TOOL_LOOPS=%d without feature_decisions", _MAX_TOOL_LOOPS)
+                yield {
+                    'type': 'done',
+                    'content': full_text.strip(),
+                    'requirements': [],
+                    'extraction_method': 'loop_exhausted',
+                }
 
             else:
                 # OpenAI-compatible API with function calling (streaming)
+                # Note: OpenAI path does NOT support agentic loop (only feature_decisions)
                 t_api_call = _time.monotonic()
                 stream = client.chat.completions.create(
                     model=self._model,
@@ -1583,12 +1767,10 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                         continue
                     delta = chunk.choices[0].delta
 
-                    # Stream text content to frontend
                     if delta.content:
                         full_text += delta.content
                         yield {'type': 'token', 'content': delta.content}
 
-                    # Accumulate function call arguments
                     if delta.tool_calls:
                         for tc in delta.tool_calls:
                             has_tool_call = True
@@ -1597,7 +1779,6 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                             if tc.function and tc.function.arguments:
                                 tool_call_args += tc.function.arguments
 
-                # Parse function call result
                 t_openai_stream_done = _time.monotonic()
                 logger.info(
                     "[chat_service][perf] openai_stream_total: %.2fs, text_len=%d, tool_args_len=%d",
@@ -1608,13 +1789,11 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                         tool_input = json.loads(tool_call_args)
                         parsed = self._parse_tool_input_dict(tool_input, full_text)
 
-                        # Extract requirements as dicts for the done event
                         reqs_data = [
                             {'id': r.id, 'content': r.content, 'type': r.type, 'delivery_standards': r.delivery_standards, 'role': r.role}
                             for r in parsed.requirements
                         ]
 
-                        # Extract completeness assessment
                         assessment_data = tool_input.get('completeness_assessment')
                         if isinstance(assessment_data, str):
                             try:
@@ -1626,7 +1805,6 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                         else:
                             collected_assessment = parsed.completeness_assessment.to_dict() if parsed.completeness_assessment else None
 
-                        # Extract decisions
                         decisions_data = tool_input.get('decisions')
                         if decisions_data and isinstance(decisions_data, dict):
                             yield {
@@ -1635,7 +1813,6 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                                 'content': full_text.strip(),
                             }
 
-                        # If LLM only called tool without text, generate summary
                         if not full_text.strip() and collected_assessment:
                             parts = ["好的，我已收到您的需求。"]
                             if isinstance(collected_assessment, dict):
@@ -1674,7 +1851,6 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                             'extraction_method': 'text_parse_fallback',
                         }
                 else:
-                    # No function call in response, fall back to text parsing
                     logger.warning("[stream] No function call in OpenAI response, falling back to text parse")
                     parsed = self._parse_response(full_text)
                     clean_content = re.sub(r'```json[\s\S]*?```', '', full_text).strip()

@@ -638,6 +638,12 @@ class ChatRequestSerializer(serializers.Serializer):
         default='',
         help_text="Client-generated stream ID for Centrifugo recovery",
     )
+    selected_elements = serializers.ListField(
+        child=serializers.DictField(),
+        required=False,
+        default=list,
+        help_text="Design elements selected by user on the prototype preview",
+    )
 
 
 class ExtractedRequirementSerializer(serializers.Serializer):

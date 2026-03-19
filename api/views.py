@@ -876,6 +876,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         user_content = serializer.validated_data['content']
         file_ids = serializer.validated_data.get('file_ids', [])
         stream_id = serializer.validated_data.get('stream_id', '') or str(uuid.uuid4())
+        selected_elements = serializer.validated_data.get('selected_elements', [])
 
         user_id = str(request.user.id)
 
@@ -908,6 +909,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             user_id=user_id,
             user_message_id=user_message.id,
             tenant_id=tenant_id,
+            selected_elements=selected_elements if selected_elements else None,
         )
 
         channel = f"chat:{conversation.id}:{stream_id}"
