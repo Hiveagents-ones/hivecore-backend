@@ -479,7 +479,7 @@ CELERY_WORKER_CONCURRENCY = 2
 # Route file processing tasks to a dedicated queue
 CELERY_TASK_ROUTES = {
     'api.tasks.file_processing.*': {'queue': f'{_QUEUE_PREFIX}file_processing'},
-    'api.tasks.chat_tasks.*': {'queue': f'{_QUEUE_PREFIX}default'},
+    'api.tasks.chat_tasks.*': {'queue': f'{_QUEUE_PREFIX}chat'},
     'execution.tasks.suggest_agents_task': {'queue': f'{_QUEUE_PREFIX}default'},
 }
 

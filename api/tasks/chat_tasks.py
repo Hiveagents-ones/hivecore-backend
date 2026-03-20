@@ -34,7 +34,7 @@ def _publish(client, channel: str, event_type: str, data: dict) -> None:
         logger.warning("[chat_task] Centrifugo publish failed for event=%s", event_type)
 
 
-@shared_task(bind=True, ignore_result=True)
+@shared_task(bind=True, ignore_result=True, rate_limit='30/m')
 def chat_stream_task(
     self,
     conversation_id: int,

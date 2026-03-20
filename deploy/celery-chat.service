@@ -28,7 +28,7 @@ EnvironmentFile=/opt/hivecore/.env
 ExecStart=/bin/bash -c '/opt/hivecore/venv-uv/bin/celery -A backend worker \
     --loglevel=INFO \
     -Q ${HIVECORE_ENV:+${HIVECORE_ENV}-}chat \
-    -c 8 \
+    -c 32 \
     -P gevent \
     -n chat-worker@%%h \
     --max-memory-per-child=512000 \
