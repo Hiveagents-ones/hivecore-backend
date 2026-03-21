@@ -1,17 +1,12 @@
-"""
-Tenant views.
-"""
+"""Tenant views."""
 
 from rest_framework import status
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
-from django.db.models import Sum, Count
-from django.utils import timezone
-from datetime import timedelta
 
 from .models import Tenant, TenantUser
-from .serializers import TenantSerializer, TenantDetailSerializer, QuotaSerializer
+from .serializers import TenantSerializer, TenantDetailSerializer
 
 
 class TenantDetailView(APIView):
@@ -98,7 +93,7 @@ class APIKeyView(APIView):
 
 
 class QuotaView(APIView):
-    """Get tenant quota usage."""
+    """Get tenant quota usage with tier info, credits, and feature flags."""
 
     permission_classes = [IsAuthenticated]
 
@@ -110,43 +105,63 @@ class QuotaView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
-        # Calculate token usage this month
-        from observability.models import UsageRecord
-        month_start = timezone.now().replace(day=1, hour=0, minute=0, second=0)
+        from django.db.models import Sum, Count
+        from .tier_config import get_tier_limits
 
-        token_usage = UsageRecord.objects.filter(
+        limits = get_tier_limits(tenant.tier)
+
+        # Running execution rounds
+        from execution.models import ExecutionRound
+        running_tasks = ExecutionRound.objects.filter(
             tenant=tenant,
-            timestamp__gte=month_start
-        ).aggregate(total=Sum('total_tokens'))['total'] or 0
+            status__in=['pending', 'running'],
+        ).count()
 
-        # Calculate project count
+        # Project count
         from api.models import Project
         project_count = Project.objects.filter(tenant=tenant).count()
 
-        # Calculate storage (simplified - count files)
+        # Storage usage
         from api.models import File
         storage_stats = File.objects.filter(
-            project__tenant=tenant
+            project__tenant=tenant,
         ).aggregate(
             total_size=Sum('size'),
-            file_count=Count('id')
+            file_count=Count('id'),
         )
+        used_bytes = storage_stats['total_size'] or 0
 
-        quota_data = {
-            'tokens': {
-                'used': token_usage,
-                'limit': tenant.max_tokens_per_month,
-                'percent': round(token_usage / tenant.max_tokens_per_month * 100, 2) if tenant.max_tokens_per_month else 0
+        return Response({
+            'tier': tenant.tier,
+            'credits_balance': tenant.credits_balance,
+            'wallet_balance_cny': str(tenant.wallet_balance),
+            'concurrent_tasks': {
+                'running': running_tasks,
+                'limit': limits.max_concurrent_tasks,
             },
             'projects': {
                 'used': project_count,
-                'limit': tenant.max_projects,
-                'percent': round(project_count / tenant.max_projects * 100, 2) if tenant.max_projects else 0
+                'limit': limits.max_projects,
             },
             'storage': {
-                'used_bytes': storage_stats['total_size'] or 0,
+                'used_bytes': used_bytes,
+                'limit_bytes': limits.max_storage_bytes,
                 'file_count': storage_stats['file_count'] or 0,
-            }
-        }
-
-        return Response(quota_data)
+            },
+            'file_size_limit_bytes': limits.max_file_size_bytes,
+            'features': {
+                'video_generation': limits.has_video_generation,
+                'music_generation': limits.has_music_generation,
+                'private_projects': limits.has_private_projects,
+                'export': limits.has_export,
+                'api_access': limits.has_api_access,
+                'priority_queue': limits.has_priority_queue,
+                'usage_analytics': limits.has_usage_analytics,
+                'supporter_badge': limits.has_supporter_badge,
+                'early_access': limits.has_early_access,
+                'direct_feedback': limits.has_direct_feedback,
+                'supporter_wall': limits.has_supporter_wall,
+            },
+            'monthly_credits': limits.monthly_credits,
+            'support_response_hours': limits.support_response_hours,
+        })

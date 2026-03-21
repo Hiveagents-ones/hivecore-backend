@@ -219,6 +219,12 @@ class Project(models.Model):
         help_text='AA 在对话阶段生成的预计交付物清单 [{"name": "...", "format": "...", "description": "..."}]'
     )
 
+    is_private = models.BooleanField(
+        default=False,
+        verbose_name="Private project",
+        help_text="Private projects are only visible to the owning tenant.",
+    )
+
     name = models.CharField(max_length=200, verbose_name="Project name")
     description = models.TextField(blank=True, verbose_name="Project description")
     status = models.CharField(

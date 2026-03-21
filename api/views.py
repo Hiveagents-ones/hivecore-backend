@@ -154,7 +154,26 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
             )
 
     def perform_create(self, serializer):
-        """Create project with tenant and copy AA decisions."""
+        """Create project with tenant, enforce limits, and copy AA decisions."""
+        tenant = getattr(self.request, 'tenant', None)
+        if tenant:
+            from tenants.guards import check_project_limit
+            from tenants.tier_config import get_tier_limits
+
+            can, msg = check_project_limit(tenant)
+            if not can:
+                from rest_framework.exceptions import PermissionDenied
+                raise PermissionDenied(msg)
+
+            # Private project gate
+            if serializer.validated_data.get('is_private', False):
+                limits = get_tier_limits(tenant.tier)
+                if not limits.has_private_projects:
+                    from rest_framework.exceptions import PermissionDenied
+                    raise PermissionDenied(
+                        "Private projects require Pro tier or above."
+                    )
+
         super().perform_create(serializer)
         self._copy_conversation_decisions(serializer.instance)
 

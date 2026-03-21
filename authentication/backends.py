@@ -44,6 +44,16 @@ class APIKeyAuthentication(BaseAuthentication):
         # Attach tenant to request
         request.tenant = tenant
 
+        # Check tier-based API access
+        from tenants.tier_config import get_tier_limits
+
+        limits = get_tier_limits(tenant.tier)
+        if not limits.has_api_access:
+            raise AuthenticationFailed(
+                'API access requires Pro tier or above. '
+                f'Current tier: {tenant.tier}'
+            )
+
         # Return None for user (no user, just tenant)
         # The second element is the auth info
         return (None, {'tenant': tenant, 'auth_type': 'api_key'})

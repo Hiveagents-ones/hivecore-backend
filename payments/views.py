@@ -206,14 +206,18 @@ class AlipayNotifyView(APIView):
                     'callback_raw', 'updated_at',
                 ])
 
-                # Credit wallet (directly in CNY)
+                # Credit wallet (CNY + credits with bonus)
+                from tenants.credits import calculate_recharge_credits
                 from tenants.wallet import add_balance
+
+                credits = calculate_recharge_credits(int(order.amount_cny))
                 wallet_txn = add_balance(
                     tenant=order.tenant,
                     amount=order.amount_cny,
+                    credits_amount=credits,
                     description=(
-                        f"Alipay recharge: ¥{order.amount_cny} "
-                        f"(order: {order.order_no})"
+                        f"Alipay recharge: +{credits} credits "
+                        f"(¥{order.amount_cny}, order: {order.order_no})"
                     ),
                     source='payment',
                     transaction_type='deposit',

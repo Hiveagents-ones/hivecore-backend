@@ -4,7 +4,10 @@ from .models import Tenant, TenantUser, WalletTransaction
 
 @admin.register(Tenant)
 class TenantAdmin(admin.ModelAdmin):
-    list_display = ['name', 'slug', 'tier', 'wallet_balance', 'overdraft_limit', 'is_active', 'created_at']
+    list_display = [
+        'name', 'slug', 'tier', 'credits_balance',
+        'wallet_balance', 'overdraft_limit', 'is_active', 'created_at',
+    ]
     list_filter = ['tier', 'is_active']
     search_fields = ['name', 'slug']
     readonly_fields = ['id', 'api_key', 'created_at', 'updated_at']
@@ -17,9 +20,13 @@ class TenantAdmin(admin.ModelAdmin):
             'fields': ('api_key',),
             'classes': ('collapse',)
         }),
-        ('Wallet', {
+        ('Credits', {
+            'fields': ('credits_balance', 'last_monthly_grant_at'),
+            'description': 'Primary consumption unit. 1 credit = 0.10 CNY.',
+        }),
+        ('Wallet (CNY Audit)', {
             'fields': ('wallet_balance', 'overdraft_limit'),
-            'description': 'Wallet balance in USD. Overdraft limit allows negative balance.',
+            'description': 'CNY balance retained for financial audit.',
         }),
         ('Quotas', {
             'fields': ('max_tokens_per_month', 'max_projects', 'max_agents_per_project')
@@ -40,12 +47,18 @@ class TenantUserAdmin(admin.ModelAdmin):
 
 @admin.register(WalletTransaction)
 class WalletTransactionAdmin(admin.ModelAdmin):
-    list_display = ['tenant', 'transaction_type', 'amount', 'balance_after', 'created_at']
+    list_display = [
+        'tenant', 'transaction_type',
+        'credits_amount', 'credits_balance_after',
+        'amount', 'balance_after', 'created_at',
+    ]
     list_filter = ['transaction_type', 'created_at']
     search_fields = ['tenant__name', 'description']
     readonly_fields = [
-        'id', 'tenant', 'transaction_type', 'amount', 'balance_after',
-        'usage_record', 'execution_round', 'description', 'source', 'created_at'
+        'id', 'tenant', 'transaction_type',
+        'credits_amount', 'credits_balance_after',
+        'amount', 'balance_after',
+        'usage_record', 'execution_round', 'description', 'source', 'created_at',
     ]
     raw_id_fields = ['tenant', 'usage_record', 'execution_round']
     date_hierarchy = 'created_at'

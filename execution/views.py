@@ -507,6 +507,18 @@ class ProjectExecuteView(APIView):
                 status=status.HTTP_403_FORBIDDEN
             )
 
+        # Tier-based quota checks
+        if tenant:
+            from tenants.guards import check_credits_balance, check_concurrent_tasks
+
+            can, msg = check_credits_balance(tenant)
+            if not can:
+                return Response({'error': msg}, status=402)
+
+            can, msg = check_concurrent_tasks(tenant)
+            if not can:
+                return Response({'error': msg}, status=429)
+
         # Validate input
         serializer = ExecutionStartSerializer(data=request.data)
         if not serializer.is_valid():
@@ -580,8 +592,17 @@ class ProjectExecuteView(APIView):
 
             # Redis is available, use Celery (A2A 架构)
             from orchestration.tasks import execute_project_a2a
-            task = execute_project_a2a.delay(
-                execution_round_id=str(execution_round.id),
+
+            # Max-tier users get priority queue
+            queue = None
+            if tenant:
+                from tenants.tier_config import get_tier_limits
+                if get_tier_limits(tenant.tier).has_priority_queue:
+                    queue = getattr(settings, 'CELERY_PRIORITY_QUEUE', None)
+
+            task = execute_project_a2a.apply_async(
+                args=[str(execution_round.id)],
+                queue=queue,
             )
             task_id = task.id
             execution_round.celery_task_id = task_id

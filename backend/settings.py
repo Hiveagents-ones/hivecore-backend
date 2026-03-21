@@ -480,8 +480,12 @@ CELERY_WORKER_CONCURRENCY = 2
 CELERY_TASK_ROUTES = {
     'api.tasks.file_processing.*': {'queue': f'{_QUEUE_PREFIX}file_processing'},
     'api.tasks.chat_tasks.*': {'queue': f'{_QUEUE_PREFIX}chat'},
+    'api.tasks.memory_tasks.*': {'queue': f'{_QUEUE_PREFIX}chat'},
     'execution.tasks.suggest_agents_task': {'queue': f'{_QUEUE_PREFIX}default'},
 }
+
+# Priority queue for Max-tier users
+CELERY_PRIORITY_QUEUE = f'{_QUEUE_PREFIX}priority'
 
 # Centrifugo real-time messaging
 CENTRIFUGO_API_URL = os.environ.get('CENTRIFUGO_API_URL', '')  # http://127.0.0.1:8601/api
@@ -773,16 +777,20 @@ ALIPAY_SERVER_URL = os.environ.get(
 
 WALLET_TIER_CONFIG = {
     'free': {
-        'initial_balance': Decimal(os.environ.get('WALLET_FREE_INITIAL', '7.00')),
-        'overdraft_limit': Decimal(os.environ.get('WALLET_FREE_OVERDRAFT', '3.50')),
+        'initial_balance': Decimal(os.environ.get('WALLET_FREE_INITIAL', '10.00')),
+        'overdraft_limit': Decimal(os.environ.get('WALLET_FREE_OVERDRAFT', '0')),
     },
-    'team': {
-        'initial_balance': Decimal(os.environ.get('WALLET_TEAM_INITIAL', '70.00')),
-        'overdraft_limit': Decimal(os.environ.get('WALLET_TEAM_OVERDRAFT', '35.00')),
+    'pro': {
+        'initial_balance': Decimal(os.environ.get('WALLET_PRO_INITIAL', '10.00')),
+        'overdraft_limit': Decimal(os.environ.get('WALLET_PRO_OVERDRAFT', '5.00')),
     },
-    'business': {
-        'initial_balance': Decimal(os.environ.get('WALLET_BUSINESS_INITIAL', '700.00')),
-        'overdraft_limit': Decimal(os.environ.get('WALLET_BUSINESS_OVERDRAFT', '350.00')),
+    'supporter': {
+        'initial_balance': Decimal(os.environ.get('WALLET_SUPPORTER_INITIAL', '10.00')),
+        'overdraft_limit': Decimal(os.environ.get('WALLET_SUPPORTER_OVERDRAFT', '10.00')),
+    },
+    'max': {
+        'initial_balance': Decimal(os.environ.get('WALLET_MAX_INITIAL', '10.00')),
+        'overdraft_limit': Decimal(os.environ.get('WALLET_MAX_OVERDRAFT', '20.00')),
     },
 }
 

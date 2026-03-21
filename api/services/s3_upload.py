@@ -33,8 +33,25 @@ TICKET_PREFIX = "tickets"
 # Presigned URL expiration (1 hour)
 PRESIGNED_URL_EXPIRES = 3600
 
-# Max file size (2GB)
+# Default max file size (2GB) — overridden per-tenant by get_max_file_size()
 MAX_FILE_SIZE = 2 * 1024 * 1024 * 1024
+
+
+def get_max_file_size(tenant=None) -> int:
+    """Get maximum file upload size for a tenant.
+
+    Args:
+        tenant: Tenant instance, or None for default.
+
+    Returns:
+        `int`:
+            Maximum file size in bytes.
+    """
+    if tenant:
+        from tenants.tier_config import get_tier_limits
+
+        return get_tier_limits(tenant.tier).max_file_size_bytes
+    return 10 * 1024 * 1024  # 10MB default for unauthenticated
 
 # Multipart upload threshold (100MB, use multipart above this)
 MULTIPART_THRESHOLD = 100 * 1024 * 1024

@@ -1,0 +1,178 @@
+"""Tier configuration for HiveCore subscription plans.
+
+Defines quota limits and feature flags for each subscription tier.
+"""
+
+from dataclasses import dataclass
+
+_GB = 1024 * 1024 * 1024
+_MB = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class TierLimits:
+    """Immutable configuration for a subscription tier.
+
+    Args:
+        max_concurrent_tasks (`int`):
+            Maximum simultaneous running execution rounds.
+        max_projects (`int`):
+            Maximum number of projects. 0 means unlimited.
+        max_storage_bytes (`int`):
+            Maximum total file storage in bytes.
+        max_file_size_bytes (`int`):
+            Maximum single file upload size in bytes.
+        max_agents_per_project (`int`):
+            Maximum agents assignable to a single project.
+        registration_credits (`int`):
+            One-time credits granted on sign-up.
+        monthly_credits (`int`):
+            Credits granted per subscription renewal.
+        has_video_generation (`bool`):
+            Access to video generation tools.
+        has_music_generation (`bool`):
+            Access to music generation tools.
+        has_private_projects (`bool`):
+            Ability to create private projects.
+        has_export (`bool`):
+            Ability to export project deliverables.
+        has_api_access (`bool`):
+            Ability to use API key authentication.
+        has_priority_queue (`bool`):
+            Tasks routed to priority execution queue.
+        has_usage_analytics (`bool`):
+            Access to detailed usage analytics.
+        has_supporter_badge (`bool`):
+            Supporter badge displayed on profile.
+        has_early_access (`bool`):
+            Early access to new features.
+        has_direct_feedback (`bool`):
+            Direct feedback channel access.
+        has_supporter_wall (`bool`):
+            Listed on supporter wall.
+        support_response_hours (`int`):
+            Maximum support response time in hours. 0 means no ticket support.
+    """
+
+    max_concurrent_tasks: int
+    max_projects: int
+    max_storage_bytes: int
+    max_file_size_bytes: int
+    max_agents_per_project: int
+    registration_credits: int
+    monthly_credits: int
+    has_video_generation: bool
+    has_music_generation: bool
+    has_private_projects: bool
+    has_export: bool
+    has_api_access: bool
+    has_priority_queue: bool
+    has_usage_analytics: bool
+    has_supporter_badge: bool
+    has_early_access: bool
+    has_direct_feedback: bool
+    has_supporter_wall: bool
+    support_response_hours: int
+
+
+_TIER_MAP: dict[str, TierLimits] = {
+    "free": TierLimits(
+        max_concurrent_tasks=1,
+        max_projects=3,
+        max_storage_bytes=2 * _GB,
+        max_file_size_bytes=10 * _MB,
+        max_agents_per_project=5,
+        registration_credits=100,
+        monthly_credits=0,
+        has_video_generation=False,
+        has_music_generation=False,
+        has_private_projects=False,
+        has_export=False,
+        has_api_access=False,
+        has_priority_queue=False,
+        has_usage_analytics=False,
+        has_supporter_badge=False,
+        has_early_access=False,
+        has_direct_feedback=False,
+        has_supporter_wall=False,
+        support_response_hours=0,
+    ),
+    "pro": TierLimits(
+        max_concurrent_tasks=3,
+        max_projects=20,
+        max_storage_bytes=50 * _GB,
+        max_file_size_bytes=100 * _MB,
+        max_agents_per_project=10,
+        registration_credits=100,
+        monthly_credits=50,
+        has_video_generation=True,
+        has_music_generation=True,
+        has_private_projects=True,
+        has_export=True,
+        has_api_access=True,
+        has_priority_queue=False,
+        has_usage_analytics=False,
+        has_supporter_badge=False,
+        has_early_access=False,
+        has_direct_feedback=False,
+        has_supporter_wall=False,
+        support_response_hours=48,
+    ),
+    "supporter": TierLimits(
+        max_concurrent_tasks=5,
+        max_projects=50,
+        max_storage_bytes=100 * _GB,
+        max_file_size_bytes=200 * _MB,
+        max_agents_per_project=10,
+        registration_credits=100,
+        monthly_credits=100,
+        has_video_generation=True,
+        has_music_generation=True,
+        has_private_projects=True,
+        has_export=True,
+        has_api_access=True,
+        has_priority_queue=False,
+        has_usage_analytics=False,
+        has_supporter_badge=True,
+        has_early_access=True,
+        has_direct_feedback=True,
+        has_supporter_wall=True,
+        support_response_hours=48,
+    ),
+    "max": TierLimits(
+        max_concurrent_tasks=10,
+        max_projects=0,
+        max_storage_bytes=500 * _GB,
+        max_file_size_bytes=500 * _MB,
+        max_agents_per_project=20,
+        registration_credits=100,
+        monthly_credits=200,
+        has_video_generation=True,
+        has_music_generation=True,
+        has_private_projects=True,
+        has_export=True,
+        has_api_access=True,
+        has_priority_queue=True,
+        has_usage_analytics=True,
+        has_supporter_badge=False,
+        has_early_access=False,
+        has_direct_feedback=False,
+        has_supporter_wall=False,
+        support_response_hours=24,
+    ),
+}
+
+
+def get_tier_limits(tier: str) -> TierLimits:
+    """Get quota limits for a subscription tier.
+
+    Args:
+        tier (`str`):
+            Tier name (free, pro, supporter, max).
+
+    Returns:
+        `TierLimits`:
+            Frozen dataclass with all limits and feature flags.
+            Falls back to 'free' for unknown tiers.
+    """
+    return _TIER_MAP.get(tier, _TIER_MAP["free"])

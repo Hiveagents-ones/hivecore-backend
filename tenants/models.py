@@ -19,8 +19,9 @@ class Tenant(models.Model):
 
     class Tier(models.TextChoices):
         FREE = 'free', 'Free'
-        TEAM = 'team', 'Team'
-        BUSINESS = 'business', 'Business'
+        PRO = 'pro', 'Pro'
+        SUPPORTER = 'supporter', 'Supporter'
+        MAX = 'max', 'Max'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=200, verbose_name='Tenant name')
@@ -54,7 +55,14 @@ class Tenant(models.Model):
         verbose_name='Max agents per project'
     )
 
-    # Wallet (CNY)
+    # Credits (primary consumption unit, integer)
+    credits_balance = models.BigIntegerField(
+        default=0,
+        verbose_name='Credits balance',
+        help_text='Primary consumption unit. 1 credit = 0.10 CNY.',
+    )
+
+    # Wallet (CNY) — retained for financial audit, updated in sync
     wallet_balance = models.DecimalField(
         max_digits=20,
         decimal_places=10,
@@ -66,6 +74,14 @@ class Tenant(models.Model):
         decimal_places=10,
         default=Decimal('0'),
         verbose_name='Overdraft limit (CNY)'
+    )
+
+    # Monthly credits grant tracking
+    last_monthly_grant_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name='Last monthly credits grant',
+        help_text='Prevents duplicate monthly grants. Set by subscription renewal callback.',
     )
 
     # Status
@@ -175,12 +191,23 @@ class WalletTransaction(models.Model):
     amount = models.DecimalField(
         max_digits=20,
         decimal_places=10,
-        verbose_name='Amount (positive=credit, negative=debit)'
+        verbose_name='Amount CNY (positive=credit, negative=debit)'
     )
     balance_after = models.DecimalField(
         max_digits=20,
         decimal_places=10,
-        verbose_name='Balance after transaction'
+        verbose_name='CNY balance after transaction'
+    )
+
+    # Credits tracking (mirrors CNY fields for the credits unit)
+    credits_amount = models.BigIntegerField(
+        default=0,
+        verbose_name='Credits change',
+        help_text='Positive for deposits, negative for deductions.',
+    )
+    credits_balance_after = models.BigIntegerField(
+        default=0,
+        verbose_name='Credits balance after transaction',
     )
 
     # Related records

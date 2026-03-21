@@ -90,8 +90,11 @@ class _TokenAuthMiddleware(BaseHTTPMiddleware):
 # ---------------------------------------------------------------------------
 # Billing helpers
 # ---------------------------------------------------------------------------
+_VIDEO_MUSIC_TOOLS = {"generate_video", "music_generation"}
+
+
 def _check_and_deduct_sync(tool_name: str, char_count: int = 0) -> None:
-    """Check wallet balance and deduct cost for a tool call.
+    """Check wallet balance, tier permissions, and deduct cost for a tool call.
 
     Args:
         tool_name (`str`):
@@ -100,7 +103,7 @@ def _check_and_deduct_sync(tool_name: str, char_count: int = 0) -> None:
             Character count for per-char billing (text_to_audio).
 
     Raises:
-        ValueError: If insufficient balance.
+        ValueError: If insufficient balance or tier restriction.
         RuntimeError: If auth context is missing.
     """
     # 来源: execution/mcp_token.py — contextvars set by _TokenAuthMiddleware
@@ -108,6 +111,20 @@ def _check_and_deduct_sync(tool_name: str, char_count: int = 0) -> None:
     execution_round = _ctx_execution_round.get()
     if not tenant or not execution_round:
         raise RuntimeError("Auth context not available")
+
+    # Tier-based multimodal gate
+    from tenants.tier_config import get_tier_limits
+
+    limits = get_tier_limits(tenant.tier)
+    if tool_name in _VIDEO_MUSIC_TOOLS:
+        if tool_name == "generate_video" and not limits.has_video_generation:
+            raise ValueError(
+                f"Video generation requires Pro tier or above (current: {tenant.tier})"
+            )
+        if tool_name == "music_generation" and not limits.has_music_generation:
+            raise ValueError(
+                f"Music generation requires Pro tier or above (current: {tenant.tier})"
+            )
 
     # 来源: src/agentscope/observability/_pricing.py:61
     from src.agentscope.observability._pricing import calculate_multimodal_cost
@@ -119,10 +136,10 @@ def _check_and_deduct_sync(tool_name: str, char_count: int = 0) -> None:
     )
 
     if cost_usd > 0:
-        available = tenant.get_available_balance()
-        if available <= 0:
+        # Check credits balance first
+        if tenant.credits_balance <= 0:
             raise ValueError(
-                f"Insufficient balance: ¥{tenant.wallet_balance:.2f} "
+                f"Insufficient credits: {tenant.credits_balance} "
                 f"(required ~¥{cost_usd:.4f})"
             )
 
