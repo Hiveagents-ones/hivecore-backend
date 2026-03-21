@@ -1102,9 +1102,6 @@ class DesignSession(models.Model):
 
     class Status(models.TextChoices):
         ACTIVE = "active", "Active"
-        GENERATING = "generating", "Generating"
-        BACKGROUND = "background", "Background"
-        STOPPED = "stopped", "Stopped"
         COMPLETED = "completed", "Completed"
         ARCHIVED = "archived", "Archived"
 
@@ -1165,14 +1162,6 @@ class DesignSession(models.Model):
         null=True,
         verbose_name="EPGZ cache path",
         help_text="Local cache path for EPGZ file (used for hierarchical context in modify)",
-    )
-
-    # Celery task tracking
-    celery_task_id = models.CharField(
-        max_length=255,
-        blank=True,
-        verbose_name="Celery task ID",
-        help_text="ID of the active Celery task generating this design",
     )
 
     # Status tracking

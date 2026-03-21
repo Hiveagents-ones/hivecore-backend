@@ -1950,69 +1950,24 @@ def _collect_project_files(project) -> list[dict]:
 def _collect_design_sessions(project) -> list[dict]:
     """Collect design session prototypes for this project.
 
-    Waits for sessions that are still generating (up to 120s) so containers
-    have complete prototypes available.
-
     Returns:
         List of dicts with design session metadata and S3 keys
         for the EPGZ files.
     """
-    import time
-
     from api.models import DesignSession
 
-    sessions = list(
-        DesignSession.objects.filter(
-            project=project,
-            status__in=["active", "completed", "generating", "background", "stopped"],
-        ).order_by("-updated_at")[:10]
-    )
-
-    # Wait for any in-progress sessions to finish (poll every 5s, max 120s)
-    in_progress_ids = [
-        s.id for s in sessions if s.status in ("generating", "background", "active")
-    ]
-    if in_progress_ids:
-        logger.info(
-            "[design_collect] Waiting for %d in-progress sessions: %s",
-            len(in_progress_ids),
-            in_progress_ids,
-        )
-        deadline = time.time() + 120
-        while time.time() < deadline and in_progress_ids:
-            time.sleep(5)
-            still_running = list(
-                DesignSession.objects.filter(
-                    id__in=in_progress_ids,
-                    status__in=["generating", "background", "active"],
-                ).values_list("id", flat=True)
-            )
-            in_progress_ids = still_running
-        if in_progress_ids:
-            logger.warning(
-                "[design_collect] Timed out waiting for sessions: %s",
-                in_progress_ids,
-            )
-        # Re-fetch to get updated status
-        sessions = list(
-            DesignSession.objects.filter(
-                project=project,
-                status__in=["active", "completed", "generating", "background", "stopped"],
-            ).order_by("-updated_at")[:10]
-        )
+    sessions = DesignSession.objects.filter(
+        project=project,
+        status__in=["active", "completed"],
+    ).order_by("-updated_at")[:10]
 
     result = []
     for s in sessions:
-        # Skip stopped sessions without EPGZ (incomplete prototype is useless)
-        if s.status == "stopped" and not s.epgz_s3_key:
-            continue
-
         state = s.current_state or {}
         pages = state.get("pages", [])
         entry: dict = {
             "session_id": str(s.id),
             "status": s.status,
-            "is_partial": s.status in ("stopped", "generating", "background"),
             "epgz_s3_key": s.epgz_s3_key or "",
             "page_count": len(pages),
             "page_names": [p.get("name", "") for p in pages[:20]],
