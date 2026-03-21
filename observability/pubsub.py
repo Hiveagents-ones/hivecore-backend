@@ -1320,6 +1320,39 @@ def publish_design_operation(
     )
 
 
+def publish_design_status_change(
+    design_session_id: str,
+    tenant_id: str,
+    *,
+    new_status: str,
+    version: int = 0,
+    project_id: str | None = None,
+) -> bool:
+    """Publish a design status change event.
+
+    Args:
+        design_session_id: The design session UUID.
+        tenant_id: Tenant UUID string.
+        new_status: The new status value (generating, background, stopped, completed).
+        version: Current state version.
+        project_id: Optional project ID.
+
+    Returns:
+        bool: True if published successfully.
+    """
+    return publish_design_event(
+        design_session_id=design_session_id,
+        tenant_id=tenant_id,
+        event_type='design_status_change',
+        data={
+            'design_session_id': design_session_id,
+            'new_status': new_status,
+            'version': version,
+        },
+        project_id=project_id,
+    )
+
+
 def publish_design_completed(
     design_session_id: str,
     tenant_id: str,

@@ -2805,6 +2805,46 @@ class DesignSessionViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         return Response({"success": True, "version": session.version})
 
     @extend_schema(
+        summary="Move design generation to background",
+        description="Signal the running design task to continue in background mode.",
+        tags=["Design"],
+        responses={200: {"type": "object", "properties": {"ok": {"type": "boolean"}}}},
+    )
+    @action(detail=True, methods=["post"], url_path="background")
+    def background(self, request, pk=None):
+        """Move design generation to background."""
+        from api.services.design.tools import _set_session_signal
+
+        session = self.get_object()
+        if session.status not in ("active", "generating"):
+            return Response(
+                {"ok": False, "error": f"Cannot background session in status '{session.status}'"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        _set_session_signal(str(session.id), "background")
+        return Response({"ok": True})
+
+    @extend_schema(
+        summary="Stop design generation",
+        description="Signal the running design task to stop.",
+        tags=["Design"],
+        responses={200: {"type": "object", "properties": {"ok": {"type": "boolean"}}}},
+    )
+    @action(detail=True, methods=["post"], url_path="stop")
+    def stop(self, request, pk=None):
+        """Stop design generation."""
+        from api.services.design.tools import _set_session_signal
+
+        session = self.get_object()
+        if session.status not in ("active", "generating", "background"):
+            return Response(
+                {"ok": False, "error": f"Cannot stop session in status '{session.status}'"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        _set_session_signal(str(session.id), "stop")
+        return Response({"ok": True})
+
+    @extend_schema(
         summary="Get current design state",
         description="Get the current design state JSON for the session.",
         tags=["Design"],
