@@ -95,7 +95,10 @@ class APIKeyView(APIView):
 class QuotaView(APIView):
     """Get tenant quota usage with tier info, credits, and feature flags."""
 
-    permission_classes = [IsAuthenticated]
+    def get_permissions(self):
+        """Allow both JWT auth and API key auth."""
+        from observability.views import IsAuthenticatedOrAPIKey
+        return [IsAuthenticatedOrAPIKey()]
 
     def get(self, request):
         tenant = getattr(request, 'tenant', None)
