@@ -530,6 +530,44 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
         self._client = None
         self._provider = None
         self._model = None
+        self._base_url = None
+
+    def _supports_thinking_param(self) -> bool:
+        """Check if the current provider supports the 'thinking' parameter.
+
+        DashScope's Anthropic-compatible API does not support the thinking
+        parameter combined with tool_choice. Only native Anthropic API
+        supports it.
+
+        Returns:
+            `bool`:
+                True if the provider supports the thinking parameter.
+        """
+        if self._provider == "anthropic":
+            return True
+        # DashScope (minimax with dashscope base_url), SiliconFlow, ZhiPu
+        # do not reliably support the thinking parameter.
+        return False
+
+    def _get_tool_choice(self, desired: dict) -> dict:
+        """Get appropriate tool_choice value for the current provider.
+
+        DashScope's Anthropic-compatible API with thinking models does not
+        support tool_choice set to 'any', 'tool', or object types.
+        Fall back to 'auto' for non-native-Anthropic providers.
+
+        Args:
+            desired (`dict`):
+                The desired tool_choice value (e.g. {"type": "any"}).
+
+        Returns:
+            `dict`:
+                The tool_choice value to use.
+        """
+        if self._provider == "anthropic":
+            return desired
+        # DashScope thinking models only support tool_choice=auto
+        return {"type": "auto"}
 
     def _get_llm(self):
         """Lazy-load LLM client from centralized config.
@@ -564,6 +602,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                     self._client = Anthropic(api_key=api_key, base_url=base_url)
                 self._provider = provider
                 self._model = model
+                self._base_url = base_url
                 logger.info(f"[LLM] Using Anthropic-compatible API: {model}")
                 return self._client, self._provider
             elif provider in ("openai",):
@@ -571,6 +610,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                 self._client = OpenAI(api_key=api_key, base_url=base_url)
                 self._provider = provider
                 self._model = model
+                self._base_url = base_url
                 logger.info(f"[LLM] Using OpenAI-compatible API: {model}")
                 return self._client, self._provider
             else:
@@ -610,8 +650,9 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
         if aa_memory_context:
             sessions = aa_memory_context.get("sessions", [])
             facts = aa_memory_context.get("facts", [])
+            summaries = aa_memory_context.get("summaries", [])
 
-            if sessions or facts:
+            if sessions or facts or summaries:
                 memory_section = "\n\n## 用户背景信息（仅供参考）\n\n"
                 memory_section += (
                     "**重要规则**：以下信息仅作为背景了解。"
@@ -629,6 +670,12 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                     memory_section += "### 历史对话主题\n"
                     for s in sessions:
                         memory_section += f"- [{s['date']}] {s['topic']}（{s['turns']}条消息）\n"
+                    memory_section += "\n"
+
+                if summaries:
+                    memory_section += "### 近期对话摘要\n"
+                    for summary in summaries:
+                        memory_section += f"- {summary}\n"
                     memory_section += "\n"
 
                 system_content += memory_section
@@ -662,7 +709,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
         # Pure-text sliding window: no tool_use/tool_result replay.
         # Current requirement state is already in system prompt, so history
         # only needs conversational context (last N rounds).
-        _MAX_HISTORY_ROUNDS = 5  # 5 rounds = 10 messages
+        _MAX_HISTORY_ROUNDS = 10  # 10 rounds = 20 messages
         text_pairs: list[tuple[str, str | None]] = []
         idx = 0
         while idx < len(conversation_history):
@@ -1025,14 +1072,17 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                     # Build tools list - 使用新的 feature_decisions 工具
                     tools = [FEATURE_DECISIONS_TOOL]
 
-                    response = client.messages.create(
+                    create_kwargs = dict(
                         model=self._model,
                         system=system_message,
                         messages=api_messages,
                         max_tokens=4096,
                         tools=tools,
-                        tool_choice={"type": "any"},
+                        tool_choice=self._get_tool_choice({"type": "any"}),
                     )
+                    if self._supports_thinking_param():
+                        create_kwargs["thinking"] = {"type": "disabled"}
+                    response = client.messages.create(**create_kwargs)
 
                     # Check if response contains tool_use
                     has_tool_use = any(
@@ -1058,14 +1108,17 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                             return parsed
                 else:
                     # OpenAI-compatible API with function calling
-                    response = client.chat.completions.create(
+                    openai_kwargs = dict(
                         model=self._model,
                         messages=messages,
                         temperature=0.7,
                         max_tokens=4096,
                         tools=_OPENAI_FEATURE_DECISIONS_TOOLS,
-                        tool_choice={"type": "function", "function": {"name": "feature_decisions"}},
+                        tool_choice=self._get_tool_choice({"type": "function", "function": {"name": "feature_decisions"}}),
                     )
+                    if self._supports_thinking_param():
+                        openai_kwargs["thinking"] = {"type": "disabled"}
+                    response = client.chat.completions.create(**openai_kwargs)
                     msg = response.choices[0].message
                     # Check for tool calls
                     if msg.tool_calls:
@@ -1245,7 +1298,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
         for attempt in range(2):
             try:
                 logger.info(f"[retry_extract] Attempt {attempt + 1}/2")
-                resp = client.messages.create(
+                extract_kwargs = dict(
                     model=self._model,
                     system="你是一个需求提取助手，从对话内容中精确提取需求列表和交付标准。",
                     messages=[
@@ -1253,8 +1306,12 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                     ],
                     max_tokens=4096,
                     tools=[_REQUIREMENTS_EXTRACTION_TOOL],
-                    tool_choice={"type": "tool", "name": "save_requirements"},
+                    tool_choice=self._get_tool_choice({"type": "tool", "name": "save_requirements"}),
                     stream=False,
+                )
+                if self._supports_thinking_param():
+                    extract_kwargs["thinking"] = {"type": "disabled"}
+                resp = client.messages.create(**extract_kwargs
                 )
                 for block in resp.content:
                     if block.type == 'tool_use' and block.name == 'save_requirements':
@@ -1387,15 +1444,18 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                     loop_count += 1
 
                     t_api_call = _time.monotonic()
-                    stream = client.messages.create(
+                    stream_kwargs = dict(
                         model=self._model,
                         system=system_message,
                         messages=api_messages,
                         max_tokens=4096,
                         tools=all_tools,
                         stream=True,
-                        tool_choice={"type": "any"},
+                        tool_choice=self._get_tool_choice({"type": "any"}),
                     )
+                    if self._supports_thinking_param():
+                        stream_kwargs["thinking"] = {"type": "disabled"}
+                    stream = client.messages.create(**stream_kwargs)
                     logger.info(
                         "[chat_service][perf] api_create loop=%d: %.2fs (model=%s, provider=%s)",
                         loop_count, _time.monotonic() - t_api_call, self._model, provider,
@@ -1736,15 +1796,18 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                 # OpenAI-compatible API with function calling (streaming)
                 # Note: OpenAI path does NOT support agentic loop (only feature_decisions)
                 t_api_call = _time.monotonic()
-                stream = client.chat.completions.create(
+                openai_stream_kwargs = dict(
                     model=self._model,
                     messages=messages,
                     temperature=0.7,
                     max_tokens=4096,
                     stream=True,
                     tools=_OPENAI_FEATURE_DECISIONS_TOOLS,
-                    tool_choice={"type": "function", "function": {"name": "feature_decisions"}},
+                    tool_choice=self._get_tool_choice({"type": "function", "function": {"name": "feature_decisions"}}),
                 )
+                if self._supports_thinking_param():
+                    openai_stream_kwargs["thinking"] = {"type": "disabled"}
+                stream = client.chat.completions.create(**openai_stream_kwargs)
                 logger.info(
                     "[chat_service][perf] openai_api_create: %.2fs (model=%s, provider=%s)",
                     _time.monotonic() - t_api_call, self._model, provider,
