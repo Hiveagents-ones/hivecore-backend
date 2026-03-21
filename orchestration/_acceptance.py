@@ -953,20 +953,30 @@ class AcceptanceValidator:
                 base_url=base_url, api_key=api_key,
             )
 
-            response = await asyncio.wait_for(
-                client.messages.create(
-                    model=model,
-                    max_tokens=4096,
-                    thinking={"type": "disabled"},
-                    messages=[
-                        {"role": "user", "content": scoring_prompt},
-                    ],
-                    tools=[tool_def],
-                    tool_choice={
-                        "type": "tool",
-                        "name": "submit_acceptance_result",
-                    },
+            # DashScope's Anthropic-compatible API does not support
+            # tool_choice + thinking parameter combination.
+            _is_native_anthropic = (
+                "anthropic.com" in base_url
+                or "api.anthropic.com" in base_url
+            )
+            create_kwargs = dict(
+                model=model,
+                max_tokens=4096,
+                messages=[
+                    {"role": "user", "content": scoring_prompt},
+                ],
+                tools=[tool_def],
+                tool_choice=(
+                    {"type": "tool", "name": "submit_acceptance_result"}
+                    if _is_native_anthropic
+                    else {"type": "auto"}
                 ),
+            )
+            if _is_native_anthropic:
+                create_kwargs["thinking"] = {"type": "disabled"}
+
+            response = await asyncio.wait_for(
+                client.messages.create(**create_kwargs),
                 timeout=60,
             )
 
