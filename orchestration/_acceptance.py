@@ -283,8 +283,9 @@ class AcceptanceValidator:
             message="验收准备：分析项目并搭建验证环境...",
         )
 
-        # ── Deterministic pre-step: install project deps ──────────
+        # ── Deterministic pre-steps ─────────────────────────────────
         await self._auto_install_deps()
+        await self._auto_install_validation_tools()
 
         # ── LLM-driven prep ───────────────────────────────────────
         prep_prompt = (
@@ -304,26 +305,18 @@ class AcceptanceValidator:
             "### Step 1: Identify project type and tech stack\n"
             "Read key files (package.json, requirements.txt, index.html, "
             "etc.) to understand what this project is.\n\n"
-            "### Step 2: Install any extra validation tools you need\n"
-            "**IMPORTANT**: You are running in a China VPC network. "
-            "npm default registry (registry.npmjs.org) is unreachable. "
-            "Always add `--registry https://registry.npmmirror.com` "
-            "to ALL npm/npx commands.\n\n"
-            "You are a non-root user with sudo access. "
-            "Use **sudo** for global installs:\n"
-            "   - `sudo npm install -g playwright "
-            "--registry https://registry.npmmirror.com && "
-            "npx playwright install --with-deps chromium` "
-            "(for web UI screenshots)\n"
-            "   - `pip3 install --break-system-packages httpie` "
-            "(for API testing)\n"
-            "   - `sudo apt-get install -y <package>` (system tools)\n\n"
-            "   Do NOT use local `npm install <tool>` — the delivery "
-            "directory may have its own node_modules that shadows or "
-            "conflicts with local installs. Always use "
-            "`sudo npm install -g`.\n\n"
-            "Note: Project dependencies (npm install / pip install) have "
-            "already been run automatically. Focus on validation tools.\n\n"
+            "### Step 2: Validation tools (already installed)\n"
+            "The following tools have been **pre-installed** for you:\n"
+            "- **playwright** + **chromium** (for web UI screenshots "
+            "and browser testing)\n"
+            "- Project dependencies (npm install / pip install)\n\n"
+            "Do NOT reinstall them. Just use them directly:\n"
+            "- `npx playwright screenshot http://localhost:PORT "
+            "screenshot.png`\n"
+            "- `npx playwright test` (if test files exist)\n\n"
+            "If you need additional tools, use "
+            "`--registry https://registry.npmmirror.com` for npm "
+            "(China VPC, npmjs.org is slow).\n\n"
             "### Step 3: Start services\n"
         )
         if self._service_url:
@@ -415,12 +408,13 @@ class AcceptanceValidator:
         ]
 
         # Detect and install based on manifest files
+        _MIRROR = "--registry https://registry.npmmirror.com"
         manifests = {
-            "package-lock.json": "npm ci --ignore-scripts 2>/dev/null || npm install --ignore-scripts 2>/dev/null || true",
+            "package-lock.json": f"npm ci --ignore-scripts {_MIRROR} 2>/dev/null || npm install --ignore-scripts {_MIRROR} 2>/dev/null || true",
             "yarn.lock": "yarn install --frozen-lockfile 2>/dev/null || true",
             "pnpm-lock.yaml": "pnpm install --frozen-lockfile 2>/dev/null || true",
-            "package.json": "npm install --ignore-scripts 2>/dev/null || true",
-            "requirements.txt": "pip3 install --break-system-packages -r requirements.txt 2>/dev/null || true",
+            "package.json": f"npm install --ignore-scripts {_MIRROR} 2>/dev/null || true",
+            "requirements.txt": "pip3 install --break-system-packages -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt 2>/dev/null || true",
             "Pipfile": "pip3 install --break-system-packages pipenv 2>/dev/null && pipenv install 2>/dev/null || true",
             "Gemfile": "bundle install 2>/dev/null || true",
         }
@@ -442,6 +436,36 @@ class AcceptanceValidator:
             logger.info("Auto-install deps done (rc=%s)", proc.returncode)
         except Exception as exc:
             logger.warning("Auto-install deps failed: %s", exc)
+
+    async def _auto_install_validation_tools(self) -> None:
+        """Install validation tools (playwright, chromium) deterministically.
+
+        Runs before the LLM prep phase so the LLM doesn't need to
+        install these itself (which is slow and unreliable).
+        """
+        _MIRROR = "https://registry.npmmirror.com"
+        script = (
+            # Set npm registry globally for this session
+            f"npm config set registry {_MIRROR} && "
+            # Install playwright globally
+            f"sudo npm install -g playwright --registry {_MIRROR} 2>&1 | tail -5 && "
+            # Install chromium browser
+            "npx playwright install --with-deps chromium 2>&1 | tail -5"
+        )
+        try:
+            logger.info("Auto-installing validation tools (playwright + chromium)...")
+            proc = await asyncio.create_subprocess_shell(
+                script,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.wait()
+            logger.info(
+                "Auto-install validation tools done (rc=%s)",
+                proc.returncode,
+            )
+        except Exception as exc:
+            logger.warning("Auto-install validation tools failed: %s", exc)
 
     # ------------------------------------------------------------------
     # Phase 2: Validation
