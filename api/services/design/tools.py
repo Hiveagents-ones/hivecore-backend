@@ -19,7 +19,11 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, Literal
 
 from asgiref.sync import sync_to_async
 
-from observability.pubsub import publish_design_operation, publish_design_completed
+from observability.pubsub import (
+    publish_design_operation,
+    publish_design_completed,
+    publish_design_status_change,
+)
 
 from .cache_manager import DesignCacheManager
 from .context_provider import (
@@ -39,6 +43,78 @@ if TYPE_CHECKING:
     from api.models import Conversation, DesignSession, Project
 
 logger = logging.getLogger(__name__)
+
+
+# ============================================================
+# Redis-based signal helpers for cooperative cancellation
+# ============================================================
+
+_SIGNAL_TTL = 600  # 10 minutes
+
+
+def _get_redis_client():
+    """Get Redis client (lazy import, returns None when unavailable)."""
+    try:
+        from django.conf import settings
+        import redis
+
+        redis_url = getattr(settings, "REDIS_URL", None)
+        if not redis_url:
+            return None
+        return redis.from_url(redis_url)
+    except (ImportError, Exception):
+        return None
+
+
+def _get_session_signal(session_id: str) -> str | None:
+    """Check Redis for a stop or background signal.
+
+    Returns:
+        'stop', 'background', or None.  stop takes priority.
+    """
+    client = _get_redis_client()
+    if not client:
+        return None
+    try:
+        if client.exists(f"design:stop:{session_id}"):
+            return "stop"
+        if client.exists(f"design:bg:{session_id}"):
+            return "background"
+    except Exception:
+        pass
+    return None
+
+
+def _set_session_signal(session_id: str, signal: str) -> None:
+    """Set a cooperative signal for the running design task.
+
+    Args:
+        session_id: Design session UUID string.
+        signal: 'stop' or 'background'.
+    """
+    client = _get_redis_client()
+    if not client:
+        return
+    try:
+        if signal == "stop":
+            client.set(f"design:stop:{session_id}", "1", ex=_SIGNAL_TTL)
+            # stop supersedes background
+            client.delete(f"design:bg:{session_id}")
+        elif signal == "background":
+            client.set(f"design:bg:{session_id}", "1", ex=_SIGNAL_TTL)
+    except Exception:
+        logger.warning("Failed to set session signal %s for %s", signal, session_id)
+
+
+def _clear_session_signals(session_id: str) -> None:
+    """Remove all cooperative signals for a session."""
+    client = _get_redis_client()
+    if not client:
+        return
+    try:
+        client.delete(f"design:stop:{session_id}", f"design:bg:{session_id}")
+    except Exception:
+        pass
 
 
 # Tool definition for LLM (used in chat_service feature_decisions)
@@ -644,6 +720,12 @@ async def design_prototype_tool(
     op_stream = _stream_design_ops_text(system_prompt, user_prompt, llm_client)
 
     try:
+        # Cooperative cancellation state
+        is_background = False
+        is_stopped = False
+        op_count = 0
+        session_id_str = str(session.id)
+
         # Unified operation consumer loop
         async for op in op_stream:
             result = state_manager.apply_operation(op)
@@ -654,90 +736,142 @@ async def design_prototype_tool(
 
             # Increment in-memory version for each operation
             session.version += 1
+            op_count += 1
 
-            # Push SSE event (non-blocking)
-            try:
-                publish_design_operation(
-                    design_session_id=str(session.id),
-                    tenant_id=tenant_id,
-                    operation=op,
-                    version=session.version,
-                    project_id=str(project_id),
+            # Push SSE event — skip publish when in background mode (reduce Centrifugo load)
+            if not is_background:
+                try:
+                    publish_design_operation(
+                        design_session_id=session_id_str,
+                        tenant_id=tenant_id,
+                        operation=op,
+                        version=session.version,
+                        project_id=str(project_id),
+                    )
+                except Exception as pub_err:
+                    logger.warning(f"Failed to publish design operation: {pub_err}")
+
+                # Yield streaming response
+                yield ToolResponse(
+                    content=json.dumps(op, ensure_ascii=False),
+                    is_streaming=True,
+                    is_last=False,
                 )
-            except Exception as pub_err:
-                logger.warning(f"Failed to publish design operation: {pub_err}")
-
-            # Yield streaming response
-            yield ToolResponse(
-                content=json.dumps(op, ensure_ascii=False),
-                is_streaming=True,
-                is_last=False,
-            )
 
             # Check if done
             if op.get("event") == "done":
                 break
 
-        # Save final state
+            # Check cooperative signals every 5 operations
+            if op_count % 5 == 0:
+                signal = _get_session_signal(session_id_str)
+                if signal == "stop":
+                    logger.info("[design] Stop signal received for session %s", session_id_str)
+                    is_stopped = True
+                    break
+                elif signal == "background" and not is_background:
+                    logger.info("[design] Background signal received for session %s", session_id_str)
+                    is_background = True
+                    session.status = "background"
+                    await sync_to_async(session.save)(update_fields=["status", "updated_at"])
+                    publish_design_status_change(
+                        design_session_id=session_id_str,
+                        tenant_id=tenant_id,
+                        new_status="background",
+                        version=session.version,
+                        project_id=str(project_id),
+                    )
+
+        # Save final state (always, even on stop)
         await sync_to_async(state_manager.save)()
 
-        # Mark session as completed
-        session.is_streaming = False
-        session.status = "completed"
-        await sync_to_async(session.save)(
-            update_fields=["is_streaming", "status", "updated_at"]
-        )
+        # Clear cooperative signals
+        _clear_session_signals(session_id_str)
 
-        state = state_manager.get_state()
+        if is_stopped:
+            # Stopped: partial result
+            session.is_streaming = False
+            session.status = "stopped"
+            await sync_to_async(session.save)(
+                update_fields=["is_streaming", "status", "updated_at"]
+            )
+            publish_design_status_change(
+                design_session_id=session_id_str,
+                tenant_id=tenant_id,
+                new_status="stopped",
+                version=session.version,
+                project_id=str(project_id),
+            )
+            state = state_manager.get_state()
+            yield ToolResponse(
+                content=f"设计已停止（部分完成），共 {len(state.get('pages', []))} 个页面，{len(state.get('elements', {}))} 个元素。",
+                metadata={
+                    "session_id": session_id_str,
+                    "version": session.version,
+                    "epgz_url": None,
+                },
+                is_streaming=True,
+                is_last=True,
+            )
+        else:
+            # Completed (normal or background)
+            session.is_streaming = False
+            session.status = "completed"
+            await sync_to_async(session.save)(
+                update_fields=["is_streaming", "status", "updated_at"]
+            )
 
-        # Yield final response FIRST (before EPGZ generation/upload)
-        yield ToolResponse(
-            content=f"设计已完成，共 {len(state.get('pages', []))} 个页面，{len(state.get('elements', {}))} 个元素。",
-            metadata={
-                "session_id": str(session.id),
-                "version": session.version,
-                "epgz_url": None,
-            },
-            is_streaming=True,
-            is_last=True,
-        )
+            state = state_manager.get_state()
 
-        # Generate EPGZ file, upload to S3, and cache locally
-        epgz_url, epgz_cache_path = await _generate_upload_and_cache_epgz(
-            session=session,
-            state_manager=state_manager,
-            tenant_id=tenant_id,
-            project_id=str(project_id),
-        )
+            # Yield final response FIRST (before EPGZ generation/upload)
+            yield ToolResponse(
+                content=f"设计已完成，共 {len(state.get('pages', []))} 个页面，{len(state.get('elements', {}))} 个元素。",
+                metadata={
+                    "session_id": session_id_str,
+                    "version": session.version,
+                    "epgz_url": None,
+                },
+                is_streaming=True,
+                is_last=True,
+            )
 
-        # Update session with URLs/paths
-        update_fields = ["updated_at"]
-        if epgz_url:
-            session.epgz_url = epgz_url
-            update_fields.append("epgz_url")
-        if epgz_cache_path:
-            session.pen_file_path = epgz_cache_path
-            update_fields.append("pen_file_path")
+            # Generate EPGZ file, upload to S3, and cache locally
+            epgz_url, epgz_cache_path = await _generate_upload_and_cache_epgz(
+                session=session,
+                state_manager=state_manager,
+                tenant_id=tenant_id,
+                project_id=str(project_id),
+            )
 
-        if len(update_fields) > 1:
-            await sync_to_async(session.save)(update_fields=update_fields)
+            # Update session with URLs/paths
+            update_fields = ["updated_at"]
+            if epgz_url:
+                session.epgz_url = epgz_url
+                update_fields.append("epgz_url")
+            if epgz_cache_path:
+                session.pen_file_path = epgz_cache_path
+                update_fields.append("pen_file_path")
 
-        # Publish completion event via Redis
-        publish_design_completed(
-            design_session_id=str(session.id),
-            tenant_id=tenant_id,
-            version=session.version,
-            epgz_url=epgz_url or "",
-            page_count=len(state.get("pages", [])),
-            element_count=len(state.get("elements", {})),
-            project_id=str(project_id),
-        )
+            if len(update_fields) > 1:
+                await sync_to_async(session.save)(update_fields=update_fields)
+
+            # Publish completion event via Redis
+            publish_design_completed(
+                design_session_id=session_id_str,
+                tenant_id=tenant_id,
+                version=session.version,
+                epgz_url=epgz_url or "",
+                page_count=len(state.get("pages", [])),
+                element_count=len(state.get("elements", {})),
+                project_id=str(project_id),
+            )
 
     except Exception as e:
         logger.exception("Error in design_prototype_tool")
 
         session.is_streaming = False
         await sync_to_async(session.save)(update_fields=["is_streaming", "updated_at"])
+        _clear_session_signals(str(session.id))
 
         yield ToolResponse(
             content=f"设计生成过程中出错: {str(e)}",

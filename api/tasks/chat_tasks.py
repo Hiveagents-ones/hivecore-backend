@@ -606,6 +606,24 @@ def chat_stream_task(
                             conversation.project = project
                             conversation.save(update_fields=['project'])
 
+                        # Stop any running generation before dispatching new task
+                        if session_id:
+                            from api.services.design.tools import (
+                                _set_session_signal,
+                                _clear_session_signals,
+                            )
+                            from api.models import DesignSession as _DS2
+                            _cur = _DS2.objects.filter(id=session_id).values_list("status", flat=True).first()
+                            if _cur in ("generating", "background", "active"):
+                                _set_session_signal(session_id, "stop")
+                                import time as _time
+                                for _ in range(10):  # poll up to 5s
+                                    _time.sleep(0.5)
+                                    _st = _DS2.objects.filter(id=session_id).values_list("status", flat=True).first()
+                                    if _st in ("stopped", "completed", None):
+                                        break
+                                _clear_session_signals(session_id)
+
                         # Kick off independent design task
                         design_prototype_task.delay(
                             conversation_id=conversation.id,
@@ -824,6 +842,14 @@ def design_prototype_task(
         from api.services.design.tools import design_prototype_tool
 
         logger.info("[design_task] Starting: action=%s, session=%s, conv=%d", action, session_id, conversation_id)
+
+        # Record Celery task ID and set status to generating
+        if session_id:
+            from api.models import DesignSession
+            DesignSession.objects.filter(id=session_id).update(
+                celery_task_id=self.request.id or "",
+                status="generating",
+            )
 
         loop = asyncio.new_event_loop()
         try:
