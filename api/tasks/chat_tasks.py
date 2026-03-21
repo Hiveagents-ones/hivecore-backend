@@ -13,6 +13,74 @@ from celery import shared_task
 logger = logging.getLogger(__name__)
 
 
+def _save_single_requirement(conversation, req_data):
+    """Save or update a single requirement to DB and return its serialised form.
+
+    Returns:
+        dict with 'id', 'content', etc. or None on failure.
+    """
+    from api.models import DeliveryStandard, Requirement
+
+    content = req_data.get('content')
+    if not content:
+        return None
+
+    req_id = req_data.get('id')
+    req_type = req_data.get('type', 'requirement')
+    role = req_data.get('role') or ''
+    delivery_standards = req_data.get('delivery_standards', [])
+
+    try:
+        if req_id:
+            try:
+                requirement = Requirement.objects.get(id=req_id, conversation=conversation)
+                requirement.content = content
+                requirement.type = req_type
+                requirement.role = role
+                requirement.save()
+                requirement.delivery_standards.all().delete()
+                action = 'updated'
+            except Requirement.DoesNotExist:
+                requirement = Requirement.objects.create(
+                    conversation=conversation,
+                    content=content,
+                    type=req_type,
+                    role=role,
+                )
+                action = 'created'
+        else:
+            requirement = Requirement.objects.create(
+                conversation=conversation,
+                content=content,
+                type=req_type,
+                role=role,
+            )
+            action = 'created'
+
+        for idx, ds_content in enumerate(delivery_standards):
+            if isinstance(ds_content, str) and ds_content.strip():
+                DeliveryStandard.objects.create(
+                    requirement=requirement,
+                    content=ds_content,
+                    order=idx,
+                )
+
+        return {
+            'id': requirement.id,
+            'content': requirement.content,
+            'type': requirement.type,
+            'role': requirement.role,
+            'delivery_standards': [
+                {'id': ds.id, 'content': ds.content, 'order': ds.order}
+                for ds in requirement.delivery_standards.all()
+            ],
+            '_action': action,
+        }
+    except Exception:
+        logger.warning("[chat_task] Failed to save requirement: %s", content[:60], exc_info=True)
+        return None
+
+
 def _publish(client, channel: str, event_type: str, data: dict) -> None:
     """Publish a single event to Centrifugo.
 
@@ -217,6 +285,12 @@ def chat_stream_task(
     t_first_requirement = None
     _pending_design_decisions = None
 
+    # ── Requirements progressive save state ──
+    _requirements_created: list[dict] = []
+    _requirements_updated: list[dict] = []
+    _saved_requirement_ids: set[int] = set()
+    _tool_use_input_backfilled = None
+
     try:
         for event in chat_service.chat_stream(
             history,
@@ -276,6 +350,49 @@ def chat_stream_task(
                 requirements_data = event.get('requirements', [])
                 pub('requirements', {'requirements': requirements_data})
 
+            elif event['type'] == 'requirements_final':
+                # ── Save requirements to DB immediately (before done) ──
+                reqs_final = event.get('requirements', [])
+                tool_use_id = event.get('tool_use_id', '')
+                tool_use_input = event.get('tool_use_input')
+                logger.info("[chat_task] requirements_final: saving %d requirements (conv=%d)", len(reqs_final), conversation_id)
+                for req in reqs_final:
+                    saved = _save_single_requirement(conversation, req)
+                    if saved:
+                        action = saved.pop('_action', 'created')
+                        if action == 'created':
+                            _requirements_created.append(saved)
+                        else:
+                            _requirements_updated.append(saved)
+                        _saved_requirement_ids.add(saved['id'])
+
+                # Backfill tool_use_input with real DB IDs
+                if tool_use_input and isinstance(tool_use_input, dict) and 'requirements' in tool_use_input:
+                    all_processed = _requirements_created + _requirements_updated
+                    for req_input in tool_use_input['requirements']:
+                        if req_input.get('id') is None and req_input.get('content'):
+                            for processed in all_processed:
+                                if processed['content'] == req_input['content']:
+                                    req_input['id'] = processed['id']
+                                    break
+                    _tool_use_input_backfilled = tool_use_input
+
+                # Ensure project.main_conversation is set
+                project = conversation.project
+                if project and not project.main_conversation_id:
+                    project.main_conversation = conversation
+                    project.save(update_fields=['main_conversation'])
+
+                # Publish requirements with DB IDs to frontend
+                pub('requirements_saved', {
+                    'requirements_created': _requirements_created,
+                    'requirements_updated': _requirements_updated,
+                })
+                logger.info(
+                    "[chat_task] requirements saved: created=%d, updated=%d (conv=%d)",
+                    len(_requirements_created), len(_requirements_updated), conversation_id,
+                )
+
             elif event['type'] == 'done':
                 t_stream_done = time.monotonic()
                 logger.info(
@@ -287,10 +404,9 @@ def chat_stream_task(
                 )
 
                 full_content = event['content']
-                requirements_data = event.get('requirements', [])
                 completeness_assessment = event.get('completeness_assessment')
                 tool_use_id = event.get('tool_use_id', '')
-                tool_use_input = event.get('tool_use_input')
+                tool_use_input = _tool_use_input_backfilled or event.get('tool_use_input')
 
                 # ── Resolve project ─────────────────────────────────
                 project = conversation.project
@@ -317,114 +433,43 @@ def chat_stream_task(
                 except Exception as e:
                     logger.warning("Failed to save assistant message to AA memory: %s", e)
 
-                # ── Process requirements (incremental) ──────────────
-                requirements_created = []
-                requirements_updated = []
-                returned_ids = set()
+                # ── Fallback: save requirements if requirements_final was missed ──
+                requirements_created = list(_requirements_created)
+                requirements_updated = list(_requirements_updated)
+                if not _saved_requirement_ids:
+                    # requirements_final event was never received — save now
+                    requirements_data = event.get('requirements', [])
+                    if requirements_data:
+                        logger.info("[chat_task] Fallback: saving %d requirements in done handler (conv=%d)",
+                                    len(requirements_data), conversation_id)
+                        for req in requirements_data:
+                            saved = _save_single_requirement(conversation, req)
+                            if saved:
+                                action = saved.pop('_action', 'created')
+                                if action == 'created':
+                                    requirements_created.append(saved)
+                                else:
+                                    requirements_updated.append(saved)
 
-                if requirements_data:
-                    for req in requirements_data:
-                        if not req.get('content'):
-                            continue
+                # Backfill tool_use_input with real DB IDs
+                if tool_use_input and isinstance(tool_use_input, dict) and 'requirements' in tool_use_input:
+                    all_processed = requirements_created + requirements_updated
+                    id_updated = False
+                    for req_input in tool_use_input['requirements']:
+                        if req_input.get('id') is None and req_input.get('content'):
+                            for processed in all_processed:
+                                if processed['content'] == req_input['content']:
+                                    req_input['id'] = processed['id']
+                                    id_updated = True
+                                    break
+                    if id_updated:
+                        assistant_message.tool_use_input = tool_use_input
+                        assistant_message.save(update_fields=['tool_use_input'])
 
-                        req_id = req.get('id')
-
-                        if req_id:
-                            returned_ids.add(req_id)
-                            try:
-                                requirement = Requirement.objects.get(id=req_id, conversation=conversation)
-                                requirement.content = req['content']
-                                requirement.type = req.get('type', 'requirement')
-                                requirement.role = req.get('role') or ''
-                                requirement.save()
-                                requirement.delivery_standards.all().delete()
-                                for idx, ds_content in enumerate(req.get('delivery_standards', [])):
-                                    DeliveryStandard.objects.create(
-                                        requirement=requirement,
-                                        content=ds_content,
-                                        order=idx,
-                                    )
-                                requirements_updated.append({
-                                    'id': requirement.id,
-                                    'content': requirement.content,
-                                    'type': requirement.type,
-                                    'role': requirement.role,
-                                    'delivery_standards': [
-                                        {'id': ds.id, 'content': ds.content, 'order': ds.order}
-                                        for ds in requirement.delivery_standards.all()
-                                    ],
-                                })
-                            except Requirement.DoesNotExist:
-                                req_id = None
-
-                        if not req_id:
-                            existing_req = Requirement.objects.filter(
-                                conversation=conversation,
-                                content=req['content'],
-                            ).first()
-                            if existing_req:
-                                existing_req.type = req.get('type', 'requirement')
-                                existing_req.role = req.get('role') or ''
-                                existing_req.save()
-                                existing_req.delivery_standards.all().delete()
-                                for idx, ds_content in enumerate(req.get('delivery_standards', [])):
-                                    DeliveryStandard.objects.create(
-                                        requirement=existing_req,
-                                        content=ds_content,
-                                        order=idx,
-                                    )
-                                requirements_updated.append({
-                                    'id': existing_req.id,
-                                    'content': existing_req.content,
-                                    'type': existing_req.type,
-                                    'delivery_standards': [
-                                        {'id': ds.id, 'content': ds.content, 'order': ds.order}
-                                        for ds in existing_req.delivery_standards.all()
-                                    ],
-                                })
-                            else:
-                                requirement = Requirement.objects.create(
-                                    conversation=conversation,
-                                    content=req['content'],
-                                    type=req.get('type', 'requirement'),
-                                    role=req.get('role') or '',
-                                )
-                                for idx, ds_content in enumerate(req.get('delivery_standards', [])):
-                                    DeliveryStandard.objects.create(
-                                        requirement=requirement,
-                                        content=ds_content,
-                                        order=idx,
-                                    )
-                                requirements_created.append({
-                                    'id': requirement.id,
-                                    'content': requirement.content,
-                                    'type': requirement.type,
-                                    'role': requirement.role,
-                                    'delivery_standards': [
-                                        {'id': ds.id, 'content': ds.content, 'order': ds.order}
-                                        for ds in requirement.delivery_standards.all()
-                                    ],
-                                })
-
-                    # Backfill tool_use_input with real DB IDs
-                    if tool_use_input and isinstance(tool_use_input, dict) and 'requirements' in tool_use_input:
-                        id_updated = False
-                        all_processed = requirements_created + requirements_updated
-                        for req_input in tool_use_input['requirements']:
-                            if req_input.get('id') is None and req_input.get('content'):
-                                for processed in all_processed:
-                                    if processed['content'] == req_input['content']:
-                                        req_input['id'] = processed['id']
-                                        id_updated = True
-                                        break
-                        if id_updated:
-                            assistant_message.tool_use_input = tool_use_input
-                            assistant_message.save(update_fields=['tool_use_input'])
-
-                    # Ensure project.main_conversation is set
-                    if project and not project.main_conversation_id:
-                        project.main_conversation = conversation
-                        project.save(update_fields=['main_conversation'])
+                # Ensure project.main_conversation is set
+                if project and not project.main_conversation_id:
+                    project.main_conversation = conversation
+                    project.save(update_fields=['main_conversation'])
 
                 # ── Completeness assessment / project metadata ──────
                 artifact_type = event.get('artifact_type')
@@ -481,7 +526,7 @@ def chat_stream_task(
                     conversation_id,
                 )
 
-                # ── Publish done event ──────────────────────────────
+                # ── Publish done event (lightweight confirmation) ──
                 done_data = {
                     'user_message': {'id': user_message.id, 'type': 'user', 'content': content},
                     'assistant_message': {'id': assistant_message.id, 'type': 'assistant', 'content': full_content},
@@ -493,17 +538,91 @@ def chat_stream_task(
                 }
                 pub('done', done_data)
 
-                # ── Design prototype: after done so requirements are saved,
-                # but still inside the stream loop so Centrifugo subscription
-                # is alive for design_session_ready / design_done events ──
-                if _pending_design_decisions and _pending_design_decisions.get('generate_prototype'):
-                    _handle_design_prototype(
-                        decisions=_pending_design_decisions,
-                        user_content=content,
-                        conversation=conversation,
-                        tenant_id=tenant_id,
-                        pub=pub,
+                # ── Async memory tasks (zero TTFT impact) ─────────
+                try:
+                    from api.tasks.memory_tasks import (
+                        extract_facts_task,
+                        summarize_session_task,
                     )
+                    extract_facts_task.delay(
+                        conversation_id=conversation_id,
+                        user_id=user_id,
+                        user_content=content,
+                        assistant_content=full_content,
+                    )
+                    summarize_session_task.delay(
+                        conversation_id=conversation_id,
+                        user_id=user_id,
+                    )
+                except Exception:
+                    logger.warning(
+                        "[chat_task] Failed to schedule memory tasks (conv=%d)",
+                        conversation_id,
+                        exc_info=True,
+                    )
+
+                # ── Design prototype: decoupled as independent Celery task ──
+                if _pending_design_decisions and _pending_design_decisions.get('generate_prototype'):
+                    try:
+                        action = _pending_design_decisions.get('prototype_action', 'create')
+                        target_elements = _pending_design_decisions.get('target_elements')
+
+                        # Build instructions
+                        if action == 'modify' and target_elements:
+                            parts = [f"用户要求: {content}", "", "目标元素:"]
+                            for t in target_elements:
+                                parts.append(f"  - {t.get('element_id', '?')}: {t.get('modification', '')}")
+                            instructions = "\n".join(parts)
+                        else:
+                            instructions = content
+
+                        # Pre-lookup/create DesignSession for immediate frontend notification
+                        session_id = None
+                        if action == 'modify':
+                            from api.models import DesignSession as _DS
+                            try:
+                                existing = _DS.objects.filter(
+                                    conversation=conversation,
+                                    status__in=['active', 'completed'],
+                                ).latest('updated_at')
+                                session_id = str(existing.id)
+                            except _DS.DoesNotExist:
+                                action = 'create'
+
+                        # Notify frontend via chat channel (before task starts)
+                        pub('design_start', {'action': action, 'instructions': instructions})
+                        if session_id:
+                            pub('design_session_ready', {'session_id': session_id, 'action': action})
+
+                        # Ensure project exists
+                        if not project:
+                            from tenants.models import Tenant
+                            tenant_obj = Tenant.objects.filter(pk=tenant_id).first() if tenant_id else None
+                            project = Project.objects.create(
+                                name=f"设计项目 {conversation.id}",
+                                description="自动创建的设计项目",
+                                tenant=tenant_obj,
+                            )
+                            conversation.project = project
+                            conversation.save(update_fields=['project'])
+
+                        # Kick off independent design task
+                        design_prototype_task.delay(
+                            conversation_id=conversation.id,
+                            project_id=str(project.id),
+                            tenant_id=str(project.tenant_id) if project.tenant_id else (tenant_id or ''),
+                            session_id=session_id,
+                            action=action,
+                            instructions=instructions,
+                            chat_channel=channel,
+                        )
+                        logger.info(
+                            "[chat_task] Dispatched design_prototype_task: action=%s, session=%s (conv=%d)",
+                            action, session_id, conversation_id,
+                        )
+                    except Exception:
+                        logger.exception("[chat_task] Failed to dispatch design prototype task (conv=%d)", conversation_id)
+                        pub('design_error', {'error': 'Failed to start design generation'})
                     _pending_design_decisions = None
 
             elif event['type'] == 'feature_decisions':
@@ -660,3 +779,94 @@ def _handle_design_prototype(
     except Exception as e:
         logger.exception("[chat_task] Error executing design tool")
         pub('design_error', {'error': str(e)})
+
+
+@shared_task(bind=True, ignore_result=True)
+def design_prototype_task(
+    self,
+    conversation_id: int,
+    project_id: str,
+    tenant_id: str,
+    session_id: str | None,
+    action: str,
+    instructions: str,
+    chat_channel: str = '',
+):
+    """Independent Celery task for design prototype generation.
+
+    Decoupled from chat_stream_task to avoid blocking the chat greenlet.
+    Publishes events via the design:{sessionId} Centrifugo channel.
+
+    Args:
+        conversation_id: Conversation PK.
+        project_id: Project UUID string.
+        tenant_id: Tenant UUID string.
+        session_id: Existing DesignSession UUID (for modify) or None.
+        action: 'create' or 'modify'.
+        instructions: Design instructions text.
+        chat_channel: Chat Centrifugo channel for design_session_ready fallback.
+    """
+    import asyncio
+
+    from observability.centrifugo import get_centrifugo_client
+
+    cf_client = get_centrifugo_client()
+
+    def pub_chat(event_type: str, data: dict) -> None:
+        """Publish to the original chat channel (for design_session_ready)."""
+        if cf_client and chat_channel:
+            try:
+                cf_client.publish(chat_channel, {'type': event_type, **data})
+            except Exception:
+                logger.warning("[design_task] Failed to publish %s to chat channel", event_type)
+
+    try:
+        from api.services.design.tools import design_prototype_tool
+
+        logger.info("[design_task] Starting: action=%s, session=%s, conv=%d", action, session_id, conversation_id)
+
+        loop = asyncio.new_event_loop()
+        try:
+            async def _drain():
+                async for resp in design_prototype_tool(
+                    action=action,
+                    instructions=instructions,
+                    conversation_id=str(conversation_id),
+                    project_id=project_id,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                ):
+                    if resp.content == "design_session_ready" and resp.metadata:
+                        ready_session_id = resp.metadata.get('session_id')
+                        logger.info("[design_task] design_session_ready session_id=%s", ready_session_id)
+                        # Notify frontend via chat channel (if session wasn't pre-created)
+                        pub_chat('design_session_ready', {
+                            'session_id': ready_session_id,
+                            'action': action,
+                        })
+                    elif resp.is_last:
+                        design_data = {
+                            'content': resp.content,
+                            'session_id': resp.metadata.get('session_id') if resp.metadata else None,
+                            'epgz_url': resp.metadata.get('epgz_url') if resp.metadata else None,
+                        }
+                        logger.info(
+                            "[design_task] design_done session_id=%s, epgz_url=%s",
+                            design_data.get('session_id'),
+                            (design_data.get('epgz_url') or '')[:50],
+                        )
+                        # Notify via chat channel so frontend knows design is complete
+                        pub_chat('design_done', design_data)
+                    # design_operation events are published by design_prototype_tool
+                    # directly to design:{sessionId} via publish_design_operation
+
+            loop.run_until_complete(_drain())
+        finally:
+            loop.close()
+
+    except ImportError as e:
+        logger.warning("[design_task] Design tools not available: %s", e)
+        pub_chat('design_error', {'error': 'Design tools not available'})
+    except Exception as e:
+        logger.exception("[design_task] Error executing design tool")
+        pub_chat('design_error', {'error': str(e)})

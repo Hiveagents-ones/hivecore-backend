@@ -2328,6 +2328,17 @@ class ContainerOrchestrator:
                 },
             }
 
+        # 4. reflection MCP server — self-awareness + shared memory
+        servers["reflection"] = {
+            "command": "python3",
+            "args": ["-m", "reflection.server"],
+            "env": {
+                "AGENT_ID": agent_id,
+                "SHARED_DIR": "/workspace/shared",
+                "TASK_START_TIME": str(time.time()),
+            },
+        }
+
         if not servers:
             return ""
 

@@ -1684,12 +1684,13 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                     if feature_decisions_called:
                         # Terminal tool called — yield done and return
                         content = full_text.strip()
-                        if not content and collected_completeness_assessment:
-                            assessment = collected_completeness_assessment
-                            parts = ["好的，我已收到您的需求。"]
-                            if isinstance(assessment, dict):
-                                missing = assessment.get('missing_info', [])
-                                questions = assessment.get('suggested_questions', [])
+
+                        # ── Reply guard: synthesize reply when LLM produced no text ──
+                        if not content:
+                            if collected_completeness_assessment and isinstance(collected_completeness_assessment, dict):
+                                questions = collected_completeness_assessment.get('suggested_questions', [])
+                                missing = collected_completeness_assessment.get('missing_info', [])
+                                parts = ["好的，我已收到您的需求。"]
                                 if questions:
                                     parts.append("为了更好地完善方案，想和您确认几个问题：")
                                     for q in questions[:3]:
@@ -1698,8 +1699,22 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                                     parts.append("以下信息如果能补充会更好：")
                                     for m in missing[:3]:
                                         parts.append(f"- {m}")
-                            content = "\n".join(parts)
+                                content = "\n".join(parts)
+                            elif collected_requirements:
+                                content = f"好的，我已整理了 {len(collected_requirements)} 条需求，请查看右侧列表。"
+                            else:
+                                content = "好的，我已收到您的消息。请问还有什么需要补充的吗？"
                             yield {'type': 'token', 'content': content}
+
+                        # ── Yield requirements independently before done ──
+                        if collected_requirements:
+                            yield {
+                                'type': 'requirements_final',
+                                'requirements': collected_requirements,
+                                'tool_use_id': collected_tool_use_id,
+                                'tool_use_input': collected_tool_use_input,
+                            }
+
                         yield {
                             'type': 'done',
                             'content': content,

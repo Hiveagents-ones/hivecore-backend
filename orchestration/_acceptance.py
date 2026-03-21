@@ -283,9 +283,8 @@ class AcceptanceValidator:
             message="验收准备：分析项目并搭建验证环境...",
         )
 
-        # ── Deterministic pre-steps ─────────────────────────────────
+        # ── Deterministic pre-step: install project deps ──────────
         await self._auto_install_deps()
-        await self._auto_install_validation_tools()
 
         # ── LLM-driven prep ───────────────────────────────────────
         prep_prompt = (
@@ -305,18 +304,24 @@ class AcceptanceValidator:
             "### Step 1: Identify project type and tech stack\n"
             "Read key files (package.json, requirements.txt, index.html, "
             "etc.) to understand what this project is.\n\n"
-            "### Step 2: Validation tools (already installed)\n"
-            "The following tools have been **pre-installed** for you:\n"
-            "- **playwright** + **chromium** (for web UI screenshots "
-            "and browser testing)\n"
-            "- Project dependencies (npm install / pip install)\n\n"
-            "Do NOT reinstall them. Just use them directly:\n"
-            "- `npx playwright screenshot http://localhost:PORT "
-            "screenshot.png`\n"
-            "- `npx playwright test` (if test files exist)\n\n"
-            "If you need additional tools, use "
-            "`--registry https://registry.npmmirror.com` for npm "
-            "(China VPC, npmjs.org is slow).\n\n"
+            "### Step 2: Install any extra validation tools you need\n"
+            "**CRITICAL NETWORK RULE**: You are in a China VPC. "
+            "**registry.npmjs.org is extremely slow** (30+ min for "
+            "a single package). You MUST use the China mirror for "
+            "ALL npm/npx commands:\n\n"
+            "```bash\n"
+            "# Set mirror FIRST, before any npm command\n"
+            "npm config set registry https://registry.npmmirror.com\n"
+            "# Then install tools\n"
+            "sudo npm install -g playwright\n"
+            "npx playwright install --with-deps chromium\n"
+            "```\n\n"
+            "**DO NOT** use `--registry https://registry.npmjs.org` — "
+            "it will hang for 30+ minutes.\n\n"
+            "For pip: `pip3 install --break-system-packages "
+            "-i https://pypi.tuna.tsinghua.edu.cn/simple <pkg>`\n\n"
+            "Note: Project dependencies have already been installed. "
+            "Focus on validation tools.\n\n"
             "### Step 3: Start services\n"
         )
         if self._service_url:
@@ -436,36 +441,6 @@ class AcceptanceValidator:
             logger.info("Auto-install deps done (rc=%s)", proc.returncode)
         except Exception as exc:
             logger.warning("Auto-install deps failed: %s", exc)
-
-    async def _auto_install_validation_tools(self) -> None:
-        """Install validation tools (playwright, chromium) deterministically.
-
-        Runs before the LLM prep phase so the LLM doesn't need to
-        install these itself (which is slow and unreliable).
-        """
-        _MIRROR = "https://registry.npmmirror.com"
-        script = (
-            # Set npm registry globally for this session
-            f"npm config set registry {_MIRROR} && "
-            # Install playwright globally
-            f"sudo npm install -g playwright --registry {_MIRROR} 2>&1 | tail -5 && "
-            # Install chromium browser
-            "npx playwright install --with-deps chromium 2>&1 | tail -5"
-        )
-        try:
-            logger.info("Auto-installing validation tools (playwright + chromium)...")
-            proc = await asyncio.create_subprocess_shell(
-                script,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            await proc.wait()
-            logger.info(
-                "Auto-install validation tools done (rc=%s)",
-                proc.returncode,
-            )
-        except Exception as exc:
-            logger.warning("Auto-install validation tools failed: %s", exc)
 
     # ------------------------------------------------------------------
     # Phase 2: Validation

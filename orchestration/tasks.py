@@ -167,7 +167,7 @@ async def _execute_a2a_async(
                 "project_id": project_id,
                 "conversation_id": conversation_id,
                 "requirement": execution_round.requirement_text or "",
-                "max_rounds": options.get("max_rounds", 3),
+                "max_rounds": options.get("max_rounds", 99),
                 "skip_acceptance": options.get("skip_validation", False),
                 "project_files": _collect_project_files(project),
                 "design_sessions": _collect_design_sessions(project),
@@ -283,10 +283,13 @@ async def _execute_a2a_async(
 
         # Notify frontend that delivery artifacts are persisted in DB
         # and it is safe to navigate to the delivery page.
-        sse.on_delivery_ready(
-            execution_round_id=execution_round_id,
-            project_id=project_id,
-        )
+        # Only send delivery_ready when acceptance passed — failed
+        # projects should stay on the monitoring page.
+        if result.get("success"):
+            sse.on_delivery_ready(
+                execution_round_id=execution_round_id,
+                project_id=project_id,
+            )
 
         logger.info(
             "Execution %s completed: %s",
@@ -2060,7 +2063,11 @@ def _get_llm_config(project) -> dict:
             config["anthropic_base_url"] = sandbox["ANTHROPIC_BASE_URL"]
         if sandbox.get("ANTHROPIC_AUTH_TOKEN"):
             config["anthropic_auth_token"] = sandbox["ANTHROPIC_AUTH_TOKEN"]
-        if sandbox.get("CLAUDE_CODE_MODEL"):
+        # Container-specific model override
+        container_model = os.environ.get("CONTAINER_AGENT_MODEL", "")
+        if container_model:
+            config["model"] = container_model
+        elif sandbox.get("CLAUDE_CODE_MODEL"):
             config["model"] = sandbox["CLAUDE_CODE_MODEL"]
     except Exception:
         logger.warning("Failed to load sandbox LLM config, falling back to env vars")

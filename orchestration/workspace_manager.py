@@ -939,6 +939,17 @@ _AGENT_CLAUDE_MD = """\
 - 或先设置: `npm config set registry https://registry.npmmirror.com`
 - pip: `pip install -i https://pypi.tuna.tsinghua.edu.cn/simple`
 
+## 自省与经验共享（重要）
+
+你有一个 `reflection` MCP 工具集，**必须**使用它来保持自我意识：
+
+- **任务开始时**: 调用 `get_learnings()` 查看团队经验，避免重复踩坑
+- **每 5-10 个工具调用**: 调用 `check_status()` 检查耗时，防止陷入循环
+- **发现有价值的信息时**: 调用 `record_learning()` 记录，帮助队友
+- **卡住超过 3 分钟时**: 调用 `reflect()` 进行结构化反思，调整策略
+
+示例：如果 npm install 超过 2 分钟没完成，应该立即 `reflect()` 并尝试换镜像源。
+
 ## Git 工作流
 
 工作目录是一个 git clone，remote origin 指向共享交付仓库。
@@ -989,6 +1000,15 @@ _SCAFFOLD_CLAUDE_MD = """\
 - npm: `npm install --registry https://registry.npmmirror.com`
 - 或先设置: `npm config set registry https://registry.npmmirror.com`
 - pip: `pip install -i https://pypi.tuna.tsinghua.edu.cn/simple`
+
+## 自省与经验共享（重要）
+
+你有一个 `reflection` MCP 工具集，**必须**使用它来保持自我意识：
+
+- **任务开始时**: 调用 `get_learnings()` 查看团队经验，避免重复踩坑
+- **每 5-10 个工具调用**: 调用 `check_status()` 检查耗时，防止陷入循环
+- **发现有价值的信息时**: 调用 `record_learning()` 记录，帮助队友
+- **卡住超过 3 分钟时**: 调用 `reflect()` 进行结构化反思，调整策略
 
 ## Git 工作流
 
@@ -1055,6 +1075,15 @@ _AGENT_CLAUDE_MD_MULTI = """\
 - npm: `npm install --registry https://registry.npmmirror.com`
 - 或先设置: `npm config set registry https://registry.npmmirror.com`
 - pip: `pip install -i https://pypi.tuna.tsinghua.edu.cn/simple`
+
+## 自省与经验共享（重要）
+
+你有一个 `reflection` MCP 工具集，**必须**使用它来保持自我意识：
+
+- **任务开始时**: 调用 `get_learnings()` 查看团队经验，避免重复踩坑
+- **每 5-10 个工具调用**: 调用 `check_status()` 检查耗时，防止陷入循环
+- **发现有价值的信息时**: 调用 `record_learning()` 记录，帮助队友
+- **卡住超过 3 分钟时**: 调用 `reflect()` 进行结构化反思，调整策略
 
 ## 工作目录结构
 

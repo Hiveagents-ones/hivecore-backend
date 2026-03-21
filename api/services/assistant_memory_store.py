@@ -351,10 +351,23 @@ class DBAAMemoryStore:
 
         facts = [e.content for e in facts_qs]
 
-        if not sessions and not facts:
+        # --- Conversation summaries ---
+        summaries_qs = AssistantMemoryEntry.objects.filter(
+            user_assistant=assistant,
+            entry_type=AssistantMemoryEntry.EntryType.SUMMARY,
+        )
+        if exclude_session_id:
+            summaries_qs = summaries_qs.exclude(session_id=exclude_session_id)
+
+        summaries = [
+            e.content
+            for e in summaries_qs.order_by('-created_at')[:5]
+        ]
+
+        if not sessions and not facts and not summaries:
             return {}
 
-        return {"sessions": sessions, "facts": facts}
+        return {"sessions": sessions, "facts": facts, "summaries": summaries}
 
     def clear_session(self, user_id: str, session_id: str) -> int:
         """Clear all messages for a specific session.
