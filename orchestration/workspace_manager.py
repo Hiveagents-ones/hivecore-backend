@@ -930,6 +930,15 @@ _AGENT_CLAUDE_MD = """\
 
 你是 **{role}** 角色。
 
+## 网络环境（重要）
+
+当前运行在中国大陆网络环境，npm 默认源不可达。
+安装依赖时**必须**使用国内镜像：
+
+- npm: `npm install --registry https://registry.npmmirror.com`
+- 或先设置: `npm config set registry https://registry.npmmirror.com`
+- pip: `pip install -i https://pypi.tuna.tsinghua.edu.cn/simple`
+
 ## Git 工作流
 
 工作目录是一个 git clone，remote origin 指向共享交付仓库。
@@ -971,6 +980,15 @@ _SCAFFOLD_CLAUDE_MD = """\
 # 工作规范
 
 你是 **{role}** 角色，负责创建项目初始结构。
+
+## 网络环境（重要）
+
+当前运行在中国大陆网络环境，npm 默认源不可达。
+安装依赖时**必须**使用国内镜像：
+
+- npm: `npm install --registry https://registry.npmmirror.com`
+- 或先设置: `npm config set registry https://registry.npmmirror.com`
+- pip: `pip install -i https://pypi.tuna.tsinghua.edu.cn/simple`
 
 ## Git 工作流
 
@@ -1028,6 +1046,15 @@ _AGENT_CLAUDE_MD_MULTI = """\
 # 工作规范
 
 你是 **{role}** 角色。
+
+## 网络环境（重要）
+
+当前运行在中国大陆网络环境，npm 默认源不可达。
+安装依赖时**必须**使用国内镜像：
+
+- npm: `npm install --registry https://registry.npmmirror.com`
+- 或先设置: `npm config set registry https://registry.npmmirror.com`
+- pip: `pip install -i https://pypi.tuna.tsinghua.edu.cn/simple`
 
 ## 工作目录结构
 
