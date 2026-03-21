@@ -78,6 +78,7 @@ class AcceptanceValidator:
         task_board: Any,
         requirement: str,
         shared_dir: str = "",
+        service_url: str | None = None,
     ) -> None:
         self.config = config
         self.workspace = workspace
@@ -85,6 +86,7 @@ class AcceptanceValidator:
         self.task_board = task_board
         self.requirement = requirement
         self._shared_dir = shared_dir
+        self._service_url = service_url
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -146,9 +148,42 @@ class AcceptanceValidator:
         cli_config["disable_thinking"] = True
 
         # ── Phase 1: Acceptance Preparation ─────────────────────
-        prep_summary = await self._run_prep_phase(
-            cli_config, file_list, artifact_desc,
-        )
+        if self._service_url:
+            # Service already running from self-test.
+            # Still run prep to install validation tools (puppeteer, etc.)
+            # but tell the LLM NOT to restart the service.
+            logger.info(
+                "Service at %s, running prep for tool installation only",
+                self._service_url,
+            )
+            prep_result = await self._run_prep_phase(
+                cli_config, file_list, artifact_desc,
+            )
+            prep_summary = (
+                f"PREP_COMPLETE (service via self-test at {self._service_url})\n"
+                f"- {prep_result.get('summary', '')}\n"
+            )
+        else:
+            prep_result = await self._run_prep_phase(
+                cli_config, file_list, artifact_desc,
+            )
+
+            if not prep_result["success"]:
+                self.sse.on_agent_status(
+                    self._ACCEPT_NODE, self._ACCEPT_AGENT, "failed",
+                    message="验收环境搭建失败，需要修复",
+                )
+                return {
+                    "status": "env_failed",
+                    "score": 0,
+                    "prep_error": prep_result["error"],
+                    "recommendations": [
+                        "Project environment setup failed. "
+                        "An agent should fix the build/startup issues."
+                    ],
+                }
+
+            prep_summary = prep_result["summary"]
 
         # ── Phase 2: Acceptance Validation ──────────────────────
         try:
@@ -236,17 +271,22 @@ class AcceptanceValidator:
         cli_config: dict,
         file_list: str,
         artifact_desc: str,
-    ) -> str:
+    ) -> dict[str, Any]:
         """Analyze project and set up validation environment.
 
         Returns:
-            Prep summary string for the validation phase.
+            Dict with keys: success (bool), summary (str),
+            error (str, only when not success).
         """
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="验收准备：分析项目并搭建验证环境...",
         )
 
+        # ── Deterministic pre-step: install project deps ──────────
+        await self._auto_install_deps()
+
+        # ── LLM-driven prep ───────────────────────────────────────
         prep_prompt = (
             "You are a QA environment engineer. Your job is to analyze "
             "a project and set up everything needed for a THOROUGH "
@@ -264,14 +304,8 @@ class AcceptanceValidator:
             "### Step 1: Identify project type and tech stack\n"
             "Read key files (package.json, requirements.txt, index.html, "
             "etc.) to understand what this project is.\n\n"
-            "### Step 2: Install dependencies\n"
-            "If there are dependency manifests, install them. If not, "
-            "that's fine.\n\n"
-            "### Step 3: Install dependencies and validation tools\n"
-            "1. Install the project's own dependencies:\n"
-            "   `npm install` or `pip install -r requirements.txt` etc.\n\n"
-            "2. Install any extra tools you need for validation.\n"
-            "   **IMPORTANT**: You are running as non-root user with "
+            "### Step 2: Install any extra validation tools you need\n"
+            "**IMPORTANT**: You are running as non-root user with "
             "sudo access. Use **sudo** for global installs:\n"
             "   - `sudo npm install -g playwright && "
             "npx playwright install --with-deps chromium` "
@@ -283,58 +317,126 @@ class AcceptanceValidator:
             "directory may have its own node_modules that shadows or "
             "conflicts with local installs. Always use "
             "`sudo npm install -g`.\n\n"
-            "### Step 4: Kill old processes and start services fresh\n"
-            "**IMPORTANT**: Before starting any services, ALWAYS kill "
-            "existing processes first to ensure the latest code is used:\n"
-            "```bash\n"
-            "# Kill any running Node/Python/server processes\n"
-            "pkill -f 'node.*server' || true\n"
-            "pkill -f 'python.*http.server' || true\n"
-            "pkill -f 'npm start' || true\n"
-            "# Wait briefly for ports to free up\n"
-            "sleep 1\n"
-            "```\n"
-            "Then start the project in the background "
-            "(e.g., `npm start &` for Node apps, "
-            "`python -m http.server 8080 &` for static sites, etc.).\n\n"
-            "### Step 5: Verify environment\n"
+            "Note: Project dependencies (npm install / pip install) have "
+            "already been run automatically. Focus on validation tools.\n\n"
+            "### Step 3: Start services\n"
+        )
+        if self._service_url:
+            prep_prompt += (
+                f"**The service is ALREADY running at {self._service_url}** "
+                f"(started by self-test). Do NOT kill or restart it. "
+                f"Just verify it's reachable with `curl {self._service_url}`.\n\n"
+            )
+        else:
+            prep_prompt += (
+                "**IMPORTANT**: Before starting any services, ALWAYS kill "
+                "existing processes first:\n"
+                "```bash\n"
+                "pkill -f 'node.*server' || true\n"
+                "pkill -f 'python.*http.server' || true\n"
+                "pkill -f 'npm start' || true\n"
+                "sleep 1\n"
+                "```\n"
+                "Then start the project in the background "
+                "(e.g., `npm start &`, `python -m http.server 8080 &`).\n\n"
+            )
+        prep_prompt += (
+            "### Step 4: Verify environment\n"
             "Do a quick smoke test to confirm your environment works "
-            "(e.g., take a screenshot of the page, make a test API "
-            "call, etc.).\n\n"
+            "(e.g., curl localhost, take a screenshot, etc.).\n\n"
             "## Output\n\n"
-            "After setup, output a summary of what you set up:\n"
+            "After setup, output a summary:\n"
             "```\n"
             "PREP_COMPLETE\n"
             "- Project type: <type>\n"
-            "- Tools installed: <list>\n"
             "- Services running: <list>\n"
-            "- Validation approach: <what the validator should do>\n"
             "- Smoke test: <passed/failed>\n"
+            "```\n\n"
+            "If you CANNOT get the project running (build errors, missing "
+            "files, broken code), output:\n"
+            "```\n"
+            "PREP_FAILED\n"
+            "- Error: <concise description of what went wrong>\n"
             "```\n"
         )
 
         try:
             prep_text, prep_rc = await self._run_claude_cli(
                 prep_prompt, cli_config,
-                max_turns=5, timeout=120,
+                max_turns=200, idle_timeout=300,
             )
         except Exception as exc:
             logger.warning("Acceptance prep failed: %s", exc)
-            prep_text = ""
+            return {
+                "success": False,
+                "summary": "",
+                "error": f"Prep phase exception: {exc}",
+            }
 
-        # Extract prep summary for the validation phase
-        prep_summary = ""
+        # ── Parse result ──────────────────────────────────────────
         if prep_text and "PREP_COMPLETE" in prep_text:
             idx = prep_text.index("PREP_COMPLETE")
-            prep_summary = prep_text[idx:idx + 500]
+            summary = prep_text[idx:idx + 500]
+            logger.info("Acceptance prep OK: %s", summary[:200])
+            return {"success": True, "summary": summary}
+
+        # Prep failed or didn't finish
+        error = ""
+        if prep_text and "PREP_FAILED" in prep_text:
+            idx = prep_text.index("PREP_FAILED")
+            error = prep_text[idx:idx + 500]
         elif prep_text:
-            prep_summary = prep_text[-500:]
-        logger.info(
-            "Acceptance prep done (rc=%s): %s",
-            "ok" if prep_text else "skipped",
-            prep_summary[:200],
-        )
-        return prep_summary
+            # LLM didn't output marker — use tail as error context
+            error = prep_text[-500:]
+        else:
+            error = "Prep produced no output (timeout or crash)"
+
+        logger.warning("Acceptance prep FAILED: %s", error[:200])
+        return {"success": False, "summary": "", "error": error}
+
+    async def _auto_install_deps(self) -> None:
+        """Detect project type and install dependencies automatically.
+
+        Supports: npm/yarn/pnpm (Node.js), pip (Python), bundler (Ruby).
+        Runs before the LLM prep phase to ensure a reliable baseline.
+        """
+        repo_dir = self.workspace.repo_dir
+        steps: list[str] = [
+            # Kill stale processes first
+            "pkill -f 'node.*server' 2>/dev/null || true",
+            "pkill -f 'python.*http.server' 2>/dev/null || true",
+            "pkill -f 'npm start' 2>/dev/null || true",
+            "sleep 1",
+        ]
+
+        # Detect and install based on manifest files
+        manifests = {
+            "package-lock.json": "npm ci --ignore-scripts 2>/dev/null || npm install --ignore-scripts 2>/dev/null || true",
+            "yarn.lock": "yarn install --frozen-lockfile 2>/dev/null || true",
+            "pnpm-lock.yaml": "pnpm install --frozen-lockfile 2>/dev/null || true",
+            "package.json": "npm install --ignore-scripts 2>/dev/null || true",
+            "requirements.txt": "pip3 install --break-system-packages -r requirements.txt 2>/dev/null || true",
+            "Pipfile": "pip3 install --break-system-packages pipenv 2>/dev/null && pipenv install 2>/dev/null || true",
+            "Gemfile": "bundle install 2>/dev/null || true",
+        }
+        for manifest, cmd in manifests.items():
+            path = os.path.join(repo_dir, manifest)
+            if os.path.exists(path):
+                steps.append(cmd)
+                break  # Use the most specific match
+
+        script = " && ".join(steps)
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                script,
+                cwd=repo_dir,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.wait()
+            logger.info("Auto-install deps done (rc=%s)", proc.returncode)
+        except Exception as exc:
+            logger.warning("Auto-install deps failed: %s", exc)
 
     # ------------------------------------------------------------------
     # Phase 2: Validation
@@ -370,6 +472,15 @@ class AcceptanceValidator:
         )
         if artifact_desc:
             val_prompt += f"## Project Type\n\n{artifact_desc}\n\n"
+        if self._service_url:
+            val_prompt += (
+                f"## Running Service\n\n"
+                f"The project service is already running at:\n"
+                f"**{self._service_url}**\n\n"
+                f"It has been verified working by the self-test agent. "
+                f"Use `curl {self._service_url}` or a headless browser "
+                f"to test it directly. Do NOT restart or rebuild.\n\n"
+            )
         if prep_summary:
             val_prompt += (
                 f"## Environment Setup (done by prep engineer)\n\n"
@@ -431,7 +542,7 @@ class AcceptanceValidator:
 
         full_text, _val_rc = await self._run_claude_cli(
             val_prompt, cli_config,
-            max_turns=10, timeout=600,
+            max_turns=200, idle_timeout=300,
             sse_node=self._ACCEPT_NODE, sse_agent=self._ACCEPT_AGENT,
         )
         return full_text
@@ -444,8 +555,9 @@ class AcceptanceValidator:
         self,
         prompt: str,
         llm_config: dict,
-        max_turns: int = 15,
-        timeout: int = 600,
+        max_turns: int = 200,
+        idle_timeout: int = 300,
+        timeout: int = 0,
         sse_node: str = "",
         sse_agent: str = "",
     ) -> tuple[str, int]:
@@ -455,7 +567,8 @@ class AcceptanceValidator:
             prompt: The prompt to send to Claude CLI.
             llm_config: LLM configuration dict.
             max_turns: Max agentic turns for the CLI.
-            timeout: Timeout in seconds.
+            idle_timeout: Kill process if no stdout for this many seconds.
+            timeout: Hard timeout (0 = no hard timeout, use idle only).
             sse_node: SSE node identifier for status events.
             sse_agent: SSE agent name for status events.
 
@@ -503,8 +616,10 @@ class AcceptanceValidator:
 
         output_lines: list[str] = []
         text_chunks: list[str] = []
+        _last_activity = asyncio.get_event_loop().time()
 
         async def _read_stream() -> bytes:
+            nonlocal _last_activity
             stderr_chunks: list[bytes] = []
 
             async def _drain_stderr() -> None:
@@ -519,44 +634,87 @@ class AcceptanceValidator:
                 except (asyncio.TimeoutError, Exception):
                     pass
 
+            # Read in chunks instead of readline() to avoid
+            # asyncio LimitOverrunError on large JSON lines.
+            buf = b""
             while True:
-                line = await proc.stdout.readline()
-                if not line:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
                     break
-                decoded = line.decode("utf-8", errors="replace").rstrip()
-                if not decoded:
-                    continue
-                output_lines.append(decoded)
+                _last_activity = asyncio.get_event_loop().time()
+                buf += chunk
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    decoded = raw_line.decode("utf-8", errors="replace").rstrip()
+                    if not decoded:
+                        continue
+                    output_lines.append(decoded)
 
-                try:
-                    evt = json.loads(decoded)
-                except (json.JSONDecodeError, ValueError):
-                    continue
-                if sse_node and sse_agent:
-                    self._emit_sse(evt, text_chunks, sse_node, sse_agent)
-                else:
-                    etype = evt.get("type", "")
-                    if etype == "assistant" and "message" in evt:
-                        msg = evt["message"]
-                        for block in msg.get("content", []):
-                            if block.get("type") == "text":
-                                text_chunks.append(block["text"])
+                    try:
+                        evt = json.loads(decoded)
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+                    if sse_node and sse_agent:
+                        self._emit_sse(evt, text_chunks, sse_node, sse_agent)
+                    else:
+                        etype = evt.get("type", "")
+                        if etype == "assistant" and "message" in evt:
+                            msg = evt["message"]
+                            for block in msg.get("content", []):
+                                if block.get("type") == "text":
+                                    text_chunks.append(block["text"])
 
             await _drain_stderr()
             await proc.wait()
             return b"".join(stderr_chunks)
 
+        async def _idle_watchdog() -> None:
+            """Kill process only when idle (no stdout) for too long."""
+            nonlocal _last_activity
+            while proc.returncode is None:
+                await asyncio.sleep(30)
+                idle = asyncio.get_event_loop().time() - _last_activity
+                if idle >= idle_timeout:
+                    logger.warning(
+                        "Claude CLI idle for %ds (no output), killing",
+                        int(idle),
+                    )
+                    proc.kill()
+                    await proc.wait()
+                    return
+
+        read_task = asyncio.create_task(_read_stream())
+        watchdog_task = asyncio.create_task(_idle_watchdog())
+
         try:
-            stderr_bytes = await asyncio.wait_for(
-                _read_stream(), timeout=timeout
+            done, pending = await asyncio.wait(
+                {read_task, watchdog_task},
+                return_when=asyncio.FIRST_COMPLETED,
             )
-        except asyncio.TimeoutError:
-            logger.warning(
-                "Claude CLI timed out after %ds, collected %d text chunks so far",
-                timeout, len(text_chunks),
-            )
+            for t in pending:
+                t.cancel()
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+            if read_task in done:
+                stderr_bytes = read_task.result()
+            else:
+                # Watchdog killed the process
+                logger.warning(
+                    "Claude CLI killed by idle watchdog, "
+                    "collected %d text chunks",
+                    len(text_chunks),
+                )
+                partial = "\n".join(text_chunks)
+                if not partial.strip():
+                    raw_output = "\n".join(output_lines)
+                    partial = self._extract_text_from_stream_json(raw_output)
+                return partial, -1
+        except Exception:
             proc.kill()
-            # Return whatever text was collected before timeout
+            await proc.wait()
             partial = "\n".join(text_chunks)
             if not partial.strip():
                 raw_output = "\n".join(output_lines)

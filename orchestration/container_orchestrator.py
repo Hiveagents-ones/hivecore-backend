@@ -432,6 +432,7 @@ class ContainerSSEBridge:
         max_rounds: int = 3,
         stage_status: dict[str, str] | None = None,
         requirements_data: list[dict] | None = None,
+        passed_node_ids: list[str] | None = None,
     ) -> None:
         """Emit topology_init with full 5-stage pipeline.
 
@@ -554,6 +555,19 @@ class ContainerSSEBridge:
         ]
 
         # --- Requirement (project-level) nodes for bipartite graph ---
+        # In fix rounds (Round 2+), passed_node_ids indicates which
+        # requirements already passed.  Active (fix) requirements use
+        # the rewritten description from graph_data.
+        passed_set = set(passed_node_ids or [])
+        active_nids = {
+            n.get("node_id", "") for n in nodes
+            if not (n.get("metadata", {}) or {}).get("is_scaffold")
+        }
+        # Quick lookup: node_id → graph node (for fix descriptions)
+        graph_node_map = {
+            n.get("node_id", ""): n for n in nodes
+        }
+
         req_nodes: list[dict[str, Any]] = []
         if requirements_data:
             for req in requirements_data:
@@ -561,12 +575,28 @@ class ContainerSSEBridge:
                     continue
                 rid = f"req-{req['id']}"
                 label = req.get("content", "")
+
+                if rid in passed_set:
+                    # Already passed in a previous round
+                    status = "completed"
+                elif rid in active_nids:
+                    # Active this round — use fix description if available
+                    gn = graph_node_map.get(rid)
+                    if gn:
+                        fix_req = gn.get("requirement", "")
+                        if isinstance(fix_req, str) and "[修复]" in fix_req:
+                            # Show first line of fix instruction
+                            label = fix_req.split("\n")[0]
+                    status = "completed" if rid in done else "waiting"
+                else:
+                    status = "waiting"
+
                 if len(label) > 60:
                     label = label[:57] + "..."
                 req_nodes.append({
                     "id": rid,
                     "label": label,
-                    "status": "waiting",
+                    "status": status,
                 })
 
         # Req → subtask edges (many-to-many from parent_reqs)
@@ -1293,7 +1323,7 @@ class ContainerOrchestrator:
         self.tenant_id = config["tenant_id"]
         self.project_id = config.get("project_id", "")
         self.requirement = config.get("requirement", "")
-        self.max_rounds = config.get("max_rounds", 3)
+        self.max_rounds = config.get("max_rounds", 99)
         self.skip_acceptance = config.get("skip_acceptance", False)
 
         from .workspace_manager import WorkspaceManager
@@ -1778,9 +1808,16 @@ class ContainerOrchestrator:
                         }
                     else:
                         role = self._agent_id_to_role(aid)
+                        # Resolve display name from team_members
+                        dn = ""
+                        for tm_no, tm_name in name_map.items():
+                            if aid == tm_no or tm_no in aid or aid in tm_no:
+                                dn = tm_name
+                                break
                         seen_roles[aid] = {
                             "agent_id": aid,
                             "role": role,
+                            "display_name": dn or meta.get("agent_name", ""),
                             "system_prompt": self._get_agent_prompt(role),
                         }
 
@@ -3019,9 +3056,15 @@ class ContainerOrchestrator:
 
         round_result["execution_ok"] = True
 
+        # ── Phase D.5: Self-Test ──────────────────────────────
+        service_url: str | None = None
+        if self._use_delivery_repo and not self.skip_acceptance:
+            service_url = await self._run_self_test(llm_config)
+
+        # ── Phase D: Clone delivery repo ──────────────────────
         if self._use_delivery_repo:
-            # Delivery repo mode: agents already pushed during execution.
-            # Clone delivery repo for acceptance.
+            # Re-clone delivery repo (agent may have pushed fixes
+            # during self-test).
             self.sse.on_topology_update("accept-main", "running")
             self.sse.on_progress(
                 phase="merging",
@@ -3030,7 +3073,6 @@ class ContainerOrchestrator:
             delivery_dir = self.workspace.clone_for_acceptance(
                 "/workspace/delivery"
             )
-            # Point repo_dir to delivery clone for acceptance + upload
             self.workspace.repo_dir = delivery_dir
         else:
             # Legacy worktree mode: merge agent branches
@@ -3067,7 +3109,9 @@ class ContainerOrchestrator:
                 acceptance_llm.update(acceptance_config)
             else:
                 acceptance_llm = llm_config
-            acceptance = await self._run_acceptance(acceptance_llm)
+            acceptance = await self._run_acceptance(
+                acceptance_llm, service_url=service_url,
+            )
 
         self.sse.on_topology_update("accept-main", "completed")
         round_result["acceptance"] = acceptance
@@ -3478,7 +3522,10 @@ class ContainerOrchestrator:
 
         # Emit topology snapshot for frontend task graph visualisation
         agent_map = {
-            c["agent_id"]: self.sse._resolve_name(c.get("role", c["agent_id"]))
+            c["agent_id"]: (
+                c.get("display_name")
+                or self.sse._resolve_name(c.get("role", c["agent_id"]))
+            )
             for c in agent_configs
         }
         rn = getattr(self, "_current_round", 1)
@@ -3487,6 +3534,7 @@ class ContainerOrchestrator:
             round_number=rn, max_rounds=self.max_rounds,
             stage_status={"env-init": "completed", "plan-main": "completed"},
             requirements_data=getattr(self, "_requirements_data", None),
+            passed_node_ids=self.config.get("_passed_node_ids", []),
         )
 
         self.sse.on_progress(
@@ -3766,6 +3814,7 @@ class ContainerOrchestrator:
                     round_number=rn, max_rounds=self.max_rounds,
                     stage_status={"env-init": "completed", "plan-main": "completed"},
                     requirements_data=getattr(self, "_requirements_data", None),
+                    passed_node_ids=self.config.get("_passed_node_ids", []),
                 )
 
                 self.sse.on_progress(
@@ -6003,9 +6052,7 @@ class ContainerOrchestrator:
             proc.stdin.write(prompt.encode("utf-8"))
             await proc.stdin.drain()
             proc.stdin.close()
-            stdout, _ = await asyncio.wait_for(
-                proc.communicate(), timeout=120
-            )
+            stdout, _ = await proc.communicate()
             output = stdout.decode("utf-8", errors="replace")
 
             review = self._parse_plan_output(output)
@@ -6025,9 +6072,6 @@ class ContainerOrchestrator:
             )
             return approved, feedback
 
-        except asyncio.TimeoutError:
-            logger.warning("AA review timed out, auto-approving")
-            return True, ""
         except Exception as exc:
             logger.warning("AA review failed: %s, auto-approving", exc)
             return True, ""
@@ -6232,7 +6276,7 @@ class ContainerOrchestrator:
             proc.stdin.write(prompt.encode("utf-8"))
             await proc.stdin.drain()
             proc.stdin.close()
-            await asyncio.wait_for(proc.communicate(), timeout=180)
+            await proc.communicate()
 
             # Check if conflicts are resolved
             if not self.workspace.has_unresolved_conflicts():
@@ -6520,15 +6564,167 @@ class ContainerOrchestrator:
         return "\n\n".join(parts)
 
     # ------------------------------------------------------------------
+    # Phase D.5: Self-Test
+    # ------------------------------------------------------------------
+
+    async def _run_self_test(self, llm_config: dict) -> str | None:
+        """Run self-test: clone delivery code, start service, verify.
+
+        Clones the delivery repo into a temp directory, then runs
+        Claude Code CLI directly (using the acceptance model for
+        higher quality) to install deps, start the service, and
+        verify it works.
+
+        If successful the service stays running and this method returns
+        the URL.  On any failure it returns None so the caller can fall
+        back to the standard acceptance prep flow.
+
+        Args:
+            llm_config: LLM configuration dict (agent model).
+
+        Returns:
+            Service URL string if self-test passed, None otherwise.
+        """
+        self.sse.on_progress(
+            phase="self_test",
+            message="自测：启动服务并验证...",
+        )
+
+        # Clone delivery repo for self-test
+        test_dir = "/workspace/self-test"
+        try:
+            delivery_dir = self.workspace.clone_for_acceptance(test_dir)
+        except Exception as exc:
+            logger.warning("Self-test clone failed: %s", exc)
+            return None
+
+        # Use acceptance model (stronger) for self-test
+        cli_config = dict(llm_config)
+        acceptance_cfg = self.config.get("acceptance_llm_config", {})
+        if acceptance_cfg.get("anthropic_api_key"):
+            cli_config.update(acceptance_cfg)
+        cli_config["disable_thinking"] = True
+
+        prompt = self._build_self_test_prompt()
+
+        # Run Claude Code CLI directly in the delivery clone
+        from ._acceptance import AcceptanceValidator
+        # Create a minimal validator just to use _run_claude_cli
+        mock_ws = type("WS", (), {"repo_dir": delivery_dir})()
+        runner = AcceptanceValidator(
+            config=self.config,
+            workspace=mock_ws,
+            sse=self.sse,
+            task_board=self.task_board,
+            requirement=self.requirement,
+        )
+
+        try:
+            output_text, rc = await runner._run_claude_cli(
+                prompt, cli_config,
+                max_turns=200, idle_timeout=300,
+            )
+        except Exception as exc:
+            logger.warning("Self-test CLI failed: %s", exc)
+            self.sse.on_progress(
+                phase="self_test", message="自测失败，回退至标准验收",
+            )
+            return None
+
+        service_url = self._parse_self_test_url(output_text)
+        if service_url:
+            logger.info("Self-test PASSED, service_url=%s", service_url)
+            self.sse.on_progress(
+                phase="self_test",
+                message=f"自测通过，服务运行于 {service_url}",
+            )
+        else:
+            reason = self._parse_self_test_failure(output_text)
+            logger.warning("Self-test FAILED: %s", reason[:200])
+            self.sse.on_progress(
+                phase="self_test",
+                message=f"自测失败: {reason[:100]}，回退至标准验收",
+            )
+        return service_url
+
+    def _build_self_test_prompt(self) -> str:
+        """Build prompt for the self-test agent task."""
+        return (
+            "## Self-Test Task\n\n"
+            "All agents have finished coding. You must now pull ALL "
+            "code, build the project, start it, and verify it works.\n\n"
+            "### Step 1: Pull latest code\n"
+            "```bash\ngit pull origin main\n```\n\n"
+            "### Step 2: Install dependencies\n"
+            "Detect the project type and install:\n"
+            "- package.json → `npm install`\n"
+            "- requirements.txt → `pip install -r requirements.txt`\n"
+            "- Other → install as appropriate\n\n"
+            "### Step 3: Start the service\n"
+            "Start the project in the background:\n"
+            "- `npm start &` or `npm run dev &` or "
+            "`npx vite --host 0.0.0.0 &`\n"
+            "- `python app.py &` or `python -m http.server 8080 &`\n"
+            "- Check package.json scripts for the correct command\n"
+            "- Wait a few seconds for startup\n\n"
+            "### Step 4: Verify\n"
+            "- `curl http://localhost:<port>` — check for valid HTML/JSON\n"
+            "- If it fails, read error logs and fix the code\n"
+            "- After fixing: `git add . && git commit -m 'fix: self-test' "
+            "&& git push origin main`\n"
+            "- Retry starting (max 3 attempts)\n\n"
+            "### Output\n\n"
+            "Your final output MUST contain exactly one of:\n\n"
+            "Success (service running and verified):\n"
+            "```\nSELF_TEST_COMPLETE: http://localhost:<port>\n```\n\n"
+            "Failure:\n"
+            "```\nSELF_TEST_FAILED: <brief error>\n```\n\n"
+            "**CRITICAL**: Do NOT stop the service. Leave it running.\n"
+        )
+
+    @staticmethod
+    def _parse_self_test_url(output_text: str) -> str | None:
+        """Extract service URL from self-test output."""
+        import re
+        m = re.search(r"SELF_TEST_COMPLETE:\s*(https?://\S+)", output_text)
+        if m:
+            return m.group(1).rstrip(".,;)`'\"")
+        return None
+
+    @staticmethod
+    def _parse_self_test_failure(output_text: str) -> str:
+        """Extract failure reason from self-test output."""
+        import re
+        m = re.search(r"SELF_TEST_FAILED:\s*(.+?)(?:\n|$)", output_text)
+        if m:
+            return m.group(1).strip()
+        return output_text[-300:] if output_text else "Unknown failure"
+
+    # ------------------------------------------------------------------
     # Phase E: Acceptance
     # ------------------------------------------------------------------
 
-    async def _run_acceptance(
-        self, llm_config: dict
-    ) -> dict[str, Any]:
-        """Run two-phase acceptance: preparation then validation.
+    _ENV_FIX_MAX_RETRIES = 2
 
-        Delegates to :class:`orchestration._acceptance.AcceptanceValidator`.
+    async def _run_acceptance(
+        self,
+        llm_config: dict,
+        *,
+        service_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Run two-phase acceptance with environment hot-fix loop.
+
+        If the acceptance prep phase fails (project won't build or
+        start), this method sends an A2A fix request to a coding
+        agent, waits for the fix, re-clones the delivery repo, and
+        retries acceptance. Up to ``_ENV_FIX_MAX_RETRIES`` retries.
+
+        When *service_url* is provided (from Phase D.5 self-test),
+        the prep phase is skipped entirely.
+
+        Args:
+            llm_config: LLM configuration dict.
+            service_url: Running service URL from self-test, if any.
 
         Returns:
             Dict with keys: status, score, checks, recommendations,
@@ -6536,21 +6732,140 @@ class ContainerOrchestrator:
         """
         from ._acceptance import AcceptanceValidator
 
-        # Inject IDs needed by the report uploader
         cfg = dict(self.config)
         cfg.setdefault("tenant_id", self.tenant_id)
         cfg.setdefault("project_id", self.project_id)
         cfg.setdefault("execution_round_id", self.execution_round_id)
 
-        validator = AcceptanceValidator(
-            config=cfg,
-            workspace=self.workspace,
-            sse=self.sse,
-            task_board=self.task_board,
-            requirement=self.requirement,
-            shared_dir=self._shared_dir,
+        for attempt in range(1 + self._ENV_FIX_MAX_RETRIES):
+            validator = AcceptanceValidator(
+                config=cfg,
+                workspace=self.workspace,
+                sse=self.sse,
+                task_board=self.task_board,
+                requirement=self.requirement,
+                shared_dir=self._shared_dir,
+                service_url=service_url,
+            )
+            result = await validator.run(llm_config)
+
+            if result.get("status") != "env_failed":
+                return result
+
+            # Self-test already ran — don't retry env fix loop
+            if service_url:
+                result["status"] = "failed"
+                result["score"] = 0.1
+                return result
+
+            if attempt >= self._ENV_FIX_MAX_RETRIES:
+                logger.warning(
+                    "Env fix retries exhausted (%d), returning env_failed",
+                    self._ENV_FIX_MAX_RETRIES,
+                )
+                # Convert to a low score so the round can still
+                # proceed to fix-graph based retry.
+                result["status"] = "failed"
+                result["score"] = 0.1
+                return result
+
+            # ── A2A hot-fix: ask an agent to fix the env issue ────
+            prep_error = result.get("prep_error", "Unknown env error")
+            logger.info(
+                "Acceptance env failed (attempt %d/%d), "
+                "requesting agent fix: %s",
+                attempt + 1, self._ENV_FIX_MAX_RETRIES,
+                prep_error[:200],
+            )
+            self.sse.on_progress(
+                phase="acceptance",
+                message=f"环境问题，正在请求 Agent 修复 "
+                        f"(尝试 {attempt + 1}/{self._ENV_FIX_MAX_RETRIES})...",
+            )
+
+            fixed = await self._request_env_fix(prep_error)
+            if not fixed:
+                logger.warning("Agent env fix failed, skipping retry")
+                result["status"] = "failed"
+                result["score"] = 0.1
+                return result
+
+            # Re-clone delivery repo with the agent's fix
+            if self._use_delivery_repo:
+                delivery_dir = self.workspace.clone_for_acceptance(
+                    "/workspace/delivery"
+                )
+                self.workspace.repo_dir = delivery_dir
+
+        return result  # Should not reach here
+
+    async def _request_env_fix(self, error_desc: str) -> bool:
+        """Ask a coding agent to fix an environment/build issue via A2A.
+
+        Picks the first available agent, pushes a fix task, and waits
+        for the agent to complete and deliver.
+
+        Args:
+            error_desc: Description of the environment failure.
+
+        Returns:
+            True if the agent successfully delivered a fix.
+        """
+        # Pick first available coding agent (not mcp-agent)
+        target_inst = None
+        for aid, inst in self._agent_instances.items():
+            if "mcp" not in aid.lower():
+                target_inst = inst
+                break
+        if not target_inst:
+            logger.warning("No agent available for env fix")
+            return False
+
+        fix_task_id = "env-fix-hotfix"
+        fix_desc = (
+            f"[紧急修复] 项目环境问题\n\n"
+            f"验收阶段发现项目无法正常运行，请修复以下问题：\n\n"
+            f"{error_desc}\n\n"
+            f"请修复后确保项目可以正常构建和启动。"
+            f"不要添加新功能，只修复环境/构建问题。"
         )
-        return await validator.run(llm_config)
+
+        logger.info(
+            "Pushing env-fix task to agent %s at %s",
+            target_inst.agent_id, target_inst.url,
+        )
+
+        # Push task
+        board_state = await self.executor.push_tasks_to_agent(
+            target_inst.url,
+            [{"task_id": fix_task_id, "description": fix_desc}],
+        )
+        if board_state is None:
+            logger.warning("Failed to push env-fix task")
+            return False
+
+        # Wait for agent to complete the fix (poll board status)
+        import time as _time
+        deadline = _time.monotonic() + 300  # 5 min max
+        while _time.monotonic() < deadline:
+            await asyncio.sleep(10)
+            try:
+                client = await self._get_http_client(target_inst.url)
+                resp = await client.get(
+                    f"{target_inst.url}/taskboard/status"
+                )
+                resp.raise_for_status()
+                status = resp.json()
+                pending = status.get("pending", 0)
+                in_progress = status.get("in_progress", 0)
+                if pending == 0 and in_progress == 0:
+                    logger.info("Agent env-fix completed")
+                    return True
+            except Exception:
+                logger.debug("Polling agent status failed", exc_info=True)
+
+        logger.warning("Agent env-fix timed out (5 min)")
+        return False
 
     # ------------------------------------------------------------------
     # Phase F: S3 upload
