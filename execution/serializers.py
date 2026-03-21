@@ -178,7 +178,7 @@ class ExecutionStartSerializer(serializers.Serializer):
     """Serializer for starting execution."""
 
     requirement = serializers.CharField(required=True, help_text='Requirement text')
-    max_rounds = serializers.IntegerField(default=3, min_value=1, max_value=10)
+    max_rounds = serializers.IntegerField(default=99, min_value=1, max_value=99)
     parallel = serializers.BooleanField(default=True)
     pr_mode = serializers.BooleanField(default=True)
     skip_validation = serializers.BooleanField(default=False)
