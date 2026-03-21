@@ -616,10 +616,13 @@ class AcceptanceValidator:
 
         output_lines: list[str] = []
         text_chunks: list[str] = []
-        _last_activity = asyncio.get_event_loop().time()
+        _start_time = asyncio.get_event_loop().time()
+        _last_activity = _start_time
+        _turn_count = 0
+        _tool_count = 0
 
         async def _read_stream() -> bytes:
-            nonlocal _last_activity
+            nonlocal _last_activity, _turn_count, _tool_count
             stderr_chunks: list[bytes] = []
 
             async def _drain_stderr() -> None:
@@ -654,15 +657,30 @@ class AcceptanceValidator:
                         evt = json.loads(decoded)
                     except (json.JSONDecodeError, ValueError):
                         continue
+
+                    # ── Observability: log each tool call ──
+                    etype = evt.get("type", "")
+                    if etype == "assistant" and "message" in evt:
+                        msg = evt["message"]
+                        for block in msg.get("content", []):
+                            if block.get("type") == "tool_use":
+                                _tool_count += 1
+                                _turn_count += 1
+                                name = block.get("name", "?")
+                                desc = _format_tool_desc(
+                                    name, block.get("input", {}),
+                                )
+                                elapsed = _last_activity - _start_time
+                                logger.info(
+                                    "[CLI turn %d] %s → %s (%.0fs)",
+                                    _turn_count, name, desc[:120],
+                                    elapsed,
+                                )
+                            elif block.get("type") == "text":
+                                text_chunks.append(block["text"])
+
                     if sse_node and sse_agent:
                         self._emit_sse(evt, text_chunks, sse_node, sse_agent)
-                    else:
-                        etype = evt.get("type", "")
-                        if etype == "assistant" and "message" in evt:
-                            msg = evt["message"]
-                            for block in msg.get("content", []):
-                                if block.get("type") == "text":
-                                    text_chunks.append(block["text"])
 
             await _drain_stderr()
             await proc.wait()
@@ -671,13 +689,26 @@ class AcceptanceValidator:
         async def _idle_watchdog() -> None:
             """Kill process only when idle (no stdout) for too long."""
             nonlocal _last_activity
+            check_count = 0
             while proc.returncode is None:
                 await asyncio.sleep(30)
                 idle = asyncio.get_event_loop().time() - _last_activity
+                check_count += 1
+                # Heartbeat every 2 minutes
+                if check_count % 4 == 0:
+                    elapsed = asyncio.get_event_loop().time() - _start_time
+                    logger.info(
+                        "[CLI heartbeat] %.0fs elapsed, %d turns, "
+                        "%d tools, idle=%ds/%ds",
+                        elapsed, _turn_count, _tool_count,
+                        int(idle), idle_timeout,
+                    )
                 if idle >= idle_timeout:
+                    elapsed = asyncio.get_event_loop().time() - _start_time
                     logger.warning(
-                        "Claude CLI idle for %ds (no output), killing",
-                        int(idle),
+                        "Claude CLI idle for %ds (no output), killing. "
+                        "Total: %.0fs elapsed, %d turns, %d tools",
+                        int(idle), elapsed, _turn_count, _tool_count,
                     )
                     proc.kill()
                     await proc.wait()
@@ -727,6 +758,15 @@ class AcceptanceValidator:
                 "Claude CLI returned rc=%d, stderr=%s",
                 proc.returncode, stderr_text[:500],
             )
+
+        elapsed = asyncio.get_event_loop().time() - _start_time
+        logger.info(
+            "Claude CLI completed: rc=%d, %.1fs elapsed, "
+            "%d turns, %d tools, %d text chunks, %d output lines",
+            proc.returncode, elapsed,
+            _turn_count, _tool_count,
+            len(text_chunks), len(output_lines),
+        )
 
         full_text = "\n".join(text_chunks)
         if not full_text.strip():
