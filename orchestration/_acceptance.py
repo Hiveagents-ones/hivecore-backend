@@ -312,6 +312,8 @@ class AcceptanceValidator:
             "```bash\n"
             "# Set mirror FIRST, before any npm command\n"
             "npm config set registry https://registry.npmmirror.com\n"
+            "# Set Playwright download mirror (default source is blocked in China VPC)\n"
+            "export PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright\n"
             "# Then install tools\n"
             "sudo npm install -g playwright\n"
             "npx playwright install --with-deps chromium\n"
