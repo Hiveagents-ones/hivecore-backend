@@ -480,8 +480,8 @@ async def _launch_orchestrator_eci(
         name="orchestrator",
         image=orchestrator_image,
         environment_var=launcher._env_list(env_pairs),
-        cpu=2.0,
-        memory=8.0,
+        cpu=4.0,
+        memory=16.0,
     )
 
     vswitch_id = launcher.vswitch_ids[0] if launcher.vswitch_ids else ""
