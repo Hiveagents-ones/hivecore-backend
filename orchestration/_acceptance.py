@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -560,6 +561,46 @@ class AcceptanceValidator:
         return full_text
 
     # ------------------------------------------------------------------
+    # MCP config for CLI runs
+    # ------------------------------------------------------------------
+
+    def _build_cli_mcp_config(self, phase: str = "acceptance") -> str:
+        """Build MCP config JSON for CLI runs with reflection support.
+
+        Mirrors the agent execution path
+        (``ContainerOrchestrator._build_agent_mcp_config``): includes
+        the **reflection** MCP server so that self-test / acceptance CLI
+        processes have the same self-awareness and anti-loop capabilities
+        as regular agents.
+
+        Returns:
+            JSON string suitable for ``claude --mcp-config``.
+        """
+        servers: dict[str, Any] = {}
+
+        # Inherit global MCP servers (from container MCP_CONFIG env)
+        global_mcp = os.environ.get("MCP_CONFIG", "")
+        if global_mcp:
+            try:
+                global_cfg = json.loads(global_mcp)
+                servers.update(global_cfg.get("mcpServers", {}))
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+        # Reflection MCP — self-awareness, anti-loop, shared learnings
+        servers["reflection"] = {
+            "command": "python3",
+            "args": ["-m", "reflection.server"],
+            "env": {
+                "AGENT_ID": phase,
+                "SHARED_DIR": self._shared_dir or "/workspace/shared",
+                "TASK_START_TIME": str(time.time()),
+            },
+        }
+
+        return json.dumps({"mcpServers": servers}, ensure_ascii=False)
+
+    # ------------------------------------------------------------------
     # Claude CLI runner
     # ------------------------------------------------------------------
 
@@ -599,6 +640,12 @@ class AcceptanceValidator:
         model = llm_config.get("model", "")
         if model:
             cmd_parts.extend(["--model", model])
+
+        # Attach reflection MCP — same self-awareness infra as agents
+        mcp_json = self._build_cli_mcp_config(
+            phase=sse_agent or "cli",
+        )
+        cmd_parts.extend(["--mcp-config", mcp_json])
 
         env = {**os.environ}
         if llm_config.get("anthropic_api_key"):
