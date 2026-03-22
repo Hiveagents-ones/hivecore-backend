@@ -608,13 +608,8 @@ class AcceptanceValidator:
         if llm_config.get("disable_thinking"):
             env["CLAUDE_CODE_DISABLE_THINKING"] = "1"
 
-        # Force China mirrors for binary downloads — prompt hints are
-        # not reliably followed by LLMs, so we set env vars directly.
-        env.setdefault("PLAYWRIGHT_DOWNLOAD_HOST", "https://cdn.npmmirror.com/binaries/playwright")
-        env.setdefault("PUPPETEER_DOWNLOAD_BASE_URL", "https://cdn.npmmirror.com/binaries/chrome-for-testing")
-        env.setdefault("ELECTRON_MIRROR", "https://cdn.npmmirror.com/binaries/electron/")
-        env.setdefault("SASS_BINARY_SITE", "https://cdn.npmmirror.com/binaries/node-sass")
-        env.setdefault("PIP_INDEX_URL", "https://pypi.tuna.tsinghua.edu.cn/simple")
+        # China VPC mirror env vars are set in the Dockerfile (ENV block)
+        # and inherited by all subprocesses. No need to duplicate here.
 
         logger.info(
             "Claude CLI: max_turns=%d, timeout=%d, cwd=%s, model=%s, prompt_len=%d",
