@@ -6635,6 +6635,25 @@ class ContainerOrchestrator:
                 prompt, cli_config,
                 max_turns=200, idle_timeout=300,
             )
+            # Circuit breaker retry: loop → restart with context
+            if rc == -2:
+                logger.warning("Self-test loop detected, retrying")
+                self.sse.on_progress(
+                    phase="self_test",
+                    message="检测到循环，正在换策略重试...",
+                )
+                retry_prompt = (
+                    prompt
+                    + "\n\n⚠️ PREVIOUS ATTEMPT got stuck in a loop:\n"
+                    + (output_text or "")[-300:]
+                    + "\n\nUse a COMPLETELY DIFFERENT approach. "
+                    "For example, if npm/vite failed, try serving "
+                    "files directly with `python3 -m http.server`.\n"
+                )
+                output_text, rc = await runner._run_claude_cli(
+                    retry_prompt, cli_config,
+                    max_turns=50, idle_timeout=300,
+                )
         except Exception as exc:
             logger.warning("Self-test CLI failed: %s", exc)
             self.sse.on_progress(

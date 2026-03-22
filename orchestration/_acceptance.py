@@ -27,10 +27,53 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Return code for circuit-breaker kills (distinct from idle watchdog's -1)
+_LOOP_RC = -2
+_LOOP_WINDOW = 10      # sliding window size
+_LOOP_THRESHOLD = 3    # same pattern N times = loop
+
 
 # -----------------------------------------------------------------------
 # Helpers
 # -----------------------------------------------------------------------
+
+def _detect_loop(recent: list[dict]) -> tuple[bool, str]:
+    """Detect repetitive patterns in a sliding window of tool calls.
+
+    Returns:
+        (is_loop, description) tuple.
+    """
+    if len(recent) < _LOOP_THRESHOLD:
+        return False, ""
+
+    descs = [t["desc"][:100] for t in recent]
+
+    # Pattern 1: Same command repeated N times
+    from collections import Counter
+    counts = Counter(descs)
+    for desc, count in counts.most_common(3):
+        if count >= _LOOP_THRESHOLD:
+            return True, f"repeated {count}x: {desc}"
+
+    # Pattern 2: TaskOutput polling same task 3+ times
+    polls = [t for t in recent if "TaskOutput" in t["name"]]
+    if len(polls) >= _LOOP_THRESHOLD:
+        targets = [t["desc"] for t in polls]
+        if len(set(targets)) == 1:
+            return True, f"polling same task {len(polls)}x: {targets[0]}"
+
+    # Pattern 3: install → check → remove → install cycle
+    cycle_kw = ("npm install", "rm -rf", "yarn install", "yarn add",
+                "npm cache clean", "pnpm install")
+    cycle_hits = sum(
+        1 for d in descs
+        if any(k in d.lower() for k in cycle_kw)
+    )
+    if cycle_hits >= 4:
+        return True, "install/remove cycle detected"
+
+    return False, ""
+
 
 def _format_tool_desc(tool_name: str, tool_input: dict[str, Any]) -> str:
     """Build a short human-readable description for a tool call."""
@@ -377,6 +420,24 @@ class AcceptanceValidator:
                 prep_prompt, cli_config,
                 max_turns=200, idle_timeout=300,
             )
+            # ── Circuit breaker retry: loop → restart with context ──
+            if prep_rc == _LOOP_RC:
+                logger.warning(
+                    "Prep loop detected, retrying with corrective context",
+                )
+                retry_prompt = (
+                    prep_prompt
+                    + "\n\n⚠️ PREVIOUS ATTEMPT FAILED — you were stuck "
+                    "in a loop. Context:\n"
+                    + (prep_text or "")[-300:]
+                    + "\n\nYou MUST use a COMPLETELY DIFFERENT approach. "
+                    "If an installation hung, skip it and use what's "
+                    "already available (curl, node built-ins, etc.).\n"
+                )
+                prep_text, prep_rc = await self._run_claude_cli(
+                    retry_prompt, cli_config,
+                    max_turns=50, idle_timeout=300,
+                )
         except Exception as exc:
             logger.warning("Acceptance prep failed: %s", exc)
             return {
@@ -682,9 +743,11 @@ class AcceptanceValidator:
         _last_activity = _start_time
         _turn_count = 0
         _tool_count = 0
+        _loop_reason = ""
+        _recent_window: list[dict] = []
 
         async def _read_stream() -> bytes:
-            nonlocal _last_activity, _turn_count, _tool_count
+            nonlocal _last_activity, _turn_count, _tool_count, _loop_reason
             stderr_chunks: list[bytes] = []
 
             async def _drain_stderr() -> None:
@@ -738,6 +801,44 @@ class AcceptanceValidator:
                                     _turn_count, name, desc[:120],
                                     elapsed,
                                 )
+
+                                # ── Real-time monitoring ──
+                                self.sse.on_progress(
+                                    phase="cli_activity",
+                                    message=(
+                                        f"[Turn {_turn_count}] "
+                                        f"{name} → {desc[:100]} "
+                                        f"({elapsed:.0f}s)"
+                                    ),
+                                )
+
+                                # ── Circuit breaker ──
+                                _recent_window.append({
+                                    "name": name, "desc": desc,
+                                })
+                                if len(_recent_window) > _LOOP_WINDOW:
+                                    _recent_window.pop(0)
+                                is_loop, reason = _detect_loop(
+                                    _recent_window,
+                                )
+                                if is_loop:
+                                    _loop_reason = reason
+                                    logger.warning(
+                                        "Circuit breaker: %s "
+                                        "(turn %d, %.0fs elapsed)",
+                                        reason, _turn_count, elapsed,
+                                    )
+                                    self.sse.on_progress(
+                                        phase="cli_activity",
+                                        message=(
+                                            f"⚠️ 循环检测: {reason}，"
+                                            f"正在中断并换策略..."
+                                        ),
+                                    )
+                                    proc.kill()
+                                    await proc.wait()
+                                    return b""
+
                             elif block.get("type") == "text":
                                 text_chunks.append(block["text"])
 
@@ -805,6 +906,16 @@ class AcceptanceValidator:
                     raw_output = "\n".join(output_lines)
                     partial = self._extract_text_from_stream_json(raw_output)
                 return partial, -1
+
+            # ── Circuit breaker: loop detected → return special code ──
+            if _loop_reason:
+                partial = "\n".join(text_chunks)
+                if not partial.strip():
+                    raw_output = "\n".join(output_lines)
+                    partial = self._extract_text_from_stream_json(raw_output)
+                return (
+                    f"LOOP_DETECTED: {_loop_reason}\n{partial[-500:]}"
+                ), _LOOP_RC
         except Exception:
             proc.kill()
             await proc.wait()
