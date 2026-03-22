@@ -6618,29 +6618,32 @@ class ContainerOrchestrator:
 
         prompt = self._build_self_test_prompt()
 
-        # Run Claude Code CLI directly in the delivery clone
-        from ._acceptance import AcceptanceValidator
-        # Create a minimal validator just to use _run_claude_cli
-        mock_ws = type("WS", (), {"repo_dir": delivery_dir})()
-        runner = AcceptanceValidator(
-            config=self.config,
-            workspace=mock_ws,
-            sse=self.sse,
-            task_board=self.task_board,
-            requirement=self.requirement,
-        )
+        # Run Claude Code CLI via unified runner
+        from claude_runner import ClaudeRunner
+        cli_runner = ClaudeRunner(sse=self.sse)
 
         try:
-            output_text, rc = await runner._run_claude_cli(
-                prompt, cli_config,
+            result = await cli_runner.run(
+                prompt,
+                cwd=delivery_dir,
+                model=cli_config.get("model", ""),
                 max_turns=200, idle_timeout=300,
+                api_key=cli_config.get("anthropic_api_key", ""),
+                base_url=cli_config.get("anthropic_base_url", ""),
+                phase="self-test",
+                disable_thinking=cli_config.get("disable_thinking", False),
             )
+            output_text = result.text
+
             # Circuit breaker retry: loop → restart with context
-            if rc == -2:
-                logger.warning("Self-test loop detected, retrying")
+            if result.loop_detected:
+                logger.warning(
+                    "Self-test loop detected (%s), retrying",
+                    result.loop_reason,
+                )
                 self.sse.on_progress(
                     phase="self_test",
-                    message="检测到循环，正在换策略重试...",
+                    message=f"检测到循环: {result.loop_reason}，换策略重试...",
                 )
                 retry_prompt = (
                     prompt
@@ -6650,10 +6653,17 @@ class ContainerOrchestrator:
                     "For example, if npm/vite failed, try serving "
                     "files directly with `python3 -m http.server`.\n"
                 )
-                output_text, rc = await runner._run_claude_cli(
-                    retry_prompt, cli_config,
+                result = await cli_runner.run(
+                    retry_prompt,
+                    cwd=delivery_dir,
+                    model=cli_config.get("model", ""),
                     max_turns=50, idle_timeout=300,
+                    api_key=cli_config.get("anthropic_api_key", ""),
+                    base_url=cli_config.get("anthropic_base_url", ""),
+                    phase="self-test-retry",
+                    disable_thinking=cli_config.get("disable_thinking", False),
                 )
+                output_text = result.text
         except Exception as exc:
             logger.warning("Self-test CLI failed: %s", exc)
             self.sse.on_progress(

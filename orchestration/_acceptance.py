@@ -416,14 +416,26 @@ class AcceptanceValidator:
         )
 
         try:
-            prep_text, prep_rc = await self._run_claude_cli(
-                prep_prompt, cli_config,
+            from claude_runner import ClaudeRunner
+            runner = ClaudeRunner(sse=self.sse)
+            result = await runner.run(
+                prep_prompt,
+                cwd=self.workspace.repo_dir,
+                model=cli_config.get("model", ""),
                 max_turns=200, idle_timeout=300,
+                api_key=cli_config.get("anthropic_api_key", ""),
+                base_url=cli_config.get("anthropic_base_url", ""),
+                phase="acceptance-prep",
+                disable_thinking=cli_config.get("disable_thinking", False),
             )
+            prep_text = result.text
+            prep_rc = result.return_code
+
             # ── Circuit breaker retry: loop → restart with context ──
-            if prep_rc == _LOOP_RC:
+            if result.loop_detected:
                 logger.warning(
-                    "Prep loop detected, retrying with corrective context",
+                    "Prep loop detected (%s), retrying with corrective context",
+                    result.loop_reason,
                 )
                 retry_prompt = (
                     prep_prompt
@@ -434,10 +446,18 @@ class AcceptanceValidator:
                     "If an installation hung, skip it and use what's "
                     "already available (curl, node built-ins, etc.).\n"
                 )
-                prep_text, prep_rc = await self._run_claude_cli(
-                    retry_prompt, cli_config,
+                result = await runner.run(
+                    retry_prompt,
+                    cwd=self.workspace.repo_dir,
+                    model=cli_config.get("model", ""),
                     max_turns=50, idle_timeout=300,
+                    api_key=cli_config.get("anthropic_api_key", ""),
+                    base_url=cli_config.get("anthropic_base_url", ""),
+                    phase="acceptance-prep-retry",
+                    disable_thinking=cli_config.get("disable_thinking", False),
                 )
+                prep_text = result.text
+                prep_rc = result.return_code
         except Exception as exc:
             logger.warning("Acceptance prep failed: %s", exc)
             return {
@@ -614,12 +634,19 @@ class AcceptanceValidator:
             "but all descriptions and explanations must be in Chinese.\n"
         )
 
-        full_text, _val_rc = await self._run_claude_cli(
-            val_prompt, cli_config,
+        from claude_runner import ClaudeRunner
+        runner = ClaudeRunner(sse=self.sse)
+        result = await runner.run(
+            val_prompt,
+            cwd=self.workspace.repo_dir,
+            model=cli_config.get("model", ""),
             max_turns=200, idle_timeout=300,
-            sse_node=self._ACCEPT_NODE, sse_agent=self._ACCEPT_AGENT,
+            api_key=cli_config.get("anthropic_api_key", ""),
+            base_url=cli_config.get("anthropic_base_url", ""),
+            phase="acceptance-validation",
+            disable_thinking=cli_config.get("disable_thinking", False),
         )
-        return full_text
+        return result.text
 
     # ------------------------------------------------------------------
     # MCP config for CLI runs
