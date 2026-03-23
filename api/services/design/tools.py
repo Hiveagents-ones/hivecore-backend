@@ -519,6 +519,12 @@ async def _stream_design_ops_text(
 
             try:
                 op = json.loads(line)
+                # Log first few ops for debugging format issues
+                if op.get("event") == "element" and not op.get("op"):
+                    logger.warning(
+                        "[design_ops] element op missing 'op' field, keys=%s",
+                        list(op.keys()),
+                    )
                 yield op
             except json.JSONDecodeError:
                 continue

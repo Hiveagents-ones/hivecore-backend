@@ -225,6 +225,18 @@ class DesignStateManager:
         """
         operation = op.get("op")
 
+        # Infer op when LLM omits it (common with some models)
+        if not operation:
+            if op.get("element"):
+                operation = "add"
+                op["op"] = "add"
+            elif op.get("changes") and op.get("elementId"):
+                operation = "update"
+                op["op"] = "update"
+            elif op.get("elementId") and not op.get("element") and not op.get("changes"):
+                operation = "delete"
+                op["op"] = "delete"
+
         if operation == "add":
             return self._apply_element_add(op)
         elif operation == "update":
@@ -234,7 +246,7 @@ class DesignStateManager:
         else:
             return OperationResult(
                 success=False,
-                error=f"Unknown element operation: {operation}",
+                error=f"Unknown element operation: {operation}, keys: {list(op.keys())}",
             )
 
     def _apply_element_add(self, op: dict[str, Any]) -> OperationResult:
