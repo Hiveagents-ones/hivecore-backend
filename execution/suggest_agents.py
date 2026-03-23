@@ -530,10 +530,6 @@ def _find_best_library_agent_vector(
             except Agent.DoesNotExist:
                 continue
 
-            # Skip metaso agents — they are per-project, not reusable library assets
-            if agent.source_type == Agent.SourceType.METASO:
-                continue
-
             # Skip agents already assigned to another role
             if exclude_agent_ids and agent.id in exclude_agent_ids:
                 continue
@@ -597,8 +593,7 @@ def _find_best_library_agent_text(
     """
     from api.models import Agent
 
-    # Exclude metaso agents — they are per-project, not reusable library assets
-    agents = Agent.objects.exclude(source_type=Agent.SourceType.METASO)
+    agents = Agent.objects.all()
     if exclude_agent_ids:
         agents = agents.exclude(id__in=exclude_agent_ids)
     best_agent = None
