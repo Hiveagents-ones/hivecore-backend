@@ -2415,25 +2415,31 @@ class ContainerOrchestrator:
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
-    # Phase A-1: Build agent skills (Metaso profile + search → SKILL.md)
+    # Phase A-1: Build agent skills (enrich + search → SKILL.md)
     # ------------------------------------------------------------------
 
     async def _build_agent_skills(
         self, agent_configs: list[dict],
     ) -> None:
-        """Package Metaso agent profiles as Claude Code skills.
+        """Build Claude Code skills for each agent.
 
-        For each Metaso agent, generates a ``SKILL.md`` under
+        For each agent, generates a ``SKILL.md`` under
         ``/home/node/.claude/skills/{agent_id}/`` containing:
         - YAML frontmatter (name, description, tags)
-        - System prompt (role definition from LLM)
-        - Domain knowledge from Metaso search results
+        - System prompt (role definition, enriched by LLM)
+        - Domain knowledge from AI search results
         - Task scope from assigned requirements
+
+        The flow is:
+        1. Collect agent metadata from configs + team_members
+        2. LLM enrichment — generate quality system_prompt / search_query
+        3. AI search — fetch domain knowledge via configurable provider
+        4. Write SKILL.md + reference articles
 
         Claude Code auto-discovers ``~/.claude/skills/*/SKILL.md``,
         so agents can invoke these via ``/skill`` without extra config.
         """
-        # Collect Metaso agent data from agent_configs + team_members
+        # Collect agent data from agent_configs + team_members
         agents: list[dict] = []  # full profile dicts
         for cfg in agent_configs:
             if cfg.get("source_type") == "metaso":
@@ -2462,22 +2468,37 @@ class ContainerOrchestrator:
         if not agents:
             return
 
-        # Pre-search domain knowledge via Metaso API
-        search_results = await self._metaso_batch_search(agents)
+        # Step 1: LLM enrichment — improve system_prompt + search_query
+        await self._enrich_agent_context(agents)
 
-        # Fetch full-text for each search result URL via Metaso reader
-        # reader_results: {agent_id: [{title, url, content}, ...]}
-        reader_results = await self._metaso_batch_read(search_results)
+        # Step 2: AI search via configurable provider
+        from orchestration.search_providers import get_search_provider
 
+        provider = get_search_provider()
+        search_results = await provider.batch_search(agents)
+        reader_results = await provider.batch_read(search_results)
+
+        # Step 3: Write SKILL.md + references
         skills_base = "/home/node/.claude/skills"
         built = 0
         for agent_data in agents:
             aid = agent_data["agent_id"]
-            search_data = search_results.get(aid, {})
+            sr = search_results.get(aid)
+            # Adapt SearchResult to dict for _format_skill_md
+            search_data = {"summary": sr.summary} if sr else {}
             articles = reader_results.get(aid, [])
 
             skill_dir = os.path.join(skills_base, aid)
             os.makedirs(skill_dir, exist_ok=True)
+
+            # Write base skills layer (creator knowledge) if available
+            base_skills_md = agent_data.get("base_skills_md", "")
+            if base_skills_md:
+                base_dir = os.path.join(skill_dir, "base")
+                os.makedirs(base_dir, exist_ok=True)
+                with open(os.path.join(base_dir, "SKILL.md"), "w", encoding="utf-8") as f:
+                    f.write(base_skills_md)
+                logger.info("Base skill written: %s/base/SKILL.md", aid)
 
             # Save full-text articles as references/*.md
             ref_dir = os.path.join(skill_dir, "references")
@@ -2521,124 +2542,173 @@ class ContainerOrchestrator:
         if built:
             logger.info("Built %d agent skill(s)", built)
 
-    async def _metaso_batch_search(
-        self, agents: list[dict],
-    ) -> dict[str, dict]:
-        """Search Metaso for each agent that has a search_query.
+    async def _enrich_agent_context(self, agents: list[dict]) -> None:
+        """LLM enrichment: generate quality system_prompt + search_query.
 
-        Returns:
-            Dict mapping agent_id → raw Metaso API response.
-        """
-        metaso_api_key = os.environ.get("METASO_API_KEY", "")
-        if not metaso_api_key:
-            logger.info("No METASO_API_KEY — skipping Metaso search")
-            return {}
+        Uses a single LLM Tool Use call to batch-enrich all agents based
+        on the project requirements context.  Results are written back to
+        the agent dicts **in-place** (memory only, no DB writes).
 
-        import httpx
-
-        headers = {
-            "Authorization": f"Bearer {metaso_api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }
-
-        results: dict[str, dict] = {}
-        async with httpx.AsyncClient(timeout=30) as client:
-            for agent_data in agents:
-                sq = agent_data.get("search_query", "")
-                aid = agent_data["agent_id"]
-                if not sq:
-                    continue
-                try:
-                    resp = await client.post(
-                        "https://metaso.cn/api/v1/search",
-                        headers=headers,
-                        json={
-                            "q": sq,
-                            "scope": "webpage",
-                            "includeSummary": True,
-                            "size": "10",
-                        },
-                    )
-                    resp.raise_for_status()
-                    results[aid] = resp.json()
-                    logger.info(
-                        "Metaso search OK for %s: query=%s",
-                        aid, sq[:40],
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Metaso search failed for %s: %s", aid, exc,
-                    )
-        return results
-
-    async def _metaso_batch_read(
-        self, search_results: dict[str, dict],
-    ) -> dict[str, list[dict]]:
-        """Fetch full-text content for search result URLs via Metaso reader.
+        If the LLM call fails, the original (weak) data is preserved and
+        the pipeline continues with degraded quality.
 
         Args:
-            search_results: Dict mapping agent_id → Metaso search response.
-
-        Returns:
-            Dict mapping agent_id → list of {title, url, content} dicts.
+            agents (`list[dict]`):
+                Agent dicts to enrich.  Modified in-place.
         """
-        metaso_api_key = os.environ.get("METASO_API_KEY", "")
-        if not metaso_api_key:
-            return {}
+        # Gather project requirements for context
+        requirements_data = getattr(self, "_requirements_data", None)
+        if not requirements_data:
+            requirements_data = self.config.get("requirements_data", [])
+        if not requirements_data:
+            logger.info("No requirements data for enrichment, skipping")
+            return
 
-        import httpx
+        # Build the enrichment prompt
+        req_text = "\n".join(
+            f"- [{r.get('type', 'requirement')}] {r.get('content', '')}"
+            for r in requirements_data
+        )
+        agent_descriptions = "\n".join(
+            f"- agent_id={a['agent_id']}, name={a.get('name', '')}, "
+            f"role={a.get('role', '')}, current_tags={a.get('tags', [])}"
+            for a in agents
+        )
 
-        headers = {
-            "Authorization": f"Bearer {metaso_api_key}",
-            "Content-Type": "application/json",
-            "Accept": "text/plain",
+        prompt = (
+            "你是一个项目团队专家。以下是项目的需求列表和已分配的 Agent 角色。\n"
+            "请为每个 Agent 生成：\n"
+            "1. system_prompt：完整的角色系统提示，包含该角色在本项目中的具体职责、"
+            "技术栈要求和协作规范。至少 3-5 句话。\n"
+            "2. search_query：用于搜索该角色领域知识的精确查询词（中文），"
+            "结合项目实际需求而非泛泛的\"最佳实践\"。\n"
+            "3. tags：该角色的具体技能标签列表。\n\n"
+            f"## 项目需求\n{req_text}\n\n"
+            f"## Agent 列表\n{agent_descriptions}\n"
+        )
+
+        enrichment_tool = {
+            "name": "enrich_agent_profiles",
+            "description": "为已确定的团队角色补全能力标签和系统提示",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "agents": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "agent_id": {"type": "string"},
+                                "system_prompt": {
+                                    "type": "string",
+                                    "description": "角色专属系统提示",
+                                },
+                                "search_query": {
+                                    "type": "string",
+                                    "description": "领域知识搜索查询词",
+                                },
+                                "tags": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "技能标签",
+                                },
+                            },
+                            "required": [
+                                "agent_id", "system_prompt",
+                                "search_query", "tags",
+                            ],
+                        },
+                    },
+                },
+                "required": ["agents"],
+            },
         }
 
-        all_articles: dict[str, list[dict]] = {}
+        try:
+            from agentscope.scripts._llm_config import get_agent_llm_config
 
-        async with httpx.AsyncClient(timeout=30) as client:
-            for aid, search_data in search_results.items():
-                items = search_data.get("webpageList", [])
-                if not items:
-                    continue
+            cfg = get_agent_llm_config()
+            provider = cfg["provider"]
+            api_key = cfg["api_key"]
+            base_url = cfg["base_url"]
+            model = cfg["model"]
 
-                # Limit to top 5 articles to avoid excessive API calls
-                articles: list[dict] = []
-                for item in items[:5]:
-                    url = item.get("url", "")
-                    title = item.get("title", "无标题")
-                    if not url:
-                        continue
-                    try:
-                        resp = await client.post(
-                            "https://metaso.cn/api/v1/reader",
-                            headers=headers,
-                            json={"url": url},
-                        )
-                        resp.raise_for_status()
-                        articles.append({
-                            "title": title,
-                            "url": url,
-                            "content": resp.text,
-                        })
-                        logger.debug(
-                            "Metaso reader OK: %s (%d chars)",
-                            url[:60], len(resp.text),
-                        )
-                    except Exception as exc:
-                        logger.debug(
-                            "Metaso reader failed for %s: %s",
-                            url[:60], exc,
-                        )
-                if articles:
-                    all_articles[aid] = articles
-                    logger.info(
-                        "Fetched %d/%d articles for %s",
-                        len(articles), len(items), aid,
+            if not api_key:
+                logger.info("No LLM API key for enrichment, skipping")
+                return
+
+            if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
+                from anthropic import Anthropic
+
+                extra_kwargs = {}
+                if provider == "zhipu-anthropic":
+                    extra_kwargs["default_headers"] = {
+                        "Authorization": f"Bearer {api_key}",
+                    }
+                if provider == "minimax":
+                    client = Anthropic(
+                        auth_token=api_key, base_url=base_url, **extra_kwargs,
+                    )
+                else:
+                    client = Anthropic(
+                        api_key=api_key, base_url=base_url, **extra_kwargs,
                     )
 
-        return all_articles
+                response = client.messages.create(
+                    model=model,
+                    system="你是一个专业的项目团队规划专家。",
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=4000,
+                    tools=[enrichment_tool],
+                    tool_choice={"type": "any"},
+                )
+
+                # Parse tool_use response
+                enriched = None
+                for block in response.content:
+                    if getattr(block, "type", None) == "tool_use":
+                        enriched = block.input
+                        break
+
+                if not enriched or "agents" not in enriched:
+                    logger.warning("LLM enrichment returned no usable data")
+                    return
+
+                # Apply enrichment to agent dicts (in-place)
+                enriched_map = {
+                    e["agent_id"]: e for e in enriched["agents"]
+                }
+                applied = 0
+                for agent_data in agents:
+                    aid = agent_data["agent_id"]
+                    if aid in enriched_map:
+                        e = enriched_map[aid]
+                        agent_data["system_prompt"] = e.get(
+                            "system_prompt", agent_data.get("system_prompt", ""),
+                        )
+                        agent_data["search_query"] = e.get(
+                            "search_query", agent_data.get("search_query", ""),
+                        )
+                        if e.get("tags"):
+                            agent_data["tags"] = e["tags"]
+                        applied += 1
+
+                logger.info(
+                    "LLM enrichment applied to %d/%d agents", applied, len(agents),
+                )
+            else:
+                logger.info(
+                    "LLM provider %s not supported for enrichment, skipping",
+                    provider,
+                )
+
+        except Exception as exc:
+            logger.warning(
+                "LLM enrichment failed (degraded mode): %s", exc,
+            )
+
+    # _metaso_batch_search / _metaso_batch_read removed —
+    # replaced by orchestration.search_providers abstraction
 
     @staticmethod
     def _format_skill_md(
@@ -2980,6 +3050,23 @@ class ContainerOrchestrator:
                 f"final acceptance: {acc.get('score', 0):.0%} "
                 f"({acc.get('status', 'unknown')})"
             )
+
+            # Collect enriched SKILL.md for writeback on success
+            if final_result.get("success"):
+                agent_skills = {}
+                skills_base = "/home/node/.claude/skills"
+                for cfg in agent_configs:
+                    aid = cfg.get("agent_id", "")
+                    skill_path = os.path.join(skills_base, aid, "SKILL.md")
+                    if aid and os.path.exists(skill_path):
+                        try:
+                            with open(skill_path, "r", encoding="utf-8") as f:
+                                agent_skills[aid] = f.read()
+                        except Exception as exc:
+                            logger.debug("Failed to read SKILL.md for %s: %s", aid, exc)
+                if agent_skills:
+                    final_result["agent_skills"] = agent_skills
+                    logger.info("Collected %d SKILL.md for writeback", len(agent_skills))
 
             self.sse.on_progress(
                 phase="completed",
