@@ -134,6 +134,27 @@ class Agent(models.Model):
             models.Index(fields=["tenant", "source_type"]),
         ]
 
+    # Pre-designed placeholder avatars hosted on CDN
+    _DEFAULT_AVATARS = [
+        "Avatar-14.png", "Avatar-23.png", "Avatar-30.png", "Avatar-8.png",
+        "Avatar-9.png", "Frame_1.png", "Frame_11.png", "Frame_12.png",
+        "Frame_15.png", "Frame_16.png", "Frame_17.png", "Frame_18.png",
+        "Frame_19.png", "Frame_2.png", "Frame_21.png", "Frame_24.png",
+        "Frame_26.png", "Frame_3.png", "Frame_4.png", "Frame_5.png",
+        "Frame_7.png", "Group_9.png",
+    ]
+
+    def save(self, *args, **kwargs):
+        """Assign a random default avatar if none is set."""
+        if not self.avatar:
+            import random
+            avatar_base = getattr(
+                settings, "AVATAR_BASE_URL", "/static/avatars"
+            )
+            filename = random.choice(self._DEFAULT_AVATARS)
+            self.avatar = f"{avatar_base}/{filename}"
+        super().save(*args, **kwargs)
+
     def __str__(self):
         return f"{self.agent_no} - {self.name}"
 
