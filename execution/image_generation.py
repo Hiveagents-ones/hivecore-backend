@@ -1,40 +1,69 @@
 # -*- coding: utf-8 -*-
-"""Image generation service using Google Gemini API (Nano Banana 2).
+"""Image generation service using MiniMax image-01 API.
 
 This module provides AI image generation for Agent avatars using
-the Gemini 2.5 Flash Image model.
+the MiniMax image-01 model. Generated images are uploaded to cloud
+storage (Aliyun OSS / AWS S3) via the unified cloud_storage layer.
 """
 
-import base64
 import hashlib
 import logging
 import os
-from pathlib import Path
+import uuid
+
+import requests
 
 logger = logging.getLogger(__name__)
 
+_MINIMAX_API_BASE = "https://api.minimaxi.com"
 
-def _get_gemini_client():
-    """Get Gemini client for image generation.
+
+def _get_minimax_api_key() -> str | None:
+    """Get MiniMax API key from environment.
 
     Returns:
-        tuple: (client, api_key) or (None, None) if not configured
+        `str | None`:
+            API key or None if not configured.
     """
-    api_key = os.environ.get('GEMINI_API_KEY') or os.environ.get('GOOGLE_API_KEY')
-    if not api_key:
-        logger.warning("No GEMINI_API_KEY or GOOGLE_API_KEY found")
-        return None, None
+    return os.environ.get("MINIMAX_API_KEY")
 
-    try:
-        from google import genai
-        client = genai.Client(api_key=api_key)
-        return client, api_key
-    except ImportError:
-        logger.error("google-genai package not installed")
-        return None, None
-    except Exception as e:
-        logger.error("Failed to initialize Gemini client: %s", e)
-        return None, None
+
+def _upload_to_cloud(image_bytes: bytes, agent_id: str, mime_type: str) -> str | None:
+    """Upload avatar image to cloud storage and return CDN URL.
+
+    Args:
+        image_bytes (`bytes`):
+            Raw image bytes.
+        agent_id (`str`):
+            Agent identifier for filename.
+        mime_type (`str`):
+            MIME type of the image.
+
+    Returns:
+        `str | None`:
+            Public CDN URL or None on failure.
+    """
+    from backend.cloud_storage import upload_object, get_cdn_url
+
+    ext_map = {
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/webp": ".webp",
+    }
+    ext = ext_map.get(mime_type, ".png")
+
+    short_hash = hashlib.md5(agent_id.encode()).hexdigest()[:12]
+    unique = uuid.uuid4().hex[:8]
+    key = f"avatars/agents/{short_hash}_{unique}{ext}"
+
+    ok = upload_object(key, image_bytes, content_type=mime_type)
+    if not ok:
+        logger.error("Cloud upload failed for agent %s", agent_id)
+        return None
+
+    url = get_cdn_url(key)
+    logger.info("Avatar uploaded to cloud: %s", url)
+    return url
 
 
 def generate_agent_avatar(
@@ -43,130 +72,109 @@ def generate_agent_avatar(
     agent_id: str,
     style: str = "professional",
 ) -> dict:
-    """Generate an avatar image for an Agent using Nano Banana 2.
+    """Generate an avatar image for an Agent using MiniMax image-01.
 
     Args:
-        agent_name: The name/role of the agent (e.g., "Frontend Developer")
-        agent_description: Description of the agent's capabilities
-        agent_id: Unique identifier for the agent
-        style: Avatar style - "professional", "cartoon", "pixel", "3d"
+        agent_name (`str`):
+            The name/role of the agent (e.g., "Frontend Developer").
+        agent_description (`str`):
+            Description of the agent's capabilities.
+        agent_id (`str`):
+            Unique identifier for the agent.
+        style (`str`, optional):
+            Avatar style - "professional", "cartoon", "pixel", "3d".
 
     Returns:
-        dict with:
-            - success: bool
-            - image_data: base64 encoded image (if success)
-            - image_url: URL to saved image (if success)
-            - error: error message (if failed)
+        `dict`:
+            Keys: success, image_url (on success), error (on failure).
     """
-    client, api_key = _get_gemini_client()
-
-    if client is None:
+    api_key = _get_minimax_api_key()
+    if not api_key:
         return {
             "success": False,
-            "error": "Gemini API not configured. Set GEMINI_API_KEY environment variable.",
+            "error": "MINIMAX_API_KEY not configured.",
         }
 
-    # Build prompt for avatar generation
+    # Build style-specific prompt fragment
     style_prompts = {
         "professional": "modern professional avatar, clean design, subtle gradient background",
         "cartoon": "cute cartoon character avatar, vibrant colors, friendly expression",
         "pixel": "pixel art avatar, retro gaming style, 8-bit aesthetic",
         "3d": "3D rendered character avatar, soft lighting, modern CGI style",
     }
-
     style_desc = style_prompts.get(style, style_prompts["professional"])
 
-    # Create a prompt that generates consistent, professional avatars
-    prompt = f"""Create a single avatar icon for an AI Agent with the following characteristics:
-
-Role: {agent_name}
-Description: {agent_description}
-
-Style requirements:
-- {style_desc}
-- Single centered character or icon
-- Circular or rounded square composition suitable for avatar use
-- High contrast, easily recognizable at small sizes
-- No text or labels in the image
-- Professional tech industry aesthetic
-- Symbolic representation of the role (e.g., code symbols for developers, database icons for data experts)
-
-Generate a unique, visually appealing avatar that represents this AI agent's role and expertise."""
+    prompt = (
+        f"Create a single avatar icon for an AI Agent.\n"
+        f"Role: {agent_name}\n"
+        f"Description: {agent_description}\n\n"
+        f"Style: {style_desc}\n"
+        f"Requirements:\n"
+        f"- Single centered character or icon\n"
+        f"- Circular or rounded square composition suitable for avatar use\n"
+        f"- High contrast, easily recognizable at small sizes\n"
+        f"- No text or labels in the image\n"
+        f"- Professional tech industry aesthetic\n"
+        f"- Symbolic representation of the role"
+    )
 
     try:
-        logger.info("Generating avatar for agent: %s", agent_id)
+        logger.info("Generating avatar for agent: %s (MiniMax image-01)", agent_id)
 
-        response = client.models.generate_content(
-            model="gemini-2.5-flash-image",
-            contents=prompt,
+        resp = requests.post(
+            f"{_MINIMAX_API_BASE}/v1/image_generation",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": "image-01",
+                "prompt": prompt,
+                "aspect_ratio": "1:1",
+                "n": 1,
+                "response_format": "url",
+            },
+            timeout=120,
         )
+        resp.raise_for_status()
+        data = resp.json()
 
-        # Extract image from response
-        for part in response.parts:
-            if hasattr(part, 'inline_data') and part.inline_data:
-                image_data = part.inline_data.data
-                mime_type = part.inline_data.mime_type or "image/png"
+        # Check MiniMax response status
+        base_resp = data.get("base_resp", {})
+        if base_resp.get("status_code", 0) != 0:
+            error_msg = base_resp.get("status_msg", "Unknown MiniMax error")
+            logger.error("MiniMax API error for %s: %s", agent_id, error_msg)
+            return {"success": False, "error": error_msg}
 
-                # Save image to static directory
-                image_url = _save_avatar_image(agent_id, image_data, mime_type)
+        # Extract image URL(s) from response
+        image_urls = data.get("data", {}).get("image_urls", [])
+        if not image_urls:
+            return {"success": False, "error": "No image generated in response"}
 
-                logger.info("Avatar generated successfully for: %s", agent_id)
-                return {
-                    "success": True,
-                    "image_data": image_data,
-                    "mime_type": mime_type,
-                    "image_url": image_url,
-                }
+        # Download the image and upload to cloud storage
+        minimax_url = image_urls[0]
+        img_resp = requests.get(minimax_url, timeout=60)
+        img_resp.raise_for_status()
 
-        logger.warning("No image data in Gemini response for: %s", agent_id)
+        content_type = img_resp.headers.get("Content-Type", "image/png")
+        image_bytes = img_resp.content
+
+        cloud_url = _upload_to_cloud(image_bytes, agent_id, content_type)
+        if not cloud_url:
+            return {"success": False, "error": "Failed to upload avatar to cloud storage"}
+
+        logger.info("Avatar generated successfully for: %s → %s", agent_id, cloud_url)
         return {
-            "success": False,
-            "error": "No image generated in response",
+            "success": True,
+            "image_url": cloud_url,
         }
 
+    except requests.exceptions.RequestException as e:
+        logger.error("Avatar generation HTTP error for %s: %s", agent_id, e)
+        return {"success": False, "error": str(e)}
     except Exception as e:
         logger.error("Avatar generation failed for %s: %s", agent_id, e)
-        return {
-            "success": False,
-            "error": str(e),
-        }
-
-
-def _save_avatar_image(agent_id: str, image_data: str, mime_type: str) -> str:
-    """Save avatar image to static directory.
-
-    Args:
-        agent_id: Agent identifier
-        image_data: Base64 encoded image data
-        mime_type: MIME type of the image
-
-    Returns:
-        URL path to the saved image
-    """
-    # Determine file extension
-    ext_map = {
-        "image/png": ".png",
-        "image/jpeg": ".jpg",
-        "image/webp": ".webp",
-    }
-    ext = ext_map.get(mime_type, ".png")
-
-    # Create filename from agent_id hash
-    filename = f"agent_{hashlib.md5(agent_id.encode()).hexdigest()[:12]}{ext}"
-
-    # Get static directory path
-    static_dir = Path(__file__).parent.parent / "static" / "avatars"
-    static_dir.mkdir(parents=True, exist_ok=True)
-
-    # Save image
-    image_path = static_dir / filename
-    with open(image_path, "wb") as f:
-        f.write(base64.b64decode(image_data))
-
-    logger.info("Avatar saved to: %s", image_path)
-
-    # Return URL path (relative to static root)
-    return f"/static/avatars/{filename}"
+        return {"success": False, "error": str(e)}
 
 
 def generate_avatars_batch(
@@ -176,11 +184,14 @@ def generate_avatars_batch(
     """Generate avatars for multiple agents.
 
     Args:
-        agents: List of dicts with 'agent_id', 'name', 'description'
-        style: Avatar style
+        agents (`list[dict]`):
+            List of dicts with 'agent_id', 'name', 'description'.
+        style (`str`, optional):
+            Avatar style.
 
     Returns:
-        List of dicts with 'agent_id' and 'avatar_url' or 'error'
+        `list[dict]`:
+            List of dicts with 'agent_id' and 'avatar_url' or 'error'.
     """
     results = []
 

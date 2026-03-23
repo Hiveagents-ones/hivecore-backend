@@ -843,7 +843,7 @@ class SuggestAgentsStreamView(APIView):
 
 
 class GenerateAvatarsView(APIView):
-    """Generate avatars for agents using Nano Banana 2 (Gemini).
+    """Generate avatars for agents using MiniMax image-01.
 
     POST /api/v1/agents/generate-avatars/
     """
@@ -873,6 +873,19 @@ class GenerateAvatarsView(APIView):
                 {'error': f'Avatar generation failed: {str(e)}'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+
+        # Update Agent model avatar field for successful generations
+        from api.models import Agent
+
+        for r in results:
+            if r.get('avatar_url') and r.get('agent_id'):
+                try:
+                    Agent.objects.filter(id=int(r['agent_id'])).update(
+                        avatar=r['avatar_url'],
+                    )
+                except (ValueError, TypeError):
+                    # agent_id might not be a valid int (e.g. temp Metaso ID)
+                    pass
 
         # Count successes and failures
         success_count = sum(1 for r in results if r.get('avatar_url'))
