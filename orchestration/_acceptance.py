@@ -1194,7 +1194,17 @@ class AcceptanceValidator:
             "- Critical technical failures → overall score < 50\n"
             "- UX score weighs 30% of overall\n"
             "- Non-functional interactive features = failure, not 95%\n"
-            "- Be specific in recommendations — include exact errors\n"
+            "- Be specific in recommendations — include exact errors\n\n"
+            "## CRITICAL: Browser Validation Evidence\n\n"
+            "Check whether the validation report contains ACTUAL browser "
+            "test evidence (screenshots taken, Playwright test results, "
+            "browser console output, or headless browser page rendering). "
+            "If the report ONLY contains code review + curl/node checks "
+            "WITHOUT any browser-based UX verification:\n"
+            "- UX score MUST be 0 (no evidence of visual validation)\n"
+            "- Overall score CANNOT exceed 70% (code may work in theory "
+            "but has not been visually verified)\n"
+            "- Add recommendation: '需要进行浏览器渲染验证'\n"
         )
 
         try:
