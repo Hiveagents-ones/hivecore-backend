@@ -58,6 +58,7 @@ class OperationResult:
     success: bool
     error: str = ""
     inverse_op: dict[str, Any] | None = None
+    extra_ops: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -216,63 +217,91 @@ class DesignStateManager:
         """
         page_id = op.get("pageId") or self._current_page_id
 
-        # Auto-expand page height to fit content
+        # Final safety net: scan all elements in case incremental expand missed any
         if page_id:
-            self._auto_expand_page_height(page_id)
+            _BOTTOM_PADDING = 80
+            page = None
+            for p in self.state.pages:
+                if p.get("id") == page_id:
+                    page = p
+                    break
+            if page:
+                max_bottom = max(
+                    (self._element_bottom(el)
+                     for el in self.state.elements.values()
+                     if el.get("pageId") == page_id),
+                    default=0,
+                )
+                needed = int(max_bottom + _BOTTOM_PADDING)
+                if needed > page.get("height", 900):
+                    page["height"] = needed
 
         self._current_page_id = None
         self.operation_history.append(op)
         return OperationResult(success=True)
 
-    def _auto_expand_page_height(self, page_id: str) -> None:
-        """Expand page height if elements extend beyond current bounds.
-
-        Scans all elements on the page, finds the maximum bottom edge,
-        and extends the page height with padding if needed.
+    def _element_bottom(self, el: dict[str, Any]) -> float:
+        """Calculate the bottom edge Y coordinate of an element.
 
         Args:
-            page_id (`str`): The page ID to check.
-        """
-        _BOTTOM_PADDING = 80  # px padding below the lowest element
+            el: Element dictionary.
 
-        # Find the page
+        Returns:
+            `float`: The bottom Y coordinate.
+        """
+        el_type = el.get("type", "")
+        if el_type == "line":
+            return max(el.get("y1", 0), el.get("y2", 0))
+        elif el_type == "circle":
+            return el.get("cy", 0) + el.get("r", 0)
+        else:
+            y = el.get("y", 0)
+            h = el.get("h", 0)
+            if not h and el_type == "text":
+                h = el.get("fontSize", 16)
+            return y + h
+
+    def _maybe_expand_for_element(
+        self, element: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Expand page height if a single element extends beyond bounds.
+
+        Called after each element add during streaming. Returns a
+        page_start update op so the frontend can resize in real-time.
+
+        Args:
+            element: The just-added element.
+
+        Returns:
+            `list[dict]`: Extra ops to publish (empty or one page_start).
+        """
+        _BOTTOM_PADDING = 80
+
+        page_id = element.get("pageId") or self._current_page_id
+        if not page_id:
+            return []
+
         page = None
         for p in self.state.pages:
             if p.get("id") == page_id:
                 page = p
                 break
         if not page:
-            return
+            return []
 
+        el_bottom = self._element_bottom(element)
+        needed = int(el_bottom + _BOTTOM_PADDING)
         current_height = page.get("height", 900)
-        max_bottom = 0
 
-        # Scan all elements on this page
-        for el in self.state.elements.values():
-            if el.get("pageId") != page_id:
-                continue
+        if needed > current_height:
+            page["height"] = needed
+            # Return a page_start op so the frontend updates the canvas size
+            return [{
+                "event": "page_start",
+                "page": {"id": page_id, "height": needed},
+            }]
 
-            el_type = el.get("type", "")
-
-            if el_type == "line":
-                # Lines use y1, y2
-                max_bottom = max(max_bottom, el.get("y1", 0), el.get("y2", 0))
-            elif el_type == "circle":
-                # Circles use cy + r
-                max_bottom = max(max_bottom, el.get("cy", 0) + el.get("r", 0))
-            else:
-                # Standard elements: y + h
-                y = el.get("y", 0)
-                h = el.get("h", 0)
-                # text elements may not have h, use fontSize as fallback
-                if not h and el_type == "text":
-                    h = el.get("fontSize", 16)
-                max_bottom = max(max_bottom, y + h)
-
-        content_height = max_bottom + _BOTTOM_PADDING
-
-        if content_height > current_height:
-            page["height"] = int(content_height)
+        return []
 
     def _apply_element_operation(self, op: dict[str, Any]) -> OperationResult:
         """Apply element operation (add/update/delete).
@@ -345,7 +374,12 @@ class DesignStateManager:
             "elementId": element_id,
         }
 
-        return OperationResult(success=True, inverse_op=inverse_op)
+        # Auto-expand page height if this element extends beyond bounds
+        extra_ops = self._maybe_expand_for_element(element)
+
+        return OperationResult(
+            success=True, inverse_op=inverse_op, extra_ops=extra_ops,
+        )
 
     def _apply_element_update(self, op: dict[str, Any]) -> OperationResult:
         """Update an existing element.

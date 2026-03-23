@@ -740,6 +740,21 @@ async def design_prototype_tool(
                 logger.warning(f"Failed to apply operation: {result.error}")
                 continue
 
+            # Publish extra ops first (e.g. page height expansion)
+            if result.extra_ops and not is_background:
+                for extra_op in result.extra_ops:
+                    session.version += 1
+                    try:
+                        publish_design_operation(
+                            design_session_id=session_id_str,
+                            tenant_id=tenant_id,
+                            operation=extra_op,
+                            version=session.version,
+                            project_id=str(project_id),
+                        )
+                    except Exception as pub_err:
+                        logger.warning(f"Failed to publish extra op: {pub_err}")
+
             # Increment in-memory version for each operation
             session.version += 1
             op_count += 1
