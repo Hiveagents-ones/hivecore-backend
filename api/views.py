@@ -427,7 +427,9 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                             "search_query": search_query,
                             "assigned_requirements": metaso_spec.get("assigned_requirements", []),
                             "priority": metaso_spec.get("priority", "medium"),
-                            "mcp_configs": mcp_configs,  # MCP configs from suggest-agents
+                            "mcp_configs": mcp_configs,
+                            "skills_search_queries": metaso_spec.get("skills_search_queries", []),
+                            "skill_ids": metaso_spec.get("skill_ids", []),
                         },
                         tags=tags,
                         domains=domains,

@@ -2462,6 +2462,10 @@ class ContainerOrchestrator:
                     "assigned_requirements": profile.get(
                         "assigned_requirements", []
                     ),
+                    "skills_search_queries": profile.get(
+                        "skills_search_queries", []
+                    ),
+                    "skill_ids": profile.get("skill_ids", []),
                     "source_type": "metaso",
                 })
 
@@ -2541,6 +2545,87 @@ class ContainerOrchestrator:
 
         if built:
             logger.info("Built %d agent skill(s)", built)
+
+        # Step 4: Search and install skills.sh Skills
+        await self._install_external_skills(agents)
+
+    async def _install_external_skills(
+        self, agents: list[dict],
+    ) -> None:
+        """Search skills.sh and install matching Skills for each agent.
+
+        Consumes ``skills_search_queries`` (deferred from suggest-agents)
+        and pre-existing ``skill_ids`` from agent profiles.
+
+        Runs ``npx skills add <id>`` inside the container for each discovered
+        or pre-assigned Skill.
+        """
+        import asyncio
+        import subprocess
+
+        for agent_data in agents:
+            aid = agent_data.get("agent_id", "")
+            skill_ids: list[str] = list(agent_data.get("skill_ids", []))
+
+            # Discover additional skills from search queries
+            queries = agent_data.get("skills_search_queries", [])
+            for query in queries[:5]:  # Cap at 5 queries per agent
+                try:
+                    proc = await asyncio.to_thread(
+                        subprocess.run,
+                        ["npx", "skills", "find", query],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    import re
+                    for line in (proc.stdout or "").splitlines():
+                        clean = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+                        if re.match(
+                            r"^[\w.\-]+/[\w.\-]+@[\w.\-]+$", clean,
+                        ):
+                            if clean not in skill_ids:
+                                skill_ids.append(clean)
+                            if len(skill_ids) >= 5:
+                                break
+                except Exception as e:
+                    logger.warning(
+                        "[Skills] search failed for '%s': %s", query, e,
+                    )
+                if len(skill_ids) >= 5:
+                    break
+
+            if not skill_ids:
+                continue
+
+            # Install discovered skills
+            installed = 0
+            for sid in skill_ids[:5]:  # Cap at 5 skills per agent
+                try:
+                    proc = await asyncio.to_thread(
+                        subprocess.run,
+                        ["npx", "skills", "add", sid],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    if proc.returncode == 0:
+                        installed += 1
+                    else:
+                        logger.warning(
+                            "[Skills] install failed for %s: %s",
+                            sid, (proc.stderr or "")[:200],
+                        )
+                except Exception as e:
+                    logger.warning(
+                        "[Skills] install error for %s: %s", sid, e,
+                    )
+
+            if installed:
+                logger.info(
+                    "[Skills] Agent %s: installed %d/%d skills",
+                    aid, installed, len(skill_ids),
+                )
 
     async def _enrich_agent_context(self, agents: list[dict]) -> None:
         """LLM enrichment: generate quality system_prompt + search_query.

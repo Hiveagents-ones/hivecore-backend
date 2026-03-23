@@ -1126,6 +1126,12 @@ def _writeback_agent_skills(result: dict) -> None:
                 "Wrote back SKILL.md to Agent %s (%d chars)",
                 agent_no, len(skill_md),
             )
+            # Re-embed so vector index reflects accumulated knowledge
+            try:
+                from execution.services.agent_embedding import trigger_embed_agent
+                trigger_embed_agent(agent)
+            except Exception as embed_exc:
+                logger.debug("Re-embed after writeback failed: %s", embed_exc)
         except Agent.DoesNotExist:
             logger.debug("Agent %s not found for skill writeback", agent_no)
         except Exception as exc:

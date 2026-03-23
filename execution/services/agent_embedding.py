@@ -110,6 +110,11 @@ def build_agent_profile_text(agent) -> str:
         # Truncate long prompts to avoid token overflow
         parts.append(f"系统提示: {system_prompt[:500]}")
 
+    # Accumulated knowledge from successful executions
+    base_skills = getattr(agent, "base_skills_md", "") or ""
+    if base_skills:
+        parts.append(f"经验知识: {base_skills[:500]}")
+
     return "\n".join(parts)
 
 
