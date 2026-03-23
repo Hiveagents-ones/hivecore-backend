@@ -102,7 +102,333 @@ def _publish(client, channel: str, event_type: str, data: dict) -> None:
         logger.warning("[chat_task] Centrifugo publish failed for event=%s", event_type)
 
 
-@shared_task(bind=True, ignore_result=True, rate_limit='30/m')
+def _run_parallel_chat(
+    *,
+    chat_service,
+    conversation,
+    history,
+    content,
+    attachments,
+    aa_memory_context,
+    existing_requirements,
+    selected_elements,
+    user_message,
+    user_id,
+    tenant_id,
+    pub,
+    channel,
+    t_task_start,
+    t_prepare_done,
+):
+    """Run reply (Flash) and requirement generation (Plus) in parallel.
+
+    Reply stream publishes tokens immediately for fast TTFB.
+    Requirement generation runs non-streaming with full tool_use for precision.
+    Both publish to the same Centrifugo channel.
+    """
+    import concurrent.futures
+    import threading
+
+    from api.models import Message, Project
+
+    t_stream_start = time.monotonic()
+    conversation_id = conversation.id
+
+    # Build messages once — shared by both paths
+    messages = chat_service._build_messages(
+        history,
+        content,
+        attachments=attachments if attachments else None,
+        aa_memory_context=aa_memory_context if aa_memory_context else None,
+        existing_requirements=existing_requirements if existing_requirements else None,
+        selected_elements=selected_elements,
+    )
+    system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
+    api_messages = [m for m in messages if m['role'] != 'system']
+
+    # Build reply-specific system prompt (Flash-friendly, no tool rules)
+    reply_system = chat_service.REPLY_SYSTEM_PROMPT
+    # Append AA memory and existing requirements context (keep user awareness)
+    if aa_memory_context:
+        # Extract memory section from full system prompt
+        _full = system_message
+        _mem_marker = "\n\n## 用户背景信息（仅供参考）"
+        if _mem_marker in _full:
+            _mem_start = _full.index(_mem_marker)
+            _next_section = _full.find("\n\n## 当前对话已有的需求列表", _mem_start + 1)
+            if _next_section > 0:
+                reply_system += _full[_mem_start:_next_section]
+            else:
+                reply_system += _full[_mem_start:]
+
+    # ── Shared state ──
+    reply_content = ""
+    reply_error = None
+    req_result = {}
+    req_error = None
+
+    def _reply_worker():
+        """Stream reply tokens via Flash model."""
+        nonlocal reply_content, reply_error
+        try:
+            pub('status', {'phase': 'streaming', 'message': '正在生成回复...'})
+            first_token = True
+            for event in chat_service.reply_stream(reply_system, api_messages):
+                if event['type'] == 'token':
+                    if first_token:
+                        t_ft = time.monotonic()
+                        logger.info(
+                            "[parallel_chat][perf] TTFT: %.2fs (conv=%d)",
+                            t_ft - t_stream_start, conversation_id,
+                        )
+                        first_token = False
+                    reply_content_parts.append(event['content'])
+                    pub('token', {'content': event['content']})
+        except Exception as e:
+            logger.error("[parallel_chat] Reply worker error: %s", e)
+            reply_error = e
+
+    def _requirement_worker():
+        """Generate requirements via Plus model."""
+        nonlocal req_result, req_error
+        try:
+            pub('status', {'phase': 'extracting', 'message': '正在提取需求...'})
+            req_result = chat_service.requirement_generate(
+                system_message, api_messages, conversation_id=conversation_id,
+            )
+            logger.info(
+                "[parallel_chat][perf] requirement_generate done: %.2fs, reqs=%d (conv=%d)",
+                time.monotonic() - t_stream_start,
+                len(req_result.get("requirements", [])),
+                conversation_id,
+            )
+        except Exception as e:
+            logger.error("[parallel_chat] Requirement worker error: %s", e)
+            req_error = e
+
+    # ── Run in parallel using threads (gevent patches them) ───────
+    reply_content_parts = []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        reply_future = pool.submit(_reply_worker)
+        req_future = pool.submit(_requirement_worker)
+        concurrent.futures.wait([reply_future, req_future])
+
+    reply_content = "".join(reply_content_parts)
+    t_parallel_done = time.monotonic()
+    logger.info(
+        "[parallel_chat][perf] PARALLEL_TOTAL: %.2fs (conv=%d)",
+        t_parallel_done - t_stream_start, conversation_id,
+    )
+
+    # ── Process requirement results ───────────────────────────────
+    requirements_created = []
+    requirements_updated = []
+    reqs_data = req_result.get("requirements", [])
+
+    if reqs_data:
+        for req in reqs_data:
+            saved = _save_single_requirement(conversation, req)
+            if saved:
+                action = saved.pop('_action', 'created')
+                if action == 'created':
+                    requirements_created.append(saved)
+                else:
+                    requirements_updated.append(saved)
+
+        pub('requirements_saved', {
+            'requirements_created': requirements_created,
+            'requirements_updated': requirements_updated,
+        })
+
+    # ── Backfill tool_use_input with DB IDs ───────────────────────
+    tool_use_input = req_result.get("tool_use_input")
+    if tool_use_input and isinstance(tool_use_input, dict) and 'requirements' in tool_use_input:
+        all_processed = requirements_created + requirements_updated
+        for req_input in tool_use_input['requirements']:
+            if req_input.get('id') is None and req_input.get('content'):
+                for processed in all_processed:
+                    if processed['content'] == req_input['content']:
+                        req_input['id'] = processed['id']
+                        break
+
+    # ── Create assistant message ──────────────────────────────────
+    t_db_start = time.monotonic()
+    assistant_message = Message.objects.create(
+        conversation=conversation,
+        type='assistant',
+        content=reply_content,
+        tool_use_id=req_result.get('tool_use_id', ''),
+        tool_use_input=tool_use_input,
+    )
+
+    # Save to AA memory
+    from api.services import DBAAMemoryStore
+    session_id = f"conv_{conversation_id}"
+    project_id = conversation.project_id if hasattr(conversation, 'project_id') else None
+    memory_store = DBAAMemoryStore(session_id=session_id, project_id=project_id)
+    try:
+        memory_store.append(user_id, 'assistant', reply_content)
+    except Exception as e:
+        logger.warning("Failed to save assistant message to AA memory: %s", e)
+
+    # ── Ensure project.main_conversation ──────────────────────────
+    project = conversation.project
+    if project and not project.main_conversation_id:
+        project.main_conversation = conversation
+        project.save(update_fields=['main_conversation'])
+
+    # ── Completeness assessment / project metadata ────────────────
+    completeness_assessment = req_result.get("completeness_assessment")
+    artifact_type = req_result.get("artifact_type")
+    deployment_topology = req_result.get("deployment_topology")
+    project_name = req_result.get("project_name")
+    deliverables = req_result.get("deliverables")
+
+    assessment = completeness_assessment or conversation.completeness_assessment or {}
+    if artifact_type:
+        assessment['artifact_type'] = artifact_type
+    if deployment_topology:
+        assessment['deployment_topology'] = deployment_topology
+    if project_name:
+        assessment['project_name'] = project_name
+    if deliverables:
+        assessment['deliverables'] = deliverables
+    if assessment:
+        conversation.completeness_assessment = assessment
+        conversation.save(update_fields=['completeness_assessment', 'updated_at'])
+
+    if project_name and project:
+        current_name = project.name
+        if current_name.startswith('项目 ') or not current_name:
+            project.name = project_name
+            project.save(update_fields=['name'])
+
+    if artifact_type and project and artifact_type in {'web', 'document', 'code', 'design'}:
+        project.artifact_type = artifact_type
+        project.save(update_fields=['artifact_type', 'updated_at'])
+
+    if deployment_topology and project and deployment_topology in {'static', 'server', 'multi_service'}:
+        project.deployment_topology = deployment_topology
+        project.save(update_fields=['deployment_topology', 'updated_at'])
+
+    t_db_done = time.monotonic()
+    logger.info(
+        "[parallel_chat][perf] DB_SAVE: %.2fs, created=%d, updated=%d (conv=%d)",
+        t_db_done - t_db_start,
+        len(requirements_created), len(requirements_updated),
+        conversation_id,
+    )
+    logger.info(
+        "[parallel_chat][perf] TASK_TOTAL: %.2fs | prepare=%.2fs parallel=%.2fs db=%.2fs (conv=%d)",
+        t_db_done - t_task_start,
+        t_prepare_done - t_task_start,
+        t_parallel_done - t_stream_start,
+        t_db_done - t_db_start,
+        conversation_id,
+    )
+
+    # ── Publish done event ────────────────────────────────────────
+    pub('done', {
+        'user_message': {'id': user_message.id, 'type': 'user', 'content': content},
+        'assistant_message': {'id': assistant_message.id, 'type': 'assistant', 'content': reply_content},
+        'requirements_created': requirements_created,
+        'requirements_updated': requirements_updated,
+        'completeness_assessment': completeness_assessment,
+        'project_name': project_name,
+        'deliverables': deliverables,
+    })
+
+    # ── Async memory tasks ────────────────────────────────────────
+    try:
+        from api.tasks.memory_tasks import extract_facts_task, summarize_session_task
+        extract_facts_task.delay(
+            conversation_id=conversation_id,
+            user_id=user_id,
+            user_content=content,
+            assistant_content=reply_content,
+        )
+        summarize_session_task.delay(
+            conversation_id=conversation_id,
+            user_id=user_id,
+        )
+    except Exception:
+        logger.warning("[parallel_chat] Failed to schedule memory tasks", exc_info=True)
+
+    # ── Design prototype trigger ──────────────────────────────────
+    decisions = req_result.get("decisions", {})
+    if decisions and decisions.get("generate_prototype"):
+        try:
+            action = decisions.get("prototype_action", "create")
+            target_elements = decisions.get("target_elements")
+
+            if action == 'modify' and target_elements:
+                parts = [f"用户要求: {content}", "", "目标元素:"]
+                for t in target_elements:
+                    parts.append(f"  - {t.get('element_id', '?')}: {t.get('modification', '')}")
+                instructions = "\n".join(parts)
+            else:
+                instructions = content
+
+            session_id_design = None
+            if action == 'modify':
+                from api.models import DesignSession as _DS
+                try:
+                    existing = _DS.objects.filter(
+                        conversation=conversation,
+                        status__in=['active', 'completed'],
+                    ).latest('updated_at')
+                    session_id_design = str(existing.id)
+                except _DS.DoesNotExist:
+                    action = 'create'
+
+            pub('design_start', {'action': action, 'instructions': instructions})
+            if session_id_design:
+                pub('design_session_ready', {'session_id': session_id_design, 'action': action})
+
+            if not project:
+                from tenants.models import Tenant
+                tenant_obj = Tenant.objects.filter(pk=tenant_id).first() if tenant_id else None
+                project = Project.objects.create(
+                    name=f"设计项目 {conversation_id}",
+                    description="自动创建的设计项目",
+                    tenant=tenant_obj,
+                )
+                conversation.project = project
+                conversation.save(update_fields=['project'])
+
+            if session_id_design:
+                from api.services.design.tools import _set_session_signal, _clear_session_signals
+                from api.models import DesignSession as _DS2
+                _cur = _DS2.objects.filter(id=session_id_design).values_list("status", flat=True).first()
+                if _cur in ("generating", "background", "active"):
+                    _set_session_signal(session_id_design, "stop")
+                    for _ in range(10):
+                        time.sleep(0.5)
+                        _st = _DS2.objects.filter(id=session_id_design).values_list("status", flat=True).first()
+                        if _st in ("stopped", "completed", None):
+                            break
+                    _clear_session_signals(session_id_design)
+
+            design_prototype_task.delay(
+                conversation_id=conversation_id,
+                project_id=str(project.id),
+                tenant_id=str(project.tenant_id) if project.tenant_id else (tenant_id or ''),
+                session_id=session_id_design,
+                action=action,
+                instructions=instructions,
+                chat_channel=channel,
+            )
+            logger.info(
+                "[parallel_chat] Dispatched design_prototype_task: action=%s (conv=%d)",
+                action, conversation_id,
+            )
+        except Exception:
+            logger.exception("[parallel_chat] Failed to dispatch design task")
+            pub('design_error', {'error': 'Failed to start design generation'})
+
+
+@shared_task(bind=True, ignore_result=True, time_limit=3600, soft_time_limit=3300)
 def chat_stream_task(
     self,
     conversation_id: int,
@@ -276,6 +602,33 @@ def chat_stream_task(
     # Phase 1: preparing
     pub('status', {'phase': 'preparing', 'message': '正在准备上下文...'})
 
+    # ── Check parallel mode ───────────────────────────────────────
+    import os as _os
+    _parallel_enabled = _os.environ.get(
+        'PARALLEL_CHAT_ENABLED', ''
+    ).lower() in ('1', 'true', 'yes')
+
+    if _parallel_enabled:
+        _run_parallel_chat(
+            chat_service=chat_service,
+            conversation=conversation,
+            history=history,
+            content=content,
+            attachments=attachments,
+            aa_memory_context=aa_memory_context,
+            existing_requirements=existing_requirements,
+            selected_elements=selected_elements,
+            user_message=user_message,
+            user_id=user_id,
+            tenant_id=tenant_id,
+            pub=pub,
+            channel=channel,
+            t_task_start=t_task_start,
+            t_prepare_done=t_prepare_done,
+        )
+        return  # parallel path handles everything
+
+    # ── Serial mode (legacy) ──────────────────────────────────────
     # Phase 2: thinking
     pub('status', {'phase': 'thinking', 'message': '正在分析需求...'})
 
@@ -799,7 +1152,7 @@ def _handle_design_prototype(
         pub('design_error', {'error': str(e)})
 
 
-@shared_task(bind=True, ignore_result=True)
+@shared_task(bind=True, ignore_result=True, time_limit=1800, soft_time_limit=1500)
 def design_prototype_task(
     self,
     conversation_id: int,

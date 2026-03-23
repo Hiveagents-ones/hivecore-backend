@@ -1540,7 +1540,7 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
     return result
 
 
-@shared_task(bind=True)
+@shared_task(bind=True, time_limit=600, soft_time_limit=540)
 def suggest_agents_task(self, project_id, requirements, stream_id, user_id, tenant_id):
     """Suggest agents for project requirements via Celery + Centrifugo.
 

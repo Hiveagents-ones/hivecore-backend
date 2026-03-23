@@ -455,6 +455,23 @@ class ChatResponse:
 class AAChatService:
     """Service for handling AA conversations using Tool Use for structured output."""
 
+    # ── Lightweight reply prompt (for Flash model, no tools) ──────
+    REPLY_SYSTEM_PROMPT = """你是 HiveCore AA 智能助手，帮用户梳理任务需求。
+
+## 平台与角色
+
+HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团队 → 团队执行交付。
+你只负责需求梳理，禁止问用户"想自己做还是找人做"。
+
+## 回复规则
+
+1. 简洁确认你理解的内容（一两句话）
+2. 追问不清楚之处
+3. **不要列出需求清单**（系统会自动处理需求提取）
+4. 不要问用户怎么执行，平台会安排
+5. 识别隐含需求时，以追问形式向用户确认，不要直接添加
+6. 回复要自然、简洁，像一个高效的产品经理在对话"""
+
     # System prompt for AA assistant (simplified - tool use handles structure)
     SYSTEM_PROMPT = """你是 HiveCore AA 智能助手，帮用户梳理任务需求。
 
@@ -1948,6 +1965,201 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
             import traceback
             logger.error(traceback.format_exc())
             yield {'type': 'error', 'content': str(e)}
+
+    # ─────────────────────────────────────────────────────────────
+    # Parallel chat: reply_stream (Flash) + requirement_generate (Plus)
+    # ─────────────────────────────────────────────────────────────
+
+    def _get_reply_model(self) -> str:
+        """Get model name for fast reply stream.
+
+        Defaults to qwen3.5-flash. Override via REPLY_LLM_MODEL env var.
+
+        Returns:
+            `str`: Model name for the reply stream.
+        """
+        import os
+
+        default = "qwen3.5-flash"
+        # Derive from current model: qwen3.5-plus → qwen3.5-flash
+        if self._model and "plus" in self._model:
+            default = self._model.replace("plus", "flash")
+        return os.environ.get("REPLY_LLM_MODEL", default)
+
+    def reply_stream(
+        self,
+        system_message: str,
+        api_messages: list[dict],
+    ):
+        """Stream a conversational reply using the fast (Flash) model.
+
+        No tools are used — only text output. This is the fast path for
+        immediate user feedback while requirement_generate runs in parallel.
+
+        Args:
+            system_message (`str`):
+                The system prompt (reply-focused, stripped of tool rules).
+            api_messages (`list[dict]`):
+                Conversation messages (user/assistant pairs).
+
+        Yields:
+            dict: ``{'type': 'token', 'content': str}`` for each text chunk.
+        """
+        client, provider = self._get_llm()
+        if client is None:
+            yield {'type': 'token', 'content': '正在处理您的请求...'}
+            return
+
+        reply_model = self._get_reply_model()
+
+        try:
+            if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+                with client.messages.stream(
+                    model=reply_model,
+                    system=system_message,
+                    messages=api_messages,
+                    max_tokens=1024,
+                ) as stream:
+                    for text in stream.text_stream:
+                        yield {'type': 'token', 'content': text}
+            elif provider == 'openai':
+                resp = client.chat.completions.create(
+                    model=reply_model,
+                    messages=[{'role': 'system', 'content': system_message}] + api_messages,
+                    max_tokens=1024,
+                    stream=True,
+                )
+                for chunk in resp:
+                    delta = chunk.choices[0].delta if chunk.choices else None
+                    if delta and delta.content:
+                        yield {'type': 'token', 'content': delta.content}
+        except Exception as e:
+            logger.error("[reply_stream] Flash model error: %s", e)
+            yield {'type': 'token', 'content': '收到您的需求，正在分析中...'}
+
+    def requirement_generate(
+        self,
+        system_message: str,
+        api_messages: list[dict],
+        conversation_id: int | None = None,
+    ) -> dict:
+        """Generate structured requirements using the precise (Plus) model.
+
+        Non-streaming call with tool_use. Supports design query loop.
+
+        Args:
+            system_message (`str`):
+                The full system prompt with requirement rules.
+            api_messages (`list[dict]`):
+                Conversation messages.
+            conversation_id (`int | None`, optional):
+                Conversation PK for design state queries.
+
+        Returns:
+            `dict`: Parsed result with keys: requirements, completeness_assessment,
+                    project_name, artifact_type, deployment_topology, deliverables,
+                    decisions, tool_use_id, tool_use_input.
+        """
+        client, provider = self._get_llm()
+        if client is None:
+            return {"requirements": [], "error": "LLM not configured"}
+
+        # Add instruction to skip text output and go straight to tool call
+        req_system = system_message + (
+            "\n\n## 重要：直接调用工具\n"
+            "不需要输出任何文字，直接调用 feature_decisions 工具即可。"
+            "专注于精准的需求拆解和结构化输出。"
+        )
+
+        all_tools = [FEATURE_DECISIONS_TOOL] + list(_DESIGN_QUERY_TOOLS)
+        _MAX_LOOPS = 6
+        loop_messages = list(api_messages)
+
+        for loop_idx in range(_MAX_LOOPS):
+            try:
+                if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+                    resp = client.messages.create(
+                        model=self._model,
+                        system=req_system,
+                        messages=loop_messages,
+                        max_tokens=4096,
+                        tools=all_tools,
+                        tool_choice=self._get_tool_choice({"type": "any"}),
+                    )
+
+                    # Process response blocks
+                    for block in resp.content:
+                        if block.type == "tool_use" and block.name == "feature_decisions":
+                            tool_input = block.input
+                            reqs = tool_input.get("requirements", [])
+                            return {
+                                "requirements": reqs,
+                                "completeness_assessment": tool_input.get("completeness_assessment"),
+                                "project_name": tool_input.get("project_name"),
+                                "artifact_type": tool_input.get("artifact_type"),
+                                "deployment_topology": tool_input.get("deployment_topology"),
+                                "deliverables": tool_input.get("deliverables"),
+                                "decisions": tool_input.get("decisions", {}),
+                                "tool_use_id": block.id,
+                                "tool_use_input": tool_input,
+                            }
+                        elif block.type == "tool_use" and block.name in _DESIGN_QUERY_TOOL_NAMES:
+                            # Execute design query and continue loop
+                            result_text = self._execute_design_query_tool(
+                                block.name, block.input, conversation_id,
+                            )
+                            loop_messages.append({
+                                "role": "assistant",
+                                "content": resp.content,
+                            })
+                            loop_messages.append({
+                                "role": "user",
+                                "content": [{
+                                    "type": "tool_result",
+                                    "tool_use_id": block.id,
+                                    "content": result_text,
+                                }],
+                            })
+                            break  # Continue outer loop
+                    else:
+                        # No tool_use found in this round
+                        logger.warning(
+                            "[requirement_generate] No tool call in round %d",
+                            loop_idx + 1,
+                        )
+                        continue
+
+                elif provider == 'openai':
+                    resp = client.chat.completions.create(
+                        model=self._model,
+                        messages=[{'role': 'system', 'content': req_system}] + loop_messages,
+                        max_tokens=4096,
+                        tools=_OPENAI_FEATURE_DECISIONS_TOOLS,
+                        tool_choice={"type": "function", "function": {"name": "feature_decisions"}},
+                    )
+                    msg = resp.choices[0].message
+                    if msg.tool_calls:
+                        tc = msg.tool_calls[0]
+                        tool_input = json.loads(tc.function.arguments)
+                        reqs = tool_input.get("requirements", [])
+                        return {
+                            "requirements": reqs,
+                            "completeness_assessment": tool_input.get("completeness_assessment"),
+                            "project_name": tool_input.get("project_name"),
+                            "artifact_type": tool_input.get("artifact_type"),
+                            "deployment_topology": tool_input.get("deployment_topology"),
+                            "deliverables": tool_input.get("deliverables"),
+                            "decisions": tool_input.get("decisions", {}),
+                            "tool_use_id": tc.id,
+                            "tool_use_input": tool_input,
+                        }
+
+            except Exception as e:
+                logger.error("[requirement_generate] Error in loop %d: %s", loop_idx + 1, e)
+                break
+
+        logger.error("[requirement_generate] Failed after %d loops", _MAX_LOOPS)
+        return {"requirements": [], "error": "Failed to generate requirements"}
 
     def _mock_response(
         self,

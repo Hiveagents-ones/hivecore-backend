@@ -98,7 +98,6 @@ _FACT_EXTRACTION_SYSTEM = """你是一个事实提取器。从用户与助手的
     bind=True,
     ignore_result=True,
     soft_time_limit=30,
-    rate_limit="10/m",
     max_retries=1,
     acks_late=True,
 )
@@ -199,7 +198,6 @@ _SUMMARY_MAX_CHARS = 300
     bind=True,
     ignore_result=True,
     soft_time_limit=30,
-    rate_limit="10/m",
     max_retries=1,
     acks_late=True,
 )

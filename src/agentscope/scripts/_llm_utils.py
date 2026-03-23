@@ -284,12 +284,8 @@ async def call_llm_raw(
             start_time = observer.on_call_start(label, len(messages))
 
         try:
-            # Rate limit API calls to prevent 429 errors
-            from ._api_scheduler import zhipu_rate_limit
-
-            async with zhipu_rate_limit(label or "agent_llm"):
-                # OpenAIChatModel.__call__ is async, so await it directly
-                resp = await llm(messages, temperature=temperature)
+            # OpenAIChatModel.__call__ is async, so await it directly
+            resp = await llm(messages, temperature=temperature)
             text = extract_text_from_response(resp)
 
             # Track token usage if available
