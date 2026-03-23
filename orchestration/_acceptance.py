@@ -327,8 +327,9 @@ class AcceptanceValidator:
             message="验收准备：分析项目并搭建验证环境...",
         )
 
-        # ── Deterministic pre-step: install project deps ──────────
+        # ── Deterministic pre-steps ────────────────────────────────
         await self._auto_install_deps()
+        playwright_status = await self._check_playwright()
 
         # ── LLM-driven prep ───────────────────────────────────────
         prep_prompt = (
@@ -349,12 +350,8 @@ class AcceptanceValidator:
             "Read key files (package.json, requirements.txt, index.html, "
             "etc.) to understand what this project is.\n\n"
             "### Step 2: Validation tools\n"
-            "**Playwright + Chromium are already pre-installed globally.** "
-            "Do NOT install them again. Just use them directly:\n"
-            "```bash\n"
-            "npx playwright --version  # should print 1.58+\n"
-            "```\n"
-            "If you need additional npm packages for testing (e.g. jsdom), "
+            + playwright_status
+            + "\nIf you need additional npm packages for testing, "
             "install them with the China mirror:\n"
             "```bash\n"
             "npm config set registry https://registry.npmmirror.com\n"
@@ -529,6 +526,81 @@ class AcceptanceValidator:
             logger.info("Auto-install deps done (rc=%s)", proc.returncode)
         except Exception as exc:
             logger.warning("Auto-install deps failed: %s", exc)
+
+    async def _check_playwright(self) -> str:
+        """Deterministic check: is Playwright + Chromium available?
+
+        Runs ``npx playwright test --version`` and a quick browser launch
+        test.  Returns a prompt snippet telling the LLM exactly what is
+        available so it does NOT waste turns installing.
+        """
+        repo_dir = self.workspace.repo_dir
+
+        # 1. Check playwright CLI
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "npx", "playwright", "--version",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=repo_dir,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+            pw_version = stdout.decode().strip()
+        except Exception:
+            pw_version = ""
+
+        if not pw_version:
+            logger.info("Playwright not available")
+            return (
+                "**Playwright is NOT available.** Use `curl` and `node` "
+                "for validation. Do NOT try to install Playwright.\n"
+            )
+
+        # 2. Quick browser launch test
+        test_script = (
+            "const {chromium}=require('playwright');"
+            "(async()=>{"
+            "try{const b=await chromium.launch({headless:true});"
+            "await b.close();console.log('OK')}"
+            "catch(e){console.log('FAIL:'+e.message.split('\\n')[0])}"
+            "})();"
+        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "node", "-e", test_script,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=repo_dir,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+            browser_ok = stdout.decode().strip().startswith("OK")
+        except Exception:
+            browser_ok = False
+
+        if browser_ok:
+            logger.info("Playwright %s + Chromium: OK", pw_version)
+            return (
+                f"**Playwright {pw_version} + Chromium are pre-installed "
+                f"and verified working.** Do NOT install or reinstall them. "
+                f"Use them directly:\n"
+                f"```javascript\n"
+                f"const {{ chromium }} = require('playwright');\n"
+                f"const browser = await chromium.launch({{ headless: true }});\n"
+                f"```\n"
+                f"**CRITICAL**: Do NOT run `npx playwright install`, "
+                f"`npm install playwright`, or any install command for "
+                f"Playwright. It is ALREADY installed and working.\n"
+            )
+        else:
+            logger.warning(
+                "Playwright %s found but Chromium launch failed", pw_version,
+            )
+            return (
+                f"**Playwright {pw_version} is installed but Chromium "
+                f"cannot launch** (missing system libraries). "
+                f"Use `curl` and `node` for validation instead. "
+                f"Do NOT try to install Chromium — it will fail.\n"
+            )
 
     # ------------------------------------------------------------------
     # Phase 2: Validation
