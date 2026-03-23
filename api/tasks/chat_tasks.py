@@ -357,6 +357,10 @@ def _run_parallel_chat(
 
     # ── Design prototype trigger ──────────────────────────────────
     decisions = req_result.get("decisions", {})
+    if decisions:
+        # Publish feature_decisions so frontend can prepare UI (show design preview)
+        pub('feature_decisions', {'decisions': decisions})
+
     if decisions and decisions.get("generate_prototype"):
         try:
             action = decisions.get("prototype_action", "create")
