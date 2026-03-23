@@ -4,8 +4,6 @@ from pathlib import Path
 
 from ._system import SystemMission, SystemProfile, SystemRegistry, UserProfile
 
-# Built-in agents directory containing framework expert manifests
-BUILTIN_AGENTS_DIR = Path(__file__).parent / "agents"
 from .memory import (
     DecisionCategory,
     MemoryEntry,
@@ -164,14 +162,6 @@ from .project_context import (
 )
 
 
-def load_builtin_agent_manifests() -> list["AgentManifest"]:
-    """Load all built-in framework expert agent manifests.
-
-    Returns:
-        List of AgentManifest for framework experts (Django, FastAPI, Vite, Express, etc.).
-    """
-    return load_manifests_from_directory(BUILTIN_AGENTS_DIR)
-
 __all__ = [
     "SystemMission",
     "SystemProfile",
@@ -280,9 +270,6 @@ __all__ = [
     "SmitheryRegistryClient",
     "SmitheryServerInfo",
     "search_and_get_mcp_configs",
-    # Built-in Agents
-    "BUILTIN_AGENTS_DIR",
-    "load_builtin_agent_manifests",
     # File Tracking
     "FileType",
     "FileMetadata",

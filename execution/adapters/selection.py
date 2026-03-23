@@ -74,21 +74,6 @@ class AgentSelectionAdapter:
         "工程师": "general",
     }
 
-    # Backend Agent duty 字段到 HiveCore Agent 目录名的映射
-    # 使用相对目录名，在运行时动态解析绝对路径
-    # NOTE: agent_market 预设 Agent 已移除，仅保留 ones_agents 框架专家映射
-    DUTY_TO_AGENT_DIR_MAP = {
-        # 后端开发 -> Django Expert (默认 Python 后端)
-        "后端开发": ("ones_agents", "django_expert"),
-        "Backend Developer": ("ones_agents", "django_expert"),
-        "后端": ("ones_agents", "django_expert"),
-
-        # 前端开发 -> Vite Expert (默认现代前端)
-        "前端开发": ("ones_agents", "vite_expert"),
-        "Frontend Developer": ("ones_agents", "vite_expert"),
-        "前端": ("ones_agents", "vite_expert"),
-    }
-
     # 缓存 agentscope 基础路径
     _agentscope_base_path: str | None = None
 
@@ -122,60 +107,10 @@ class AgentSelectionAdapter:
     def _get_manifest_path_for_duty(duty: str | None) -> str | None:
         """根据 duty 获取对应的 HiveCore Agent manifest 路径。
 
-        使用动态路径解析，支持开发环境和生产环境。
-
-        Args:
-            duty: Backend Agent 的 duty 字段值
-
-        Returns:
-            manifest.json 的绝对路径，如果找不到映射则返回 None
+        Built-in expert agents have been removed. This method is kept
+        for interface compatibility but always returns None.
         """
-        from pathlib import Path
-
-        if not duty:
-            return None
-
-        # 查找 duty 对应的目录信息
-        dir_info = None
-
-        # 精确匹配
-        if duty in AgentSelectionAdapter.DUTY_TO_AGENT_DIR_MAP:
-            dir_info = AgentSelectionAdapter.DUTY_TO_AGENT_DIR_MAP[duty]
-
-        # 模糊匹配 (包含关键词)
-        if not dir_info:
-            duty_lower = duty.lower()
-            for key, info in AgentSelectionAdapter.DUTY_TO_AGENT_DIR_MAP.items():
-                if key.lower() in duty_lower or duty_lower in key.lower():
-                    dir_info = info
-                    break
-
-        if not dir_info:
-            return None
-
-        category, agent_dir = dir_info
-
-        # 获取 agentscope 基础路径
-        base_path = AgentSelectionAdapter._get_agentscope_base_path()
-        if not base_path:
-            logger.warning("[AgentSelectionAdapter] agentscope base path not found")
-            return None
-
-        base = Path(base_path)
-
-        # 根据分类确定完整路径
-        if category == "ones_agents":
-            manifest_path = base / "src" / "agentscope" / "ones" / "agents" / agent_dir / "manifest.json"
-        else:
-            return None
-
-        # 验证文件是否存在
-        if manifest_path.exists():
-            logger.debug(f"[AgentSelectionAdapter] Resolved manifest: {duty} -> {manifest_path}")
-            return str(manifest_path)
-        else:
-            logger.warning(f"[AgentSelectionAdapter] Manifest not found: {manifest_path}")
-            return None
+        return None
 
     @staticmethod
     def sync_backend_agents_to_registry(

@@ -101,17 +101,6 @@ class AgentRegistryService:
         return Path("deliverables/agents/registry.json").resolve()
 
     @classmethod
-    def get_builtin_agents_dir(cls) -> Path:
-        """获取内置 Agent manifests 目录。
-
-        Returns:
-            Agent manifests 目录的绝对路径
-        """
-        import agentscope.ones as ones
-        # BUILTIN_AGENTS_DIR 在 agentscope/ones/__init__.py 中定义
-        return Path(ones.__file__).parent / "agents"
-
-    @classmethod
     def ensure_registry_exists(cls) -> Path:
         """确保注册表文件存在。
 
@@ -190,119 +179,15 @@ class AgentRegistryService:
 
     @classmethod
     def register_builtin_agents(cls) -> int:
-        """注册内置 Agent manifests。
+        """Register built-in agent manifests.
 
-        扫描内置 Agent 目录，加载所有 manifest.json 并注册到注册表。
+        Built-in expert agents have been removed. This method is kept
+        for interface compatibility with initialize_registry().
 
         Returns:
-            注册的 Agent 数量
+            Always 0 — no built-in agents to register.
         """
-        try:
-            from agentscope.aa._agent_registry import get_global_registry
-            from agentscope.ones.manifest import load_manifests_from_directory
-
-            registry_path = cls.get_registry_path()
-            agents_dir = cls.get_builtin_agents_dir()
-
-            if not agents_dir.exists():
-                logger.warning(f"[AgentRegistryService] Built-in agents directory not found: {agents_dir}")
-                return 0
-
-            # 加载所有内置 manifests
-            manifests = load_manifests_from_directory(agents_dir)
-            logger.info(f"[AgentRegistryService] Found {len(manifests)} built-in agent manifests")
-
-            # 获取注册表
-            registry = get_global_registry(registry_path)
-
-            # 注册每个 manifest
-            registered_count = 0
-            for manifest in manifests:
-                if manifest.id not in registry.agents:
-                    from agentscope.aa._agent_registry import AgentRegistryEntry
-
-                    # AgentManifest 的属性是直接的，不在 profile 下
-                    # tags 可能不存在，使用空列表作为默认值
-                    tags = []
-                    if hasattr(manifest, 'metadata') and manifest.metadata:
-                        tags = manifest.metadata.get('tags', [])
-
-                    entry = AgentRegistryEntry(
-                        agent_id=manifest.id,
-                        name=manifest.name,
-                        domains=list(manifest.domains) if manifest.domains else [],
-                        tags=list(manifest.tags) if manifest.tags else [],
-                        manifest_path=str(manifest.manifest_path),
-                        created_by="system",
-                        created_at=None,
-                        usage_count=0,
-                        success_rate=1.0,
-                        is_active=True,
-                    )
-                    registry.register_agent(entry)
-                    registered_count += 1
-                    logger.info(f"[AgentRegistryService] Registered built-in agent: {manifest.id}")
-
-                    # Sync manifest to DB
-                    cls._sync_builtin_manifest_to_db(manifest)
-
-            # 保存注册表
-            if registered_count > 0:
-                registry.save(registry_path)
-
-            return registered_count
-
-        except Exception as e:
-            logger.error(f"[AgentRegistryService] Failed to register built-in agents: {e}")
-            return 0
-
-    @classmethod
-    def _sync_builtin_manifest_to_db(cls, manifest) -> None:
-        """Sync a built-in agent manifest to the Django DB.
-
-        Creates or updates the Agent record with manifest_json.
-        Best-effort: logs warning on failure.
-
-        Args:
-            manifest: AgentManifest instance.
-        """
-        try:
-            from api.models import Agent
-
-            agent, created = Agent.objects.update_or_create(
-                runtime_agent_id=manifest.id,
-                defaults={
-                    'name': manifest.name,
-                    'agent_no': manifest.id if not Agent.objects.filter(
-                        agent_no=manifest.id,
-                    ).exclude(runtime_agent_id=manifest.id).exists() else f"builtin_{manifest.id}",
-                    'duty': ', '.join(manifest.domains) if manifest.domains else '',
-                    'detail': manifest.description or manifest.name,
-                    'tags': list(manifest.tags) if manifest.tags else [],
-                    'domains': list(manifest.domains) if manifest.domains else [],
-                    'manifest_path': str(manifest.manifest_path) if manifest.manifest_path else '',
-                    'manifest_json': manifest.to_dict(),
-                    'source_type': Agent.SourceType.PREDEFINED,
-                },
-            )
-            action = 'Created' if created else 'Updated'
-            logger.info(
-                f"[AgentRegistryService] {action} DB record for built-in agent: {manifest.id}"
-            )
-
-            # Trigger embedding generation
-            try:
-                from execution.services.agent_embedding import trigger_embed_agent
-
-                trigger_embed_agent(agent)
-            except Exception as ee:
-                logger.warning(
-                    f"[AgentRegistryService] Failed to trigger embedding for {manifest.id}: {ee}"
-                )
-        except Exception as e:
-            logger.warning(
-                f"[AgentRegistryService] Failed to sync built-in manifest to DB: {e}"
-            )
+        return 0
 
     @classmethod
     def initialize_registry(cls) -> dict:
