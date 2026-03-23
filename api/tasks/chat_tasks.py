@@ -328,6 +328,11 @@ def _run_parallel_chat(
         conversation_id,
     )
 
+    # ── Publish feature_decisions BEFORE done (frontend closes stream on done) ──
+    decisions = req_result.get("decisions", {})
+    if decisions:
+        pub('feature_decisions', {'decisions': decisions})
+
     # ── Publish done event ────────────────────────────────────────
     pub('done', {
         'user_message': {'id': user_message.id, 'type': 'user', 'content': content},
@@ -354,12 +359,6 @@ def _run_parallel_chat(
         )
     except Exception:
         logger.warning("[parallel_chat] Failed to schedule memory tasks", exc_info=True)
-
-    # ── Design prototype trigger ──────────────────────────────────
-    decisions = req_result.get("decisions", {})
-    if decisions:
-        # Publish feature_decisions so frontend can prepare UI (show design preview)
-        pub('feature_decisions', {'decisions': decisions})
 
     if decisions and decisions.get("generate_prototype"):
         try:
