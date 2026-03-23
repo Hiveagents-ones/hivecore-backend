@@ -204,15 +204,75 @@ class DesignStateManager:
     def _apply_page_end(self, op: dict[str, Any]) -> OperationResult:
         """Apply page_end operation.
 
+        Auto-expands page height to fit all elements with padding.
+        This ensures long pages (e.g. landing pages, dashboards) are never
+        clipped, regardless of the initial height the LLM specified.
+
         Args:
             op: Operation with pageId.
 
         Returns:
             OperationResult: Result of the operation.
         """
+        page_id = op.get("pageId") or self._current_page_id
+
+        # Auto-expand page height to fit content
+        if page_id:
+            self._auto_expand_page_height(page_id)
+
         self._current_page_id = None
         self.operation_history.append(op)
         return OperationResult(success=True)
+
+    def _auto_expand_page_height(self, page_id: str) -> None:
+        """Expand page height if elements extend beyond current bounds.
+
+        Scans all elements on the page, finds the maximum bottom edge,
+        and extends the page height with padding if needed.
+
+        Args:
+            page_id (`str`): The page ID to check.
+        """
+        _BOTTOM_PADDING = 80  # px padding below the lowest element
+
+        # Find the page
+        page = None
+        for p in self.state.pages:
+            if p.get("id") == page_id:
+                page = p
+                break
+        if not page:
+            return
+
+        current_height = page.get("height", 900)
+        max_bottom = 0
+
+        # Scan all elements on this page
+        for el in self.state.elements.values():
+            if el.get("pageId") != page_id:
+                continue
+
+            el_type = el.get("type", "")
+
+            if el_type == "line":
+                # Lines use y1, y2
+                max_bottom = max(max_bottom, el.get("y1", 0), el.get("y2", 0))
+            elif el_type == "circle":
+                # Circles use cy + r
+                max_bottom = max(max_bottom, el.get("cy", 0) + el.get("r", 0))
+            else:
+                # Standard elements: y + h
+                y = el.get("y", 0)
+                h = el.get("h", 0)
+                # text elements may not have h, use fontSize as fallback
+                if not h and el_type == "text":
+                    h = el.get("fontSize", 16)
+                max_bottom = max(max_bottom, y + h)
+
+        content_height = max_bottom + _BOTTOM_PADDING
+
+        if content_height > current_height:
+            page["height"] = int(content_height)
 
     def _apply_element_operation(self, op: dict[str, Any]) -> OperationResult:
         """Apply element operation (add/update/delete).
