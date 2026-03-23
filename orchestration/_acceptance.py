@@ -377,8 +377,13 @@ class AcceptanceValidator:
         if self._service_url:
             prep_prompt += (
                 f"**The service is ALREADY running at {self._service_url}** "
-                f"(started by self-test). Do NOT kill or restart it. "
+                f"(started by self-test in THIS directory). "
+                f"Do NOT kill or restart it. "
                 f"Just verify it's reachable with `curl {self._service_url}`.\n\n"
+                f"A startup manifest may exist at "
+                f"`/workspace/shared/startup_manifest.json` with details "
+                f"on how the service was started, project type, and any "
+                f"fixes applied. Read it if you need context.\n\n"
             )
         else:
             prep_prompt += (

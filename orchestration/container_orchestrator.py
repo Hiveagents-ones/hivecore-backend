@@ -3238,16 +3238,10 @@ class ContainerOrchestrator:
             return round_result
 
         round_result["execution_ok"] = True
-
-        # ── Phase D.5: Self-Test ──────────────────────────────
         service_url: str | None = None
-        if self._use_delivery_repo and not self.skip_acceptance:
-            service_url = await self._run_self_test(llm_config)
 
         # ── Phase D: Clone delivery repo ──────────────────────
         if self._use_delivery_repo:
-            # Re-clone delivery repo (agent may have pushed fixes
-            # during self-test).
             self.sse.on_topology_update("accept-main", "running")
             self.sse.on_progress(
                 phase="merging",
@@ -3257,6 +3251,13 @@ class ContainerOrchestrator:
                 "/workspace/delivery"
             )
             self.workspace.repo_dir = delivery_dir
+
+            # ── Phase D.5: Self-Test (in delivery dir) ────────
+            # Self-test runs in the same /workspace/delivery/ that
+            # acceptance will use, so services stay running and
+            # code fixes persist without re-cloning.
+            if not self.skip_acceptance:
+                service_url = await self._run_self_test(llm_config)
         else:
             # Legacy worktree mode: merge agent branches
             self.sse.on_topology_update("accept-main", "running")
@@ -6751,34 +6752,33 @@ class ContainerOrchestrator:
     # ------------------------------------------------------------------
 
     async def _run_self_test(self, llm_config: dict) -> str | None:
-        """Run self-test: clone delivery code, start service, verify.
+        """Run self-test in the delivery directory.
 
-        Clones the delivery repo into a temp directory, then runs
-        Claude Code CLI directly (using the acceptance model for
-        higher quality) to install deps, start the service, and
-        verify it works.
+        Uses the already-cloned ``/workspace/delivery/`` directory
+        (same directory acceptance will use) so that running services
+        and code fixes persist across phases without re-cloning.
 
-        If successful the service stays running and this method returns
-        the URL.  On any failure it returns None so the caller can fall
-        back to the standard acceptance prep flow.
+        Runs Claude Code CLI (using the acceptance model) to install
+        deps, start the service, fix issues, and verify it works.
+        Also writes a startup manifest to ``/workspace/shared/``.
 
         Args:
-            llm_config: LLM configuration dict (agent model).
+            llm_config (`dict`):
+                LLM configuration dict (agent model).
 
         Returns:
-            Service URL string if self-test passed, None otherwise.
+            `str | None`:
+                Service URL string if self-test passed, None otherwise.
         """
         self.sse.on_progress(
             phase="self_test",
             message="自测：启动服务并验证...",
         )
 
-        # Clone delivery repo for self-test
-        test_dir = "/workspace/self-test"
-        try:
-            delivery_dir = self.workspace.clone_for_acceptance(test_dir)
-        except Exception as exc:
-            logger.warning("Self-test clone failed: %s", exc)
+        # Use the already-cloned delivery dir (no separate clone needed)
+        delivery_dir = self.workspace.repo_dir
+        if not delivery_dir or not os.path.isdir(delivery_dir):
+            logger.warning("Self-test: delivery dir not ready: %s", delivery_dir)
             return None
 
         # Use acceptance model (stronger) for self-test
@@ -6860,11 +6860,16 @@ class ContainerOrchestrator:
         return service_url
 
     def _build_self_test_prompt(self) -> str:
-        """Build prompt for the self-test agent task."""
+        """Build prompt for the self-test agent task.
+
+        The self-test runs in the delivery directory (same directory
+        that acceptance will use), so fixes and running services
+        persist across phases without re-cloning.
+        """
         return (
             "## Self-Test Task\n\n"
-            "All agents have finished coding. You must now pull ALL "
-            "code, build the project, start it, and verify it works.\n\n"
+            "All agents have finished coding. You must build the "
+            "project, start it, and verify it works.\n\n"
             "### Step 1: Pull latest code\n"
             "```bash\ngit pull origin main\n```\n\n"
             "### Step 2: Install dependencies\n"
@@ -6887,16 +6892,30 @@ class ContainerOrchestrator:
             "### Step 4: Verify\n"
             "- `curl http://localhost:<port>` — check for valid HTML/JSON\n"
             "- If it fails, read error logs and fix the code\n"
-            "- After fixing: `git add . && git commit -m 'fix: self-test' "
-            "&& git push origin main`\n"
+            "- After fixing, commit locally: "
+            "`git add . && git commit -m 'fix: self-test'`\n"
             "- Retry starting (max 3 attempts)\n\n"
+            "### Step 5: Write startup manifest\n"
+            "After the service is verified, write a JSON file:\n"
+            "```bash\n"
+            "cat > /workspace/shared/startup_manifest.json << 'EOF'\n"
+            "{\n"
+            '  "service_url": "http://localhost:<port>",\n'
+            '  "startup_command": "<the command you used>",\n'
+            '  "project_type": "<frontend|backend|fullstack|static>",\n'
+            '  "fixes_applied": ["list of files you fixed"]\n'
+            "}\n"
+            "EOF\n"
+            "```\n\n"
             "### Output\n\n"
             "Your final output MUST contain exactly one of:\n\n"
             "Success (service running and verified):\n"
             "```\nSELF_TEST_COMPLETE: http://localhost:<port>\n```\n\n"
             "Failure:\n"
             "```\nSELF_TEST_FAILED: <brief error>\n```\n\n"
-            "**CRITICAL**: Do NOT stop the service. Leave it running.\n"
+            "**CRITICAL**: Do NOT stop the service. Leave it running. "
+            "The next phase (acceptance) will test against it in the "
+            "same directory.\n"
         )
 
     @staticmethod
