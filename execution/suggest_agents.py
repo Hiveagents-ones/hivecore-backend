@@ -408,21 +408,52 @@ skills_search_queries 用于搜索 skills.sh 外部 Agent Skills，帮助 Agent 
 # Scoring Constants - Tuned to favor library agent reuse
 # ---------------------------------------------------------------------------
 
-# New agent base score (lowered from 0.50 to encourage library reuse)
-METASO_BASE_SCORE = 0.30
+# New agent base score (dynamic, see _compute_metaso_estimated_score)
+METASO_BASE_SCORE = 0.25
 
-# Bonus for reusing an existing library agent (if match score >= threshold)
-LIBRARY_REUSE_BONUS = 0.15
-LIBRARY_REUSE_THRESHOLD = 0.25  # Minimum match score to get reuse bonus
+# Bonus for reusing an existing agent (if match score >= threshold)
+REUSE_BONUS = 0.10
+REUSE_THRESHOLD = 0.30  # Minimum match score to get reuse bonus
+
+
+def _experience_bonus(agent) -> float:
+    """Compute experience bonus based on how many projects an agent has served.
+
+    Args:
+        agent: Agent model instance.
+
+    Returns:
+        `float`: Bonus between 0.0 and 0.10.
+    """
+    try:
+        from api.models import TeamMember
+        usage_count = TeamMember.objects.filter(agent_id=agent.id).count()
+        return min(0.10, usage_count * 0.02)
+    except Exception:
+        return 0.0
 
 
 def _compute_metaso_estimated_score(spec: dict[str, Any]) -> float:
     """Compute estimated score for a Metaso-generated agent spec.
 
-    Returns a lower base score to encourage reuse of existing library agents
-    over creating new ones.
+    Scores dynamically based on spec richness instead of a flat constant.
+
+    Args:
+        spec (`dict[str, Any]`): Metaso agent specification.
+
+    Returns:
+        `float`: Score between 0.20 and 0.40.
     """
-    return METASO_BASE_SCORE
+    score = 0.20
+    if spec.get("tags") or spec.get("skills"):
+        score += 0.05
+    if spec.get("domains"):
+        score += 0.05
+    if spec.get("system_prompt"):
+        score += 0.05
+    if spec.get("search_query"):
+        score += 0.05
+    return score
 
 
 def _find_best_library_agent_for_role(
@@ -491,13 +522,13 @@ def _find_best_library_agent_vector(
         import concurrent.futures
         from execution.services.agent_embedding import search_similar_agents
 
-        # Build query text from role + skills + domains
-        query_parts = [role]
+        # Build query text mirroring build_agent_profile_text() structure
+        query_parts = [f"名称: {role}", f"职责: {role}"]
         if skills:
-            query_parts.extend(skills)
+            query_parts.append(f"技能: {', '.join(skills)}")
         if domains:
-            query_parts.extend(domains)
-        query_text = " ".join(query_parts)
+            query_parts.append(f"领域: {', '.join(domains)}")
+        query_text = "\n".join(query_parts)
 
         # Run async search with a strict 5-second timeout
         def _run_search():
@@ -534,18 +565,16 @@ def _find_best_library_agent_vector(
             if exclude_agent_ids and agent.id in exclude_agent_ids:
                 continue
 
-            # Apply reuse bonus
+            # Apply reuse bonus + experience bonus
             final_score = raw_score
-            if raw_score >= LIBRARY_REUSE_THRESHOLD:
-                final_score += LIBRARY_REUSE_BONUS
-                logger.debug(
-                    f"[Agent Vector Reuse] '{agent.name}' gets reuse bonus: "
-                    f"{raw_score:.3f} + {LIBRARY_REUSE_BONUS} = {final_score:.3f}"
-                )
+            if raw_score >= REUSE_THRESHOLD:
+                final_score += REUSE_BONUS
+
+            final_score += _experience_bonus(agent)
 
             logger.info(
                 f"[Agent Vector] Best match for '{role}': "
-                f"'{agent.name}' (score={final_score:.3f})"
+                f"'{agent.name}' (score={final_score:.3f}, raw={raw_score:.3f})"
             )
             return {
                 "agent_id": agent.id,
@@ -606,14 +635,11 @@ def _find_best_library_agent_text(
             best_agent = agent
 
     if best_agent and best_raw_score >= 0.10:
-        # Apply reuse bonus if match score meets threshold
+        # Apply reuse bonus + experience bonus
         final_score = best_raw_score
-        if best_raw_score >= LIBRARY_REUSE_THRESHOLD:
-            final_score += LIBRARY_REUSE_BONUS
-            logger.debug(
-                f"[Agent Text Reuse] '{best_agent.name}' gets reuse bonus: "
-                f"{best_raw_score:.3f} + {LIBRARY_REUSE_BONUS} = {final_score:.3f}"
-            )
+        if best_raw_score >= REUSE_THRESHOLD:
+            final_score += REUSE_BONUS
+        final_score += _experience_bonus(best_agent)
 
         return {
             "agent_id": best_agent.id,
@@ -749,9 +775,10 @@ def _skill_match(query: str, target: str) -> bool:
 
 
 def _text_overlap_ratio(text_a: str, text_b: str) -> float:
-    """Compute character-level overlap ratio between two strings.
+    """Compute overlap ratio between two strings.
 
-    Useful for Chinese text where word splitting is unreliable.
+    Uses jieba token-level overlap when available, falls back to
+    character-level overlap for environments without jieba.
 
     Args:
         text_a (`str`): First string.
@@ -762,8 +789,17 @@ def _text_overlap_ratio(text_a: str, text_b: str) -> float:
     """
     if not text_a or not text_b:
         return 0.0
-    set_a = set(text_a)
-    set_b = set(text_b)
+
+    # Try token-level overlap first (better for Chinese)
+    try:
+        import jieba
+        set_a = set(jieba.lcut(text_a))
+        set_b = set(jieba.lcut(text_b))
+    except ImportError:
+        # Fallback to character-level
+        set_a = set(text_a)
+        set_b = set(text_b)
+
     intersection = set_a & set_b
     # Use the smaller set as denominator to be more lenient
     min_len = min(len(set_a), len(set_b))
