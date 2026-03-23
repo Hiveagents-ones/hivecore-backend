@@ -64,9 +64,14 @@ FEATURE_DECISIONS_TOOL = {
                         "role": {
                             "type": ["string", "null"],
                             "description": "负责该需求的角色(如前端开发、后端开发、UI设计师、内容创作者)。constraint/preference填null"
+                        },
+                        "technologies": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "该需求涉及的具体技术栈/框架（如 React, Django, PostgreSQL, TailwindCSS）。constraint/preference填空数组"
                         }
                     },
-                    "required": ["content", "type", "delivery_standards", "role"]
+                    "required": ["content", "type", "delivery_standards", "role", "technologies"]
                 }
             },
             "completeness_assessment": {
@@ -369,6 +374,7 @@ class ExtractedRequirement:
     source_files: list[str] = field(default_factory=list)  # Referenced file names
     id: int | None = None  # 已有需求的数据库 ID，新增需求为 None
     role: str = ''  # 负责该需求的角色名称
+    technologies: list[str] = field(default_factory=list)  # 该需求涉及的技术栈
 
 
 @dataclass
@@ -939,6 +945,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                     delivery_standards=req_data.get("delivery_standards", []),
                     id=req_id,
                     role=req_data.get("role") or "",
+                    technologies=req_data.get("technologies") or [],
                 ))
 
         assessment_data = tool_input.get("completeness_assessment")
@@ -1002,6 +1009,8 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                                 type=req_data.get("type", "requirement"),
                                 delivery_standards=req_data.get("delivery_standards", []),
                                 id=req_id,
+                                role=req_data.get("role") or "",
+                                technologies=req_data.get("technologies") or [],
                             ))
 
                     # Extract completeness assessment

@@ -28,6 +28,7 @@ def _save_single_requirement(conversation, req_data):
     req_id = req_data.get('id')
     req_type = req_data.get('type', 'requirement')
     role = req_data.get('role') or ''
+    technologies = req_data.get('technologies') or []
     delivery_standards = req_data.get('delivery_standards', [])
 
     try:
@@ -37,6 +38,7 @@ def _save_single_requirement(conversation, req_data):
                 requirement.content = content
                 requirement.type = req_type
                 requirement.role = role
+                requirement.technologies = technologies
                 requirement.save()
                 requirement.delivery_standards.all().delete()
                 action = 'updated'
@@ -46,6 +48,7 @@ def _save_single_requirement(conversation, req_data):
                     content=content,
                     type=req_type,
                     role=role,
+                    technologies=technologies,
                 )
                 action = 'created'
         else:
@@ -54,6 +57,7 @@ def _save_single_requirement(conversation, req_data):
                 content=content,
                 type=req_type,
                 role=role,
+                technologies=technologies,
             )
             action = 'created'
 

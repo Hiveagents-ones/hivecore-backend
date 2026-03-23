@@ -1613,16 +1613,23 @@ def suggest_agents_task(self, project_id, requirements, stream_id, user_id, tena
         'message': 'Matching agents for your team...',
     })
 
-    # Enrich requirements with role from DB if missing
+    # Enrich requirements with role + technologies from DB if missing
     from api.models import Requirement as RequirementModel
     for req in requirements:
-        if not req.get('role') and req.get('id'):
+        if req.get('id'):
             try:
-                db_req = RequirementModel.objects.filter(pk=req['id']).values('role', 'type').first()
+                db_req = RequirementModel.objects.filter(pk=req['id']).values(
+                    'role', 'type', 'content', 'technologies',
+                ).first()
                 if db_req:
-                    req['role'] = db_req.get('role', '')
+                    if not req.get('role'):
+                        req['role'] = db_req.get('role', '')
                     if not req.get('type'):
                         req['type'] = db_req.get('type', '')
+                    if not req.get('content'):
+                        req['content'] = db_req.get('content', '')
+                    if not req.get('technologies'):
+                        req['technologies'] = db_req.get('technologies') or []
             except Exception:
                 pass
 
@@ -1647,11 +1654,29 @@ def suggest_agents_task(self, project_id, requirements, stream_id, user_id, tena
     # Build roles_to_match from grouped requirements
     roles_to_match = []
     for role_name, req_indices in role_groups.items():
+        # Aggregate requirement content and technologies for this role
+        role_contents: list[str] = []
+        role_technologies: list[str] = []
+        for req_idx in req_indices:
+            if req_idx <= len(requirements):
+                req = requirements[req_idx - 1]  # 1-based
+                content = req.get('content', '')
+                if content:
+                    role_contents.append(content)
+                techs = req.get('technologies') or []
+                role_technologies.extend(techs)
+
+        # Build description from actual requirement content
+        if role_contents:
+            description = "；".join(c[:60] for c in role_contents[:3])
+        else:
+            description = f"负责本项目中{role_name}相关的需求"
+
         roles_to_match.append({
             'role': role_name,
             'name': f"{role_name}工程师" if not role_name.endswith(('师', '员', '者', '家')) else role_name,
-            'description': f"负责本项目中{role_name}相关的需求",
-            'skills': [],
+            'description': description,
+            'skills': sorted(set(role_technologies)),
             'domains': [],
             'assigned_requirements': req_indices,
         })

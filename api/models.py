@@ -481,6 +481,12 @@ class Requirement(models.Model):
         verbose_name="Assigned role",
         help_text="Role name assigned during requirement analysis (e.g. 前端开发)",
     )
+    technologies = models.JSONField(
+        default=list,
+        blank=True,
+        verbose_name="Inferred technologies",
+        help_text="Technology stack inferred by Chat LLM (e.g. ['React', 'Django'])",
+    )
     cancelled_at = models.DateTimeField(null=True, blank=True)
     cancelled_reason = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
