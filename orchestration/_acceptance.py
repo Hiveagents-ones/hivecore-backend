@@ -276,6 +276,9 @@ class AcceptanceValidator:
         # Post-process per_requirement results
         self._post_process_per_requirement(acceptance)
 
+        # ── Deterministic score: override LLM's subjective number ──
+        self._recalculate_score(acceptance)
+
         # Emit final acceptance status via SSE
         score = acceptance.get("score", 0)
         status = acceptance.get("status", "error")
@@ -1721,6 +1724,75 @@ class AcceptanceValidator:
                 + "\n"
             )
         return artifact_desc
+
+    @staticmethod
+    @staticmethod
+    def _recalculate_score(acceptance: dict[str, Any]) -> None:
+        """Deterministic score calculation from per-requirement data.
+
+        Formula:
+            requirement_avg = mean(per_requirement scores)  [70% weight]
+            ux_score        = acceptance.get("ux_score", 0) [30% weight]
+            overall         = 0.7 * requirement_avg + 0.3 * ux_score
+
+        If ux_score is missing (no browser validation), it defaults to 0
+        and overall is capped at 70%.
+
+        Status thresholds:
+            >= 0.90 → passed
+            >= 0.50 → partial
+            <  0.50 → failed
+        """
+        per_req = acceptance.get("per_requirement", {})
+        if not per_req:
+            return  # no data to recalculate from
+
+        # Requirement scores (average)
+        req_scores = []
+        for rid, rdata in per_req.items():
+            if isinstance(rdata, dict):
+                s = rdata.get("score", 0)
+                if isinstance(s, (int, float)):
+                    req_scores.append(min(s, 1.0))
+
+        if not req_scores:
+            return
+
+        req_avg = sum(req_scores) / len(req_scores)
+
+        # UX score (from LLM, 0-100 or 0-1)
+        ux_raw = acceptance.get("ux_score")
+        if ux_raw is not None and isinstance(ux_raw, (int, float)):
+            ux_score = ux_raw / 100.0 if ux_raw > 1 else ux_raw
+        else:
+            ux_score = 0.0  # no UX validation evidence
+
+        # Weighted overall
+        overall = 0.7 * req_avg + 0.3 * ux_score
+
+        # Cap at 70% if no UX evidence
+        if ux_raw is None or ux_raw == 0:
+            overall = min(overall, 0.70)
+
+        # Determine status
+        if overall >= 0.90:
+            status = "passed"
+        elif overall >= 0.50:
+            status = "partial"
+        else:
+            status = "failed"
+
+        old_score = acceptance.get("score", 0)
+        acceptance["score"] = round(overall, 2)
+        acceptance["status"] = status
+
+        if abs(old_score - overall) > 0.02:
+            logger.info(
+                "Score recalculated: LLM=%.0f%% → deterministic=%.0f%% "
+                "(req_avg=%.0f%%, ux=%.0f%%)",
+                old_score * 100, overall * 100,
+                req_avg * 100, ux_score * 100,
+            )
 
     @staticmethod
     def _post_process_per_requirement(acceptance: dict[str, Any]) -> None:
