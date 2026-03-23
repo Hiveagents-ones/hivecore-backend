@@ -1087,6 +1087,17 @@ def _update_execution_round(execution_round, result: dict) -> None:
         # ── Trigger async delivery analysis (LLM-based) ────
         _trigger_delivery_analysis(execution_round)
 
+        # ── Trigger preview decision (analyze artifacts, create PreviewSession) ──
+        try:
+            from execution.preview_tasks import preview_decision_task
+            preview_decision_task.delay(str(execution_round.id))
+            logger.info(
+                "Triggered preview_decision_task for round %s",
+                execution_round.id,
+            )
+        except Exception as exc:
+            logger.warning("Failed to trigger preview_decision_task: %s", exc)
+
 
 def _update_requirement_statuses(execution_round, acceptance: dict) -> None:
     """Update Requirement.status and ExecutionRound requirement counts.
