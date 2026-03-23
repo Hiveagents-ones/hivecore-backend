@@ -108,6 +108,12 @@ class Agent(models.Model):
         blank=True,
         verbose_name="Knowledge initialization time",
     )
+    base_skills_md = models.TextField(
+        blank=True,
+        default="",
+        verbose_name="Accumulated SKILL.md",
+        help_text="SKILL.md content accumulated from successful executions (creator base layer)",
+    )
 
     # === Tenant (for metaso/custom agents) ===
     tenant = models.ForeignKey(

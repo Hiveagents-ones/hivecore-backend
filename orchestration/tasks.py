@@ -1098,6 +1098,39 @@ def _update_execution_round(execution_round, result: dict) -> None:
         except Exception as exc:
             logger.warning("Failed to trigger preview_decision_task: %s", exc)
 
+        # ── Writeback enriched SKILL.md to Agent.base_skills_md ──
+        _writeback_agent_skills(result)
+
+
+def _writeback_agent_skills(result: dict) -> None:
+    """Write enriched SKILL.md back to Agent.base_skills_md on success.
+
+    Called only when acceptance status is "passed". Each agent's SKILL.md
+    is collected by the container and included in the result dict.
+
+    Args:
+        result: Container execution result dict.
+    """
+    agent_skills = result.get("agent_skills", {})
+    if not agent_skills:
+        return
+
+    from api.models import Agent
+
+    for agent_no, skill_md in agent_skills.items():
+        try:
+            agent = Agent.objects.get(agent_no=agent_no)
+            agent.base_skills_md = skill_md
+            agent.save(update_fields=["base_skills_md", "updated_at"])
+            logger.info(
+                "Wrote back SKILL.md to Agent %s (%d chars)",
+                agent_no, len(skill_md),
+            )
+        except Agent.DoesNotExist:
+            logger.debug("Agent %s not found for skill writeback", agent_no)
+        except Exception as exc:
+            logger.warning("Failed to writeback SKILL.md for %s: %s", agent_no, exc)
+
 
 def _update_requirement_statuses(execution_round, acceptance: dict) -> None:
     """Update Requirement.status and ExecutionRound requirement counts.
@@ -1894,6 +1927,8 @@ def _collect_team_members(project) -> list[dict]:
             }
             if agent.source_type == "metaso" and agent.profile_json:
                 entry["profile"] = agent.profile_json
+            if agent.base_skills_md:
+                entry["base_skills_md"] = agent.base_skills_md
             result.append(entry)
     except Exception as e:
         logger.warning("Failed to collect team members: %s", e)
