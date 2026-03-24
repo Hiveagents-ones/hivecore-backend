@@ -5700,7 +5700,8 @@ class ContainerOrchestrator:
                                             pass
                                     logger.warning(
                                         "raw_arguments unparseable"
-                                        ": %s", raw[:300],
+                                        " (len=%d): %s",
+                                        len(raw), raw[:1000],
                                     )
                                 if (
                                     len(data) > 1
