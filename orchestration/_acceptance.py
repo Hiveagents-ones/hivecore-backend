@@ -57,9 +57,9 @@ def _git_snapshot_before_prep(repo_dir: str) -> None:
              "--allow-empty", "--no-verify"],
             cwd=repo_dir, capture_output=True, timeout=10,
         )
-        logger.debug("[PrepSnapshot] Created snapshot commit in %s", repo_dir)
+        logger.info("[PrepSnapshot] Created snapshot commit in %s", repo_dir)
     except Exception as exc:
-        logger.debug("[PrepSnapshot] Snapshot failed (non-fatal): %s", exc)
+        logger.warning("[PrepSnapshot] Snapshot failed (non-fatal): %s", exc)
 
 
 def _git_restore_after_prep(repo_dir: str) -> None:
@@ -89,7 +89,7 @@ def _git_restore_after_prep(repo_dir: str) -> None:
             )
             logger.info("[PrepRestore] Tracked files restored")
         else:
-            logger.debug("[PrepRestore] No tracked files modified by prep")
+            logger.info("[PrepRestore] No tracked files modified by prep")
     except Exception as exc:
         logger.warning("[PrepRestore] Restore failed (non-fatal): %s", exc)
 
