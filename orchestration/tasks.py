@@ -605,18 +605,24 @@ async def _wait_for_eci_container(
 
                     # Check if orchestrator finished but is in preview
                     # keepalive (container stays Running, result already
-                    # uploaded to OSS).
-                    if poll_count % 5 == 0:
-                        cloud_result = _read_container_result_cloud(
-                            tenant_id, project_id, execution_round_id
-                        )
-                        if cloud_result.get("success") is not None:
-                            logger.info(
-                                "ECI container in preview keepalive "
-                                "(result found in OSS)"
+                    # uploaded to OSS with preview_ready=True).
+                    if poll_count % 10 == 0 and poll_count >= 20:
+                        try:
+                            cloud_result = _read_container_result_cloud(
+                                tenant_id, project_id, execution_round_id
                             )
-                            preview_keepalive = True
-                            break
+                            if (
+                                cloud_result.get("success") is True
+                                and cloud_result.get("preview_ready") is True
+                            ):
+                                logger.info(
+                                    "ECI container in preview keepalive "
+                                    "(result with preview_ready found in OSS)"
+                                )
+                                preview_keepalive = True
+                                break
+                        except Exception:
+                            pass
 
                 else:
                     # Container group not found (already deleted?)
