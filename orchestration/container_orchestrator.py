@@ -5665,7 +5665,14 @@ class ContainerOrchestrator:
                 )
                 for block in resp.content:
                     if block.type == "tool_use":
-                        return block.input
+                        # Newer SDK uses .input, older uses
+                        # .raw_arguments (string needing JSON parse)
+                        data = getattr(block, "input", None)
+                        if data and isinstance(data, dict):
+                            return data
+                        raw = getattr(block, "raw_arguments", None)
+                        if raw:
+                            return json.loads(raw)
                 return None
             except Exception as exc:
                 logger.warning(
