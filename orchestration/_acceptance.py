@@ -37,63 +37,6 @@ _LOOP_THRESHOLD = 3    # same pattern N times = loop
 # Helpers
 # -----------------------------------------------------------------------
 
-
-def _git_snapshot_before_prep(repo_dir: str) -> None:
-    """Commit all current changes so prep edits can be reverted.
-
-    Creates a temporary commit with all tracked + untracked files so
-    that ``_git_restore_after_prep`` can cleanly revert any source
-    file modifications made by the prep engineer.
-    """
-    import subprocess
-
-    try:
-        subprocess.run(
-            ["git", "add", "-A"],
-            cwd=repo_dir, capture_output=True, timeout=10,
-        )
-        subprocess.run(
-            ["git", "commit", "-m", "__prep_snapshot__",
-             "--allow-empty", "--no-verify"],
-            cwd=repo_dir, capture_output=True, timeout=10,
-        )
-        logger.info("[PrepSnapshot] Created snapshot commit in %s", repo_dir)
-    except Exception as exc:
-        logger.warning("[PrepSnapshot] Snapshot failed (non-fatal): %s", exc)
-
-
-def _git_restore_after_prep(repo_dir: str) -> None:
-    """Restore tracked files modified by prep, keep new test files.
-
-    Reverts all changes to tracked files (source code, build config)
-    while preserving untracked files created by prep (test scripts).
-    """
-    import subprocess
-
-    try:
-        # Check what prep changed
-        diff = subprocess.run(
-            ["git", "diff", "--stat", "HEAD"],
-            cwd=repo_dir, capture_output=True, text=True, timeout=10,
-        )
-        changed = diff.stdout.strip()
-        if changed:
-            logger.warning(
-                "[PrepRestore] Prep modified tracked files, reverting:\n%s",
-                changed,
-            )
-            # Restore all tracked files to snapshot state
-            subprocess.run(
-                ["git", "checkout", "HEAD", "--", "."],
-                cwd=repo_dir, capture_output=True, timeout=10,
-            )
-            logger.info("[PrepRestore] Tracked files restored")
-        else:
-            logger.info("[PrepRestore] No tracked files modified by prep")
-    except Exception as exc:
-        logger.warning("[PrepRestore] Restore failed (non-fatal): %s", exc)
-
-
 def _detect_loop(recent: list[dict]) -> tuple[bool, str]:
     """Detect repetitive patterns in a sliding window of tool calls.
 
@@ -422,15 +365,6 @@ class AcceptanceValidator:
             "export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple\n"
             "```\n\n"
             "**Rules**:\n"
-            "- **NEVER modify project source code** (files under src/, "
-            "app/, lib/, components/, pages/, etc.). You are a QA "
-            "engineer, NOT a developer. If the code has bugs (e.g. "
-            "`process is not defined`), REPORT it — do NOT fix it.\n"
-            "- **NEVER modify build config** (webpack.config.js, "
-            "vite.config.ts, tsconfig.json, etc.) — these are part "
-            "of the delivery.\n"
-            "- You MAY create new files for testing (e.g. "
-            "validation.test.js, smoke-test.js) in the project root.\n"
             "- NEVER use default international sources (npmjs.org, "
             "playwright.azureedge.net, pypi.org, etc.)\n"
             "- pip commands must include `--break-system-packages`\n"
@@ -443,13 +377,8 @@ class AcceptanceValidator:
         if self._service_url:
             prep_prompt += (
                 f"**The service is ALREADY running at {self._service_url}** "
-                f"(started by self-test in THIS directory). "
-                f"Do NOT kill or restart it. "
+                f"(started by self-test). Do NOT kill or restart it. "
                 f"Just verify it's reachable with `curl {self._service_url}`.\n\n"
-                f"A startup manifest may exist at "
-                f"`/workspace/shared/startup_manifest.json` with details "
-                f"on how the service was started, project type, and any "
-                f"fixes applied. Read it if you need context.\n\n"
             )
         else:
             prep_prompt += (
@@ -486,15 +415,10 @@ class AcceptanceValidator:
 
         try:
             from claude_runner import ClaudeRunner
-
-            # ── Git snapshot: protect delivery code from prep edits ──
-            repo_dir = self.workspace.repo_dir
-            _git_snapshot_before_prep(repo_dir)
-
             runner = ClaudeRunner(sse=self.sse)
             result = await runner.run(
                 prep_prompt,
-                cwd=repo_dir,
+                cwd=self.workspace.repo_dir,
                 model=cli_config.get("model", ""),
                 max_turns=200, idle_timeout=300,
                 api_key=cli_config.get("anthropic_api_key", ""),
@@ -522,7 +446,7 @@ class AcceptanceValidator:
                 )
                 result = await runner.run(
                     retry_prompt,
-                    cwd=repo_dir,
+                    cwd=self.workspace.repo_dir,
                     model=cli_config.get("model", ""),
                     max_turns=50, idle_timeout=300,
                     api_key=cli_config.get("anthropic_api_key", ""),
@@ -532,17 +456,8 @@ class AcceptanceValidator:
                 )
                 prep_text = result.text
                 prep_rc = result.return_code
-
-            # ── Restore: undo any source file modifications by prep ──
-            _git_restore_after_prep(repo_dir)
-
         except Exception as exc:
             logger.warning("Acceptance prep failed: %s", exc)
-            # Still try to restore even on exception
-            try:
-                _git_restore_after_prep(self.workspace.repo_dir)
-            except Exception:
-                pass
             return {
                 "success": False,
                 "summary": "",
@@ -803,6 +718,7 @@ class AcceptanceValidator:
             base_url=cli_config.get("anthropic_base_url", ""),
             phase="acceptance-validation",
             disable_thinking=cli_config.get("disable_thinking", False),
+            disallowed_tools=["Edit", "Write", "NotebookEdit"],
         )
         return result.text
 
