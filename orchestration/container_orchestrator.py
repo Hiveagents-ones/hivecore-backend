@@ -3333,7 +3333,7 @@ class ContainerOrchestrator:
         round_result["execution_ok"] = True
         service_url: str | None = None
 
-        # ── Phase D: Clone delivery repo ──────────────────────
+        # ── Phase D: Clone delivery repo + post-merge ─────────
         if self._use_delivery_repo:
             self.sse.on_topology_update("accept-main", "running")
             self.sse.on_progress(
@@ -3344,6 +3344,10 @@ class ContainerOrchestrator:
                 "/workspace/delivery"
             )
             self.workspace.repo_dir = delivery_dir
+
+            # Post-merge: pull from each agent's local clone into
+            # delivery to ensure no code is lost due to push failures.
+            self._post_merge_agent_work(delivery_dir)
 
             # ── Phase D.5: Self-Test (in delivery dir) ────────
             # Self-test runs in the same /workspace/delivery/ that
@@ -6846,6 +6850,108 @@ class ContainerOrchestrator:
                 )
 
         return "\n\n".join(parts)
+
+    # ------------------------------------------------------------------
+    # Phase D.4: Post-merge — pull from each agent's local clone
+    # ------------------------------------------------------------------
+
+    def _post_merge_agent_work(self, delivery_dir: str) -> None:
+        """Pull commits from each agent's local clone into delivery.
+
+        After ``clone_for_acceptance`` creates a fresh clone from the
+        bare repo, some agent commits may be missing (e.g. if an agent's
+        ``git push`` was rejected due to non-fast-forward and it didn't
+        retry successfully).
+
+        This method adds each agent's local clone as a git remote and
+        pulls their main branch, ensuring all agent code is present in
+        the delivery directory regardless of push success.
+
+        Args:
+            delivery_dir (`str`):
+                Path to the delivery clone directory.
+        """
+        import subprocess
+
+        agent_clones = self.workspace._clones
+        if not agent_clones:
+            return
+
+        merged_count = 0
+        for agent_id, clone_path in agent_clones.items():
+            if not os.path.isdir(os.path.join(clone_path, ".git")):
+                continue
+
+            remote_name = f"agent-{agent_id[:12]}"
+            try:
+                # Add agent's local clone as remote
+                subprocess.run(
+                    ["git", "remote", "add", remote_name, clone_path],
+                    cwd=delivery_dir,
+                    capture_output=True, timeout=10,
+                )
+                # Pull their main branch (allow unrelated histories
+                # in case scaffold created a fresh repo)
+                result = subprocess.run(
+                    ["git", "pull", remote_name, "main",
+                     "--no-rebase", "--no-edit",
+                     "--allow-unrelated-histories"],
+                    cwd=delivery_dir,
+                    capture_output=True, text=True, timeout=30,
+                )
+                if result.returncode == 0:
+                    merged_count += 1
+                    logger.info(
+                        "[PostMerge] Pulled from %s (%s)",
+                        agent_id, remote_name,
+                    )
+                else:
+                    # Merge conflict — try to auto-resolve
+                    stderr = result.stderr.strip()
+                    if "CONFLICT" in (result.stdout + stderr):
+                        logger.warning(
+                            "[PostMerge] Conflict pulling %s, "
+                            "accepting theirs: %s",
+                            agent_id, stderr[:200],
+                        )
+                        # Accept incoming changes for conflicted files
+                        subprocess.run(
+                            ["git", "checkout", "--theirs", "."],
+                            cwd=delivery_dir,
+                            capture_output=True, timeout=10,
+                        )
+                        subprocess.run(
+                            ["git", "add", "-A"],
+                            cwd=delivery_dir,
+                            capture_output=True, timeout=10,
+                        )
+                        subprocess.run(
+                            ["git", "commit", "--no-edit",
+                             "-m", f"merge: {agent_id} (auto-resolved)"],
+                            cwd=delivery_dir,
+                            capture_output=True, timeout=10,
+                        )
+                        merged_count += 1
+                    else:
+                        logger.warning(
+                            "[PostMerge] Failed to pull %s: %s",
+                            agent_id, stderr[:200],
+                        )
+                # Clean up remote
+                subprocess.run(
+                    ["git", "remote", "remove", remote_name],
+                    cwd=delivery_dir,
+                    capture_output=True, timeout=10,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[PostMerge] Error merging %s: %s", agent_id, exc,
+                )
+
+        logger.info(
+            "[PostMerge] Merged %d/%d agent clones into delivery",
+            merged_count, len(agent_clones),
+        )
 
     # ------------------------------------------------------------------
     # Phase D.5: Self-Test
