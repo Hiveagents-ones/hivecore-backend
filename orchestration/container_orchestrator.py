@@ -5640,53 +5640,68 @@ class ContainerOrchestrator:
         }
 
         async def _call_manager_tool(prompt: str) -> dict | None:
-            """Call Manager LLM with forced tool_use for reliable JSON."""
-            try:
-                resp = await asyncio.wait_for(
-                    client.messages.create(
-                        model=model,
-                        max_tokens=4096,
-                        thinking={"type": "disabled"},
-                        system=(
-                            "你是项目经理，负责综合各 Agent 的观点"
-                            "并解决分歧。使用 submit_consensus 工具"
-                            "输出结果。"
+            """Call Manager LLM with forced tool_use and 429 retry."""
+            max_retries = 3
+            for attempt in range(max_retries):
+                try:
+                    resp = await asyncio.wait_for(
+                        client.messages.create(
+                            model=model,
+                            max_tokens=4096,
+                            thinking={"type": "disabled"},
+                            system=(
+                                "你是项目经理，负责综合各 Agent 的观点"
+                                "并解决分歧。使用 submit_consensus 工具"
+                                "输出结果。"
+                            ),
+                            tools=[_consensus_tool],
+                            tool_choice={
+                                "type": "tool",
+                                "name": "submit_consensus",
+                            },
+                            messages=[
+                                {"role": "user", "content": prompt},
+                            ],
                         ),
-                        tools=[_consensus_tool],
-                        tool_choice={
-                            "type": "tool",
-                            "name": "submit_consensus",
-                        },
-                        messages=[
-                            {"role": "user", "content": prompt},
-                        ],
-                    ),
-                    timeout=90,
-                )
-                for block in resp.content:
-                    if block.type == "tool_use":
-                        data = getattr(block, "input", None)
-                        if isinstance(data, dict):
-                            # DashScope sometimes wraps the real
-                            # JSON inside {"raw_arguments": "..."}
-                            raw = data.get("raw_arguments")
+                        timeout=90,
+                    )
+                    for block in resp.content:
+                        if block.type == "tool_use":
+                            data = getattr(block, "input", None)
+                            if isinstance(data, dict):
+                                # DashScope wraps real JSON inside
+                                # {"raw_arguments": "..."}
+                                raw = data.get("raw_arguments")
+                                if raw and isinstance(raw, str):
+                                    try:
+                                        return json.loads(raw)
+                                    except json.JSONDecodeError:
+                                        pass
+                                if (
+                                    len(data) > 1
+                                    or "raw_arguments" not in data
+                                ):
+                                    return data
+                            raw = getattr(
+                                block, "raw_arguments", None,
+                            )
                             if raw and isinstance(raw, str):
-                                try:
-                                    return json.loads(raw)
-                                except json.JSONDecodeError:
-                                    pass
-                            if len(data) > 1 or "raw_arguments" not in data:
-                                return data
-                        # Fallback: older SDK .raw_arguments attr
-                        raw = getattr(block, "raw_arguments", None)
-                        if raw and isinstance(raw, str):
-                            return json.loads(raw)
-                return None
-            except Exception as exc:
-                logger.warning(
-                    "Consensus manager tool call failed: %s", exc,
-                )
-                return None
+                                return json.loads(raw)
+                    return None
+                except Exception as exc:
+                    if "429" in str(exc) and attempt < max_retries - 1:
+                        wait = 2 ** attempt + 1
+                        logger.info(
+                            "Consensus manager: 429, retry in %ds "
+                            "(%d/%d)", wait, attempt + 1, max_retries,
+                        )
+                        await asyncio.sleep(wait)
+                        continue
+                    logger.warning(
+                        "Consensus manager tool call failed: %s", exc,
+                    )
+                    return None
+            return None
 
         # ── Round 2: Manager synthesis ────────────────────────────
         self.sse.on_progress(
