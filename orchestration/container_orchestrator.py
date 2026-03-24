@@ -5433,29 +5433,51 @@ class ContainerOrchestrator:
             base_url=base_url, api_key=api_key,
         )
 
+        _llm_semaphore = asyncio.Semaphore(1)
+
         async def _call_llm(
             prompt: str, system: str = "", max_tokens: int = 4096,
         ) -> str:
-            """Single LLM call with optional system prompt."""
-            try:
-                kwargs: dict[str, Any] = {
-                    "model": model,
-                    "max_tokens": max_tokens,
-                    "thinking": {"type": "disabled"},
-                    "messages": [{"role": "user", "content": prompt}],
-                }
-                if system:
-                    kwargs["system"] = system
-                resp = await asyncio.wait_for(
-                    client.messages.create(**kwargs),
-                    timeout=90,
-                )
-                return " ".join(
-                    b.text for b in resp.content if b.type == "text"
-                )
-            except Exception as exc:
-                logger.warning("Consensus LLM call failed: %s", exc)
-                return ""
+            """Single LLM call with rate-limit retry and semaphore."""
+            max_retries = 3
+            for attempt in range(max_retries):
+                async with _llm_semaphore:
+                    try:
+                        kwargs: dict[str, Any] = {
+                            "model": model,
+                            "max_tokens": max_tokens,
+                            "thinking": {"type": "disabled"},
+                            "messages": [
+                                {"role": "user", "content": prompt},
+                            ],
+                        }
+                        if system:
+                            kwargs["system"] = system
+                        resp = await asyncio.wait_for(
+                            client.messages.create(**kwargs),
+                            timeout=90,
+                        )
+                        return " ".join(
+                            b.text
+                            for b in resp.content
+                            if b.type == "text"
+                        )
+                    except Exception as exc:
+                        err_str = str(exc)
+                        if "429" in err_str and attempt < max_retries - 1:
+                            wait = 2 ** attempt + 1
+                            logger.info(
+                                "Consensus: 429 rate limit, retry "
+                                "in %ds (attempt %d/%d)",
+                                wait, attempt + 1, max_retries,
+                            )
+                            await asyncio.sleep(wait)
+                            continue
+                        logger.warning(
+                            "Consensus LLM call failed: %s", exc,
+                        )
+                        return ""
+            return ""
 
         # --- Gather per-agent info, deduplicate by agent_id ---
         agent_reqs: dict[str, list[str]] = {}
