@@ -392,6 +392,11 @@ async def _launch_orchestrator_eci(
         ("SMITHERY_API_KEY", os.environ.get("SMITHERY_API_KEY", "")),
     ]
 
+    # Hot-code bundle: overlay code at container start (skip image rebuild)
+    code_bundle_url = os.environ.get("CODE_BUNDLE_URL", "")
+    if code_bundle_url:
+        env_pairs.append(("CODE_BUNDLE_URL", code_bundle_url))
+
     # Pass cloud storage credentials for artifact upload
     if cloud_provider == "aliyun":
         env_pairs.extend([

@@ -5781,9 +5781,16 @@ class ContainerOrchestrator:
                 )[:500] if final_data else "",
             )
 
-            consensus = (
-                final_data.get("consensus") if final_data else None
-            )
+            consensus = None
+            if final_data:
+                consensus = final_data.get("consensus")
+                if not consensus and final_data.get("repos"):
+                    consensus = {
+                        k: v for k, v in final_data.items()
+                        if k not in (
+                            "has_conflicts", "conflicts", "questions",
+                        )
+                    }
         else:
             consensus = manager_data.get("consensus")
             self.sse.on_collaboration(
@@ -5795,8 +5802,25 @@ class ContainerOrchestrator:
                 )[:500] if consensus else "",
             )
 
+        # Fallback: if model put repos/api_contracts at top level
+        # instead of nesting under "consensus"
+        if not consensus and isinstance(manager_data, dict):
+            if manager_data.get("repos"):
+                consensus = {
+                    k: v for k, v in manager_data.items()
+                    if k not in ("has_conflicts", "conflicts", "questions")
+                }
+                logger.info(
+                    "Consensus: extracted from top-level keys "
+                    "(repos found at root)",
+                )
+
         if not consensus:
-            logger.warning("Consensus: no final consensus produced")
+            logger.warning(
+                "Consensus: no final consensus produced. "
+                "manager_data keys: %s",
+                list(manager_data.keys()) if manager_data else "None",
+            )
             return None
 
         # ── Write outputs ─────────────────────────────────────────
