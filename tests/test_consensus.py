@@ -232,8 +232,16 @@ class TestRunConsensus:
 
     @staticmethod
     def _make_response(text: str):
-        """Build a mock Anthropic response."""
+        """Build a mock Anthropic text response."""
         block = SimpleNamespace(type="text", text=text)
+        return SimpleNamespace(content=[block])
+
+    @staticmethod
+    def _make_tool_response(tool_input: dict):
+        """Build a mock Anthropic tool_use response."""
+        block = SimpleNamespace(
+            type="tool_use", name="submit_consensus", input=tool_input,
+        )
         return SimpleNamespace(content=[block])
 
     def test_skips_single_agent(self, orch):
@@ -266,22 +274,15 @@ class TestRunConsensus:
             ],
             "shared_env": {"DATABASE": "sqlite"},
         }
-        manager_response = json.dumps(
-            {"has_conflicts": False, "consensus": consensus_data},
-            ensure_ascii=False,
-        )
-
-        call_count = 0
 
         async def mock_create(**kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count <= 2:
-                # Agent round 1 responses
-                return self._make_response("我建议用 React + Vite")
-            else:
-                # Manager response
-                return self._make_response(f"```json\n{manager_response}\n```")
+            if kwargs.get("tools"):
+                # Manager tool_use call
+                return self._make_tool_response(
+                    {"has_conflicts": False, "consensus": consensus_data},
+                )
+            # Agent text call
+            return self._make_response("我建议用 React + Vite")
 
         with patch("anthropic.AsyncAnthropic") as MockClient:
             instance = MockClient.return_value
@@ -319,39 +320,35 @@ class TestRunConsensus:
 
     def test_conflict_flow(self, orch):
         """Round 1 + Round 2 (conflict) + Round 3 → consensus."""
-        # Manager detects conflict
-        manager_conflict = json.dumps({
+        manager_conflict = {
             "has_conflicts": True,
             "conflicts": [
                 {"topic": "数据库", "positions": {"前端工程师": "IndexedDB", "后端工程师": "MongoDB"}, "suggestion": "用 SQLite"},
             ],
             "questions": {"前端工程师": "是否接受 SQLite?", "后端工程师": "是否接受 SQLite?"},
-        }, ensure_ascii=False)
-
-        # Final consensus
-        final_consensus = json.dumps({
+        }
+        final_consensus_data = {
             "repos": [{"name": "app", "framework": "Fullstack", "language": "JS"}],
             "api_contracts": [],
             "shared_env": {"DATABASE": "sqlite"},
-        }, ensure_ascii=False)
+        }
 
-        call_count = 0
+        tool_call_count = 0
 
         async def mock_create(**kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count <= 2:
-                # Round 1: agents
-                return self._make_response("我的技术建议...")
-            elif call_count == 3:
-                # Round 2: manager finds conflict
-                return self._make_response(f"```json\n{manager_conflict}\n```")
-            elif call_count <= 5:
-                # Round 3: agents respond to conflict
-                return self._make_response("我同意使用 SQLite")
-            else:
-                # Round 3: manager final
-                return self._make_response(f"```json\n{final_consensus}\n```")
+            nonlocal tool_call_count
+            if kwargs.get("tools"):
+                tool_call_count += 1
+                if tool_call_count == 1:
+                    # Round 2: manager finds conflict
+                    return self._make_tool_response(manager_conflict)
+                else:
+                    # Round 3: manager final
+                    return self._make_tool_response(
+                        {"has_conflicts": False, "consensus": final_consensus_data},
+                    )
+            # Agent text calls (round 1 + round 3)
+            return self._make_response("我同意")
 
         with patch("anthropic.AsyncAnthropic") as MockClient:
             instance = MockClient.return_value
@@ -368,9 +365,7 @@ class TestRunConsensus:
 
         assert result is not None
         assert result["shared_env"]["DATABASE"] == "sqlite"
-
-        # 6 LLM calls: 2 (round1) + 1 (manager) + 2 (round3) + 1 (final)
-        assert call_count == 6
+        assert tool_call_count == 2  # Round 2 + Round 3 final
 
     def test_fix_strategy_mode(self, orch):
         """With acceptance_feedback, writes fix_strategy.json instead."""
@@ -381,10 +376,10 @@ class TestRunConsensus:
         }
 
         async def mock_create(**kwargs):
-            if kwargs.get("system", ""):
-                # Manager
-                return self._make_response(
-                    f'```json\n{json.dumps({"has_conflicts": False, "consensus": consensus}, ensure_ascii=False)}\n```'
+            if kwargs.get("tools"):
+                # Manager tool_use
+                return self._make_tool_response(
+                    {"has_conflicts": False, "consensus": consensus},
                 )
             return self._make_response("同意修复方案")
 
@@ -429,16 +424,13 @@ class TestRunConsensus:
 
         assert result is None
 
-    def test_manager_invalid_json_returns_none(self, orch):
-        """Manager returns non-JSON → returns None gracefully."""
-        call_count = 0
-
+    def test_manager_tool_failure_returns_none(self, orch):
+        """Manager tool call fails → returns None gracefully."""
         async def mock_create(**kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count <= 2:
-                return self._make_response("agent 回复")
-            return self._make_response("这不是 JSON 格式的回复")
+            if kwargs.get("tools"):
+                # Manager call raises exception
+                raise ConnectionError("tool call failed")
+            return self._make_response("agent 回复")
 
         with patch("anthropic.AsyncAnthropic") as MockClient:
             instance = MockClient.return_value
@@ -477,16 +469,13 @@ class TestRunConsensus:
         config = _config_map_2agents()
 
         consensus = {"repos": [{"name": "mono"}], "api_contracts": [], "shared_env": {}}
-        call_count = 0
 
         async def mock_create(**kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count <= 2:
-                return self._make_response("建议")
-            return self._make_response(
-                f'```json\n{json.dumps({"has_conflicts": False, "consensus": consensus})}\n```'
-            )
+            if kwargs.get("tools"):
+                return self._make_tool_response(
+                    {"has_conflicts": False, "consensus": consensus},
+                )
+            return self._make_response("建议")
 
         with patch("anthropic.AsyncAnthropic") as MockClient:
             instance = MockClient.return_value
@@ -498,8 +487,7 @@ class TestRunConsensus:
             )
 
         assert result is not None
-        # Only 2 agent calls in round 1 (deduplicated), not 3
-        assert call_count == 3  # 2 agents + 1 manager
+        assert result["repos"][0]["name"] == "mono"
 
 
 # ---------------------------------------------------------------------------

@@ -5573,6 +5573,106 @@ class ContainerOrchestrator:
             logger.warning("Consensus: all agents returned empty, skipping")
             return None
 
+        # ── Tool schemas for Manager function calling ─────────────
+        _consensus_tool = {
+            "name": "submit_consensus",
+            "description": "提交团队共识或分歧分析结果",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "has_conflicts": {
+                        "type": "boolean",
+                        "description": "是否存在分歧",
+                    },
+                    "conflicts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "topic": {"type": "string"},
+                                "positions": {"type": "object"},
+                                "suggestion": {"type": "string"},
+                            },
+                        },
+                    },
+                    "questions": {"type": "object"},
+                    "consensus": {
+                        "type": "object",
+                        "properties": {
+                            "repos": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": {"type": "string"},
+                                        "framework": {"type": "string"},
+                                        "language": {"type": "string"},
+                                        "port": {"type": "integer"},
+                                        "dirs": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                        },
+                                    },
+                                    "required": [
+                                        "name", "framework", "language",
+                                    ],
+                                },
+                            },
+                            "api_contracts": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "method": {"type": "string"},
+                                        "provider": {"type": "string"},
+                                        "consumer": {"type": "string"},
+                                        "description": {"type": "string"},
+                                    },
+                                },
+                            },
+                            "shared_env": {"type": "object"},
+                        },
+                    },
+                },
+                "required": ["has_conflicts"],
+            },
+        }
+
+        async def _call_manager_tool(prompt: str) -> dict | None:
+            """Call Manager LLM with forced tool_use for reliable JSON."""
+            try:
+                resp = await asyncio.wait_for(
+                    client.messages.create(
+                        model=model,
+                        max_tokens=4096,
+                        thinking={"type": "disabled"},
+                        system=(
+                            "你是项目经理，负责综合各 Agent 的观点"
+                            "并解决分歧。使用 submit_consensus 工具"
+                            "输出结果。"
+                        ),
+                        tools=[_consensus_tool],
+                        tool_choice={
+                            "type": "tool",
+                            "name": "submit_consensus",
+                        },
+                        messages=[
+                            {"role": "user", "content": prompt},
+                        ],
+                    ),
+                    timeout=90,
+                )
+                for block in resp.content:
+                    if block.type == "tool_use":
+                        return block.input
+                return None
+            except Exception as exc:
+                logger.warning(
+                    "Consensus manager tool call failed: %s", exc,
+                )
+                return None
+
         # ── Round 2: Manager synthesis ────────────────────────────
         self.sse.on_progress(
             phase="consensus",
@@ -5586,47 +5686,23 @@ class ContainerOrchestrator:
             "# 你的任务\n\n"
             "1. 识别分歧点和不兼容的技术选型\n"
             "2. 针对每个分歧提出解决建议\n"
-            "3. 如果没有分歧，直接输出共识 JSON\n\n"
-            "# 输出格式\n\n"
-            "输出一个 JSON 块（用 ```json 包裹）：\n\n"
-            "如果有分歧：\n"
-            "```json\n"
-            '{"has_conflicts": true, "conflicts": ['
-            '{"topic": "...", "positions": {"agent_role": "..."}, '
-            '"suggestion": "..."}], '
-            '"questions": {"agent_role": "请回答..."}}\n'
-            "```\n\n"
-            "如果无分歧：\n"
-            "```json\n"
-            '{"has_conflicts": false, "consensus": {'
-            '"repos": [{"name": "...", "framework": "...", '
-            '"language": "...", "port": 3000, '
-            '"dirs": ["src/", "public/"]}], '
-            '"api_contracts": [{"path": "/api/...", "method": "GET", '
-            '"provider": "backend", "consumer": "frontend", '
-            '"description": "..."}], '
-            '"shared_env": {"DATABASE": "sqlite"}}}\n'
-            "```\n"
+            "3. 如果没有分歧，直接输出共识\n"
         )
-        manager_text = await _call_llm(
-            manager_prompt,
-            system=(
-                "你是项目经理，负责综合各 Agent 的观点并解决分歧。"
-                "输出必须包含一个 JSON 块。"
-            ),
-        )
+        manager_data = await _call_manager_tool(manager_prompt)
 
         self.sse.on_collaboration(
             sender_agent_id="manager",
             sender_role="Manager",
             msg_type="consensus_manager",
-            content=manager_text[:500],
+            content=json.dumps(
+                manager_data, ensure_ascii=False,
+            )[:500] if manager_data else "",
         )
 
-        manager_data = self._extract_json_from_text(manager_text)
         if not manager_data:
             logger.warning(
-                "Consensus: manager output not valid JSON, skipping",
+                "Consensus: manager tool call returned nothing, "
+                "skipping",
             )
             return None
 
@@ -5684,40 +5760,30 @@ class ContainerOrchestrator:
                 for aid, role, text in round3_results if text
             )
 
-            # Manager final decision
+            # Manager final decision (also via tool_use)
             final_prompt = (
                 "# 原始分歧\n\n"
                 f"```json\n{conflicts_text}\n```\n\n"
                 "# Agent 回应\n\n"
                 f"{round3_responses}\n\n"
                 "# 你的任务\n\n"
-                "基于各方回应，做出最终决定。输出共识 JSON：\n\n"
-                "```json\n"
-                '{"repos": [{"name": "...", "framework": "...", '
-                '"language": "...", "port": 3000, '
-                '"dirs": ["src/", "public/"]}], '
-                '"api_contracts": [{"path": "/api/...", '
-                '"method": "GET", "provider": "backend", '
-                '"consumer": "frontend", "description": "..."}], '
-                '"shared_env": {"DATABASE": "sqlite"}}\n'
-                "```\n"
+                "基于各方回应，做出最终决定。"
+                "将 has_conflicts 设为 false 并填写 consensus。"
             )
-            final_text = await _call_llm(
-                final_prompt,
-                system=(
-                    "你是项目经理，请做出最终技术决策。"
-                    "输出必须包含一个 JSON 块。"
-                ),
-            )
+            final_data = await _call_manager_tool(final_prompt)
 
             self.sse.on_collaboration(
                 sender_agent_id="manager",
                 sender_role="Manager",
                 msg_type="consensus_final",
-                content=final_text[:500],
+                content=json.dumps(
+                    final_data, ensure_ascii=False,
+                )[:500] if final_data else "",
             )
 
-            consensus = self._extract_json_from_text(final_text)
+            consensus = (
+                final_data.get("consensus") if final_data else None
+            )
         else:
             consensus = manager_data.get("consensus")
             self.sse.on_collaboration(
