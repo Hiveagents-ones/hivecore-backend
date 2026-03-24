@@ -5665,13 +5665,21 @@ class ContainerOrchestrator:
                 )
                 for block in resp.content:
                     if block.type == "tool_use":
-                        # Newer SDK uses .input, older uses
-                        # .raw_arguments (string needing JSON parse)
                         data = getattr(block, "input", None)
-                        if data and isinstance(data, dict):
-                            return data
+                        if isinstance(data, dict):
+                            # DashScope sometimes wraps the real
+                            # JSON inside {"raw_arguments": "..."}
+                            raw = data.get("raw_arguments")
+                            if raw and isinstance(raw, str):
+                                try:
+                                    return json.loads(raw)
+                                except json.JSONDecodeError:
+                                    pass
+                            if len(data) > 1 or "raw_arguments" not in data:
+                                return data
+                        # Fallback: older SDK .raw_arguments attr
                         raw = getattr(block, "raw_arguments", None)
-                        if raw:
+                        if raw and isinstance(raw, str):
                             return json.loads(raw)
                 return None
             except Exception as exc:
