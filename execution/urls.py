@@ -23,6 +23,7 @@ from .preview_views import (
     PreviewLogsView,
     PreviewListView,
     PreviewCallbackView,
+    ContainerPreviewReadyView,
 )
 
 router = DefaultRouter()
@@ -53,6 +54,8 @@ urlpatterns = [
     path('previews/', PreviewListView.as_view(), name='preview-list'),
     # Internal callback for async preview startup
     path('preview/callback/', PreviewCallbackView.as_view(), name='preview-callback'),
+    # Internal callback from container when preview service is ready
+    path('preview/container-ready/', ContainerPreviewReadyView.as_view(), name='preview-container-ready'),
 ]
 
 # Note: ProjectExecuteView is mounted under /api/v1/projects/{id}/execute/

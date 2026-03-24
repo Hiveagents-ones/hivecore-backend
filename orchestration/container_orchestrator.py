@@ -7270,10 +7270,164 @@ async def main() -> int:
 
     if result["success"]:
         logger.info("Execution completed successfully: %s", result["summary"])
+        # Phase G: Preview keepalive — keep container alive if a
+        # non-static service is running (started by self-test).
+        await _preview_keepalive_if_needed(orchestrator)
         return 0
     else:
         logger.error("Execution failed: %s", result["summary"])
         return 1
+
+
+def _read_startup_manifest() -> dict | None:
+    """Read the startup manifest written by self-test.
+
+    Returns:
+        `dict | None`:
+            Parsed manifest, or None if not found.
+    """
+    manifest_path = "/workspace/shared/startup_manifest.json"
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            return json.loads(f.read())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+async def _notify_preview_ready(
+    orchestrator: ContainerOrchestrator,
+    manifest: dict,
+) -> bool:
+    """Notify the backend that preview service is running.
+
+    Posts to the ``/api/v1/execution/preview/container-ready/``
+    endpoint so the backend can create a PreviewSession with the
+    container's public IP.
+
+    Args:
+        orchestrator: The orchestrator instance (has config + api URL).
+        manifest (`dict`): Startup manifest from self-test.
+
+    Returns:
+        `bool`: True if notification succeeded.
+    """
+    import re
+    import urllib.request
+    import urllib.error
+
+    backend_url = orchestrator.config.get(
+        "backend_api_url",
+        os.environ.get("BACKEND_API_URL", ""),
+    )
+    if not backend_url:
+        logger.warning("[PreviewKeepAlive] No BACKEND_API_URL, cannot notify")
+        return False
+
+    # Extract port from service_url (e.g. http://localhost:3003 → 3003)
+    service_url = manifest.get("service_url", "")
+    port_match = re.search(r":(\d+)", service_url)
+    service_port = int(port_match.group(1)) if port_match else 8081
+
+    payload = json.dumps({
+        "execution_round_id": orchestrator.execution_round_id,
+        "service_port": service_port,
+        "project_type": manifest.get("project_type", "frontend"),
+        "service_url": service_url,
+    }).encode("utf-8")
+
+    url = f"{backend_url.rstrip('/')}/api/v1/execution/preview/container-ready/"
+    auth_token = orchestrator.config.get(
+        "backend_auth_token",
+        os.environ.get("BACKEND_AUTH_TOKEN", ""),
+    )
+    headers = {
+        "Content-Type": "application/json",
+    }
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
+
+    try:
+        req = urllib.request.Request(url, data=payload, headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            logger.info(
+                "[PreviewKeepAlive] Notified backend: %s (status %d)",
+                url, resp.status,
+            )
+            return resp.status < 400
+    except Exception as exc:
+        logger.warning("[PreviewKeepAlive] Failed to notify backend: %s", exc)
+        return False
+
+
+async def _preview_keepalive_if_needed(
+    orchestrator: ContainerOrchestrator,
+) -> None:
+    """Start preview keepalive if a non-static service is running.
+
+    Reads the startup manifest from self-test, notifies the backend,
+    then enters a sleep loop until SIGTERM is received (container stop).
+
+    Args:
+        orchestrator: The orchestrator instance.
+    """
+    manifest = _read_startup_manifest()
+    if not manifest:
+        logger.info("[PreviewKeepAlive] No startup manifest, skipping")
+        return
+
+    project_type = manifest.get("project_type", "")
+    if project_type in ("static", "none", ""):
+        logger.info(
+            "[PreviewKeepAlive] Project type '%s', no keepalive needed",
+            project_type,
+        )
+        return
+
+    logger.info(
+        "[PreviewKeepAlive] Service running at %s (type=%s), "
+        "notifying backend and entering keepalive...",
+        manifest.get("service_url", "?"),
+        project_type,
+    )
+
+    # Mark in result that preview is active (Celery reads this from OSS)
+    result_path = "/workspace/result.json"
+    try:
+        with open(result_path, "r", encoding="utf-8") as f:
+            result_data = json.load(f)
+        result_data["preview_ready"] = True
+        result_data["preview_manifest"] = manifest
+        with open(result_path, "w", encoding="utf-8") as f:
+            json.dump(result_data, f, indent=2, default=str)
+        # Re-upload to OSS so Celery can detect keepalive
+        orchestrator._upload_final_result(result_data)
+    except Exception as exc:
+        logger.warning("[PreviewKeepAlive] Failed to update result: %s", exc)
+
+    # Notify backend to create PreviewSession
+    await _notify_preview_ready(orchestrator, manifest)
+
+    # SSE event for frontend
+    orchestrator.sse.on_progress(
+        phase="preview_keepalive",
+        message=f"Preview service running at {manifest.get('service_url', '?')}",
+    )
+
+    # Enter keepalive loop — wait for SIGTERM (container stop)
+    shutdown = asyncio.Event()
+
+    def _handle_sigterm(*_args):
+        logger.info("[PreviewKeepAlive] SIGTERM received, shutting down")
+        shutdown.set()
+
+    import signal
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, _handle_sigterm)
+    loop.add_signal_handler(signal.SIGINT, _handle_sigterm)
+
+    logger.info("[PreviewKeepAlive] Keepalive active, waiting for SIGTERM...")
+    await shutdown.wait()
+    logger.info("[PreviewKeepAlive] Exiting keepalive")
 
 
 if __name__ == "__main__":

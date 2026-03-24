@@ -476,3 +476,143 @@ class PreviewCallbackView(APIView):
             return {'success': True, 'caddy_port': 8080}
 
         return {'success': False, 'error': 'Could not parse result'}
+
+
+class ContainerPreviewReadyView(APIView):
+    """Handle notification from container that preview service is ready.
+
+    POST /api/v1/execution/preview/container-ready/
+
+    Called by container_orchestrator when self-test has started a
+    non-static service and the container enters keepalive mode.
+    """
+
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        """Create PreviewSession with container's public IP.
+
+        Expected payload::
+
+            {
+                "execution_round_id": "uuid",
+                "service_port": 8081,
+                "project_type": "fullstack",
+                "service_url": "http://localhost:8081"
+            }
+        """
+        data = request.data
+        execution_round_id = data.get("execution_round_id")
+        service_port = data.get("service_port", 8081)
+        project_type = data.get("project_type", "frontend")
+
+        if not execution_round_id:
+            return Response(
+                {"error": "Missing execution_round_id"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            execution_round = ExecutionRound.objects.get(id=execution_round_id)
+        except ExecutionRound.DoesNotExist:
+            return Response(
+                {"error": "ExecutionRound not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Get container public IP from ECI API
+        container_ip = self._get_eci_public_ip(execution_round)
+
+        if not container_ip:
+            logger.warning(
+                "[ContainerPreviewReady] No public IP for round %s",
+                execution_round_id,
+            )
+            return Response(
+                {"error": "Could not determine container IP"},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        # Create or update PreviewSession
+        session, created = PreviewSession.objects.update_or_create(
+            execution_round=execution_round,
+            defaults={
+                "status": "running",
+                "preview_type": project_type,
+                "container_ip": container_ip,
+                "exposed_port": service_port,
+                "started_at": timezone.now(),
+                "tenant": execution_round.tenant,
+            },
+        )
+
+        session.append_log(
+            f"[Preview] Container-side preview ready at "
+            f"http://{container_ip}:{service_port}/"
+        )
+        session.save()
+
+        logger.info(
+            "[ContainerPreviewReady] PreviewSession %s: "
+            "ip=%s, port=%s, type=%s, url=%s",
+            "created" if created else "updated",
+            container_ip,
+            service_port,
+            project_type,
+            session.preview_url,
+        )
+
+        return Response({
+            "status": "ok",
+            "preview_url": session.preview_url,
+            "session_id": str(session.id),
+        })
+
+    @staticmethod
+    def _get_eci_public_ip(execution_round) -> str | None:
+        """Get the ECI container's public IP via Aliyun API.
+
+        Args:
+            execution_round: ExecutionRound with ecs_context.
+
+        Returns:
+            `str | None`: Public IP address, or None.
+        """
+        ecs_context = execution_round.ecs_context or {}
+        container_group_id = ecs_context.get("task_arn") or ecs_context.get(
+            "container_group_id", ""
+        )
+        if not container_group_id:
+            logger.warning("[ContainerPreviewReady] No container_group_id")
+            return None
+
+        try:
+            from orchestration.eci_launcher import ECIAgentLauncher
+            from alibabacloud_eci20180808.models import (
+                DescribeContainerGroupsRequest,
+            )
+
+            launcher = ECIAgentLauncher()
+            request = DescribeContainerGroupsRequest(
+                region_id=launcher.region,
+                container_group_ids=__import__("json").dumps(
+                    [container_group_id]
+                ),
+            )
+            desc = launcher.eci.describe_container_groups(request)
+            groups = desc.body.container_groups or []
+            if not groups:
+                return None
+
+            group = groups[0]
+            ip = getattr(group, "internet_ip", "") or ""
+            if not ip:
+                ip = getattr(group, "intranet_ip", "") or ""
+            return ip or None
+
+        except Exception as exc:
+            logger.error(
+                "[ContainerPreviewReady] Failed to get ECI IP: %s", exc
+            )
+            return None

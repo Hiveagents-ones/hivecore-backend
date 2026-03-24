@@ -554,9 +554,12 @@ async def _wait_for_eci_container(
     poll_interval = 15
     exit_code = None
     final_status = ""
+    preview_keepalive = False
+    poll_count = 0
 
     try:
         while True:
+            poll_count += 1
             try:
                 request = DescribeContainerGroupsRequest(
                     region_id=launcher.region,
@@ -600,6 +603,21 @@ async def _wait_for_eci_container(
                     # producing any sign of life (Running IS a sign).
                     activity["last_activity"] = time.time()
 
+                    # Check if orchestrator finished but is in preview
+                    # keepalive (container stays Running, result already
+                    # uploaded to OSS).
+                    if poll_count % 5 == 0:
+                        cloud_result = _read_container_result_cloud(
+                            tenant_id, project_id, execution_round_id
+                        )
+                        if cloud_result.get("success") is not None:
+                            logger.info(
+                                "ECI container in preview keepalive "
+                                "(result found in OSS)"
+                            )
+                            preview_keepalive = True
+                            break
+
                 else:
                     # Container group not found (already deleted?)
                     logger.warning("ECI container group not found")
@@ -626,18 +644,30 @@ async def _wait_for_eci_container(
         if not result.get("summary"):
             result["summary"] = f"ECI orchestrator exited with code {exit_code}"
 
-    # Clean up ECI container group
-    try:
-        del_req = DeleteContainerGroupRequest(
-            region_id=launcher.region,
-            container_group_id=container.container_group_id,
+    if preview_keepalive:
+        # Container is serving a preview — do NOT delete it.
+        # It will be cleaned up by cleanup_expired_previews or
+        # stop_preview_task when the user stops the preview.
+        logger.info(
+            "ECI container in preview keepalive, not deleting: %s",
+            container.container_group_id,
         )
-        await asyncio.to_thread(
-            launcher.eci.delete_container_group, del_req
-        )
-        logger.info("ECI orchestrator deleted: %s", container.container_group_id)
-    except Exception:
-        logger.warning("Failed to delete ECI container: %s", container.container_group_id)
+    else:
+        # Clean up ECI container group
+        try:
+            del_req = DeleteContainerGroupRequest(
+                region_id=launcher.region,
+                container_group_id=container.container_group_id,
+            )
+            await asyncio.to_thread(
+                launcher.eci.delete_container_group, del_req
+            )
+            logger.info("ECI orchestrator deleted: %s", container.container_group_id)
+        except Exception:
+            logger.warning(
+                "Failed to delete ECI container: %s",
+                container.container_group_id,
+            )
 
     return result
 
@@ -1088,15 +1118,25 @@ def _update_execution_round(execution_round, result: dict) -> None:
         _trigger_delivery_analysis(execution_round)
 
         # ── Trigger preview decision (analyze artifacts, create PreviewSession) ──
-        try:
-            from execution.preview_tasks import preview_decision_task
-            preview_decision_task.delay(str(execution_round.id))
+        # If the container already started a preview service (indicated by
+        # preview_ready=True in the result), skip the decision task — the
+        # container has already notified the backend via container-ready.
+        if result.get("preview_ready"):
             logger.info(
-                "Triggered preview_decision_task for round %s",
+                "Preview already active (container-side), skipping "
+                "preview_decision_task for round %s",
                 execution_round.id,
             )
-        except Exception as exc:
-            logger.warning("Failed to trigger preview_decision_task: %s", exc)
+        else:
+            try:
+                from execution.preview_tasks import preview_decision_task
+                preview_decision_task.delay(str(execution_round.id))
+                logger.info(
+                    "Triggered preview_decision_task for round %s",
+                    execution_round.id,
+                )
+            except Exception as exc:
+                logger.warning("Failed to trigger preview_decision_task: %s", exc)
 
         # ── Writeback enriched SKILL.md to Agent.base_skills_md ──
         _writeback_agent_skills(result)

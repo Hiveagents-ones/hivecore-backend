@@ -354,96 +354,97 @@ wait
                 "message": "Preview starting, please wait...",
             }
 
-    async def _get_container_ips(self, task_arn: str) -> dict[str, str]:
-        """Get both public and private IPs of an ECS task.
+    async def _get_container_ips(self, container_group_id: str) -> dict[str, str]:
+        """Get public and private IPs of an ECI container group.
+
+        Uses Aliyun ECI ``DescribeContainerGroups`` API.
 
         Args:
-            task_arn: ARN of the ECS task
+            container_group_id (`str`):
+                ECI container group ID (e.g. ``eci-bp1xxx``).
 
         Returns:
-            dict: Contains 'public_ip' and 'private_ip'
+            `dict[str, str]`:
+                Contains ``public_ip`` and ``private_ip``.
         """
         try:
-            import boto3
-
-            ecs = boto3.client("ecs", region_name="ap-northeast-1")
-            ec2 = boto3.client("ec2", region_name="ap-northeast-1")
-
-            # Describe the task
-            task_response = ecs.describe_tasks(
-                cluster="hivecore-cluster",
-                tasks=[task_arn],
+            from orchestration.eci_launcher import ECIAgentLauncher
+            from alibabacloud_eci20180808.models import (
+                DescribeContainerGroupsRequest,
             )
 
-            if not task_response.get("tasks"):
-                raise RuntimeError(f"Task not found: {task_arn}")
-
-            task = task_response["tasks"][0]
-
-            # Get ENI ID from attachments
-            eni_id = None
-            for attachment in task.get("attachments", []):
-                if attachment.get("type") == "ElasticNetworkInterface":
-                    for detail in attachment.get("details", []):
-                        if detail.get("name") == "networkInterfaceId":
-                            eni_id = detail.get("value")
-                            break
-
-            if not eni_id:
-                raise RuntimeError("Could not find ENI for task")
-
-            # Get IPs from ENI
-            eni_response = ec2.describe_network_interfaces(
-                NetworkInterfaceIds=[eni_id],
+            launcher = ECIAgentLauncher()
+            request = DescribeContainerGroupsRequest(
+                region_id=launcher.region,
+                container_group_ids=__import__("json").dumps(
+                    [container_group_id]
+                ),
             )
+            desc = await asyncio.to_thread(
+                launcher.eci.describe_container_groups, request
+            )
+            groups = desc.body.container_groups or []
+            if not groups:
+                raise RuntimeError(
+                    f"Container not found: {container_group_id}"
+                )
 
-            if not eni_response.get("NetworkInterfaces"):
-                raise RuntimeError(f"ENI not found: {eni_id}")
+            group = groups[0]
+            public_ip = getattr(group, "internet_ip", "") or ""
+            private_ip = getattr(group, "intranet_ip", "") or ""
 
-            eni = eni_response["NetworkInterfaces"][0]
-
-            # Get private IP (required for ALB registration)
-            private_ip = eni.get("PrivateIpAddress")
-            if not private_ip:
-                raise RuntimeError("No private IP found for ENI")
-
-            # Get public IP (optional, for external access display)
-            association = eni.get("Association", {})
-            public_ip = association.get("PublicIp")
-
-            logger.info(f"[PreviewStartup] Container IPs - private: {private_ip}, public: {public_ip}")
+            logger.info(
+                "[PreviewStartup] Container IPs - public: %s, private: %s",
+                public_ip, private_ip,
+            )
             return {
+                "public_ip": public_ip or None,
                 "private_ip": private_ip,
-                "public_ip": public_ip,  # May be None if no public IP
             }
 
         except Exception as e:
-            logger.error(f"[PreviewStartup] Failed to get container IPs: {e}")
+            logger.error(
+                "[PreviewStartup] Failed to get container IPs: %s", e
+            )
             raise
 
 
-async def stop_ecs_container(task_arn: str, reason: str = "Preview session ended") -> bool:
-    """Stop an ECS container.
+async def stop_ecs_container(
+    task_arn: str, reason: str = "Preview session ended",
+) -> bool:
+    """Stop an ECI container group.
+
+    Uses Aliyun ECI ``DeleteContainerGroup`` API.
 
     Args:
-        task_arn: ARN of the ECS task to stop
-        reason: Reason for stopping
+        task_arn (`str`):
+            ECI container group ID (legacy name from AWS migration).
+        reason (`str`, optional):
+            Reason for stopping. Defaults to ``"Preview session ended"``.
 
     Returns:
-        bool: True if stop succeeded
+        `bool`: True if stop succeeded.
     """
     try:
-        import boto3
-
-        ecs = boto3.client("ecs", region_name="ap-northeast-1")
-        ecs.stop_task(
-            cluster="hivecore-cluster",
-            task=task_arn,
-            reason=reason,
+        from orchestration.eci_launcher import ECIAgentLauncher
+        from alibabacloud_eci20180808.models import (
+            DeleteContainerGroupRequest,
         )
-        logger.info(f"[StopContainer] Stopped ECS task: {task_arn}")
+
+        launcher = ECIAgentLauncher()
+        del_req = DeleteContainerGroupRequest(
+            region_id=launcher.region,
+            container_group_id=task_arn,
+        )
+        await asyncio.to_thread(
+            launcher.eci.delete_container_group, del_req
+        )
+        logger.info("[StopContainer] Deleted ECI container: %s", task_arn)
         return True
 
     except Exception as e:
-        logger.error(f"[StopContainer] Failed to stop task {task_arn}: {e}")
+        logger.error(
+            "[StopContainer] Failed to delete container %s: %s",
+            task_arn, e,
+        )
         return False
