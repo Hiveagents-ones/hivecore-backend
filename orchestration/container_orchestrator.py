@@ -2401,38 +2401,10 @@ class ContainerOrchestrator:
 
         # Startup documentation requirement
         lines.append(
-            "\n**交付前必做**: 当你完成所有编码任务后，在最后一次 "
-            "`git push` 之前，写一份启动说明到 "
-            "`/workspace/shared/STARTUP.md`。格式如下："
-            "\n```markdown"
-            "\n# 启动说明"
-            "\n"
-            "\n## 项目类型"
-            "\nfrontend / backend / fullstack"
-            "\n"
-            "\n## 安装"
-            "\n```bash"
-            "\nnpm install --registry https://registry.npmmirror.com"
-            "\ncd backend && npm install --registry "
-            "https://registry.npmmirror.com"
-            "\n```"
-            "\n"
-            "\n## 启动"
-            "\n```bash"
-            "\nnpm run dev  # 前端，端口 3000"
-            "\ncd backend && npm run dev  # 后端，端口 8004"
-            "\n```"
-            "\n"
-            "\n## 环境变量"
-            "\ncp backend/.env.example backend/.env"
-            "\n"
-            "\n## 健康检查"
-            "\ncurl http://localhost:3000  # 前端"
-            "\ncurl http://localhost:8004/health  # 后端"
-            "\n```"
-            "\n"
-            "\n根据你的实际项目调整内容。如果是纯前端项目只写前端部分。"
-            "\n**这对后续的自动验收至关重要。**"
+            "\n**交付前必做**: 完成编码后，验证项目能 build 和启动，"
+            "然后写 `/workspace/shared/STARTUP.md`（项目类型、安装命令、"
+            "启动命令含端口、环境变量、健康检查 URL）。"
+            "**这对后续的自动验收至关重要。**"
         )
 
         # MCP dynamic install protocol
@@ -5448,6 +5420,13 @@ class ContainerOrchestrator:
             'requirement IDs (e.g. ["req-123"]) that this subtask implements. '
             'Use the exact IDs from "Your Assigned Requirements" above.\n'
             '- Declare dependencies on other agents if any\n'
+            '- **Your LAST subtask MUST be a self-verification task**: '
+            'install all dependencies, run `npm run build` or equivalent, '
+            'start the service, and `curl` to verify it responds. '
+            'If it fails, fix the issue before pushing. '
+            'Then write `/workspace/shared/STARTUP.md` with install commands, '
+            'start commands (with ports), env vars, and health check URLs. '
+            'This is critical for automated acceptance testing.\n'
         )
 
         # ── Helper: parse results into AgentTaskBoard ───────────
