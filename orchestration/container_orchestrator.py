@@ -5690,41 +5690,7 @@ class ContainerOrchestrator:
                     )
                     for block in resp.content:
                         if block.type == "tool_use":
-                            data = getattr(block, "input", None)
-                            if isinstance(data, dict):
-                                raw = data.get("raw_arguments")
-                                if raw and isinstance(raw, str):
-                                    parsed = (
-                                        self._extract_json_from_text(
-                                            raw,
-                                        )
-                                    )
-                                    if parsed:
-                                        return parsed
-                                if (
-                                    len(data) > 1
-                                    or "raw_arguments" not in data
-                                ):
-                                    return data
-                            raw = getattr(
-                                block, "raw_arguments", None,
-                            )
-                            if raw and isinstance(raw, str):
-                                parsed = (
-                                    self._extract_json_from_text(raw)
-                                )
-                                if parsed:
-                                    return parsed
-                    # Fallback: extract JSON from full text response
-                    full_text = " ".join(
-                        getattr(b, "text", "")
-                        for b in resp.content
-                        if getattr(b, "type", "") == "text"
-                    )
-                    if full_text:
-                        return self._extract_json_from_text(
-                            full_text,
-                        )
+                            return block.input
                     return None
                 except Exception as exc:
                     if "429" in str(exc) and attempt < max_retries - 1:
