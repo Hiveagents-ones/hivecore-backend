@@ -5380,16 +5380,39 @@ class ContainerOrchestrator:
         text = re.sub(
             r"<think>.*?</think>", "", text, flags=re.DOTALL,
         ).strip()
+        # Strip XML-like wrapper tags (DashScope tool_call format)
+        text = re.sub(
+            r"</?(?:tool_call|function[^>]*)>",
+            "", text, flags=re.DOTALL,
+        ).strip()
+        # Try fenced code block
         m = re.search(r"```(?:json)?\s*\n(.*?)\n```", text, re.DOTALL)
         if m:
             try:
                 return json.loads(m.group(1))
             except json.JSONDecodeError:
                 pass
+        # Try bare JSON
         try:
             return json.loads(text.strip())
         except (json.JSONDecodeError, ValueError):
-            return None
+            pass
+        # Try extracting first {…} block (handles surrounding text)
+        m = re.search(r"\{", text)
+        if m:
+            # Find matching closing brace
+            depth, start = 0, m.start()
+            for i in range(start, len(text)):
+                if text[i] == "{":
+                    depth += 1
+                elif text[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            return json.loads(text[start:i + 1])
+                        except json.JSONDecodeError:
+                            break
+        return None
 
     async def _run_consensus(
         self,
