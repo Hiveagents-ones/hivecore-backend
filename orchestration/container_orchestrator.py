@@ -1794,14 +1794,25 @@ class ContainerOrchestrator:
         }
 
         # --- Build agent configs ---
-        # Pre-collect work agent roles so scaffold knows the team
-        _work_roles: list[dict] = []
+        # Pre-collect work agent assignments so scaffold knows the team
+        # structure: who does what, for repo layout decisions.
+        _work_assignments: list[dict] = []
         for nd in nodes_data:
             meta = nd.get("metadata") or {}
             if not meta.get("is_scaffold"):
+                req = nd.get("requirement", "")
+                if isinstance(req, dict):
+                    req_text = req.get("description", "") or str(req)
+                else:
+                    req_text = str(req)
                 for aid in (nd.get("assigned_agent_ids") or []):
                     role = self._agent_id_to_role(aid)
-                    _work_roles.append({"agent_id": aid, "role": role})
+                    _work_assignments.append({
+                        "agent_id": aid,
+                        "role": role,
+                        "agent_name": nd.get("agent_name", ""),
+                        "requirement": req_text[:200],
+                    })
 
         seen_roles: dict[str, dict] = {}
         for node_data in nodes_data:
@@ -1814,7 +1825,7 @@ class ContainerOrchestrator:
                             "agent_id": aid,
                             "role": "scaffold",
                             "system_prompt": self._get_scaffold_prompt(
-                                agent_configs=_work_roles,
+                                agent_configs=_work_assignments,
                             ),
                         }
                     else:
@@ -1975,23 +1986,43 @@ class ContainerOrchestrator:
         )
 
         if agent_configs:
-            roles = [
-                cfg.get("role", cfg.get("agent_id", ""))
-                for cfg in agent_configs
-                if not (cfg.get("metadata") or {}).get("is_scaffold")
-            ]
-            if len(roles) >= 2:
-                roles_str = ", ".join(roles)
-                base += (
-                    f"\n\n## 团队成员\n\n"
-                    f"将有 **{len(roles)} 个 Agent** 并行开发: {roles_str}\n\n"
-                    f"**重要**: 如果这些 Agent 负责不同的技术栈"
-                    f"（如前端 + 后端），你**必须**创建 "
-                    f"`.hivecore/repos.json` 将代码拆分为独立仓库，"
-                    f"否则他们会在 git push 时互相冲突。\n\n"
-                    f"参考 CLAUDE.md 中的「仓库拆分」章节了解格式。"
-                    f"其中 `agents` 字段填写对应的角色名: {roles_str}"
+            # Group by agent to show role → requirements mapping
+            agent_reqs: dict[str, list[str]] = {}
+            agent_names: dict[str, str] = {}
+            for cfg in agent_configs:
+                role = cfg.get("role", cfg.get("agent_id", ""))
+                name = cfg.get("agent_name", role)
+                req = cfg.get("requirement", "")
+                agent_names[role] = name
+                agent_reqs.setdefault(role, []).append(req)
+
+            if len(agent_reqs) >= 2:
+                lines = ["\n\n## 团队成员与分工\n"]
+                lines.append(
+                    f"将有 **{len(agent_reqs)} 个 Agent** 并行开发，"
+                    "每个 Agent 独立 push 到自己的仓库：\n"
                 )
+                for role, reqs in agent_reqs.items():
+                    name = agent_names.get(role, role)
+                    lines.append(f"\n### {name} (role: `{role}`)")
+                    for r in reqs:
+                        lines.append(f"- {r[:150]}")
+
+                lines.append(
+                    "\n\n## 仓库拆分决策（重要）\n\n"
+                    "根据上述分工，判断哪些 Agent 可以共享仓库、"
+                    "哪些必须拆分：\n"
+                    "- **相同技术栈**的 Agent（如 UI 设计 + 前端开发）"
+                    "→ 共享一个仓库\n"
+                    "- **不同技术栈**的 Agent（如前端 + 后端）"
+                    "→ 各自独立仓库\n"
+                    "- 只有 1 个 Agent，或所有 Agent 改同一套文件 "
+                    "→ 不拆分\n\n"
+                    "如果需要拆分，**必须**创建 "
+                    "`.hivecore/repos.json`，格式参考 CLAUDE.md。\n"
+                    "`agents` 字段填写对应的 role 名。"
+                )
+                base += "\n".join(lines)
 
         return base + self._get_topology_constraint()
 
