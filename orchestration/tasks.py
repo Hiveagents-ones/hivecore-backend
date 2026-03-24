@@ -479,6 +479,7 @@ async def _launch_orchestrator_eci(
     container = CreateContainerGroupRequestContainer(
         name="orchestrator",
         image=orchestrator_image,
+        image_pull_policy="Always",
         environment_var=launcher._env_list(env_pairs),
         cpu=4.0,
         memory=16.0,
