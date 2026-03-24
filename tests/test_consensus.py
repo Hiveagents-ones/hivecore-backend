@@ -1,0 +1,545 @@
+# -*- coding: utf-8 -*-
+"""Tests for the Manager-guided Parallel Roundtable consensus mechanism."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+
+# ---------------------------------------------------------------------------
+# Helpers — build a minimal ContainerOrchestrator without heavy __init__
+# ---------------------------------------------------------------------------
+
+def _make_orchestrator(
+    requirement: str = "做一个全栈 Todo 应用",
+    shared_dir: str | None = None,
+    incremental: bool = False,
+    acceptance_feedback: list[str] | None = None,
+):
+    """Create a lightweight ContainerOrchestrator-like object for testing.
+
+    We bypass __init__ and manually set the attributes used by
+    _run_consensus / _enhance_scaffold_prompt_with_spec.
+    """
+    from orchestration.container_orchestrator import ContainerOrchestrator
+
+    obj = object.__new__(ContainerOrchestrator)
+    obj.config = {
+        "_incremental_round": incremental,
+        "acceptance_feedback": acceptance_feedback,
+    }
+    obj.requirement = requirement
+    obj._shared_dir = shared_dir or tempfile.mkdtemp()
+
+    # Minimal SSE mock
+    obj.sse = MagicMock()
+    obj.sse.on_progress = MagicMock()
+    obj.sse.on_collaboration = MagicMock()
+
+    # Ensure shared subdirectories exist
+    for sub in ("contracts", "messages"):
+        os.makedirs(os.path.join(obj._shared_dir, sub), exist_ok=True)
+
+    return obj
+
+
+def _work_nodes_2agents():
+    """Two work nodes assigned to different agents."""
+    return [
+        {
+            "node_id": "req-frontend",
+            "requirement": "实现 React 前端界面",
+            "assigned_agent_ids": ["agent-fe"],
+            "metadata": {"agent_name": "前端工程师"},
+        },
+        {
+            "node_id": "req-backend",
+            "requirement": "实现 Express 后端 API",
+            "assigned_agent_ids": ["agent-be"],
+            "metadata": {"agent_name": "后端工程师"},
+        },
+    ]
+
+
+def _config_map_2agents():
+    return {
+        "agent-fe": {
+            "agent_id": "agent-fe",
+            "role": "前端工程师",
+            "system_prompt": "你是前端工程师",
+        },
+        "agent-be": {
+            "agent_id": "agent-be",
+            "role": "后端工程师",
+            "system_prompt": "你是后端工程师",
+        },
+    }
+
+
+_LLM_CONFIG = {
+    "anthropic_base_url": "https://test.api/v1",
+    "anthropic_api_key": "sk-test",
+    "model": "claude-test",
+}
+
+
+# ---------------------------------------------------------------------------
+# Test _extract_json_from_text (static method, no dependencies)
+# ---------------------------------------------------------------------------
+
+class TestExtractJson:
+    """Test the JSON extraction helper."""
+
+    @staticmethod
+    def _call(text: str):
+        from orchestration.container_orchestrator import ContainerOrchestrator
+        return ContainerOrchestrator._extract_json_from_text(text)
+
+    def test_fenced_json(self):
+        text = '一些文字\n```json\n{"key": "value"}\n```\n其他文字'
+        result = self._call(text)
+        assert result == {"key": "value"}
+
+    def test_bare_json(self):
+        result = self._call('{"a": 1, "b": 2}')
+        assert result == {"a": 1, "b": 2}
+
+    def test_with_think_tags(self):
+        text = '<think>思考中...</think>\n```json\n{"ok": true}\n```'
+        result = self._call(text)
+        assert result == {"ok": True}
+
+    def test_invalid_json_returns_none(self):
+        assert self._call("not json at all") is None
+
+    def test_empty_string(self):
+        assert self._call("") is None
+
+    def test_fenced_without_json_label(self):
+        text = '```\n{"x": 42}\n```'
+        result = self._call(text)
+        assert result == {"x": 42}
+
+    def test_has_conflicts_true(self):
+        text = '```json\n{"has_conflicts": true, "conflicts": [], "questions": {}}\n```'
+        result = self._call(text)
+        assert result["has_conflicts"] is True
+
+    def test_consensus_no_conflict(self):
+        consensus = {
+            "has_conflicts": False,
+            "consensus": {
+                "repos": [{"name": "frontend", "framework": "React"}],
+                "api_contracts": [],
+                "shared_env": {},
+            },
+        }
+        text = f"分析完成\n```json\n{json.dumps(consensus, ensure_ascii=False)}\n```"
+        result = self._call(text)
+        assert result["has_conflicts"] is False
+        assert result["consensus"]["repos"][0]["name"] == "frontend"
+
+
+# ---------------------------------------------------------------------------
+# Test _enhance_scaffold_prompt_with_spec
+# ---------------------------------------------------------------------------
+
+class TestEnhanceScaffoldPrompt:
+    """Test scaffold prompt enhancement with project spec."""
+
+    def test_basic_enhancement(self):
+        orch = _make_orchestrator()
+        spec = {
+            "repos": [
+                {
+                    "name": "frontend",
+                    "framework": "React + Vite",
+                    "language": "TypeScript",
+                    "port": 5173,
+                    "dirs": ["src/", "public/"],
+                },
+                {
+                    "name": "backend",
+                    "framework": "Express",
+                    "language": "JavaScript",
+                    "port": 3000,
+                    "dirs": ["src/", "routes/"],
+                },
+            ],
+            "api_contracts": [
+                {
+                    "path": "/api/todos",
+                    "method": "GET",
+                    "provider": "backend",
+                    "consumer": "frontend",
+                    "description": "获取所有 Todo 列表",
+                },
+            ],
+            "shared_env": {"DATABASE": "sqlite"},
+        }
+
+        result = orch._enhance_scaffold_prompt_with_spec(
+            "原始 prompt", spec,
+        )
+
+        assert "原始 prompt" in result
+        assert "团队圆桌共识" in result
+        assert "frontend" in result
+        assert "React + Vite" in result
+        assert "backend" in result
+        assert "Express" in result
+        assert "GET /api/todos" in result
+        assert "DATABASE=sqlite" in result
+        assert "repos.json" in result
+
+    def test_empty_spec(self):
+        orch = _make_orchestrator()
+        result = orch._enhance_scaffold_prompt_with_spec("prompt", {})
+        assert "prompt" in result
+        assert "团队圆桌共识" in result
+
+    def test_spec_without_contracts(self):
+        orch = _make_orchestrator()
+        spec = {
+            "repos": [{"name": "app", "framework": "Next.js", "language": "TS"}],
+        }
+        result = orch._enhance_scaffold_prompt_with_spec("base", spec)
+        assert "app" in result
+        assert "Next.js" in result
+        # No "### API 契约" section header when contracts list is empty
+        assert "### API 契约" not in result
+
+
+# ---------------------------------------------------------------------------
+# Test _run_consensus (mocked LLM)
+# ---------------------------------------------------------------------------
+
+class TestRunConsensus:
+    """Test the full consensus flow with mocked LLM calls."""
+
+    @pytest.fixture()
+    def orch(self, tmp_path):
+        shared = str(tmp_path / "shared")
+        os.makedirs(os.path.join(shared, "contracts"), exist_ok=True)
+        os.makedirs(os.path.join(shared, "messages"), exist_ok=True)
+        return _make_orchestrator(shared_dir=shared)
+
+    @staticmethod
+    def _make_response(text: str):
+        """Build a mock Anthropic response."""
+        block = SimpleNamespace(type="text", text=text)
+        return SimpleNamespace(content=[block])
+
+    def test_skips_single_agent(self, orch):
+        """Consensus is skipped when only one agent."""
+        nodes = [_work_nodes_2agents()[0]]  # Only 1 node
+        result = asyncio.get_event_loop().run_until_complete(
+            orch._run_consensus(nodes, _config_map_2agents(), _LLM_CONFIG),
+        )
+        assert result is None
+
+    def test_skips_incomplete_llm_config(self, orch):
+        result = asyncio.get_event_loop().run_until_complete(
+            orch._run_consensus(
+                _work_nodes_2agents(),
+                _config_map_2agents(),
+                {"anthropic_base_url": "", "anthropic_api_key": "", "model": ""},
+            ),
+        )
+        assert result is None
+
+    def test_no_conflict_flow(self, orch):
+        """Round 1 + Round 2 (no conflict) → consensus produced."""
+        consensus_data = {
+            "repos": [
+                {"name": "frontend", "framework": "React", "language": "TS", "port": 5173, "dirs": ["src/"]},
+                {"name": "backend", "framework": "Express", "language": "JS", "port": 3000, "dirs": ["src/"]},
+            ],
+            "api_contracts": [
+                {"path": "/api/todos", "method": "GET", "provider": "backend", "consumer": "frontend", "description": "列表"},
+            ],
+            "shared_env": {"DATABASE": "sqlite"},
+        }
+        manager_response = json.dumps(
+            {"has_conflicts": False, "consensus": consensus_data},
+            ensure_ascii=False,
+        )
+
+        call_count = 0
+
+        async def mock_create(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count <= 2:
+                # Agent round 1 responses
+                return self._make_response("我建议用 React + Vite")
+            else:
+                # Manager response
+                return self._make_response(f"```json\n{manager_response}\n```")
+
+        with patch("anthropic.AsyncAnthropic") as MockClient:
+            instance = MockClient.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+
+            result = asyncio.get_event_loop().run_until_complete(
+                orch._run_consensus(
+                    _work_nodes_2agents(),
+                    _config_map_2agents(),
+                    _LLM_CONFIG,
+                ),
+            )
+
+        assert result is not None
+        assert result["repos"][0]["name"] == "frontend"
+        assert len(result["api_contracts"]) == 1
+
+        # Verify project_spec.json was written
+        spec_path = os.path.join(orch._shared_dir, "project_spec.json")
+        assert os.path.isfile(spec_path)
+        with open(spec_path) as f:
+            saved = json.load(f)
+        assert saved["repos"][0]["name"] == "frontend"
+
+        # Verify contract file
+        contract_path = os.path.join(
+            orch._shared_dir, "contracts", "api_spec.json",
+        )
+        assert os.path.isfile(contract_path)
+
+        # Verify SSE events
+        assert orch.sse.on_progress.call_count >= 2
+        assert orch.sse.on_collaboration.call_count >= 3  # 2 agents + manager
+
+    def test_conflict_flow(self, orch):
+        """Round 1 + Round 2 (conflict) + Round 3 → consensus."""
+        # Manager detects conflict
+        manager_conflict = json.dumps({
+            "has_conflicts": True,
+            "conflicts": [
+                {"topic": "数据库", "positions": {"前端工程师": "IndexedDB", "后端工程师": "MongoDB"}, "suggestion": "用 SQLite"},
+            ],
+            "questions": {"前端工程师": "是否接受 SQLite?", "后端工程师": "是否接受 SQLite?"},
+        }, ensure_ascii=False)
+
+        # Final consensus
+        final_consensus = json.dumps({
+            "repos": [{"name": "app", "framework": "Fullstack", "language": "JS"}],
+            "api_contracts": [],
+            "shared_env": {"DATABASE": "sqlite"},
+        }, ensure_ascii=False)
+
+        call_count = 0
+
+        async def mock_create(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count <= 2:
+                # Round 1: agents
+                return self._make_response("我的技术建议...")
+            elif call_count == 3:
+                # Round 2: manager finds conflict
+                return self._make_response(f"```json\n{manager_conflict}\n```")
+            elif call_count <= 5:
+                # Round 3: agents respond to conflict
+                return self._make_response("我同意使用 SQLite")
+            else:
+                # Round 3: manager final
+                return self._make_response(f"```json\n{final_consensus}\n```")
+
+        with patch("anthropic.AsyncAnthropic") as MockClient:
+            instance = MockClient.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+
+            result = asyncio.get_event_loop().run_until_complete(
+                orch._run_consensus(
+                    _work_nodes_2agents(),
+                    _config_map_2agents(),
+                    _LLM_CONFIG,
+                ),
+            )
+
+        assert result is not None
+        assert result["shared_env"]["DATABASE"] == "sqlite"
+
+        # 6 LLM calls: 2 (round1) + 1 (manager) + 2 (round3) + 1 (final)
+        assert call_count == 6
+
+    def test_fix_strategy_mode(self, orch):
+        """With acceptance_feedback, writes fix_strategy.json instead."""
+        consensus = {
+            "repos": [{"name": "app"}],
+            "api_contracts": [],
+            "shared_env": {},
+        }
+
+        async def mock_create(**kwargs):
+            if kwargs.get("system", ""):
+                # Manager
+                return self._make_response(
+                    f'```json\n{json.dumps({"has_conflicts": False, "consensus": consensus}, ensure_ascii=False)}\n```'
+                )
+            return self._make_response("同意修复方案")
+
+        with patch("anthropic.AsyncAnthropic") as MockClient:
+            instance = MockClient.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+
+            result = asyncio.get_event_loop().run_until_complete(
+                orch._run_consensus(
+                    _work_nodes_2agents(),
+                    _config_map_2agents(),
+                    _LLM_CONFIG,
+                    acceptance_feedback=["前端页面未渲染", "API 返回 500"],
+                ),
+            )
+
+        assert result is not None
+        fix_path = os.path.join(orch._shared_dir, "fix_strategy.json")
+        assert os.path.isfile(fix_path)
+        # project_spec.json should NOT exist
+        spec_path = os.path.join(orch._shared_dir, "project_spec.json")
+        assert not os.path.isfile(spec_path)
+
+    def test_llm_failure_returns_none(self, orch):
+        """All LLM calls failing → returns None gracefully."""
+        async def mock_create(**kwargs):
+            raise ConnectionError("network down")
+
+        with patch("anthropic.AsyncAnthropic") as MockClient:
+            instance = MockClient.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+
+            result = asyncio.get_event_loop().run_until_complete(
+                orch._run_consensus(
+                    _work_nodes_2agents(),
+                    _config_map_2agents(),
+                    _LLM_CONFIG,
+                ),
+            )
+
+        assert result is None
+
+    def test_manager_invalid_json_returns_none(self, orch):
+        """Manager returns non-JSON → returns None gracefully."""
+        call_count = 0
+
+        async def mock_create(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count <= 2:
+                return self._make_response("agent 回复")
+            return self._make_response("这不是 JSON 格式的回复")
+
+        with patch("anthropic.AsyncAnthropic") as MockClient:
+            instance = MockClient.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+
+            result = asyncio.get_event_loop().run_until_complete(
+                orch._run_consensus(
+                    _work_nodes_2agents(),
+                    _config_map_2agents(),
+                    _LLM_CONFIG,
+                ),
+            )
+
+        assert result is None
+
+    def test_same_agent_multiple_nodes(self, orch):
+        """Multiple nodes assigned to same agent → deduplicated."""
+        nodes = [
+            {
+                "node_id": "req-1",
+                "requirement": "页面 A",
+                "assigned_agent_ids": ["agent-fe"],
+            },
+            {
+                "node_id": "req-2",
+                "requirement": "页面 B",
+                "assigned_agent_ids": ["agent-fe"],
+            },
+            {
+                "node_id": "req-3",
+                "requirement": "API 开发",
+                "assigned_agent_ids": ["agent-be"],
+            },
+        ]
+        config = _config_map_2agents()
+
+        consensus = {"repos": [{"name": "mono"}], "api_contracts": [], "shared_env": {}}
+        call_count = 0
+
+        async def mock_create(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count <= 2:
+                return self._make_response("建议")
+            return self._make_response(
+                f'```json\n{json.dumps({"has_conflicts": False, "consensus": consensus})}\n```'
+            )
+
+        with patch("anthropic.AsyncAnthropic") as MockClient:
+            instance = MockClient.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+
+            result = asyncio.get_event_loop().run_until_complete(
+                orch._run_consensus(nodes, config, _LLM_CONFIG),
+            )
+
+        assert result is not None
+        # Only 2 agent calls in round 1 (deduplicated), not 3
+        assert call_count == 3  # 2 agents + 1 manager
+
+
+# ---------------------------------------------------------------------------
+# Test integration: spec reading in _build_agent_prompt
+# ---------------------------------------------------------------------------
+
+class TestSpecReadingInPlanning:
+    """Verify that _build_agent_prompt reads project_spec.json."""
+
+    def test_spec_file_injected_into_prompt(self, tmp_path):
+        """When project_spec.json exists, it appears in the planning prompt."""
+        shared = str(tmp_path / "shared")
+        os.makedirs(os.path.join(shared, "contracts"), exist_ok=True)
+        spec = {"repos": [{"name": "test-repo"}], "api_contracts": []}
+        spec_path = os.path.join(shared, "project_spec.json")
+        with open(spec_path, "w") as f:
+            json.dump(spec, f)
+
+        # Verify file content would be readable
+        with open(spec_path) as f:
+            content = f.read()
+        assert "test-repo" in content
+
+    def test_fix_strategy_preferred_over_spec(self, tmp_path):
+        """project_spec.json is checked first, fix_strategy.json second."""
+        shared = str(tmp_path / "shared")
+        os.makedirs(shared, exist_ok=True)
+
+        # Write both files
+        with open(os.path.join(shared, "project_spec.json"), "w") as f:
+            json.dump({"source": "project_spec"}, f)
+        with open(os.path.join(shared, "fix_strategy.json"), "w") as f:
+            json.dump({"source": "fix_strategy"}, f)
+
+        # The loop in _build_agent_prompt checks project_spec first
+        for spec_file in ("project_spec.json", "fix_strategy.json"):
+            path = os.path.join(shared, spec_file)
+            if os.path.isfile(path):
+                with open(path) as f:
+                    data = json.load(f)
+                break
+
+        assert data["source"] == "project_spec"

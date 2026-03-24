@@ -3824,6 +3824,30 @@ class ContainerOrchestrator:
             message=f"Executing {total} task(s)...",
         )
 
+        # --- Phase B.2: Team Consensus (pre-scaffold) ---
+        if scaffold_node and work_nodes and not self.config.get(
+            "_incremental_round",
+        ):
+            project_spec = await self._run_consensus(
+                work_nodes, config_map, llm_config,
+            )
+            if project_spec:
+                _s_aids = (
+                    scaffold_node.get("assigned_agent_ids")
+                    or scaffold_node.get("agent_ids")
+                    or []
+                )
+                scaffold_aid = _s_aids[0] if _s_aids else "scaffold"
+                if scaffold_aid in config_map:
+                    config_map[scaffold_aid]["system_prompt"] = (
+                        self._enhance_scaffold_prompt_with_spec(
+                            config_map[scaffold_aid].get(
+                                "system_prompt", "",
+                            ),
+                            project_spec,
+                        )
+                    )
+
         # --- Scaffold phase (on main branch) ---
         # In incremental retry mode, scaffold already ran in a previous
         # round — skip it.  We detect this by checking if repo has more
@@ -3854,6 +3878,13 @@ class ContainerOrchestrator:
                     )
             except Exception:
                 pass  # Fall through to normal scaffold execution
+
+        # --- Incremental round: team consensus on fix strategy ---
+        if self.config.get("_incremental_round") and len(work_nodes) > 1:
+            await self._run_consensus(
+                work_nodes, config_map, llm_config,
+                acceptance_feedback=self.config.get("acceptance_feedback"),
+            )
 
         if scaffold_node and not skip_scaffold:
             nid = scaffold_node["node_id"]
@@ -5332,6 +5363,456 @@ class ContainerOrchestrator:
             return output
 
     # ------------------------------------------------------------------
+    # Phase B.4: Team Consensus (Manager-guided Parallel Roundtable)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_json_from_text(text: str) -> dict | None:
+        """Extract the first JSON object from LLM output text.
+
+        Handles ``\u0060\u0060\u0060json`` fenced blocks and bare JSON.
+
+        Returns:
+            Parsed dict on success, ``None`` on failure.
+        """
+        import re
+
+        text = re.sub(
+            r"<think>.*?</think>", "", text, flags=re.DOTALL,
+        ).strip()
+        m = re.search(r"```(?:json)?\s*\n(.*?)\n```", text, re.DOTALL)
+        if m:
+            try:
+                return json.loads(m.group(1))
+            except json.JSONDecodeError:
+                pass
+        try:
+            return json.loads(text.strip())
+        except (json.JSONDecodeError, ValueError):
+            return None
+
+    async def _run_consensus(
+        self,
+        work_nodes: list[dict],
+        config_map: dict[str, dict],
+        llm_config: dict,
+        *,
+        acceptance_feedback: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Run Manager-guided Parallel Roundtable consensus.
+
+        Agents independently discuss repo structure, tech stack, and
+        interfaces via parallel LLM calls.  A Manager LLM synthesises
+        their views, identifies conflicts, and produces a shared
+        ``project_spec``.
+
+        Args:
+            work_nodes: Non-scaffold task nodes from the graph.
+            config_map: agent_id -> agent config dict.
+            llm_config: LLM credentials.
+            acceptance_feedback: Feedback strings from previous round
+                (retry mode only).
+
+        Returns:
+            project_spec dict on success, ``None`` on failure or
+            when only a single agent is present.
+        """
+        if len(work_nodes) < 2:
+            return None
+
+        import anthropic
+
+        base_url = llm_config.get("anthropic_base_url", "")
+        api_key = llm_config.get("anthropic_api_key", "")
+        model = llm_config.get("model", "")
+        if not base_url or not api_key or not model:
+            logger.warning("Consensus: LLM config incomplete, skipping")
+            return None
+
+        client = anthropic.AsyncAnthropic(
+            base_url=base_url, api_key=api_key,
+        )
+
+        async def _call_llm(
+            prompt: str, system: str = "", max_tokens: int = 4096,
+        ) -> str:
+            """Single LLM call with optional system prompt."""
+            try:
+                kwargs: dict[str, Any] = {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "thinking": {"type": "disabled"},
+                    "messages": [{"role": "user", "content": prompt}],
+                }
+                if system:
+                    kwargs["system"] = system
+                resp = await asyncio.wait_for(
+                    client.messages.create(**kwargs),
+                    timeout=90,
+                )
+                return " ".join(
+                    b.text for b in resp.content if b.type == "text"
+                )
+            except Exception as exc:
+                logger.warning("Consensus LLM call failed: %s", exc)
+                return ""
+
+        # --- Gather per-agent info, deduplicate by agent_id ---
+        agent_reqs: dict[str, list[str]] = {}
+        unique_agents: list[dict[str, str]] = []
+        seen: set[str] = set()
+
+        for node in work_nodes:
+            aids = (
+                node.get("assigned_agent_ids")
+                or node.get("agent_ids")
+                or []
+            )
+            aid = aids[0] if aids else ""
+            if not aid:
+                continue
+            cfg = config_map.get(aid, {})
+            req_text = node.get("requirement", "")
+            if isinstance(req_text, dict):
+                req_text = (
+                    req_text.get("description")
+                    or req_text.get("notes")
+                    or str(req_text)
+                )
+            agent_reqs.setdefault(aid, []).append(req_text[:500])
+            if aid not in seen:
+                seen.add(aid)
+                unique_agents.append({
+                    "agent_id": aid,
+                    "role": cfg.get("role", aid),
+                })
+
+        if len(unique_agents) < 2:
+            return None
+
+        # ── Round 1: Open discussion ──────────────────────────────
+        self.sse.on_progress(
+            phase="consensus",
+            message="团队圆桌讨论 (Round 1: 开放讨论)...",
+        )
+
+        feedback_section = ""
+        if acceptance_feedback:
+            fb_text = "\n".join(f"- {f}" for f in acceptance_feedback)
+            feedback_section = (
+                "\n\n## 上一轮验收反馈（针对这些问题讨论修复策略）\n\n"
+                f"{fb_text}\n"
+            )
+
+        async def _agent_round1(
+            info: dict[str, str],
+        ) -> tuple[str, str, str]:
+            aid = info["agent_id"]
+            role = info["role"]
+            reqs = "\n".join(
+                f"- {r}" for r in agent_reqs.get(aid, [])
+            )
+            prompt = (
+                f"# 项目需求\n\n{self.requirement[:2000]}\n\n"
+                f"# 你负责的需求\n\n{reqs}\n\n"
+                "# 运行环境\n\n"
+                "容器内无预装数据库（可通过 apt/pip/npm 安装 SQLite），"
+                "中国 VPC 网络，Node.js 22 + Python 3.12\n\n"
+                "# 请讨论以下议题\n\n"
+                "1. 仓库拆分：你的代码应该独立仓库还是和谁共享？\n"
+                "2. 技术选型：你计划用什么技术栈？有什么约束？\n"
+                "3. 目录结构：你的文件怎么组织？\n"
+                "4. 接口需求：你需要其他 Agent 提供什么 API？"
+                "你能提供什么 API？\n"
+                "5. 端口和环境变量：你需要什么？\n\n"
+                "请用中文简洁回答，每个议题 2-3 句话。"
+                + feedback_section
+            )
+            system = (
+                f"你是 {role}，负责项目中你对应的需求部分。"
+                "请从你的专业角度讨论团队协作议题。"
+            )
+            text = await _call_llm(prompt, system=system)
+            if text:
+                self.sse.on_collaboration(
+                    sender_agent_id=aid,
+                    sender_role=role,
+                    msg_type="consensus_round1",
+                    content=text[:500],
+                )
+            return aid, role, text
+
+        round1_results = await asyncio.gather(
+            *[_agent_round1(info) for info in unique_agents],
+        )
+
+        agent_responses = "\n\n".join(
+            f"### {role} ({aid})\n{text}"
+            for aid, role, text in round1_results if text
+        )
+        if not agent_responses:
+            logger.warning("Consensus: all agents returned empty, skipping")
+            return None
+
+        # ── Round 2: Manager synthesis ────────────────────────────
+        self.sse.on_progress(
+            phase="consensus",
+            message="团队圆桌讨论 (Round 2: Manager 综合分歧)...",
+        )
+
+        manager_prompt = (
+            f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
+            "# 各 Agent 的讨论发言\n\n"
+            f"{agent_responses}\n\n"
+            "# 你的任务\n\n"
+            "1. 识别分歧点和不兼容的技术选型\n"
+            "2. 针对每个分歧提出解决建议\n"
+            "3. 如果没有分歧，直接输出共识 JSON\n\n"
+            "# 输出格式\n\n"
+            "输出一个 JSON 块（用 ```json 包裹）：\n\n"
+            "如果有分歧：\n"
+            "```json\n"
+            '{"has_conflicts": true, "conflicts": ['
+            '{"topic": "...", "positions": {"agent_role": "..."}, '
+            '"suggestion": "..."}], '
+            '"questions": {"agent_role": "请回答..."}}\n'
+            "```\n\n"
+            "如果无分歧：\n"
+            "```json\n"
+            '{"has_conflicts": false, "consensus": {'
+            '"repos": [{"name": "...", "framework": "...", '
+            '"language": "...", "port": 3000, '
+            '"dirs": ["src/", "public/"]}], '
+            '"api_contracts": [{"path": "/api/...", "method": "GET", '
+            '"provider": "backend", "consumer": "frontend", '
+            '"description": "..."}], '
+            '"shared_env": {"DATABASE": "sqlite"}}}\n'
+            "```\n"
+        )
+        manager_text = await _call_llm(
+            manager_prompt,
+            system=(
+                "你是项目经理，负责综合各 Agent 的观点并解决分歧。"
+                "输出必须包含一个 JSON 块。"
+            ),
+        )
+
+        self.sse.on_collaboration(
+            sender_agent_id="manager",
+            sender_role="Manager",
+            msg_type="consensus_manager",
+            content=manager_text[:500],
+        )
+
+        manager_data = self._extract_json_from_text(manager_text)
+        if not manager_data:
+            logger.warning(
+                "Consensus: manager output not valid JSON, skipping",
+            )
+            return None
+
+        # ── Round 3 (if conflicts): focused resolution ────────────
+        if manager_data.get("has_conflicts"):
+            self.sse.on_progress(
+                phase="consensus",
+                message="团队圆桌讨论 (Round 3: 分歧解决)...",
+            )
+
+            questions = manager_data.get("questions", {})
+            conflicts_text = json.dumps(
+                manager_data.get("conflicts", []),
+                ensure_ascii=False, indent=2,
+            )
+
+            async def _agent_round3(
+                info: dict[str, str],
+            ) -> tuple[str, str, str]:
+                aid = info["agent_id"]
+                role = info["role"]
+                q = questions.get(role, questions.get(aid, ""))
+                prompt = (
+                    "# Manager 分歧分析\n\n"
+                    f"```json\n{conflicts_text}\n```\n\n"
+                )
+                if q:
+                    prompt += (
+                        f"# Manager 向你提出的问题\n\n{q}\n\n"
+                    )
+                prompt += (
+                    "请回应 Manager 的分析，表明你的立场"
+                    "（同意/反对/修改）并说明理由。简洁回答。"
+                )
+                system = (
+                    f"你是 {role}。Manager 已分析了团队讨论的分歧，"
+                    "请回应并给出你的最终立场。"
+                )
+                text = await _call_llm(prompt, system=system)
+                if text:
+                    self.sse.on_collaboration(
+                        sender_agent_id=aid,
+                        sender_role=role,
+                        msg_type="consensus_round3",
+                        content=text[:500],
+                    )
+                return aid, role, text
+
+            round3_results = await asyncio.gather(
+                *[_agent_round3(info) for info in unique_agents],
+            )
+
+            round3_responses = "\n\n".join(
+                f"### {role} ({aid})\n{text}"
+                for aid, role, text in round3_results if text
+            )
+
+            # Manager final decision
+            final_prompt = (
+                "# 原始分歧\n\n"
+                f"```json\n{conflicts_text}\n```\n\n"
+                "# Agent 回应\n\n"
+                f"{round3_responses}\n\n"
+                "# 你的任务\n\n"
+                "基于各方回应，做出最终决定。输出共识 JSON：\n\n"
+                "```json\n"
+                '{"repos": [{"name": "...", "framework": "...", '
+                '"language": "...", "port": 3000, '
+                '"dirs": ["src/", "public/"]}], '
+                '"api_contracts": [{"path": "/api/...", '
+                '"method": "GET", "provider": "backend", '
+                '"consumer": "frontend", "description": "..."}], '
+                '"shared_env": {"DATABASE": "sqlite"}}\n'
+                "```\n"
+            )
+            final_text = await _call_llm(
+                final_prompt,
+                system=(
+                    "你是项目经理，请做出最终技术决策。"
+                    "输出必须包含一个 JSON 块。"
+                ),
+            )
+
+            self.sse.on_collaboration(
+                sender_agent_id="manager",
+                sender_role="Manager",
+                msg_type="consensus_final",
+                content=final_text[:500],
+            )
+
+            consensus = self._extract_json_from_text(final_text)
+        else:
+            consensus = manager_data.get("consensus")
+            self.sse.on_collaboration(
+                sender_agent_id="manager",
+                sender_role="Manager",
+                msg_type="consensus_final",
+                content=json.dumps(
+                    consensus, ensure_ascii=False,
+                )[:500] if consensus else "",
+            )
+
+        if not consensus:
+            logger.warning("Consensus: no final consensus produced")
+            return None
+
+        # ── Write outputs ─────────────────────────────────────────
+        try:
+            spec_name = (
+                "fix_strategy.json"
+                if acceptance_feedback
+                else "project_spec.json"
+            )
+            spec_path = os.path.join(self._shared_dir, spec_name)
+            with open(spec_path, "w", encoding="utf-8") as f:
+                json.dump(consensus, f, ensure_ascii=False, indent=2)
+
+            contracts = consensus.get("api_contracts", [])
+            if contracts:
+                contract_path = os.path.join(
+                    self._shared_dir, "contracts", "api_spec.json",
+                )
+                with open(contract_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        contracts, f, ensure_ascii=False, indent=2,
+                    )
+
+            logger.info(
+                "Consensus: wrote %s (%d repos, %d contracts)",
+                spec_name,
+                len(consensus.get("repos", [])),
+                len(contracts),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Consensus: failed to write spec files: %s", exc,
+            )
+
+        return consensus
+
+    def _enhance_scaffold_prompt_with_spec(
+        self,
+        original_prompt: str,
+        project_spec: dict,
+    ) -> str:
+        """Append team consensus to the scaffold agent system prompt.
+
+        Args:
+            original_prompt: Existing system prompt for scaffold agent.
+            project_spec: Consensus dict from ``_run_consensus``.
+
+        Returns:
+            Enhanced system prompt with repo/tech/contract details.
+        """
+        repos = project_spec.get("repos", [])
+        contracts = project_spec.get("api_contracts", [])
+        shared_env = project_spec.get("shared_env", {})
+
+        parts: list[str] = [
+            "\n\n## 团队圆桌共识（你必须严格执行）\n",
+        ]
+
+        if repos:
+            parts.append("### 仓库结构与技术栈\n")
+            for repo in repos:
+                name = repo.get("name", "unnamed")
+                fw = repo.get("framework", "N/A")
+                lang = repo.get("language", "N/A")
+                port = repo.get("port", "")
+                dirs = repo.get("dirs", [])
+                parts.append(f"- **{name}**: {lang} + {fw}")
+                if port:
+                    parts.append(f"  - 端口: {port}")
+                if dirs:
+                    parts.append(
+                        f"  - 目录: {', '.join(str(d) for d in dirs)}"
+                    )
+
+        if contracts:
+            parts.append("\n### API 契约\n")
+            for c in contracts:
+                path = c.get("path", "")
+                method = c.get("method", "")
+                provider = c.get("provider", "")
+                desc = c.get("description", "")
+                parts.append(
+                    f"- `{method} {path}` ({provider}) — {desc}"
+                )
+
+        if shared_env:
+            parts.append("\n### 共享环境变量\n")
+            for k, v in shared_env.items():
+                parts.append(f"- `{k}={v}`")
+
+        parts.append(
+            "\n### 你的任务\n"
+            "1. 如果有多个仓库 → 创建 `.hivecore/repos.json`\n"
+            "2. 按上述目录结构创建骨架文件\n"
+            "3. 初始化 package.json / pyproject.toml\n"
+            "4. 将 API 契约写入 /workspace/shared/contracts/\n"
+        )
+
+        return original_prompt + "\n".join(parts)
+
+    # ------------------------------------------------------------------
     # Phase B.5: Agent Planning + AA Review
     # ------------------------------------------------------------------
 
@@ -5445,6 +5926,21 @@ class ContainerOrchestrator:
                 )
 
             prompt += "\n"
+
+            # Inject team consensus if available
+            for _spec_file in ("project_spec.json", "fix_strategy.json"):
+                _spec_path = os.path.join(self._shared_dir, _spec_file)
+                if os.path.isfile(_spec_path):
+                    try:
+                        with open(_spec_path, encoding="utf-8") as _sf:
+                            _spec_content = _sf.read()[:3000]
+                        prompt += (
+                            "## 团队共识\n\n"
+                            f"```json\n{_spec_content}\n```\n\n"
+                        )
+                    except Exception:
+                        pass
+                    break
 
             _acc_feedback = self.config.get("acceptance_feedback")
             if _acc_feedback:
