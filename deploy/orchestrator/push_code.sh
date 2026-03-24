@@ -35,9 +35,9 @@ mkdir -p "$TMP_DIR/packages"
 cp -r src/hivecore_core "$TMP_DIR/packages/"
 cp -r src/agentscope    "$TMP_DIR/packages/"
 
-# ── agent/ → /opt/agent/  (agent_server, peer_comm, etc.)
-mkdir -p "$TMP_DIR/agent"
+# ── agent/ → /opt/agent/  (only if present in repo)
 if [ -d deploy/agent/agent_server ]; then
+    mkdir -p "$TMP_DIR/agent"
     cp -r deploy/agent/agent_server  "$TMP_DIR/agent/"
     cp -r deploy/agent/peer_comm     "$TMP_DIR/agent/"
     cp -r deploy/agent/mcp_manager   "$TMP_DIR/agent/"
@@ -45,8 +45,7 @@ if [ -d deploy/agent/agent_server ]; then
     cp    deploy/agent/claude_runner.py "$TMP_DIR/agent/"
 fi
 
-# ── start.sh → /opt/orchestrator/start.sh
-cp deploy/orchestrator/start.sh "$TMP_DIR/orchestrator/start.sh"
+# ── start.sh is baked into the base image, no need to bundle it
 
 # ── Create tarball
 tar czf "/tmp/$BUNDLE" -C "$TMP_DIR" .

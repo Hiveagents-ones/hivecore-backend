@@ -395,7 +395,34 @@ async def _launch_orchestrator_eci(
     # Hot-code bundle: overlay code at container start (skip image rebuild)
     code_bundle_url = os.environ.get("CODE_BUNDLE_URL", "")
     if code_bundle_url:
-        env_pairs.append(("CODE_BUNDLE_URL", code_bundle_url))
+        # Generate a pre-signed URL so ECI containers can download
+        # from private OSS without credentials.
+        signed_url = code_bundle_url
+        if "oss-cn-" in code_bundle_url and cloud_provider == "aliyun":
+            try:
+                import oss2
+
+                ak = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
+                sk = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
+                bucket_name = os.environ.get(
+                    "OSS_BUCKET_NAME", "pro-hive",
+                )
+                # Use internal endpoint for ECI → OSS traffic
+                endpoint = (
+                    "https://oss-cn-hangzhou-internal.aliyuncs.com"
+                )
+                auth = oss2.Auth(ak, sk)
+                bucket = oss2.Bucket(auth, endpoint, bucket_name)
+                # Extract object key from URL
+                # URL: https://bucket.endpoint/key
+                key = code_bundle_url.split(".com/", 1)[-1]
+                signed_url = bucket.sign_url("GET", key, 7200)
+                logger.info("Code bundle signed URL generated (%s)", key)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to sign code bundle URL: %s", exc,
+                )
+        env_pairs.append(("CODE_BUNDLE_URL", signed_url))
 
     # Pass cloud storage credentials for artifact upload
     if cloud_provider == "aliyun":
