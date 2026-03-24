@@ -1794,6 +1794,15 @@ class ContainerOrchestrator:
         }
 
         # --- Build agent configs ---
+        # Pre-collect work agent roles so scaffold knows the team
+        _work_roles: list[dict] = []
+        for nd in nodes_data:
+            meta = nd.get("metadata") or {}
+            if not meta.get("is_scaffold"):
+                for aid in (nd.get("assigned_agent_ids") or []):
+                    role = self._agent_id_to_role(aid)
+                    _work_roles.append({"agent_id": aid, "role": role})
+
         seen_roles: dict[str, dict] = {}
         for node_data in nodes_data:
             agent_ids = node_data.get("assigned_agent_ids") or []
@@ -1804,7 +1813,9 @@ class ContainerOrchestrator:
                         seen_roles[aid] = {
                             "agent_id": aid,
                             "role": "scaffold",
-                            "system_prompt": self._get_scaffold_prompt(),
+                            "system_prompt": self._get_scaffold_prompt(
+                                agent_configs=_work_roles,
+                            ),
                         }
                     else:
                         role = self._agent_id_to_role(aid)
@@ -1944,8 +1955,17 @@ class ContainerOrchestrator:
             )
         return ""
 
-    def _get_scaffold_prompt(self) -> str:
-        """Generate system prompt for the scaffold agent."""
+    def _get_scaffold_prompt(
+        self, agent_configs: list[dict] | None = None,
+    ) -> str:
+        """Generate system prompt for the scaffold agent.
+
+        Args:
+            agent_configs (`list[dict] | None`):
+                Work agent configs. When provided, scaffold receives
+                team role information so it can decide whether to
+                create a multi-repo layout (``.hivecore/repos.json``).
+        """
         base = (
             "You are a project planner. Your job is to analyze the "
             "requirement and create the initial project structure "
@@ -1953,6 +1973,26 @@ class ContainerOrchestrator:
             "Do NOT implement features — only scaffold.\n\n"
             f"Requirement:\n{self.requirement[:2000]}"
         )
+
+        if agent_configs:
+            roles = [
+                cfg.get("role", cfg.get("agent_id", ""))
+                for cfg in agent_configs
+                if not (cfg.get("metadata") or {}).get("is_scaffold")
+            ]
+            if len(roles) >= 2:
+                roles_str = ", ".join(roles)
+                base += (
+                    f"\n\n## 团队成员\n\n"
+                    f"将有 **{len(roles)} 个 Agent** 并行开发: {roles_str}\n\n"
+                    f"**重要**: 如果这些 Agent 负责不同的技术栈"
+                    f"（如前端 + 后端），你**必须**创建 "
+                    f"`.hivecore/repos.json` 将代码拆分为独立仓库，"
+                    f"否则他们会在 git push 时互相冲突。\n\n"
+                    f"参考 CLAUDE.md 中的「仓库拆分」章节了解格式。"
+                    f"其中 `agents` 字段填写对应的角色名: {roles_str}"
+                )
+
         return base + self._get_topology_constraint()
 
     def _get_agent_prompt(self, role: str) -> str:
@@ -3866,19 +3906,6 @@ class ContainerOrchestrator:
                     logger.info(
                         "Multi-repo layout from scaffold: %s", repo_layout,
                     )
-                else:
-                    # Auto-detect: if distinct frontend + backend agents
-                    # exist, split into separate repos to avoid push
-                    # conflicts on the same main branch.
-                    auto_layout = self._auto_detect_repo_layout(
-                        agent_configs, scaffold_dir,
-                    )
-                    if auto_layout:
-                        self._repo_layout = auto_layout
-                        logger.info(
-                            "Auto-detected multi-repo layout: %s",
-                            auto_layout,
-                        )
 
         # --- Create worktrees and start work agents ---
         work_agent_ids = set()
@@ -5823,126 +5850,6 @@ class ContainerOrchestrator:
             pass
 
         return {"subtasks": [], "estimated_files": []}
-
-    def _auto_detect_repo_layout(
-        self,
-        agent_configs: list[dict],
-        scaffold_dir: str,
-    ) -> dict[str, list[str]] | None:
-        """Auto-detect multi-repo layout from agent roles.
-
-        If there are distinct frontend and backend agents, creates
-        separate delivery repos so they don't conflict on push.
-
-        Args:
-            agent_configs (`list[dict]`):
-                Agent configuration dicts with role info.
-            scaffold_dir (`str`):
-                Path to scaffold's clone directory.
-
-        Returns:
-            `dict[str, list[str]] | None`:
-                Mapping of repo_name -> role list, or None if
-                single-repo is fine.
-        """
-        _FRONTEND_KEYWORDS = {
-            "前端", "frontend", "ui", "ux", "web", "react", "vue",
-        }
-        _BACKEND_KEYWORDS = {
-            "后端", "backend", "api", "server", "service",
-        }
-
-        frontend_roles: list[str] = []
-        backend_roles: list[str] = []
-
-        for cfg in agent_configs:
-            role = (cfg.get("role") or "").lower()
-            tags = [t.lower() for t in (cfg.get("tags") or [])]
-            combined = role + " " + " ".join(tags)
-
-            if any(kw in combined for kw in _FRONTEND_KEYWORDS):
-                frontend_roles.append(cfg.get("role", ""))
-            elif any(kw in combined for kw in _BACKEND_KEYWORDS):
-                backend_roles.append(cfg.get("role", ""))
-
-        if not frontend_roles or not backend_roles:
-            return None  # Not a clear frontend + backend split
-
-        logger.info(
-            "Auto-split: frontend=%s, backend=%s",
-            frontend_roles, backend_roles,
-        )
-
-        # Create separate delivery repos from scaffold's code
-        # Scaffold pushed everything to main.git; we now split it
-        # into frontend.git and backend.git
-        import shutil
-        import subprocess
-
-        # Clone main.git to inspect scaffold structure
-        temp = os.path.join(self.workspace.worktree_base, "_auto-split")
-        if os.path.exists(temp):
-            shutil.rmtree(temp, ignore_errors=True)
-
-        bootstrap = self.workspace._delivery_repos.get("main")
-        if not bootstrap:
-            return None
-
-        subprocess.run(
-            ["git", "clone", bootstrap, temp],
-            capture_output=True, text=True, timeout=60,
-        )
-
-        # Create frontend and backend bare repos
-        for name in ("frontend", "backend"):
-            bare = self.workspace.init_delivery_repo(name)
-            init_clone = os.path.join(
-                self.workspace.worktree_base, f"_init-{name}"
-            )
-            if os.path.exists(init_clone):
-                shutil.rmtree(init_clone, ignore_errors=True)
-            subprocess.run(
-                ["git", "clone", bare, init_clone],
-                capture_output=True, text=True, check=True, timeout=60,
-            )
-            self.workspace._setup_clone_identity(
-                init_clone, "scaffold", "scaffold"
-            )
-
-            # Copy all scaffold files into each repo (both repos
-            # start with the full codebase; agents only modify
-            # their own files)
-            for item in os.listdir(temp):
-                if item in (".git", ".hivecore"):
-                    continue
-                s = os.path.join(temp, item)
-                d = os.path.join(init_clone, item)
-                if os.path.isdir(s):
-                    shutil.copytree(s, d, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(s, d)
-
-            subprocess.run(
-                ["git", "add", "-A"],
-                cwd=init_clone, capture_output=True, timeout=30,
-            )
-            subprocess.run(
-                ["git", "commit", "-m", "scaffold: initial structure",
-                 "--allow-empty"],
-                cwd=init_clone, capture_output=True, timeout=30,
-            )
-            subprocess.run(
-                ["git", "push", "origin", "main"],
-                cwd=init_clone, capture_output=True, timeout=30,
-            )
-            shutil.rmtree(init_clone, ignore_errors=True)
-
-        shutil.rmtree(temp, ignore_errors=True)
-
-        return {
-            "frontend": frontend_roles,
-            "backend": backend_roles,
-        }
 
     def _expand_graph_with_subtasks(
         self,
