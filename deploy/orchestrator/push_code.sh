@@ -36,14 +36,21 @@ mkdir -p "$TMP_DIR/packages"
 cp -r src/hivecore_core "$TMP_DIR/packages/"
 cp -r src/agentscope    "$TMP_DIR/packages/"
 
-# ── agent/ → /opt/agent/  (only if present in repo)
+# ── agent/ → /opt/agent/  (check repo first, fallback to build context)
+BUILD_CTX="/tmp/hivecore-build-context"
+AGENT_SRC=""
 if [ -d deploy/agent/agent_server ]; then
+    AGENT_SRC="deploy/agent"
+elif [ -d "$BUILD_CTX/deploy/agent/agent_server" ]; then
+    AGENT_SRC="$BUILD_CTX/deploy/agent"
+fi
+if [ -n "$AGENT_SRC" ]; then
     mkdir -p "$TMP_DIR/agent"
-    cp -r deploy/agent/agent_server  "$TMP_DIR/agent/"
-    cp -r deploy/agent/peer_comm     "$TMP_DIR/agent/"
-    cp -r deploy/agent/mcp_manager   "$TMP_DIR/agent/"
-    cp -r deploy/agent/reflection    "$TMP_DIR/agent/"
-    cp    deploy/agent/claude_runner.py "$TMP_DIR/agent/"
+    cp -r "$AGENT_SRC/agent_server"  "$TMP_DIR/agent/"
+    cp -r "$AGENT_SRC/peer_comm"     "$TMP_DIR/agent/"
+    cp -r "$AGENT_SRC/mcp_manager"   "$TMP_DIR/agent/"
+    cp -r "$AGENT_SRC/reflection"    "$TMP_DIR/agent/"
+    cp    "$AGENT_SRC/claude_runner.py" "$TMP_DIR/agent/"
 fi
 
 # ── start.sh → /opt/orchestrator/start.sh (overlay on image version)
