@@ -2392,6 +2392,20 @@ class ContainerOrchestrator:
                 "可以使用 `ask_peer` 工具直接询问，无需猜测。"
             )
 
+        # Runtime environment awareness
+        lines.append(
+            "\n**运行环境**: 你在一个精简容器中工作，预装了 "
+            "Node.js 22、Python 3、git、sudo。**没有预装数据库**"
+            "（MongoDB/MySQL/PostgreSQL/Redis）。如果项目需要数据库，"
+            "你必须自行安装并启动，例如：\n"
+            "- `sudo apt-get update && sudo apt-get install -y sqlite3`\n"
+            "- `npm install better-sqlite3` (推荐，零配置)\n"
+            "- 或安装 MongoDB: `sudo apt-get install -y gnupg && ...`\n"
+            "优先选择**嵌入式方案**（SQLite、LowDB、JSON 文件），"
+            "避免需要额外服务进程的数据库。如果必须用 MongoDB/MySQL，"
+            "确保在代码中处理连接失败的降级逻辑。"
+        )
+
         # Behavioral guidelines
         lines.append(
             "\n**行为准则**: 只做职责范围内的工作。"
