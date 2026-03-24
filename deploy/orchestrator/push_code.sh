@@ -23,7 +23,8 @@ echo "=== Packaging code bundle: $BUNDLE ==="
 
 # ── orchestration/ → /opt/orchestrator/orchestration/
 mkdir -p "$TMP_DIR/orchestrator/orchestration"
-cp orchestration/__init__.py        "$TMP_DIR/orchestrator/orchestration/" 2>/dev/null || echo "" > "$TMP_DIR/orchestrator/orchestration/__init__.py"
+# Use empty __init__.py (the repo version imports Django which isn't in the container)
+echo "" > "$TMP_DIR/orchestrator/orchestration/__init__.py"
 cp orchestration/container_orchestrator.py "$TMP_DIR/orchestrator/orchestration/"
 cp orchestration/workspace_manager.py      "$TMP_DIR/orchestrator/orchestration/"
 cp orchestration/process_launcher.py       "$TMP_DIR/orchestrator/orchestration/"
