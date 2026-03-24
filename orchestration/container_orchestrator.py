@@ -5668,41 +5668,16 @@ class ContainerOrchestrator:
                     for block in resp.content:
                         if block.type == "tool_use":
                             data = getattr(block, "input", None)
-                            logger.info(
-                                "Consensus manager tool_use: "
-                                "input type=%s, keys=%s",
-                                type(data).__name__,
-                                list(data.keys())
-                                if isinstance(data, dict)
-                                else "N/A",
-                            )
                             if isinstance(data, dict):
                                 raw = data.get("raw_arguments")
                                 if raw and isinstance(raw, str):
-                                    # Try plain JSON first
-                                    try:
-                                        return json.loads(raw)
-                                    except json.JSONDecodeError:
-                                        pass
-                                    # DashScope/Qwen may return XML:
-                                    # <tool_call>\n<function=name>\n
-                                    # {"json": ...}\n</function>
-                                    import re
-                                    m = re.search(
-                                        r'\{[\s\S]*\}', raw,
+                                    parsed = (
+                                        self._extract_json_from_text(
+                                            raw,
+                                        )
                                     )
-                                    if m:
-                                        try:
-                                            return json.loads(
-                                                m.group(0),
-                                            )
-                                        except json.JSONDecodeError:
-                                            pass
-                                    logger.warning(
-                                        "raw_arguments unparseable"
-                                        " (len=%d): %s",
-                                        len(raw), raw[:1000],
-                                    )
+                                    if parsed:
+                                        return parsed
                                 if (
                                     len(data) > 1
                                     or "raw_arguments" not in data
@@ -5712,12 +5687,21 @@ class ContainerOrchestrator:
                                 block, "raw_arguments", None,
                             )
                             if raw and isinstance(raw, str):
-                                return json.loads(raw)
-                    logger.warning(
-                        "Consensus manager: no tool_use block, "
-                        "types=%s",
-                        [b.type for b in resp.content],
+                                parsed = (
+                                    self._extract_json_from_text(raw)
+                                )
+                                if parsed:
+                                    return parsed
+                    # Fallback: extract JSON from full text response
+                    full_text = " ".join(
+                        getattr(b, "text", "")
+                        for b in resp.content
+                        if getattr(b, "type", "") == "text"
                     )
+                    if full_text:
+                        return self._extract_json_from_text(
+                            full_text,
+                        )
                     return None
                 except Exception as exc:
                     if "429" in str(exc) and attempt < max_retries - 1:
