@@ -5679,14 +5679,29 @@ class ContainerOrchestrator:
                             if isinstance(data, dict):
                                 raw = data.get("raw_arguments")
                                 if raw and isinstance(raw, str):
+                                    # Try plain JSON first
                                     try:
                                         return json.loads(raw)
                                     except json.JSONDecodeError:
-                                        logger.warning(
-                                            "raw_arguments not "
-                                            "valid JSON: %s",
-                                            raw[:200],
-                                        )
+                                        pass
+                                    # DashScope/Qwen may return XML:
+                                    # <tool_call>\n<function=name>\n
+                                    # {"json": ...}\n</function>
+                                    import re
+                                    m = re.search(
+                                        r'\{[\s\S]*\}', raw,
+                                    )
+                                    if m:
+                                        try:
+                                            return json.loads(
+                                                m.group(0),
+                                            )
+                                        except json.JSONDecodeError:
+                                            pass
+                                    logger.warning(
+                                        "raw_arguments unparseable"
+                                        ": %s", raw[:300],
+                                    )
                                 if (
                                     len(data) > 1
                                     or "raw_arguments" not in data
