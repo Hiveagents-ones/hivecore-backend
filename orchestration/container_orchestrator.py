@@ -3825,13 +3825,13 @@ class ContainerOrchestrator:
         )
 
         # --- Phase B.2: Team Consensus (pre-scaffold) ---
-        if scaffold_node and work_nodes and not self.config.get(
+        if len(work_nodes) > 1 and not self.config.get(
             "_incremental_round",
         ):
             project_spec = await self._run_consensus(
                 work_nodes, config_map, llm_config,
             )
-            if project_spec:
+            if project_spec and scaffold_node:
                 _s_aids = (
                     scaffold_node.get("assigned_agent_ids")
                     or scaffold_node.get("agent_ids")
