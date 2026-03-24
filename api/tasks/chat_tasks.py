@@ -405,17 +405,25 @@ def _run_parallel_chat(
                 conversation.save(update_fields=['project'])
 
             if session_id_design:
-                from api.services.design.tools import _set_session_signal, _clear_session_signals
+                from api.services.design.tools import (
+                    _set_session_signal, _set_pending_modification,
+                )
                 from api.models import DesignSession as _DS2
                 _cur = _DS2.objects.filter(id=session_id_design).values_list("status", flat=True).first()
-                if _cur in ("generating", "background", "active"):
+                if _cur in ("generating", "background"):
+                    # Running task: write pending first, then stop signal
+                    # (order matters: task checks pending after stop)
+                    _set_pending_modification(session_id_design, instructions, action)
                     _set_session_signal(session_id_design, "stop")
-                    for _ in range(10):
-                        time.sleep(0.5)
-                        _st = _DS2.objects.filter(id=session_id_design).values_list("status", flat=True).first()
-                        if _st in ("stopped", "completed", None):
-                            break
-                    _clear_session_signals(session_id_design)
+                    pub('design_resuming', {
+                        'session_id': session_id_design,
+                        'action': action,
+                    })
+                    logger.info(
+                        "[parallel_chat] Wrote pending modification for running session %s (conv=%d)",
+                        session_id_design, conversation_id,
+                    )
+                    return  # Do not dispatch a new task
 
             design_prototype_task.delay(
                 conversation_id=conversation_id,
@@ -966,25 +974,29 @@ def chat_stream_task(
                             conversation.project = project
                             conversation.save(update_fields=['project'])
 
-                        # Stop any running generation before dispatching new task
+                        # If task is running, write pending modification instead of new task
                         if session_id:
                             from api.services.design.tools import (
                                 _set_session_signal,
-                                _clear_session_signals,
+                                _set_pending_modification,
                             )
                             from api.models import DesignSession as _DS2
                             _cur = _DS2.objects.filter(id=session_id).values_list("status", flat=True).first()
-                            if _cur in ("generating", "background", "active"):
+                            if _cur in ("generating", "background"):
+                                _set_pending_modification(session_id, instructions, action)
                                 _set_session_signal(session_id, "stop")
-                                import time as _time
-                                for _ in range(10):  # poll up to 5s
-                                    _time.sleep(0.5)
-                                    _st = _DS2.objects.filter(id=session_id).values_list("status", flat=True).first()
-                                    if _st in ("stopped", "completed", None):
-                                        break
-                                _clear_session_signals(session_id)
+                                pub('design_resuming', {
+                                    'session_id': session_id,
+                                    'action': action,
+                                })
+                                logger.info(
+                                    "[chat_task] Wrote pending modification for running session %s (conv=%d)",
+                                    session_id, conversation_id,
+                                )
+                                _pending_design_decisions = None
+                                continue  # Skip dispatching new task
 
-                        # Kick off independent design task
+                        # No running task: kick off independent design task
                         design_prototype_task.delay(
                             conversation_id=conversation.id,
                             project_id=str(project.id),
