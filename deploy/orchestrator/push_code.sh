@@ -46,10 +46,65 @@ if [ -d deploy/agent/agent_server ]; then
     cp    deploy/agent/claude_runner.py "$TMP_DIR/agent/"
 fi
 
-# ── start.sh is baked into the base image, no need to bundle it
+# ── start.sh → /opt/orchestrator/start.sh (overlay on image version)
+cat > "$TMP_DIR/orchestrator/start.sh" << 'STARTEOF'
+#!/bin/bash
+set -e
+echo "[Orchestrator] ========================================="
+echo "[Orchestrator] HiveCore Container Orchestrator starting"
+echo "[Orchestrator] Execution: ${EXECUTION_ROUND_ID:-unknown}"
+echo "[Orchestrator] ========================================="
+sudo mkdir -p /workspace/repo /home/node/.claude
+sudo chown -R node:node /workspace /home/node/.claude
+git config --global user.email "agent@hivecore.local"
+git config --global user.name "HiveCore Agent"
+git config --global init.defaultBranch main
+if [ -n "$MCP_CONFIG" ]; then
+    echo "[Orchestrator] Installing MCP config..."
+    mkdir -p /home/node/.claude
+    echo "$MCP_CONFIG" > /home/node/.claude/settings.json
+fi
+cat > /home/node/.claude/CLAUDE.md << 'CLAUDE_EOF'
+## Self-Awareness Protocol (MANDATORY)
+You have a `reflection` MCP tool set. You MUST use it:
+- **On start**: Call `get_learnings()` to check team experience.
+- **Every 5–10 tool calls**: Call `check_status()` to track elapsed time and detect loops.
+- **When stuck > 3 minutes**: Call `reflect()` before retrying.
+- **When you discover something useful**: Call `record_learning()`.
+### Anti-Loop Rules
+- If same operation fails **3 times**, call `reflect()` and try a **different approach**.
+- If background install > 5 minutes, kill and run foreground.
+- NEVER poll background tasks > 3 times.
+### Network Environment
+You are in a **China VPC**. All downloads MUST use China mirrors.
+Mirror env vars are pre-configured (npm, pip, Playwright, etc.).
+CLAUDE_EOF
+echo "[Orchestrator] Global CLAUDE.md installed"
+if [ -n "$CODE_BUNDLE_URL" ]; then
+    echo "[Orchestrator] Hot-code update: $CODE_BUNDLE_URL"
+    BUNDLE_TMP="/tmp/_code_bundle.tar.gz"
+    if curl -sfL -o "$BUNDLE_TMP" "$CODE_BUNDLE_URL"; then
+        sudo tar xzf "$BUNDLE_TMP" -C /opt
+        sudo chmod -R a+rX /opt/orchestrator /opt/packages 2>/dev/null || true
+        rm -f "$BUNDLE_TMP"
+        echo "[Orchestrator] Code bundle applied"
+        ls -la /opt/orchestrator/orchestration/__init__.py 2>/dev/null
+        python3 -c "import orchestration; print('Module OK:', orchestration.__file__)" 2>&1 || true
+    else
+        echo "[Orchestrator] WARNING: code bundle download failed"
+    fi
+fi
+echo "[Orchestrator] Launching orchestrator..."
+exec python3 -m orchestration.container_orchestrator
+STARTEOF
+chmod +x "$TMP_DIR/orchestrator/start.sh"
 
-# ── Create tarball
-tar czf "/tmp/$BUNDLE" -C "$TMP_DIR" .
+# ── Fix permissions before archiving (macOS mktemp is 700 by default)
+chmod -R a+rX "$TMP_DIR"
+
+# ── Create tarball (exclude root dir to avoid overwriting /opt permissions)
+tar czf "/tmp/$BUNDLE" -C "$TMP_DIR" orchestrator packages 2>/dev/null || \
+tar czf "/tmp/$BUNDLE" -C "$TMP_DIR" orchestrator
 rm -rf "$TMP_DIR"
 
 SIZE=$(ls -lh "/tmp/$BUNDLE" | awk '{print $5}')
