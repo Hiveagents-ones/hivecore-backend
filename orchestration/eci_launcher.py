@@ -192,6 +192,7 @@ class ECIAgentLauncher:
         container = CreateContainerGroupRequestContainer(
             name=container_name,
             image=self._build_image_url(),
+            image_pull_policy="Always",
             port=[ContainerPort(port=8000, protocol="TCP")],
             environment_var=self._env_list(env_pairs),
             cpu=2.0,
