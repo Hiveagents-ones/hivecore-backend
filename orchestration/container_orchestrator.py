@@ -5668,15 +5668,25 @@ class ContainerOrchestrator:
                     for block in resp.content:
                         if block.type == "tool_use":
                             data = getattr(block, "input", None)
+                            logger.info(
+                                "Consensus manager tool_use: "
+                                "input type=%s, keys=%s",
+                                type(data).__name__,
+                                list(data.keys())
+                                if isinstance(data, dict)
+                                else "N/A",
+                            )
                             if isinstance(data, dict):
-                                # DashScope wraps real JSON inside
-                                # {"raw_arguments": "..."}
                                 raw = data.get("raw_arguments")
                                 if raw and isinstance(raw, str):
                                     try:
                                         return json.loads(raw)
                                     except json.JSONDecodeError:
-                                        pass
+                                        logger.warning(
+                                            "raw_arguments not "
+                                            "valid JSON: %s",
+                                            raw[:200],
+                                        )
                                 if (
                                     len(data) > 1
                                     or "raw_arguments" not in data
@@ -5687,6 +5697,11 @@ class ContainerOrchestrator:
                             )
                             if raw and isinstance(raw, str):
                                 return json.loads(raw)
+                    logger.warning(
+                        "Consensus manager: no tool_use block, "
+                        "types=%s",
+                        [b.type for b in resp.content],
+                    )
                     return None
                 except Exception as exc:
                     if "429" in str(exc) and attempt < max_retries - 1:
