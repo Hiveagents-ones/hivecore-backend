@@ -5466,7 +5466,6 @@ class ContainerOrchestrator:
                     kwargs: dict[str, Any] = {
                         "model": model,
                         "max_tokens": max_tokens,
-                        "thinking": {"type": "disabled"},
                         "messages": [
                             {"role": "user", "content": prompt},
                         ],
@@ -5663,7 +5662,12 @@ class ContainerOrchestrator:
         }
 
         async def _call_manager_tool(prompt: str) -> dict | None:
-            """Call Manager LLM with forced tool_use and 429 retry."""
+            """Call Manager LLM with tool_use (auto) and 429 retry.
+
+            Uses ``tool_choice=auto`` because DashScope does not
+            support ``tool_choice=tool`` with thinking-enabled models.
+            Only one tool is provided so the model naturally calls it.
+            """
             max_retries = 3
             for attempt in range(max_retries):
                 try:
@@ -5671,17 +5675,13 @@ class ContainerOrchestrator:
                         client.messages.create(
                             model=model,
                             max_tokens=4096,
-                            thinking={"type": "disabled"},
                             system=(
                                 "你是项目经理，负责综合各 Agent 的观点"
-                                "并解决分歧。使用 submit_consensus 工具"
-                                "输出结果。"
+                                "并解决分歧。必须使用 submit_consensus "
+                                "工具输出结果，不要用纯文字回答。"
                             ),
                             tools=[_consensus_tool],
-                            tool_choice={
-                                "type": "tool",
-                                "name": "submit_consensus",
-                            },
+                            tool_choice={"type": "auto"},
                             messages=[
                                 {"role": "user", "content": prompt},
                             ],
@@ -5690,7 +5690,10 @@ class ContainerOrchestrator:
                     )
                     for block in resp.content:
                         if block.type == "tool_use":
-                            return block.input
+                            data = block.input
+                            if isinstance(data, str):
+                                data = json.loads(data)
+                            return data
                     return None
                 except Exception as exc:
                     if "429" in str(exc) and attempt < max_retries - 1:
