@@ -359,7 +359,6 @@ class AcceptanceValidator:
         prep_result = await self._run_prep_phase(
             cli_config, file_list, artifact_desc,
             max_turns=10,
-            disallowed_tools=["Edit", "Write", "NotebookEdit"],
         )
         if self._service_url:
             prep_summary = (
@@ -664,7 +663,6 @@ class AcceptanceValidator:
         file_list: str,
         artifact_desc: str,
         max_turns: int = 200,
-        disallowed_tools: list[str] | None = None,
     ) -> dict[str, Any]:
         """Analyze project and set up validation environment.
 
