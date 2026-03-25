@@ -906,7 +906,29 @@ class _A2AExecutor:
                 elif isinstance(inner, Task):
                     state = inner.status.state.value
                     output["success"] = state == "completed"
-                    if not output["success"]:
+                    # Extract text from Task status message
+                    if inner.status and inner.status.message:
+                        msg = inner.status.message
+                        for part in (msg.parts if hasattr(msg, "parts") else []):
+                            root = (
+                                part.root
+                                if hasattr(part, "root")
+                                else part
+                            )
+                            if hasattr(root, "text"):
+                                output["output_text"] += root.text
+                    # Extract from artifacts
+                    if hasattr(inner, "artifacts") and inner.artifacts:
+                        for artifact in inner.artifacts:
+                            for part in (artifact.parts or []):
+                                root = (
+                                    part.root
+                                    if hasattr(part, "root")
+                                    else part
+                                )
+                                if hasattr(root, "text"):
+                                    output["output_text"] += root.text
+                    if not output["success"] and not output["output_text"]:
                         output["error"] = f"Task ended: {state}"
 
                 elif isinstance(inner, Message):
@@ -8467,6 +8489,15 @@ class ContainerOrchestrator:
 
         services = manifest.get("services", [])
         if not services:
+            # Backward-compat: flat format from self-test
+            # {"service_url": "...", "startup_command": "..."}
+            if manifest.get("service_url"):
+                logger.info(
+                    "startup_manifest.json uses flat format, "
+                    "returning service_url directly: %s",
+                    manifest["service_url"],
+                )
+                return manifest["service_url"], ""
             logger.warning("startup_manifest.json has no services")
             return None, "startup_manifest.json has empty services array"
 
@@ -8835,17 +8866,24 @@ class ContainerOrchestrator:
             "`git add . && git commit -m 'fix: self-test'`\n"
             "- Retry starting (max 3 attempts)\n\n"
             "### Step 5: Write startup manifest\n"
-            "After the service is verified, write a JSON file:\n"
+            "After ALL services are verified, write a JSON file:\n"
             "```bash\n"
             "cat > /workspace/shared/startup_manifest.json << 'EOF'\n"
-            "{\n"
-            '  "service_url": "http://localhost:<port>",\n'
-            '  "startup_command": "<the command you used>",\n'
-            '  "project_type": "<frontend|backend|fullstack|static>",\n'
-            '  "fixes_applied": ["list of files you fixed"]\n'
-            "}\n"
+            '{"services": [\n'
+            '  {"name": "frontend", "cwd": "./", '
+            '"install": "npm install", "build": "npm run build", '
+            '"start": "npm run dev", "port": 3000, '
+            '"health": "/"},\n'
+            '  {"name": "backend", "cwd": "./", '
+            '"install": "npm install", '
+            '"start": "npx ts-node src/index.ts", "port": 8001, '
+            '"health": "/api/health"}\n'
+            "]}\n"
             "EOF\n"
-            "```\n\n"
+            "```\n"
+            "Include ALL services the project needs (frontend AND "
+            "backend if both exist). Each service needs: name, cwd, "
+            "install, start, port, health.\n\n"
             "### Output\n\n"
             "Your final output MUST contain exactly one of:\n\n"
             "Success (service running and verified):\n"
