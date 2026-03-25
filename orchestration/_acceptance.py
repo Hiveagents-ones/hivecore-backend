@@ -1281,6 +1281,44 @@ class AcceptanceValidator:
                 )
                 return self._parse_acceptance_output(validation_text)
 
+            # Unwrap DashScope raw_arguments if needed
+            if isinstance(tool_input, dict):
+                raw = tool_input.get("raw_arguments")
+                if raw and isinstance(raw, str):
+                    import re as _re
+                    # Strip XML tags (DashScope Qwen format)
+                    raw = _re.sub(
+                        r"</?(?:tool_call|function[^>]*)>",
+                        "", raw,
+                    ).strip()
+                    try:
+                        tool_input = json.loads(raw)
+                    except json.JSONDecodeError:
+                        # Try brace matching
+                        m = _re.search(r"\{", raw)
+                        if m:
+                            depth, start = 0, m.start()
+                            for i in range(start, len(raw)):
+                                if raw[i] == "{":
+                                    depth += 1
+                                elif raw[i] == "}":
+                                    depth -= 1
+                                    if depth == 0:
+                                        try:
+                                            tool_input = json.loads(
+                                                raw[start:i + 1],
+                                            )
+                                        except json.JSONDecodeError:
+                                            pass
+                                        break
+                    logger.info(
+                        "Acceptance: unwrapped raw_arguments, "
+                        "keys=%s",
+                        list(tool_input.keys())
+                        if isinstance(tool_input, dict)
+                        else "N/A",
+                    )
+
             data = tool_input if isinstance(tool_input, dict) else json.loads(tool_input)
 
             # Normalise score to 0.0-1.0
