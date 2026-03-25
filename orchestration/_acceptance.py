@@ -760,7 +760,6 @@ class AcceptanceValidator:
                 base_url=cli_config.get("anthropic_base_url", ""),
                 phase="acceptance-prep",
                 disable_thinking=cli_config.get("disable_thinking", False),
-                disallowed_tools=disallowed_tools,
             )
             prep_text = result.text
             prep_rc = result.return_code
@@ -1068,7 +1067,6 @@ class AcceptanceValidator:
             base_url=cli_config.get("anthropic_base_url", ""),
             phase="acceptance-validation",
             disable_thinking=cli_config.get("disable_thinking", False),
-            disallowed_tools=["Edit", "Write", "NotebookEdit"],
         )
         return result.text
 
