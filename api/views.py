@@ -438,15 +438,69 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     created_agents.append(agent)
 
                 elif selected_type == "library":
-                    # Use existing library Agent
+                    # Clone library Agent for this project (project-scoped)
                     library_agent_id = selection.get("library_agent_id")
                     if not library_agent_id:
                         continue
 
                     try:
-                        agent = Agent.objects.get(id=library_agent_id)
+                        source_agent = Agent.objects.get(id=library_agent_id)
                     except Agent.DoesNotExist:
                         continue
+
+                    # Use metaso_agent spec (from suggest_agents) if provided,
+                    # otherwise fall back to source agent's existing profile.
+                    metaso_spec = selection.get("metaso_agent", {})
+                    role = selection.get("role", source_agent.duty or source_agent.name)
+                    runtime_id = f"metaso_{uuid.uuid4().hex[:8]}"
+
+                    new_tags = metaso_spec.get("tags", source_agent.tags or [])
+                    new_domains = metaso_spec.get("domains", source_agent.domains or [])
+
+                    agent = Agent.objects.create(
+                        name=source_agent.name,
+                        agent_no=f"Agent-{project.id}-{idx + 1}-{uuid.uuid4().hex[:6]}",
+                        duty=role,
+                        detail=metaso_spec.get("description", source_agent.detail),
+                        avatar=source_agent.avatar,
+                        source_type=Agent.SourceType.METASO,
+                        runtime_agent_id=runtime_id,
+                        knowledge_collection=runtime_id.replace("-", "_"),
+                        knowledge_initialized=False,
+                        profile_json={
+                            "tags": new_tags,
+                            "domains": new_domains,
+                            "system_prompt": metaso_spec.get(
+                                "system_prompt",
+                                source_agent.profile_json.get("system_prompt", ""),
+                            ),
+                            "search_query": metaso_spec.get(
+                                "search_query",
+                                source_agent.profile_json.get("search_query", ""),
+                            ),
+                            "assigned_requirements": metaso_spec.get(
+                                "assigned_requirements", [],
+                            ),
+                            "priority": metaso_spec.get("priority", "medium"),
+                            "mcp_configs": metaso_spec.get(
+                                "mcp_configs",
+                                source_agent.profile_json.get("mcp_configs", []),
+                            ),
+                            "skills_search_queries": metaso_spec.get(
+                                "skills_search_queries",
+                                source_agent.profile_json.get("skills_search_queries", []),
+                            ),
+                            "skill_ids": metaso_spec.get(
+                                "skill_ids",
+                                source_agent.profile_json.get("skill_ids", []),
+                            ),
+                            "source_agent_id": source_agent.id,
+                        },
+                        tags=new_tags,
+                        domains=new_domains,
+                        tenant=tenant,
+                    )
+                    created_agents.append(agent)
 
                 else:
                     continue
