@@ -18,6 +18,8 @@ import json
 import logging
 import os
 import re
+import stat
+import subprocess
 import time
 from typing import Any, TYPE_CHECKING
 
@@ -123,6 +125,8 @@ class AcceptanceValidator:
         requirement: str,
         shared_dir: str = "",
         service_url: str | None = None,
+        agent_instances: dict[str, Any] | None = None,
+        executor: Any | None = None,
     ) -> None:
         self.config = config
         self.workspace = workspace
@@ -131,6 +135,145 @@ class AcceptanceValidator:
         self.requirement = requirement
         self._shared_dir = shared_dir
         self._service_url = service_url
+        self._agent_instances = agent_instances or {}
+        self._executor = executor
+        self._readonly_active = False
+
+    # ------------------------------------------------------------------
+    # Workspace read-only protection
+    # ------------------------------------------------------------------
+
+    def _make_workspace_readonly(self) -> None:
+        """Remove write permission from workspace files (OS-level).
+
+        This is the only reliable way to prevent the LLM from modifying
+        code during acceptance — ``disallowed_tools`` and prompt rules
+        can be bypassed via Bash (sed, echo >, etc.).
+
+        A tmp directory is left writable for tool scratch space.
+        """
+        repo_dir = self.workspace.repo_dir
+        if not repo_dir or not os.path.isdir(repo_dir):
+            return
+
+        # Create a writable scratch area for acceptance tools
+        scratch = os.path.join(repo_dir, ".acceptance_scratch")
+        os.makedirs(scratch, exist_ok=True)
+
+        for root, dirs, files in os.walk(repo_dir):
+            # Skip .git internals (locks etc.) and scratch dir
+            rel = os.path.relpath(root, repo_dir)
+            if rel == ".acceptance_scratch" or rel.startswith(
+                ".acceptance_scratch" + os.sep
+            ):
+                continue
+            if "/.git" in root or root.endswith("/.git") or rel == ".git" or rel.startswith(".git" + os.sep):
+                continue
+
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                try:
+                    st = os.stat(fpath)
+                    # Remove write bits (owner, group, other)
+                    os.chmod(fpath, st.st_mode & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
+                except OSError:
+                    pass
+
+            for dname in dirs:
+                if dname in (".git", ".acceptance_scratch", "node_modules"):
+                    continue
+                dpath = os.path.join(root, dname)
+                try:
+                    st = os.stat(dpath)
+                    os.chmod(dpath, st.st_mode & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
+                except OSError:
+                    pass
+
+        self._readonly_active = True
+        logger.info("Workspace set to read-only: %s", repo_dir)
+
+    def _restore_workspace_writable(self) -> None:
+        """Restore write permissions after acceptance completes."""
+        if not self._readonly_active:
+            return
+        repo_dir = self.workspace.repo_dir
+        if not repo_dir or not os.path.isdir(repo_dir):
+            return
+
+        for root, dirs, files in os.walk(repo_dir):
+            rel = os.path.relpath(root, repo_dir)
+            if rel == ".acceptance_scratch" or rel.startswith(
+                ".acceptance_scratch" + os.sep
+            ):
+                continue
+            if "/.git" in root or root.endswith("/.git") or rel == ".git" or rel.startswith(".git" + os.sep):
+                continue
+
+            for dname in dirs:
+                if dname in (".git", ".acceptance_scratch", "node_modules"):
+                    continue
+                dpath = os.path.join(root, dname)
+                try:
+                    os.chmod(dpath, os.stat(dpath).st_mode | stat.S_IWUSR)
+                except OSError:
+                    pass
+
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                try:
+                    os.chmod(fpath, os.stat(fpath).st_mode | stat.S_IWUSR)
+                except OSError:
+                    pass
+
+        # Clean up scratch dir
+        scratch = os.path.join(repo_dir, ".acceptance_scratch")
+        if os.path.isdir(scratch):
+            import shutil
+            shutil.rmtree(scratch, ignore_errors=True)
+
+        self._readonly_active = False
+        logger.info("Workspace write permissions restored: %s", repo_dir)
+
+    # ------------------------------------------------------------------
+    # Service pre-check
+    # ------------------------------------------------------------------
+
+    async def _verify_service_alive(self) -> str | None:
+        """Pre-check that ``_service_url`` is actually reachable.
+
+        Returns:
+            Curl output proving the service responds, or None if
+            unreachable / no service URL configured.
+        """
+        if not self._service_url:
+            return None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "curl", "-sf", "--max-time", "10", self._service_url,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await asyncio.wait_for(
+                proc.communicate(), timeout=15,
+            )
+            if proc.returncode == 0:
+                body = stdout.decode("utf-8", errors="replace")[:500]
+                logger.info(
+                    "Service alive at %s (%d bytes)",
+                    self._service_url, len(stdout),
+                )
+                return body
+            logger.warning(
+                "Service at %s returned rc=%d",
+                self._service_url, proc.returncode,
+            )
+            return None
+        except Exception:
+            logger.warning(
+                "Service pre-check failed for %s",
+                self._service_url, exc_info=True,
+            )
+            return None
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -191,6 +334,18 @@ class AcceptanceValidator:
         cli_config = dict(llm_config)
         cli_config["disable_thinking"] = True
 
+        # ── Pre-check: verify running service is reachable ────
+        service_proof: str | None = None
+        if self._service_url:
+            service_proof = await self._verify_service_alive()
+            if not service_proof:
+                logger.warning(
+                    "Service URL %s is not reachable, clearing",
+                    self._service_url,
+                )
+                # Don't tell the LLM about a dead service URL
+                self._service_url = None
+
         # ── Phase 1: Acceptance Preparation ─────────────────────
         # Prep is ALWAYS lightweight: install validation tools only.
         # Service startup is handled by the orchestrator's
@@ -209,6 +364,7 @@ class AcceptanceValidator:
         if self._service_url:
             prep_summary = (
                 f"PREP_COMPLETE (service at {self._service_url})\n"
+                f"- Service verified: {(service_proof or '')[:200]}\n"
                 f"- {prep_result.get('summary', '')}\n"
             )
         elif not prep_result["success"]:
@@ -227,6 +383,11 @@ class AcceptanceValidator:
             }
         else:
             prep_summary = prep_result["summary"]
+
+        # ── Make workspace read-only (OS-level enforcement) ───
+        # disallowed_tools is unreliable — LLM can bypass via Bash.
+        # chmod is the only hard guarantee that code won't be modified.
+        self._make_workspace_readonly()
 
         # ── Phase 2: Acceptance Validation ──────────────────────
         try:
@@ -256,6 +417,10 @@ class AcceptanceValidator:
                 "score": 0,
                 "recommendations": [str(exc)],
             }
+        finally:
+            # ALWAYS restore write permissions — even on error/timeout.
+            # Subsequent fix rounds need to modify code.
+            self._restore_workspace_writable()
 
         if not full_text.strip():
             logger.warning("Acceptance: validation returned empty text")
@@ -277,6 +442,20 @@ class AcceptanceValidator:
 
         # ── Deterministic score: override LLM's subjective number ──
         self._recalculate_score(acceptance)
+
+        # ── Acceptance Roundtable: git blame + ask_peer ──────────
+        # When agents are still alive, ask responsible agents about
+        # failures via A2A before returning the final result.
+        if (
+            self._agent_instances
+            and self._executor
+            and acceptance.get("score", 0) < 0.9
+        ):
+            roundtable_issues = await self._acceptance_roundtable(
+                acceptance, full_text,
+            )
+            if roundtable_issues:
+                acceptance["roundtable_issues"] = roundtable_issues
 
         # Emit final acceptance status via SSE
         score = acceptance.get("score", 0)
@@ -307,6 +486,173 @@ class AcceptanceValidator:
             acceptance["report_s3_key"] = report_s3_key
 
         return acceptance
+
+    # ------------------------------------------------------------------
+    # Acceptance Roundtable: git blame + ask_peer
+    # ------------------------------------------------------------------
+
+    async def _acceptance_roundtable(
+        self,
+        acceptance: dict[str, Any],
+        validation_text: str,
+    ) -> list[dict[str, Any]]:
+        """Ask responsible agents about issues found during validation.
+
+        For each failed requirement, uses ``git blame`` to identify the
+        agent that authored the relevant code, then sends an A2A peer
+        query asking the agent to explain and fix the issue.
+
+        Args:
+            acceptance: Acceptance result dict with ``per_requirement``.
+            validation_text: Raw validation output text.
+
+        Returns:
+            List of issue dicts with agent responses.
+        """
+        per_req = acceptance.get("per_requirement", {})
+        issues: list[dict[str, Any]] = []
+
+        for rid, rdata in per_req.items():
+            if not isinstance(rdata, dict):
+                continue
+            if rdata.get("passed"):
+                continue
+
+            reason = rdata.get("reason", "未通过验收")
+            file_hint = rdata.get("file", "")
+            line_hint = rdata.get("line", 0)
+
+            issue: dict[str, Any] = {
+                "requirement_id": rid,
+                "reason": reason,
+                "file": file_hint,
+                "agent_id": None,
+                "agent_response": None,
+            }
+
+            # Attempt git blame to find the responsible agent
+            agent_id = None
+            if file_hint and os.path.isfile(
+                os.path.join(self.workspace.repo_dir, file_hint)
+            ):
+                blame_line = max(1, int(line_hint or 1))
+                try:
+                    blame_out = subprocess.run(
+                        [
+                            "git", "blame", "-e",
+                            "-L", f"{blame_line},{blame_line + 5}",
+                            "--", file_hint,
+                        ],
+                        cwd=self.workspace.repo_dir,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    if blame_out.returncode == 0:
+                        agent_id = self._extract_agent_from_blame(
+                            blame_out.stdout,
+                        )
+                except Exception:
+                    logger.debug(
+                        "git blame failed for %s:%s", file_hint, blame_line,
+                        exc_info=True,
+                    )
+
+            # Fallback: look up the agent assigned to this requirement
+            if not agent_id:
+                agent_id = self._find_agent_for_requirement(rid)
+
+            issue["agent_id"] = agent_id
+
+            # Send A2A peer query to the responsible agent
+            if agent_id and agent_id in self._agent_instances:
+                inst = self._agent_instances[agent_id]
+                question = (
+                    f"验收发现问题（需求 [{rid}]）：{reason}\n"
+                )
+                if file_hint:
+                    question += f"相关文件：{file_hint}"
+                    if line_hint:
+                        question += f":{line_hint}"
+                    question += "\n"
+                question += (
+                    "请分析问题原因并修复。修复后 git push。"
+                )
+                try:
+                    response = await self._ask_agent(inst, question)
+                    issue["agent_response"] = response
+                    logger.info(
+                        "Roundtable: agent %s responded to [%s] (%d chars)",
+                        agent_id, rid, len(response or ""),
+                    )
+                except Exception:
+                    logger.warning(
+                        "Roundtable: failed to query agent %s for [%s]",
+                        agent_id, rid, exc_info=True,
+                    )
+
+            issues.append(issue)
+            if len(issues) >= 5:
+                break
+
+        return issues
+
+    @staticmethod
+    def _extract_agent_from_blame(blame_text: str) -> str | None:
+        """Extract agent_id from git blame output.
+
+        Agent commits use ``user.email = "{agent_id}@hivecore"``.
+
+        Args:
+            blame_text: Raw ``git blame -e`` output.
+
+        Returns:
+            Agent ID string, or None if not found.
+        """
+        # Pattern: <agent-id@hivecore>
+        match = re.search(r"<([^@]+)@hivecore>", blame_text)
+        return match.group(1) if match else None
+
+    def _find_agent_for_requirement(self, req_id: str) -> str | None:
+        """Look up the agent assigned to a requirement via task_board.
+
+        Args:
+            req_id: Requirement / node ID.
+
+        Returns:
+            Agent ID, or None.
+        """
+        for agent_id, board in self.task_board.agent_boards.items():
+            if hasattr(board, "tasks") and req_id in board.tasks:
+                return agent_id
+        return None
+
+    async def _ask_agent(
+        self, inst: Any, question: str,
+    ) -> str | None:
+        """Send a peer query to an agent via A2A and return the answer.
+
+        Args:
+            inst: Agent instance with ``.url`` and ``.agent_id`` attrs.
+            question: Question text to send.
+
+        Returns:
+            Agent's text response, or None on failure.
+        """
+        try:
+            result = await self._executor.execute_node(
+                node_id=f"roundtable-{inst.agent_id}",
+                agent_url=inst.url,
+                agent_role=getattr(inst, "role", "agent"),
+                context=question,
+                metadata={"type": "peer_query", "from_agent": "acceptance"},
+            )
+            return result.get("output_text", "")
+        except Exception:
+            logger.warning(
+                "ask_agent failed for %s", inst.agent_id, exc_info=True,
+            )
+            return None
 
     # ------------------------------------------------------------------
     # Phase 1: Preparation
@@ -621,10 +967,13 @@ class AcceptanceValidator:
             "You are a QA acceptance validator. Your job is to TEST "
             "and EVALUATE, not to fix or modify code.\n\n"
             "## ABSOLUTE RULES\n\n"
-            "- **NEVER modify any project files** — no sed, cat >, "
-            "echo >, mv, cp, mkdir, chmod on project files\n"
-            "- **NEVER start or restart services** — no `node xxx &`, "
-            "`npm start`, `python xxx &`, `pkill`\n"
+            "⚠️ The workspace is **READ-ONLY** (enforced at OS level). "
+            "Any attempt to write files WILL fail with Permission Denied. "
+            "Do not waste turns trying to modify code.\n\n"
+            "- **NEVER modify any project files** — the filesystem is "
+            "read-only, all writes will fail\n"
+            "- **NEVER start or restart services** — if a service URL is "
+            "provided below, use it directly; do NOT run your own server\n"
             "- **ONLY use**: Read, Grep, Glob, curl, and headless "
             "browser (Playwright) for testing\n"
             "- If a service is not running, report it as a failure — "
@@ -636,12 +985,21 @@ class AcceptanceValidator:
             val_prompt += f"## Project Type\n\n{artifact_desc}\n\n"
         if self._service_url:
             val_prompt += (
-                f"## Running Service\n\n"
-                f"The project service is already running at:\n"
-                f"**{self._service_url}**\n\n"
-                f"It has been verified working by the self-test agent. "
-                f"Use `curl {self._service_url}` or a headless browser "
-                f"to test it directly. Do NOT restart or rebuild.\n\n"
+                f"## Running Service (VERIFIED — USE THIS)\n\n"
+                f"The project service is **already running** at:\n"
+                f"```\n{self._service_url}\n```\n\n"
+                f"We verified it JUST NOW with `curl` and it responded "
+                f"successfully. You MUST use this URL for all testing.\n\n"
+                f"**Rules for the running service**:\n"
+                f"- Use `curl {self._service_url}` or a headless browser "
+                f"to test it directly\n"
+                f"- Do NOT start, restart, or rebuild any service\n"
+                f"- Do NOT run `npm start`, `node`, `python -m http.server`, "
+                f"or ANY server command\n"
+                f"- If you need to test API endpoints, use "
+                f"`curl {self._service_url}/your-endpoint`\n"
+                f"- If you need to test a web page, navigate the browser "
+                f"to `{self._service_url}`\n\n"
             )
         if prep_summary:
             val_prompt += (

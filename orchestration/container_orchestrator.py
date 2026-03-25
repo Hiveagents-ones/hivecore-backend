@@ -3088,6 +3088,11 @@ class ContainerOrchestrator:
         self.sse.on_execution_started()
 
         try:
+            # Continuous Roundtable state: track whether agents are
+            # still alive from the previous round so fix rounds can
+            # push tasks directly instead of restarting everything.
+            _agents_alive = False
+
             for round_num in range(1, self.max_rounds + 1):
                 self.sse.on_progress(
                     phase="round_start",
@@ -3097,13 +3102,25 @@ class ContainerOrchestrator:
                     "=== Round %d/%d ===", round_num, self.max_rounds
                 )
 
-                round_result = await self._execute_single_round(
-                    current_graph_data,
-                    agent_configs,
-                    llm_config,
-                    acceptance_feedback,
-                    round_num,
-                )
+                if _agents_alive and self._agent_instances:
+                    # Continuous roundtable: agents still running —
+                    # execute a lightweight fix round.
+                    round_result = await self._execute_fix_round(
+                        current_graph_data,
+                        agent_configs,
+                        llm_config,
+                        acceptance_feedback,
+                        round_num,
+                    )
+                else:
+                    # First round or full restart — complete execution.
+                    round_result = await self._execute_single_round(
+                        current_graph_data,
+                        agent_configs,
+                        llm_config,
+                        acceptance_feedback,
+                        round_num,
+                    )
                 rounds_history.append(round_result)
 
                 # Emit round_completed for frontend real-time visibility
@@ -3203,10 +3220,19 @@ class ContainerOrchestrator:
                         round_num, score * 100, len(acceptance_feedback),
                     )
 
-                    # Cleanup for next round.
-                    # Score >= 50%: keep code, fix incrementally.
-                    # Score < 50%: code is fundamentally broken, start fresh.
-                    await self._cleanup_round(preserve_code=score >= 0.5)
+                    # Continuous Roundtable cleanup strategy:
+                    # Score >= 50%: keep agents alive + keep code (fix round)
+                    # Score < 50%: code fundamentally broken, full restart
+                    if score >= 0.5:
+                        _agents_alive = True
+                        await self._cleanup_round(
+                            preserve_code=True, keep_agents=True,
+                        )
+                    else:
+                        _agents_alive = False
+                        await self._cleanup_round(
+                            preserve_code=False, keep_agents=False,
+                        )
                 else:
                     logger.info(
                         "Round %d scored %.0f%%, max rounds reached",
@@ -3465,7 +3491,322 @@ class ContainerOrchestrator:
 
         return round_result
 
-    async def _cleanup_round(self, *, preserve_code: bool = False) -> None:
+    # ------------------------------------------------------------------
+    # Continuous Roundtable: fix round (agents stay alive)
+    # ------------------------------------------------------------------
+
+    async def _execute_fix_round(
+        self,
+        fix_graph_data: dict,
+        agent_configs: list[dict],
+        llm_config: dict,
+        acceptance_feedback: list[str] | None,
+        round_num: int,
+    ) -> dict[str, Any]:
+        """Execute a fix round without restarting agents.
+
+        Agents are still running from the previous round.  This method:
+        1. Runs an optional fix-consensus among agents
+        2. Pushes fix tasks to running agents' boards
+        3. Waits for completion
+        4. Re-merges into delivery
+        5. Re-starts services
+        6. Re-runs acceptance
+
+        Args:
+            fix_graph_data: Graph containing only failed requirements.
+            agent_configs: Agent configuration list (for config_map).
+            llm_config: LLM configuration dict.
+            acceptance_feedback: Feedback strings from previous round.
+            round_num: Current round number.
+
+        Returns:
+            Round result dict (same schema as ``_execute_single_round``).
+        """
+        from hivecore_core.ones.task_board import TaskItem
+
+        self.config["_current_round"] = round_num
+        self._current_round = round_num
+
+        round_result: dict[str, Any] = {
+            "round": round_num,
+            "execution_ok": False,
+            "success": False,
+            "outputs": [],
+            "acceptance": {},
+            "files": [],
+            "s3_keys": {},
+        }
+
+        # Inject feedback into config
+        self.config["acceptance_feedback"] = acceptance_feedback
+        self.config["_incremental_round"] = True
+
+        self.sse.on_progress(
+            phase="fix_round",
+            message=(
+                f"[Round {round_num}] Fix round — agents still alive, "
+                "pushing fix tasks..."
+            ),
+        )
+
+        # --- Step 1: Fix consensus (optional, lightweight) ---
+        nodes = fix_graph_data.get("nodes", [])
+        work_nodes = [
+            n for n in nodes
+            if not (n.get("metadata", {}) or {}).get("is_scaffold")
+        ]
+        config_map = {c["agent_id"]: c for c in agent_configs}
+
+        if len(work_nodes) > 1:
+            _, _ = await self._run_consensus(
+                work_nodes, config_map, llm_config,
+                acceptance_feedback=acceptance_feedback,
+            )
+
+        # --- Step 2: Push fix tasks to still-running agents ---
+        all_outputs: list[dict] = []
+        completed: set[str] = set()
+
+        # Reset task boards for the new round
+        self.task_board.global_tasks.clear()
+        self.task_board.agent_boards.clear()
+        self._subtask_to_reqs.clear()
+        self._req_to_subtasks.clear()
+
+        # Populate global task board
+        for node in nodes:
+            nid = node.get("node_id", "")
+            req_text = node.get("requirement", "")
+            if isinstance(req_text, dict):
+                req_text = (
+                    req_text.get("description")
+                    or req_text.get("notes")
+                    or str(req_text)
+                )
+            agent_ids = (
+                node.get("assigned_agent_ids")
+                or node.get("agent_ids")
+                or []
+            )
+            agent_id = agent_ids[0] if agent_ids else "unassigned"
+            meta = node.get("metadata", {}) or {}
+            role = meta.get("agent_name", agent_id)
+            task_item = TaskItem(task_id=nid, description=req_text[:300])
+            self.task_board.assign_task_to_agent(task_item, agent_id, role)
+
+        # Skip scaffold nodes (already done in round 1)
+        agent_tasks_map: dict[str, list[dict]] = {}
+        for node in work_nodes:
+            nid = node.get("node_id", "")
+            aids = (
+                node.get("assigned_agent_ids")
+                or node.get("agent_ids")
+                or []
+            )
+            agent_id = aids[0] if aids else ""
+            if not agent_id or agent_id not in self._agent_instances:
+                continue
+
+            req_text = node.get("requirement", "")
+            if isinstance(req_text, dict):
+                req_text = (
+                    req_text.get("description")
+                    or req_text.get("notes")
+                    or str(req_text)
+                )
+            task_dict = {
+                "task_id": nid,
+                "description": req_text[:500],
+                "status": "pending",
+            }
+            agent_tasks_map.setdefault(agent_id, []).append(task_dict)
+
+        # Push tasks to agents
+        push_coros = []
+        for aid, task_list in agent_tasks_map.items():
+            inst = self._agent_instances.get(aid)
+            if inst:
+                push_coros.append(
+                    self.executor.push_tasks_to_agent(inst.url, task_list)
+                )
+        if push_coros:
+            await asyncio.gather(*push_coros, return_exceptions=True)
+            logger.info(
+                "Fix round: pushed tasks to %d agent(s)", len(push_coros),
+            )
+
+        # --- Step 3: Trigger execution + wait for completion ---
+        async def _on_fix_task_complete(
+            board_task_id: str, data: dict,
+        ) -> None:
+            completed.add(board_task_id)
+            self.sse.on_topology_update(board_task_id, "completed")
+            if board_task_id in self.task_board.global_tasks:
+                self.task_board.global_tasks[board_task_id].complete(
+                    str(data.get("output", ""))[:200]
+                )
+            all_outputs.append({
+                "node_id": board_task_id,
+                "agent_role": agent_tasks_map.get(board_task_id, [{}])[0].get(
+                    "task_id", ""
+                ) if board_task_id in agent_tasks_map else "",
+                "success": True,
+                "output_text": str(data.get("output", ""))[:10_000],
+                "artifacts": [],
+                "usage": data.get("usage", {}),
+                "error": "",
+            })
+            self._accumulate_usage(data.get("usage", {}))
+
+        async def _on_fix_task_failed(
+            board_task_id: str, data: dict,
+        ) -> None:
+            self.sse.on_topology_update(board_task_id, "failed")
+            if board_task_id in self.task_board.global_tasks:
+                self.task_board.global_tasks[board_task_id].fail(
+                    str(data.get("error", ""))[:200]
+                )
+            all_outputs.append({
+                "node_id": board_task_id,
+                "agent_role": "",
+                "success": False,
+                "output_text": "",
+                "artifacts": [],
+                "usage": data.get("usage", {}),
+                "error": str(data.get("error", ""))[:2000],
+            })
+            self._accumulate_usage(data.get("usage", {}))
+
+        board_coros = []
+        for aid in agent_tasks_map:
+            inst = self._agent_instances.get(aid)
+            if not inst:
+                continue
+            context = self._build_context(
+                {"requirement": self.requirement, "metadata": {}},
+                self.requirement,
+                all_outputs,
+            )
+            board_coros.append(
+                self.executor.execute_board(
+                    agent_url=inst.url,
+                    agent_role=inst.role,
+                    context=context,
+                    on_task_complete=_on_fix_task_complete,
+                    on_task_failed=_on_fix_task_failed,
+                )
+            )
+
+        if board_coros:
+            await asyncio.gather(*board_coros, return_exceptions=True)
+
+        round_result["outputs"] = all_outputs
+        succeeded = [o for o in all_outputs if o["success"]]
+        if not succeeded:
+            round_result["acceptance"] = {
+                "status": "failed",
+                "score": 0,
+                "recommendations": [
+                    f"Fix round: all tasks failed"
+                ],
+            }
+            return round_result
+
+        round_result["execution_ok"] = True
+        service_url: str | None = None
+
+        # --- Step 4: Re-merge into delivery ---
+        if self._use_delivery_repo:
+            self.sse.on_topology_update("accept-main", "running")
+            self.sse.on_progress(
+                phase="merging",
+                message=f"[Round {round_num}] Re-merging delivery...",
+            )
+            delivery_dir = self.workspace.clone_for_acceptance(
+                "/workspace/delivery"
+            )
+            self.workspace.repo_dir = delivery_dir
+            self._post_merge_agent_work(delivery_dir)
+
+            # --- Step 5: Re-start services ---
+            _STARTUP_MAX_RETRIES = 3
+            if not self.skip_acceptance:
+                for _startup_attempt in range(_STARTUP_MAX_RETRIES):
+                    svc_url, svc_err = await self._start_services()
+                    if svc_url:
+                        service_url = svc_url
+                        break
+                    if not svc_err or "not found" in svc_err:
+                        break
+                    logger.warning(
+                        "Fix round startup attempt %d/%d failed: %s",
+                        _startup_attempt + 1,
+                        _STARTUP_MAX_RETRIES,
+                        svc_err[:200],
+                    )
+                    fixed = await self._request_env_fix(svc_err)
+                    if not fixed:
+                        break
+                    self._post_merge_agent_work(delivery_dir)
+
+                if not service_url:
+                    service_url = await self._run_self_test(llm_config)
+
+        # --- Step 6: Re-run acceptance ---
+        if self.skip_acceptance:
+            acceptance = {
+                "status": "skipped", "score": 1.0, "recommendations": [],
+            }
+        else:
+            self.sse.on_progress(
+                phase="acceptance",
+                message=f"[Round {round_num}] Re-running acceptance...",
+            )
+            acceptance_config = self.config.get("acceptance_llm_config")
+            if acceptance_config and acceptance_config.get("anthropic_api_key"):
+                acceptance_llm = dict(llm_config)
+                acceptance_llm.update(acceptance_config)
+            else:
+                acceptance_llm = llm_config
+            acceptance = await self._run_acceptance(
+                acceptance_llm, service_url=service_url,
+            )
+
+        self.sse.on_topology_update("accept-main", "completed")
+        round_result["acceptance"] = acceptance
+        score = acceptance.get("score", 0)
+
+        # Upload artifacts
+        self.sse.on_topology_update("deliver-main", "running")
+        self.sse.on_progress(
+            phase="uploading",
+            message=f"[Round {round_num}] Uploading artifacts...",
+        )
+        if self._use_delivery_repo:
+            files = self.workspace.list_files(self.workspace.repo_dir)
+        else:
+            files = self.workspace.list_merged_files()
+        round_result["files"] = files
+
+        s3_keys, file_details = await self._upload_to_s3(files)
+        round_result["s3_keys"] = s3_keys
+        round_result["file_details"] = file_details
+        self.sse.on_topology_update("deliver-main", "completed")
+
+        round_result["success"] = (
+            acceptance.get("status") in ("passed", "skipped")
+            or score >= self.ACCEPTANCE_THRESHOLD
+        )
+
+        return round_result
+
+    async def _cleanup_round(
+        self,
+        *,
+        preserve_code: bool = False,
+        keep_agents: bool = False,
+    ) -> None:
         """Clean up between retry rounds.
 
         Args:
@@ -3473,15 +3814,24 @@ class ContainerOrchestrator:
                 clean up worktrees/agents. Agents in the next round work
                 on top of existing code (incremental fix). If False,
                 delete everything and start from scratch.
+            keep_agents: If True, do **not** stop agent processes or
+                clear ``_agent_instances``.  Used in continuous-roundtable
+                mode so fix rounds can push tasks to still-running agents.
         """
-        # Stop all running agent processes
-        instances = list(self._agent_instances.values())
-        if instances:
-            await self.launcher.stop_all(instances)
-        self._agent_instances.clear()
+        if not keep_agents:
+            # Stop all running agent processes
+            instances = list(self._agent_instances.values())
+            if instances:
+                await self.launcher.stop_all(instances)
+            self._agent_instances.clear()
 
-        # Reset launcher port counter
-        self.launcher._next_port = self.launcher.base_port
+            # Reset launcher port counter
+            self.launcher._next_port = self.launcher.base_port
+        else:
+            logger.info(
+                "Continuous roundtable: keeping %d agent(s) alive",
+                len(self._agent_instances),
+            )
 
         if self._use_delivery_repo:
             self.workspace.cleanup_clones()
@@ -8479,6 +8829,8 @@ class ContainerOrchestrator:
                 requirement=self.requirement,
                 shared_dir=self._shared_dir,
                 service_url=service_url,
+                agent_instances=self._agent_instances,
+                executor=self.executor,
             )
             result = await validator.run(llm_config)
 
