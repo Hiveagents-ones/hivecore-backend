@@ -61,8 +61,9 @@ def _call_llm_simple(system_prompt: str, user_prompt: str) -> str:
             max_tokens=1024,
             system=system_prompt,
             messages=messages,
+            thinking={"type": "disabled"},
         )
-        return resp.content[0].text if resp.content else ""
+        return next((b.text for b in resp.content if b.type == "text"), "")
 
     elif provider in ("openai",):
         from openai import OpenAI

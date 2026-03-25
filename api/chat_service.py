@@ -1106,8 +1106,8 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                         tools=tools,
                         tool_choice=self._get_tool_choice({"type": "any"}),
                     )
-                    if self._supports_thinking_param():
-                        create_kwargs["thinking"] = {"type": "disabled"}
+                    # Always disable thinking for tool_use — reduces total time by ~50%
+                    create_kwargs["thinking"] = {"type": "disabled"}
                     response = client.messages.create(**create_kwargs)
 
                     # Check if response contains tool_use
