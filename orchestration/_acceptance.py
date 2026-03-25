@@ -194,14 +194,15 @@ class AcceptanceValidator:
         # ── Phase 1: Acceptance Preparation ─────────────────────
         if self._service_url:
             # Service already running from self-test.
-            # Still run prep to install validation tools (puppeteer, etc.)
-            # but tell the LLM NOT to restart the service.
+            # Minimal prep: install validation tools only, no code changes.
             logger.info(
-                "Service at %s, running prep for tool installation only",
+                "Service at %s, running lightweight prep",
                 self._service_url,
             )
             prep_result = await self._run_prep_phase(
                 cli_config, file_list, artifact_desc,
+                max_turns=20,
+                disallowed_tools=["Edit", "Write", "NotebookEdit"],
             )
             prep_summary = (
                 f"PREP_COMPLETE (service via self-test at {self._service_url})\n"
@@ -318,6 +319,8 @@ class AcceptanceValidator:
         cli_config: dict,
         file_list: str,
         artifact_desc: str,
+        max_turns: int = 200,
+        disallowed_tools: list[str] | None = None,
     ) -> dict[str, Any]:
         """Analyze project and set up validation environment.
 
@@ -420,11 +423,12 @@ class AcceptanceValidator:
                 prep_prompt,
                 cwd=self.workspace.repo_dir,
                 model=cli_config.get("model", ""),
-                max_turns=200, idle_timeout=300,
+                max_turns=max_turns, idle_timeout=300,
                 api_key=cli_config.get("anthropic_api_key", ""),
                 base_url=cli_config.get("anthropic_base_url", ""),
                 phase="acceptance-prep",
                 disable_thinking=cli_config.get("disable_thinking", False),
+                disallowed_tools=disallowed_tools,
             )
             prep_text = result.text
             prep_rc = result.return_code
