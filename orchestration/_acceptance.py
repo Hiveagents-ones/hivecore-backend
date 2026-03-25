@@ -192,42 +192,40 @@ class AcceptanceValidator:
         cli_config["disable_thinking"] = True
 
         # ── Phase 1: Acceptance Preparation ─────────────────────
+        # Prep is ALWAYS lightweight: install validation tools only.
+        # Service startup is handled by the orchestrator's
+        # _start_services() before acceptance runs.
+        # Prep must NEVER modify code or start services.
+        svc_msg = (
+            f" (service at {self._service_url})"
+            if self._service_url else ""
+        )
+        logger.info("Running lightweight prep%s", svc_msg)
+        prep_result = await self._run_prep_phase(
+            cli_config, file_list, artifact_desc,
+            max_turns=10,
+            disallowed_tools=["Edit", "Write", "NotebookEdit"],
+        )
         if self._service_url:
-            # Service already running from self-test.
-            # Minimal prep: install validation tools only, no code changes.
-            logger.info(
-                "Service at %s, running lightweight prep",
-                self._service_url,
-            )
-            prep_result = await self._run_prep_phase(
-                cli_config, file_list, artifact_desc,
-                max_turns=20,
-                disallowed_tools=["Edit", "Write", "NotebookEdit"],
-            )
             prep_summary = (
-                f"PREP_COMPLETE (service via self-test at {self._service_url})\n"
+                f"PREP_COMPLETE (service at {self._service_url})\n"
                 f"- {prep_result.get('summary', '')}\n"
             )
-        else:
-            prep_result = await self._run_prep_phase(
-                cli_config, file_list, artifact_desc,
+        elif not prep_result["success"]:
+            self.sse.on_agent_status(
+                self._ACCEPT_NODE, self._ACCEPT_AGENT, "failed",
+                message="验收准备失败",
             )
-
-            if not prep_result["success"]:
-                self.sse.on_agent_status(
-                    self._ACCEPT_NODE, self._ACCEPT_AGENT, "failed",
-                    message="验收环境搭建失败，需要修复",
-                )
-                return {
-                    "status": "env_failed",
-                    "score": 0,
-                    "prep_error": prep_result["error"],
-                    "recommendations": [
-                        "Project environment setup failed. "
-                        "An agent should fix the build/startup issues."
-                    ],
-                }
-
+            return {
+                "status": "env_failed",
+                "score": 0,
+                "prep_error": prep_result["error"],
+                "recommendations": [
+                    "Acceptance prep failed. "
+                    "Agents should fix build/startup issues."
+                ],
+            }
+        else:
             prep_summary = prep_result["summary"]
 
         # ── Phase 2: Acceptance Validation ──────────────────────
@@ -338,81 +336,69 @@ class AcceptanceValidator:
         playwright_status = await self._check_playwright()
 
         # ── LLM-driven prep ───────────────────────────────────────
+        # Prep installs validation tools ONLY. Service startup is
+        # handled by the orchestrator before this phase.
         prep_prompt = (
-            "You are a QA environment engineer. Your job is to analyze "
-            "a project and set up everything needed for a THOROUGH "
-            "acceptance test — then hand off to a validator.\n\n"
+            "You are a QA environment engineer. Your ONLY job is to "
+            "install validation tools needed for acceptance testing. "
+            "Do NOT start services, modify code, or rebuild the project.\n\n"
             f"## Original Requirement\n\n{self.requirement}\n\n"
         )
         if artifact_desc:
             prep_prompt += f"## Project Type\n\n{artifact_desc}\n\n"
         prep_prompt += (
             f"## Files in Project\n\n{file_list}\n\n"
-            "## Your Task\n\n"
-            "Analyze the project files and set up a complete validation "
-            "environment. You MUST install tools and start services — "
-            "do NOT just read files.\n\n"
-            "### Step 1: Identify project type and tech stack\n"
-            "Read key files (package.json, requirements.txt, index.html, "
-            "etc.) to understand what this project is.\n\n"
-            "### Step 2: Validation tools\n"
-            + playwright_status
-            + "\nIf you need additional npm packages for testing, "
-            "install them with the China mirror:\n"
-            "```bash\n"
-            "npm config set registry https://registry.npmmirror.com\n"
-            "export PUPPETEER_DOWNLOAD_BASE_URL=https://cdn.npmmirror.com/binaries/chrome-for-testing\n"
-            "export ELECTRON_MIRROR=https://cdn.npmmirror.com/binaries/electron/\n"
-            "export SASS_BINARY_SITE=https://cdn.npmmirror.com/binaries/node-sass\n"
-            "# pip → Tsinghua mirror\n"
-            "export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple\n"
-            "```\n\n"
-            "**Rules**:\n"
-            "- NEVER use default international sources (npmjs.org, "
-            "playwright.azureedge.net, pypi.org, etc.)\n"
-            "- pip commands must include `--break-system-packages`\n"
-            "- If a tool downloads binaries at install time, check if "
-            "it supports a mirror env var and set it BEFORE installing\n\n"
-            "Note: Project dependencies have already been installed. "
-            "Focus on validation tools.\n\n"
-            "### Step 3: Start services\n"
         )
         if self._service_url:
             prep_prompt += (
-                f"**The service is ALREADY running at {self._service_url}** "
-                f"(started by self-test). Do NOT kill or restart it. "
-                f"Just verify it's reachable with `curl {self._service_url}`.\n\n"
+                f"## Running Service\n\n"
+                f"The service is ALREADY running at **{self._service_url}**. "
+                f"Do NOT kill, restart, or modify it.\n"
+                f"Verify with: `curl -sf {self._service_url}`\n\n"
+            )
+        prep_prompt += (
+            "## Your Task\n\n"
+            "### Step 1: Identify project type\n"
+            "Read key files (package.json, requirements.txt, etc.) "
+            "to understand the tech stack.\n\n"
+            "### Step 2: Install validation tools\n"
+            + playwright_status
+            + "\nIf you need additional testing packages, use China mirrors:\n"
+            "```bash\n"
+            "npm config set registry https://registry.npmmirror.com\n"
+            "export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple\n"
+            "```\n\n"
+            "**Rules**:\n"
+            "- Project dependencies are already installed.\n"
+            "- Only install VALIDATION tools (test runners, assertion libs).\n"
+            "- Do NOT modify any project files.\n"
+            "- Do NOT start or restart services.\n"
+            "- Do NOT use cat > / echo > / mv to write files.\n"
+            "- pip must include `--break-system-packages`\n\n"
+            "### Step 3: Verify readiness\n"
+        )
+        if self._service_url:
+            prep_prompt += (
+                f"Run `curl -sf {self._service_url}` to confirm "
+                "the service is reachable.\n\n"
             )
         else:
             prep_prompt += (
-                "**IMPORTANT**: Before starting any services, ALWAYS kill "
-                "existing processes first:\n"
-                "```bash\n"
-                "pkill -f 'node.*server' || true\n"
-                "pkill -f 'python.*http.server' || true\n"
-                "pkill -f 'npm start' || true\n"
-                "sleep 1\n"
-                "```\n"
-                "Then start the project in the background "
-                "(e.g., `npm start &`, `python -m http.server 8080 &`).\n\n"
+                "Check if any service is already running on common ports "
+                "(3000, 5173, 8080).\n\n"
             )
         prep_prompt += (
-            "### Step 4: Verify environment\n"
-            "Do a quick smoke test to confirm your environment works "
-            "(e.g., curl localhost, take a screenshot, etc.).\n\n"
             "## Output\n\n"
-            "After setup, output a summary:\n"
             "```\n"
             "PREP_COMPLETE\n"
             "- Project type: <type>\n"
-            "- Services running: <list>\n"
-            "- Smoke test: <passed/failed>\n"
+            "- Validation tools: <installed list>\n"
+            "- Service reachable: <yes/no>\n"
             "```\n\n"
-            "If you CANNOT get the project running (build errors, missing "
-            "files, broken code), output:\n"
+            "If validation tools cannot be installed:\n"
             "```\n"
             "PREP_FAILED\n"
-            "- Error: <concise description of what went wrong>\n"
+            "- Error: <what failed>\n"
             "```\n"
         )
 
@@ -497,11 +483,8 @@ class AcceptanceValidator:
         """
         repo_dir = self.workspace.repo_dir
         steps: list[str] = [
-            # Kill stale processes first
-            "pkill -f 'node.*server' 2>/dev/null || true",
-            "pkill -f 'python.*http.server' 2>/dev/null || true",
-            "pkill -f 'npm start' 2>/dev/null || true",
-            "sleep 1",
+            # Do NOT kill running services — the orchestrator
+            # started them deterministically before acceptance.
         ]
 
         # Detect and install based on manifest files

@@ -115,7 +115,7 @@ class TestConsensusLive:
 
         print("\n===== Starting live consensus test (Qwen3.5-plus) =====")
 
-        result = asyncio.get_event_loop().run_until_complete(
+        spec, plans = asyncio.get_event_loop().run_until_complete(
             orch._run_consensus(
                 _work_nodes(),
                 _config_map(),
@@ -124,13 +124,17 @@ class TestConsensusLive:
         )
 
         print(f"\n===== Consensus result =====")
-        print(json.dumps(result, ensure_ascii=False, indent=2) if result else "None")
+        print(json.dumps(spec, ensure_ascii=False, indent=2) if spec else "None")
+        if plans:
+            print(f"\n===== Agent plans ({len(plans)} agents) =====")
+            for aid, p in plans.items():
+                print(f"  {aid}: {len(p.get('subtasks', []))} subtasks")
 
         # --- Assertions ---
-        assert result is not None, "Consensus should produce a result"
+        assert spec is not None, "Consensus should produce a result"
 
         # Should have repos
-        repos = result.get("repos", [])
+        repos = spec.get("repos", [])
         assert len(repos) >= 1, f"Expected at least 1 repo, got {repos}"
         print(f"\n  Repos: {[r.get('name') for r in repos]}")
 
@@ -148,6 +152,25 @@ class TestConsensusLive:
             saved = json.load(f)
         assert "repos" in saved
 
+        # Round 4: Agent plans via tool_use
+        assert plans is not None, "Round 4 should produce agent plans"
+        assert len(plans) >= 1, f"Expected at least 1 agent plan, got {plans}"
+        print(f"\n===== Agent Plans =====")
+        for aid, p in plans.items():
+            subtasks = p.get("subtasks", [])
+            est_files = p.get("estimated_files", [])
+            print(f"\n  [{aid}] {len(subtasks)} subtasks, {len(est_files)} files")
+            for st in subtasks:
+                files = st.get("files", [])
+                reqs = st.get("parent_requirements", [])
+                print(f"    - {st.get('id','?')}: {st.get('description','')[:80]}")
+                if files:
+                    print(f"      files: {', '.join(files)}")
+                if reqs:
+                    print(f"      reqs: {', '.join(reqs)}")
+            # Each plan should have subtasks
+            assert len(subtasks) >= 1, f"Agent {aid} has no subtasks"
+
         print("\n===== PASSED =====")
 
     def test_fix_strategy_with_feedback(self, shared_dir):
@@ -163,7 +186,7 @@ class TestConsensusLive:
 
         print("\n===== Starting fix strategy test (Qwen3.5-plus) =====")
 
-        result = asyncio.get_event_loop().run_until_complete(
+        spec, plans = asyncio.get_event_loop().run_until_complete(
             orch._run_consensus(
                 _work_nodes(),
                 _config_map(),
@@ -173,9 +196,9 @@ class TestConsensusLive:
         )
 
         print(f"\n===== Fix strategy result =====")
-        print(json.dumps(result, ensure_ascii=False, indent=2) if result else "None")
+        print(json.dumps(spec, ensure_ascii=False, indent=2) if spec else "None")
 
-        assert result is not None, "Fix strategy should produce a result"
+        assert spec is not None, "Fix strategy should produce a result"
 
         fix_path = os.path.join(shared_dir, "fix_strategy.json")
         assert os.path.isfile(fix_path), "fix_strategy.json should be written"
@@ -185,5 +208,14 @@ class TestConsensusLive:
         assert not os.path.isfile(spec_path), (
             "project_spec.json should NOT exist in fix mode"
         )
+
+        # Round 4: Agent fix plans via tool_use
+        if plans:
+            print(f"\n===== Fix Plans ({len(plans)} agents) =====")
+            for aid, p in plans.items():
+                subtasks = p.get("subtasks", [])
+                print(f"  [{aid}] {len(subtasks)} subtasks")
+                for st in subtasks[:5]:
+                    print(f"    - {st.get('description', '')[:80]}")
 
         print("\n===== PASSED =====")

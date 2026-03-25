@@ -2486,10 +2486,18 @@ class ContainerOrchestrator:
 
         # Startup documentation requirement
         lines.append(
-            "\n**交付前必做**: 完成编码后，验证项目能 build 和启动，"
-            "然后写 `/workspace/shared/STARTUP.md`（项目类型、安装命令、"
-            "启动命令含端口、环境变量、健康检查 URL）。"
-            "**这对后续的自动验收至关重要。**"
+            "\n**交付前必做**: 完成编码后，运行 build 验证编译通过，"
+            "然后写 `/workspace/shared/startup_manifest.json`：\n"
+            "```json\n"
+            '{"services": [{"name": "my-app", "cwd": "./", '
+            '"install": "npm install", "build": "npm run build", '
+            '"start": "node src/index.js", "port": 3000, '
+            '"health": "/api/health"}]}\n'
+            "```\n"
+            "每个 service 包含：name, cwd(相对 repo 根), "
+            "install, build(可选), start, port, health(健康检查路径)。\n"
+            "**注意：不要启动服务，编排器会根据 manifest 自动启动。"
+            "你只需确保 build 通过即可。**"
         )
 
         # MCP dynamic install protocol
@@ -3349,12 +3357,46 @@ class ContainerOrchestrator:
             # delivery to ensure no code is lost due to push failures.
             self._post_merge_agent_work(delivery_dir)
 
-            # ── Phase D.5: Self-Test (in delivery dir) ────────
-            # Self-test runs in the same /workspace/delivery/ that
-            # acceptance will use, so services stay running and
-            # code fixes persist without re-cloning.
+            # ── Phase D.5: Service Startup ────────────────────
+            # Try deterministic startup from startup_manifest.json.
+            # On failure, feed error to agent for fixing (max 3 retries).
+            # Fall back to LLM self-test as last resort.
+            _STARTUP_MAX_RETRIES = 3
             if not self.skip_acceptance:
-                service_url = await self._run_self_test(llm_config)
+                service_url = None
+                for _startup_attempt in range(_STARTUP_MAX_RETRIES):
+                    svc_url, svc_err = await self._start_services()
+                    if svc_url:
+                        service_url = svc_url
+                        break
+                    if not svc_err or "not found" in svc_err:
+                        # No manifest → skip retry, go to fallback
+                        break
+                    logger.warning(
+                        "Startup attempt %d/%d failed: %s",
+                        _startup_attempt + 1,
+                        _STARTUP_MAX_RETRIES,
+                        svc_err[:200],
+                    )
+                    self.sse.on_progress(
+                        phase="self_test",
+                        message=(
+                            f"服务启动失败 ({_startup_attempt + 1}/"
+                            f"{_STARTUP_MAX_RETRIES})，请求 Agent 修复..."
+                        ),
+                    )
+                    fixed = await self._request_env_fix(svc_err)
+                    if not fixed:
+                        break
+                    # Re-merge after agent fix
+                    self._post_merge_agent_work(delivery_dir)
+
+                if not service_url:
+                    logger.info(
+                        "Deterministic startup failed after retries, "
+                        "falling back to LLM self-test",
+                    )
+                    service_url = await self._run_self_test(llm_config)
         else:
             # Legacy worktree mode: merge agent branches
             self.sse.on_topology_update("accept-main", "running")
@@ -3824,11 +3866,12 @@ class ContainerOrchestrator:
             message=f"Executing {total} task(s)...",
         )
 
-        # --- Phase B.2: Team Consensus (pre-scaffold) ---
+        # --- Phase B.2: Team Consensus + Planning (pre-scaffold) ---
+        consensus_plans = None
         if len(work_nodes) > 1 and not self.config.get(
             "_incremental_round",
         ):
-            project_spec = await self._run_consensus(
+            project_spec, consensus_plans = await self._run_consensus(
                 work_nodes, config_map, llm_config,
             )
             if project_spec and scaffold_node:
@@ -3881,7 +3924,7 @@ class ContainerOrchestrator:
 
         # --- Incremental round: team consensus on fix strategy ---
         if self.config.get("_incremental_round") and len(work_nodes) > 1:
-            await self._run_consensus(
+            _, consensus_plans = await self._run_consensus(
                 work_nodes, config_map, llm_config,
                 acceptance_feedback=self.config.get("acceptance_feedback"),
             )
@@ -4072,9 +4115,57 @@ class ContainerOrchestrator:
         # Work agents can reach it via ask_peer("mcp-agent", ...).
         await self._start_mcp_agent(agent_port_map, llm_config)
 
-        # --- Phase B.5: Planning Phase (agents propose plans, AA reviews) ---
+        # --- Phase B.5: Planning (from consensus or standalone) ---
         enable_planning = self.config.get("enable_planning", True)
-        if enable_planning and ready_agents and work_nodes:
+        agent_plans: dict | None = None
+
+        if consensus_plans:
+            # Convert raw consensus plans to AgentTaskBoard
+            from hivecore_core.ones.task_board import AgentTaskBoard, TaskItem
+            agent_plans = {}
+            for _ap_aid, _ap_data in consensus_plans.items():
+                _ap_cfg = config_map.get(_ap_aid, {})
+                _ap_board = AgentTaskBoard(
+                    agent_id=_ap_aid,
+                    agent_name=_ap_cfg.get("role", _ap_aid),
+                    role=_ap_cfg.get("role", "developer"),
+                )
+                for _st in _ap_data.get("subtasks", []):
+                    _ap_task = TaskItem(
+                        task_id=_st.get("id", f"sub-{_ap_aid}"),
+                        description=_st.get("description", ""),
+                        metadata={
+                            "files": ",".join(_st.get("files", [])),
+                            "depends_on": ",".join(
+                                _st.get("depends_on", [])
+                            ),
+                            "parent_requirements": ",".join(
+                                _st.get("parent_requirements", [])
+                            ),
+                        },
+                    )
+                    _ap_board.add_task(_ap_task)
+                _deps = _ap_data.get("dependencies_on_others", [])
+                # Sanitize: keep only dict entries
+                _deps = [
+                    d for d in _deps
+                    if isinstance(d, dict)
+                ]
+                if _deps:
+                    _ap_board.tasks.setdefault("_meta", TaskItem(
+                        task_id="_meta",
+                        description="Agent dependencies metadata",
+                    ))
+                    _ap_board.tasks["_meta"].metadata["cross_deps"] = (
+                        json.dumps(_deps, ensure_ascii=False)
+                    )
+                agent_plans[_ap_aid] = _ap_board
+            logger.info(
+                "Using consensus plans: %d agent(s)", len(agent_plans),
+            )
+
+        elif enable_planning and ready_agents and work_nodes:
+            # Fallback: standalone planning + AA review
             self.sse.on_progress(
                 phase="planning",
                 message="Agents creating execution plans...",
@@ -4082,60 +4173,62 @@ class ContainerOrchestrator:
             agent_plans = await self._run_planning_phase(
                 work_nodes, config_map, llm_config,
             )
-
             if agent_plans:
                 approved, review_feedback = await self._run_aa_review(
                     agent_plans, llm_config,
                 )
                 if not approved and review_feedback:
                     logger.info("AA review requested adjustments, re-planning")
-                    agent_plans = await self._run_planning_phase(
+                    revised = await self._run_planning_phase(
                         work_nodes, config_map, llm_config,
                         review_feedback=review_feedback,
                     )
+                    if revised:
+                        agent_plans = revised
 
-                # Merge confirmed plans into TaskBoard
-                for agent_id, board in agent_plans.items():
-                    self.task_board.agent_boards[agent_id] = board
+        if agent_plans:
+            # Merge confirmed plans into TaskBoard
+            for agent_id, board in agent_plans.items():
+                self.task_board.agent_boards[agent_id] = board
 
-                # Expand graph: replace requirement nodes with subtask nodes
-                expanded_graph, expanded_work = (
-                    self._expand_graph_with_subtasks(
-                        graph_data, work_nodes, agent_plans, config_map,
-                    )
+            # Expand graph: replace requirement nodes with subtask nodes
+            expanded_graph, expanded_work = (
+                self._expand_graph_with_subtasks(
+                    graph_data, work_nodes, agent_plans, config_map,
                 )
-                # Update graph_data and work_nodes for execution
-                graph_data = expanded_graph
-                work_nodes = expanded_work
-                # Rebuild dep_map from expanded graph
-                expanded_node_ids = {
-                    n.get("node_id", "") for n in graph_data["nodes"]
-                }
-                dep_map = {}
-                for n in graph_data["nodes"]:
-                    nid = n.get("node_id", "")
-                    raw = set(
-                        graph_data["node_dependencies"].get(nid, [])
-                    )
-                    dep_map[nid] = raw & expanded_node_ids
-
-                # Re-emit topology with expanded graph, preserving
-                # already-completed nodes (e.g. scaffold)
-                self.sse.on_topology_init(
-                    graph_data, agent_map, completed_nodes=completed,
-                    round_number=rn, max_rounds=self.max_rounds,
-                    stage_status={"env-init": "completed", "plan-main": "completed"},
-                    requirements_data=getattr(self, "_requirements_data", None),
-                    passed_node_ids=self.config.get("_passed_node_ids", []),
+            )
+            # Update graph_data and work_nodes for execution
+            graph_data = expanded_graph
+            work_nodes = expanded_work
+            # Rebuild dep_map from expanded graph
+            expanded_node_ids = {
+                n.get("node_id", "") for n in graph_data["nodes"]
+            }
+            dep_map = {}
+            for n in graph_data["nodes"]:
+                nid = n.get("node_id", "")
+                raw = set(
+                    graph_data["node_dependencies"].get(nid, [])
                 )
+                dep_map[nid] = raw & expanded_node_ids
 
-                self.sse.on_progress(
-                    phase="planning",
-                    message=(
-                        f"Planning complete: {len(agent_plans)} agent(s), "
-                        f"{len(expanded_work)} subtask(s) to execute"
-                    ),
-                )
+            # Re-emit topology with expanded graph, preserving
+            # already-completed nodes (e.g. scaffold)
+            self.sse.on_topology_init(
+                graph_data, agent_map, completed_nodes=completed,
+                round_number=rn, max_rounds=self.max_rounds,
+                stage_status={"env-init": "completed", "plan-main": "completed"},
+                requirements_data=getattr(self, "_requirements_data", None),
+                passed_node_ids=self.config.get("_passed_node_ids", []),
+            )
+
+            self.sse.on_progress(
+                phase="planning",
+                message=(
+                    f"Planning complete: {len(agent_plans)} agent(s), "
+                    f"{len(expanded_work)} subtask(s) to execute"
+                ),
+            )
 
         # --- Push tasks to agent task boards ---
         # Group work nodes by assigned agent.  Tasks with unmet cross-agent
@@ -5421,13 +5514,19 @@ class ContainerOrchestrator:
         llm_config: dict,
         *,
         acceptance_feedback: list[str] | None = None,
-    ) -> dict[str, Any] | None:
-        """Run Manager-guided Parallel Roundtable consensus.
+    ) -> tuple[dict[str, Any] | None, dict[str, dict] | None]:
+        """Run Manager-guided Parallel Roundtable consensus + planning.
 
-        Agents independently discuss repo structure, tech stack, and
-        interfaces via parallel LLM calls.  A Manager LLM synthesises
-        their views, identifies conflicts, and produces a shared
-        ``project_spec``.
+        Agents discuss architecture and create execution plans via
+        parallel LLM calls.  A Manager LLM synthesises views, resolves
+        conflicts, and produces ``project_spec`` + per-agent plans.
+
+        Rounds:
+            1. Open discussion — architecture + task outline
+            2. Manager synthesis — resolve conflicts, produce spec
+            3. Conflict resolution (conditional)
+            4. Agent planning — detailed subtask plans
+            5. Local validation — file conflict + coverage check
 
         Args:
             work_nodes: Non-scaffold task nodes from the graph.
@@ -5437,20 +5536,28 @@ class ContainerOrchestrator:
                 (retry mode only).
 
         Returns:
-            project_spec dict on success, ``None`` on failure or
-            when only a single agent is present.
+            Tuple of (project_spec, agent_plans_raw).  Either may be
+            ``None`` on failure.
         """
         if len(work_nodes) < 2:
-            return None
+            return None, None
 
         import anthropic
 
         base_url = llm_config.get("anthropic_base_url", "")
         api_key = llm_config.get("anthropic_api_key", "")
-        model = llm_config.get("model", "")
+        # Consensus needs a general-purpose model with strong tool_use,
+        # not a coding-specialized model.  Fall back to env var.
+        model = (
+            self.config.get("consensus_model")
+            or os.environ.get("CONSENSUS_MODEL")
+            or os.environ.get("SANDBOX_CLAUDE_CODE_MODEL")
+            or llm_config.get("model", "")
+        )
         if not base_url or not api_key or not model:
             logger.warning("Consensus: LLM config incomplete, skipping")
-            return None
+            return None, None
+        logger.info("Consensus: using model %s", model)
 
         client = anthropic.AsyncAnthropic(
             base_url=base_url, api_key=api_key,
@@ -5499,7 +5606,7 @@ class ContainerOrchestrator:
             return ""
 
         # --- Gather per-agent info, deduplicate by agent_id ---
-        agent_reqs: dict[str, list[str]] = {}
+        agent_reqs: dict[str, list[tuple[str, str]]] = {}
         unique_agents: list[dict[str, str]] = []
         seen: set[str] = set()
 
@@ -5520,7 +5627,9 @@ class ContainerOrchestrator:
                     or req_text.get("notes")
                     or str(req_text)
                 )
-            agent_reqs.setdefault(aid, []).append(req_text[:500])
+            agent_reqs.setdefault(aid, []).append(
+                (node.get("node_id", ""), req_text[:500])
+            )
             if aid not in seen:
                 seen.add(aid)
                 unique_agents.append({
@@ -5529,7 +5638,7 @@ class ContainerOrchestrator:
                 })
 
         if len(unique_agents) < 2:
-            return None
+            return None, None
 
         # ── Round 1: Open discussion ──────────────────────────────
         self.sse.on_progress(
@@ -5551,7 +5660,8 @@ class ContainerOrchestrator:
             aid = info["agent_id"]
             role = info["role"]
             reqs = "\n".join(
-                f"- {r}" for r in agent_reqs.get(aid, [])
+                f"- [{nid}] {r}"
+                for nid, r in agent_reqs.get(aid, [])
             )
             prompt = (
                 f"# 项目需求\n\n{self.requirement[:2000]}\n\n"
@@ -5565,7 +5675,9 @@ class ContainerOrchestrator:
                 "3. 目录结构：你的文件怎么组织？\n"
                 "4. 接口需求：你需要其他 Agent 提供什么 API？"
                 "你能提供什么 API？\n"
-                "5. 端口和环境变量：你需要什么？\n\n"
+                "5. 端口和环境变量：你需要什么？\n"
+                "6. 子任务分解：列出你计划实现的子任务"
+                "（每个包含描述和涉及的文件路径）\n\n"
                 "请用中文简洁回答，每个议题 2-3 句话。"
                 + feedback_section
             )
@@ -5593,7 +5705,7 @@ class ContainerOrchestrator:
         )
         if not agent_responses:
             logger.warning("Consensus: all agents returned empty, skipping")
-            return None
+            return None, None
 
         # ── Tool schemas for Manager function calling ─────────────
         _consensus_tool = {
@@ -5741,7 +5853,7 @@ class ContainerOrchestrator:
                 "Consensus: manager tool call returned nothing, "
                 "skipping",
             )
-            return None
+            return None, None
 
         # ── Round 3 (if conflicts): focused resolution ────────────
         if manager_data.get("has_conflicts"):
@@ -5821,13 +5933,20 @@ class ContainerOrchestrator:
             consensus = None
             if final_data:
                 consensus = final_data.get("consensus")
-                if not consensus and final_data.get("repos"):
-                    consensus = {
-                        k: v for k, v in final_data.items()
-                        if k not in (
-                            "has_conflicts", "conflicts", "questions",
+                if not consensus or not consensus.get("repos"):
+                    # Model may put repos at top level
+                    if final_data.get("repos"):
+                        consensus = {
+                            k: v for k, v in final_data.items()
+                            if k not in (
+                                "has_conflicts", "conflicts",
+                                "questions",
+                            )
+                        }
+                        logger.info(
+                            "Consensus: extracted from final_data "
+                            "top-level keys",
                         )
-                    }
         else:
             consensus = manager_data.get("consensus")
             self.sse.on_collaboration(
@@ -5839,17 +5958,34 @@ class ContainerOrchestrator:
                 )[:500] if consensus else "",
             )
 
-        # Fallback: if model put repos/api_contracts at top level
-        # instead of nesting under "consensus"
-        if not consensus and isinstance(manager_data, dict):
-            if manager_data.get("repos"):
-                consensus = {
-                    k: v for k, v in manager_data.items()
-                    if k not in ("has_conflicts", "conflicts", "questions")
-                }
+        # ── Multi-layer fallback for consensus extraction ────────
+        def _has_repos(d: dict | None) -> bool:
+            if not d or not isinstance(d, dict):
+                return False
+            return bool(d.get("repos"))
+
+        def _extract_top_level(d: dict) -> dict:
+            return {
+                k: v for k, v in d.items()
+                if k not in (
+                    "has_conflicts", "conflicts", "questions",
+                )
+            }
+
+        if not _has_repos(consensus):
+            # Try: manager_data.consensus (Round 2 may have it)
+            r2_consensus = manager_data.get("consensus") if manager_data else None
+            if _has_repos(r2_consensus):
+                consensus = r2_consensus
                 logger.info(
-                    "Consensus: extracted from top-level keys "
-                    "(repos found at root)",
+                    "Consensus: fell back to Round 2 consensus",
+                )
+            # Try: repos at top level of manager_data
+            elif manager_data and manager_data.get("repos"):
+                consensus = _extract_top_level(manager_data)
+                logger.info(
+                    "Consensus: extracted from manager_data "
+                    "top-level keys",
                 )
 
         if not consensus:
@@ -5858,7 +5994,7 @@ class ContainerOrchestrator:
                 "manager_data keys: %s",
                 list(manager_data.keys()) if manager_data else "None",
             )
-            return None
+            return None, None
 
         # ── Write outputs ─────────────────────────────────────────
         try:
@@ -5892,7 +6028,258 @@ class ContainerOrchestrator:
                 "Consensus: failed to write spec files: %s", exc,
             )
 
-        return consensus
+        # ── Round 4: Agent detailed plans (tool_use) ────────────
+        self.sse.on_progress(
+            phase="consensus",
+            message="团队圆桌讨论 (Round 4: 制定执行计划)...",
+        )
+
+        _plan_tool = {
+            "name": "submit_plan",
+            "description": "提交你的详细执行计划",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "subtasks": {
+                        "type": "array",
+                        "description": "子任务列表",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "description": {"type": "string"},
+                                "parent_requirements": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "对应的需求 ID 列表",
+                                },
+                                "files": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "涉及的文件路径",
+                                },
+                                "depends_on": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "依赖的子任务 ID",
+                                },
+                            },
+                            "required": [
+                                "id", "description",
+                                "parent_requirements", "files",
+                            ],
+                        },
+                    },
+                    "dependencies_on_others": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "agent": {"type": "string"},
+                                "what": {"type": "string"},
+                                "blocking": {"type": "boolean"},
+                            },
+                        },
+                    },
+                    "estimated_files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                },
+                "required": ["subtasks", "estimated_files"],
+            },
+        }
+
+        consensus_json = json.dumps(
+            consensus, ensure_ascii=False, indent=2,
+        )[:2000]
+
+        async def _call_agent_plan_tool(
+            prompt: str, system: str,
+        ) -> dict | None:
+            """Call agent LLM with submit_plan tool (auto)."""
+            max_retries = 3
+            for attempt in range(max_retries):
+                try:
+                    resp = await asyncio.wait_for(
+                        client.messages.create(
+                            model=model,
+                            max_tokens=4096,
+                            system=system,
+                            tools=[_plan_tool],
+                            tool_choice={"type": "auto"},
+                            messages=[
+                                {"role": "user", "content": prompt},
+                            ],
+                        ),
+                        timeout=90,
+                    )
+                    for block in resp.content:
+                        if block.type == "tool_use":
+                            data = block.input
+                            if isinstance(data, str):
+                                data = json.loads(data)
+                            return data
+                    # Fallback: extract from text if no tool_use
+                    text = " ".join(
+                        b.text for b in resp.content
+                        if b.type == "text"
+                    )
+                    if text:
+                        return self._parse_plan_output(text) or None
+                    return None
+                except Exception as exc:
+                    if "429" in str(exc) and attempt < max_retries - 1:
+                        wait = 2 ** attempt + 1
+                        logger.info(
+                            "Plan tool call: 429, retry in %ds "
+                            "(%d/%d)", wait, attempt + 1, max_retries,
+                        )
+                        await asyncio.sleep(wait)
+                        continue
+                    logger.warning(
+                        "Plan tool call failed: %s", exc,
+                    )
+                    return None
+            return None
+
+        async def _agent_plan(
+            info: dict[str, str],
+        ) -> tuple[str, str, dict | None]:
+            aid = info["agent_id"]
+            role = info["role"]
+            reqs = "\n".join(
+                f"- [{nid}] {r}"
+                for nid, r in agent_reqs.get(aid, [])
+            )
+            others = "\n\n".join(
+                f"### {r} ({a})\n{t[:600]}"
+                for a, r, t in round1_results
+                if a != aid and t
+            )
+
+            prompt = (
+                f"## 团队架构共识\n\n"
+                f"```json\n{consensus_json}\n```\n\n"
+                f"## 你负责的需求\n\n{reqs}\n\n"
+            )
+            if others:
+                prompt += (
+                    f"## 其他 Agent 的任务概要\n\n{others}\n\n"
+                )
+            if acceptance_feedback:
+                fb = "\n".join(f"- {f}" for f in acceptance_feedback)
+                prompt += (
+                    "## 上一轮验收反馈\n\n"
+                    f"{fb}\n\n"
+                    "**专注修复失败项。**\n\n"
+                )
+            if self.config.get("_incremental_round"):
+                fl = self._get_workspace_file_list()
+                if fl:
+                    prompt += (
+                        "## 已有代码\n\n"
+                        f"{fl}\n\n"
+                    )
+            prompt += (
+                "## 创建执行计划\n\n"
+                "基于团队共识，使用 submit_plan 工具提交你的详细执行计划。\n"
+                "规则：\n"
+                "- 只规划分配给你的任务\n"
+                "- 具体列出文件路径\n"
+                "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
+                "- 声明对其他 Agent 的依赖\n"
+                "- 最后一个子任务必须是自验证：安装依赖、运行 build "
+                "验证编译通过，然后写 /workspace/shared/startup_manifest.json"
+                "（JSON 格式，包含 services 数组，每个 service 有 "
+                "name/cwd/install/build/start/port/health 字段）。"
+                "不要启动服务，编排器会自动启动\n"
+            )
+            system_prompt = (
+                f"你是 {role}。基于团队圆桌共识，"
+                "创建你的执行计划。必须使用 submit_plan 工具。"
+            )
+            plan_data = await _call_agent_plan_tool(
+                prompt, system=system_prompt,
+            )
+            if plan_data:
+                summary = json.dumps(
+                    plan_data, ensure_ascii=False,
+                )[:500]
+                self.sse.on_collaboration(
+                    sender_agent_id=aid,
+                    sender_role=role,
+                    msg_type="consensus_plan",
+                    content=summary,
+                )
+            return aid, role, plan_data
+
+        plan_results = await asyncio.gather(
+            *[_agent_plan(info) for info in unique_agents],
+        )
+
+        agent_plans_data: dict[str, dict] = {}
+        for aid, role, plan_data in plan_results:
+            if not plan_data or not plan_data.get("subtasks"):
+                continue
+            agent_plans_data[aid] = plan_data
+            logger.info(
+                "[Consensus] %s plan: %d subtasks, %d files",
+                role,
+                len(plan_data.get("subtasks", [])),
+                len(plan_data.get("estimated_files", [])),
+            )
+
+        # ── Local plan validation (no LLM) ──────────────────────
+        if agent_plans_data:
+            all_plan_files: dict[str, list[str]] = {}
+            covered_reqs: set[str] = set()
+            for aid, plan in agent_plans_data.items():
+                for st in plan.get("subtasks", []):
+                    for f in st.get("files", []):
+                        all_plan_files.setdefault(f, []).append(aid)
+                    for pr in st.get("parent_requirements", []):
+                        covered_reqs.add(pr)
+
+            file_conflicts = {
+                f: agents
+                for f, agents in all_plan_files.items()
+                if len(agents) > 1
+            }
+            all_req_ids = {
+                nid
+                for reqs in agent_reqs.values()
+                for nid, _ in reqs
+            }
+            missing_reqs = all_req_ids - covered_reqs
+
+            notes: list[str] = []
+            if file_conflicts:
+                notes.append("文件冲突:")
+                for f, agents in list(file_conflicts.items())[:10]:
+                    notes.append(f"  - {f}: {', '.join(agents)}")
+            if missing_reqs:
+                notes.append(
+                    f"未覆盖需求: {', '.join(missing_reqs)}"
+                )
+            if notes:
+                logger.warning(
+                    "Plan validation: %s", "; ".join(notes),
+                )
+                self.sse.on_collaboration(
+                    sender_agent_id="manager",
+                    sender_role="Manager",
+                    msg_type="consensus_plan_review",
+                    content="\n".join(notes),
+                )
+
+        logger.info(
+            "Consensus+Planning complete: spec=%s, plans=%d",
+            bool(consensus),
+            len(agent_plans_data),
+        )
+
+        return consensus, agent_plans_data or None
 
     def _enhance_scaffold_prompt_with_spec(
         self,
@@ -6152,12 +6539,15 @@ class ContainerOrchestrator:
             'Use the exact IDs from "Your Assigned Requirements" above.\n'
             '- Declare dependencies on other agents if any\n'
             '- **Your LAST subtask MUST be a self-verification task**: '
-            'install all dependencies, run `npm run build` or equivalent, '
-            'start the service, and `curl` to verify it responds. '
-            'If it fails, fix the issue before pushing. '
-            'Then write `/workspace/shared/STARTUP.md` with install commands, '
-            'start commands (with ports), env vars, and health check URLs. '
-            'This is critical for automated acceptance testing.\n'
+            'install dependencies, run `npm run build` or equivalent to '
+            'verify compilation passes. Do NOT start the service — the '
+            'orchestrator handles that. '
+            'Then write `/workspace/shared/startup_manifest.json` with '
+            'structured service info: '
+            '`{"services":[{"name":"...","cwd":"./","install":"npm install",'
+            '"build":"npm run build","start":"node index.js",'
+            '"port":3000,"health":"/"}]}`. '
+            'This is critical for automated service startup.\n'
         )
 
         # ── Helper: parse results into AgentTaskBoard ───────────
@@ -6734,6 +7124,10 @@ class ContainerOrchestrator:
 
             first_ids = agent_first_subtasks.get(agent_id, [])
             for dep in cross_deps:
+                if isinstance(dep, str):
+                    continue  # Skip malformed deps
+                if not isinstance(dep, dict):
+                    continue
                 target_agent = dep.get("agent", "")
                 blocking = dep.get("blocking", False)
                 if not blocking or not target_agent:
@@ -7596,7 +7990,251 @@ class ContainerOrchestrator:
         )
 
     # ------------------------------------------------------------------
-    # Phase D.5: Self-Test
+    # Phase D.5: Deterministic Service Startup
+    # ------------------------------------------------------------------
+
+    async def _start_services(self) -> tuple[str | None, str]:
+        """Start services deterministically from startup_manifest.json.
+
+        Reads the structured manifest written by agents, executes
+        install/build/start commands in order, and health-checks each
+        service.  No LLM involved.
+
+        Returns:
+            Tuple of (service_url, error_message).  error_message is
+            empty on success.
+        """
+        manifest_path = os.path.join(
+            self._shared_dir, "startup_manifest.json",
+        )
+        if not os.path.isfile(manifest_path):
+            logger.info(
+                "startup_manifest.json not found, "
+                "skipping deterministic startup",
+            )
+            return None, "startup_manifest.json not found"
+
+        try:
+            with open(manifest_path, encoding="utf-8") as f:
+                manifest = json.load(f)
+        except (json.JSONDecodeError, OSError) as exc:
+            logger.warning(
+                "Failed to parse startup_manifest.json: %s", exc,
+            )
+            return None, f"Invalid startup_manifest.json: {exc}"
+
+        services = manifest.get("services", [])
+        if not services:
+            logger.warning("startup_manifest.json has no services")
+            return None, "startup_manifest.json has empty services array"
+
+        delivery_dir = self.workspace.repo_dir
+        primary_url = None
+        env = {
+            **os.environ,
+            "NPM_CONFIG_REGISTRY": "https://registry.npmmirror.com",
+            "PIP_INDEX_URL": (
+                "https://pypi.tuna.tsinghua.edu.cn/simple"
+            ),
+        }
+
+        _errors: list[str] = []
+
+        for svc in services:
+            name = svc.get("name", "service")
+            cwd_rel = svc.get("cwd", ".")
+            cwd = os.path.join(delivery_dir, cwd_rel)
+            if not os.path.isdir(cwd):
+                _errors.append(
+                    f"Service '{name}': cwd '{cwd_rel}' not found"
+                )
+                logger.warning(
+                    "[StartService] cwd %s not found, skipping %s",
+                    cwd, name,
+                )
+                continue
+
+            self.sse.on_progress(
+                phase="self_test",
+                message=f"启动服务: {name}...",
+            )
+
+            # ── Install ─────────────────────────────────────────
+            install_cmd = svc.get("install")
+            if install_cmd:
+                logger.info(
+                    "[StartService] %s: install → %s", name, install_cmd,
+                )
+                try:
+                    proc = await asyncio.create_subprocess_shell(
+                        install_cmd,
+                        cwd=cwd, env=env,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    stdout, stderr = await asyncio.wait_for(
+                        proc.communicate(), timeout=180,
+                    )
+                    if proc.returncode != 0:
+                        err = stderr.decode(
+                            "utf-8", errors="replace",
+                        )[:500]
+                        _errors.append(
+                            f"Service '{name}' install failed "
+                            f"(rc={proc.returncode}):\n{err}"
+                        )
+                        logger.warning(
+                            "[StartService] %s install failed (rc=%d): %s",
+                            name, proc.returncode, err,
+                        )
+                except asyncio.TimeoutError:
+                    _errors.append(
+                        f"Service '{name}' install timed out (180s)"
+                    )
+                    logger.warning(
+                        "[StartService] %s install timed out", name,
+                    )
+                except Exception as exc:
+                    _errors.append(
+                        f"Service '{name}' install error: {exc}"
+                    )
+                    logger.warning(
+                        "[StartService] %s install error: %s", name, exc,
+                    )
+
+            # ── Build (optional) ─────────────────────────────────
+            build_cmd = svc.get("build")
+            if build_cmd:
+                logger.info(
+                    "[StartService] %s: build → %s", name, build_cmd,
+                )
+                try:
+                    proc = await asyncio.create_subprocess_shell(
+                        build_cmd,
+                        cwd=cwd, env=env,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    stdout, stderr = await asyncio.wait_for(
+                        proc.communicate(), timeout=120,
+                    )
+                    if proc.returncode != 0:
+                        err = stderr.decode(
+                            "utf-8", errors="replace",
+                        )[:500]
+                        _errors.append(
+                            f"Service '{name}' build failed "
+                            f"(rc={proc.returncode}):\n{err}"
+                        )
+                        logger.warning(
+                            "[StartService] %s build failed (rc=%d): %s",
+                            name, proc.returncode, err,
+                        )
+                except asyncio.TimeoutError:
+                    _errors.append(
+                        f"Service '{name}' build timed out (120s)"
+                    )
+                    logger.warning(
+                        "[StartService] %s build timed out", name,
+                    )
+                except Exception as exc:
+                    _errors.append(
+                        f"Service '{name}' build error: {exc}"
+                    )
+                    logger.warning(
+                        "[StartService] %s build error: %s", name, exc,
+                    )
+
+            # ── Start (background) ───────────────────────────────
+            start_cmd = svc.get("start")
+            port = svc.get("port", 0)
+            health = svc.get("health", "/")
+            if not start_cmd or not port:
+                logger.warning(
+                    "[StartService] %s: missing start or port", name,
+                )
+                continue
+
+            logger.info(
+                "[StartService] %s: start → %s (port %d)",
+                name, start_cmd, port,
+            )
+            try:
+                await asyncio.create_subprocess_shell(
+                    f"nohup {start_cmd} > /tmp/svc-{name}.log 2>&1 &",
+                    cwd=cwd, env=env,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[StartService] %s start error: %s", name, exc,
+                )
+                continue
+
+            # ── Health check ─────────────────────────────────────
+            url = f"http://localhost:{port}{health}"
+            ok = False
+            for attempt in range(15):
+                await asyncio.sleep(2)
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        "curl", "-sf", "--max-time", "3", url,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    await asyncio.wait_for(
+                        proc.communicate(), timeout=10,
+                    )
+                    if proc.returncode == 0:
+                        ok = True
+                        break
+                except Exception:
+                    pass
+
+            if ok:
+                logger.info(
+                    "[StartService] %s: healthy at %s", name, url,
+                )
+                if primary_url is None:
+                    primary_url = f"http://localhost:{port}"
+            else:
+                # Capture startup log for error feedback
+                try:
+                    log_proc = await asyncio.create_subprocess_shell(
+                        f"tail -30 /tmp/svc-{name}.log 2>/dev/null",
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    log_out, _ = await log_proc.communicate()
+                    svc_log = log_out.decode(
+                        "utf-8", errors="replace",
+                    )[:1000]
+                except Exception:
+                    svc_log = ""
+                _errors.append(
+                    f"Service '{name}' health check failed at {url}."
+                    + (f"\nLog:\n{svc_log}" if svc_log else "")
+                )
+                logger.warning(
+                    "[StartService] %s: health check failed at %s",
+                    name, url,
+                )
+
+        if primary_url:
+            self.sse.on_progress(
+                phase="self_test",
+                message=f"服务启动成功: {primary_url}",
+            )
+            return primary_url, ""
+
+        error_msg = "\n\n".join(_errors) if _errors else "No service started"
+        self.sse.on_progress(
+            phase="self_test",
+            message="服务启动失败",
+        )
+        return None, error_msg
+
+    # ------------------------------------------------------------------
+    # Phase D.5 (fallback): LLM Self-Test
     # ------------------------------------------------------------------
 
     async def _run_self_test(self, llm_config: dict) -> str | None:

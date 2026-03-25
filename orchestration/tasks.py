@@ -129,6 +129,10 @@ async def _execute_a2a_async(
                 "backend_auth_token": backend_auth_token,
                 "llm_config": _get_llm_config(project),
                 "acceptance_llm_config": _get_acceptance_llm_config(),
+                "consensus_model": os.environ.get(
+                    "CONSENSUS_MODEL",
+                    os.environ.get("SANDBOX_CLAUDE_CODE_MODEL", ""),
+                ),
             }
         else:
             # Legacy mode: Celery builds the graph
@@ -162,6 +166,10 @@ async def _execute_a2a_async(
                 "agent_configs": agent_configs,
                 "llm_config": llm_config,
                 "acceptance_llm_config": _get_acceptance_llm_config(),
+                "consensus_model": os.environ.get(
+                    "CONSENSUS_MODEL",
+                    os.environ.get("SANDBOX_CLAUDE_CODE_MODEL", ""),
+                ),
                 "execution_round_id": execution_round_id,
                 "tenant_id": tenant_id,
                 "project_id": project_id,

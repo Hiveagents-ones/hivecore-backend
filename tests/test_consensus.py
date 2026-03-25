@@ -247,23 +247,24 @@ class TestRunConsensus:
     def test_skips_single_agent(self, orch):
         """Consensus is skipped when only one agent."""
         nodes = [_work_nodes_2agents()[0]]  # Only 1 node
-        result = asyncio.get_event_loop().run_until_complete(
+        spec, plans = asyncio.get_event_loop().run_until_complete(
             orch._run_consensus(nodes, _config_map_2agents(), _LLM_CONFIG),
         )
-        assert result is None
+        assert spec is None
+        assert plans is None
 
     def test_skips_incomplete_llm_config(self, orch):
-        result = asyncio.get_event_loop().run_until_complete(
+        spec, plans = asyncio.get_event_loop().run_until_complete(
             orch._run_consensus(
                 _work_nodes_2agents(),
                 _config_map_2agents(),
                 {"anthropic_base_url": "", "anthropic_api_key": "", "model": ""},
             ),
         )
-        assert result is None
+        assert spec is None
 
     def test_no_conflict_flow(self, orch):
-        """Round 1 + Round 2 (no conflict) → consensus produced."""
+        """Round 1 + Round 2 (no conflict) + Round 4 (plans) → consensus + plans."""
         consensus_data = {
             "repos": [
                 {"name": "frontend", "framework": "React", "language": "TS", "port": 5173, "dirs": ["src/"]},
@@ -276,8 +277,21 @@ class TestRunConsensus:
         }
 
         async def mock_create(**kwargs):
-            if kwargs.get("tools"):
-                # Manager tool_use call
+            tools = kwargs.get("tools", [])
+            if tools:
+                tool_name = tools[0].get("name", "") if isinstance(tools[0], dict) else ""
+                if tool_name == "submit_plan":
+                    block = SimpleNamespace(
+                        type="tool_use", name="submit_plan",
+                        input={
+                            "subtasks": [{"id": "sub-1", "description": "setup",
+                                          "parent_requirements": ["req-frontend"],
+                                          "files": ["src/App.tsx"]}],
+                            "estimated_files": ["src/App.tsx"],
+                        },
+                    )
+                    return SimpleNamespace(content=[block])
+                # Manager consensus tool_use call
                 return self._make_tool_response(
                     {"has_conflicts": False, "consensus": consensus_data},
                 )
@@ -289,7 +303,7 @@ class TestRunConsensus:
             instance.messages = MagicMock()
             instance.messages.create = mock_create
 
-            result = asyncio.get_event_loop().run_until_complete(
+            spec, plans = asyncio.get_event_loop().run_until_complete(
                 orch._run_consensus(
                     _work_nodes_2agents(),
                     _config_map_2agents(),
@@ -297,9 +311,9 @@ class TestRunConsensus:
                 ),
             )
 
-        assert result is not None
-        assert result["repos"][0]["name"] == "frontend"
-        assert len(result["api_contracts"]) == 1
+        assert spec is not None
+        assert spec["repos"][0]["name"] == "frontend"
+        assert len(spec["api_contracts"]) == 1
 
         # Verify project_spec.json was written
         spec_path = os.path.join(orch._shared_dir, "project_spec.json")
@@ -318,8 +332,14 @@ class TestRunConsensus:
         assert orch.sse.on_progress.call_count >= 2
         assert orch.sse.on_collaboration.call_count >= 3  # 2 agents + manager
 
+        # Verify Round 4 produced agent plans via tool_use
+        assert plans is not None
+        assert len(plans) == 2  # 2 agents
+        for aid, plan in plans.items():
+            assert len(plan["subtasks"]) >= 1
+
     def test_conflict_flow(self, orch):
-        """Round 1 + Round 2 (conflict) + Round 3 → consensus."""
+        """Round 1 + Round 2 (conflict) + Round 3 + Round 4 (plans) → consensus."""
         manager_conflict = {
             "has_conflicts": True,
             "conflicts": [
@@ -332,21 +352,32 @@ class TestRunConsensus:
             "api_contracts": [],
             "shared_env": {"DATABASE": "sqlite"},
         }
-
-        tool_call_count = 0
+        manager_call_count = 0
 
         async def mock_create(**kwargs):
-            nonlocal tool_call_count
-            if kwargs.get("tools"):
-                tool_call_count += 1
-                if tool_call_count == 1:
-                    # Round 2: manager finds conflict
-                    return self._make_tool_response(manager_conflict)
-                else:
-                    # Round 3: manager final
-                    return self._make_tool_response(
-                        {"has_conflicts": False, "consensus": final_consensus_data},
-                    )
+            nonlocal manager_call_count
+            tools = kwargs.get("tools", [])
+            if tools:
+                tool_name = tools[0].get("name", "") if isinstance(tools[0], dict) else ""
+                if tool_name == "submit_consensus":
+                    manager_call_count += 1
+                    if manager_call_count == 1:
+                        return self._make_tool_response(manager_conflict)
+                    else:
+                        return self._make_tool_response(
+                            {"has_conflicts": False, "consensus": final_consensus_data},
+                        )
+                # submit_plan (Round 4 agent plans)
+                block = SimpleNamespace(
+                    type="tool_use", name="submit_plan",
+                    input={
+                        "subtasks": [{"id": "sub-1", "description": "task",
+                                      "parent_requirements": ["req-1"],
+                                      "files": ["src/app.js"]}],
+                        "estimated_files": ["src/app.js"],
+                    },
+                )
+                return SimpleNamespace(content=[block])
             # Agent text calls (round 1 + round 3)
             return self._make_response("我同意")
 
@@ -355,7 +386,7 @@ class TestRunConsensus:
             instance.messages = MagicMock()
             instance.messages.create = mock_create
 
-            result = asyncio.get_event_loop().run_until_complete(
+            spec, plans = asyncio.get_event_loop().run_until_complete(
                 orch._run_consensus(
                     _work_nodes_2agents(),
                     _config_map_2agents(),
@@ -363,9 +394,12 @@ class TestRunConsensus:
                 ),
             )
 
-        assert result is not None
-        assert result["shared_env"]["DATABASE"] == "sqlite"
-        assert tool_call_count == 2  # Round 2 + Round 3 final
+        assert spec is not None
+        assert spec["shared_env"]["DATABASE"] == "sqlite"
+        assert manager_call_count == 2  # Round 2 + Round 3 final
+        # Round 4 produces agent plans via tool_use
+        assert plans is not None
+        assert len(plans) == 2
 
     def test_fix_strategy_mode(self, orch):
         """With acceptance_feedback, writes fix_strategy.json instead."""
@@ -388,7 +422,7 @@ class TestRunConsensus:
             instance.messages = MagicMock()
             instance.messages.create = mock_create
 
-            result = asyncio.get_event_loop().run_until_complete(
+            spec, plans = asyncio.get_event_loop().run_until_complete(
                 orch._run_consensus(
                     _work_nodes_2agents(),
                     _config_map_2agents(),
@@ -397,7 +431,7 @@ class TestRunConsensus:
                 ),
             )
 
-        assert result is not None
+        assert spec is not None
         fix_path = os.path.join(orch._shared_dir, "fix_strategy.json")
         assert os.path.isfile(fix_path)
         # project_spec.json should NOT exist
@@ -414,7 +448,7 @@ class TestRunConsensus:
             instance.messages = MagicMock()
             instance.messages.create = mock_create
 
-            result = asyncio.get_event_loop().run_until_complete(
+            spec, plans = asyncio.get_event_loop().run_until_complete(
                 orch._run_consensus(
                     _work_nodes_2agents(),
                     _config_map_2agents(),
@@ -422,7 +456,7 @@ class TestRunConsensus:
                 ),
             )
 
-        assert result is None
+        assert spec is None
 
     def test_manager_tool_failure_returns_none(self, orch):
         """Manager tool call fails → returns None gracefully."""
@@ -437,7 +471,7 @@ class TestRunConsensus:
             instance.messages = MagicMock()
             instance.messages.create = mock_create
 
-            result = asyncio.get_event_loop().run_until_complete(
+            spec, plans = asyncio.get_event_loop().run_until_complete(
                 orch._run_consensus(
                     _work_nodes_2agents(),
                     _config_map_2agents(),
@@ -445,7 +479,7 @@ class TestRunConsensus:
                 ),
             )
 
-        assert result is None
+        assert spec is None
 
     def test_same_agent_multiple_nodes(self, orch):
         """Multiple nodes assigned to same agent → deduplicated."""
@@ -482,12 +516,12 @@ class TestRunConsensus:
             instance.messages = MagicMock()
             instance.messages.create = mock_create
 
-            result = asyncio.get_event_loop().run_until_complete(
+            spec, plans = asyncio.get_event_loop().run_until_complete(
                 orch._run_consensus(nodes, config, _LLM_CONFIG),
             )
 
-        assert result is not None
-        assert result["repos"][0]["name"] == "mono"
+        assert spec is not None
+        assert spec["repos"][0]["name"] == "mono"
 
 
 # ---------------------------------------------------------------------------
