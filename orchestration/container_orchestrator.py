@@ -1323,7 +1323,7 @@ class ContainerOrchestrator:
         self.tenant_id = config["tenant_id"]
         self.project_id = config.get("project_id", "")
         self.requirement = config.get("requirement", "")
-        self.max_rounds = config.get("max_rounds", 99)
+        self.max_rounds = config.get("max_rounds", 2)
         self.skip_acceptance = config.get("skip_acceptance", False)
 
         from .workspace_manager import WorkspaceManager
