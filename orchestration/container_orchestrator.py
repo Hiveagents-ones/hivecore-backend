@@ -1644,12 +1644,21 @@ class ContainerOrchestrator:
         from hivecore_core.ones.intent import AssistantOrchestrator
         from hivecore_core.ones import SystemRegistry
 
-        orchestrator = AssistantOrchestrator(
-            system_registry=SystemRegistry(),
-            spawn_factory=None,
-            enable_multi_agent=True,
-        )
+        # Role-based default tags: when agent duty/tags are poor,
+        # infer capabilities from the agent's display name.
+        _ROLE_TAG_MAP = {
+            "前端": {"前端", "frontend", "React", "Vue", "CSS", "HTML",
+                     "JavaScript", "TypeScript", "UI", "页面", "组件"},
+            "后端": {"后端", "backend", "API", "数据库", "Node.js",
+                     "Express", "服务端", "server", "接口"},
+            "全栈": {"前端", "后端", "frontend", "backend", "fullstack"},
+            "设计": {"设计", "UI", "UX", "界面", "交互", "原型"},
+            "测试": {"测试", "QA", "自动化", "testing"},
+            "运维": {"运维", "DevOps", "部署", "CI", "Docker"},
+        }
+
         candidate_profiles: list[AgentProfile] = []
+        _team_member_map: dict[str, dict] = {}  # agent_no -> tm data
         for tm in team_members:
             agent_data = tm.get("agent") or {}
             agent_no = agent_data.get("agent_no", "")
@@ -1659,9 +1668,30 @@ class ContainerOrchestrator:
             if not agent_no:
                 continue
 
+            _team_member_map[agent_no] = {
+                "name": agent_name, "duty": duty,
+            }
+
+            # Start with duty-derived tags
             duty_tags = {
                 t.strip() for t in duty.split(",") if t.strip()
             }
+
+            # Enrich from agent name when duty tags are absent or
+            # are generic placeholders like "负责本项目中...相关的需求"
+            _is_generic = (
+                not duty_tags
+                or all(len(t) > 10 for t in duty_tags)  # sentence, not tag
+            )
+            if _is_generic:
+                name_lower = agent_name.lower()
+                for role_kw, role_tags in _ROLE_TAG_MAP.items():
+                    if role_kw in name_lower:
+                        duty_tags = role_tags
+                        break
+                if not duty_tags:
+                    duty_tags = {"general", "developer"}
+
             candidate_profiles.append(AgentProfile(
                 agent_id=agent_no,
                 name=agent_name,
@@ -1675,11 +1705,73 @@ class ContainerOrchestrator:
                 ),
                 capabilities=AgentCapabilities(
                     tags=duty_tags,
-                    description=duty,
+                    description=duty or agent_name,
                 ),
                 is_cold_start=True,
                 s_base=0.8,
             ))
+
+        # --- Container-compatible spawn factory ---
+        # When AA fit score is too low for all candidates, spawn_factory
+        # generates a new AgentProfile with capabilities derived from
+        # the requirement.  In the ECI container we cannot import
+        # agentscope.agent; instead we pick the closest existing team
+        # member and create a profile with enhanced capabilities.
+        def _container_spawn_factory(
+            requirement: "Requirement", utterance: str,
+        ) -> tuple[AgentProfile, None]:
+            """Spawn a virtual agent profile for the container."""
+            # Derive tags from requirement
+            req_text = requirement.notes or ""
+            req_tags = set(requirement.tags) if requirement.tags else set()
+            inferred = self._infer_tags(req_text)
+            req_tags.update(inferred)
+
+            # Pick best existing team member by keyword overlap
+            best_aid = ""
+            best_score = -1
+            for aid, tm_info in _team_member_map.items():
+                name_lower = tm_info["name"].lower()
+                score = 0
+                for tag in req_tags:
+                    if tag.lower() in name_lower:
+                        score += 1
+                # Also check role keywords
+                for role_kw, _ in _ROLE_TAG_MAP.items():
+                    if role_kw in name_lower and role_kw in req_text:
+                        score += 3
+                if score > best_score:
+                    best_score = score
+                    best_aid = aid
+
+            # Fallback to first team member
+            if not best_aid and _team_member_map:
+                best_aid = next(iter(_team_member_map))
+
+            tm_info = _team_member_map.get(best_aid, {})
+            profile = AgentProfile(
+                agent_id=best_aid,
+                name=tm_info.get("name", "Developer"),
+                static_score=StaticScore(),
+                capabilities=AgentCapabilities(
+                    tags=req_tags,
+                    description=req_text[:300],
+                ),
+                is_cold_start=False,
+                s_base=0.8,
+            )
+            logger.info(
+                "Container spawn: mapped requirement to %s (%s) "
+                "with %d tags",
+                best_aid, tm_info.get("name", "?"), len(req_tags),
+            )
+            return profile, None
+
+        orchestrator = AssistantOrchestrator(
+            system_registry=SystemRegistry(),
+            spawn_factory=_container_spawn_factory,
+            enable_multi_agent=True,
+        )
         orchestrator.register_candidates(candidate_profiles)
 
         logger.info(
