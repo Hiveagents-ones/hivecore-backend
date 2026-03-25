@@ -110,8 +110,10 @@ chmod +x "$TMP_DIR/orchestrator/start.sh"
 chmod -R a+rX "$TMP_DIR"
 
 # ── Create tarball (exclude root dir to avoid overwriting /opt permissions)
-tar czf "/tmp/$BUNDLE" -C "$TMP_DIR" orchestrator packages 2>/dev/null || \
-tar czf "/tmp/$BUNDLE" -C "$TMP_DIR" orchestrator
+DIRS_TO_TAR="orchestrator"
+[ -d "$TMP_DIR/packages" ] && DIRS_TO_TAR="$DIRS_TO_TAR packages"
+[ -d "$TMP_DIR/agent" ] && DIRS_TO_TAR="$DIRS_TO_TAR agent"
+tar czf "/tmp/$BUNDLE" -C "$TMP_DIR" $DIRS_TO_TAR
 rm -rf "$TMP_DIR"
 
 SIZE=$(ls -lh "/tmp/$BUNDLE" | awk '{print $5}')
