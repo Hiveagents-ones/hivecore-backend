@@ -18,6 +18,7 @@ from .views import (
     FileViewSet,
     FolderViewSet,
     MessageViewSet,
+    NotificationViewSet,
     ProjectContextView,
     ProjectDecisionViewSet,
     ProjectFileRegistryViewSet,
@@ -62,6 +63,9 @@ router.register(r"design/sessions", DesignSessionViewSet, basename="design-sessi
 
 # Tickets
 router.register(r"tickets", TicketViewSet, basename="ticket")
+
+# Notifications
+router.register(r"notifications", NotificationViewSet, basename="notification")
 
 urlpatterns = [
     path("", include(router.urls)),

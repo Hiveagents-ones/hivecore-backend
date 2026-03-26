@@ -1295,3 +1295,95 @@ class Ticket(models.Model):
 
     def __str__(self):
         return f"Ticket {self.id} ({self.status})"
+
+
+class Notification(models.Model):
+    """User notification model.
+
+    Supports both targeted (per-user) and broadcast notifications.
+    Broadcast notifications create individual records for each user.
+
+    Args:
+        id (`uuid.UUID`):
+            UUID primary key.
+        recipient (`User`):
+            Target user.
+        tenant (`Tenant`):
+            Tenant scope (optional).
+        notification_type (`str`):
+            Category: system, execution, payment, announcement.
+        title (`str`):
+            Short notification title.
+        content (`str`):
+            Notification body text.
+        link (`str`):
+            Optional frontend route to navigate on click.
+        is_read (`bool`):
+            Whether the user has read this notification.
+        read_at (`datetime`):
+            Timestamp when marked as read.
+        metadata (`dict`):
+            Extra JSON data (e.g. execution_round_id, project_id).
+        created_by (`User`):
+            Admin user who sent it (optional).
+        created_at (`datetime`):
+            Auto-generated creation timestamp.
+    """
+
+    class NotificationType(models.TextChoices):
+        SYSTEM = "system", "System"
+        EXECUTION = "execution", "Execution"
+        PAYMENT = "payment", "Payment"
+        ANNOUNCEMENT = "announcement", "Announcement"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    recipient = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="notifications",
+        verbose_name="Recipient user",
+    )
+    tenant = models.ForeignKey(
+        'tenants.Tenant',
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="notifications",
+        verbose_name="Tenant scope",
+    )
+    notification_type = models.CharField(
+        max_length=20,
+        choices=NotificationType.choices,
+        default=NotificationType.SYSTEM,
+        verbose_name="Notification type",
+    )
+    title = models.CharField(max_length=200, verbose_name="Title")
+    content = models.TextField(blank=True, verbose_name="Content body")
+    link = models.CharField(
+        max_length=500, blank=True,
+        verbose_name="Frontend route to navigate",
+    )
+    is_read = models.BooleanField(default=False, verbose_name="Is read")
+    read_at = models.DateTimeField(null=True, blank=True, verbose_name="Read at")
+    metadata = models.JSONField(default=dict, blank=True, verbose_name="Extra data")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="sent_notifications",
+        verbose_name="Created by (admin)",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Notification"
+        verbose_name_plural = "Notifications"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["recipient", "-created_at"]),
+            models.Index(fields=["recipient", "is_read"]),
+        ]
+
+    def __str__(self):
+        return f"{self.notification_type}: {self.title}"

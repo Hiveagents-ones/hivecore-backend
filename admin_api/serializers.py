@@ -11,7 +11,7 @@ from django.contrib.auth.models import User
 from rest_framework import serializers
 
 from api.models import (
-    Agent, Project, Conversation, Message, Requirement,
+    Agent, Project, Conversation, Message, Notification, Requirement,
     TeamMember, Task, File, Folder, DesignSession, Ticket,
     UserAssistant, AssistantMemoryEntry,
 )
@@ -302,6 +302,57 @@ class AdminTicketSerializer(serializers.ModelSerializer):
     def get_description_preview(self, obj):
         """Get truncated description."""
         return obj.description[:200] if obj.description else ''
+
+
+# ============ Notifications ============
+
+class AdminNotificationSerializer(serializers.ModelSerializer):
+    """Notification serializer for admin panel.
+
+    Provides cross-tenant view of all notifications with recipient info.
+    """
+
+    recipient_username = serializers.CharField(
+        source='recipient.username', read_only=True,
+    )
+
+    class Meta:
+        model = Notification
+        fields = [
+            'id', 'recipient', 'recipient_username', 'tenant',
+            'notification_type', 'title', 'content', 'link',
+            'is_read', 'read_at', 'metadata', 'created_by', 'created_at',
+        ]
+        read_only_fields = ['id', 'created_by', 'created_at']
+
+
+class AdminSendNotificationSerializer(serializers.Serializer):
+    """Serializer for admin notification send action.
+
+    Supports sending to specific users or broadcasting to a tenant / all users.
+    """
+
+    notification_type = serializers.ChoiceField(
+        choices=Notification.NotificationType.choices,
+        default="announcement",
+    )
+    title = serializers.CharField(max_length=200)
+    content = serializers.CharField(required=False, allow_blank=True, default="")
+    link = serializers.CharField(required=False, allow_blank=True, default="")
+    metadata = serializers.JSONField(required=False, default=dict)
+    user_ids = serializers.ListField(
+        child=serializers.IntegerField(),
+        required=False,
+        help_text="Send to specific user IDs",
+    )
+    tenant_id = serializers.UUIDField(
+        required=False,
+        help_text="Broadcast to all users in this tenant",
+    )
+    broadcast = serializers.BooleanField(
+        default=False,
+        help_text="Broadcast to all active users",
+    )
 
 
 # ============ Agents ============

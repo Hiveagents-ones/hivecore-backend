@@ -25,6 +25,7 @@ from .models import (
     Folder,
     Message,
     MessageAttachment,
+    Notification,
     Project,
     ProjectDecision,
     ProjectFileRegistry,
@@ -71,6 +72,7 @@ from .serializers import (
     TeamMemberSerializer,
     TicketCreateSerializer,
     TicketSerializer,
+    NotificationSerializer,
     UserAssistantSerializer,
     UserAssistantUpdateSerializer,
 )
@@ -3121,3 +3123,73 @@ class TicketViewSet(viewsets.GenericViewSet):
             "file_url": file_url,
             "status": ticket.status,
         })
+
+
+# ============ Notifications ============
+
+
+class NotificationViewSet(viewsets.ModelViewSet):
+    """User notification management.
+
+    list:
+        GET /api/v1/notifications/ - List current user's notifications.
+        Supports ?is_read=true/false filter.
+    retrieve:
+        GET /api/v1/notifications/{id}/ - Get a single notification.
+    partial_update:
+        PATCH /api/v1/notifications/{id}/ - Mark as read (is_read=true).
+    destroy:
+        DELETE /api/v1/notifications/{id}/ - Delete a notification.
+
+    Custom actions:
+        POST /api/v1/notifications/mark-all-read/ - Mark all as read.
+        GET /api/v1/notifications/unread-count/ - Get unread count.
+    """
+
+    serializer_class = NotificationSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    lookup_field = 'pk'
+    http_method_names = ['get', 'patch', 'delete', 'head', 'options']
+
+    def get_queryset(self):
+        """Return notifications for the current user only."""
+        qs = Notification.objects.filter(recipient=self.request.user)
+        is_read = self.request.query_params.get('is_read')
+        if is_read is not None:
+            qs = qs.filter(is_read=is_read.lower() == 'true')
+        return qs
+
+    def perform_update(self, serializer):
+        """Auto-set read_at when marking as read."""
+        from django.utils import timezone
+
+        instance = serializer.save()
+        if instance.is_read and not instance.read_at:
+            instance.read_at = timezone.now()
+            instance.save(update_fields=['read_at'])
+
+    @extend_schema(
+        summary="Mark all notifications as read",
+        tags=["Notifications"],
+        responses={200: {"type": "object", "properties": {"updated": {"type": "integer"}}}},
+    )
+    @action(detail=False, methods=['post'], url_path='mark-all-read')
+    def mark_all_read(self, request):
+        """Mark all unread notifications as read."""
+        from api.services.notification_service import mark_all_read
+
+        updated = mark_all_read(request.user.id)
+        return Response({"updated": updated})
+
+    @extend_schema(
+        summary="Get unread notification count",
+        tags=["Notifications"],
+        responses={200: {"type": "object", "properties": {"count": {"type": "integer"}}}},
+    )
+    @action(detail=False, methods=['get'], url_path='unread-count')
+    def unread_count(self, request):
+        """Return the number of unread notifications."""
+        from api.services.notification_service import get_unread_count
+
+        count = get_unread_count(request.user.id)
+        return Response({"count": count})

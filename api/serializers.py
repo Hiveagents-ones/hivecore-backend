@@ -19,6 +19,7 @@ from .models import (
     Folder,
     Message,
     MessageAttachment,
+    Notification,
     Project,
     ProjectDecision,
     ProjectFileRegistry,
@@ -897,3 +898,21 @@ class TicketSerializer(serializers.ModelSerializer):
             'updated_at',
         ]
         read_only_fields = ['id', 'created_at', 'updated_at']
+
+
+class NotificationSerializer(serializers.ModelSerializer):
+    """Serializer for Notification model (user-facing).
+
+    Exposes read-only notification data with PATCH support for is_read only.
+    """
+
+    class Meta:
+        model = Notification
+        fields = [
+            'id', 'notification_type', 'title', 'content',
+            'link', 'is_read', 'read_at', 'metadata', 'created_at',
+        ]
+        read_only_fields = [
+            'id', 'notification_type', 'title', 'content',
+            'link', 'metadata', 'created_at',
+        ]

@@ -16,7 +16,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from api.models import (
-    Agent, Project, Conversation, Message, Requirement,
+    Agent, Project, Conversation, Message, Notification, Requirement,
     TeamMember, Task, File, Folder, DesignSession, Ticket,
     UserAssistant, AssistantMemoryEntry,
 )
@@ -39,11 +39,13 @@ from .serializers import (
     AdminProjectSerializer,
     AdminConversationSerializer,
     AdminMessageSerializer,
+    AdminNotificationSerializer,
     AdminRequirementSerializer,
     AdminFileSerializer,
     AdminFolderSerializer,
     AdminDesignSessionSerializer,
     AdminTicketSerializer,
+    AdminSendNotificationSerializer,
     AdminAgentSerializer,
     AdminTeamMemberSerializer,
     AdminTaskSerializer,
@@ -598,6 +600,90 @@ class TicketViewSet(viewsets.ModelViewSet):
     filterset_fields = ['status']
     search_fields = ['description']
     ordering = ['-created_at']
+
+
+class NotificationViewSet(viewsets.ModelViewSet):
+    """Admin notification management.
+
+    list:
+        GET /api/admin/notifications/ - List all notifications.
+    destroy:
+        DELETE /api/admin/notifications/{id}/ - Delete a notification.
+
+    Custom actions:
+        POST /api/admin/notifications/send/ - Send to specific users.
+        POST /api/admin/notifications/broadcast/ - Broadcast to all users.
+    """
+
+    permission_classes = [IsAdminUser]
+    serializer_class = AdminNotificationSerializer
+    queryset = Notification.objects.select_related('recipient').all()
+    filterset_fields = ['notification_type', 'is_read', 'tenant']
+    search_fields = ['title', 'content', 'recipient__username']
+    ordering = ['-created_at']
+
+    @action(detail=False, methods=['post'])
+    def send(self, request):
+        """Send notification to specific users.
+
+        Args (POST body):
+            notification_type, title, content, link, metadata, user_ids.
+        """
+        from api.services.notification_service import send_notification
+
+        serializer = AdminSendNotificationSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        user_ids = data.get('user_ids', [])
+        if not user_ids:
+            return Response(
+                {'error': 'user_ids is required for send action'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        created = []
+        for uid in user_ids:
+            notif = send_notification(
+                recipient_id=uid,
+                title=data['title'],
+                content=data.get('content', ''),
+                notification_type=data.get('notification_type', 'system'),
+                link=data.get('link', ''),
+                metadata=data.get('metadata', {}),
+                created_by_id=request.user.id,
+            )
+            created.append(str(notif.id))
+
+        return Response({'created': len(created), 'ids': created})
+
+    @action(detail=False, methods=['post'])
+    def broadcast(self, request):
+        """Broadcast notification to all users or tenant users.
+
+        Args (POST body):
+            notification_type, title, content, link, metadata.
+            Optional: tenant_id (scope to a tenant).
+        """
+        from api.services.notification_service import broadcast_notification
+
+        serializer = AdminSendNotificationSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        tenant_id = str(data['tenant_id']) if data.get('tenant_id') else None
+
+        count = broadcast_notification(
+            title=data['title'],
+            content=data.get('content', ''),
+            notification_type=data.get('notification_type', 'announcement'),
+            link=data.get('link', ''),
+            metadata=data.get('metadata', {}),
+            tenant_id=tenant_id,
+            created_by_id=request.user.id,
+        )
+
+        return Response({'created': count})
 
 
 # ============ Agent Center ============

@@ -26,6 +26,7 @@ router.register(r'files', views.FileViewSet, basename='admin-files')
 router.register(r'folders', views.FolderViewSet, basename='admin-folders')
 router.register(r'design-sessions', views.DesignSessionViewSet, basename='admin-design-sessions')
 router.register(r'tickets', views.TicketViewSet, basename='admin-tickets')
+router.register(r'notifications', views.NotificationViewSet, basename='admin-notifications')
 
 # Agent Center
 router.register(r'agents', views.AgentViewSet, basename='admin-agents')
