@@ -2614,15 +2614,22 @@ class ContainerOrchestrator:
             "（`/workspace/shared/startup_*.json`）了解端口配置"
         )
 
-        # Prohibit agents from running E2E/browser tests
+        # Pre-installed tools guidance
         lines.append(
-            "\n**禁止事项**:\n"
-            "- **禁止**安装或使用 Playwright/Puppeteer/Cypress 等浏览器测试工具\n"
-            "- **禁止**运行 E2E 测试——浏览器测试由编排器的验收阶段自动执行\n"
-            "- **禁止**执行 `npx playwright install`、`npm install playwright` "
-            "等命令\n"
-            "- 你只需确保代码能编译通过（`npm run build`），"
-            "不需要做浏览器渲染验证"
+            "\n**预装工具（直接使用，禁止重复安装）**:\n"
+            "- **Playwright + Chromium** 已全局安装在容器中。"
+            "如果需要浏览器测试，设置环境变量后直接使用：\n"
+            "  ```bash\n"
+            "  export PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers\n"
+            "  export NODE_PATH=/usr/local/lib/node_modules\n"
+            "  npx playwright test  # 直接运行，无需安装\n"
+            "  ```\n"
+            "- **禁止**执行 `npx playwright install`、"
+            "`npm install playwright`、`npm install @playwright/test` "
+            "等安装命令——它们会重复下载 100+MB 浏览器二进制，"
+            "浪费时间且可能失败\n"
+            "- 其他预装工具：Node.js 22、Python 3、TypeScript、"
+            "git、sudo 均可直接使用"
         )
 
         # Startup documentation requirement — each agent writes their
