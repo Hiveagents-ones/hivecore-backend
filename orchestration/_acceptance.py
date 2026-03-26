@@ -383,6 +383,12 @@ class AcceptanceValidator:
         else:
             prep_summary = prep_result["summary"]
 
+        # ── Deterministic Playwright screenshots ──────────────
+        # Capture page screenshots + console errors + HTML before
+        # handing to LLM.  This ensures ux evidence exists even if
+        # the LLM fails to use Playwright MCP tools.
+        browser_evidence = await self._capture_browser_evidence()
+
         # ── Make workspace read-only (OS-level enforcement) ───
         # disallowed_tools is unreliable — LLM can bypass via Bash.
         # chmod is the only hard guarantee that code won't be modified.
@@ -393,6 +399,7 @@ class AcceptanceValidator:
             full_text = await self._run_validation_phase(
                 cli_config, file_list, artifact_desc,
                 requirements_block, prep_summary,
+                browser_evidence=browser_evidence,
             )
         except asyncio.TimeoutError:
             logger.warning("Acceptance validation timed out")
@@ -950,6 +957,146 @@ class AcceptanceValidator:
             )
 
     # ------------------------------------------------------------------
+    # Deterministic browser evidence capture
+    # ------------------------------------------------------------------
+
+    async def _capture_browser_evidence(self) -> str:
+        """Capture screenshots + page content using Playwright.
+
+        Runs a deterministic Node.js script (no LLM involved) to:
+        1. Open each service URL in headless Chromium
+        2. Wait for page load + JS execution
+        3. Take a screenshot
+        4. Extract page title, text content, console errors
+
+        Returns a markdown-formatted evidence string for the LLM.
+        """
+        if not self._service_url:
+            return ""
+
+        urls = [self._service_url]
+        repo_dir = self.workspace.repo_dir
+        evidence_dir = os.path.join(repo_dir, ".acceptance_evidence")
+        os.makedirs(evidence_dir, exist_ok=True)
+
+        script = f"""
+const {{ chromium }} = require('playwright');
+(async () => {{
+    const results = [];
+    const browser = await chromium.launch({{ headless: true }});
+    const urls = {json.dumps(urls)};
+
+    for (const url of urls) {{
+        const page = await browser.newPage();
+        const consoleMessages = [];
+        page.on('console', msg => {{
+            if (msg.type() === 'error') consoleMessages.push(msg.text());
+        }});
+
+        try {{
+            await page.goto(url, {{ waitUntil: 'networkidle', timeout: 15000 }});
+            // Wait extra for JS to render
+            await page.waitForTimeout(3000);
+
+            const title = await page.title();
+            const bodyText = await page.evaluate(() =>
+                document.body ? document.body.innerText.substring(0, 2000) : '(empty body)'
+            );
+            const screenshot = '{evidence_dir}/page_' + urls.indexOf(url) + '.png';
+            await page.screenshot({{ path: screenshot, fullPage: true }});
+
+            results.push({{
+                url, title, bodyText,
+                screenshot,
+                consoleErrors: consoleMessages,
+                status: 'ok'
+            }});
+        }} catch (e) {{
+            results.push({{
+                url, error: e.message, status: 'error',
+                consoleErrors: consoleMessages
+            }});
+        }}
+        await page.close();
+    }}
+    await browser.close();
+    console.log(JSON.stringify(results, null, 2));
+}})();
+"""
+        script_path = os.path.join(evidence_dir, "_capture.cjs")
+        with open(script_path, "w") as f:
+            f.write(script)
+
+        env = {
+            **os.environ,
+            "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
+            "NODE_PATH": "/usr/local/lib/node_modules",
+        }
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "node", script_path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=repo_dir,
+                env=env,
+            )
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=60,
+            )
+
+            if proc.returncode != 0:
+                logger.warning(
+                    "Browser evidence capture failed (rc=%d): %s",
+                    proc.returncode,
+                    stderr.decode("utf-8", errors="replace")[:300],
+                )
+                return ""
+
+            results = json.loads(stdout.decode("utf-8"))
+            logger.info(
+                "Browser evidence captured: %d page(s)",
+                len(results),
+            )
+
+            # Format as markdown for the LLM
+            parts = []
+            for r in results:
+                parts.append(f"### Page: {r['url']}\n")
+                if r["status"] == "ok":
+                    parts.append(f"- **Title**: {r.get('title', '(none)')}\n")
+                    parts.append(
+                        f"- **Screenshot**: saved to `{r.get('screenshot')}`\n"
+                    )
+                    body = r.get("bodyText", "")[:1000]
+                    parts.append(
+                        f"- **Page content** (first 1000 chars):\n"
+                        f"```\n{body}\n```\n"
+                    )
+                    errs = r.get("consoleErrors", [])
+                    if errs:
+                        parts.append(
+                            f"- **Console errors** ({len(errs)}):\n"
+                        )
+                        for e in errs[:5]:
+                            parts.append(f"  - `{e[:200]}`\n")
+                    else:
+                        parts.append("- **Console errors**: none ✅\n")
+                else:
+                    parts.append(
+                        f"- **Error**: {r.get('error', 'unknown')}\n"
+                    )
+
+            return "".join(parts)
+
+        except asyncio.TimeoutError:
+            logger.warning("Browser evidence capture timed out (60s)")
+            return ""
+        except Exception as exc:
+            logger.warning("Browser evidence capture error: %s", exc)
+            return ""
+
+    # ------------------------------------------------------------------
     # Phase 2: Validation
     # ------------------------------------------------------------------
 
@@ -960,6 +1107,7 @@ class AcceptanceValidator:
         artifact_desc: str,
         requirements_block: str,
         prep_summary: str,
+        browser_evidence: str = "",
     ) -> str:
         """Run multi-phase validation via Claude Code CLI.
 
@@ -1017,9 +1165,22 @@ class AcceptanceValidator:
                 f"## Environment Setup (done by prep engineer)\n\n"
                 f"{prep_summary}\n\n"
             )
+        _evidence_section = ""
+        if browser_evidence:
+            _evidence_section = (
+                "## Browser Evidence (pre-captured by orchestrator)\n\n"
+                "The orchestrator has already captured browser screenshots "
+                "and page content. Use this as UX validation evidence.\n\n"
+                f"{browser_evidence}\n\n"
+                "If the screenshots show a working page with correct "
+                "content, the UX score should be > 0. Only give UX=0 if "
+                "the page is completely blank or shows an error.\n\n"
+            )
+
         val_prompt += (
             f"## Requirements to Validate\n\n{requirements_block}\n\n"
-            f"## Files in Project\n\n{file_list}\n\n"
+            + _evidence_section
+            + f"## Files in Project\n\n{file_list}\n\n"
             + self._build_reference_context()
             + "## Validation Phases\n\n"
             "### Phase 1: Technical Validation (critical)\n\n"
