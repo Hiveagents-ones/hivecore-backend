@@ -293,6 +293,35 @@ class SSEBridge:
             project_id=self.project_id,
         )
 
+    def _query_usage_stats(self) -> tuple[int, float, int]:
+        """Query aggregated token stats from UsageRecord table.
+
+        Returns:
+            Tuple of (total_tokens, total_cost_usd, total_llm_calls).
+        """
+        if not self.project_id:
+            return 0, 0.0, 0
+        try:
+            from django.db.models import Count, Sum
+
+            from observability.models import UsageRecord
+
+            stats = UsageRecord.objects.filter(
+                project_id=self.project_id,
+            ).aggregate(
+                total_tokens=Sum("total_tokens"),
+                total_cost=Sum("cost_usd"),
+                total_calls=Count("id"),
+            )
+            return (
+                stats["total_tokens"] or 0,
+                float(stats["total_cost"] or 0),
+                stats["total_calls"] or 0,
+            )
+        except Exception as e:
+            logger.debug("Failed to query UsageRecord stats: %s", e)
+            return 0, 0.0, 0
+
     def on_progress(
         self,
         phase: str,
@@ -315,6 +344,8 @@ class SSEBridge:
         """
         from observability.pubsub import publish_execution_progress
 
+        total_tokens, total_cost_usd, total_llm_calls = self._query_usage_stats()
+
         publish_execution_progress(
             execution_round_id=self.execution_round_id,
             tenant_id=self.tenant_id,
@@ -325,6 +356,9 @@ class SSEBridge:
             completed_tasks=completed_tasks,
             total_tasks=total_tasks,
             message=message,
+            total_tokens=total_tokens,
+            total_cost_usd=total_cost_usd,
+            total_llm_calls=total_llm_calls,
         )
 
     def on_delivery_ready(

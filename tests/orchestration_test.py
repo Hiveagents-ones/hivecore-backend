@@ -356,6 +356,58 @@ class TestSSEBridge:
         assert data["progress"]["completed_nodes"] == 0
         assert data["progress"]["total_nodes"] == 2
 
+    @patch("observability.pubsub.publish_execution_progress")
+    @patch("orchestration.sse_bridge.SSEBridge._query_usage_stats")
+    def test_on_progress_includes_token_stats(
+        self, mock_stats, mock_publish, bridge
+    ):
+        """on_progress should include token stats from UsageRecord."""
+        mock_stats.return_value = (12345, 0.56, 8)
+
+        bridge.on_progress(
+            phase="executing",
+            current_agent="backend",
+            progress_percent=50,
+            message="Working...",
+        )
+
+        mock_publish.assert_called_once()
+        kwargs = mock_publish.call_args.kwargs
+        assert kwargs["total_tokens"] == 12345
+        assert kwargs["total_cost_usd"] == 0.56
+        assert kwargs["total_llm_calls"] == 8
+        assert kwargs["phase"] == "executing"
+
+    @patch("observability.pubsub.publish_execution_progress")
+    @patch("orchestration.sse_bridge.SSEBridge._query_usage_stats")
+    def test_on_progress_failed_still_has_tokens(
+        self, mock_stats, mock_publish, bridge
+    ):
+        """Even for failed phase, token stats should be included."""
+        mock_stats.return_value = (500, 0.01, 2)
+
+        bridge.on_progress(phase="failed", message="Execution failed: timeout")
+
+        kwargs = mock_publish.call_args.kwargs
+        assert kwargs["total_tokens"] == 500
+        assert kwargs["phase"] == "failed"
+
+    @patch("observability.pubsub.publish_execution_progress")
+    def test_on_progress_no_project_id_returns_zero(self, mock_publish):
+        """Without project_id, token stats default to 0."""
+        bridge_no_proj = SSEBridge(
+            execution_round_id="exec-002",
+            tenant_id="tenant-001",
+            project_id=None,
+        )
+
+        bridge_no_proj.on_progress(phase="planning", message="Planning...")
+
+        kwargs = mock_publish.call_args.kwargs
+        assert kwargs["total_tokens"] == 0
+        assert kwargs["total_cost_usd"] == 0.0
+        assert kwargs["total_llm_calls"] == 0
+
     @patch("observability.pubsub.publish_event")
     def test_on_topology_update(self, mock_publish, bridge):
         bridge.on_topology_update(
