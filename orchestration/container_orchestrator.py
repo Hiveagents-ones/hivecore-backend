@@ -2598,6 +2598,22 @@ class ContainerOrchestrator:
             "在 `/workspace/shared/messages/` 中留言。"
         )
 
+        # API contract enforcement
+        lines.append(
+            "\n**API 集成规则（必须遵守）**:\n"
+            "- 前端默认连接后端端口 **8000**（通过环境变量 "
+            "`VITE_API_BASE_URL=http://localhost:8000` 配置）\n"
+            "- 后端**必须**监听 **8000** 端口\n"
+            "- 前端**必须**监听 **3000** 端口\n"
+            "- 后端**必须**实现 `/health` 端点返回 200\n"
+            "- API 路径约定：`/api/` 前缀，如 `/api/profile`、"
+            "`/api/contact`\n"
+            "- 读取 `/workspace/shared/contracts/` 下的 API 契约"
+            "文件（如果存在），确保你的实现与契约一致\n"
+            "- 读取其他 Agent 的 startup manifest 片段"
+            "（`/workspace/shared/startup_*.json`）了解端口配置"
+        )
+
         # Startup documentation requirement — each agent writes their
         # OWN manifest fragment; orchestrator merges them.
         lines.append(
@@ -3952,7 +3968,12 @@ class ContainerOrchestrator:
             )
 
         if self._use_delivery_repo:
-            self.workspace.cleanup_clones()
+            if not keep_agents:
+                self.workspace.cleanup_clones()
+            else:
+                logger.info(
+                    "Skipping clone cleanup: agents still using workspaces"
+                )
             if preserve_code:
                 # Delivery repos retain all pushed commits — no action needed
                 self.config["_incremental_round"] = True
@@ -3963,7 +3984,8 @@ class ContainerOrchestrator:
                 logger.info("Full retry: delivery repos wiped")
         else:
             # Legacy worktree mode
-            self.workspace.cleanup()
+            if not keep_agents:
+                self.workspace.cleanup()
             if preserve_code:
                 self.config["_incremental_round"] = True
                 logger.info("Incremental retry: preserving code on main branch")
@@ -4581,7 +4603,13 @@ class ContainerOrchestrator:
         # Start the dedicated MCP Agent AFTER work agents so that the
         # port allocation order matches the pre-computation above.
         # Work agents can reach it via ask_peer("mcp-agent", ...).
-        await self._start_mcp_agent(agent_port_map, llm_config)
+        try:
+            await self._start_mcp_agent(agent_port_map, llm_config)
+        except Exception as exc:
+            logger.warning(
+                "MCP Agent startup failed (non-fatal): %s. "
+                "Continuing without MCP Agent.", exc,
+            )
 
         # --- Phase B.5: Planning (from consensus or standalone) ---
         enable_planning = self.config.get("enable_planning", True)
@@ -8688,25 +8716,37 @@ class ContainerOrchestrator:
                 )
                 continue
 
-            # ── Health check ─────────────────────────────────────
-            url = f"http://localhost:{port}{health}"
+            # ── Health check (with fallback paths) ──────────────
+            # Try the declared health path first, then common
+            # fallbacks.  Many agents declare /api/health but
+            # forget to implement it; the service is actually up.
+            _health_paths = [health]
+            for fb in ("/", "/health", "/api/health", "/docs"):
+                if fb not in _health_paths:
+                    _health_paths.append(fb)
+
             ok = False
-            for attempt in range(15):
-                await asyncio.sleep(2)
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        "curl", "-sf", "--max-time", "3", url,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    await asyncio.wait_for(
-                        proc.communicate(), timeout=10,
-                    )
-                    if proc.returncode == 0:
-                        ok = True
-                        break
-                except Exception:
-                    pass
+            url = ""
+            for hpath in _health_paths:
+                url = f"http://localhost:{port}{hpath}"
+                for attempt in range(5):
+                    await asyncio.sleep(2)
+                    try:
+                        proc = await asyncio.create_subprocess_exec(
+                            "curl", "-sf", "--max-time", "3", url,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        await asyncio.wait_for(
+                            proc.communicate(), timeout=10,
+                        )
+                        if proc.returncode == 0:
+                            ok = True
+                            break
+                    except Exception:
+                        pass
+                if ok:
+                    break
 
             if ok:
                 logger.info(
@@ -8737,7 +8777,37 @@ class ContainerOrchestrator:
                     name, url,
                 )
 
+        # ── Post-startup smoke test: curl business endpoints ────
+        # Test common API paths to catch routing issues early.
         if primary_url:
+            _smoke_fails: list[str] = []
+            _smoke_paths = set()
+            for svc in services:
+                # Collect business endpoints from contracts if available
+                _p = svc.get("port", 0)
+                for ep in ("/api/profile", "/api/contact", "/api/health"):
+                    _smoke_paths.add(f"http://localhost:{_p}{ep}")
+            for sp in _smoke_paths:
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        "curl", "-sf", "--max-time", "3", sp,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    await asyncio.wait_for(proc.communicate(), timeout=10)
+                    status = "OK" if proc.returncode == 0 else "FAIL"
+                    logger.info("[SmokeTest] %s → %s", sp, status)
+                    if proc.returncode != 0:
+                        _smoke_fails.append(sp)
+                except Exception:
+                    _smoke_fails.append(sp)
+            if _smoke_fails:
+                logger.warning(
+                    "[SmokeTest] %d endpoint(s) failed: %s",
+                    len(_smoke_fails), _smoke_fails,
+                )
+                # Don't block — just log. Acceptance will catch details.
+
             self.sse.on_progress(
                 phase="self_test",
                 message=f"服务启动成功: {primary_url}",
