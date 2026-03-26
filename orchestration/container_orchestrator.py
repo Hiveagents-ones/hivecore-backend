@@ -3333,6 +3333,14 @@ class ContainerOrchestrator:
                     self.config["_prev_acceptance_per_req"] = (
                         acceptance.get("per_requirement", {})
                     )
+                    # Save original requirement descriptions for
+                    # re-validation in fix rounds
+                    if "_original_req_descriptions" not in self.config:
+                        self.config["_original_req_descriptions"] = {
+                            n.get("node_id", ""): n.get("requirement", "")
+                            for n in graph_data.get("nodes", [])
+                            if n.get("node_id", "").startswith("req-")
+                        }
 
                     # Build fix graph: only failed requirements
                     fix_graph_data, passed_node_ids = (
@@ -9059,11 +9067,35 @@ class ContainerOrchestrator:
             per_requirement, report_s3_key.
         """
         from ._acceptance import AcceptanceValidator
+        from hivecore_core.ones.task_board import TaskItem
 
         cfg = dict(self.config)
         cfg.setdefault("tenant_id", self.tenant_id)
         cfg.setdefault("project_id", self.project_id)
         cfg.setdefault("execution_round_id", self.execution_round_id)
+
+        # Restore passed requirements from previous round so acceptance
+        # validates ALL requirements, not just the ones in the fix graph.
+        # Fix rounds only include failed requirements in the task graph,
+        # but acceptance must check everything to catch regressions.
+        prev_per_req = self.config.get("_prev_acceptance_per_req", {})
+        orig_descs = self.config.get("_original_req_descriptions", {})
+        for rid, rdata in prev_per_req.items():
+            if rid not in self.task_board.global_tasks:
+                # Use original requirement description, fall back to
+                # acceptance reason.
+                desc = orig_descs.get(rid, "")
+                if not desc and isinstance(rdata, dict):
+                    desc = rdata.get("reason", rid)
+                self.task_board.global_tasks[rid] = TaskItem(
+                    task_id=rid,
+                    description=desc or rid,
+                    status="completed",
+                )
+                logger.info(
+                    "Restored requirement %s for full re-validation",
+                    rid,
+                )
 
         for attempt in range(1 + self._ENV_FIX_MAX_RETRIES):
             validator = AcceptanceValidator(
