@@ -1036,14 +1036,23 @@ class AcceptanceValidator:
             "### Phase 3: User Experience Validation (MANDATORY)\n\n"
             "This is the most important phase. You must validate the "
             "deliverable as a real end user would experience it.\n\n"
-            "The prep engineer has already installed the necessary tools. "
-            "USE THEM:\n"
-            "- If a headless browser was installed, use it to render "
-            "pages, take screenshots, capture console errors, and "
-            "check for visual issues (broken layouts, overlapping "
-            "elements, misaligned buttons, missing content).\n"
+            "You have a **Playwright MCP** tool set for browser testing. "
+            "USE IT — do NOT try to `require('playwright')` or write "
+            "your own test scripts. Instead use the MCP tools directly:\n"
+            "- `mcp__playwright__browser_navigate` to open pages\n"
+            "- `mcp__playwright__browser_snapshot` for accessibility tree\n"
+            "- `mcp__playwright__browser_take_screenshot` for visual "
+            "evidence\n"
+            "- `mcp__playwright__browser_click` / `browser_type` for "
+            "interaction testing\n"
+            "- `mcp__playwright__browser_console_messages` for JS errors\n\n"
+            "Use these tools to:\n"
+            "- Render pages and take screenshots as visual evidence\n"
+            "- Capture console errors (any JS error means score < 40)\n"
+            "- Check for visual issues (broken layouts, overlapping "
+            "elements, misaligned buttons, missing content)\n"
             "- Test interactive features: click buttons, fill forms, "
-            "verify dynamic behavior actually works.\n"
+            "verify dynamic behavior actually works\n"
             "- If an API server is running, make real HTTP requests and "
             "verify response correctness.\n"
             "- If it's a CLI tool, run it with various inputs.\n"
@@ -1125,6 +1134,16 @@ class AcceptanceValidator:
                 "AGENT_ID": phase,
                 "SHARED_DIR": self._shared_dir or "/workspace/shared",
                 "TASK_START_TIME": str(time.time()),
+            },
+        }
+
+        # Playwright MCP — headless browser for acceptance validation
+        # Uses pre-installed @playwright/mcp + chromium in the container.
+        servers["playwright"] = {
+            "command": "npx",
+            "args": ["@playwright/mcp", "--headless"],
+            "env": {
+                "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
             },
         }
 
