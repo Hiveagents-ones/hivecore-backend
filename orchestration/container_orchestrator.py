@@ -2524,6 +2524,17 @@ class ContainerOrchestrator:
             },
         }
 
+        # 5. Playwright MCP — headless browser for all agents
+        # Pre-installed in the container; enables any agent to visually
+        # verify pages, take screenshots, and interact with UIs.
+        servers["playwright"] = {
+            "command": "npx",
+            "args": ["@playwright/mcp", "--headless"],
+            "env": {
+                "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
+            },
+        }
+
         if not servers:
             return ""
 
@@ -3005,7 +3016,7 @@ class ContainerOrchestrator:
                 enriched = None
                 for block in response.content:
                     if getattr(block, "type", None) == "tool_use":
-                        enriched = block.input
+                        enriched = _unwrap_tool_input(block.input)
                         break
 
                 if not enriched or "agents" not in enriched:
@@ -3994,12 +4005,12 @@ class ContainerOrchestrator:
             )
 
         if self._use_delivery_repo:
-            if not keep_agents:
-                self.workspace.cleanup_clones()
-            else:
-                logger.info(
-                    "Skipping clone cleanup: agents still using workspaces"
-                )
+            # Never delete agent clones — agents continue working in them
+            # across rounds. Only wipe delivery repos for a clean re-merge.
+            logger.info(
+                "Keeping %d agent clone(s) for next round",
+                len(self.workspace._clones),
+            )
             if preserve_code:
                 # Delivery repos retain all pushed commits — no action needed
                 self.config["_incremental_round"] = True
@@ -5366,7 +5377,7 @@ class ContainerOrchestrator:
         # Extract tool_use result
         for block in response.content:
             if getattr(block, "type", "") == "tool_use":
-                return block.input  # type: ignore[return-value]
+                return _unwrap_tool_input(block.input)  # type: ignore[return-value]
 
         # Fallback: return empty proposal
         return {"explanation": "无法生成变更方案", "changes": [], "version": 1}
@@ -6329,7 +6340,7 @@ class ContainerOrchestrator:
                             data = block.input
                             if isinstance(data, str):
                                 data = json.loads(data)
-                            return data
+                            return _unwrap_tool_input(data)
                     return None
                 except Exception as exc:
                     if "429" in str(exc) and attempt < max_retries - 1:
@@ -6643,7 +6654,7 @@ class ContainerOrchestrator:
                             data = block.input
                             if isinstance(data, str):
                                 data = json.loads(data)
-                            return data
+                            return _unwrap_tool_input(data)
                     # Fallback: extract from text if no tool_use
                     text = " ".join(
                         b.text for b in resp.content
@@ -7074,8 +7085,14 @@ class ContainerOrchestrator:
             '(5) write `/workspace/shared/startup_{your_agent_id}.json` '
             '(use YOUR agent ID in the filename) with YOUR service info: '
             '`{"services":[{"name":"...","cwd":"./","install":"npm install",'
-            '"build":"npm run build","start":"node index.js",'
-            '"port":3000,"health":"/api/health"}]}`. '
+            '"build":"npm run build","start":"node dist/index.js",'
+            '"port":8000,"health":"/health"}]}`. '
+            'CRITICAL: `start` must work in a clean shell — use '
+            '`npx <cmd>` for local binaries (e.g. `npx vite`, `npx tsx`), '
+            '`node dist/xxx.js` for compiled JS, `python -m <mod>` for Python. '
+            'NEVER use bare `vite`/`tsc`/`tsx`. '
+            '`health` must return HTTP 2xx — use `/` for frontend, '
+            '`/health` for backend. NEVER use `/docs`. '
             'Do NOT write startup_manifest.json directly — the orchestrator '
             'merges all agent manifests automatically.\n'
         )
@@ -8594,6 +8611,7 @@ class ContainerOrchestrator:
 
         delivery_dir = self.workspace.repo_dir
         primary_url = None
+        healthy_services: list[dict] = []  # all healthy {name, url}
         env = {
             **os.environ,
             "NPM_CONFIG_REGISTRY": "https://registry.npmmirror.com",
@@ -8730,12 +8748,13 @@ class ContainerOrchestrator:
                 continue
 
             logger.info(
-                "[StartService] %s: start → %s (port %d)",
-                name, start_cmd, port,
+                "[StartService] %s: start → %s (port %d, cwd=%s)",
+                name, start_cmd, port, cwd,
             )
+            _svc_log = f"/tmp/svc-{name}.log"
             try:
                 await asyncio.create_subprocess_shell(
-                    f"nohup {start_cmd} > /tmp/svc-{name}.log 2>&1 &",
+                    f"nohup {start_cmd} > {_svc_log} 2>&1 &",
                     cwd=cwd, env=env,
                 )
             except Exception as exc:
@@ -8780,8 +8799,10 @@ class ContainerOrchestrator:
                 logger.info(
                     "[StartService] %s: healthy at %s", name, url,
                 )
+                svc_url = f"http://localhost:{port}"
+                healthy_services.append({"name": name, "url": svc_url})
                 if primary_url is None:
-                    primary_url = f"http://localhost:{port}"
+                    primary_url = svc_url
             else:
                 # Capture startup log for error feedback
                 try:
@@ -8801,8 +8822,9 @@ class ContainerOrchestrator:
                     + (f"\nLog:\n{svc_log}" if svc_log else "")
                 )
                 logger.warning(
-                    "[StartService] %s: health check failed at %s",
-                    name, url,
+                    "[StartService] %s: health check failed at %s\n"
+                    "Service log:\n%s",
+                    name, url, svc_log[:500] if svc_log else "(empty)",
                 )
 
         # ── Post-startup smoke test: curl business endpoints ────
@@ -8858,6 +8880,7 @@ class ContainerOrchestrator:
                 )
                 # Don't block — just log. Acceptance will catch details.
 
+            self._healthy_services = healthy_services
             self.sse.on_progress(
                 phase="self_test",
                 message=f"服务启动成功: {primary_url}",
@@ -8923,7 +8946,7 @@ class ContainerOrchestrator:
                 prompt,
                 cwd=delivery_dir,
                 model=cli_config.get("model", ""),
-                max_turns=200, idle_timeout=300,
+                max_turns=50, idle_timeout=300,
                 api_key=cli_config.get("anthropic_api_key", ""),
                 base_url=cli_config.get("anthropic_base_url", ""),
                 phase="self-test",
@@ -9035,20 +9058,31 @@ class ContainerOrchestrator:
             "```bash\n"
             "cat > /workspace/shared/startup_manifest.json << 'EOF'\n"
             '{"services": [\n'
-            '  {"name": "frontend", "cwd": "./", '
+            '  {"name": "frontend", "cwd": "./frontend", '
             '"install": "npm install", "build": "npm run build", '
-            '"start": "npm run dev", "port": 3000, '
-            '"health": "/"},\n'
-            '  {"name": "backend", "cwd": "./", '
-            '"install": "npm install", '
-            '"start": "npx ts-node src/index.ts", "port": 8001, '
-            '"health": "/api/health"}\n'
+            '"start": "npx vite --host 0.0.0.0 --port 3000", '
+            '"port": 3000, "health": "/"},\n'
+            '  {"name": "backend", "cwd": "./backend", '
+            '"install": "npm install", "build": "npm run build", '
+            '"start": "node dist/index.js", "port": 8000, '
+            '"health": "/health"}\n'
             "]}\n"
             "EOF\n"
             "```\n"
             "Include ALL services the project needs (frontend AND "
             "backend if both exist). Each service needs: name, cwd, "
-            "install, start, port, health.\n\n"
+            "install, build, start, port, health.\n\n"
+            "**CRITICAL rules for the `start` command**:\n"
+            "- Must work in a **clean shell** (no PATH modifications)\n"
+            "- Use `npx <cmd>` for local Node.js binaries "
+            "(e.g. `npx vite`, `npx tsx src/index.ts`)\n"
+            "- Use `node dist/xxx.js` for compiled output\n"
+            "- Use `python -m <module>` for Python\n"
+            "- NEVER use bare `vite`, `tsc`, `tsx` — they are local "
+            "binaries not in system PATH\n"
+            "- **`health`** path must return HTTP 2xx. "
+            "Use `/` for frontend, `/health` or `/api/health` for "
+            "backend. NEVER use `/docs` unless the app serves it.\n\n"
             "### Output\n\n"
             "Your final output MUST contain exactly one of:\n\n"
             "Success (service running and verified):\n"
@@ -9148,6 +9182,7 @@ class ContainerOrchestrator:
                 requirement=self.requirement,
                 shared_dir=self._shared_dir,
                 service_url=service_url,
+                all_service_urls=getattr(self, "_healthy_services", []),
                 agent_instances=self._agent_instances,
                 executor=self.executor,
             )
@@ -9368,6 +9403,37 @@ class ContainerOrchestrator:
 # Entry point
 # -----------------------------------------------------------------------
 
+def _unwrap_tool_input(data: Any) -> Any:
+    """Unwrap DashScope raw_arguments from tool_use input.
+
+    DashScope (Qwen) models sometimes wrap tool arguments in
+    ``{"raw_arguments": "<xml>...JSON...</xml>"}`` instead of
+    returning the parsed JSON directly.  This function detects
+    and unwraps that format.
+    """
+    if not isinstance(data, dict) or "raw_arguments" not in data:
+        return data
+
+    raw = data["raw_arguments"]
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str):
+        return data
+
+    import re as _re
+    raw = _re.sub(r"</?(?:tool_call|function[^>]*)>", "", raw).strip()
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        m = _re.search(r"\{[\s\S]*\}", raw)
+        if m:
+            try:
+                return json.loads(m.group())
+            except (json.JSONDecodeError, ValueError):
+                pass
+    return data
+
+
 def _load_config() -> dict[str, Any]:
     """Load orchestration config from environment or file.
 
@@ -9403,9 +9469,78 @@ def _load_config() -> dict[str, Any]:
     )
 
 
+def _install_mcp_hooks() -> None:
+    """Install PostToolUse hook so MCP tool results appear in logs.
+
+    Writes a small shell script + merges hook config into the global
+    Claude Code settings.json.  This runs from Python (hot-updated)
+    rather than start.sh (not re-executed after hot-code update).
+    """
+    hook_dir = os.path.expanduser("~/.claude/hooks")
+    settings_path = os.path.expanduser("~/.claude/settings.json")
+    os.makedirs(hook_dir, exist_ok=True)
+
+    # Hook script: log MCP tool results to stderr → container logs
+    hook_script = os.path.join(hook_dir, "log-mcp-result.sh")
+    with open(hook_script, "w") as f:
+        f.write(
+            '#!/bin/bash\n'
+            'INPUT=$(cat)\n'
+            'TOOL=$(echo "$INPUT" | python3 -c "'
+            "import sys,json; print(json.load(sys.stdin).get('tool_name',''))"
+            '" 2>/dev/null)\n'
+            'case "$TOOL" in mcp__*)\n'
+            '  RESULT=$(echo "$INPUT" | python3 -c "'
+            "import sys,json; d=json.load(sys.stdin); "
+            "r=d.get('tool_response',''); "
+            "print(str(r)[:500] if not isinstance(r,dict) "
+            "else json.dumps(r,ensure_ascii=False)[:500])"
+            '" 2>/dev/null)\n'
+            '  echo "[MCP-Hook] $TOOL → $RESULT" >&2\n'
+            '  echo "[MCP-Hook] $TOOL → $RESULT" >> /tmp/mcp-hook.log\n'
+            '  ;;\n'
+            'esac\n'
+            'exit 0\n'
+        )
+    os.chmod(hook_script, 0o755)
+
+    # Merge hook into existing settings.json
+    settings: dict = {}
+    if os.path.isfile(settings_path):
+        try:
+            with open(settings_path) as f:
+                settings = json.load(f)
+        except Exception:
+            pass
+
+    settings.setdefault("hooks", {})
+    settings["hooks"]["PostToolUse"] = [
+        {
+            "matcher": "mcp__.*",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": hook_script,
+                    "timeout": 5,
+                }
+            ],
+        }
+    ]
+    with open(settings_path, "w") as f:
+        json.dump(settings, f, ensure_ascii=False, indent=2)
+
+    logger.info("MCP PostToolUse hook installed at %s", hook_script)
+
+
 async def main() -> int:
     """Main entry point for container orchestration."""
     logger.info("Container Orchestrator starting...")
+
+    # ── Install PostToolUse hook for MCP tool result logging ──
+    # Must be done here (not in start.sh) because hot-code update
+    # replaces Python files but the running start.sh is from the
+    # Docker image and never re-executes.
+    _install_mcp_hooks()
 
     config = _load_config()
     orchestrator = ContainerOrchestrator(config)
@@ -9438,13 +9573,180 @@ async def main() -> int:
 
     if result["success"]:
         logger.info("Execution completed successfully: %s", result["summary"])
-        # Phase G: Preview keepalive — keep container alive if a
-        # non-static service is running (started by self-test).
         await _preview_keepalive_if_needed(orchestrator)
-        return 0
     else:
         logger.error("Execution failed: %s", result["summary"])
-        return 1
+
+    # ── Standby mode: keep container alive for re-acceptance ──
+    # Always enter standby for now (testing). Remove this later.
+    await _standby_server(orchestrator)
+
+    return 0 if result["success"] else 1
+
+
+async def _standby_server(orchestrator: ContainerOrchestrator) -> None:
+    """Keep container alive with a simple HTTP server for re-acceptance.
+
+    Endpoints:
+        GET  /status          — current state
+        POST /re-accept       — hot-update code + re-run acceptance only
+        POST /shutdown        — exit standby
+    """
+    from aiohttp import web
+
+    async def handle_status(request: web.Request) -> web.Response:
+        return web.json_response({
+            "status": "standby",
+            "delivery_dir": orchestrator.workspace.repo_dir,
+            "shared_dir": orchestrator._shared_dir,
+        })
+
+    async def handle_re_accept(request: web.Request) -> web.Response:
+        """Hot-update code bundle, then re-run acceptance only."""
+        logger.info("[Standby] Re-acceptance triggered")
+
+        # Hot-update code from OSS
+        bundle_url = os.environ.get("CODE_BUNDLE_URL", "")
+        if bundle_url:
+            logger.info("[Standby] Downloading code bundle: %s", bundle_url[:80])
+            proc = await asyncio.create_subprocess_shell(
+                f'curl -sfL -o /tmp/_hot.tar.gz "{bundle_url}" '
+                f"&& sudo tar xzf /tmp/_hot.tar.gz -C /opt "
+                f"&& rm -f /tmp/_hot.tar.gz",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.communicate()
+            if proc.returncode == 0:
+                logger.info("[Standby] Code bundle applied")
+                # Reimport acceptance module with fresh code
+                import importlib
+                from orchestration import _acceptance
+                importlib.reload(_acceptance)
+            else:
+                logger.warning("[Standby] Code bundle download failed")
+
+        # Re-run acceptance
+        try:
+            llm_config = orchestrator.config.get("llm_config", {})
+            acceptance_cfg = orchestrator.config.get(
+                "acceptance_llm_config", {}
+            )
+            if acceptance_cfg.get("anthropic_api_key"):
+                llm_config = {**llm_config, **acceptance_cfg}
+
+            # Re-start services if needed
+            svc_url, _ = await orchestrator._start_services()
+            result = await orchestrator._run_acceptance(
+                llm_config, service_url=svc_url,
+            )
+            logger.info(
+                "[Standby] Re-acceptance result: score=%.0f%%, status=%s",
+                result.get("score", 0) * 100,
+                result.get("status", "?"),
+            )
+            return web.json_response(result, dumps=lambda x: json.dumps(
+                x, ensure_ascii=False, default=str,
+            ))
+        except Exception as exc:
+            logger.error("[Standby] Re-acceptance failed: %s", exc)
+            return web.json_response(
+                {"error": str(exc)}, status=500,
+            )
+
+    async def handle_diag_playwright(request: web.Request) -> web.Response:
+        """Run Playwright diagnostic: test if Chromium can launch."""
+        import asyncio as _aio
+        env = {
+            **os.environ,
+            "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
+            "NODE_PATH": "/usr/local/lib/node_modules",
+        }
+        # Test 1: direct Playwright launch
+        script = (
+            'const {chromium}=require("playwright");'
+            '(async()=>{try{'
+            'const b=await chromium.launch({headless:true});'
+            'const p=await b.newPage();'
+            'await p.goto("data:text/html,<h1>test</h1>");'
+            'const t=await p.title();'
+            'console.log(JSON.stringify({ok:true,title:t}));'
+            'await b.close();}catch(e){'
+            'console.log(JSON.stringify({ok:false,error:e.message}));'
+            '}})()'
+        )
+        proc = await _aio.create_subprocess_exec(
+            "node", "-e", script,
+            stdout=_aio.subprocess.PIPE,
+            stderr=_aio.subprocess.PIPE,
+            env=env,
+        )
+        out, err = await _aio.wait_for(proc.communicate(), timeout=30)
+        direct = out.decode()[:500]
+        direct_err = err.decode()[:500]
+
+        # Test 2: MCP server start + JSON-RPC init
+        mcp_proc = await _aio.create_subprocess_exec(
+            "npx", "@playwright/mcp", "--headless",
+            stdin=_aio.subprocess.PIPE,
+            stdout=_aio.subprocess.PIPE,
+            stderr=_aio.subprocess.PIPE,
+            env=env,
+        )
+        # Send JSON-RPC initialize
+        init_msg = (
+            '{"jsonrpc":"2.0","id":1,"method":"initialize",'
+            '"params":{"protocolVersion":"2024-11-05",'
+            '"capabilities":{},"clientInfo":{"name":"diag"}}}\n'
+        )
+        try:
+            mcp_proc.stdin.write(init_msg.encode())
+            await mcp_proc.stdin.drain()
+            mcp_out = await _aio.wait_for(
+                mcp_proc.stdout.readline(), timeout=15,
+            )
+            mcp_result = mcp_out.decode()[:500]
+        except Exception as e:
+            mcp_result = f"error: {e}"
+        finally:
+            mcp_proc.kill()
+
+        return web.json_response({
+            "direct_playwright": direct,
+            "direct_stderr": direct_err,
+            "mcp_init": mcp_result,
+        })
+
+    async def handle_shutdown(request: web.Request) -> web.Response:
+        logger.info("[Standby] Shutdown requested")
+        raise web.GracefulExit()
+
+    app = web.Application()
+    app.router.add_get("/status", handle_status)
+    app.router.add_post("/re-accept", handle_re_accept)
+    app.router.add_get("/diag/playwright", handle_diag_playwright)
+    app.router.add_post("/shutdown", handle_shutdown)
+
+    port = 9999
+    logger.info(
+        "[Standby] Container staying alive on port %d. "
+        "POST /re-accept to re-run acceptance with fresh code. "
+        "POST /shutdown to exit.",
+        port,
+    )
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+    # Sleep forever until shutdown
+    try:
+        while True:
+            await asyncio.sleep(3600)
+    except (web.GracefulExit, asyncio.CancelledError):
+        pass
+    finally:
+        await runner.cleanup()
 
 
 def _read_startup_manifest() -> dict | None:

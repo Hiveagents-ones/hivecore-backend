@@ -227,7 +227,27 @@ class WorkspaceManager:
 
         agent_root = os.path.join(self.worktree_base, f"agent-{agent_id}")
 
-        # Clean up existing
+        # Reuse existing clone if it has commits (continuous roundtable)
+        if os.path.isdir(os.path.join(agent_root, ".git")):
+            try:
+                result = subprocess.run(
+                    ["git", "rev-list", "--count", "HEAD"],
+                    capture_output=True, text=True, timeout=10,
+                    cwd=agent_root,
+                )
+                commit_count = int(result.stdout.strip()) if result.returncode == 0 else 0
+                if commit_count > 1:  # >1 means agent has pushed work
+                    self._setup_clone_identity(agent_root, agent_id, role)
+                    self._clones[agent_id] = agent_root
+                    logger.info(
+                        "Reusing existing clone for %s (%s): %s (%d commits)",
+                        agent_id, role, agent_root, commit_count,
+                    )
+                    return agent_root
+            except Exception:
+                pass  # fall through to fresh clone
+
+        # Clean up stale directory (no valid git or no commits)
         if os.path.exists(agent_root):
             shutil.rmtree(agent_root, ignore_errors=True)
 
@@ -262,6 +282,10 @@ class WorkspaceManager:
             self._inject_claude_commands(agent_root, role)
 
         self._clones[agent_id] = agent_root
+
+        # Symlink shared contracts into clone for easy agent access
+        self._link_shared_contracts(agent_root)
+
         logger.info(
             "Created clone for %s (%s): %s (repos: %s)",
             agent_id, role, agent_root, repo_names,
@@ -278,6 +302,32 @@ class WorkspaceManager:
         self._run_git(
             "config", "user.email", f"{agent_id}@hivecore", cwd=clone_path,
         )
+
+    @staticmethod
+    def _link_shared_contracts(target_dir: str) -> None:
+        """Symlink shared contracts into an agent working directory.
+
+        Creates ``.hivecore/contracts/`` in *target_dir* with symlinks
+        pointing back to ``/workspace/shared/contracts/``, so agents can
+        read the team-consensus API contracts without leaving their own
+        working tree.
+        """
+        shared_contracts = "/workspace/shared/contracts"
+        if not os.path.isdir(shared_contracts):
+            return
+
+        dst_dir = os.path.join(target_dir, ".hivecore", "contracts")
+        os.makedirs(dst_dir, exist_ok=True)
+
+        for fname in os.listdir(shared_contracts):
+            src = os.path.join(shared_contracts, fname)
+            dst = os.path.join(dst_dir, fname)
+            if os.path.isfile(src) and not os.path.exists(dst):
+                try:
+                    os.symlink(src, dst)
+                except OSError:
+                    # Fallback: copy if symlinks not supported
+                    shutil.copy2(src, dst)
 
     def get_clone_path(self, agent_id: str) -> str | None:
         """Get the clone directory for an agent.
@@ -607,12 +657,19 @@ class WorkspaceManager:
         logger.info("Agent clone cleanup complete")
 
     def cleanup_delivery_repos(self) -> None:
-        """Remove all delivery bare repos (full reset)."""
-        repos_dir = os.path.join(self.worktree_base, "repos")
-        if os.path.exists(repos_dir):
-            shutil.rmtree(repos_dir, ignore_errors=True)
-        self._delivery_repos.clear()
+        """Remove the delivery clone but keep bare repos.
+
+        The bare repos in ``repos/`` contain agent commits from
+        previous rounds and must be preserved so that Round N+1 can
+        re-clone and re-merge without losing code.  Only the delivery
+        checkout (used by acceptance) is deleted.
+        """
+        # Only remove the delivery clone, not the bare repos
+        delivery = os.path.join(self.worktree_base, "delivery")
+        if os.path.exists(delivery):
+            shutil.rmtree(delivery, ignore_errors=True)
         self.delivery_repo = ""
+        # Keep self._delivery_repos intact — bare repos still on disk
         logger.info("Delivery repos cleanup complete")
 
     # ------------------------------------------------------------------
@@ -649,6 +706,9 @@ class WorkspaceManager:
 
         self._worktrees[agent_id] = wt_path
         self._branches[agent_id] = branch
+
+        # Symlink shared contracts into worktree for easy agent access
+        self._link_shared_contracts(wt_path)
 
         logger.info(
             "Created worktree for %s: %s (branch: %s)",

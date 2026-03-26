@@ -41,6 +41,8 @@ BUILD_CTX="/tmp/hivecore-build-context"
 AGENT_SRC=""
 if [ -d deploy/agent/agent_server ]; then
     AGENT_SRC="deploy/agent"
+elif [ -d "../deploy/agent/agent_server" ]; then
+    AGENT_SRC="../deploy/agent"
 elif [ -d "$BUILD_CTX/deploy/agent/agent_server" ]; then
     AGENT_SRC="$BUILD_CTX/deploy/agent"
 fi

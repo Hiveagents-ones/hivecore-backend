@@ -125,6 +125,7 @@ class AcceptanceValidator:
         requirement: str,
         shared_dir: str = "",
         service_url: str | None = None,
+        all_service_urls: list[dict] | None = None,
         agent_instances: dict[str, Any] | None = None,
         executor: Any | None = None,
     ) -> None:
@@ -135,6 +136,7 @@ class AcceptanceValidator:
         self.requirement = requirement
         self._shared_dir = shared_dir
         self._service_url = service_url
+        self._all_service_urls = all_service_urls or []
         self._agent_instances = agent_instances or {}
         self._executor = executor
         self._readonly_active = False
@@ -241,39 +243,53 @@ class AcceptanceValidator:
     async def _verify_service_alive(self) -> str | None:
         """Pre-check that ``_service_url`` is actually reachable.
 
+        Tries multiple paths (/, /health, /api/health) because the
+        root path may return 404 while health endpoints respond fine.
+
         Returns:
             Curl output proving the service responds, or None if
             unreachable / no service URL configured.
         """
         if not self._service_url:
             return None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "curl", "-sf", "--max-time", "10", self._service_url,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, _ = await asyncio.wait_for(
-                proc.communicate(), timeout=15,
-            )
-            if proc.returncode == 0:
-                body = stdout.decode("utf-8", errors="replace")[:500]
-                logger.info(
-                    "Service alive at %s (%d bytes)",
-                    self._service_url, len(stdout),
+
+        base = self._service_url.rstrip("/")
+        paths_to_try = ["", "/health", "/api/health", "/api"]
+
+        for path in paths_to_try:
+            url = f"{base}{path}" if path else base
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "curl", "-s", "--max-time", "5", "-o", "/dev/null",
+                    "-w", "%{http_code}", url,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
                 )
-                return body
-            logger.warning(
-                "Service at %s returned rc=%d",
-                self._service_url, proc.returncode,
-            )
-            return None
-        except Exception:
-            logger.warning(
-                "Service pre-check failed for %s",
-                self._service_url, exc_info=True,
-            )
-            return None
+                stdout, _ = await asyncio.wait_for(
+                    proc.communicate(), timeout=10,
+                )
+                status_code = stdout.decode().strip()
+                if status_code and status_code[0] in ("2", "3"):
+                    # Got a successful response — fetch body from root
+                    proc2 = await asyncio.create_subprocess_exec(
+                        "curl", "-s", "--max-time", "5", base,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    body_out, _ = await asyncio.wait_for(
+                        proc2.communicate(), timeout=10,
+                    )
+                    body = body_out.decode("utf-8", errors="replace")[:500]
+                    logger.info(
+                        "Service alive at %s (verified via %s, status=%s)",
+                        base, url, status_code,
+                    )
+                    return body or f"Service responded with {status_code}"
+            except Exception:
+                continue
+
+        logger.warning("Service at %s not reachable on any path", base)
+        return None
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -427,6 +443,17 @@ class AcceptanceValidator:
             # ALWAYS restore write permissions — even on error/timeout.
             # Subsequent fix rounds need to modify code.
             self._restore_workspace_writable()
+
+        # Dump MCP hook log if any (helps diagnose Playwright issues)
+        _hook_log = "/tmp/mcp-hook.log"
+        if os.path.isfile(_hook_log):
+            try:
+                with open(_hook_log) as f:
+                    for line in f.read().strip().splitlines()[-20:]:
+                        logger.info(line)
+                os.unlink(_hook_log)
+            except Exception:
+                pass
 
         if not full_text.strip():
             logger.warning("Acceptance: validation returned empty text")
@@ -1142,23 +1169,28 @@ const {{ chromium }} = require('playwright');
         )
         if artifact_desc:
             val_prompt += f"## Project Type\n\n{artifact_desc}\n\n"
-        if self._service_url:
+        if self._all_service_urls or self._service_url:
+            svc_lines = []
+            if self._all_service_urls:
+                for svc in self._all_service_urls:
+                    svc_lines.append(
+                        f"- **{svc['name']}**: {svc['url']}"
+                    )
+            elif self._service_url:
+                svc_lines.append(f"- **service**: {self._service_url}")
             val_prompt += (
-                f"## Running Service (VERIFIED — USE THIS)\n\n"
-                f"The project service is **already running** at:\n"
-                f"```\n{self._service_url}\n```\n\n"
-                f"We verified it JUST NOW with `curl` and it responded "
-                f"successfully. You MUST use this URL for all testing.\n\n"
-                f"**Rules for the running service**:\n"
-                f"- Use `curl {self._service_url}` or a headless browser "
-                f"to test it directly\n"
+                f"## Running Services (VERIFIED — USE THESE)\n\n"
+                f"The following services are **already running** and "
+                f"verified healthy:\n"
+                + "\n".join(svc_lines) + "\n\n"
+                f"Test ALL of them. For API backends, use `curl`. "
+                f"For web frontends, use Playwright "
+                f"(`mcp__playwright__browser_navigate`) to open the "
+                f"page, take screenshots, and verify the UI.\n\n"
+                f"**Rules**:\n"
                 f"- Do NOT start, restart, or rebuild any service\n"
-                f"- Do NOT run `npm start`, `node`, `python -m http.server`, "
-                f"or ANY server command\n"
-                f"- If you need to test API endpoints, use "
-                f"`curl {self._service_url}/your-endpoint`\n"
-                f"- If you need to test a web page, navigate the browser "
-                f"to `{self._service_url}`\n\n"
+                f"- Do NOT run `npm start`, `node`, or ANY server command\n"
+                f"- Use the URLs above directly\n\n"
             )
         if prep_summary:
             val_prompt += (
@@ -1177,8 +1209,23 @@ const {{ chromium }} = require('playwright');
                 "the page is completely blank or shows an error.\n\n"
             )
 
+        # Inject team consensus contracts so acceptance validates
+        # against the same API specs the agents were given.
+        _raw_contracts = self._load_contracts_section(max_chars=4000)
+        _contracts_section = ""
+        if _raw_contracts:
+            _contracts_section = (
+                "## API Contracts (Team Consensus)\n\n"
+                "The team agreed on these API contracts during "
+                "planning. Validate that the implementation "
+                "matches these specs — correct endpoints, "
+                "request/response formats, and ports.\n\n"
+                f"{_raw_contracts}\n\n"
+            )
+
         val_prompt += (
             f"## Requirements to Validate\n\n{requirements_block}\n\n"
+            + _contracts_section
             + _evidence_section
             + f"## Files in Project\n\n{file_list}\n\n"
             + self._build_reference_context()
@@ -1251,11 +1298,13 @@ const {{ chromium }} = require('playwright');
 
         from claude_runner import ClaudeRunner
         runner = ClaudeRunner(sse=self.sse)
+        mcp_json = self._build_cli_mcp_config(phase="acceptance-validation")
         result = await runner.run(
             val_prompt,
             cwd=self.workspace.repo_dir,
             model=cli_config.get("model", ""),
-            max_turns=200, idle_timeout=300,
+            max_turns=50, idle_timeout=300,
+            mcp_config=mcp_json,
             api_key=cli_config.get("anthropic_api_key", ""),
             base_url=cli_config.get("anthropic_base_url", ""),
             phase="acceptance-validation",
@@ -1733,6 +1782,16 @@ const {{ chromium }} = require('playwright');
             },
         }
 
+        # Include contracts in scoring context so LLM scores
+        # against the agreed specs, not its own assumptions.
+        _raw = self._load_contracts_section(max_chars=2000)
+        _scoring_contracts = ""
+        if _raw:
+            _scoring_contracts = (
+                "## API Contracts (agreed during planning)\n\n"
+                f"{_raw}\n\n"
+            )
+
         scoring_prompt = (
             "You are a QA scoring engine. Based on the validation report "
             "below, call the `submit_acceptance_result` tool with "
@@ -1742,7 +1801,8 @@ const {{ chromium }} = require('playwright');
             "Chinese (简体中文). Technical terms and code identifiers "
             "can remain in English.**\n\n"
             f"## Requirements\n\n{requirements_block}\n\n"
-            f"## Validation Report\n\n{validation_text[-6000:]}\n\n"
+            + _scoring_contracts
+            + f"## Validation Report\n\n{validation_text[-6000:]}\n\n"
             "## Scoring Rules\n\n"
             "- Overall score 90-100 = passed, 50-89 = partial, 0-49 = failed\n"
             "- Runtime errors (JS exceptions, Python tracebacks, "
@@ -1831,42 +1891,8 @@ const {{ chromium }} = require('playwright');
                 return self._parse_acceptance_output(validation_text)
 
             # Unwrap DashScope raw_arguments if needed
-            if isinstance(tool_input, dict):
-                raw = tool_input.get("raw_arguments")
-                if raw and isinstance(raw, str):
-                    import re as _re
-                    # Strip XML tags (DashScope Qwen format)
-                    raw = _re.sub(
-                        r"</?(?:tool_call|function[^>]*)>",
-                        "", raw,
-                    ).strip()
-                    try:
-                        tool_input = json.loads(raw)
-                    except json.JSONDecodeError:
-                        # Try brace matching
-                        m = _re.search(r"\{", raw)
-                        if m:
-                            depth, start = 0, m.start()
-                            for i in range(start, len(raw)):
-                                if raw[i] == "{":
-                                    depth += 1
-                                elif raw[i] == "}":
-                                    depth -= 1
-                                    if depth == 0:
-                                        try:
-                                            tool_input = json.loads(
-                                                raw[start:i + 1],
-                                            )
-                                        except json.JSONDecodeError:
-                                            pass
-                                        break
-                    logger.info(
-                        "Acceptance: unwrapped raw_arguments, "
-                        "keys=%s",
-                        list(tool_input.keys())
-                        if isinstance(tool_input, dict)
-                        else "N/A",
-                    )
+            from orchestration.container_orchestrator import _unwrap_tool_input
+            tool_input = _unwrap_tool_input(tool_input)
 
             data = tool_input if isinstance(tool_input, dict) else json.loads(tool_input)
 
@@ -2033,6 +2059,43 @@ const {{ chromium }} = require('playwright');
     # ------------------------------------------------------------------
     # Context building
     # ------------------------------------------------------------------
+
+    def _load_contracts_section(self, max_chars: int = 4000) -> str:
+        """Load all contract files from shared/contracts/ as markdown.
+
+        Reads every file in the contracts directory (not just
+        api_spec.json) so that agent-added contracts are included.
+
+        Returns:
+            Formatted markdown string, or empty string if no contracts.
+        """
+        if not self._shared_dir:
+            return ""
+        contracts_dir = os.path.join(self._shared_dir, "contracts")
+        if not os.path.isdir(contracts_dir):
+            return ""
+
+        parts: list[str] = []
+        total = 0
+        try:
+            for fname in sorted(os.listdir(contracts_dir)):
+                fpath = os.path.join(contracts_dir, fname)
+                if not os.path.isfile(fpath) or fname.startswith("_"):
+                    continue
+                with open(fpath, encoding="utf-8") as f:
+                    content = f.read().strip()
+                if not content:
+                    continue
+                ext = os.path.splitext(fname)[1]
+                lang = "json" if ext == ".json" else "markdown"
+                chunk = f"### {fname}\n```{lang}\n{content}\n```"
+                if total + len(chunk) > max_chars:
+                    break
+                parts.append(chunk)
+                total += len(chunk)
+        except Exception:
+            pass
+        return "\n\n".join(parts)
 
     def _build_reference_context(self) -> str:
         """Build reference materials context for acceptance prompt.
