@@ -304,7 +304,7 @@ def _run_parallel_chat(
 
     if project_name and project:
         current_name = project.name
-        if current_name.startswith('项目 ') or not current_name:
+        if current_name.startswith('项目 ') or current_name.startswith('设计项目 ') or not current_name:
             project.name = project_name
             project.save(update_fields=['name'])
 
@@ -859,7 +859,7 @@ def chat_stream_task(
 
                 if project_name and project:
                     current_name = project.name
-                    if current_name.startswith('项目 ') or not current_name:
+                    if current_name.startswith('项目 ') or current_name.startswith('设计项目 ') or not current_name:
                         project.name = project_name
                         project.save(update_fields=['name'])
                         logger.info("Updated project name to: %s", project_name)
