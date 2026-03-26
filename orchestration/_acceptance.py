@@ -1068,6 +1068,14 @@ class AcceptanceValidator:
             "but all descriptions and explanations must be in Chinese.\n"
         )
 
+        # Inject Playwright env so Claude CLI subprocess can find it
+        os.environ.setdefault(
+            "PLAYWRIGHT_BROWSERS_PATH", "/opt/playwright-browsers",
+        )
+        os.environ.setdefault(
+            "NODE_PATH", "/usr/local/lib/node_modules",
+        )
+
         from claude_runner import ClaudeRunner
         runner = ClaudeRunner(sse=self.sse)
         result = await runner.run(

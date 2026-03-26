@@ -2598,10 +2598,12 @@ class ContainerOrchestrator:
             "在 `/workspace/shared/messages/` 中留言。"
         )
 
-        # Startup documentation requirement
+        # Startup documentation requirement — each agent writes their
+        # OWN manifest fragment; orchestrator merges them.
         lines.append(
             "\n**交付前必做**: 完成编码后，运行 build 验证编译通过，"
-            "然后写 `/workspace/shared/startup_manifest.json`：\n"
+            f"然后写 `/workspace/shared/startup_{{你的agent_id}}.json`"
+            "（用你自己的 agent ID 命名），只包含**你负责的** service：\n"
             "```json\n"
             '{"services": [{"name": "my-app", "cwd": "./", '
             '"install": "npm install", "build": "npm run build", '
@@ -2611,7 +2613,9 @@ class ContainerOrchestrator:
             "每个 service 包含：name, cwd(相对 repo 根), "
             "install, build(可选), start, port, health(健康检查路径)。\n"
             "**注意：不要启动服务，编排器会根据 manifest 自动启动。"
-            "你只需确保 build 通过即可。**"
+            "你只需确保 build 通过即可。**\n"
+            "**重要：不要写 startup_manifest.json，"
+            "写你自己的 startup_{agent_id}.json。编排器会自动合并。**"
         )
 
         # MCP dynamic install protocol
@@ -7003,15 +7007,21 @@ class ContainerOrchestrator:
             'Use the exact IDs from "Your Assigned Requirements" above.\n'
             '- Declare dependencies on other agents if any\n'
             '- **Your LAST subtask MUST be a self-verification task**: '
-            'install dependencies, run `npm run build` or equivalent to '
-            'verify compilation passes. Do NOT start the service — the '
-            'orchestrator handles that. '
-            'Then write `/workspace/shared/startup_manifest.json` with '
-            'structured service info: '
+            '(1) install dependencies, '
+            '(2) run `npm run build` or equivalent to verify compilation, '
+            '(3) **start the service temporarily and curl-test EVERY API '
+            'endpoint** (e.g. `curl http://localhost:PORT/api/profile`) — '
+            'do NOT just check compilation, verify the service actually '
+            'responds with correct data, '
+            '(4) stop the service after verification (the orchestrator '
+            'will restart it), '
+            '(5) write `/workspace/shared/startup_{your_agent_id}.json` '
+            '(use YOUR agent ID in the filename) with YOUR service info: '
             '`{"services":[{"name":"...","cwd":"./","install":"npm install",'
             '"build":"npm run build","start":"node index.js",'
-            '"port":3000,"health":"/"}]}`. '
-            'This is critical for automated service startup.\n'
+            '"port":3000,"health":"/api/health"}]}`. '
+            'Do NOT write startup_manifest.json directly — the orchestrator '
+            'merges all agent manifests automatically.\n'
         )
 
         # ── Helper: parse results into AgentTaskBoard ───────────
@@ -8458,48 +8468,73 @@ class ContainerOrchestrator:
     # ------------------------------------------------------------------
 
     async def _start_services(self) -> tuple[str | None, str]:
-        """Start services deterministically from startup_manifest.json.
+        """Start services deterministically from startup manifests.
 
-        Reads the structured manifest written by agents, executes
-        install/build/start commands in order, and health-checks each
-        service.  No LLM involved.
+        Reads manifest files written by agents (both the legacy single
+        ``startup_manifest.json`` and per-agent ``startup_*.json``
+        fragments), merges their services arrays, then executes
+        install/build/start commands in order and health-checks each.
 
         Returns:
             Tuple of (service_url, error_message).  error_message is
             empty on success.
         """
+        import glob as _glob
+
+        # Merge per-agent fragments + legacy single manifest
+        all_services: list[dict] = []
+        seen_names: set[str] = set()
+
+        fragment_pattern = os.path.join(self._shared_dir, "startup_*.json")
         manifest_path = os.path.join(
             self._shared_dir, "startup_manifest.json",
         )
-        if not os.path.isfile(manifest_path):
-            logger.info(
-                "startup_manifest.json not found, "
-                "skipping deterministic startup",
-            )
-            return None, "startup_manifest.json not found"
+        fragment_files = sorted(_glob.glob(fragment_pattern))
+        # Include legacy manifest if it exists
+        if os.path.isfile(manifest_path) and manifest_path not in fragment_files:
+            fragment_files.append(manifest_path)
 
-        try:
-            with open(manifest_path, encoding="utf-8") as f:
-                manifest = json.load(f)
-        except (json.JSONDecodeError, OSError) as exc:
-            logger.warning(
-                "Failed to parse startup_manifest.json: %s", exc,
-            )
-            return None, f"Invalid startup_manifest.json: {exc}"
-
-        services = manifest.get("services", [])
-        if not services:
-            # Backward-compat: flat format from self-test
-            # {"service_url": "...", "startup_command": "..."}
-            if manifest.get("service_url"):
-                logger.info(
-                    "startup_manifest.json uses flat format, "
-                    "returning service_url directly: %s",
-                    manifest["service_url"],
+        for fpath in fragment_files:
+            try:
+                with open(fpath, encoding="utf-8") as f:
+                    data = json.load(f)
+                for svc in data.get("services", []):
+                    name = svc.get("name", "")
+                    if name and name not in seen_names:
+                        all_services.append(svc)
+                        seen_names.add(name)
+                # Backward-compat: flat format
+                if not data.get("services") and data.get("service_url"):
+                    logger.info(
+                        "Flat manifest %s: returning service_url %s",
+                        os.path.basename(fpath), data["service_url"],
+                    )
+                    return data["service_url"], ""
+            except (json.JSONDecodeError, OSError) as exc:
+                logger.warning(
+                    "Failed to parse %s: %s",
+                    os.path.basename(fpath), exc,
                 )
-                return manifest["service_url"], ""
-            logger.warning("startup_manifest.json has no services")
-            return None, "startup_manifest.json has empty services array"
+
+        if not all_services:
+            logger.info("No services found in any startup manifest")
+            return None, "No startup manifest files with services found"
+
+        logger.info(
+            "Merged %d service(s) from %d manifest(s): %s",
+            len(all_services), len(fragment_files),
+            [s.get("name") for s in all_services],
+        )
+
+        # Write merged manifest for reference
+        merged = {"services": all_services}
+        try:
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(merged, f, indent=2)
+        except OSError:
+            pass
+
+        # services already populated from merged fragments above
 
         delivery_dir = self.workspace.repo_dir
         primary_url = None
@@ -8551,14 +8586,18 @@ class ContainerOrchestrator:
                     if proc.returncode != 0:
                         err = stderr.decode(
                             "utf-8", errors="replace",
-                        )[:500]
+                        )[:300]
+                        out = stdout.decode(
+                            "utf-8", errors="replace",
+                        )[:300]
+                        combined = (err + "\n" + out).strip()
                         _errors.append(
                             f"Service '{name}' install failed "
-                            f"(rc={proc.returncode}):\n{err}"
+                            f"(rc={proc.returncode}):\n{combined}"
                         )
                         logger.warning(
                             "[StartService] %s install failed (rc=%d): %s",
-                            name, proc.returncode, err,
+                            name, proc.returncode, combined,
                         )
                 except asyncio.TimeoutError:
                     _errors.append(
@@ -8592,16 +8631,22 @@ class ContainerOrchestrator:
                         proc.communicate(), timeout=120,
                     )
                     if proc.returncode != 0:
+                        # Capture both stderr and stdout — npm/tsc
+                        # often write errors to stdout.
                         err = stderr.decode(
                             "utf-8", errors="replace",
-                        )[:500]
+                        )[:300]
+                        out = stdout.decode(
+                            "utf-8", errors="replace",
+                        )[:300]
+                        combined = (err + "\n" + out).strip()
                         _errors.append(
                             f"Service '{name}' build failed "
-                            f"(rc={proc.returncode}):\n{err}"
+                            f"(rc={proc.returncode}):\n{combined}"
                         )
                         logger.warning(
                             "[StartService] %s build failed (rc=%d): %s",
-                            name, proc.returncode, err,
+                            name, proc.returncode, combined,
                         )
                 except asyncio.TimeoutError:
                     _errors.append(

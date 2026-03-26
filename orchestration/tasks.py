@@ -70,6 +70,21 @@ async def _execute_a2a_async(
     tenant_id = str(execution_round.tenant_id)
     project_id = str(project.id)
 
+    # Reset passed/failed requirements back to active so the container
+    # API can fetch them (it filters by status='active').
+    # Do NOT reset 'cancelled' — those were deliberately removed by the user.
+    if project.main_conversation_id:
+        from api.models import Requirement
+        reset_count = Requirement.objects.filter(
+            conversation_id=project.main_conversation_id,
+            status__in=["passed", "failed"],
+        ).update(status="active")
+        if reset_count:
+            logger.info(
+                "Reset %d passed/failed requirements to active for conv %s",
+                reset_count, project.main_conversation_id,
+            )
+
     execution_round.status = "running"
     execution_round.started_at = timezone.now()
     execution_round.execution_phase = "planning"
