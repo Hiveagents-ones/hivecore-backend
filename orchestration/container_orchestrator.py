@@ -8534,7 +8534,7 @@ class ContainerOrchestrator:
         except OSError:
             pass
 
-        # services already populated from merged fragments above
+        services = all_services
 
         delivery_dir = self.workspace.repo_dir
         primary_url = None
