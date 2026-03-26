@@ -1728,6 +1728,7 @@ const {{ chromium }} = require('playwright');
                 },
                 "required": [
                     "score", "status", "checks", "recommendations",
+                    "user_experience",
                 ],
             },
         }
@@ -2351,7 +2352,13 @@ const {{ chromium }} = require('playwright');
         req_avg = sum(req_scores) / len(req_scores)
 
         # UX score (from LLM, 0-100 or 0-1)
+        # Tool schema returns user_experience: {score: N}, also check
+        # legacy ux_score field.
         ux_raw = acceptance.get("ux_score")
+        if ux_raw is None:
+            ux_obj = acceptance.get("user_experience")
+            if isinstance(ux_obj, dict):
+                ux_raw = ux_obj.get("score")
         if ux_raw is not None and isinstance(ux_raw, (int, float)):
             ux_score = ux_raw / 100.0 if ux_raw > 1 else ux_raw
         else:
