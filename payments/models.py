@@ -28,6 +28,10 @@ class PaymentOrder(models.Model):
         FAILED = 'failed', 'Failed'
         REFUNDED = 'refunded', 'Refunded'
 
+    class OrderType(models.TextChoices):
+        RECHARGE = 'recharge', 'Credit Recharge'
+        SUBSCRIPTION = 'subscription', 'Subscription Purchase'
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     order_no = models.CharField(
         max_length=64,
@@ -86,6 +90,25 @@ class PaymentOrder(models.Model):
         max_length=128,
         blank=True,
         verbose_name='Payment platform trade number',
+    )
+
+    # Order type: credit recharge or subscription purchase
+    order_type = models.CharField(
+        max_length=20,
+        choices=OrderType.choices,
+        default=OrderType.RECHARGE,
+        verbose_name='Order type',
+    )
+
+    # Subscription fields (only populated for subscription orders)
+    subscription_tier = models.CharField(
+        max_length=20,
+        blank=True,
+        verbose_name='Target subscription tier',
+    )
+    subscription_months = models.IntegerField(
+        default=1,
+        verbose_name='Subscription duration in months',
     )
 
     # Related wallet transaction

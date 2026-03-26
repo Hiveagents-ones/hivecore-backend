@@ -42,8 +42,11 @@ class CreateOrderView(APIView):
     def post(self, request):
         """Create a new payment order.
 
+        Supports both credit recharge and subscription purchase.
+
         Args:
-            request: HTTP request with amount_cny and payment_method.
+            request: HTTP request with amount_cny, payment_method,
+                     and optionally order_type, subscription_tier.
 
         Returns:
             Response with order details including qr_code_url.
@@ -53,6 +56,9 @@ class CreateOrderView(APIView):
 
         amount_cny = serializer.validated_data['amount_cny']
         payment_method = serializer.validated_data['payment_method']
+        order_type = serializer.validated_data.get('order_type', 'recharge')
+        subscription_tier = serializer.validated_data.get('subscription_tier', '')
+        subscription_months = serializer.validated_data.get('subscription_months', 1)
 
         # Get tenant from request (set by TenantMiddleware)
         tenant = getattr(request, 'tenant', None)
@@ -68,6 +74,15 @@ class CreateOrderView(APIView):
         )
         amount_usd = amount_cny * exchange_rate
 
+        # Build payment subject
+        if order_type == 'subscription':
+            subject = (
+                f'HiveCore {subscription_tier.capitalize()} '
+                f'{subscription_months}mo subscription'
+            )
+        else:
+            subject = f'HiveCore recharge {amount_cny} CNY'
+
         # Generate order number
         order_no = generate_order_no()
 
@@ -80,6 +95,9 @@ class CreateOrderView(APIView):
             amount_usd=amount_usd,
             exchange_rate=exchange_rate,
             payment_method=payment_method,
+            order_type=order_type,
+            subscription_tier=subscription_tier,
+            subscription_months=subscription_months,
             status=PaymentOrder.Status.PENDING,
         )
 
@@ -96,7 +114,7 @@ class CreateOrderView(APIView):
                 pay_url = service.page_pay(
                     order_no=order_no,
                     amount_cny=amount_cny,
-                    subject=f'HiveCore recharge {amount_cny} CNY',
+                    subject=subject,
                     return_url=return_url,
                 )
                 order.qr_code_url = pay_url
@@ -135,7 +153,7 @@ class AlipayNotifyView(APIView):
         """Process Alipay payment notification.
 
         Verifies signature, checks idempotency, validates amount,
-        and credits the tenant wallet atomically.
+        and credits the tenant wallet or activates subscription atomically.
 
         Args:
             request: HTTP request with Alipay callback parameters.
@@ -186,7 +204,7 @@ class AlipayNotifyView(APIView):
             )
             return HttpResponse('failure', content_type='text/plain')
 
-        # Atomic update: mark paid + credit wallet
+        # Atomic update: mark paid + credit wallet or activate subscription
         try:
             with transaction.atomic():
                 # Re-fetch with lock
@@ -206,28 +224,14 @@ class AlipayNotifyView(APIView):
                     'callback_raw', 'updated_at',
                 ])
 
-                # Credit wallet (CNY + credits with bonus)
-                from tenants.credits import calculate_recharge_credits
-                from tenants.wallet import add_balance
-
-                credits = calculate_recharge_credits(int(order.amount_cny))
-                wallet_txn = add_balance(
-                    tenant=order.tenant,
-                    amount=order.amount_cny,
-                    credits_amount=credits,
-                    description=(
-                        f"Alipay recharge: +{credits} credits "
-                        f"(¥{order.amount_cny}, order: {order.order_no})"
-                    ),
-                    source='payment',
-                    transaction_type='deposit',
-                )
-                order.wallet_transaction = wallet_txn
-                order.save(update_fields=['wallet_transaction', 'updated_at'])
+                if order.order_type == PaymentOrder.OrderType.SUBSCRIPTION:
+                    self._handle_subscription(order)
+                else:
+                    self._handle_recharge(order)
 
             logger.info(
                 f"[Alipay] Payment success: {out_trade_no}, "
-                f"credited ¥{order.amount_cny} CNY"
+                f"type={order.order_type}, amount=¥{order.amount_cny}"
             )
 
         except Exception as e:
@@ -235,6 +239,78 @@ class AlipayNotifyView(APIView):
             return HttpResponse('failure', content_type='text/plain')
 
         return HttpResponse('success', content_type='text/plain')
+
+    @staticmethod
+    def _handle_recharge(order):
+        """Process a credit recharge order.
+
+        Args:
+            order (`PaymentOrder`):
+                The paid order to process.
+        """
+        from tenants.credits import calculate_recharge_credits
+        from tenants.wallet import add_balance
+
+        credits = calculate_recharge_credits(int(order.amount_cny))
+        wallet_txn = add_balance(
+            tenant=order.tenant,
+            amount=order.amount_cny,
+            credits_amount=credits,
+            description=(
+                f"Alipay recharge: +{credits} credits "
+                f"(¥{order.amount_cny}, order: {order.order_no})"
+            ),
+            source='payment',
+            transaction_type='deposit',
+        )
+        order.wallet_transaction = wallet_txn
+        order.save(update_fields=['wallet_transaction', 'updated_at'])
+
+    @staticmethod
+    def _handle_subscription(order):
+        """Process a subscription purchase order.
+
+        Upgrades tenant tier, sets expiry, and grants monthly credits.
+
+        Args:
+            order (`PaymentOrder`):
+                The paid subscription order to process.
+        """
+        from dateutil.relativedelta import relativedelta
+
+        from tenants.models import Tenant
+        from tenants.wallet import grant_monthly_credits
+
+        tenant = Tenant.objects.select_for_update().get(pk=order.tenant_id)
+
+        now = timezone.now()
+        months = order.subscription_months
+
+        # If existing subscription hasn't expired, extend from current expiry
+        if (
+            tenant.subscription_expires_at
+            and tenant.subscription_expires_at > now
+            and tenant.tier == order.subscription_tier
+        ):
+            base = tenant.subscription_expires_at
+        else:
+            base = now
+
+        new_expiry = base + relativedelta(months=months)
+
+        tenant.tier = order.subscription_tier
+        tenant.subscription_expires_at = new_expiry
+        tenant.save(update_fields=[
+            'tier', 'subscription_expires_at', 'updated_at',
+        ])
+
+        # Grant monthly credits for the subscription
+        grant_monthly_credits(tenant)
+
+        logger.info(
+            f"[Subscription] Activated {order.subscription_tier} for "
+            f"tenant {tenant.id}, expires {new_expiry.isoformat()}"
+        )
 
 
 @method_decorator(csrf_exempt, name='dispatch')

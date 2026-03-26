@@ -84,6 +84,14 @@ class Tenant(models.Model):
         help_text='Prevents duplicate monthly grants. Set by subscription renewal callback.',
     )
 
+    # Subscription expiry tracking
+    subscription_expires_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name='Subscription expiry time',
+        help_text='When the current paid tier expires. Null for free tier.',
+    )
+
     # Status
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)

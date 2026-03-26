@@ -134,10 +134,16 @@ class QuotaView(APIView):
         )
         used_bytes = storage_stats['total_size'] or 0
 
+        subscription_expires_at = (
+            tenant.subscription_expires_at.isoformat()
+            if tenant.subscription_expires_at else None
+        )
+
         return Response({
             'tier': tenant.tier,
             'credits_balance': tenant.credits_balance,
             'wallet_balance_cny': str(tenant.wallet_balance),
+            'subscription_expires_at': subscription_expires_at,
             'concurrent_tasks': {
                 'running': running_tasks,
                 'limit': limits.max_concurrent_tasks,

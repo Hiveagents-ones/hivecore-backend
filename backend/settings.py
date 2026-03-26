@@ -538,6 +538,16 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'orchestration.tasks.bill_running_ecs_containers',
         'schedule': crontab(minute='*/5'),
     },
+    # Check and downgrade expired subscriptions every hour
+    'check-subscription-expiry': {
+        'task': 'tenants.tasks.check_subscription_expiry',
+        'schedule': crontab(minute=10),
+    },
+    # Send subscription expiry reminders daily at 9 AM
+    'send-expiry-reminders': {
+        'task': 'tenants.tasks.send_expiry_reminders',
+        'schedule': crontab(hour=9, minute=0),
+    },
 }
 
 # Execution settings
