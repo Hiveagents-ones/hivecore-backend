@@ -2614,6 +2614,17 @@ class ContainerOrchestrator:
             "（`/workspace/shared/startup_*.json`）了解端口配置"
         )
 
+        # Prohibit agents from running E2E/browser tests
+        lines.append(
+            "\n**禁止事项**:\n"
+            "- **禁止**安装或使用 Playwright/Puppeteer/Cypress 等浏览器测试工具\n"
+            "- **禁止**运行 E2E 测试——浏览器测试由编排器的验收阶段自动执行\n"
+            "- **禁止**执行 `npx playwright install`、`npm install playwright` "
+            "等命令\n"
+            "- 你只需确保代码能编译通过（`npm run build`），"
+            "不需要做浏览器渲染验证"
+        )
+
         # Startup documentation requirement — each agent writes their
         # OWN manifest fragment; orchestrator merges them.
         lines.append(
