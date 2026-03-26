@@ -4840,6 +4840,7 @@ class ContainerOrchestrator:
                 self.task_board.global_tasks[board_task_id].complete(
                     str(data.get("output", ""))[:200]
                 )
+            self._accumulate_usage(data.get("usage", {}))
             self._check_requirement_completion(board_task_id, completed)
 
             # Unblock dependent tasks on OTHER agents
@@ -4914,6 +4915,7 @@ class ContainerOrchestrator:
                 self.task_board.global_tasks[board_task_id].fail(
                     str(data.get("error", ""))[:200]
                 )
+            self._accumulate_usage(data.get("usage", {}))
             node = remaining_nodes.get(board_task_id, {})
             aids = (
                 node.get("assigned_agent_ids")
