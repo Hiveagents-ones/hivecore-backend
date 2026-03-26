@@ -1780,6 +1780,7 @@ const {{ chromium }} = require('playwright');
                 )
                 return self._parse_acceptance_output(validation_text)
 
+            _retry_count = 0
             client = anthropic.AsyncAnthropic(
                 base_url=base_url, api_key=api_key,
             )
@@ -1879,6 +1880,58 @@ const {{ chromium }} = require('playwright');
                 "Acceptance scored via tool_use: score=%s, status=%s",
                 data.get("score"), data.get("status"),
             )
+
+            # Retry if per_requirement is missing/empty — LLM sometimes
+            # omits it on first call (especially qwen).
+            per_req = data.get("per_requirement", {})
+            if not per_req and _retry_count < 1:
+                logger.warning(
+                    "Scoring tool_use returned empty per_requirement, "
+                    "retrying (%d/1)...", _retry_count,
+                )
+                _retry_count += 1
+                # Retry with explicit instruction
+                retry_prompt = (
+                    f"Your previous scoring was missing per_requirement. "
+                    f"Call submit_acceptance_result again with the SAME "
+                    f"score ({data.get('score')}) and status "
+                    f"({data.get('status')}) but this time INCLUDE "
+                    f"per_requirement with a score for EACH requirement."
+                )
+                response = await asyncio.wait_for(
+                    client.messages.create(
+                        model=model,
+                        max_tokens=4096,
+                        messages=[
+                            {"role": "user", "content": scoring_prompt},
+                            {"role": "assistant", "content": [
+                                {"type": "tool_use", "id": "retry",
+                                 "name": "submit_acceptance_result",
+                                 "input": data},
+                            ]},
+                            {"role": "user", "content": [
+                                {"type": "tool_result", "tool_use_id": "retry",
+                                 "content": retry_prompt},
+                            ]},
+                        ],
+                        tools=[tool_def],
+                    ),
+                    timeout=60,
+                )
+                for block in response.content:
+                    if (block.type == "tool_use"
+                            and block.name == "submit_acceptance_result"):
+                        retry_data = block.input
+                        if isinstance(retry_data, dict):
+                            retry_per = retry_data.get("per_requirement", {})
+                            if retry_per:
+                                data["per_requirement"] = retry_per
+                                logger.info(
+                                    "Retry succeeded: got %d per_requirement",
+                                    len(retry_per),
+                                )
+                        break
+
             return data
 
         except Exception as exc:
