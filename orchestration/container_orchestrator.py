@@ -8810,10 +8810,32 @@ class ContainerOrchestrator:
         if primary_url:
             _smoke_fails: list[str] = []
             _smoke_paths = set()
+            # Read API contracts if available
+            _contract_endpoints: list[str] = []
+            contracts_dir = os.path.join(
+                self._shared_dir, "contracts",
+            )
+            for cfile in ("api_contract.json", "api.json"):
+                cpath = os.path.join(contracts_dir, cfile)
+                if os.path.isfile(cpath):
+                    try:
+                        with open(cpath) as _cf:
+                            cdata = json.load(_cf)
+                        for ep in cdata if isinstance(cdata, list) else cdata.get("endpoints", []):
+                            path = ep.get("path", "") if isinstance(ep, dict) else str(ep)
+                            if path:
+                                _contract_endpoints.append(path)
+                    except Exception:
+                        pass
+                    break
+
             for svc in services:
-                # Collect business endpoints from contracts if available
                 _p = svc.get("port", 0)
-                for ep in ("/api/profile", "/api/contact", "/api/health"):
+                _h = svc.get("health", "/")
+                # Always test health endpoint
+                _smoke_paths.add(f"http://localhost:{_p}{_h}")
+                # Test contract endpoints on backend port
+                for ep in _contract_endpoints:
                     _smoke_paths.add(f"http://localhost:{_p}{ep}")
             for sp in _smoke_paths:
                 try:
