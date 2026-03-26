@@ -869,6 +869,13 @@ class AcceptanceValidator:
         """
         repo_dir = self.workspace.repo_dir
 
+        # Ensure we find the globally-installed Playwright + browsers
+        pw_env = {
+            **os.environ,
+            "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
+            "NODE_PATH": "/usr/local/lib/node_modules",
+        }
+
         # 1. Check playwright CLI
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -876,6 +883,7 @@ class AcceptanceValidator:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=repo_dir,
+                env=pw_env,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
             pw_version = stdout.decode().strip()
@@ -904,6 +912,7 @@ class AcceptanceValidator:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=repo_dir,
+                env=pw_env,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
             browser_ok = stdout.decode().strip().startswith("OK")
@@ -916,6 +925,11 @@ class AcceptanceValidator:
                 f"**Playwright {pw_version} + Chromium are pre-installed "
                 f"and verified working.** Do NOT install or reinstall them. "
                 f"Use them directly:\n"
+                f"```bash\n"
+                f"# REQUIRED env vars for using pre-installed Playwright:\n"
+                f"export PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers\n"
+                f"export NODE_PATH=/usr/local/lib/node_modules\n"
+                f"```\n"
                 f"```javascript\n"
                 f"const {{ chromium }} = require('playwright');\n"
                 f"const browser = await chromium.launch({{ headless: true }});\n"
