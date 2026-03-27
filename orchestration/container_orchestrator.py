@@ -8847,8 +8847,6 @@ class ContainerOrchestrator:
                         proc.communicate(), timeout=120,
                     )
                     if proc.returncode != 0:
-                        # Capture both stderr and stdout — npm/tsc
-                        # often write errors to stdout.
                         err = stderr.decode(
                             "utf-8", errors="replace",
                         )[:300]
@@ -8861,23 +8859,29 @@ class ContainerOrchestrator:
                             f"(rc={proc.returncode}):\n{combined}"
                         )
                         logger.warning(
-                            "[StartService] %s build failed (rc=%d): %s",
+                            "[StartService] %s build failed (rc=%d), "
+                            "skipping start: %s",
                             name, proc.returncode, combined,
                         )
+                        continue  # Don't start a broken build
                 except asyncio.TimeoutError:
                     _errors.append(
                         f"Service '{name}' build timed out (120s)"
                     )
                     logger.warning(
-                        "[StartService] %s build timed out", name,
+                        "[StartService] %s build timed out, skipping start",
+                        name,
                     )
+                    continue
                 except Exception as exc:
                     _errors.append(
                         f"Service '{name}' build error: {exc}"
                     )
                     logger.warning(
-                        "[StartService] %s build error: %s", name, exc,
+                        "[StartService] %s build error, skipping start: %s",
+                        name, exc,
                     )
+                    continue
 
             # ── Start (background) ───────────────────────────────
             start_cmd = svc.get("start")
@@ -8930,6 +8934,7 @@ class ContainerOrchestrator:
 
             ok = False
             url = ""
+            _MIN_BODY_SIZE = 50  # bytes — reject trivially empty responses
             for hpath in _health_paths:
                 url = f"http://localhost:{port}{hpath}"
                 for attempt in range(5):
@@ -8940,10 +8945,19 @@ class ContainerOrchestrator:
                             stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.PIPE,
                         )
-                        await asyncio.wait_for(
+                        stdout_data, _ = await asyncio.wait_for(
                             proc.communicate(), timeout=10,
                         )
                         if proc.returncode == 0:
+                            body_size = len(stdout_data) if stdout_data else 0
+                            if body_size < _MIN_BODY_SIZE:
+                                logger.debug(
+                                    "[StartService] %s: %s returned 200 "
+                                    "but body too small (%d bytes), "
+                                    "retrying",
+                                    name, hpath, body_size,
+                                )
+                                continue  # retry — might still be loading
                             ok = True
                             break
                     except Exception:
@@ -9034,7 +9048,10 @@ class ContainerOrchestrator:
                     "[SmokeTest] %d endpoint(s) failed: %s",
                     len(_smoke_fails), _smoke_fails,
                 )
-                # Don't block — just log. Acceptance will catch details.
+                _errors.append(
+                    f"Smoke test: {len(_smoke_fails)} endpoint(s) "
+                    f"returned errors: {', '.join(_smoke_fails[:5])}"
+                )
 
             self._healthy_services = healthy_services
             self.sse.on_progress(
