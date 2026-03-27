@@ -3360,6 +3360,19 @@ class ContainerOrchestrator:
                             "below 90% threshold."
                         ]
 
+                    # Anti-regression: tell next round what already passed
+                    passed_reqs = [
+                        rid for rid, rdata in per_req.items()
+                        if isinstance(rdata, dict) and rdata.get("passed")
+                    ]
+                    if passed_reqs:
+                        acceptance_feedback.insert(
+                            0,
+                            f"⚠️ PASSED requirements (DO NOT BREAK): "
+                            f"{', '.join(passed_reqs)}. "
+                            f"Only fix the FAILED ones."
+                        )
+
                     # Persist per-requirement acceptance for next round
                     self.config["_prev_acceptance_per_req"] = (
                         acceptance.get("per_requirement", {})
@@ -4102,6 +4115,32 @@ class ContainerOrchestrator:
                 )
                 fix_node = {**node, "requirement": fix_req}
                 failed_nodes.append(fix_node)
+
+        # Append anti-regression context to EVERY fix node:
+        # list which requirements passed so Agent knows what NOT to break.
+        if passed_ids:
+            passed_summary_parts = []
+            for pid in passed_ids:
+                p_node = next(
+                    (n for n in nodes if n.get("node_id") == pid), None,
+                )
+                if p_node:
+                    p_req = p_node.get("requirement", "")
+                    if isinstance(p_req, dict):
+                        p_req = p_req.get("description", str(p_req))
+                    passed_summary_parts.append(
+                        f"  - [{pid}]: {p_req[:100]}"
+                    )
+            if passed_summary_parts:
+                anti_regression = (
+                    "\n\n⚠️ 以下需求已通过验收，修复时不得破坏它们的功能：\n"
+                    + "\n".join(passed_summary_parts)
+                    + "\n修改共享文件（路由、配置、数据库）时，"
+                    "确保已通过需求的行为不变。"
+                )
+                for fn in failed_nodes:
+                    if not (fn.get("metadata", {}) or {}).get("is_scaffold"):
+                        fn["requirement"] = fn["requirement"] + anti_regression
 
         # Edge case: all requirements passed individually but overall
         # score is below threshold (e.g., environment issues like
