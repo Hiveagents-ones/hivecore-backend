@@ -1777,7 +1777,7 @@ class ContainerOrchestrator:
                 static_score=StaticScore(),
                 capabilities=AgentCapabilities(
                     tags=req_tags,
-                    description=req_text[:300],
+                    description=req_text,
                 ),
                 is_cold_start=False,
                 s_base=0.8,
@@ -3348,8 +3348,10 @@ class ContainerOrchestrator:
                     for rid, rdata in per_req.items():
                         if isinstance(rdata, dict) and not rdata.get("passed", True):
                             reason = rdata.get("reason", "failed")
+                            req_score = rdata.get("score", 0)
                             acceptance_feedback.append(
-                                f"Requirement [{rid}]: {reason}"
+                                f"Requirement [{rid}] "
+                                f"(score={req_score}): {reason}"
                             )
 
                     if not acceptance_feedback:
@@ -3392,18 +3394,13 @@ class ContainerOrchestrator:
                     )
 
                     # Continuous Roundtable cleanup strategy:
-                    # Score >= 50%: keep agents alive + keep code (fix round)
-                    # Score < 50%: code fundamentally broken, full restart
-                    if score >= 0.5:
-                        _agents_alive = True
-                        await self._cleanup_round(
-                            preserve_code=True, keep_agents=True,
-                        )
-                    else:
-                        _agents_alive = False
-                        await self._cleanup_round(
-                            preserve_code=False, keep_agents=False,
-                        )
+                    # Always keep agents alive and preserve code.
+                    # Even low scores benefit from incremental fix —
+                    # full restart loses all progress and rarely helps.
+                    _agents_alive = True
+                    await self._cleanup_round(
+                        preserve_code=True, keep_agents=True,
+                    )
                 else:
                     logger.info(
                         "Round %d scored %.0f%%, max rounds reached",
@@ -3763,7 +3760,7 @@ class ContainerOrchestrator:
             agent_id = agent_ids[0] if agent_ids else "unassigned"
             meta = node.get("metadata", {}) or {}
             role = meta.get("agent_name", agent_id)
-            task_item = TaskItem(task_id=nid, description=req_text[:300])
+            task_item = TaskItem(task_id=nid, description=req_text)
             self.task_board.assign_task_to_agent(task_item, agent_id, role)
 
         # Skip scaffold nodes (already done in round 1)
@@ -3788,7 +3785,7 @@ class ContainerOrchestrator:
                 )
             task_dict = {
                 "task_id": nid,
-                "description": req_text[:500],
+                "description": req_text,
                 "status": "pending",
             }
             agent_tasks_map.setdefault(agent_id, []).append(task_dict)
@@ -4308,7 +4305,7 @@ class ContainerOrchestrator:
             role = meta.get("agent_name", agent_id)
 
             task_item = TaskItem(
-                task_id=nid, description=req_text[:300]
+                task_id=nid, description=req_text
             )
 
             # Annotate with previous round acceptance results
@@ -4802,7 +4799,7 @@ class ContainerOrchestrator:
             meta = node.get("metadata", {}) or {}
             task_dict = {
                 "task_id": nid,
-                "description": req_text[:500],
+                "description": req_text,
                 "status": initial_status,
                 "parent_task_id": meta.get("parent_requirement_id"),
                 "metadata": {
@@ -6724,11 +6721,12 @@ class ContainerOrchestrator:
                 "- 具体列出文件路径\n"
                 "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
                 "- 声明对其他 Agent 的依赖\n"
-                "- 最后一个子任务必须是自验证：安装依赖、运行 build "
-                "验证编译通过，然后写 /workspace/shared/startup_manifest.json"
-                "（JSON 格式，包含 services 数组，每个 service 有 "
-                "name/cwd/install/build/start/port/health 字段）。"
-                "不要启动服务，编排器会自动启动\n"
+                "- 最后一个子任务必须是自验证（限 10 步以内）：\n"
+                "  (a) 安装依赖 + 运行 build 确认编译通过\n"
+                "  (b) 临时启动服务，curl 健康端点确认可用\n"
+                "  (c) 写 /workspace/shared/startup_manifest.json\n"
+                "  禁止写测试文件（.test.js/.spec.js/playwright 等），"
+                "编排器会自动验收\n"
             )
             system_prompt = (
                 f"你是 {role}。基于团队圆桌共识，"
@@ -7075,13 +7073,14 @@ class ContainerOrchestrator:
             '- Declare dependencies on other agents if any\n'
             '- **Your LAST subtask MUST be a self-verification task**: '
             '(1) install dependencies, '
-            '(2) run `npm run build` or equivalent to verify compilation, '
-            '(3) **start the service temporarily and curl-test EVERY API '
-            'endpoint** (e.g. `curl http://localhost:PORT/api/profile`) — '
-            'do NOT just check compilation, verify the service actually '
-            'responds with correct data, '
-            '(4) stop the service after verification (the orchestrator '
-            'will restart it), '
+            '(2) run build command to verify compilation passes, '
+            '(3) start the service, curl 2-3 key endpoints to verify '
+            'it responds (e.g. health + one business endpoint), '
+            '(4) stop the service after verification, '
+            'Do NOT write test files (no .test.js, .spec.js, '
+            'playwright tests, jest tests, etc). '
+            'Self-verification is ONLY: build + start + curl. '
+            'Keep it under 10 tool calls. '
             '(5) write `/workspace/shared/startup_{your_agent_id}.json` '
             '(use YOUR agent ID in the filename) with YOUR service info: '
             '`{"services":[{"name":"...","cwd":"./","install":"npm install",'
@@ -9578,8 +9577,8 @@ async def main() -> int:
         logger.error("Execution failed: %s", result["summary"])
 
     # ── Standby mode: keep container alive for re-acceptance ──
-    # Always enter standby for now (testing). Remove this later.
-    await _standby_server(orchestrator)
+    if os.environ.get("KEEP_ALIVE", "").lower() in ("1", "true", "yes"):
+        await _standby_server(orchestrator)
 
     return 0 if result["success"] else 1
 
