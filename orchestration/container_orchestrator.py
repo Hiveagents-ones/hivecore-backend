@@ -3256,6 +3256,12 @@ class ContainerOrchestrator:
             # push tasks directly instead of restarting everything.
             _agents_alive = False
 
+            # Monotonic checkpoint: track best score and its result.
+            # If a fix round regresses, revert to best state.
+            _best_score = 0.0
+            _best_result: dict[str, Any] | None = None
+            _best_round = 0
+
             for round_num in range(1, self.max_rounds + 1):
                 self.sse.on_progress(
                     phase="round_start",
@@ -3329,6 +3335,69 @@ class ContainerOrchestrator:
                     final_result["acceptance"] = acceptance
                     final_result["outputs"] = round_result.get("outputs", [])
                     break
+
+                # ── Monotonic checkpoint ─────────────────────────
+                if score > _best_score:
+                    _best_score = score
+                    _best_result = {
+                        "acceptance": acceptance,
+                        "files": round_result.get("files", []),
+                        "s3_keys": round_result.get("s3_keys", {}),
+                        "file_details": round_result.get(
+                            "file_details", [],
+                        ),
+                        "outputs": round_result.get("outputs", []),
+                    }
+                    _best_round = round_num
+                    # Git tag best state in each agent clone
+                    for aid, inst in self._agent_instances.items():
+                        if "mcp" in aid:
+                            continue
+                        clone_dir = os.path.join(
+                            self.workspace.worktree_base,
+                            f"agent-{aid}",
+                        )
+                        if os.path.isdir(os.path.join(clone_dir, ".git")):
+                            try:
+                                subprocess.run(
+                                    ["git", "tag", "-f", "best"],
+                                    cwd=clone_dir,
+                                    capture_output=True, timeout=10,
+                                )
+                            except Exception:
+                                pass
+                    logger.info(
+                        "Checkpoint: new best score %.0f%% at round %d",
+                        score * 100, round_num,
+                    )
+                elif round_num > 1 and score < _best_score:
+                    # Regressed — revert agent clones to best tag
+                    logger.warning(
+                        "Regression: %.0f%% < best %.0f%% (round %d). "
+                        "Reverting to best checkpoint.",
+                        score * 100, _best_score * 100, _best_round,
+                    )
+                    for aid, inst in self._agent_instances.items():
+                        if "mcp" in aid:
+                            continue
+                        clone_dir = os.path.join(
+                            self.workspace.worktree_base,
+                            f"agent-{aid}",
+                        )
+                        if os.path.isdir(os.path.join(clone_dir, ".git")):
+                            try:
+                                subprocess.run(
+                                    ["git", "checkout", "best", "--", "."],
+                                    cwd=clone_dir,
+                                    capture_output=True, timeout=10,
+                                )
+                                subprocess.run(
+                                    ["git", "checkout", "best"],
+                                    cwd=clone_dir,
+                                    capture_output=True, timeout=10,
+                                )
+                            except Exception:
+                                pass
 
                 # Not passed — prepare feedback for next round
                 if round_num < self.max_rounds:
@@ -3419,18 +3488,33 @@ class ContainerOrchestrator:
                         "Round %d scored %.0f%%, max rounds reached",
                         round_num, score * 100,
                     )
-                    # Max rounds exhausted — only deliver if score is
-                    # at least 50% (partial).  Below 50% means the
-                    # deliverable is fundamentally broken and should
-                    # NOT be shipped to the user.
-                    is_deliverable = score >= 0.5
+                    # Max rounds exhausted — deliver the BEST round's
+                    # result, not the last round's.  This prevents
+                    # regression from erasing earlier progress.
+                    if _best_result and _best_score > score:
+                        logger.info(
+                            "Delivering best round %d (%.0f%%) instead "
+                            "of last round %d (%.0f%%)",
+                            _best_round, _best_score * 100,
+                            round_num, score * 100,
+                        )
+                        deliver = _best_result
+                        deliver_score = _best_score
+                    else:
+                        deliver = {
+                            "acceptance": acceptance,
+                            "files": round_result.get("files", []),
+                            "s3_keys": round_result.get("s3_keys", {}),
+                            "file_details": round_result.get(
+                                "file_details", [],
+                            ),
+                            "outputs": round_result.get("outputs", []),
+                        }
+                        deliver_score = score
+                    is_deliverable = deliver_score >= 0.5
                     final_result.update({
                         "success": is_deliverable,
-                        "acceptance": acceptance,
-                        "files": round_result.get("files", []),
-                        "s3_keys": round_result.get("s3_keys", {}),
-                        "file_details": round_result.get("file_details", []),
-                        "outputs": round_result.get("outputs", []),
+                        **deliver,
                     })
 
             # Build summary and usage
@@ -4107,11 +4191,19 @@ class ContainerOrchestrator:
                     if isinstance(req_result, dict)
                     else "未通过验收"
                 )
+                req_score = (
+                    req_result.get("score", 0)
+                    if isinstance(req_result, dict) else 0
+                )
                 fix_req = (
                     f"[修复] {orig_req}\n\n"
-                    f"失败原因: {reason}\n"
-                    "请针对以上问题在已有代码基础上修复，"
-                    "不要从头重写已有的正常代码。"
+                    f"验收结果 (score={req_score}):\n{reason}\n\n"
+                    "修复指引：\n"
+                    "1. 根据上述验收反馈，分析是哪个行为不符合预期\n"
+                    "2. 定位关联的代码文件（不要猜，用 Grep/Read 确认）\n"
+                    "3. 最小化修改：只改导致这个行为异常的代码\n"
+                    "4. 修改后用 curl 或运行验证修复生效\n"
+                    "5. 不要重写无关代码，不要重构目录结构"
                 )
                 fix_node = {**node, "requirement": fix_req}
                 failed_nodes.append(fix_node)
