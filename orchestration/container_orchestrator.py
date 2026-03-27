@@ -3612,14 +3612,14 @@ class ContainerOrchestrator:
         # Inject feedback into config for context builder
         self.config["acceptance_feedback"] = acceptance_feedback
 
-        # Phase A: Init repo
+        # Phase A: Init repo — create per-repo delivery repos from consensus
         self._current_round = round_num
         self.sse.on_progress(
             phase="init",
             message=f"[Round {round_num}] Initialising workspace...",
         )
         if self._use_delivery_repo:
-            self.workspace.init_delivery_repo()
+            self._init_repos_from_consensus()
         else:
             self.workspace.init_repo()
 
@@ -3658,50 +3658,22 @@ class ContainerOrchestrator:
             )
             self.workspace.repo_dir = delivery_dir
 
-            # Post-merge: pull from each agent's local clone into
-            # delivery to ensure no code is lost due to push failures.
-            self._post_merge_agent_work(delivery_dir)
-
-            # ── Phase D.5: Service Startup ────────────────────
-            # Try deterministic startup from startup_manifest.json.
-            # On failure, feed error to agent for fixing (max 3 retries).
-            # Fall back to LLM self-test as last resort.
-            _STARTUP_MAX_RETRIES = 3
+            # Phase D.5: Deterministic service startup from manifest.
+            # No LLM fallback — agents must deliver working manifests
+            # via the /verify and /deliver skills.
             if not self.skip_acceptance:
                 service_url = None
-                for _startup_attempt in range(_STARTUP_MAX_RETRIES):
-                    svc_url, svc_err = await self._start_services()
-                    if svc_url:
-                        service_url = svc_url
-                        break
-                    if not svc_err or "not found" in svc_err:
-                        # No manifest → skip retry, go to fallback
-                        break
+                svc_url, svc_err = await self._start_services()
+                if svc_url:
+                    service_url = svc_url
+                else:
                     logger.warning(
-                        "Startup attempt %d/%d failed: %s",
-                        _startup_attempt + 1,
-                        _STARTUP_MAX_RETRIES,
-                        svc_err[:200],
+                        "Service startup failed: %s", svc_err[:300],
                     )
                     self.sse.on_progress(
                         phase="self_test",
-                        message=(
-                            f"服务启动失败 ({_startup_attempt + 1}/"
-                            f"{_STARTUP_MAX_RETRIES})，请求 Agent 修复..."
-                        ),
+                        message=f"服务启动失败: {svc_err[:100]}",
                     )
-                    fixed = await self._request_env_fix(svc_err)
-                    if not fixed:
-                        break
-                    # Re-merge after agent fix
-                    self._post_merge_agent_work(delivery_dir)
-
-                if not service_url:
-                    logger.info(
-                        "Deterministic startup failed after retries, "
-                        "falling back to LLM self-test",
-                    )
-                    service_url = await self._run_self_test(llm_config)
         else:
             # Legacy worktree mode: merge agent branches
             self.sse.on_topology_update("accept-main", "running")
@@ -4387,6 +4359,54 @@ class ContainerOrchestrator:
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
+    # Phase A helper: create delivery repos from consensus
+    # ------------------------------------------------------------------
+
+    def _init_repos_from_consensus(self) -> None:
+        """Create delivery repos based on consensus project_spec.
+
+        Reads ``/workspace/shared/project_spec.json`` for the ``repos``
+        array produced by the roundtable consensus.  Creates one bare
+        delivery repo per entry and stores the agent-to-repo mapping
+        in ``self._repo_layout``.
+
+        Falls back to a single ``main`` repo if no consensus or no
+        ``repos`` key is found.
+        """
+        spec_path = os.path.join(self._shared_dir, "project_spec.json")
+        repos: list[dict] = []
+        if os.path.isfile(spec_path):
+            try:
+                with open(spec_path, encoding="utf-8") as f:
+                    spec = json.load(f)
+                repos = spec.get("repos", [])
+            except (json.JSONDecodeError, OSError) as exc:
+                logger.warning(
+                    "Failed to read project_spec for repo init: %s", exc,
+                )
+
+        if repos and len(repos) > 1:
+            # Multi-repo: create one bare repo per consensus entry
+            layout: dict[str, list[str]] = {}
+            for repo_def in repos:
+                name = repo_def.get("name", "")
+                if not name:
+                    continue
+                self.workspace.init_delivery_repo(name)
+                agents = repo_def.get("agents", [])
+                layout[name] = agents
+            self._repo_layout = layout
+            logger.info(
+                "Multi-repo from consensus: %s",
+                {k: v for k, v in layout.items()},
+            )
+        else:
+            # Single repo (simple project or no consensus)
+            self.workspace.init_delivery_repo()
+            self._repo_layout = None
+            logger.info("Single repo mode (no multi-repo consensus)")
+
+    # ------------------------------------------------------------------
     # Phase B + C: Agent execution with worktree lifecycle
     # ------------------------------------------------------------------
 
@@ -4674,16 +4694,14 @@ class ContainerOrchestrator:
             # Stop scaffold agent (done with it)
             await self.launcher.stop_agent(instance)
 
-            # Check if scaffold created a multi-repo manifest
+            # Repo layout is now set from consensus in
+            # _init_repos_from_consensus(), no longer from scaffold.
+            # Keep scaffold output for backward compat logging.
             if self._use_delivery_repo and output.get("success"):
-                repo_layout = self.workspace.distribute_scaffold_to_repos(
-                    scaffold_dir,
+                logger.info(
+                    "Scaffold completed. Repo layout from consensus: %s",
+                    self._repo_layout,
                 )
-                if repo_layout:
-                    self._repo_layout = repo_layout
-                    logger.info(
-                        "Multi-repo layout from scaffold: %s", repo_layout,
-                    )
 
         # --- Create worktrees and start work agents ---
         work_agent_ids = set()
@@ -8696,18 +8714,38 @@ class ContainerOrchestrator:
         """
         import glob as _glob
 
-        # Merge per-agent fragments + legacy single manifest
+        # Collect manifests from: delivery dir, shared dir, agent fragments
         all_services: list[dict] = []
         seen_names: set[str] = set()
 
+        delivery_dir = self.workspace.repo_dir
+        manifest_candidates: list[str] = []
+
+        # 1. Agent-written manifests in delivery repo root
+        if delivery_dir:
+            _dm = os.path.join(delivery_dir, "startup_manifest.json")
+            if os.path.isfile(_dm):
+                manifest_candidates.append(_dm)
+
+        # 2. Per-agent fragments in shared dir
         fragment_pattern = os.path.join(self._shared_dir, "startup_*.json")
+        manifest_candidates.extend(sorted(_glob.glob(fragment_pattern)))
+
+        # 3. Legacy single manifest in shared dir
         manifest_path = os.path.join(
             self._shared_dir, "startup_manifest.json",
         )
-        fragment_files = sorted(_glob.glob(fragment_pattern))
-        # Include legacy manifest if it exists
-        if os.path.isfile(manifest_path) and manifest_path not in fragment_files:
-            fragment_files.append(manifest_path)
+        if os.path.isfile(manifest_path):
+            manifest_candidates.append(manifest_path)
+
+        # Deduplicate by realpath
+        fragment_files: list[str] = []
+        _seen_paths: set[str] = set()
+        for fp in manifest_candidates:
+            rp = os.path.realpath(fp)
+            if rp not in _seen_paths:
+                _seen_paths.add(rp)
+                fragment_files.append(fp)
 
         for fpath in fragment_files:
             try:
@@ -8812,23 +8850,29 @@ class ContainerOrchestrator:
                             f"(rc={proc.returncode}):\n{combined}"
                         )
                         logger.warning(
-                            "[StartService] %s install failed (rc=%d): %s",
+                            "[StartService] %s install failed (rc=%d), "
+                            "skipping: %s",
                             name, proc.returncode, combined,
                         )
+                        continue  # Can't build/start without deps
                 except asyncio.TimeoutError:
                     _errors.append(
                         f"Service '{name}' install timed out (180s)"
                     )
                     logger.warning(
-                        "[StartService] %s install timed out", name,
+                        "[StartService] %s install timed out, skipping",
+                        name,
                     )
+                    continue
                 except Exception as exc:
                     _errors.append(
                         f"Service '{name}' install error: {exc}"
                     )
                     logger.warning(
-                        "[StartService] %s install error: %s", name, exc,
+                        "[StartService] %s install error, skipping: %s",
+                        name, exc,
                     )
+                    continue
 
             # ── Build (optional) ─────────────────────────────────
             build_cmd = svc.get("build")
@@ -8893,6 +8937,15 @@ class ContainerOrchestrator:
                 )
                 continue
 
+            # ── Kill stale processes on port before starting ────
+            try:
+                await asyncio.create_subprocess_shell(
+                    f"fuser -k {port}/tcp 2>/dev/null || true",
+                )
+                await asyncio.sleep(0.5)
+            except Exception:
+                pass
+
             logger.info(
                 "[StartService] %s: start → %s (port %d, cwd=%s)",
                 name, start_cmd, port, cwd,
@@ -8904,7 +8957,7 @@ class ContainerOrchestrator:
                     cwd=cwd, env=env,
                 )
                 # Brief wait then check if process actually started
-                await asyncio.sleep(2)
+                await asyncio.sleep(3)
                 _check = await asyncio.create_subprocess_shell(
                     f"cat {_svc_log} 2>/dev/null | tail -10",
                     stdout=asyncio.subprocess.PIPE,
@@ -8923,47 +8976,25 @@ class ContainerOrchestrator:
                 )
                 continue
 
-            # ── Health check (with fallback paths) ──────────────
-            # Try the declared health path first, then common
-            # fallbacks.  Many agents declare /api/health but
-            # forget to implement it; the service is actually up.
-            _health_paths = [health]
-            for fb in ("/", "/health", "/api/health", "/docs"):
-                if fb not in _health_paths:
-                    _health_paths.append(fb)
-
+            # ── Health check (declared path only, no fallback) ──
+            url = f"http://localhost:{port}{health}"
             ok = False
-            url = ""
-            _MIN_BODY_SIZE = 50  # bytes — reject trivially empty responses
-            for hpath in _health_paths:
-                url = f"http://localhost:{port}{hpath}"
-                for attempt in range(5):
-                    await asyncio.sleep(2)
-                    try:
-                        proc = await asyncio.create_subprocess_exec(
-                            "curl", "-sf", "--max-time", "3", url,
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE,
-                        )
-                        stdout_data, _ = await asyncio.wait_for(
-                            proc.communicate(), timeout=10,
-                        )
-                        if proc.returncode == 0:
-                            body_size = len(stdout_data) if stdout_data else 0
-                            if body_size < _MIN_BODY_SIZE:
-                                logger.debug(
-                                    "[StartService] %s: %s returned 200 "
-                                    "but body too small (%d bytes), "
-                                    "retrying",
-                                    name, hpath, body_size,
-                                )
-                                continue  # retry — might still be loading
-                            ok = True
-                            break
-                    except Exception:
-                        pass
-                if ok:
-                    break
+            for attempt in range(8):
+                await asyncio.sleep(2)
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        "curl", "-sf", "--max-time", "3", url,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    stdout_data, _ = await asyncio.wait_for(
+                        proc.communicate(), timeout=10,
+                    )
+                    if proc.returncode == 0:
+                        ok = True
+                        break
+                except Exception:
+                    pass
 
             if ok:
                 logger.info(

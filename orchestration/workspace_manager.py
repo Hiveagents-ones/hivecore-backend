@@ -527,9 +527,10 @@ class WorkspaceManager:
     def _inject_claude_commands(
         self, clone_path: str, role: str,
     ) -> None:
-        """Write CLAUDE.md and .claude/commands/deliver.md into a clone.
+        """Write CLAUDE.md and .claude/skills/ into a clone.
 
-        Auto-detects single-repo vs multi-repo layout and scaffold role.
+        Injects three skills (setup, verify, deliver) that constrain
+        agent behaviour at each phase of its lifecycle.
 
         Args:
             clone_path (``str``):
@@ -537,59 +538,54 @@ class WorkspaceManager:
             role (``str``):
                 Agent role name.
         """
-        # Detect sub-repos (multi-repo layout)
-        sub_repos = []
-        for item in sorted(os.listdir(clone_path)):
-            sub = os.path.join(clone_path, item)
-            if os.path.isdir(os.path.join(sub, ".git")):
-                sub_repos.append(item)
-
         # Choose CLAUDE.md template
-        if sub_repos:
-            repos_list = "\n".join(f"- `{r}/`" for r in sub_repos)
-            claude_content = _AGENT_CLAUDE_MD_MULTI.format(
-                role=role, repos_list=repos_list,
-            )
-            deliver_content = _DELIVER_COMMAND_MULTI.format(
-                repos_list=repos_list,
-            )
-        elif role in ("scaffold", "architect", "planner"):
+        if role in ("scaffold", "architect", "planner"):
             claude_content = _SCAFFOLD_CLAUDE_MD.format(role=role)
-            deliver_content = _DELIVER_COMMAND
         else:
             claude_content = _AGENT_CLAUDE_MD.format(role=role)
-            deliver_content = _DELIVER_COMMAND
 
         # Ensure .gitignore excludes agent config files
-        # For multi-repo, add to each sub-repo's .gitignore
-        targets = (
-            [os.path.join(clone_path, r) for r in sub_repos]
-            if sub_repos else [clone_path]
-        )
-        for target in targets:
-            gitignore_path = os.path.join(target, ".gitignore")
-            ignore_entries = {"CLAUDE.md", ".claude/"}
-            existing = set()
-            if os.path.isfile(gitignore_path):
-                with open(gitignore_path, encoding="utf-8") as f:
-                    existing = {line.strip() for line in f if line.strip()}
-            missing = ignore_entries - existing
-            if missing:
-                with open(gitignore_path, "a", encoding="utf-8") as f:
-                    for entry in sorted(missing):
-                        f.write(f"{entry}\n")
+        gitignore_path = os.path.join(clone_path, ".gitignore")
+        ignore_entries = {"CLAUDE.md", ".claude/"}
+        existing: set[str] = set()
+        if os.path.isfile(gitignore_path):
+            with open(gitignore_path, encoding="utf-8") as f:
+                existing = {line.strip() for line in f if line.strip()}
+        missing = ignore_entries - existing
+        if missing:
+            with open(gitignore_path, "a", encoding="utf-8") as f:
+                for entry in sorted(missing):
+                    f.write(f"{entry}\n")
 
         # CLAUDE.md at working directory root (auto-loaded by Claude Code)
         claude_md = os.path.join(clone_path, "CLAUDE.md")
         with open(claude_md, "w", encoding="utf-8") as f:
             f.write(claude_content)
 
-        # .claude/commands/deliver.md
-        commands_dir = os.path.join(clone_path, ".claude", "commands")
-        os.makedirs(commands_dir, exist_ok=True)
-        deliver_md = os.path.join(commands_dir, "deliver.md")
-        with open(deliver_md, "w", encoding="utf-8") as f:
-            f.write(deliver_content)
+        # .claude/skills/ — three lifecycle skills
+        skills = {
+            "setup": _SKILL_SETUP,
+            "verify": _SKILL_VERIFY,
+            "deliver": _SKILL_DELIVER,
+        }
+        for skill_name, content in skills.items():
+            skill_dir = os.path.join(
+                clone_path, ".claude", "skills", skill_name,
+            )
+            os.makedirs(skill_dir, exist_ok=True)
+            skill_md = os.path.join(skill_dir, "SKILL.md")
+            with open(skill_md, "w", encoding="utf-8") as f:
+                f.write(content)
+
+        # Scaffold agents don't need verify/deliver skills
+        if role in ("scaffold", "architect", "planner"):
+            for skip in ("verify", "deliver"):
+                p = os.path.join(
+                    clone_path, ".claude", "skills", skip,
+                    "SKILL.md",
+                )
+                if os.path.isfile(p):
+                    os.remove(p)
 
     def list_files(self, directory: str) -> list[dict[str, str | int]]:
         """List deliverable files in a directory, respecting .gitignore.
@@ -985,21 +981,22 @@ class WorkspaceManager:
 # Single-repo templates
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# CLAUDE.md templates (role-specific, injected at clone root)
+# ---------------------------------------------------------------------------
+
 _AGENT_CLAUDE_MD = """\
 # 工作规范
 
 你是 **{role}** 角色。
 
-## 网络环境（重要）
+## 网络环境
 
-当前运行在中国大陆网络环境，npm 默认源不可达。
-安装依赖时**必须**使用国内镜像：
+当前运行在中国大陆 VPC 网络，npm/pip 默认源不可达。
+环境变量 `NPM_CONFIG_REGISTRY` 和 `PIP_INDEX_URL` 已设置国内镜像，
+直接使用 `npm install` / `pip install` 即可。
 
-- npm: `npm install --registry https://registry.npmmirror.com`
-- 或先设置: `npm config set registry https://registry.npmmirror.com`
-- pip: `pip install -i https://pypi.tuna.tsinghua.edu.cn/simple`
-
-## 自省与经验共享（重要）
+## 自省与经验共享
 
 你有一个 `reflection` MCP 工具集，**必须**使用它来保持自我意识：
 
@@ -1008,60 +1005,35 @@ _AGENT_CLAUDE_MD = """\
 - **发现有价值的信息时**: 调用 `record_learning()` 记录，帮助队友
 - **卡住超过 3 分钟时**: 调用 `reflect()` 进行结构化反思，调整策略
 
-示例：如果 npm install 超过 2 分钟没完成，应该立即 `reflect()` 并尝试换镜像源。
-
-## Git 工作流
+## 工作流程
 
 工作目录是一个 git clone，remote origin 指向共享交付仓库。
+你的 `.claude/skills/` 目录包含 3 个 skill，按顺序使用：
 
-- 每完成一个子任务就提交并推送，保持小粒度
-- 推送: `git push origin main`
-- 被拒绝时: `git pull --no-rebase origin main` → 解决冲突 → 再推送
-- 用 `git diff` 和 `git blame <file>` 理解冲突来源
+1. **/setup** — 开工前执行，读取团队契约和项目规范
+2. 编写代码（你的核心工作）
+3. **/verify** — 编码完成后执行，写 manifest + 自测服务
+4. **/deliver** — 自测通过后执行，提交并推送代码
+
+## Git 规则
+
 - 禁止: `git push --force`, `git rebase`, `git reset --hard`
 - 只 `git add` 你创建或修改的文件，不要 `git add -A`
 - 安装依赖后确认 node_modules/、__pycache__/ 等在 .gitignore 中
 """
-
-_DELIVER_COMMAND = """\
-提交并推送当前工作到共享仓库。
-
-执行以下步骤：
-
-1. `git status` 检查改动
-2. `git add` 逐个添加你创建或修改的文件
-3. `git commit -m "简要描述改动"`
-4. `git push origin main`
-5. 如果 push 被拒绝（non-fast-forward）：
-   a. `git pull --no-rebase origin main`
-   b. 如有冲突，用 `git diff` 查看冲突内容
-   c. 用 `git blame <冲突文件>` 了解对方改动意图
-   d. 编辑文件解决冲突，移除所有 <<<<<<< ======= >>>>>>> 标记
-   e. `git add <已解决的文件>`
-   f. `git commit -m "resolve conflicts with <对方角色>"`
-   g. `git push origin main`
-   h. 如仍被拒绝，重复 a-g（最多 3 次）
-"""
-
-# ---------------------------------------------------------------------------
-# Scaffold template
-# ---------------------------------------------------------------------------
 
 _SCAFFOLD_CLAUDE_MD = """\
 # 工作规范
 
 你是 **{role}** 角色，负责创建项目初始结构。
 
-## 网络环境（重要）
+## 网络环境
 
-当前运行在中国大陆网络环境，npm 默认源不可达。
-安装依赖时**必须**使用国内镜像：
+当前运行在中国大陆 VPC 网络，npm/pip 默认源不可达。
+环境变量 `NPM_CONFIG_REGISTRY` 和 `PIP_INDEX_URL` 已设置国内镜像，
+直接使用 `npm install` / `pip install` 即可。
 
-- npm: `npm install --registry https://registry.npmmirror.com`
-- 或先设置: `npm config set registry https://registry.npmmirror.com`
-- pip: `pip install -i https://pypi.tuna.tsinghua.edu.cn/simple`
-
-## 自省与经验共享（重要）
+## 自省与经验共享
 
 你有一个 `reflection` MCP 工具集，**必须**使用它来保持自我意识：
 
@@ -1077,27 +1049,6 @@ _SCAFFOLD_CLAUDE_MD = """\
 - 每完成一个子任务就提交并推送，保持小粒度
 - 推送: `git push origin main`
 - 只 `git add` 你创建或修改的文件，不要 `git add -A`
-
-## 仓库拆分（重要）
-
-如果项目需要拆分为多个独立模块（如前后端分离、微服务），请：
-
-1. 每个模块放在独立的顶层目录（如 `frontend/`、`backend/`）
-2. 创建 `.hivecore/repos.json` 声明仓库结构：
-
-```json
-[
-  {{"name": "frontend", "path": "frontend", "agents": ["frontend"]}},
-  {{"name": "backend",  "path": "backend",  "agents": ["backend"]}}
-]
-```
-
-字段说明：
-- `name`: 仓库名称
-- `path`: 对应的顶层目录
-- `agents`: 负责该仓库的角色名列表（对应团队中其他 agent 的 role）
-
-如果项目简单（单页应用、纯文档等），不需要创建此文件，所有代码直接放在根目录。
 
 ## .gitignore（必须）
 
@@ -1119,67 +1070,224 @@ venv/
 """
 
 # ---------------------------------------------------------------------------
-# Multi-repo templates
+# Skill templates — injected into .claude/skills/<name>/SKILL.md
 # ---------------------------------------------------------------------------
 
-_AGENT_CLAUDE_MD_MULTI = """\
-# 工作规范
+_SKILL_SETUP = """\
+---
+name: setup
+description: >
+  开工前执行：读取团队 API 契约和项目规范，理解自己的职责范围。
+  在 Agent 接到任务后、开始编码前自动触发。
+allowed-tools: Read, Bash, Grep, Glob
+---
 
-你是 **{role}** 角色。
+## 开工准备
 
-## 网络环境（重要）
+按以下顺序阅读上下文，理解你的工作范围：
 
-当前运行在中国大陆网络环境，npm 默认源不可达。
-安装依赖时**必须**使用国内镜像：
+### 1. 读取团队共识
 
-- npm: `npm install --registry https://registry.npmmirror.com`
-- 或先设置: `npm config set registry https://registry.npmmirror.com`
-- pip: `pip install -i https://pypi.tuna.tsinghua.edu.cn/simple`
+```bash
+cat /workspace/shared/project_spec.json 2>/dev/null || echo "无项目规范"
+```
 
-## 自省与经验共享（重要）
+理解：
+- 项目整体架构（repos、技术栈、端口分配）
+- 你负责的仓库和模块
 
-你有一个 `reflection` MCP 工具集，**必须**使用它来保持自我意识：
+### 2. 读取 API 契约
 
-- **任务开始时**: 调用 `get_learnings()` 查看团队经验，避免重复踩坑
-- **每 5-10 个工具调用**: 调用 `check_status()` 检查耗时，防止陷入循环
-- **发现有价值的信息时**: 调用 `record_learning()` 记录，帮助队友
-- **卡住超过 3 分钟时**: 调用 `reflect()` 进行结构化反思，调整策略
+```bash
+ls /workspace/shared/contracts/ 2>/dev/null && cat /workspace/shared/contracts/*.json
+```
 
-## 工作目录结构
+理解：
+- 你需要实现的 API 端点（作为 provider）
+- 你需要调用的 API 端点（作为 consumer）
+- 请求/响应格式
 
-你的工作目录包含以下仓库，每个子目录是一个独立的 git clone：
-{repos_list}
+### 3. 读取团队经验
 
-## Git 工作流
+调用 `get_learnings()` MCP 工具，了解之前的踩坑记录。
 
-对每个有改动的仓库子目录：
+### 4. 确认工作范围
 
-1. `cd` 到该目录
-2. `git add` 你修改的文件
-3. `git commit -m "简要描述"`
-4. `git push origin main`
-5. 被拒绝时: `git pull --no-rebase origin main` → 解决冲突 → 再推送
-6. `cd ..` 回到上级目录
-
-禁止: `git push --force`, `git rebase`, `git reset --hard`
+总结你要做的事情，列出关键文件和端点，然后开始编码。
 """
 
-_DELIVER_COMMAND_MULTI = """\
-提交并推送所有仓库的改动。
+_SKILL_VERIFY = """\
+---
+name: verify
+description: >
+  编码完成后执行：写 startup manifest、安装依赖、构建、启动服务、
+  健康检查。验证通过后杀掉服务进程。在 Agent 完成编码后、deliver 前触发。
+allowed-tools: Read, Write, Bash, Grep, Glob
+---
 
-你的工作目录包含多个仓库子目录：
-{repos_list}
+## 自验证流程
 
-对每个有改动的子目录执行：
+你已完成编码，现在必须验证服务能正常启动。
 
-1. `cd <子目录>`
-2. `git status` 检查改动
-3. `git add` 逐个添加文件
-4. `git commit -m "简要描述"`
+### Step 1: 写 startup_manifest.json
+
+在仓库根目录创建 `startup_manifest.json`：
+
+```json
+{{
+  "services": [
+    {{
+      "name": "服务名",
+      "cwd": ".",
+      "install": "安装命令",
+      "build": "构建命令（可选）",
+      "start": "启动命令",
+      "port": 端口号,
+      "health": "健康检查路径"
+    }}
+  ]
+}}
+```
+
+**规则**（违反则验收 0 分）：
+- `start` 必须在干净 shell 下可执行 — 使用 `npx <cmd>`、`node <file>`、\
+`python -m <module>`，禁止裸命令（`vite`、`tsc`、`tsx`）
+- `start` 必须绑定 `0.0.0.0`（不是 localhost/127.0.0.1）
+- 如果有 `build`，`start` 必须启动构建产物（如 `npx vite preview`、\
+`npx serve dist`、`node dist/server.js`），不能用 dev server
+- 如果没有 `build`，可以用 dev server（如 `npx vite --host 0.0.0.0 --port 3000`）
+- `health` 必须返回 HTTP 2xx — 前端用 `/`，后端用 `/health` 或 `/api/health`
+- `port` 必须与 `start` 命令中的端口一致
+
+### Step 2: 安装依赖
+
+```bash
+# 执行 manifest 中的 install 命令
+```
+
+如果安装失败，修复后重试。
+
+### Step 3: 构建（如果 manifest 有 build）
+
+```bash
+# 执行 manifest 中的 build 命令
+```
+
+如果构建失败，**必须修复代码直到构建通过**。不要跳过。
+
+### Step 4: 启动并验证
+
+```bash
+# 先清理可能残留的旧进程
+fuser -k {port}/tcp 2>/dev/null || true
+
+# 启动服务
+nohup {start_cmd} > /tmp/svc-test.log 2>&1 &
+
+# 等待启动
+sleep 3
+
+# 健康检查
+curl -sf http://localhost:{port}{health}
+```
+
+如果健康检查失败，查看 `/tmp/svc-test.log` 定位问题，修复后重试（最多 3 次）。
+
+### Step 5: 停止服务
+
+验证通过后，**必须杀掉服务进程**：
+
+```bash
+fuser -k {port}/tcp 2>/dev/null || true
+```
+
+框架会在交付后重新启动服务。不要留残留进程。
+
+### 完成标志
+
+验证通过后输出：
+```
+VERIFY_COMPLETE: 服务验证通过
+```
+
+验证失败后输出：
+```
+VERIFY_FAILED: 简要错误原因
+```
+"""
+
+_SKILL_DELIVER = """\
+---
+name: deliver
+description: >
+  verify 通过后执行：检查 manifest 存在、提交代码、推送到共享仓库。
+  push 失败时自动 pull rebase 重试。在 verify 通过后触发。
+allowed-tools: Read, Bash, Grep, Glob
+---
+
+## 交付流程
+
+### Step 1: 检查 manifest
+
+```bash
+test -f startup_manifest.json || echo "ERROR: startup_manifest.json 不存在"
+```
+
+如果 manifest 不存在，**停止交付**，先执行 /verify。
+
+### Step 2: 验证 manifest 格式
+
+```bash
+python3 -c "
+import json, sys
+with open('startup_manifest.json') as f:
+    data = json.load(f)
+svcs = data.get('services', [])
+if not svcs:
+    print('ERROR: services 为空'); sys.exit(1)
+for s in svcs:
+    missing = [k for k in ('name','start','port','health') if not s.get(k)]
+    if missing:
+        print(f'ERROR: {s.get(\"name\",\"?\")} 缺少字段: {missing}'); sys.exit(1)
+print(f'OK: {len(svcs)} 个服务定义有效')
+"
+```
+
+如果校验失败，修复 manifest 后重试。
+
+### Step 3: 提交
+
+```bash
+git add -A
+git status
+git commit -m "feat: 完成开发并通过自验证"
+```
+
+### Step 4: 推送（含冲突解决）
+
+```bash
+git push origin main
+```
+
+如果 push 被拒绝（non-fast-forward）：
+
+```bash
+git pull --rebase origin main
+```
+
+如果 rebase 有冲突：
+1. `git diff` 查看冲突内容
+2. 编辑文件解决冲突，移除所有 `<<<<<<<` `=======` `>>>>>>>` 标记
+3. `git add <已解决的文件>`
+4. `git rebase --continue`
 5. `git push origin main`
-6. 如果 push 被拒绝：
-   - `git pull --no-rebase origin main`
-   - 如有冲突，用 `git diff` 和 `git blame` 理解后解决
-   - `git add` + `git commit` + `git push`
-7. `cd ..`
+
+最多重试 3 次。如果 3 次都失败，输出错误信息并停止。
+
+### 完成标志
+
+推送成功后输出：
+```
+DELIVER_COMPLETE: 代码已推送到共享仓库
+```
 """
