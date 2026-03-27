@@ -3332,8 +3332,22 @@ class ContainerOrchestrator:
                         "Round %d execution failed, stopping retries",
                         round_num,
                     )
-                    final_result["acceptance"] = acceptance
-                    final_result["outputs"] = round_result.get("outputs", [])
+                    # Use best round if available
+                    if _best_result and _best_score > 0:
+                        logger.info(
+                            "Delivering best round %d (%.0f%%) "
+                            "despite execution failure",
+                            _best_round, _best_score * 100,
+                        )
+                        final_result.update({
+                            "success": _best_score >= 0.5,
+                            **_best_result,
+                        })
+                    else:
+                        final_result["acceptance"] = acceptance
+                        final_result["outputs"] = round_result.get(
+                            "outputs", [],
+                        )
                     break
 
                 # ── Monotonic checkpoint ─────────────────────────
