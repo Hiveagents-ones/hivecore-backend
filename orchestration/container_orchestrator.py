@@ -6866,12 +6866,13 @@ class ContainerOrchestrator:
                 "- 具体列出文件路径\n"
                 "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
                 "- 声明对其他 Agent 的依赖\n"
-                "- 最后一个子任务必须是自验证（限 10 步以内）：\n"
+                "- 最后一个子任务必须是自验证：\n"
                 "  (a) **第一步**：写 /workspace/shared/"
-                "startup_{你的agent_id}.json（先写，再验证）\n"
-                "  (b) 安装依赖 + 运行 build 确认编译通过\n"
-                "  (c) 临时启动服务，curl 健康端点确认可用\n"
-                "  禁止写测试文件，编排器会自动验收\n"
+                "startup_{你的agent_id}.json\n"
+                "  (b) 安装依赖 + 运行 build — "
+                "**build 必须通过**，失败则修复代码重试\n"
+                "  (c) 启动服务，curl 健康端点确认可用\n"
+                "  build 未通过不得标记完成。禁止写测试文件\n"
             )
             system_prompt = (
                 f"你是 {role}。基于团队圆桌共识，"
@@ -7219,8 +7220,7 @@ class ContainerOrchestrator:
             '- **Your LAST subtask MUST be self-verification** (max 10 tool calls):\n'
             '  **(1) FIRST: write startup manifest** — '
             'write `/workspace/shared/startup_{your_agent_id}.json` '
-            'IMMEDIATELY, before any build/test. You already know the '
-            'project structure from previous tasks. Format: '
+            'IMMEDIATELY. Format: '
             '`{"services":[{"name":"...","cwd":"./","install":"...","build":"...",'
             '"start":"...","port":N,"health":"..."}]}`. '
             'Rules: `start` must work in a clean shell; '
@@ -7228,10 +7228,13 @@ class ContainerOrchestrator:
             '(e.g. `npx vite preview`, `node dist/server.js`); '
             '`health`: `/` for frontend, `/health` for backend; '
             'NEVER `/docs`.\n'
-            '  **(2) THEN: verify** — install deps, run build, '
-            'start service, curl health endpoint. If build fails, '
-            'fix and update manifest if needed.\n'
-            '  Do NOT write test files. '
+            '  **(2) install + build** — run install and build. '
+            '**Build MUST pass.** If build fails, fix the code errors '
+            'and retry until it passes. Do NOT skip this step.\n'
+            '  **(3) start + curl** — start the service, curl health '
+            'endpoint to confirm it responds.\n'
+            '  This task is NOT complete until build passes. '
+            'Do NOT write test files. '
             'Do NOT write startup_manifest.json — use YOUR agent ID '
             'in the filename.\n'
         )
