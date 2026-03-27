@@ -6867,11 +6867,11 @@ class ContainerOrchestrator:
                 "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
                 "- 声明对其他 Agent 的依赖\n"
                 "- 最后一个子任务必须是自验证（限 10 步以内）：\n"
-                "  (a) 安装依赖 + 运行 build 确认编译通过\n"
-                "  (b) 临时启动服务，curl 健康端点确认可用\n"
-                "  (c) 写 /workspace/shared/startup_manifest.json\n"
-                "  禁止写测试文件（.test.js/.spec.js/playwright 等），"
-                "编排器会自动验收\n"
+                "  (a) **第一步**：写 /workspace/shared/"
+                "startup_{你的agent_id}.json（先写，再验证）\n"
+                "  (b) 安装依赖 + 运行 build 确认编译通过\n"
+                "  (c) 临时启动服务，curl 健康端点确认可用\n"
+                "  禁止写测试文件，编排器会自动验收\n"
             )
             system_prompt = (
                 f"你是 {role}。基于团队圆桌共识，"
@@ -7216,29 +7216,24 @@ class ContainerOrchestrator:
             'requirement IDs (e.g. ["req-123"]) that this subtask implements. '
             'Use the exact IDs from "Your Assigned Requirements" above.\n'
             '- Declare dependencies on other agents if any\n'
-            '- **Your LAST subtask MUST be a self-verification task**: '
-            '(1) install dependencies, '
-            '(2) run build command to verify compilation passes, '
-            '(3) start the service, curl 2-3 key endpoints to verify '
-            'it responds (e.g. health + one business endpoint), '
-            '(4) stop the service after verification, '
-            'Do NOT write test files (no .test.js, .spec.js, '
-            'playwright tests, jest tests, etc). '
-            'Self-verification is ONLY: build + start + curl. '
-            'Keep it under 10 tool calls. '
-            '(5) write `/workspace/shared/startup_{your_agent_id}.json` '
-            '(use YOUR agent ID in the filename) with YOUR service info: '
-            '`{"services":[{"name":"...","cwd":"./","install":"npm install",'
-            '"build":"npm run build","start":"node dist/index.js",'
-            '"port":8000,"health":"/health"}]}`. '
-            'CRITICAL: `start` must work in a clean shell. '
-            'If `build` is set, `start` must serve build output '
-            '(e.g. `npx vite preview --port 3000`, `node dist/server.js`). '
-            'Do NOT use dev server after build. '
-            '`health`: `/` for frontend, `/health` for backend. '
-            'NEVER `/docs`. '
-            'Do NOT write startup_manifest.json directly — the orchestrator '
-            'merges all agent manifests automatically.\n'
+            '- **Your LAST subtask MUST be self-verification** (max 10 tool calls):\n'
+            '  **(1) FIRST: write startup manifest** — '
+            'write `/workspace/shared/startup_{your_agent_id}.json` '
+            'IMMEDIATELY, before any build/test. You already know the '
+            'project structure from previous tasks. Format: '
+            '`{"services":[{"name":"...","cwd":"./","install":"...","build":"...",'
+            '"start":"...","port":N,"health":"..."}]}`. '
+            'Rules: `start` must work in a clean shell; '
+            'if `build` is set, `start` must serve build output '
+            '(e.g. `npx vite preview`, `node dist/server.js`); '
+            '`health`: `/` for frontend, `/health` for backend; '
+            'NEVER `/docs`.\n'
+            '  **(2) THEN: verify** — install deps, run build, '
+            'start service, curl health endpoint. If build fails, '
+            'fix and update manifest if needed.\n'
+            '  Do NOT write test files. '
+            'Do NOT write startup_manifest.json — use YOUR agent ID '
+            'in the filename.\n'
         )
 
         # ── Helper: parse results into AgentTaskBoard ───────────
@@ -9199,20 +9194,9 @@ class ContainerOrchestrator:
             "dependencies (check subdirectories like `backend/`, "
             "`server/`, `api/`)\n"
             "- Other → install as appropriate\n\n"
-            "### Step 3: Start the service\n"
-            "Follow STARTUP.md if available. Otherwise:\n"
-            "- Check package.json scripts for the correct command\n"
-            "- **Fullstack**: start BOTH frontend and backend separately, "
-            "e.g. `npm run dev &` AND `cd backend && npm run dev &`\n"
-            "- Wait a few seconds for startup\n\n"
-            "### Step 4: Verify\n"
-            "- `curl http://localhost:<port>` — check for valid HTML/JSON\n"
-            "- If it fails, read error logs and fix the code\n"
-            "- After fixing, commit locally: "
-            "`git add . && git commit -m 'fix: self-test'`\n"
-            "- Retry starting (max 3 attempts)\n\n"
-            "### Step 5: Write startup manifest\n"
-            "After ALL services are verified, write a JSON file:\n"
+            "### Step 3: Write startup manifest FIRST\n"
+            "Write the manifest NOW, before starting anything. "
+            "You already know the project structure:\n"
             "```bash\n"
             "cat > /workspace/shared/startup_manifest.json << 'EOF'\n"
             '{"services": [\n'
@@ -9243,6 +9227,11 @@ class ContainerOrchestrator:
             "- If no `build`, use dev server (e.g. `npx vite --port 3000`)\n"
             "- `health` must return HTTP 2xx — use `/` for frontend, "
             "`/health` for backend. NEVER use `/docs`.\n\n"
+            "### Step 4: Start and verify\n"
+            "- Install dependencies, run build\n"
+            "- Start service, curl health endpoint\n"
+            "- If it fails, fix code and update manifest if needed\n"
+            "- Retry (max 3 attempts)\n\n"
             "### Output\n\n"
             "Your final output MUST contain exactly one of:\n\n"
             "Success (service running and verified):\n"
