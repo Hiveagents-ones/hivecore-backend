@@ -9570,6 +9570,77 @@ def _install_mcp_hooks() -> None:
     logger.info("MCP PostToolUse hook installed at %s", hook_script)
 
 
+def _notify_orchestration_complete(
+    orchestrator: "ContainerOrchestrator",
+    result: dict[str, Any],
+    preview_ready: bool = False,
+) -> bool:
+    """Notify backend that orchestration is complete via webhook callback.
+
+    This replaces the polling-based approach where the Celery worker
+    blocked waiting for the container to finish.  The backend webhook
+    handler performs all post-processing (DB update, SSE events,
+    container cleanup).
+
+    Args:
+        orchestrator: The orchestrator instance.
+        result: The final orchestration result dict.
+        preview_ready: Whether the container is serving a preview.
+
+    Returns:
+        True if the notification succeeded.
+    """
+    import urllib.request
+    import urllib.error
+
+    backend_url = orchestrator.config.get(
+        "backend_api_url",
+        os.environ.get("BACKEND_API_URL", ""),
+    )
+    if not backend_url:
+        logger.warning("[Callback] No BACKEND_API_URL, cannot notify")
+        return False
+
+    payload = json.dumps({
+        "execution_round_id": orchestrator.execution_round_id,
+        "tenant_id": orchestrator.config.get("tenant_id", ""),
+        "project_id": orchestrator.config.get("project_id", ""),
+        "success": result.get("success", False),
+        "exit_code": 0 if result.get("success") else 1,
+        "preview_ready": preview_ready,
+    }).encode("utf-8")
+
+    url = f"{backend_url.rstrip('/')}/api/v1/execution/orchestrator-callback/"
+    auth_token = orchestrator.config.get(
+        "backend_auth_token",
+        os.environ.get("BACKEND_AUTH_TOKEN", ""),
+    )
+    headers = {"Content-Type": "application/json"}
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
+
+    # Retry up to 3 times with exponential backoff
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, data=payload, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                logger.info(
+                    "[Callback] Notified backend: %s (status %d, attempt %d)",
+                    url, resp.status, attempt + 1,
+                )
+                return resp.status < 400
+        except Exception as exc:
+            logger.warning(
+                "[Callback] Attempt %d failed: %s", attempt + 1, exc,
+            )
+            if attempt < 2:
+                import time as _time
+                _time.sleep(2 ** attempt)
+
+    logger.error("[Callback] All 3 attempts failed for %s", url)
+    return False
+
+
 async def main() -> int:
     """Main entry point for container orchestration."""
     logger.info("Container Orchestrator starting...")
@@ -9584,7 +9655,7 @@ async def main() -> int:
     orchestrator = ContainerOrchestrator(config)
     result = await orchestrator.run()
 
-    # Upload final result to S3 for EC2/Celery side to read
+    # Upload final result to cloud storage
     orchestrator._upload_final_result(result)
 
     # Also write to local file for debugging
@@ -9609,11 +9680,20 @@ async def main() -> int:
     except Exception as exc:
         logger.warning("Failed to write result file: %s", exc)
 
+    # Notify backend via webhook callback (replaces Celery polling).
+    # Must happen BEFORE preview keepalive loop (which blocks forever).
+    preview_ready = False
     if result["success"]:
         logger.info("Execution completed successfully: %s", result["summary"])
-        await _preview_keepalive_if_needed(orchestrator)
+        preview_ready = _check_preview_needed()
     else:
         logger.error("Execution failed: %s", result["summary"])
+
+    _notify_orchestration_complete(orchestrator, result, preview_ready)
+
+    # Enter preview keepalive if needed (blocks until SIGTERM)
+    if result["success"]:
+        await _preview_keepalive_if_needed(orchestrator)
 
     # ── Standby mode: keep container alive for re-acceptance ──
     if os.environ.get("KEEP_ALIVE", "").lower() in ("1", "true", "yes"):
@@ -9785,6 +9865,19 @@ async def _standby_server(orchestrator: ContainerOrchestrator) -> None:
         pass
     finally:
         await runner.cleanup()
+
+
+def _check_preview_needed() -> bool:
+    """Check if a preview service is running without entering keepalive.
+
+    Returns:
+        True if a non-static preview service is detected.
+    """
+    manifest = _read_startup_manifest()
+    if not manifest:
+        return False
+    project_type = manifest.get("project_type", "")
+    return project_type not in ("static", "none", "")
 
 
 def _read_startup_manifest() -> dict | None:

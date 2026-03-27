@@ -27,7 +27,298 @@ from celery import shared_task
 logger = logging.getLogger(__name__)
 
 
+# ---------------------------------------------------------------------------
+# Independent relay: Redis → Centrifugo bridge (runs as its own Celery task)
+# ---------------------------------------------------------------------------
+
 @shared_task(bind=True, max_retries=0, time_limit=21600, soft_time_limit=21300)
+def relay_redis_centrifugo_task(self, execution_round_id: str) -> dict:
+    """Relay Redis pub/sub events to Centrifugo for a running execution.
+
+    Runs independently from the main execute task so the worker is
+    not blocked.  Stops when it receives a ``__relay_stop__`` message
+    on the Redis channel, or when the ExecutionRound reaches a terminal
+    state, or when the time limit is reached.
+
+    Args:
+        execution_round_id: UUID of the execution round to relay.
+
+    Returns:
+        dict with relay stats.
+    """
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(
+            _relay_until_done(execution_round_id)
+        )
+    finally:
+        loop.close()
+
+
+async def _relay_until_done(execution_round_id: str) -> dict:
+    """Relay with automatic termination on stop signal or DB status change."""
+    redis_url = os.environ.get("REDIS_URL", "")
+    if not redis_url:
+        return {"relayed": 0, "reason": "no_redis"}
+
+    try:
+        from observability.centrifugo import get_centrifugo_client
+    except ImportError:
+        return {"relayed": 0, "reason": "no_centrifugo"}
+
+    client = get_centrifugo_client()
+    if not client:
+        return {"relayed": 0, "reason": "centrifugo_disabled"}
+
+    channel = f"execution:{execution_round_id}"
+    relayed = 0
+
+    try:
+        import redis as redis_lib
+
+        r = redis_lib.from_url(redis_url)
+        pubsub = r.pubsub()
+        pubsub.subscribe(channel)
+    except Exception as exc:
+        logger.warning("Redis subscribe failed for relay: %s", exc)
+        return {"relayed": 0, "reason": f"redis_error: {exc}"}
+
+    logger.info("Started independent relay for %s", channel)
+    db_check_interval = 30  # seconds
+    last_db_check = time.time()
+
+    try:
+        while True:
+            msg = await asyncio.to_thread(
+                pubsub.get_message,
+                ignore_subscribe_messages=True,
+                timeout=1.0,
+            )
+            if msg and msg["type"] == "message":
+                try:
+                    redis_msg = json.loads(msg["data"])
+                    event_type = redis_msg.get("type", "")
+
+                    # Stop signal from webhook handler
+                    if event_type == "__relay_stop__":
+                        logger.info("Relay stop signal received for %s", channel)
+                        break
+
+                    event_data = redis_msg.get("data", {})
+                    centrifugo_data = {"type": event_type, **event_data}
+                    if "execution_round_id" not in centrifugo_data:
+                        centrifugo_data["execution_round_id"] = (
+                            execution_round_id
+                        )
+                    client.publish(channel, centrifugo_data)
+                    relayed += 1
+                except Exception:
+                    pass
+
+            # Periodically check if execution is done (safety net)
+            now = time.time()
+            if now - last_db_check > db_check_interval:
+                last_db_check = now
+                try:
+                    from execution.models import ExecutionRound
+                    er_status = (
+                        ExecutionRound.objects
+                        .filter(id=execution_round_id)
+                        .values_list("status", flat=True)
+                        .first()
+                    )
+                    if er_status in ("completed", "failed", "cancelled"):
+                        logger.info(
+                            "Relay stopping: execution %s is %s",
+                            execution_round_id, er_status,
+                        )
+                        break
+                except Exception:
+                    pass
+    except asyncio.CancelledError:
+        pass
+    finally:
+        try:
+            pubsub.unsubscribe()
+            pubsub.close()
+            r.close()
+        except Exception:
+            pass
+        logger.info(
+            "Relay stopped for %s (relayed %d events)", channel, relayed,
+        )
+
+    return {"relayed": relayed, "reason": "stopped"}
+
+
+# ---------------------------------------------------------------------------
+# Safety net: periodic check for orphaned executions
+# ---------------------------------------------------------------------------
+
+@shared_task(time_limit=120, soft_time_limit=100)
+def check_stale_executions() -> dict:
+    """Find executions stuck in 'running' and resolve them.
+
+    Handles the case where a container crashes without sending the
+    completion callback.  Checks ECI/ECS container status and reads
+    the result from cloud storage if available.
+
+    Should be called periodically via Celery Beat (every 5 minutes).
+
+    Returns:
+        dict with counts of resolved executions.
+    """
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from execution.models import ExecutionRound
+    from .sse_bridge import SSEBridge
+
+    # Only check executions running for more than 10 minutes without
+    # a callback — gives containers time to finish normally.
+    cutoff = timezone.now() - timedelta(minutes=10)
+    stale_rounds = ExecutionRound.objects.filter(
+        status="running",
+        started_at__lt=cutoff,
+    ).select_related("project")
+
+    resolved = 0
+    for execution_round in stale_rounds:
+        ecs_context = execution_round.ecs_context or {}
+
+        # Skip if callback was already received
+        if ecs_context.get("callback_received"):
+            continue
+
+        # Skip if no container info
+        container_id = ecs_context.get(
+            "container_group_id", ecs_context.get("task_arn", ""),
+        )
+        if not container_id:
+            continue
+
+        architecture = ecs_context.get("architecture", "")
+        container_done = False
+
+        # Check container status
+        try:
+            if "eci" in architecture:
+                container_done = _check_eci_container_done(container_id)
+            elif architecture:
+                container_done = _check_ecs_container_done(container_id)
+        except Exception as exc:
+            logger.debug(
+                "Container status check failed for %s: %s",
+                container_id, exc,
+            )
+            continue
+
+        if not container_done:
+            continue
+
+        # Container is done but no callback received — handle it
+        logger.warning(
+            "[StaleExecution] Container %s finished without callback, "
+            "resolving execution %s",
+            container_id, execution_round.id,
+        )
+
+        execution_round_id = str(execution_round.id)
+        tenant_id = str(execution_round.tenant_id or "")
+        project_id = str(execution_round.project_id)
+
+        result = _read_container_result_cloud(
+            tenant_id, project_id, execution_round_id,
+        )
+
+        try:
+            _update_execution_round(execution_round, result)
+        except Exception as exc:
+            logger.error(
+                "[StaleExecution] Failed to update round %s: %s",
+                execution_round_id, exc,
+            )
+            execution_round.status = "failed"
+            execution_round.error_message = str(exc)[:500]
+            execution_round.completed_at = timezone.now()
+            execution_round.save()
+
+        # Send SSE
+        sse = SSEBridge(
+            execution_round_id=execution_round_id,
+            tenant_id=tenant_id,
+            project_id=project_id,
+        )
+        sse.on_progress(
+            phase="completed",
+            progress_percent=100,
+            message=execution_round.summary or "Execution completed",
+        )
+        if result.get("success"):
+            sse.on_delivery_ready(
+                execution_round_id=execution_round_id,
+                project_id=project_id,
+            )
+
+        # Signal relay to stop
+        try:
+            import redis as redis_lib
+            redis_url = os.environ.get("REDIS_URL", "")
+            if redis_url:
+                r_conn = redis_lib.from_url(redis_url)
+                r_conn.publish(
+                    f"execution:{execution_round_id}",
+                    json.dumps({"type": "__relay_stop__"}),
+                )
+                r_conn.close()
+        except Exception:
+            pass
+
+        resolved += 1
+
+    if resolved:
+        logger.info("[StaleExecution] Resolved %d stale executions", resolved)
+
+    return {"resolved": resolved, "checked": len(stale_rounds)}
+
+
+def _check_eci_container_done(container_group_id: str) -> bool:
+    """Check if an ECI container has reached a terminal state."""
+    from alibabacloud_eci20180808.models import (
+        DescribeContainerGroupsRequest,
+    )
+    from .eci_launcher import ECIAgentLauncher
+
+    launcher = ECIAgentLauncher()
+    request = DescribeContainerGroupsRequest(
+        region_id=launcher.region,
+        container_group_ids=json.dumps([container_group_id]),
+    )
+    desc = launcher.eci.describe_container_groups(request)
+    groups = desc.body.container_groups or []
+    if not groups:
+        return True  # Container not found = already cleaned up
+    return groups[0].status in ("Succeeded", "Failed")
+
+
+def _check_ecs_container_done(task_arn: str) -> bool:
+    """Check if an ECS task has reached a terminal state."""
+    try:
+        from .ecs_launcher import ECSAgentLauncher
+        launcher = ECSAgentLauncher()
+        status = launcher.get_task_status(task_arn)
+        return status in ("STOPPED", "DEPROVISIONING", None)
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Main execution task
+# ---------------------------------------------------------------------------
+
+@shared_task(bind=True, max_retries=0, time_limit=300, soft_time_limit=270)
 def execute_project_a2a(self, execution_round_id: str) -> dict:
     """Main A2A execution task — lifecycle management only.
 
@@ -215,7 +506,8 @@ async def _execute_a2a_async(
             + (["task_graph_state"] if not use_in_container_planning else [])
         )
 
-        # ── 4. Launch container / subprocess ──────────────
+        # ── 4. Launch container ─────────────────────────────
+        # Container calls back via webhook when done — no polling needed.
         cloud_provider = os.environ.get("CLOUD_PROVIDER", "aws")
 
         if cloud_provider == "aws":
@@ -236,30 +528,9 @@ async def _execute_a2a_async(
 
             execution_round.ecs_context = {
                 "task_arn": container.task_arn,
+                "container_group_id": container.task_arn,
                 "architecture": "a2a-single-container",
             }
-            execution_round.execution_phase = "executing"
-            execution_round.save(
-                update_fields=["ecs_context", "execution_phase"]
-            )
-
-            # Update progress to reflect container is running
-            try:
-                from execution.models import ExecutionProgress
-                ExecutionProgress.objects.filter(
-                    execution_round=execution_round,
-                ).update(
-                    current_phase="executing",
-                    progress_percent=5,
-                )
-            except Exception:
-                pass
-
-            # ── 5. Wait for container ──────────────────────────
-            result = await _wait_for_container(
-                launcher, container,
-                tenant_id, project_id, execution_round_id,
-            )
         else:
             # Aliyun: launch orchestrator via ECI
             sse.on_progress(
@@ -276,54 +547,46 @@ async def _execute_a2a_async(
 
             execution_round.ecs_context = {
                 "task_arn": container.container_group_id,
+                "container_group_id": container.container_group_id,
                 "architecture": "a2a-single-container-eci",
             }
-            execution_round.execution_phase = "executing"
-            execution_round.save(
-                update_fields=["ecs_context", "execution_phase"]
-            )
 
-            try:
-                from execution.models import ExecutionProgress
-                ExecutionProgress.objects.filter(
-                    execution_round=execution_round,
-                ).update(current_phase="executing", progress_percent=5)
-            except Exception:
-                pass
-
-            result = await _wait_for_eci_container(
-                container, tenant_id, project_id, execution_round_id,
-            )
-
-        # ── 6. Update DB ───────────────────────────────────
-        _update_execution_round(execution_round, result)
-
-        sse.on_progress(
-            phase="completed",
-            progress_percent=100,
-            message=execution_round.summary,
+        # ── 5. Save state and return ─────────────────────────
+        # Container will callback via /orchestrator-callback/ when done.
+        execution_round.execution_phase = "executing"
+        execution_round.save(
+            update_fields=["ecs_context", "execution_phase"]
+            + (["task_graph_state"] if not use_in_container_planning
+               and hasattr(execution_round, '_task_graph_dirty') else [])
         )
 
-        # Notify frontend that delivery artifacts are persisted in DB
-        # and it is safe to navigate to the delivery page.
-        # Only send delivery_ready when acceptance passed — failed
-        # projects should stay on the monitoring page.
-        if result.get("success"):
-            sse.on_delivery_ready(
-                execution_round_id=execution_round_id,
-                project_id=project_id,
-            )
+        try:
+            from execution.models import ExecutionProgress
+            ExecutionProgress.objects.filter(
+                execution_round=execution_round,
+            ).update(current_phase="executing", progress_percent=5)
+        except Exception:
+            pass
+
+        # Start Redis→Centrifugo relay as independent Celery task
+        relay_redis_centrifugo_task.delay(execution_round_id)
+
+        sse.on_progress(
+            phase="executing",
+            message="Container launched, agents working...",
+            progress_percent=5,
+        )
 
         logger.info(
-            "Execution %s completed: %s",
+            "Container launched for %s, returning immediately "
+            "(callback will handle completion)",
             execution_round_id,
-            execution_round.summary,
         )
 
         return {
-            "success": result.get("success", False),
-            "summary": execution_round.summary,
-            "total_rounds": result.get("total_rounds", 1),
+            "success": True,
+            "summary": "Container launched, awaiting callback",
+            "launched": True,
         }
 
     except Exception as exc:

@@ -1963,6 +1963,206 @@ class FinalizeCallbackView(APIView):
         return Response({'status': 'ok', 'result': db_result})
 
 
+class OrchestratorCallbackView(APIView):
+    """Receive orchestration completion callback from ECI/ECS container.
+
+    POST /api/v1/execution/orchestrator-callback/
+
+    Called by the container after it finishes execution and uploads
+    final_result.json to cloud storage.  Replaces the previous
+    polling-based ``_wait_for_eci_container`` approach, freeing the
+    Celery worker immediately after container launch.
+
+    The handler performs all post-processing that was previously done
+    inside the Celery task after the poll loop:
+    - Read result from cloud storage
+    - Update ExecutionRound and Project status
+    - Send SSE events (completed / delivery_ready)
+    - Delete the container (unless in preview keepalive)
+    """
+
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        """Handle orchestration completion callback."""
+        from django.utils import timezone
+
+        from execution.models import ExecutionRound
+        from orchestration.sse_bridge import SSEBridge
+        from orchestration.tasks import (
+            _read_container_result_cloud,
+            _update_execution_round,
+        )
+
+        data = request.data
+        execution_round_id = data.get("execution_round_id")
+        tenant_id = data.get("tenant_id", "")
+        project_id = data.get("project_id", "")
+        success = data.get("success", False)
+        exit_code = data.get("exit_code")
+        preview_ready = data.get("preview_ready", False)
+
+        logger.info(
+            "[OrchestratorCallback] Received: execution_round_id=%s, "
+            "success=%s, exit_code=%s, preview_ready=%s",
+            execution_round_id, success, exit_code, preview_ready,
+        )
+
+        if not execution_round_id:
+            return Response(
+                {"error": "Missing execution_round_id"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Load execution round
+        try:
+            execution_round = ExecutionRound.objects.select_related(
+                "project",
+            ).get(id=execution_round_id)
+        except ExecutionRound.DoesNotExist:
+            logger.error(
+                "[OrchestratorCallback] ExecutionRound not found: %s",
+                execution_round_id,
+            )
+            return Response(
+                {"error": "ExecutionRound not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Idempotency: skip if already completed / failed
+        if execution_round.status in ("completed", "failed", "cancelled"):
+            logger.info(
+                "[OrchestratorCallback] Already %s, ignoring: %s",
+                execution_round.status, execution_round_id,
+            )
+            return Response({"status": "ignored", "reason": execution_round.status})
+
+        # Prevent duplicate callbacks
+        ecs_context = execution_round.ecs_context or {}
+        if ecs_context.get("callback_received"):
+            logger.info(
+                "[OrchestratorCallback] Duplicate callback for %s",
+                execution_round_id,
+            )
+            return Response({"status": "ignored", "reason": "duplicate"})
+
+        # Mark callback received
+        ecs_context["callback_received"] = True
+        execution_round.ecs_context = ecs_context
+        execution_round.save(update_fields=["ecs_context", "updated_at"])
+
+        # Read result from cloud storage (final_result.json)
+        result = _read_container_result_cloud(
+            tenant_id, project_id, execution_round_id,
+        )
+
+        # Override with exit_code info if needed
+        if exit_code is not None and exit_code != 0:
+            result.setdefault("success", False)
+            if not result.get("summary"):
+                result["summary"] = (
+                    f"Container exited with code {exit_code}"
+                )
+
+        # Post-processing: update DB, create artifacts, etc.
+        try:
+            _update_execution_round(execution_round, result)
+        except Exception as exc:
+            logger.exception(
+                "[OrchestratorCallback] _update_execution_round failed: %s",
+                exc,
+            )
+            execution_round.status = "failed"
+            execution_round.error_message = str(exc)[:500]
+            execution_round.completed_at = timezone.now()
+            execution_round.save()
+
+        # Send SSE events
+        sse = SSEBridge(
+            execution_round_id=execution_round_id,
+            tenant_id=tenant_id,
+            project_id=project_id,
+        )
+        sse.on_progress(
+            phase="completed",
+            progress_percent=100,
+            message=execution_round.summary or "Execution completed",
+        )
+        if result.get("success"):
+            sse.on_delivery_ready(
+                execution_round_id=execution_round_id,
+                project_id=project_id,
+            )
+
+        # Signal relay task to stop via Redis
+        try:
+            import redis as redis_lib
+
+            redis_url = os.environ.get("REDIS_URL", "")
+            if redis_url:
+                r = redis_lib.from_url(redis_url)
+                import json as _json
+
+                r.publish(
+                    f"execution:{execution_round_id}",
+                    _json.dumps({"type": "__relay_stop__"}),
+                )
+                r.close()
+        except Exception:
+            pass
+
+        # Delete container (unless preview keepalive)
+        container_group_id = ecs_context.get(
+            "container_group_id",
+            ecs_context.get("task_arn", ""),
+        )
+        if container_group_id and not preview_ready:
+            self._delete_eci_container(container_group_id)
+
+        logger.info(
+            "[OrchestratorCallback] Completed: %s success=%s",
+            execution_round_id, result.get("success"),
+        )
+        return Response({"status": "ok"})
+
+    @staticmethod
+    def _delete_eci_container(container_group_id: str) -> None:
+        """Best-effort delete an ECI container group."""
+        cloud_provider = os.environ.get("CLOUD_PROVIDER", "aws")
+        try:
+            if cloud_provider == "aliyun":
+                from orchestration.eci_launcher import ECIAgentLauncher
+                from alibabacloud_eci20180808.models import (
+                    DeleteContainerGroupRequest,
+                )
+
+                launcher = ECIAgentLauncher()
+                del_req = DeleteContainerGroupRequest(
+                    region_id=launcher.region,
+                    container_group_id=container_group_id,
+                )
+                launcher.eci.delete_container_group(del_req)
+                logger.info(
+                    "[OrchestratorCallback] Deleted ECI container: %s",
+                    container_group_id,
+                )
+            else:
+                from orchestration.ecs_launcher import ECSAgentLauncher
+
+                launcher = ECSAgentLauncher()
+                launcher.stop_task(container_group_id)
+                logger.info(
+                    "[OrchestratorCallback] Stopped ECS task: %s",
+                    container_group_id,
+                )
+        except Exception as exc:
+            logger.warning(
+                "[OrchestratorCallback] Failed to delete container %s: %s",
+                container_group_id, exc,
+            )
+
+
 class InfoGatherCallbackView(APIView):
     """Receive info-gather completion callback from ECS Claude Code.
 

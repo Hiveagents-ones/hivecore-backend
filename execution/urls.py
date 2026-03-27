@@ -14,6 +14,7 @@ from .views import (
     InitCallbackView,
     FinalizeCallbackView,
     InfoGatherCallbackView,
+    OrchestratorCallbackView,
     ExecutionTopologyView,
 )
 from .preview_views import (
@@ -46,6 +47,8 @@ urlpatterns = [
     path('finalize-callback/', FinalizeCallbackView.as_view(), name='finalize-callback'),
     # Internal callback for ECS Claude Code info-gather completion
     path('info-gather-callback/', InfoGatherCallbackView.as_view(), name='info-gather-callback'),
+    # Internal callback for container orchestration completion (replaces polling)
+    path('orchestrator-callback/', OrchestratorCallbackView.as_view(), name='orchestrator-callback'),
     # Preview endpoints
     path('rounds/<uuid:pk>/preview/', PreviewStatusView.as_view(), name='preview-status'),
     path('rounds/<uuid:pk>/preview/stop/', PreviewStopView.as_view(), name='preview-stop'),

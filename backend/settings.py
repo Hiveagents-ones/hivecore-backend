@@ -481,7 +481,17 @@ CELERY_TASK_ROUTES = {
     'api.tasks.file_processing.*': {'queue': f'{_QUEUE_PREFIX}file_processing'},
     'api.tasks.chat_tasks.*': {'queue': f'{_QUEUE_PREFIX}chat'},
     'api.tasks.memory_tasks.*': {'queue': f'{_QUEUE_PREFIX}chat'},
-    'execution.tasks.suggest_agents_task': {'queue': f'{_QUEUE_PREFIX}default'},
+    'execution.tasks.suggest_agents_task': {'queue': f'{_QUEUE_PREFIX}chat'},
+    'orchestration.tasks.relay_redis_centrifugo_task': {'queue': f'{_QUEUE_PREFIX}chat'},
+    'orchestration.tasks.check_stale_executions': {'queue': f'{_QUEUE_PREFIX}chat'},
+}
+
+# Periodic tasks (Celery Beat)
+CELERY_BEAT_SCHEDULE = {
+    'check-stale-executions': {
+        'task': 'orchestration.tasks.check_stale_executions',
+        'schedule': 300.0,  # every 5 minutes
+    },
 }
 
 # Priority queue for Max-tier users
