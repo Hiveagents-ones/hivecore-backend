@@ -152,9 +152,10 @@ class AdminInvitationCodeSerializer(serializers.ModelSerializer):
         model = InvitationCode
         fields = [
             'id', 'code', 'max_uses', 'used_count', 'is_active',
+            'daily_reset', 'last_reset_date',
             'is_valid', 'created_at', 'expires_at',
         ]
-        read_only_fields = ['id', 'used_count', 'created_at']
+        read_only_fields = ['id', 'used_count', 'created_at', 'last_reset_date']
 
 
 class AdminSocialAccountSerializer(serializers.ModelSerializer):

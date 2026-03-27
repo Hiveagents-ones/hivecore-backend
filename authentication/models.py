@@ -113,6 +113,7 @@ class InvitationCode(models.Model):
     """Invitation code for user registration.
 
     Tracks invitation codes and their usage limits.
+    Supports daily reset mode where used_count resets each day.
 
     Attributes:
         id (`UUID`):
@@ -120,11 +121,17 @@ class InvitationCode(models.Model):
         code (`str`):
             The invitation code string.
         max_uses (`int`):
-            Maximum number of times this code can be used.
+            Maximum number of times this code can be used (per day if
+            daily_reset is True, total otherwise).
         used_count (`int`):
-            Number of times this code has been used.
+            Number of times this code has been used (resets daily if
+            daily_reset is True).
         is_active (`bool`):
             Whether the code is currently active.
+        daily_reset (`bool`):
+            Whether used_count resets at the start of each day.
+        last_reset_date (`date`, optional):
+            The date when used_count was last reset.
         created_at (`datetime`):
             When the code was created.
         expires_at (`datetime`, optional):
@@ -153,6 +160,17 @@ class InvitationCode(models.Model):
         default=True,
         verbose_name='Is Active'
     )
+    daily_reset = models.BooleanField(
+        default=False,
+        verbose_name='Daily Reset',
+        help_text='If True, used_count resets at the start of each day.'
+    )
+    last_reset_date = models.DateField(
+        blank=True,
+        null=True,
+        verbose_name='Last Reset Date',
+        help_text='The date when used_count was last reset.'
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     expires_at = models.DateTimeField(
         blank=True,
@@ -171,6 +189,17 @@ class InvitationCode(models.Model):
     def __str__(self):
         return f"{self.code} ({self.used_count}/{self.max_uses})"
 
+    def _check_daily_reset(self) -> None:
+        """Reset used_count if daily_reset is enabled and date has changed."""
+        if not self.daily_reset:
+            return
+        from django.utils import timezone
+        today = timezone.now().date()
+        if self.last_reset_date != today:
+            self.used_count = 0
+            self.last_reset_date = today
+            self.save(update_fields=['used_count', 'last_reset_date'])
+
     @property
     def is_valid(self) -> bool:
         """Check if the code is still valid for use.
@@ -183,9 +212,10 @@ class InvitationCode(models.Model):
 
         if not self.is_active:
             return False
-        if self.used_count >= self.max_uses:
-            return False
         if self.expires_at and timezone.now() > self.expires_at:
+            return False
+        self._check_daily_reset()
+        if self.used_count >= self.max_uses:
             return False
         return True
 
