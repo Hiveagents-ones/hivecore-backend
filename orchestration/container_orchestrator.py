@@ -3408,7 +3408,7 @@ class ContainerOrchestrator:
                     failed_checks = [
                         f"{c.get('name', '')}: {c.get('reason', '')}"
                         for c in checks
-                        if not c.get("passed", True)
+                        if isinstance(c, dict) and not c.get("passed", True)
                     ]
                     acceptance_feedback = (acceptance_feedback or []) + failed_checks
 
