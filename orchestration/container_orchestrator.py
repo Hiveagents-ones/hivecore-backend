@@ -7231,12 +7231,12 @@ class ContainerOrchestrator:
             '`{"services":[{"name":"...","cwd":"./","install":"npm install",'
             '"build":"npm run build","start":"node dist/index.js",'
             '"port":8000,"health":"/health"}]}`. '
-            'CRITICAL: `start` must work in a clean shell — use '
-            '`npx <cmd>` for local binaries (e.g. `npx vite`, `npx tsx`), '
-            '`node dist/xxx.js` for compiled JS, `python -m <mod>` for Python. '
-            'NEVER use bare `vite`/`tsc`/`tsx`. '
-            '`health` must return HTTP 2xx — use `/` for frontend, '
-            '`/health` for backend. NEVER use `/docs`. '
+            'CRITICAL: `start` must work in a clean shell. '
+            'If `build` is set, `start` must serve build output '
+            '(e.g. `npx vite preview --port 3000`, `node dist/server.js`). '
+            'Do NOT use dev server after build. '
+            '`health`: `/` for frontend, `/health` for backend. '
+            'NEVER `/docs`. '
             'Do NOT write startup_manifest.json directly — the orchestrator '
             'merges all agent manifests automatically.\n'
         )
@@ -8901,6 +8901,20 @@ class ContainerOrchestrator:
                     f"nohup {start_cmd} > {_svc_log} 2>&1 &",
                     cwd=cwd, env=env,
                 )
+                # Brief wait then check if process actually started
+                await asyncio.sleep(2)
+                _check = await asyncio.create_subprocess_shell(
+                    f"cat {_svc_log} 2>/dev/null | tail -10",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _out, _ = await _check.communicate()
+                _early_log = _out.decode("utf-8", errors="replace")[:300]
+                if _early_log.strip():
+                    logger.info(
+                        "[StartService] %s early output: %s",
+                        name, _early_log.strip(),
+                    )
             except Exception as exc:
                 logger.warning(
                     "[StartService] %s start error: %s", name, exc,
@@ -9216,17 +9230,19 @@ class ContainerOrchestrator:
             "Include ALL services the project needs (frontend AND "
             "backend if both exist). Each service needs: name, cwd, "
             "install, build, start, port, health.\n\n"
-            "**CRITICAL rules for the `start` command**:\n"
-            "- Must work in a **clean shell** (no PATH modifications)\n"
-            "- Use `npx <cmd>` for local Node.js binaries "
-            "(e.g. `npx vite`, `npx tsx src/index.ts`)\n"
+            "**CRITICAL rules for the manifest**:\n"
+            "- `start` must work in a **clean shell** (no PATH mods)\n"
+            "- Use `npx <cmd>` for local binaries "
+            "(e.g. `npx vite preview --port 3000`, `npx tsx`)\n"
             "- Use `node dist/xxx.js` for compiled output\n"
             "- Use `python -m <module>` for Python\n"
-            "- NEVER use bare `vite`, `tsc`, `tsx` — they are local "
-            "binaries not in system PATH\n"
-            "- **`health`** path must return HTTP 2xx. "
-            "Use `/` for frontend, `/health` or `/api/health` for "
-            "backend. NEVER use `/docs` unless the app serves it.\n\n"
+            "- NEVER use bare `vite`, `tsc`, `tsx`\n"
+            "- If `build` is set, `start` must serve the **build "
+            "output** (e.g. `npx vite preview`, `npx serve dist`, "
+            "`node dist/server.js`). Do NOT use dev server after build.\n"
+            "- If no `build`, use dev server (e.g. `npx vite --port 3000`)\n"
+            "- `health` must return HTTP 2xx — use `/` for frontend, "
+            "`/health` for backend. NEVER use `/docs`.\n\n"
             "### Output\n\n"
             "Your final output MUST contain exactly one of:\n\n"
             "Success (service running and verified):\n"
