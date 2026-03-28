@@ -8699,7 +8699,13 @@ class ContainerOrchestrator:
                     data = json.load(f)
                 # Track source dir so cwd can be resolved relative to
                 # the manifest's location (important for multi-repo).
+                # For manifests in /workspace/shared/, cwd is relative
+                # to delivery_dir (agents write cwd like "./frontend").
                 source_dir = os.path.dirname(fpath)
+                if self._shared_dir and source_dir.startswith(
+                    self._shared_dir,
+                ):
+                    source_dir = delivery_dir or source_dir
                 for svc in data.get("services", []):
                     name = svc.get("name", "")
                     if name and name not in seen_names:

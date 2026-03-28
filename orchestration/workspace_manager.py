@@ -345,14 +345,33 @@ class WorkspaceManager:
         for agent_id, clone_root in self._clones.items():
             for repo_dir in self.iter_repo_dirs(clone_root):
                 try:
-                    # Check if there are unpushed commits
-                    result = subprocess.run(
-                        ["git", "log", "origin/main..HEAD",
-                         "--oneline"],
+                    # Check if there are local commits at all
+                    has_commits = subprocess.run(
+                        ["git", "rev-parse", "HEAD"],
                         cwd=repo_dir,
                         capture_output=True, text=True, timeout=10,
                     )
-                    unpushed = result.stdout.strip()
+                    if has_commits.returncode != 0:
+                        continue  # no commits at all
+
+                    # Check if origin/main exists (first push case)
+                    has_remote = subprocess.run(
+                        ["git", "rev-parse", "origin/main"],
+                        cwd=repo_dir,
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    if has_remote.returncode != 0:
+                        # origin/main doesn't exist = never pushed
+                        unpushed = "first push"
+                    else:
+                        result = subprocess.run(
+                            ["git", "log", "origin/main..HEAD",
+                             "--oneline"],
+                            cwd=repo_dir,
+                            capture_output=True, text=True, timeout=10,
+                        )
+                        unpushed = result.stdout.strip()
+
                     if not unpushed:
                         continue  # already pushed
 
