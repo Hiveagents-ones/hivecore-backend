@@ -3651,14 +3651,13 @@ class ContainerOrchestrator:
                 phase="merging",
                 message=f"[Round {round_num}] Preparing delivery...",
             )
+            # Ensure all agent commits are in bare repos before cloning
+            self.workspace.ensure_all_pushed()
+
             delivery_dir = self.workspace.clone_for_acceptance(
                 "/workspace/delivery"
             )
             self.workspace.repo_dir = delivery_dir
-
-            # Safety net: pull unpushed agent commits into delivery.
-            # No-op when agents have already pushed successfully.
-            self._post_merge_agent_work(delivery_dir)
 
             # Phase D.5: Deterministic service startup from manifest.
             # No LLM fallback — agents must deliver working manifests
@@ -3992,35 +3991,23 @@ class ContainerOrchestrator:
                 phase="merging",
                 message=f"[Round {round_num}] Re-merging delivery...",
             )
+            self.workspace.ensure_all_pushed()
+
             delivery_dir = self.workspace.clone_for_acceptance(
                 "/workspace/delivery"
             )
             self.workspace.repo_dir = delivery_dir
-            self._post_merge_agent_work(delivery_dir)
 
             # --- Step 5: Re-start services ---
-            _STARTUP_MAX_RETRIES = 3
             if not self.skip_acceptance:
-                for _startup_attempt in range(_STARTUP_MAX_RETRIES):
-                    svc_url, svc_err = await self._start_services()
-                    if svc_url:
-                        service_url = svc_url
-                        break
-                    if not svc_err or "not found" in svc_err:
-                        break
+                svc_url, svc_err = await self._start_services()
+                if svc_url:
+                    service_url = svc_url
+                else:
                     logger.warning(
-                        "Fix round startup attempt %d/%d failed: %s",
-                        _startup_attempt + 1,
-                        _STARTUP_MAX_RETRIES,
-                        svc_err[:200],
+                        "Fix round service startup failed: %s",
+                        svc_err[:300],
                     )
-                    fixed = await self._request_env_fix(svc_err)
-                    if not fixed:
-                        break
-                    self._post_merge_agent_work(delivery_dir)
-
-                if not service_url:
-                    service_url = await self._run_self_test(llm_config)
 
         # --- Step 6: Re-run acceptance ---
         if self.skip_acceptance:
@@ -8647,115 +8634,6 @@ class ContainerOrchestrator:
     # ------------------------------------------------------------------
     # Phase D.4: Post-merge — pull from each agent's local clone
     # ------------------------------------------------------------------
-
-    def _post_merge_agent_work(self, delivery_dir: str) -> None:
-        """Pull commits from each agent's local clone into delivery.
-
-        Works in both single-repo and multi-repo mode by using
-        ``workspace.iter_repo_dirs`` to find actual git repos within
-        agent clone roots and delivery directory.
-
-        Args:
-            delivery_dir (`str`):
-                Path to the delivery directory.
-        """
-        import subprocess
-
-        agent_clones = self.workspace._clones
-        if not agent_clones:
-            return
-
-        merged_count = 0
-        total_pairs = 0
-        for agent_id, clone_root in agent_clones.items():
-            agent_repos = self.workspace.iter_repo_dirs(clone_root)
-            if not agent_repos:
-                continue
-
-            for agent_repo in agent_repos:
-                # Match agent sub-repo to delivery sub-repo by name
-                repo_name = os.path.basename(agent_repo)
-                if len(agent_repos) == 1 and os.path.isdir(
-                    os.path.join(delivery_dir, ".git"),
-                ):
-                    # Single repo: delivery_dir itself is the git repo
-                    delivery_repo = delivery_dir
-                else:
-                    delivery_repo = os.path.join(delivery_dir, repo_name)
-
-                if not os.path.isdir(
-                    os.path.join(delivery_repo, ".git"),
-                ):
-                    continue
-
-                total_pairs += 1
-                remote_name = f"agent-{agent_id[:8]}-{repo_name[:8]}"
-                try:
-                    subprocess.run(
-                        ["git", "remote", "add", remote_name,
-                         agent_repo],
-                        cwd=delivery_repo,
-                        capture_output=True, timeout=10,
-                    )
-                    result = subprocess.run(
-                        ["git", "pull", remote_name, "main",
-                         "--no-rebase", "--no-edit",
-                         "--allow-unrelated-histories"],
-                        cwd=delivery_repo,
-                        capture_output=True, text=True, timeout=30,
-                    )
-                    if result.returncode == 0:
-                        merged_count += 1
-                        logger.info(
-                            "[PostMerge] Pulled %s/%s from %s",
-                            agent_id[:12], repo_name, remote_name,
-                        )
-                    else:
-                        stderr = result.stderr.strip()
-                        if "CONFLICT" in (result.stdout + stderr):
-                            logger.warning(
-                                "[PostMerge] Conflict in %s/%s, "
-                                "accepting theirs",
-                                agent_id[:12], repo_name,
-                            )
-                            subprocess.run(
-                                ["git", "checkout", "--theirs", "."],
-                                cwd=delivery_repo,
-                                capture_output=True, timeout=10,
-                            )
-                            subprocess.run(
-                                ["git", "add", "-A"],
-                                cwd=delivery_repo,
-                                capture_output=True, timeout=10,
-                            )
-                            subprocess.run(
-                                ["git", "commit", "--no-edit", "-m",
-                                 f"merge: {agent_id[:12]}/{repo_name}"],
-                                cwd=delivery_repo,
-                                capture_output=True, timeout=10,
-                            )
-                            merged_count += 1
-                        else:
-                            logger.warning(
-                                "[PostMerge] Failed %s/%s: %s",
-                                agent_id[:12], repo_name,
-                                stderr[:200],
-                            )
-                    subprocess.run(
-                        ["git", "remote", "remove", remote_name],
-                        cwd=delivery_repo,
-                        capture_output=True, timeout=10,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "[PostMerge] Error %s/%s: %s",
-                        agent_id[:12], repo_name, exc,
-                    )
-
-        logger.info(
-            "[PostMerge] Merged %d/%d repo pairs from %d agent(s)",
-            merged_count, total_pairs, len(agent_clones),
-        )
 
     # ------------------------------------------------------------------
     # Phase D.5: Deterministic Service Startup

@@ -327,6 +327,102 @@ class WorkspaceManager:
                 result.append(sub)
         return result
 
+    def ensure_all_pushed(self) -> None:
+        """Push unpushed agent commits to their bare repos.
+
+        For each agent clone, checks every sub-repo for local commits
+        that haven't been pushed to the bare repo.  If found, executes
+        ``git push`` (with rebase retry on failure).
+
+        This keeps the bare repos as the single source of truth so that
+        ``clone_for_acceptance`` always produces complete code without
+        needing post-merge fallbacks.
+        """
+        if not self._clones:
+            return
+
+        pushed = 0
+        for agent_id, clone_root in self._clones.items():
+            for repo_dir in self.iter_repo_dirs(clone_root):
+                try:
+                    # Check if there are unpushed commits
+                    result = subprocess.run(
+                        ["git", "log", "origin/main..HEAD",
+                         "--oneline"],
+                        cwd=repo_dir,
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    unpushed = result.stdout.strip()
+                    if not unpushed:
+                        continue  # already pushed
+
+                    repo_name = os.path.basename(repo_dir)
+                    logger.info(
+                        "[EnsurePush] %s/%s has unpushed commits, "
+                        "pushing...",
+                        agent_id[:12], repo_name,
+                    )
+
+                    # Attempt push
+                    for attempt in range(3):
+                        push = subprocess.run(
+                            ["git", "push", "origin", "main"],
+                            cwd=repo_dir,
+                            capture_output=True, text=True, timeout=30,
+                        )
+                        if push.returncode == 0:
+                            pushed += 1
+                            logger.info(
+                                "[EnsurePush] %s/%s pushed OK",
+                                agent_id[:12], repo_name,
+                            )
+                            break
+
+                        # Non-fast-forward → rebase and retry
+                        logger.info(
+                            "[EnsurePush] %s/%s push failed, "
+                            "rebasing (attempt %d/3)",
+                            agent_id[:12], repo_name,
+                            attempt + 1,
+                        )
+                        rebase = subprocess.run(
+                            ["git", "pull", "--rebase",
+                             "origin", "main"],
+                            cwd=repo_dir,
+                            capture_output=True, text=True, timeout=30,
+                        )
+                        if rebase.returncode != 0:
+                            # Rebase conflict — abort and accept theirs
+                            subprocess.run(
+                                ["git", "rebase", "--abort"],
+                                cwd=repo_dir,
+                                capture_output=True, timeout=10,
+                            )
+                            subprocess.run(
+                                ["git", "pull", "--no-rebase",
+                                 "--no-edit", "origin", "main",
+                                 "--allow-unrelated-histories"],
+                                cwd=repo_dir,
+                                capture_output=True, timeout=30,
+                            )
+                    else:
+                        logger.warning(
+                            "[EnsurePush] %s/%s failed after 3 "
+                            "attempts",
+                            agent_id[:12], repo_name,
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "[EnsurePush] %s error: %s",
+                        agent_id[:12], exc,
+                    )
+
+        if pushed:
+            logger.info(
+                "[EnsurePush] Pushed %d repo(s) from %d agent(s)",
+                pushed, len(self._clones),
+            )
+
     @staticmethod
     def _link_shared_contracts(target_dir: str) -> None:
         """Symlink shared contracts into an agent working directory.
