@@ -145,6 +145,14 @@ class AcceptanceValidator:
     # Workspace read-only protection
     # ------------------------------------------------------------------
 
+    # Directories that must stay writable at runtime (e.g. JSON-file
+    # databases, upload targets, log sinks).  Matching is by directory
+    # *name* anywhere in the path — generic, not project-specific.
+    _RUNTIME_WRITABLE_DIRS = frozenset({
+        "data", "db", "logs", "tmp", "uploads",
+        "storage", ".cache", "sessions",
+    })
+
     def _make_workspace_readonly(self) -> None:
         """Remove write permission from workspace files (OS-level).
 
@@ -152,7 +160,8 @@ class AcceptanceValidator:
         code during acceptance — ``disallowed_tools`` and prompt rules
         can be bypassed via Bash (sed, echo >, etc.).
 
-        A tmp directory is left writable for tool scratch space.
+        Directories listed in ``_RUNTIME_WRITABLE_DIRS`` are preserved
+        so that running services can write data files during testing.
         """
         repo_dir = self.workspace.repo_dir
         if not repo_dir or not os.path.isdir(repo_dir):
@@ -162,27 +171,32 @@ class AcceptanceValidator:
         scratch = os.path.join(repo_dir, ".acceptance_scratch")
         os.makedirs(scratch, exist_ok=True)
 
+        _skip_dirs = {".git", ".acceptance_scratch", "node_modules"}
+
         for root, dirs, files in os.walk(repo_dir):
-            # Skip .git internals (locks etc.) and scratch dir
             rel = os.path.relpath(root, repo_dir)
+            # Skip scratch and .git
             if rel == ".acceptance_scratch" or rel.startswith(
                 ".acceptance_scratch" + os.sep
             ):
                 continue
             if "/.git" in root or root.endswith("/.git") or rel == ".git" or rel.startswith(".git" + os.sep):
                 continue
+            # Skip runtime-writable directories (by any path component)
+            parts = set(rel.replace(os.sep, "/").split("/"))
+            if parts & self._RUNTIME_WRITABLE_DIRS:
+                continue
 
             for fname in files:
                 fpath = os.path.join(root, fname)
                 try:
                     st = os.stat(fpath)
-                    # Remove write bits (owner, group, other)
                     os.chmod(fpath, st.st_mode & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
                 except OSError:
                     pass
 
             for dname in dirs:
-                if dname in (".git", ".acceptance_scratch", "node_modules"):
+                if dname in _skip_dirs or dname in self._RUNTIME_WRITABLE_DIRS:
                     continue
                 dpath = os.path.join(root, dname)
                 try:

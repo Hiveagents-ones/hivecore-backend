@@ -3656,6 +3656,10 @@ class ContainerOrchestrator:
             )
             self.workspace.repo_dir = delivery_dir
 
+            # Safety net: pull unpushed agent commits into delivery.
+            # No-op when agents have already pushed successfully.
+            self._post_merge_agent_work(delivery_dir)
+
             # Phase D.5: Deterministic service startup from manifest.
             # No LLM fallback — agents must deliver working manifests
             # via the /verify and /deliver skills.
@@ -8647,18 +8651,13 @@ class ContainerOrchestrator:
     def _post_merge_agent_work(self, delivery_dir: str) -> None:
         """Pull commits from each agent's local clone into delivery.
 
-        After ``clone_for_acceptance`` creates a fresh clone from the
-        bare repo, some agent commits may be missing (e.g. if an agent's
-        ``git push`` was rejected due to non-fast-forward and it didn't
-        retry successfully).
-
-        This method adds each agent's local clone as a git remote and
-        pulls their main branch, ensuring all agent code is present in
-        the delivery directory regardless of push success.
+        Works in both single-repo and multi-repo mode by using
+        ``workspace.iter_repo_dirs`` to find actual git repos within
+        agent clone roots and delivery directory.
 
         Args:
             delivery_dir (`str`):
-                Path to the delivery clone directory.
+                Path to the delivery directory.
         """
         import subprocess
 
@@ -8667,79 +8666,95 @@ class ContainerOrchestrator:
             return
 
         merged_count = 0
-        for agent_id, clone_path in agent_clones.items():
-            if not os.path.isdir(os.path.join(clone_path, ".git")):
+        total_pairs = 0
+        for agent_id, clone_root in agent_clones.items():
+            agent_repos = self.workspace.iter_repo_dirs(clone_root)
+            if not agent_repos:
                 continue
 
-            remote_name = f"agent-{agent_id[:12]}"
-            try:
-                # Add agent's local clone as remote
-                subprocess.run(
-                    ["git", "remote", "add", remote_name, clone_path],
-                    cwd=delivery_dir,
-                    capture_output=True, timeout=10,
-                )
-                # Pull their main branch (allow unrelated histories
-                # in case scaffold created a fresh repo)
-                result = subprocess.run(
-                    ["git", "pull", remote_name, "main",
-                     "--no-rebase", "--no-edit",
-                     "--allow-unrelated-histories"],
-                    cwd=delivery_dir,
-                    capture_output=True, text=True, timeout=30,
-                )
-                if result.returncode == 0:
-                    merged_count += 1
-                    logger.info(
-                        "[PostMerge] Pulled from %s (%s)",
-                        agent_id, remote_name,
-                    )
+            for agent_repo in agent_repos:
+                # Match agent sub-repo to delivery sub-repo by name
+                repo_name = os.path.basename(agent_repo)
+                if len(agent_repos) == 1 and os.path.isdir(
+                    os.path.join(delivery_dir, ".git"),
+                ):
+                    # Single repo: delivery_dir itself is the git repo
+                    delivery_repo = delivery_dir
                 else:
-                    # Merge conflict — try to auto-resolve
-                    stderr = result.stderr.strip()
-                    if "CONFLICT" in (result.stdout + stderr):
-                        logger.warning(
-                            "[PostMerge] Conflict pulling %s, "
-                            "accepting theirs: %s",
-                            agent_id, stderr[:200],
-                        )
-                        # Accept incoming changes for conflicted files
-                        subprocess.run(
-                            ["git", "checkout", "--theirs", "."],
-                            cwd=delivery_dir,
-                            capture_output=True, timeout=10,
-                        )
-                        subprocess.run(
-                            ["git", "add", "-A"],
-                            cwd=delivery_dir,
-                            capture_output=True, timeout=10,
-                        )
-                        subprocess.run(
-                            ["git", "commit", "--no-edit",
-                             "-m", f"merge: {agent_id} (auto-resolved)"],
-                            cwd=delivery_dir,
-                            capture_output=True, timeout=10,
-                        )
+                    delivery_repo = os.path.join(delivery_dir, repo_name)
+
+                if not os.path.isdir(
+                    os.path.join(delivery_repo, ".git"),
+                ):
+                    continue
+
+                total_pairs += 1
+                remote_name = f"agent-{agent_id[:8]}-{repo_name[:8]}"
+                try:
+                    subprocess.run(
+                        ["git", "remote", "add", remote_name,
+                         agent_repo],
+                        cwd=delivery_repo,
+                        capture_output=True, timeout=10,
+                    )
+                    result = subprocess.run(
+                        ["git", "pull", remote_name, "main",
+                         "--no-rebase", "--no-edit",
+                         "--allow-unrelated-histories"],
+                        cwd=delivery_repo,
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    if result.returncode == 0:
                         merged_count += 1
-                    else:
-                        logger.warning(
-                            "[PostMerge] Failed to pull %s: %s",
-                            agent_id, stderr[:200],
+                        logger.info(
+                            "[PostMerge] Pulled %s/%s from %s",
+                            agent_id[:12], repo_name, remote_name,
                         )
-                # Clean up remote
-                subprocess.run(
-                    ["git", "remote", "remove", remote_name],
-                    cwd=delivery_dir,
-                    capture_output=True, timeout=10,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[PostMerge] Error merging %s: %s", agent_id, exc,
-                )
+                    else:
+                        stderr = result.stderr.strip()
+                        if "CONFLICT" in (result.stdout + stderr):
+                            logger.warning(
+                                "[PostMerge] Conflict in %s/%s, "
+                                "accepting theirs",
+                                agent_id[:12], repo_name,
+                            )
+                            subprocess.run(
+                                ["git", "checkout", "--theirs", "."],
+                                cwd=delivery_repo,
+                                capture_output=True, timeout=10,
+                            )
+                            subprocess.run(
+                                ["git", "add", "-A"],
+                                cwd=delivery_repo,
+                                capture_output=True, timeout=10,
+                            )
+                            subprocess.run(
+                                ["git", "commit", "--no-edit", "-m",
+                                 f"merge: {agent_id[:12]}/{repo_name}"],
+                                cwd=delivery_repo,
+                                capture_output=True, timeout=10,
+                            )
+                            merged_count += 1
+                        else:
+                            logger.warning(
+                                "[PostMerge] Failed %s/%s: %s",
+                                agent_id[:12], repo_name,
+                                stderr[:200],
+                            )
+                    subprocess.run(
+                        ["git", "remote", "remove", remote_name],
+                        cwd=delivery_repo,
+                        capture_output=True, timeout=10,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[PostMerge] Error %s/%s: %s",
+                        agent_id[:12], repo_name, exc,
+                    )
 
         logger.info(
-            "[PostMerge] Merged %d/%d agent clones into delivery",
-            merged_count, len(agent_clones),
+            "[PostMerge] Merged %d/%d repo pairs from %d agent(s)",
+            merged_count, total_pairs, len(agent_clones),
         )
 
     # ------------------------------------------------------------------
@@ -8767,11 +8782,18 @@ class ContainerOrchestrator:
         delivery_dir = self.workspace.repo_dir
         manifest_candidates: list[str] = []
 
-        # 1. Agent-written manifests in delivery repo root
+        # 1. Manifests in delivery dir (root + sub-repo dirs)
         if delivery_dir:
             _dm = os.path.join(delivery_dir, "startup_manifest.json")
             if os.path.isfile(_dm):
                 manifest_candidates.append(_dm)
+            # Multi-repo: search each sub-repo directory
+            for repo_dir in self.workspace.iter_repo_dirs(delivery_dir):
+                if repo_dir == delivery_dir:
+                    continue  # already checked above
+                _dm = os.path.join(repo_dir, "startup_manifest.json")
+                if os.path.isfile(_dm):
+                    manifest_candidates.append(_dm)
 
         # 2. Per-agent fragments in shared dir
         fragment_pattern = os.path.join(self._shared_dir, "startup_*.json")
@@ -8797,9 +8819,13 @@ class ContainerOrchestrator:
             try:
                 with open(fpath, encoding="utf-8") as f:
                     data = json.load(f)
+                # Track source dir so cwd can be resolved relative to
+                # the manifest's location (important for multi-repo).
+                source_dir = os.path.dirname(fpath)
                 for svc in data.get("services", []):
                     name = svc.get("name", "")
                     if name and name not in seen_names:
+                        svc["_source_dir"] = source_dir
                         all_services.append(svc)
                         seen_names.add(name)
                 # Backward-compat: flat format
@@ -8851,7 +8877,10 @@ class ContainerOrchestrator:
         for svc in services:
             name = svc.get("name", "service")
             cwd_rel = svc.get("cwd", ".")
-            cwd = os.path.join(delivery_dir, cwd_rel)
+            # Resolve cwd relative to manifest source dir (multi-repo)
+            # or delivery dir (single-repo / shared manifest).
+            base_dir = svc.pop("_source_dir", delivery_dir)
+            cwd = os.path.join(base_dir, cwd_rel)
             if not os.path.isdir(cwd):
                 _errors.append(
                     f"Service '{name}': cwd '{cwd_rel}' not found"

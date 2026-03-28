@@ -303,6 +303,30 @@ class WorkspaceManager:
             "config", "user.email", f"{agent_id}@hivecore", cwd=clone_path,
         )
 
+    def iter_repo_dirs(self, root_dir: str) -> list[str]:
+        """Return actual git repo directories within *root_dir*.
+
+        In single-repo mode the root itself is the repo.  In multi-repo
+        mode each delivery repo lives in a subdirectory named after the
+        repo (e.g. ``root_dir/frontend/``, ``root_dir/backend/``).
+
+        Args:
+            root_dir (``str``):
+                Parent directory (delivery dir or agent clone root).
+
+        Returns:
+            ``list[str]``:
+                List of directories that contain a ``.git`` folder.
+        """
+        if os.path.isdir(os.path.join(root_dir, ".git")):
+            return [root_dir]
+        result = []
+        for name in self._delivery_repos:
+            sub = os.path.join(root_dir, name)
+            if os.path.isdir(os.path.join(sub, ".git")):
+                result.append(sub)
+        return result
+
     @staticmethod
     def _link_shared_contracts(target_dir: str) -> None:
         """Symlink shared contracts into an agent working directory.
