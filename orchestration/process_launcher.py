@@ -100,7 +100,7 @@ class ProcessLauncher:
         workspace_dir: str,
         *,
         model: str = "",
-        max_turns: int = 30,
+        max_turns: int = 0,
         anthropic_api_key: str = "",
         anthropic_base_url: str = "",
         anthropic_auth_token: str = "",
@@ -143,7 +143,10 @@ class ProcessLauncher:
             "AGENT_SYSTEM_PROMPT": system_prompt,
             "A2A_PORT": str(port),
             "WORKSPACE_DIR": workspace_dir,
-            "CLAUDE_CODE_MAX_TURNS": str(max_turns),
+            "CLAUDE_CODE_MAX_TURNS": str(
+                max_turns
+                or int(os.environ.get("CLAUDE_CODE_MAX_TURNS", "200"))
+            ),
             "CLAUDE_CODE_TASK_TIMEOUT": os.environ.get("CLAUDE_CODE_TASK_TIMEOUT", "1200"),
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         }
