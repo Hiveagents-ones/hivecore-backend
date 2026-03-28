@@ -6474,6 +6474,15 @@ class ContainerOrchestrator:
                                         "framework": {"type": "string"},
                                         "language": {"type": "string"},
                                         "port": {"type": "integer"},
+                                        "agents": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                            "description": (
+                                                "负责该仓库的 Agent role 列表，"
+                                                "如 ['frontend-developer']。"
+                                                "每个仓库至少一个 Agent。"
+                                            ),
+                                        },
                                         "dirs": {
                                             "type": "array",
                                             "items": {"type": "string"},
@@ -6481,6 +6490,7 @@ class ContainerOrchestrator:
                                     },
                                     "required": [
                                         "name", "framework", "language",
+                                        "agents",
                                     ],
                                 },
                             },
@@ -6567,7 +6577,10 @@ class ContainerOrchestrator:
             "# 你的任务\n\n"
             "1. 识别分歧点和不兼容的技术选型\n"
             "2. 针对每个分歧提出解决建议\n"
-            "3. 如果没有分歧，直接输出共识\n"
+            "3. 如果没有分歧，直接输出共识\n\n"
+            "**重要**：在 repos 中，每个仓库必须指定 `agents` 字段，"
+            "列出负责该仓库的 Agent role（从上面的发言人中选择）。"
+            "每个 Agent 只负责自己擅长的仓库，不要让所有 Agent 负责所有仓库。\n"
         )
         manager_data = await _call_manager_tool(manager_prompt)
 
