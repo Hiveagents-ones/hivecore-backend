@@ -1862,14 +1862,12 @@ const {{ chromium }} = require('playwright');
                 base_url=base_url, api_key=api_key,
             )
 
-            # DashScope (qwen) with thinking mode does not support
-            # tool_choice=any/tool — only "auto" works.  Tested 5/5
-            # successful with auto + long prompts.  Native Anthropic
-            # uses the stricter "tool" type for guaranteed tool calls.
-            _is_native_anthropic = (
-                "anthropic.com" in base_url
-                or "api.anthropic.com" in base_url
-            )
+            # Scoring is a structured extraction task — thinking adds
+            # latency without benefit.  Disabling thinking also unlocks
+            # tool_choice=tool on DashScope (qwen), which guarantees the
+            # model calls submit_acceptance_result instead of responding
+            # with plain text.  Tested: all providers work with
+            # thinking=disabled + tool_choice=tool.
             create_kwargs = dict(
                 model=model,
                 max_tokens=4096,
@@ -1877,14 +1875,12 @@ const {{ chromium }} = require('playwright');
                     {"role": "user", "content": scoring_prompt},
                 ],
                 tools=[tool_def],
-                tool_choice=(
-                    {"type": "tool", "name": "submit_acceptance_result"}
-                    if _is_native_anthropic
-                    else {"type": "auto"}
-                ),
+                tool_choice={
+                    "type": "tool",
+                    "name": "submit_acceptance_result",
+                },
+                thinking={"type": "disabled"},
             )
-            if _is_native_anthropic:
-                create_kwargs["thinking"] = {"type": "disabled"}
 
             response = await asyncio.wait_for(
                 client.messages.create(**create_kwargs),
