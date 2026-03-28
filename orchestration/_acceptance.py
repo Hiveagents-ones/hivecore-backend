@@ -2498,12 +2498,16 @@ const {{ chromium }} = require('playwright');
         else:
             ux_score = 0.0  # no UX validation evidence
 
-        # Weighted overall
-        overall = 0.7 * req_avg + 0.3 * ux_score
-
-        # Cap at 70% if no UX evidence
-        if ux_raw is None or ux_raw == 0:
-            overall = min(overall, 0.70)
+        # Weighted overall.
+        # When UX evidence exists (even from curl/code-review without
+        # Playwright), use the full 70/30 formula.  Only cap at 70%
+        # when there is literally zero UX input (ux_raw is None).
+        if ux_raw is not None and ux_raw > 0:
+            overall = 0.7 * req_avg + 0.3 * ux_score
+        else:
+            # No UX evidence at all — score purely on requirements
+            # but cap at 70% to signal missing visual validation.
+            overall = min(req_avg, 0.70)
 
         # Determine status
         if overall >= 0.90:

@@ -755,6 +755,25 @@ class WorkspaceManager:
         else:
             claude_content = _AGENT_CLAUDE_MD.format(role=role)
 
+        # Multi-repo: inject repo directory layout so Agent knows
+        # where to cd and that it must NOT git init at root.
+        if len(self._delivery_repos) > 1:
+            repo_lines = []
+            for name, bare in self._delivery_repos.items():
+                repo_lines.append(
+                    f"- `{name}/` → origin: `{bare}`"
+                )
+            layout_section = (
+                "\n## 仓库目录结构（重要）\n\n"
+                "这是一个**多仓库**项目。当前目录下有多个子目录，"
+                "每个子目录是独立的 git repo（已有 origin remote）：\n\n"
+                + "\n".join(repo_lines)
+                + "\n\n**你必须 `cd` 到对应子目录中工作，"
+                "禁止在根目录执行 `git init`。**\n"
+                "所有 git 操作（add/commit/push）必须在子目录中执行。\n"
+            )
+            claude_content += layout_section
+
         # Ensure .gitignore excludes agent config files
         gitignore_path = os.path.join(clone_path, ".gitignore")
         ignore_entries = {"CLAUDE.md", ".claude/"}
