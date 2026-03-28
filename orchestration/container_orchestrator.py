@@ -6661,7 +6661,13 @@ class ContainerOrchestrator:
             consensus = None
             if final_data:
                 consensus = final_data.get("consensus")
-                if not consensus or not consensus.get("repos"):
+                # LLM may return consensus as JSON string
+                if isinstance(consensus, str):
+                    try:
+                        consensus = json.loads(consensus)
+                    except (json.JSONDecodeError, TypeError):
+                        consensus = None
+                if not isinstance(consensus, dict) or not consensus.get("repos"):
                     # Model may put repos at top level
                     if final_data.get("repos"):
                         consensus = {
@@ -6677,6 +6683,12 @@ class ContainerOrchestrator:
                         )
         else:
             consensus = manager_data.get("consensus")
+            # LLM may return consensus as JSON string
+            if isinstance(consensus, str):
+                try:
+                    consensus = json.loads(consensus)
+                except (json.JSONDecodeError, TypeError):
+                    consensus = None
             self.sse.on_collaboration(
                 sender_agent_id="manager",
                 sender_role="Manager",
@@ -6716,11 +6728,12 @@ class ContainerOrchestrator:
                     "top-level keys",
                 )
 
-        if not consensus:
+        if not consensus or not isinstance(consensus, dict):
             logger.warning(
                 "Consensus: no final consensus produced. "
-                "manager_data keys: %s",
+                "manager_data keys: %s, consensus type: %s",
                 list(manager_data.keys()) if manager_data else "None",
+                type(consensus).__name__ if consensus else "None",
             )
             return None, None
 
