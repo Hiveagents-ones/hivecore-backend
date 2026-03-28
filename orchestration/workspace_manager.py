@@ -384,6 +384,12 @@ class WorkspaceManager:
                         continue  # already pushed
 
                     repo_name = os.path.basename(repo_dir)
+
+                    # Fix remote URL if it doesn't point to a known
+                    # bare repo.  Agents sometimes set origin to wrong
+                    # paths (e.g. /workspace/shared/repo.git).
+                    self._fix_remote_url(repo_dir, repo_name)
+
                     logger.info(
                         "[EnsurePush] %s/%s has unpushed commits, "
                         "pushing...",
@@ -449,6 +455,63 @@ class WorkspaceManager:
             logger.info(
                 "[EnsurePush] Pushed %d repo(s) from %d agent(s)",
                 pushed, len(self._clones),
+            )
+
+    def _fix_remote_url(self, repo_dir: str, repo_name: str) -> None:
+        """Ensure origin remote points to the correct bare repo.
+
+        Agents sometimes set ``origin`` to wrong paths (e.g.
+        ``/workspace/shared/repo.git`` instead of
+        ``/workspace/repos/frontend.git``).  This method detects and
+        corrects the URL before push.
+
+        Args:
+            repo_dir: Path to the agent's git working directory.
+            repo_name: Directory basename (used to match bare repo name).
+        """
+        if not self._delivery_repos:
+            return
+
+        # Read current origin URL
+        result = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=repo_dir,
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode != 0:
+            return  # no origin remote
+        current_url = result.stdout.strip()
+
+        # Check if it already points to a known bare repo
+        known_paths = set(self._delivery_repos.values())
+        if current_url in known_paths:
+            return  # already correct
+
+        # Try to find the correct bare repo by matching repo_name
+        # against delivery repo names (e.g. "frontend" -> frontend.git)
+        correct_path = None
+        for name, bare_path in self._delivery_repos.items():
+            if name == repo_name or repo_name.startswith(name):
+                correct_path = bare_path
+                break
+
+        # Fallback: if only one delivery repo, use it
+        if not correct_path and len(self._delivery_repos) == 1:
+            correct_path = next(iter(self._delivery_repos.values()))
+
+        # Fallback: use the default delivery_repo
+        if not correct_path and self.delivery_repo:
+            correct_path = self.delivery_repo
+
+        if correct_path and correct_path != current_url:
+            subprocess.run(
+                ["git", "remote", "set-url", "origin", correct_path],
+                cwd=repo_dir,
+                capture_output=True, text=True, timeout=10,
+            )
+            logger.info(
+                "[EnsurePush] Fixed remote URL: %s -> %s",
+                current_url, correct_path,
             )
 
     @staticmethod
