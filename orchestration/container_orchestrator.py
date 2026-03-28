@@ -3659,22 +3659,12 @@ class ContainerOrchestrator:
             )
             self.workspace.repo_dir = delivery_dir
 
-            # Phase D.5: Deterministic service startup from manifest.
-            # No LLM fallback — agents must deliver working manifests
-            # via the /verify and /deliver skills.
+            # Phase D.5: Collect Agent service URLs from manifests.
+            # Agents already started services during /verify skill —
+            # framework just checks they're still alive, no
+            # install/build/start needed.
             if not self.skip_acceptance:
-                service_url = None
-                svc_url, svc_err = await self._start_services()
-                if svc_url:
-                    service_url = svc_url
-                else:
-                    logger.warning(
-                        "Service startup failed: %s", svc_err[:300],
-                    )
-                    self.sse.on_progress(
-                        phase="self_test",
-                        message=f"服务启动失败: {svc_err[:100]}",
-                    )
+                service_url = await self._collect_agent_service_urls()
         else:
             # Legacy worktree mode: merge agent branches
             self.sse.on_topology_update("accept-main", "running")
@@ -3883,7 +3873,7 @@ class ContainerOrchestrator:
                         "修复完成后，依次执行：\n"
                         "1. /verify — 更新 startup_manifest.json，"
                         "重新构建，启动服务，健康检查，"
-                        "验证通过后杀掉服务进程\n"
+                        "验证通过后保持服务运行（框架直接使用）\n"
                         "2. /deliver — 提交代码，push 到共享仓库"
                         "（失败则 pull --rebase 重试，最多 3 次）"
                     ),
@@ -3998,16 +3988,9 @@ class ContainerOrchestrator:
             )
             self.workspace.repo_dir = delivery_dir
 
-            # --- Step 5: Re-start services ---
+            # --- Step 5: Collect Agent service URLs ---
             if not self.skip_acceptance:
-                svc_url, svc_err = await self._start_services()
-                if svc_url:
-                    service_url = svc_url
-                else:
-                    logger.warning(
-                        "Fix round service startup failed: %s",
-                        svc_err[:300],
-                    )
+                service_url = await self._collect_agent_service_urls()
 
         # --- Step 6: Re-run acceptance ---
         if self.skip_acceptance:
@@ -5005,7 +4988,7 @@ class ContainerOrchestrator:
                     "所有编码任务完成后，依次执行：\n"
                     "1. /verify — 写 startup_manifest.json，"
                     "安装依赖，构建，启动服务，健康检查，"
-                    "验证通过后杀掉服务进程\n"
+                    "验证通过后保持服务运行（框架直接使用）\n"
                     "2. /deliver — 检查 manifest 存在且格式合法，"
                     "提交代码，push 到共享仓库（失败则 rebase 重试）"
                 ),
@@ -8649,7 +8632,113 @@ class ContainerOrchestrator:
     # ------------------------------------------------------------------
 
     # ------------------------------------------------------------------
-    # Phase D.5: Deterministic Service Startup
+    # Phase D.5: Collect Agent Service URLs
+    # ------------------------------------------------------------------
+
+    async def _collect_agent_service_urls(self) -> str | None:
+        """Collect service URLs from Agent manifests and verify liveness.
+
+        Agents have already installed, built, and started their services
+        during the /verify skill.  This method reads their manifests to
+        discover ports, then health-checks each to confirm they're still
+        running.  No install/build/start is performed.
+
+        Returns:
+            Primary service URL, or None if no services found alive.
+        """
+        import glob as _glob
+
+        delivery_dir = self.workspace.repo_dir
+        all_services: list[dict] = []
+        seen_ports: set[int] = set()
+
+        # Collect manifests from shared dir + delivery sub-repos
+        manifest_files: list[str] = []
+        fragment_pattern = os.path.join(self._shared_dir, "startup_*.json")
+        manifest_files.extend(sorted(_glob.glob(fragment_pattern)))
+        legacy = os.path.join(self._shared_dir, "startup_manifest.json")
+        if os.path.isfile(legacy) and legacy not in manifest_files:
+            manifest_files.append(legacy)
+        if delivery_dir:
+            for repo_dir in self.workspace.iter_repo_dirs(delivery_dir):
+                dm = os.path.join(repo_dir, "startup_manifest.json")
+                if os.path.isfile(dm):
+                    manifest_files.append(dm)
+
+        for fpath in manifest_files:
+            try:
+                with open(fpath, encoding="utf-8") as f:
+                    data = json.load(f)
+                for svc in data.get("services", []):
+                    port = svc.get("port", 0)
+                    if port and port not in seen_ports:
+                        all_services.append(svc)
+                        seen_ports.add(port)
+            except (json.JSONDecodeError, OSError):
+                pass
+
+        if not all_services:
+            logger.warning("[CollectURLs] No services in manifests")
+            return None
+
+        logger.info(
+            "[CollectURLs] Found %d service(s): %s",
+            len(all_services),
+            [(s.get("name"), s.get("port")) for s in all_services],
+        )
+
+        # Health-check each service (already running from Agent /verify)
+        primary_url = None
+        healthy: list[dict] = []
+        for svc in all_services:
+            name = svc.get("name", "service")
+            port = svc.get("port", 0)
+            health = svc.get("health", "/")
+            url = f"http://localhost:{port}{health}"
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "curl", "-sf", "--max-time", "3", url,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await asyncio.wait_for(proc.communicate(), timeout=10)
+                if proc.returncode == 0:
+                    logger.info(
+                        "[CollectURLs] %s alive at port %d", name, port,
+                    )
+                    svc_url = f"http://localhost:{port}"
+                    healthy.append({"name": name, "url": svc_url})
+                    if primary_url is None:
+                        primary_url = svc_url
+                else:
+                    logger.warning(
+                        "[CollectURLs] %s not responding at %s",
+                        name, url,
+                    )
+            except Exception:
+                logger.warning(
+                    "[CollectURLs] %s health check error at %s",
+                    name, url,
+                )
+
+        self._healthy_services = healthy
+        if primary_url:
+            self.sse.on_progress(
+                phase="self_test",
+                message=(
+                    f"Agent 服务检测: {len(healthy)}/{len(all_services)} "
+                    f"alive — {primary_url}"
+                ),
+            )
+        else:
+            self.sse.on_progress(
+                phase="self_test",
+                message="未检测到运行中的 Agent 服务",
+            )
+        return primary_url
+
+    # ------------------------------------------------------------------
+    # Legacy: _start_services (kept for backward compat)
     # ------------------------------------------------------------------
 
     async def _start_services(self) -> tuple[str | None, str]:
