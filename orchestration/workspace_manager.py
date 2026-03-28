@@ -1166,6 +1166,8 @@ _AGENT_CLAUDE_MD = """\
 ## Git 规则
 
 - 禁止: `git push --force`, `git rebase`, `git reset --hard`
+- **禁止修改 git remote** — 不要执行 `git remote set-url`、`git remote add` 等
+- origin 指向本地共享仓库，**不是 GitHub**，不要修改
 - 只 `git add` 你创建或修改的文件，不要 `git add -A`
 - 安装依赖后确认 node_modules/、__pycache__/ 等在 .gitignore 中
 """
@@ -1366,6 +1368,13 @@ description: >
   push 失败时自动 pull rebase 重试。在 verify 通过后触发。
 allowed-tools: Read, Bash, Grep, Glob
 ---
+
+## Git 规则（违反将导致代码丢失）
+
+- **禁止** `git remote set-url`、`git remote add`、`git remote remove`
+- **禁止** 修改 `.git/config` 中的 remote URL
+- origin 已指向本地共享仓库，**不要改成 GitHub 或任何外部地址**
+- 只使用 `git add`、`git commit`、`git push origin main`
 
 ## 交付流程
 

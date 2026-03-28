@@ -332,9 +332,12 @@ class AcceptanceValidator:
             files = self.workspace.list_merged_files()
         if not files:
             return {
-                "status": "skipped",
-                "score": 1.0,
-                "recommendations": [],
+                "status": "failed",
+                "score": 0,
+                "recommendations": [
+                    "Delivery directory is empty — agent code was not "
+                    "pushed to the shared repository.",
+                ],
                 "reason": "No files to validate",
             }
 
