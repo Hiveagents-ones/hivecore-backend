@@ -3612,15 +3612,13 @@ class ContainerOrchestrator:
         # Inject feedback into config for context builder
         self.config["acceptance_feedback"] = acceptance_feedback
 
-        # Phase A: Init repo — create per-repo delivery repos from consensus
+        # Phase A: Init workspace (repo creation deferred to after consensus)
         self._current_round = round_num
         self.sse.on_progress(
             phase="init",
             message=f"[Round {round_num}] Initialising workspace...",
         )
-        if self._use_delivery_repo:
-            self._init_repos_from_consensus()
-        else:
+        if not self._use_delivery_repo:
             self.workspace.init_repo()
 
         # Phase B + C: Execute TaskGraph
@@ -4595,6 +4593,11 @@ class ContainerOrchestrator:
                             project_spec,
                         )
                     )
+
+        # --- Init delivery repos from consensus (after consensus writes
+        # project_spec.json, before scaffold/agents need the repos) ---
+        if self._use_delivery_repo:
+            self._init_repos_from_consensus()
 
         # --- Scaffold phase (on main branch) ---
         # In incremental retry mode, scaffold already ran in a previous
