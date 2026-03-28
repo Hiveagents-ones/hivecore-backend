@@ -3873,6 +3873,22 @@ class ContainerOrchestrator:
             }
             agent_tasks_map.setdefault(agent_id, []).append(task_dict)
 
+        # Append verify+deliver to each agent's fix tasks
+        for aid, task_list in agent_tasks_map.items():
+            if task_list:
+                task_list.append({
+                    "task_id": f"{aid}/fix-verify-deliver",
+                    "description": (
+                        "修复完成后，依次执行：\n"
+                        "1. /verify — 更新 startup_manifest.json，"
+                        "重新构建，启动服务，健康检查，"
+                        "验证通过后杀掉服务进程\n"
+                        "2. /deliver — 提交代码，push 到共享仓库"
+                        "（失败则 pull --rebase 重试，最多 3 次）"
+                    ),
+                    "status": "pending",
+                })
+
         # Push tasks to agents
         push_coros = []
         for aid, task_list in agent_tasks_map.items():
@@ -4974,6 +4990,33 @@ class ContainerOrchestrator:
                 },
             }
             agent_tasks_map.setdefault(agent_id, []).append(task_dict)
+
+        # Inject skill invocations into task lists:
+        # - First task: prepend /setup skill call
+        # - Append verify+deliver task at the end
+        for aid, task_list in agent_tasks_map.items():
+            if not task_list:
+                continue
+            # Prepend /setup to first task
+            first = task_list[0]
+            first["description"] = (
+                "开始前先执行 /setup 读取团队契约和项目规范，"
+                "然后再开始以下任务：\n\n"
+                + first["description"]
+            )
+            # Append verify+deliver as final task
+            task_list.append({
+                "task_id": f"{aid}/task-verify-deliver",
+                "description": (
+                    "所有编码任务完成后，依次执行：\n"
+                    "1. /verify — 写 startup_manifest.json，"
+                    "安装依赖，构建，启动服务，健康检查，"
+                    "验证通过后杀掉服务进程\n"
+                    "2. /deliver — 检查 manifest 存在且格式合法，"
+                    "提交代码，push 到共享仓库（失败则 rebase 重试）"
+                ),
+                "status": "pending",
+            })
 
         # Push to all agents
         push_coros = []
