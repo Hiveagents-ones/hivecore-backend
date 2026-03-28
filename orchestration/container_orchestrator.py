@@ -8656,6 +8656,7 @@ class ContainerOrchestrator:
         # Collect manifests from: delivery dir, shared dir, agent fragments
         all_services: list[dict] = []
         seen_names: set[str] = set()
+        seen_ports: set[int] = set()
 
         delivery_dir = self.workspace.repo_dir
         manifest_candidates: list[str] = []
@@ -8708,10 +8709,23 @@ class ContainerOrchestrator:
                     source_dir = delivery_dir or source_dir
                 for svc in data.get("services", []):
                     name = svc.get("name", "")
-                    if name and name not in seen_names:
+                    port = svc.get("port", 0)
+                    # Deduplicate by name AND port — two agents may
+                    # define the same service under different names.
+                    if name in seen_names:
+                        continue
+                    if port and port in seen_ports:
+                        logger.info(
+                            "Skipping duplicate service '%s' "
+                            "(port %d already claimed)", name, port,
+                        )
+                        continue
+                    if name:
                         svc["_source_dir"] = source_dir
                         all_services.append(svc)
                         seen_names.add(name)
+                        if port:
+                            seen_ports.add(port)
                 # Backward-compat: flat format
                 if not data.get("services") and data.get("service_url"):
                     logger.info(

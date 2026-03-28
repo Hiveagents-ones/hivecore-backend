@@ -310,6 +310,9 @@ class WorkspaceManager:
         mode each delivery repo lives in a subdirectory named after the
         repo (e.g. ``root_dir/frontend/``, ``root_dir/backend/``).
 
+        Sub-directories are checked first so that an accidental
+        ``git init`` at the root level does not mask real sub-repos.
+
         Args:
             root_dir (``str``):
                 Parent directory (delivery dir or agent clone root).
@@ -318,14 +321,19 @@ class WorkspaceManager:
             ``list[str]``:
                 List of directories that contain a ``.git`` folder.
         """
+        # Multi-repo: check sub-directories first
+        if len(self._delivery_repos) > 1:
+            result = []
+            for name in self._delivery_repos:
+                sub = os.path.join(root_dir, name)
+                if os.path.isdir(os.path.join(sub, ".git")):
+                    result.append(sub)
+            if result:
+                return result
+        # Single-repo or no sub-repos matched
         if os.path.isdir(os.path.join(root_dir, ".git")):
             return [root_dir]
-        result = []
-        for name in self._delivery_repos:
-            sub = os.path.join(root_dir, name)
-            if os.path.isdir(os.path.join(sub, ".git")):
-                result.append(sub)
-        return result
+        return []
 
     def ensure_all_pushed(self) -> None:
         """Push unpushed agent commits to their bare repos.
@@ -398,11 +406,12 @@ class WorkspaceManager:
                             break
 
                         # Non-fast-forward → rebase and retry
+                        push_err = push.stderr.strip()[:200]
                         logger.info(
-                            "[EnsurePush] %s/%s push failed, "
-                            "rebasing (attempt %d/3)",
+                            "[EnsurePush] %s/%s push failed "
+                            "(attempt %d/3): %s",
                             agent_id[:12], repo_name,
-                            attempt + 1,
+                            attempt + 1, push_err,
                         )
                         rebase = subprocess.run(
                             ["git", "pull", "--rebase",
