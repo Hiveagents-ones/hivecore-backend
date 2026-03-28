@@ -109,6 +109,7 @@ class WorkspaceManager:
         self._clones: dict[str, str] = {}     # agent_id -> clone root
         self._worktrees: dict[str, str] = {}  # agent_id -> worktree path
         self._branches: dict[str, str] = {}   # agent_id -> branch name
+        self._agent_repos: dict[str, list[str]] = {}  # agent_id -> repo names
 
     # ------------------------------------------------------------------
     # Repository initialisation
@@ -282,6 +283,7 @@ class WorkspaceManager:
             self._inject_claude_commands(agent_root, role)
 
         self._clones[agent_id] = agent_root
+        self._agent_repos[agent_id] = repo_names
 
         # Symlink shared contracts into clone for easy agent access
         self._link_shared_contracts(agent_root)
@@ -478,14 +480,14 @@ class WorkspaceManager:
             cwd=repo_dir,
             capture_output=True, text=True, timeout=10,
         )
-        if result.returncode != 0:
-            return  # no origin remote
-        current_url = result.stdout.strip()
+        has_origin = result.returncode == 0
+        current_url = result.stdout.strip() if has_origin else ""
 
         # Check if it already points to a known bare repo
-        known_paths = set(self._delivery_repos.values())
-        if current_url in known_paths:
-            return  # already correct
+        if has_origin:
+            known_paths = set(self._delivery_repos.values())
+            if current_url in known_paths:
+                return  # already correct
 
         # Try to find the correct bare repo by matching repo_name
         # against delivery repo names (e.g. "frontend" -> frontend.git)
@@ -495,15 +497,26 @@ class WorkspaceManager:
                 correct_path = bare_path
                 break
 
-        # Fallback: if only one delivery repo, use it
+        # Fallback: use agent→repo mapping from create_agent_clone.
+        # When Agent git-init at root, repo_name is "agent-Agent-xxx"
+        # which won't match. Use _agent_repos to find the right repo.
+        if not correct_path:
+            for aid, repos in self._agent_repos.items():
+                if aid in repo_dir:
+                    if len(repos) == 1:
+                        correct_path = self._delivery_repos.get(repos[0])
+                    break
+
         if not correct_path and len(self._delivery_repos) == 1:
             correct_path = next(iter(self._delivery_repos.values()))
 
-        # Fallback: use the default delivery_repo
         if not correct_path and self.delivery_repo:
             correct_path = self.delivery_repo
 
-        if correct_path and correct_path != current_url:
+        if not correct_path:
+            return
+
+        if has_origin and correct_path != current_url:
             subprocess.run(
                 ["git", "remote", "set-url", "origin", correct_path],
                 cwd=repo_dir,
@@ -512,6 +525,16 @@ class WorkspaceManager:
             logger.info(
                 "[EnsurePush] Fixed remote URL: %s -> %s",
                 current_url, correct_path,
+            )
+        elif not has_origin:
+            subprocess.run(
+                ["git", "remote", "add", "origin", correct_path],
+                cwd=repo_dir,
+                capture_output=True, text=True, timeout=10,
+            )
+            logger.info(
+                "[EnsurePush] Added missing origin: %s",
+                correct_path,
             )
 
     @staticmethod
