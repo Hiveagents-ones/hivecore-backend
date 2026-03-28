@@ -2040,8 +2040,11 @@ const {{ chromium }} = require('playwright');
                             break
 
         # Fallback: extract score from natural language
+        # Match English ("score: 67") and Chinese ("总体评分: 67/100",
+        # "总分: 67") formats commonly found in validation reports.
         score_match = re.search(
-            r'(?:overall\s+)?score[:\s]+(\d+)', output, re.IGNORECASE
+            r'(?:overall\s+)?(?:score|总体?评分|总分)[:\s*]+(\d+)',
+            output, re.IGNORECASE,
         )
         if score_match:
             raw_score = int(score_match.group(1))

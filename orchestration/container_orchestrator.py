@@ -3469,7 +3469,34 @@ class ContainerOrchestrator:
                             if n.get("node_id", "").startswith("req-")
                         }
 
-                    # Build fix graph: only failed requirements
+                    # Build fix graph: only failed requirements.
+                    # If per_requirement is empty (scoring parse failure)
+                    # but overall score > 0, synthesise per_requirement
+                    # from the overall score to avoid marking ALL
+                    # requirements as failed (which causes regressions).
+                    if not per_req and score > 0:
+                        logger.warning(
+                            "Round %d has score %.0f%% but empty "
+                            "per_requirement — synthesising from "
+                            "overall score to prevent full rewrite",
+                            round_num, score * 100,
+                        )
+                        for node in graph_data.get("nodes", []):
+                            nid = node.get("node_id", "")
+                            if nid.startswith("req-"):
+                                acceptance.setdefault(
+                                    "per_requirement", {},
+                                )[nid] = {
+                                    "score": score,
+                                    "passed": score >= 0.5,
+                                    "reason": (
+                                        "Per-requirement breakdown "
+                                        "unavailable; using overall "
+                                        f"score {score:.0%}"
+                                    ),
+                                }
+                        per_req = acceptance.get("per_requirement", {})
+
                     fix_graph_data, passed_node_ids = (
                         self._build_fix_graph_data(graph_data, acceptance)
                     )
