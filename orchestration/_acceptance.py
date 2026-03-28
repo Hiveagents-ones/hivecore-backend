@@ -1862,8 +1862,11 @@ const {{ chromium }} = require('playwright');
                 base_url=base_url, api_key=api_key,
             )
 
-            # DashScope's Anthropic-compatible API does not support
-            # tool_choice + thinking parameter combination.
+            # Force tool_use for scoring: use "any" (must call a tool)
+            # instead of "auto" (may skip tools).  DashScope's Anthropic-
+            # compatible API doesn't support tool_choice={"type":"tool"}
+            # with thinking, but scoring doesn't use thinking so "any"
+            # is safe.  Native Anthropic uses the stricter "tool" type.
             _is_native_anthropic = (
                 "anthropic.com" in base_url
                 or "api.anthropic.com" in base_url
@@ -1878,7 +1881,7 @@ const {{ chromium }} = require('playwright');
                 tool_choice=(
                     {"type": "tool", "name": "submit_acceptance_result"}
                     if _is_native_anthropic
-                    else {"type": "auto"}
+                    else {"type": "any"}
                 ),
             )
             if _is_native_anthropic:
