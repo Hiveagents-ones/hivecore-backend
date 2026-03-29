@@ -1430,11 +1430,18 @@ allowed-tools: Read, Write, Bash, Grep, Glob
 
 如果构建失败，**必须修复代码直到构建通过**。不要跳过。
 
-### Step 4: 启动并验证
+### Step 4: 重启并验证
+
+**重要：即使服务已在运行，也必须先杀掉再重启。**
+你可能在之前的 task 中修改了代码，旧进程不会自动加载新代码。
 
 ```bash
-# 先清理可能残留的旧进程
+# 必须杀掉旧进程（即使健康检查能通过）
 fuser -k {port}/tcp 2>/dev/null || true
+sleep 1
+
+# 重新构建（如果有 build 步骤）
+{build_cmd}
 
 # 启动服务
 nohup {start_cmd} > /tmp/svc-test.log 2>&1 &
@@ -1465,7 +1472,9 @@ curl -sf http://localhost:{port}{path} || echo "ROUTE_MISSING: {path}"
 如果有端点返回 404 或 500：
 1. 检查路由是否注册到 Express/FastAPI 入口文件
 2. 检查路由文件是否被 import/require
-3. 修复后重启服务再验证
+3. **必须杀掉旧进程并重启服务**（`fuser -k {port}/tcp && sleep 1 && nohup {start_cmd} &`）
+4. 等待 3 秒后重新 curl 验证
+5. 如果仍然 404，说明代码有 bug，继续修复
 
 **所有契约端点必须返回 2xx 或合理的业务错误（如 400），不能是 404。**
 
