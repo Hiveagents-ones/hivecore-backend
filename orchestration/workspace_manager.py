@@ -1448,7 +1448,28 @@ curl -sf http://localhost:{port}{health}
 
 如果健康检查失败，查看 `/tmp/svc-test.log` 定位问题，修复后重试（最多 3 次）。
 
-### Step 5: 保持服务运行
+### Step 5: 验证 API 契约
+
+健康检查通过后，读取团队 API 契约并验证你负责的端点：
+
+```bash
+cat /workspace/shared/contracts/api_spec.json 2>/dev/null
+```
+
+对每个你作为 provider 的端点，用 curl 验证（GET 用 `-sf`，POST 用 `-sf -X POST -H "Content-Type: application/json" -d '{}'`）：
+
+```bash
+curl -sf http://localhost:{port}{path} || echo "ROUTE_MISSING: {path}"
+```
+
+如果有端点返回 404 或 500：
+1. 检查路由是否注册到 Express/FastAPI 入口文件
+2. 检查路由文件是否被 import/require
+3. 修复后重启服务再验证
+
+**所有契约端点必须返回 2xx 或合理的业务错误（如 400），不能是 404。**
+
+### Step 6: 保持服务运行
 
 验证通过后，**不要杀掉服务进程**。框架将直接使用你启动的服务进行验收。
 
