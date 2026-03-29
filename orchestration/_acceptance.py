@@ -1967,6 +1967,13 @@ const {{ chromium }} = require('playwright');
                             retry_per = retry_data.get("per_requirement", {})
                             if retry_per:
                                 data["per_requirement"] = retry_per
+                                # Also merge other fields the first
+                                # call may have omitted
+                                for key in ("user_experience", "checks",
+                                            "recommendations", "score",
+                                            "status"):
+                                    if retry_data.get(key) and not data.get(key):
+                                        data[key] = retry_data[key]
                                 logger.info(
                                     "Retry succeeded: got %d per_requirement",
                                     len(retry_per),
