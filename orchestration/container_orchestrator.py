@@ -6647,8 +6647,13 @@ class ContainerOrchestrator:
             )
 
             questions = manager_data.get("questions", {})
+            if not isinstance(questions, dict):
+                questions = {}
+            conflicts_raw = manager_data.get("conflicts", [])
+            if not isinstance(conflicts_raw, list):
+                conflicts_raw = []
             conflicts_text = json.dumps(
-                manager_data.get("conflicts", []),
+                conflicts_raw,
                 ensure_ascii=False, indent=2,
             )
 
