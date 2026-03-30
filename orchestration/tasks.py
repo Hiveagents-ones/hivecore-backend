@@ -679,7 +679,16 @@ async def _launch_orchestrator_eci(
     ]
 
     # Hot-code bundle: overlay code at container start (skip image rebuild)
+    # Read from .env directly if not in os.environ (celery worker may
+    # not inherit all vars from dotenv).
     code_bundle_url = os.environ.get("CODE_BUNDLE_URL", "")
+    if not code_bundle_url:
+        try:
+            from dotenv import dotenv_values
+            env_vals = dotenv_values("/opt/hivecore-backend/.env")
+            code_bundle_url = env_vals.get("CODE_BUNDLE_URL", "")
+        except Exception:
+            pass
     if code_bundle_url:
         # Generate a pre-signed URL so ECI containers can download
         # from private OSS without credentials.
