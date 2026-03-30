@@ -6617,9 +6617,11 @@ class ContainerOrchestrator:
             "1. 识别分歧点和不兼容的技术选型\n"
             "2. 针对每个分歧提出解决建议\n"
             "3. 如果没有分歧，直接输出共识\n\n"
-            "**重要**：在 repos 中，每个仓库必须指定 `agents` 字段，"
-            "列出负责该仓库的 Agent role（从上面的发言人中选择）。"
-            "每个 Agent 只负责自己擅长的仓库，不要让所有 Agent 负责所有仓库。\n"
+            "**重要规则**：\n"
+            "1. repos 必须至少 2 个（前端和后端分开），禁止只用 1 个 'main' 仓库\n"
+            "2. 每个 repo 必须指定 `agents` 字段，列出负责该仓库的 Agent role\n"
+            "3. 每个 Agent 只负责自己擅长的仓库，不要让所有 Agent 负责所有仓库\n"
+            "4. api_contracts 必须列出前后端之间的所有 API 端点（path、method、provider、consumer）\n"
         )
         manager_data = await _call_manager_tool(manager_prompt)
 
@@ -6767,7 +6769,8 @@ class ContainerOrchestrator:
                     "consensus 内容。请重新调用 submit_consensus，"
                     "将 has_conflicts 设为 false，并在 consensus "
                     "字段中填写完整的 repos 和 api_contracts。\n\n"
-                    "**重要**：consensus.repos 不能为空。"
+                    "**重要**：consensus.repos 必须至少 2 个（前端和后端分开），"
+                    "api_contracts 必须列出前后端之间的 API 端点。"
                 )
                 retry_data = await _call_manager_tool(retry_prompt)
                 if retry_data:
