@@ -6380,12 +6380,25 @@ class ContainerOrchestrator:
                     return ""
             return ""
 
-        # --- Gather per-agent info, deduplicate by agent_id ---
+        # --- Gather all requirements + deduplicate agents ---
+        # All agents see ALL requirements (not just assigned ones)
+        # so they can self-select which parts to work on.
+        all_reqs: list[tuple[str, str]] = []
         agent_reqs: dict[str, list[tuple[str, str]]] = {}
         unique_agents: list[dict[str, str]] = []
         seen: set[str] = set()
 
         for node in work_nodes:
+            req_text = node.get("requirement", "")
+            if isinstance(req_text, dict):
+                req_text = (
+                    req_text.get("description")
+                    or req_text.get("notes")
+                    or str(req_text)
+                )
+            all_reqs.append(
+                (node.get("node_id", ""), req_text[:500])
+            )
             aids = (
                 node.get("assigned_agent_ids")
                 or node.get("agent_ids")
@@ -6395,22 +6408,16 @@ class ContainerOrchestrator:
             if not aid:
                 continue
             cfg = config_map.get(aid, {})
-            req_text = node.get("requirement", "")
-            if isinstance(req_text, dict):
-                req_text = (
-                    req_text.get("description")
-                    or req_text.get("notes")
-                    or str(req_text)
-                )
-            agent_reqs.setdefault(aid, []).append(
-                (node.get("node_id", ""), req_text[:500])
-            )
             if aid not in seen:
                 seen.add(aid)
                 unique_agents.append({
                     "agent_id": aid,
                     "role": cfg.get("role", aid),
                 })
+
+        # Every agent sees all requirements
+        for agent_info in unique_agents:
+            agent_reqs[agent_info["agent_id"]] = all_reqs
 
         if len(unique_agents) < 2:
             return None, None
@@ -6440,7 +6447,7 @@ class ContainerOrchestrator:
             )
             prompt = (
                 f"# 项目需求\n\n{self.requirement[:2000]}\n\n"
-                f"# 你负责的需求\n\n{reqs}\n\n"
+                f"# 所有需求（选择你能做的部分）\n\n{reqs}\n\n"
                 "# 运行环境\n\n"
                 "容器内无预装数据库（可通过 apt/pip/npm 安装 SQLite），"
                 "中国 VPC 网络，Node.js 22 + Python 3.12\n\n"
@@ -7033,12 +7040,8 @@ class ContainerOrchestrator:
             prompt = (
                 f"## 团队架构共识\n\n"
                 f"```json\n{consensus_json}\n```\n\n"
-                f"## 你负责的需求\n\n{reqs}\n\n"
+                f"## 所有需求\n\n{reqs}\n\n"
             )
-            if others:
-                prompt += (
-                    f"## 其他 Agent 的任务概要\n\n{others}\n\n"
-                )
             if acceptance_feedback:
                 fb = "\n".join(f"- {f}" for f in acceptance_feedback)
                 prompt += (
@@ -7055,9 +7058,13 @@ class ContainerOrchestrator:
                     )
             prompt += (
                 "## 创建执行计划\n\n"
-                "基于团队共识，使用 submit_plan 工具提交你的详细执行计划。\n"
+                "基于团队共识，从上面的需求中**认领你能做的部分**，"
+                "使用 submit_plan 工具提交执行计划。\n"
                 "规则：\n"
-                "- 只规划分配给你的任务\n"
+                "- 只认领你角色擅长的部分（前端做 UI/Hook，"
+                "后端做 API/数据库）\n"
+                "- 同一需求可以被多个 Agent 认领不同部分"
+                "（如前端做 Hook，后端做端点）\n"
                 "- 具体列出文件路径\n"
                 "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
                 "- 声明对其他 Agent 的依赖\n"
@@ -7908,12 +7915,14 @@ class ContainerOrchestrator:
                     ).split(",")
                     if p.strip()
                 ]
-                # Filter to only valid req IDs assigned to this agent
+                # Accept any valid req ID (not just assigned ones)
+                # — agents self-select which requirements to work on
+                all_req_ids = {n["node_id"] for n in work_nodes}
                 matched_reqs = [
-                    r for r in declared_parents if r in req_node_ids
+                    r for r in declared_parents if r in all_req_ids
                 ]
-                # Fallback: if Agent didn't declare, leave empty
-                # (avoids "all subtasks → all reqs" problem)
+                # Fallback: if Agent didn't declare, use assigned reqs
+                # (backward compat for agents that don't self-select)
 
                 subtask_node = {
                     "node_id": global_id,
