@@ -3894,9 +3894,8 @@ class ContainerOrchestrator:
                 task_dict = {
                     "task_id": nid,
                     "description": (
-                        req_text + "\n\n"
-                        "**注意：只修改你自己仓库中的文件。"
-                        "如果问题不在你的仓库中，跳过此任务。**"
+                        "执行 /fix 修复以下失败需求：\n\n"
+                        + req_text
                     ),
                     "status": "pending",
                 }
@@ -4746,6 +4745,11 @@ class ContainerOrchestrator:
             self._agent_instances[agent_id] = instance
 
             context = self._build_context(scaffold_node, self.requirement, [])
+            context = (
+                "开始前先执行 /scaffold 创建项目基础结构，"
+                "然后执行 /deliver 提交推送。\n\n"
+                + context
+            )
             output = await self.executor.execute_node(
                 nid, instance.url, instance.role, context
             )
@@ -9708,11 +9712,8 @@ class ContainerOrchestrator:
 
         fix_task_id = "env-fix-hotfix"
         fix_desc = (
-            f"[紧急修复] 项目环境问题\n\n"
-            f"验收阶段发现项目无法正常运行，请修复以下问题：\n\n"
-            f"{error_desc}\n\n"
-            f"请修复后确保项目可以正常构建和启动。"
-            f"不要添加新功能，只修复环境/构建问题。"
+            f"执行 /env-fix 修复以下环境问题：\n\n"
+            f"{error_desc}"
         )
 
         logger.info(

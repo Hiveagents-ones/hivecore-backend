@@ -787,13 +787,16 @@ class WorkspaceManager:
                     f"- `{name}/` → origin: `{bare}`"
                 )
             layout_section = (
-                "\n## 仓库目录结构（重要）\n\n"
-                "这是一个**多仓库**项目。当前目录下有多个子目录，"
-                "每个子目录是独立的 git repo（已有 origin remote）：\n\n"
+                "\n## ⚠️ 工作目录规则（最高优先级）\n\n"
+                "这是一个**多仓库**项目。当前目录（根目录）**不是 git 仓库**，"
+                "不包含 `.git`。子目录才是独立的 git repo：\n\n"
                 + "\n".join(repo_lines)
-                + "\n\n**你必须 `cd` 到对应子目录中工作，"
-                "禁止在根目录执行 `git init`。**\n"
-                "所有 git 操作（add/commit/push）必须在子目录中执行。\n"
+                + "\n\n### 必须遵守\n\n"
+                "1. **接到任何任务后第一步**：`cd` 到你负责的子目录\n"
+                "2. **所有操作**（编码、git、npm/pip）都在子目录中执行\n"
+                "3. **绝对禁止**在根目录执行 `git init`、`git status`、"
+                "`git add` 等任何 git 命令\n"
+                "4. 如果你负责多个子目录，每次操作前 `cd` 到对应目录\n"
             )
             claude_content += layout_section
 
@@ -815,13 +818,26 @@ class WorkspaceManager:
         with open(claude_md, "w", encoding="utf-8") as f:
             f.write(claude_content)
 
-        # .claude/skills/ — three lifecycle skills
-        skills = {
+        # .claude/skills/ — lifecycle skills injected per role
+        all_skills = {
             "setup": _SKILL_SETUP,
             "verify": _SKILL_VERIFY,
             "deliver": _SKILL_DELIVER,
+            "fix": _SKILL_FIX,
+            "env-fix": _SKILL_ENV_FIX,
+            "scaffold": _SKILL_SCAFFOLD,
         }
-        for skill_name, content in skills.items():
+
+        # Role-based skill selection
+        if role in ("scaffold", "architect", "planner"):
+            # Scaffold agents: only scaffold + setup + deliver
+            selected = ("setup", "scaffold", "deliver")
+        else:
+            # Work agents: full lifecycle
+            selected = ("setup", "verify", "deliver", "fix", "env-fix")
+
+        for skill_name in selected:
+            content = all_skills[skill_name]
             skill_dir = os.path.join(
                 clone_path, ".claude", "skills", skill_name,
             )
@@ -829,16 +845,6 @@ class WorkspaceManager:
             skill_md = os.path.join(skill_dir, "SKILL.md")
             with open(skill_md, "w", encoding="utf-8") as f:
                 f.write(content)
-
-        # Scaffold agents don't need verify/deliver skills
-        if role in ("scaffold", "architect", "planner"):
-            for skip in ("verify", "deliver"):
-                p = os.path.join(
-                    clone_path, ".claude", "skills", skip,
-                    "SKILL.md",
-                )
-                if os.path.isfile(p):
-                    os.remove(p)
 
     def list_files(self, directory: str) -> list[dict[str, str | int]]:
         """List deliverable files in a directory, respecting .gitignore.
@@ -1261,12 +1267,21 @@ _AGENT_CLAUDE_MD = """\
 ## 工作流程
 
 工作目录是一个 git clone，remote origin 指向共享交付仓库。
-你的 `.claude/skills/` 目录包含 3 个 skill，按顺序使用：
+你的 `.claude/skills/` 目录包含以下 skill：
 
+### 首轮（正常开发）
 1. **/setup** — 开工前执行，读取团队契约和项目规范
 2. 编写代码（你的核心工作）
 3. **/verify** — 编码完成后执行，写 manifest + 自测服务
 4. **/deliver** — 自测通过后执行，提交并推送代码
+
+### 修复轮（收到修复任务时）
+1. **/fix** — 根据验收反馈定向修复，保护已通过需求
+2. **/verify** — 重新验证
+3. **/deliver** — 提交推送
+
+### 紧急修复（环境问题）
+- **/env-fix** — 只修复构建/启动问题，不改业务逻辑
 
 ## Git 规则
 
@@ -1355,7 +1370,26 @@ allowed-tools: Read, Bash, Grep, Glob
 
 ## 开工准备
 
-按以下顺序阅读上下文，理解你的工作范围：
+按以下顺序执行：
+
+### 0. 进入工作目录
+
+**先确认当前目录是否有 `.git`**：
+
+```bash
+ls -d .git 2>/dev/null || echo "NOT_A_GIT_REPO"
+```
+
+如果输出 `NOT_A_GIT_REPO`，说明你在多仓库项目的根目录。
+**必须先 `cd` 到你负责的子目录**（包含 `.git` 的目录）再继续：
+
+```bash
+# 列出所有子目录中的 git 仓库
+for d in */; do [ -d "$d/.git" ] && echo "$d"; done
+```
+
+选择你的角色对应的子目录，`cd` 进去后再执行后续步骤。
+**后续所有操作都必须在该子目录中进行。**
 
 ### 1. 读取团队共识
 
@@ -1646,5 +1680,271 @@ git pull --rebase origin main
 推送成功后输出：
 ```
 DELIVER_COMPLETE: 代码已推送到共享仓库
+```
+"""
+
+_SKILL_FIX = """\
+---
+name: fix
+description: >
+  修复轮执行：根据验收反馈定向修复失败需求，保护已通过需求不被破坏。
+  在框架推送修复任务时由 Agent 手动或自动触发。
+allowed-tools: Read, Write, Edit, Bash, Grep, Glob
+---
+
+## 修复流程
+
+你收到了上一轮验收的修复任务。**目标是修复失败项，同时绝不破坏已通过项。**
+
+### Step 1: 分析验收反馈
+
+仔细阅读任务描述中的验收反馈，提取：
+
+- **失败需求**：哪些需求没通过？具体原因是什么？
+- **已通过需求**：哪些需求已通过？（标记为 🔒 不可触碰）
+- **具体修复建议**：验收报告中的 recommendations
+
+### Step 2: 判断问题归属
+
+```bash
+# 确认当前在正确的 git 仓库中
+ls -d .git 2>/dev/null || echo "NOT_A_GIT_REPO — 先 cd 到子目录"
+```
+
+对每个失败需求判断：
+- 问题是否在**你的仓库**中？→ 继续修复
+- 问题在**其他仓库**中？→ 用 `ask_peer` 通知对方，自己跳过
+
+**如果所有失败需求都不在你的仓库中，直接输出 `FIX_SKIPPED: 问题不在本仓库` 并结束。**
+
+### Step 3: 定向修复
+
+对每个需要修复的需求：
+
+1. 定位相关代码文件
+2. 理解失败原因（不是猜测，要看验收反馈的具体描述）
+3. 做**最小改动**修复问题
+4. 修改后立即本地验证（运行相关命令确认修复生效）
+
+**禁止行为：**
+- ❌ 重构未涉及的代码
+- ❌ 修改已通过需求的相关文件（除非是修复的必要依赖）
+- ❌ 大范围改动代码结构
+- ❌ 添加与修复无关的新功能
+
+### Step 4: 回归检查
+
+修复完成后，确认已通过的需求没有被破坏：
+
+```bash
+# 检查关键文件是否被意外修改
+git diff --name-only
+```
+
+审查改动列表，确保：
+- 只修改了与失败需求相关的文件
+- 没有删除或改动已通过功能的代码
+
+### 完成标志
+
+```
+FIX_COMPLETE: 已修复 N 个失败需求
+```
+或
+```
+FIX_SKIPPED: 问题不在本仓库
+```
+"""
+
+_SKILL_SCAFFOLD = """\
+---
+name: scaffold
+description: >
+  项目初始化：根据团队共识创建标准项目结构、配置文件、依赖声明。
+  在 scaffold Agent 接到任务时触发。
+allowed-tools: Read, Write, Edit, Bash, Grep, Glob
+---
+
+## 项目初始化流程
+
+你负责创建项目的基础结构，让其他 Agent 在此基础上开发。
+
+### Step 1: 读取项目规范
+
+```bash
+cat /workspace/shared/project_spec.json 2>/dev/null || echo "无项目规范"
+```
+
+从规范中提取：
+- 技术栈（语言、框架、版本）
+- 目录结构约定
+- 端口分配
+- 环境变量
+
+### Step 2: 创建目录结构
+
+根据技术栈创建标准目录。示例：
+
+**Node.js/React 项目：**
+```
+src/
+├── components/
+├── pages/
+├── services/
+├── utils/
+└── App.tsx
+public/
+package.json
+tsconfig.json
+vite.config.ts
+```
+
+**Python/Django 项目：**
+```
+app/
+├── models/
+├── views/
+├── serializers/
+├── urls.py
+└── settings.py
+manage.py
+pyproject.toml
+requirements.txt
+```
+
+### Step 3: 初始化包管理
+
+根据技术栈初始化包管理器：
+
+```bash
+# Node.js
+npm init -y
+# 或 Python
+python3 -m venv .venv 2>/dev/null || true
+```
+
+安装基础依赖（框架核心包），**不要安装非必需的包**。
+
+### Step 4: 写 .gitignore
+
+确保 `.gitignore` 包含：
+
+```
+node_modules/
+__pycache__/
+dist/
+build/
+.next/
+*.pyc
+.env
+.venv/
+venv/
+.cache/
+*.log
+```
+
+### Step 5: 创建入口文件
+
+创建最小可运行的入口文件，确保其他 Agent 可以在此基础上：
+- `npm run dev` 或 `python manage.py runserver` 能启动
+- 有一个健康检查端点（如 `GET /api/health` 返回 200）
+
+### Step 6: 提交推送
+
+```bash
+git add -A
+git commit -m "chore: init project scaffold"
+git push origin main
+```
+
+### 完成标志
+
+```
+SCAFFOLD_COMPLETE: 项目结构已创建
+```
+"""
+
+_SKILL_ENV_FIX = """\
+---
+name: env-fix
+description: >
+  环境紧急修复：验收阶段发现项目无法构建或启动时触发。
+  只修复环境/构建/启动问题，不添加新功能。
+allowed-tools: Read, Write, Edit, Bash, Grep, Glob
+---
+
+## 环境修复流程
+
+验收阶段发现项目无法正常运行。你的任务是**只修复环境问题**。
+
+### Step 1: 理解错误
+
+仔细阅读任务描述中的错误信息，分类问题：
+
+- **依赖缺失**：npm install / pip install 失败
+- **构建失败**：TypeScript 编译错误、语法错误
+- **启动失败**：端口冲突、配置缺失、运行时错误
+- **健康检查失败**：服务启动但 API 不可达
+
+### Step 2: 定向修复
+
+根据错误类型执行对应修复：
+
+**依赖问题：**
+```bash
+# Node.js
+npm install 2>&1 | tail -20
+# 如果特定包失败，尝试指定版本或替代包
+
+# Python
+pip install -r requirements.txt 2>&1 | tail -20
+```
+
+**构建问题：**
+```bash
+# 查看具体编译错误
+npm run build 2>&1 | tail -30
+# 修复报错的文件
+```
+
+**启动问题：**
+```bash
+# 检查端口是否被占用
+fuser {port}/tcp 2>/dev/null && fuser -k {port}/tcp
+
+# 尝试启动并观察错误
+npm start 2>&1 &
+sleep 3
+curl -s http://localhost:{port}/api/health || echo "STILL_FAILING"
+```
+
+### Step 3: 验证修复
+
+```bash
+# 重新构建
+npm run build 2>&1 || pip install -r requirements.txt 2>&1
+
+# 重新启动
+fuser {port}/tcp 2>/dev/null && fuser -k {port}/tcp
+# 启动服务...
+sleep 3
+curl -sf http://localhost:{port}/api/health && echo "FIXED" || echo "STILL_BROKEN"
+```
+
+### 禁止行为
+
+- ❌ 添加新功能
+- ❌ 重构代码
+- ❌ 修改业务逻辑
+- ❌ 升级框架版本（除非是修复的唯一方法）
+
+### 完成标志
+
+```
+ENV_FIX_COMPLETE: 环境问题已修复，服务可正常启动
+```
+或
+```
+ENV_FIX_FAILED: 无法修复，原因：{具体原因}
 ```
 """
