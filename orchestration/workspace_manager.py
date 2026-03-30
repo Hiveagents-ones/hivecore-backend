@@ -1543,7 +1543,16 @@ cat > /workspace/shared/contracts/my_api_schema.json << 'EOF'
 EOF
 ```
 
-如果格式和之前约定的不一致，用 `ask_peer` 通知 consumer 变更内容。
+**更新后必须通知 consumer**：用 `ask_peer` 告知对方 contracts 已更新，
+说明改了什么。示例：
+
+```
+ask_peer("frontend-agent-id", "我更新了 /workspace/shared/contracts/api_spec.json，
+GET /api/apps 的返回字段从 items 改为 apps，download_count 类型是 string 如 '10M+'，
+请按最新格式编码。")
+```
+
+不通知 consumer 会导致前后端字段不匹配、页面空白。
 """
 
 _SKILL_DELIVER = """\
