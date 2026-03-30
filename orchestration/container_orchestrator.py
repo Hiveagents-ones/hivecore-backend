@@ -6617,11 +6617,27 @@ class ContainerOrchestrator:
             "1. 识别分歧点和不兼容的技术选型\n"
             "2. 针对每个分歧提出解决建议\n"
             "3. 如果没有分歧，直接输出共识\n\n"
-            "**重要规则**：\n"
-            "1. repos 必须至少 2 个（前端和后端分开），禁止只用 1 个 'main' 仓库\n"
-            "2. 每个 repo 必须指定 `agents` 字段，列出负责该仓库的 Agent role\n"
-            "3. 每个 Agent 只负责自己擅长的仓库，不要让所有 Agent 负责所有仓库\n"
-            "4. api_contracts 必须列出前后端之间的所有 API 端点（path、method、provider、consumer）\n"
+            "**仓库拆分原则**：\n"
+            "- 技术栈不同的模块应拆分为不同仓库（如 React 前端 vs Node 后端）\n"
+            "- 同一技术栈但由不同 Agent 负责的模块可以共享仓库\n"
+            "- 单 Agent 项目可以用 1 个仓库\n"
+            "- 每个仓库通过 agents 字段指定负责人\n\n"
+            "**api_contracts 规则**：\n"
+            "- 如果有多个仓库，必须列出仓库之间的 API 调用契约\n"
+            "- 如果只有 1 个仓库，可以省略\n\n"
+            "**示例**（多 Agent + 前后端分离）：\n"
+            "```json\n"
+            '{"repos": [\n'
+            '  {"name": "frontend", "framework": "React", "port": 3000, '
+            '"agents": ["frontend-dev"]},\n'
+            '  {"name": "backend", "framework": "Express", "port": 8000, '
+            '"agents": ["backend-dev"]}\n'
+            '],\n'
+            '"api_contracts": [\n'
+            '  {"path": "/api/apps", "method": "GET", '
+            '"provider": "backend", "consumer": "frontend"}\n'
+            "]}\n"
+            "```\n"
         )
         manager_data = await _call_manager_tool(manager_prompt)
 
@@ -6769,8 +6785,8 @@ class ContainerOrchestrator:
                     "consensus 内容。请重新调用 submit_consensus，"
                     "将 has_conflicts 设为 false，并在 consensus "
                     "字段中填写完整的 repos 和 api_contracts。\n\n"
-                    "**重要**：consensus.repos 必须至少 2 个（前端和后端分开），"
-                    "api_contracts 必须列出前后端之间的 API 端点。"
+                    "**重要**：repos 不能为空，根据项目需要合理拆分仓库。"
+                    "如果有多个仓库，api_contracts 必须列出仓库间的 API 调用。"
                 )
                 retry_data = await _call_manager_tool(retry_prompt)
                 if retry_data:
