@@ -6380,25 +6380,12 @@ class ContainerOrchestrator:
                     return ""
             return ""
 
-        # --- Gather all requirements + deduplicate agents ---
-        # All agents see ALL requirements (not just assigned ones)
-        # so they can self-select which parts to work on.
-        all_reqs: list[tuple[str, str]] = []
+        # --- Gather per-agent info, deduplicate by agent_id ---
         agent_reqs: dict[str, list[tuple[str, str]]] = {}
         unique_agents: list[dict[str, str]] = []
         seen: set[str] = set()
 
         for node in work_nodes:
-            req_text = node.get("requirement", "")
-            if isinstance(req_text, dict):
-                req_text = (
-                    req_text.get("description")
-                    or req_text.get("notes")
-                    or str(req_text)
-                )
-            all_reqs.append(
-                (node.get("node_id", ""), req_text[:500])
-            )
             aids = (
                 node.get("assigned_agent_ids")
                 or node.get("agent_ids")
@@ -6408,16 +6395,22 @@ class ContainerOrchestrator:
             if not aid:
                 continue
             cfg = config_map.get(aid, {})
+            req_text = node.get("requirement", "")
+            if isinstance(req_text, dict):
+                req_text = (
+                    req_text.get("description")
+                    or req_text.get("notes")
+                    or str(req_text)
+                )
+            agent_reqs.setdefault(aid, []).append(
+                (node.get("node_id", ""), req_text[:500])
+            )
             if aid not in seen:
                 seen.add(aid)
                 unique_agents.append({
                     "agent_id": aid,
                     "role": cfg.get("role", aid),
                 })
-
-        # Every agent sees all requirements
-        for agent_info in unique_agents:
-            agent_reqs[agent_info["agent_id"]] = all_reqs
 
         if len(unique_agents) < 2:
             return None, None
@@ -6447,7 +6440,7 @@ class ContainerOrchestrator:
             )
             prompt = (
                 f"# 项目需求\n\n{self.requirement[:2000]}\n\n"
-                f"# 所有需求（选择你能做的部分）\n\n{reqs}\n\n"
+                f"# 你负责的需求\n\n{reqs}\n\n"
                 "# 运行环境\n\n"
                 "容器内无预装数据库（可通过 apt/pip/npm 安装 SQLite），"
                 "中国 VPC 网络，Node.js 22 + Python 3.12\n\n"
@@ -7037,24 +7030,15 @@ class ContainerOrchestrator:
                 if a != aid and t
             )
 
-            # Build per-requirement claim table
-            claim_lines = []
-            for nid, rtxt in agent_reqs.get(aid, []):
-                short = rtxt[:100]
-                claim_lines.append(
-                    "- [" + nid + "] " + short + "\n"
-                    "  -> 你的仓库中需要做什么？"
-                    "（如果不涉及你的仓库写 skip）"
-                )
-            claim_table = "\n".join(claim_lines)
-
             prompt = (
                 f"## 团队架构共识\n\n"
                 f"```json\n{consensus_json}\n```\n\n"
-                f"## 你的仓库\n\n"
-                f"你是 **{role}**，负责 **{role}** 相关的仓库。\n"
-                f"你只能在自己的仓库中写代码。\n\n"
+                f"## 你负责的需求\n\n{reqs}\n\n"
             )
+            if others:
+                prompt += (
+                    f"## 其他 Agent 的任务概要\n\n{others}\n\n"
+                )
             if acceptance_feedback:
                 fb = "\n".join(f"- {f}" for f in acceptance_feedback)
                 prompt += (
@@ -7070,18 +7054,12 @@ class ContainerOrchestrator:
                         f"{fl}\n\n"
                     )
             prompt += (
-                "## 逐个需求认领\n\n"
-                "对每个需求，声明你要在自己仓库中做什么"
-                "（不涉及则写 skip）：\n\n"
-                + claim_table + "\n\n"
                 "## 创建执行计划\n\n"
-                "根据上面的认领结果，使用 submit_plan 工具提交执行计划。\n"
+                "基于团队共识，使用 submit_plan 工具提交你的详细执行计划。\n"
                 "规则：\n"
-                "- 只为你认领的（非跳过的）需求创建子任务\n"
-                "- 每个子任务的 parent_requirements 填对应的需求 ID\n"
-                "- 前端只做 UI/组件/Hook，后端只做 API/数据库/路由\n"
-                "- 同一需求可以被多个 Agent 各自认领自己仓库的部分\n"
+                "- 只规划分配给你的任务\n"
                 "- 具体列出文件路径\n"
+                "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
                 "- 声明对其他 Agent 的依赖\n"
                 "- 最后一个子任务必须是自验证：\n"
                 "  (a) **第一步**：写 /workspace/shared/"
@@ -7126,7 +7104,7 @@ class ContainerOrchestrator:
                 len(plan_data.get("estimated_files", [])),
             )
 
-        # ── Manager review: coverage check + gap assignment ─────
+        # ── Local plan validation (no LLM) ──────────────────────
         if agent_plans_data:
             all_plan_files: dict[str, list[str]] = {}
             covered_reqs: set[str] = set()
@@ -7168,72 +7146,6 @@ class ContainerOrchestrator:
                     msg_type="consensus_plan_review",
                     content="\n".join(notes),
                 )
-
-            # Manager assigns uncovered requirements to best-fit agent
-            if missing_reqs:
-                self.sse.on_progress(
-                    phase="consensus",
-                    message="Manager 审核：分配未覆盖的需求...",
-                )
-                # Build requirement descriptions for missing reqs
-                req_desc_map = {
-                    nid: rtxt
-                    for reqs in agent_reqs.values()
-                    for nid, rtxt in reqs
-                }
-                missing_desc = "\n".join(
-                    f"- [{rid}] {req_desc_map.get(rid, '')[:100]}"
-                    for rid in missing_reqs
-                )
-                agent_summary = "\n".join(
-                    f"- {info['agent_id']} ({info['role']}): "
-                    f"{len(agent_plans_data.get(info['agent_id'], {}).get('subtasks', []))} subtasks"
-                    for info in unique_agents
-                )
-                assign_prompt = (
-                    "以下需求没有任何 Agent 认领：\n\n"
-                    f"{missing_desc}\n\n"
-                    "可用 Agent：\n"
-                    f"{agent_summary}\n\n"
-                    "请为每个未覆盖需求指定最合适的 Agent，"
-                    "并说明该 Agent 需要做什么。\n"
-                    "回复格式：\n"
-                    "- [req-xxx] → agent-id: 需要做的事情"
-                )
-                assign_text = await _call_llm(
-                    assign_prompt,
-                    system="你是项目经理，负责确保所有需求都有人负责。",
-                )
-                if assign_text:
-                    logger.info(
-                        "Manager gap assignment: %s",
-                        assign_text[:300],
-                    )
-                    # Parse assignments and add subtasks to agents
-                    for rid in missing_reqs:
-                        if rid not in assign_text:
-                            continue
-                        # Find which agent was assigned
-                        for info in unique_agents:
-                            aid = info["agent_id"]
-                            if aid in assign_text.split(rid, 1)[-1][:200]:
-                                # Add a subtask for this requirement
-                                if aid in agent_plans_data:
-                                    desc = req_desc_map.get(rid, rid)
-                                    agent_plans_data[aid].setdefault(
-                                        "subtasks", []
-                                    ).append({
-                                        "id": f"gap-{rid}",
-                                        "description": f"[Manager指派] {desc[:200]}",
-                                        "parent_requirements": [rid],
-                                        "files": [],
-                                        "depends_on": [],
-                                    })
-                                    logger.info(
-                                        "Assigned %s to %s",
-                                        rid, aid,
-                                    )
-                                break
 
         logger.info(
             "Consensus+Planning complete: spec=%s, plans=%d",
@@ -7996,14 +7908,12 @@ class ContainerOrchestrator:
                     ).split(",")
                     if p.strip()
                 ]
-                # Accept any valid req ID (not just assigned ones)
-                # — agents self-select which requirements to work on
-                all_req_ids = {n["node_id"] for n in work_nodes}
+                # Filter to only valid req IDs assigned to this agent
                 matched_reqs = [
-                    r for r in declared_parents if r in all_req_ids
+                    r for r in declared_parents if r in req_node_ids
                 ]
-                # Fallback: if Agent didn't declare, use assigned reqs
-                # (backward compat for agents that don't self-select)
+                # Fallback: if Agent didn't declare, leave empty
+                # (avoids "all subtasks → all reqs" problem)
 
                 subtask_node = {
                     "node_id": global_id,
