@@ -4629,11 +4629,156 @@ class ContainerOrchestrator:
             message=f"Executing {total} task(s)...",
         )
 
-        # --- Phase B.2: Team Consensus + Planning (pre-scaffold) ---
+        # --- Phase B.2: Planning ---
         consensus_plans = None
-        if len(work_nodes) > 1 and not self.config.get(
-            "_incremental_round",
+        use_skill_planning = self.config.get(
+            "use_skill_planning", True,
+        )
+
+        if (
+            len(work_nodes) > 1
+            and not self.config.get("_incremental_round")
+            and use_skill_planning
         ):
+            # ── Skill-driven planning: real Agent A2A meeting ────────
+            logger.info("Using skill-driven planning (blueprint + A2A)")
+
+            # A1: Write requirements to shared dir
+            self._write_planning_inputs(work_nodes, config_map)
+
+            # A2: Collect work agent IDs
+            _plan_agent_ids: set[str] = set()
+            for node in work_nodes:
+                _plan_aids = (
+                    node.get("assigned_agent_ids")
+                    or node.get("agent_ids")
+                    or []
+                )
+                _plan_agent_ids.update(_plan_aids)
+            _plan_agent_ids_sorted = sorted(_plan_agent_ids)
+
+            # A3: Pre-compute ports + peers (same logic as work agent start)
+            _plan_port_map: dict[str, dict] = {}
+            _plan_base_port = self.launcher._next_port
+            for aid in _plan_agent_ids_sorted:
+                cfg = config_map.get(aid, {})
+                _plan_port_map[aid] = {
+                    "url": f"http://127.0.0.1:{_plan_base_port}",
+                    "role": cfg.get("role", aid),
+                }
+                _plan_base_port += 1
+
+            # A4: Start agents in planning workspaces
+            _plan_instances: list = []
+            for aid in _plan_agent_ids_sorted:
+                cfg = config_map.get(aid, {})
+                role = cfg.get("role", aid)
+                plan_dir = self.workspace.create_planning_workspace(
+                    aid, role,
+                )
+                peers = {
+                    k: v for k, v in _plan_port_map.items()
+                    if k != aid
+                }
+                team_peers_json = json.dumps(
+                    peers, ensure_ascii=False,
+                )
+                cfg.setdefault("agent_id", aid)
+                agent_mcp_json = self._build_agent_mcp_config(
+                    cfg, peers,
+                )
+                base_prompt = cfg.get("system_prompt", "")
+                identity_prompt = self._build_identity_prompt(
+                    aid, role, cfg, peers,
+                )
+                full_prompt = (
+                    f"{identity_prompt}\n\n{base_prompt}"
+                    if identity_prompt else base_prompt
+                )
+                inst = await self.launcher.start_agent(
+                    agent_id=aid,
+                    role=role,
+                    system_prompt=full_prompt,
+                    workspace_dir=plan_dir,
+                    team_peers=team_peers_json,
+                    mcp_config=agent_mcp_json,
+                    **{k: v for k, v in llm_config.items()
+                       if k not in (
+                           "agent_id", "role", "system_prompt",
+                           "workspace_dir", "team_peers",
+                           "mcp_config",
+                       )},
+                )
+                _plan_instances.append(inst)
+
+            ready = await self.launcher.wait_for_agents(_plan_instances)
+            for inst in ready:
+                self._agent_instances[inst.agent_id] = inst
+
+            # A5: Run /blueprint skill (agents negotiate via ask_peer)
+            await self._run_skill_planning(
+                _plan_agent_ids_sorted, work_nodes, config_map,
+            )
+
+            # A6: Read plan JSONs
+            agent_plans = self._read_agent_plans(
+                _plan_agent_ids_sorted,
+            )
+
+            # A7: Stop all planning agents
+            for aid in list(self._agent_instances):
+                inst = self._agent_instances.pop(aid)
+                await self.launcher.stop_agent(inst)
+
+            # B1: Collect repo layout from agent declarations
+            repo_layout = self._collect_repo_layout(agent_plans)
+
+            # B2: Create delivery repos
+            if self._use_delivery_repo:
+                self._init_repos_from_layout(repo_layout)
+
+            # B3: Deterministic merge
+            project_spec, consensus_plans = (
+                self._deterministic_merge_plans(
+                    agent_plans, work_nodes, config_map, repo_layout,
+                )
+            )
+
+            # Enhance scaffold prompt with spec (same as old flow)
+            if project_spec and scaffold_node:
+                _s_aids = (
+                    scaffold_node.get("assigned_agent_ids")
+                    or scaffold_node.get("agent_ids")
+                    or []
+                )
+                scaffold_aid = (
+                    _s_aids[0] if _s_aids else "scaffold"
+                )
+                if scaffold_aid in config_map:
+                    config_map[scaffold_aid]["system_prompt"] = (
+                        self._enhance_scaffold_prompt_with_spec(
+                            config_map[scaffold_aid].get(
+                                "system_prompt", "",
+                            ),
+                            project_spec,
+                        )
+                    )
+
+            # Reset port counter so work agents reuse same ports
+            self.launcher._next_port = (
+                _plan_port_map[_plan_agent_ids_sorted[0]]["url"]
+                .split(":")[-1]
+            )
+            self.launcher._next_port = int(
+                self.launcher._next_port
+            )
+
+        elif (
+            len(work_nodes) > 1
+            and not self.config.get("_incremental_round")
+        ):
+            # ── Legacy LLM roundtable consensus ──────────────────────
+            logger.info("Using legacy LLM consensus (roundtable)")
             project_spec, consensus_plans = await self._run_consensus(
                 work_nodes, config_map, llm_config,
             )
@@ -4653,11 +4798,13 @@ class ContainerOrchestrator:
                             project_spec,
                         )
                     )
+            if self._use_delivery_repo:
+                self._init_repos_from_consensus()
 
-        # --- Init delivery repos from consensus (after consensus writes
-        # project_spec.json, before scaffold/agents need the repos) ---
-        if self._use_delivery_repo:
-            self._init_repos_from_consensus()
+        else:
+            # Single agent or incremental — no consensus needed
+            if self._use_delivery_repo:
+                self._init_repos_from_consensus()
 
         # --- Scaffold phase (on main branch) ---
         # In incremental retry mode, scaffold already ran in a previous
@@ -6312,6 +6459,377 @@ class ContainerOrchestrator:
                         except json.JSONDecodeError:
                             break
         return None
+
+    # ------------------------------------------------------------------
+    # Skill-driven planning (replaces LLM roundtable consensus)
+    # ------------------------------------------------------------------
+
+    def _write_planning_inputs(
+        self,
+        work_nodes: list[dict],
+        config_map: dict[str, dict],
+    ) -> None:
+        """Write requirement text and team info for /blueprint skill.
+
+        Creates files in the shared directory that agents read during
+        the planning phase.
+        """
+        os.makedirs(
+            os.path.join(self._shared_dir, "plans"), exist_ok=True,
+        )
+        req_path = os.path.join(self._shared_dir, "requirements.txt")
+        with open(req_path, "w", encoding="utf-8") as f:
+            f.write(self.requirement or "")
+
+        # Write team roles so agents know their peers
+        roles = {}
+        for aid, cfg in config_map.items():
+            roles[aid] = cfg.get("role", aid)
+        roles_path = os.path.join(self._shared_dir, "team_roles.json")
+        with open(roles_path, "w", encoding="utf-8") as f:
+            json.dump(roles, f, ensure_ascii=False, indent=2)
+
+        logger.info(
+            "Planning inputs written: %s, %d agents",
+            req_path, len(roles),
+        )
+
+    async def _run_skill_planning(
+        self,
+        work_agent_ids: list[str],
+        work_nodes: list[dict],
+        config_map: dict[str, dict],
+    ) -> None:
+        """Push /blueprint task to each agent and wait for completion.
+
+        Each agent independently plans, then negotiates with peers via
+        ``ask_peer``, and writes its plan JSON to the shared directory.
+        """
+        # Build per-agent requirement text
+        agent_reqs: dict[str, list[str]] = {}
+        for node in work_nodes:
+            aids = (
+                node.get("assigned_agent_ids")
+                or node.get("agent_ids")
+                or []
+            )
+            nid = node.get("node_id", "")
+            req = node.get("requirement", "")
+            if isinstance(req, dict):
+                req = req.get("description") or req.get("notes") or str(req)
+            for aid in aids:
+                agent_reqs.setdefault(aid, []).append(
+                    f"[{nid}] {req}"
+                )
+
+        async def _run_blueprint(aid: str) -> dict:
+            inst = self._agent_instances.get(aid)
+            if not inst:
+                return {"success": False, "error": "Agent not started"}
+
+            reqs_text = "\n".join(agent_reqs.get(aid, []))
+            role = config_map.get(aid, {}).get("role", aid)
+            context = (
+                f"执行 /blueprint 生成你的执行计划。\n\n"
+                f"## 你的信息\n"
+                f"- Agent ID: {aid}\n"
+                f"- 角色: {role}\n\n"
+                f"## 你负责的需求\n\n{reqs_text}\n\n"
+                f"请将计划写入 /workspace/shared/plans/{aid}.json"
+            )
+            output = await self.executor.execute_node(
+                f"{aid}/blueprint", inst.url, inst.role, context,
+            )
+            return output
+
+        self.sse.on_progress(
+            phase="planning",
+            message="Agent 规划阶段：执行 /blueprint + A2A 协商...",
+        )
+
+        results = await asyncio.gather(
+            *[_run_blueprint(aid) for aid in work_agent_ids],
+            return_exceptions=True,
+        )
+
+        for aid, result in zip(work_agent_ids, results):
+            if isinstance(result, Exception):
+                logger.warning(
+                    "[Blueprint] Agent %s failed: %s", aid, result,
+                )
+            else:
+                success = result.get("success", False) if isinstance(
+                    result, dict,
+                ) else False
+                logger.info(
+                    "[Blueprint] Agent %s: success=%s", aid, success,
+                )
+
+    def _read_agent_plans(
+        self,
+        work_agent_ids: list[str],
+    ) -> dict[str, dict]:
+        """Read plan JSON files written by agents during /blueprint.
+
+        Returns:
+            Dict mapping agent_id to parsed plan dict.
+            Agents with missing or malformed JSON get a minimal fallback.
+        """
+        plans: dict[str, dict] = {}
+        plans_dir = os.path.join(self._shared_dir, "plans")
+
+        for aid in work_agent_ids:
+            plan_path = os.path.join(plans_dir, f"{aid}.json")
+            if not os.path.isfile(plan_path):
+                logger.warning(
+                    "[Blueprint] No plan file for %s, using fallback", aid,
+                )
+                plans[aid] = {
+                    "repo": "main",
+                    "tech_stack": {},
+                    "subtasks": [],
+                    "api_needs": [],
+                    "api_provides": [],
+                    "estimated_files": [],
+                }
+                continue
+
+            try:
+                with open(plan_path, encoding="utf-8") as f:
+                    raw = f.read()
+                # Try direct JSON parse
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    raise ValueError("Plan is not a JSON object")
+                plans[aid] = data
+                logger.info(
+                    "[Blueprint] Read plan for %s: repo=%s, %d subtasks",
+                    aid, data.get("repo", "?"),
+                    len(data.get("subtasks", [])),
+                )
+            except (json.JSONDecodeError, ValueError, OSError) as exc:
+                logger.warning(
+                    "[Blueprint] Malformed plan for %s: %s", aid, exc,
+                )
+                # Try to extract JSON from file content
+                try:
+                    import re
+                    match = re.search(r"\{[\s\S]*\}", raw)
+                    if match:
+                        data = json.loads(match.group())
+                        plans[aid] = data
+                        continue
+                except Exception:
+                    pass
+                plans[aid] = {
+                    "repo": "main",
+                    "tech_stack": {},
+                    "subtasks": [],
+                    "api_needs": [],
+                    "api_provides": [],
+                    "estimated_files": [],
+                }
+
+        return plans
+
+    def _collect_repo_layout(
+        self,
+        agent_plans: dict[str, dict],
+    ) -> dict[str, dict]:
+        """Collect repository layout from agent plan declarations.
+
+        Zero regex, zero role matching. All decisions come from agents'
+        own ``repo`` field in their plan JSON.
+
+        Returns:
+            Dict mapping repo_name to ``{agents: [], port: N, framework: str}``.
+        """
+        repos: dict[str, dict] = {}
+        for aid, plan in agent_plans.items():
+            repo_name = plan.get("repo", "main")
+            tech = plan.get("tech_stack", {})
+            if not isinstance(tech, dict):
+                tech = {}
+            if repo_name not in repos:
+                repos[repo_name] = {
+                    "agents": [],
+                    "port": tech.get("port", 8000),
+                    "framework": tech.get("framework", ""),
+                    "language": tech.get("language", ""),
+                }
+            repos[repo_name]["agents"].append(aid)
+
+        # Port conflict detection: auto-increment duplicates
+        used_ports: set[int] = set()
+        for rname in sorted(repos.keys()):
+            port = repos[rname]["port"]
+            while port in used_ports:
+                port += 1
+            repos[rname]["port"] = port
+            used_ports.add(port)
+
+        logger.info(
+            "[Blueprint] Repo layout from agents: %s",
+            {k: v["agents"] for k, v in repos.items()},
+        )
+        return repos
+
+    def _init_repos_from_layout(
+        self,
+        repo_layout: dict[str, dict],
+    ) -> None:
+        """Create delivery repos from agent-declared layout.
+
+        Similar to ``_init_repos_from_consensus`` but takes the layout
+        dict directly from ``_collect_repo_layout``.
+        """
+        if len(repo_layout) > 1:
+            layout: dict[str, list[str]] = {}
+            for rname, info in repo_layout.items():
+                self.workspace.init_delivery_repo(rname)
+                layout[rname] = info["agents"]
+            self._repo_layout = layout
+            logger.info("Multi-repo from blueprint: %s", layout)
+        else:
+            rname = next(iter(repo_layout))
+            self.workspace.init_delivery_repo(rname)
+            self._repo_layout = None
+            logger.info("Single repo from blueprint: %s", rname)
+
+    def _deterministic_merge_plans(
+        self,
+        agent_plans: dict[str, dict],
+        work_nodes: list[dict],
+        config_map: dict[str, dict],
+        repo_layout: dict[str, dict],
+    ) -> tuple[dict, dict]:
+        """Merge agent plans into project_spec + consensus_plans.
+
+        All rules are deterministic Python code — zero LLM, zero regex
+        role matching.
+
+        Returns:
+            Tuple of (project_spec, consensus_plans) in the same format
+            as ``_run_consensus`` output for downstream compatibility.
+        """
+        # Build project_spec (same format as consensus output)
+        repos_list = []
+        for rname, info in repo_layout.items():
+            repos_list.append({
+                "name": rname,
+                "framework": info.get("framework", ""),
+                "language": info.get("language", ""),
+                "port": info.get("port", 8000),
+                "agents": info.get("agents", []),
+                "dirs": [],
+            })
+
+        # Merge API contracts
+        all_needs: list[dict] = []
+        all_provides: list[dict] = []
+        for aid, plan in agent_plans.items():
+            for need in plan.get("api_needs", []):
+                need["consumer"] = plan.get("repo", "main")
+                all_needs.append(need)
+            for prov in plan.get("api_provides", []):
+                prov["provider"] = plan.get("repo", "main")
+                all_provides.append(prov)
+
+        api_contracts = []
+        for need in all_needs:
+            matched = next(
+                (
+                    p for p in all_provides
+                    if p.get("path") == need.get("path")
+                    and p.get("method", "GET") == need.get("method", "GET")
+                ),
+                None,
+            )
+            contract = {
+                "path": need.get("path", ""),
+                "method": need.get("method", "GET"),
+                "consumer": need.get("consumer", ""),
+                "provider": matched.get("provider", "unknown")
+                if matched else "unknown",
+                "description": need.get("description", ""),
+            }
+            api_contracts.append(contract)
+
+        project_spec = {
+            "repos": repos_list,
+            "api_contracts": api_contracts,
+            "shared_env": {},
+        }
+
+        # Write project_spec.json
+        spec_path = os.path.join(self._shared_dir, "project_spec.json")
+        with open(spec_path, "w", encoding="utf-8") as f:
+            json.dump(project_spec, f, ensure_ascii=False, indent=2)
+
+        # Write API contracts
+        if api_contracts:
+            contracts_path = os.path.join(
+                self._shared_dir, "contracts", "api_spec.json",
+            )
+            with open(contracts_path, "w", encoding="utf-8") as f:
+                json.dump(api_contracts, f, ensure_ascii=False, indent=2)
+
+        # Build consensus_plans (same format as Round 4 output)
+        consensus_plans: dict[str, dict] = {}
+        for aid, plan in agent_plans.items():
+            subtasks = plan.get("subtasks", [])
+            # Ensure each subtask has required fields
+            for st in subtasks:
+                st.setdefault("id", f"{aid}-{subtasks.index(st)}")
+                st.setdefault("description", "")
+                st.setdefault("parent_requirements", [])
+                st.setdefault("files", [])
+                st.setdefault("depends_on", [])
+
+            consensus_plans[aid] = {
+                "subtasks": subtasks,
+                "dependencies_on_others": [],
+                "estimated_files": plan.get("estimated_files", []),
+            }
+
+        # Requirement coverage check
+        all_req_ids = {
+            node.get("node_id", "")
+            for node in work_nodes
+        }
+        covered_reqs: set[str] = set()
+        for plan_data in consensus_plans.values():
+            for st in plan_data.get("subtasks", []):
+                for rid in st.get("parent_requirements", []):
+                    covered_reqs.add(rid)
+        missing = all_req_ids - covered_reqs
+        if missing:
+            logger.warning(
+                "[Blueprint] Uncovered requirements: %s", missing,
+            )
+
+        # File conflict detection
+        file_owners: dict[str, list[str]] = {}
+        for aid, plan_data in consensus_plans.items():
+            for f in plan_data.get("estimated_files", []):
+                file_owners.setdefault(f, []).append(aid)
+        conflicts = {
+            f: owners for f, owners in file_owners.items()
+            if len(owners) > 1
+        }
+        if conflicts:
+            logger.warning(
+                "[Blueprint] File conflicts: %s", conflicts,
+            )
+
+        logger.info(
+            "[Blueprint] Merge complete: %d repos, %d contracts, "
+            "%d agents, %d covered reqs",
+            len(repos_list), len(api_contracts),
+            len(consensus_plans), len(covered_reqs),
+        )
+
+        return project_spec, consensus_plans
 
     async def _run_consensus(
         self,

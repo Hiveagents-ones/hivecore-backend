@@ -184,6 +184,46 @@ class WorkspaceManager:
         logger.info("Delivery repo '%s' created at %s", name, bare_path)
         return bare_path
 
+    def create_planning_workspace(
+        self,
+        agent_id: str,
+        role: str,
+    ) -> str:
+        """Create a lightweight planning directory for an agent.
+
+        Unlike ``create_agent_clone``, this does NOT require delivery repos
+        to exist. The directory has no ``.git`` — it is only for running
+        the ``/blueprint`` skill during the planning phase.
+
+        Includes CLAUDE.md, skills, and a symlink to the shared directory.
+
+        Args:
+            agent_id (``str``):
+                Unique agent identifier.
+            role (``str``):
+                Agent role name.
+
+        Returns:
+            ``str``:
+                Absolute path to the planning workspace.
+        """
+        agent_root = os.path.join(self.worktree_base, f"agent-{agent_id}")
+        if os.path.exists(agent_root):
+            shutil.rmtree(agent_root, ignore_errors=True)
+        os.makedirs(agent_root, exist_ok=True)
+
+        # Inject CLAUDE.md + skills (including /blueprint)
+        self._inject_claude_commands(agent_root, role)
+
+        # Symlink shared directory for inter-agent communication
+        self._link_shared_contracts(agent_root)
+
+        logger.info(
+            "Created planning workspace for %s (%s): %s",
+            agent_id, role, agent_root,
+        )
+        return agent_root
+
     def create_agent_clone(
         self,
         agent_id: str,
@@ -826,6 +866,7 @@ class WorkspaceManager:
             "fix": _SKILL_FIX,
             "env-fix": _SKILL_ENV_FIX,
             "scaffold": _SKILL_SCAFFOLD,
+            "blueprint": _SKILL_BLUEPRINT,
         }
 
         # Role-based skill selection
@@ -834,7 +875,10 @@ class WorkspaceManager:
             selected = ("setup", "scaffold", "deliver")
         else:
             # Work agents: full lifecycle
-            selected = ("setup", "verify", "deliver", "fix", "env-fix")
+            selected = (
+                "setup", "verify", "deliver", "fix", "env-fix",
+                "blueprint",
+            )
 
         for skill_name in selected:
             content = all_skills[skill_name]
@@ -1946,5 +1990,103 @@ ENV_FIX_COMPLETE: 环境问题已修复，服务可正常启动
 或
 ```
 ENV_FIX_FAILED: 无法修复，原因：{具体原因}
+```
+"""
+
+_SKILL_BLUEPRINT = """\
+---
+name: blueprint
+description: >
+  规划阶段：分析需求，与队友协商，输出结构化 JSON 执行计划。
+  在 Agent 规划阶段接到任务时触发。
+allowed-tools: Read, Write, Bash, Grep, Glob
+---
+
+## 执行计划生成
+
+你需要分析需求、与队友协商、输出结构化执行计划。
+
+### Step 1: 读取需求
+
+```bash
+cat /workspace/shared/requirements.txt
+```
+
+理解：
+- 项目整体需求
+- 你的角色和你负责的需求（在任务描述中）
+
+### Step 2: 独立规划
+
+根据你的角色和负责的需求，思考：
+
+1. **仓库名**：你的代码应该放在哪个仓库？（如 frontend、backend、main 等）
+2. **技术栈**：框架、语言、端口
+3. **子任务**：拆分为具体的实现步骤
+4. **API 依赖**：你需要其他 Agent 提供什么 API？你能提供什么 API？
+
+将初步计划写入 JSON 文件：
+
+```bash
+cat > /workspace/shared/plans/$AGENT_ID.json << 'PLAN_EOF'
+{
+  "repo": "你的仓库名",
+  "tech_stack": {
+    "framework": "框架名",
+    "language": "语言",
+    "port": 端口号
+  },
+  "subtasks": [
+    {
+      "id": "唯一ID",
+      "description": "子任务描述",
+      "parent_requirements": ["对应的需求ID"],
+      "files": ["涉及的文件路径"],
+      "depends_on": []
+    }
+  ],
+  "api_needs": [
+    {"path": "/api/xxx", "method": "GET", "description": "说明"}
+  ],
+  "api_provides": [
+    {"path": "/api/xxx", "method": "GET", "description": "说明"}
+  ],
+  "estimated_files": ["所有计划创建的文件"]
+}
+PLAN_EOF
+```
+
+> `$AGENT_ID` 替换为你的实际 Agent ID（在环境变量或任务描述中）
+
+### Step 3: 团队协商
+
+用 MCP 工具与队友沟通：
+
+```
+1. list_peers → 查看有哪些队友
+2. ask_peer → 就以下问题协商：
+   - "我打算用端口 X，你用什么端口？"
+   - "我需要 GET /api/xxx 接口，你能提供吗？返回格式是什么？"
+   - "需求中有管理后台/管理系统，谁来做界面？"
+   - "我的仓库叫 xxx，你的呢？我们需要分开还是共用？"
+```
+
+**协商要点**：
+- 确认端口不冲突
+- 确认 API 接口格式双方一致
+- 确认每个需求都有人负责
+- 如果有管理后台需求，确认谁做 UI 页面
+
+### Step 4: 更新计划
+
+根据协商结果，更新你的 `/workspace/shared/plans/$AGENT_ID.json`：
+- 调整端口（如果冲突）
+- 补充 api_needs/api_provides 的具体格式
+- 确保 subtasks 覆盖你负责的所有需求
+
+### 完成标志
+
+```
+BLUEPRINT_COMPLETE: 计划已写入 /workspace/shared/plans/$AGENT_ID.json
 ```
 """
