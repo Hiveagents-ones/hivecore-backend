@@ -1822,7 +1822,11 @@ class ContainerOrchestrator:
                 len(plan.edges),
             )
         except Exception as e:
-            logger.warning("AA plan_strategy failed: %s, using fallback", e)
+            import traceback
+            logger.warning(
+                "AA plan_strategy failed: %s, using fallback\n%s",
+                e, traceback.format_exc(),
+            )
             plan = self._fallback_assignment(intent, team_members)
 
         # --- Build TaskGraph ---
