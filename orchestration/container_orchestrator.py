@@ -4196,14 +4196,43 @@ class ContainerOrchestrator:
                     req_result.get("score", 0)
                     if isinstance(req_result, dict) else 0
                 )
+                # Gather specific fix suggestions from checks
+                # and recommendations that mention this requirement
+                fix_hints: list[str] = []
+                for chk in acceptance.get("checks", []):
+                    if (
+                        isinstance(chk, dict)
+                        and not chk.get("passed")
+                        and nid in chk.get("reason", "")
+                    ):
+                        fix_hints.append(chk["reason"][:300])
+                for rec in acceptance.get("recommendations", []):
+                    if isinstance(rec, str) and nid in rec:
+                        fix_hints.append(rec[:300])
+                    elif isinstance(rec, str) and (
+                        reason[:30] in rec
+                        or orig_req[:30] in rec
+                    ):
+                        fix_hints.append(rec[:300])
+
+                hints_section = ""
+                if fix_hints:
+                    hints_text = "\n".join(
+                        f"- {h}" for h in fix_hints[:5]
+                    )
+                    hints_section = (
+                        f"\n\n验收具体建议：\n{hints_text}"
+                    )
+
                 fix_req = (
                     f"[修复] {orig_req}\n\n"
-                    f"验收结果 (score={req_score}):\n{reason}\n\n"
+                    f"验收结果 (score={req_score}):\n{reason}"
+                    f"{hints_section}\n\n"
                     "修复指引：\n"
-                    "1. 根据上述验收反馈，分析是哪个行为不符合预期\n"
-                    "2. 定位关联的代码文件（不要猜，用 Grep/Read 确认）\n"
-                    "3. 最小化修改：只改导致这个行为异常的代码\n"
-                    "4. 修改后用 curl 或运行验证修复生效\n"
+                    "1. 根据上述验收反馈和具体建议，定位问题代码\n"
+                    "2. 用 Grep/Read 确认文件位置（不要猜）\n"
+                    "3. 最小化修改：只改导致异常的代码\n"
+                    "4. 修改后**必须重启服务**再用 curl 验证\n"
                     "5. 不要重写无关代码，不要重构目录结构"
                 )
                 fix_node = {**node, "requirement": fix_req}
