@@ -6618,14 +6618,15 @@ class ContainerOrchestrator:
             "2. 针对每个分歧提出解决建议\n"
             "3. 如果没有分歧，直接输出共识\n\n"
             "**仓库拆分原则**：\n"
-            "- 技术栈不同的模块应拆分为不同仓库（如 React 前端 vs Node 后端）\n"
-            "- 同一技术栈但由不同 Agent 负责的模块可以共享仓库\n"
-            "- 单 Agent 项目可以用 1 个仓库\n"
-            "- 每个仓库通过 agents 字段指定负责人\n\n"
+            "- 按**部署单元**拆分：前端一个仓库，后端一个仓库\n"
+            "- API 定义放在后端仓库中，前端通过 api_contracts 知道接口规范\n"
+            "- 多个 Agent 可以共享一个仓库（如前端+UIUX 共同开发 frontend）\n"
+            "- 一个 Agent 也可负责多个仓库（如前端 Agent 开发 user-app + admin-panel）\n"
+            "- 不要把 API 拆成独立仓库——API 属于后端\n\n"
             "**api_contracts 规则**：\n"
-            "- 如果有多个仓库，必须列出仓库之间的 API 调用契约\n"
-            "- 如果只有 1 个仓库，可以省略\n\n"
-            "**示例**（多 Agent + 前后端分离）：\n"
+            "- 多仓库时，列出仓库间的 API 调用契约\n"
+            "- 单仓库可省略\n\n"
+            "**示例**：\n"
             "```json\n"
             '{"repos": [\n'
             '  {"name": "frontend", "framework": "React", "port": 3000, '
@@ -6635,6 +6636,8 @@ class ContainerOrchestrator:
             '],\n'
             '"api_contracts": [\n'
             '  {"path": "/api/apps", "method": "GET", '
+            '"provider": "backend", "consumer": "frontend"},\n'
+            '  {"path": "/api/stats/track", "method": "POST", '
             '"provider": "backend", "consumer": "frontend"}\n'
             "]}\n"
             "```\n"

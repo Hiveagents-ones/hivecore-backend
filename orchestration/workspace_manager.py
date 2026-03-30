@@ -1541,19 +1541,30 @@ print(f'OK: {len(svcs)} 个服务定义有效')
 
 如果校验失败，修复 manifest 后重试。
 
-### Step 3: 提交
+### Step 3: 提交并推送
+
+先检查你的工作目录结构。如果有多个子目录各自包含 `.git`
+（例如 `frontend/`、`backend/`），需要对**每个子目录**分别操作：
 
 ```bash
+# 查看哪些子目录有 .git
+for d in */; do [ -d "$d/.git" ] && echo "REPO: $d"; done
+```
+
+对每个 git 仓库子目录执行：
+
+```bash
+cd <子目录>
 git add -A
 git status
 git commit -m "feat: 完成开发并通过自验证"
-```
-
-### Step 4: 推送（含冲突解决）
-
-```bash
 git push origin main
+cd ..
 ```
+
+如果只有一个仓库（当前目录就是 `.git`），直接在当前目录操作即可。
+
+### Step 4: 推送冲突解决
 
 如果 push 被拒绝（non-fast-forward）：
 
