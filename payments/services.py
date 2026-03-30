@@ -174,9 +174,9 @@ class AlipayService:
 
         try:
             return verify_with_rsa(
+                alipay_public_key,
                 unsigned_str,
                 sign,
-                alipay_public_key,
             )
         except Exception as e:
             logger.error(f"[Alipay] Signature verification failed: {e}")
