@@ -3847,7 +3847,8 @@ class ContainerOrchestrator:
         self._subtask_to_reqs.clear()
         self._req_to_subtasks.clear()
 
-        # Populate global task board
+        # Populate global task board — fix tasks may have multiple
+        # assigned agents (broadcast to all for cross-repo bugs).
         for node in nodes:
             nid = node.get("node_id", "")
             req_text = node.get("requirement", "")
@@ -3862,13 +3863,16 @@ class ContainerOrchestrator:
                 or node.get("agent_ids")
                 or []
             )
-            agent_id = agent_ids[0] if agent_ids else "unassigned"
-            meta = node.get("metadata", {}) or {}
-            role = meta.get("agent_name", agent_id)
-            task_item = TaskItem(task_id=nid, description=req_text)
-            self.task_board.assign_task_to_agent(task_item, agent_id, role)
+            for aid in (agent_ids or ["unassigned"]):
+                meta = node.get("metadata", {}) or {}
+                role = meta.get("agent_name", aid)
+                task_item = TaskItem(task_id=nid, description=req_text)
+                self.task_board.assign_task_to_agent(
+                    task_item, aid, role,
+                )
 
-        # Skip scaffold nodes (already done in round 1)
+        # Build per-agent fix task map — each agent gets all
+        # fix nodes they're assigned to (may be broadcast).
         agent_tasks_map: dict[str, list[dict]] = {}
         for node in work_nodes:
             nid = node.get("node_id", "")
@@ -3877,10 +3881,6 @@ class ContainerOrchestrator:
                 or node.get("agent_ids")
                 or []
             )
-            agent_id = aids[0] if aids else ""
-            if not agent_id or agent_id not in self._agent_instances:
-                continue
-
             req_text = node.get("requirement", "")
             if isinstance(req_text, dict):
                 req_text = (
@@ -3888,12 +3888,21 @@ class ContainerOrchestrator:
                     or req_text.get("notes")
                     or str(req_text)
                 )
-            task_dict = {
-                "task_id": nid,
-                "description": req_text,
-                "status": "pending",
-            }
-            agent_tasks_map.setdefault(agent_id, []).append(task_dict)
+            for agent_id in aids:
+                if not agent_id or agent_id not in self._agent_instances:
+                    continue
+                task_dict = {
+                    "task_id": nid,
+                    "description": (
+                        req_text + "\n\n"
+                        "**注意：只修改你自己仓库中的文件。"
+                        "如果问题不在你的仓库中，跳过此任务。**"
+                    ),
+                    "status": "pending",
+                }
+                agent_tasks_map.setdefault(agent_id, []).append(
+                    task_dict,
+                )
 
         # Append verify+deliver to each agent's fix tasks
         for aid, task_list in agent_tasks_map.items():
@@ -4239,7 +4248,25 @@ class ContainerOrchestrator:
                     "4. 修改后**必须重启服务**再用 curl 验证\n"
                     "5. 不要重写无关代码，不要重构目录结构"
                 )
-                fix_node = {**node, "requirement": fix_req}
+                # Broadcast fix to ALL agents — each agent can only
+                # push to their own repo, so repo isolation prevents
+                # cross-boundary modifications naturally.
+                all_agent_ids = list({
+                    aids[0]
+                    for n in nodes
+                    for aids in [
+                        n.get("assigned_agent_ids")
+                        or n.get("agent_ids")
+                        or []
+                    ]
+                    if aids
+                })
+                fix_node = {
+                    **node,
+                    "requirement": fix_req,
+                    "assigned_agent_ids": all_agent_ids,
+                    "agent_ids": all_agent_ids,
+                }
                 failed_nodes.append(fix_node)
 
         # Append anti-regression context to EVERY fix node:
