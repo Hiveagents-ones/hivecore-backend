@@ -784,12 +784,11 @@ PAYMENT_MIN_AMOUNT_CNY = Decimal(os.environ.get('PAYMENT_MIN_AMOUNT_CNY', '1.00'
 PAYMENT_MAX_AMOUNT_CNY = Decimal(os.environ.get('PAYMENT_MAX_AMOUNT_CNY', '10000.00'))
 WECHAT_PAY_ENABLED = os.environ.get('WECHAT_PAY_ENABLED', 'false').lower() == 'true'
 
-# Alipay credentials (local dev fallback)
-if not (USE_AWS or USE_ALIYUN):
-    ALIPAY_APP_ID = os.environ.get('ALIPAY_APP_ID', '')
-    ALIPAY_PRIVATE_KEY = os.environ.get('ALIPAY_PRIVATE_KEY', '')
-    ALIPAY_PLATFORM_PUBLIC_KEY = os.environ.get('ALIPAY_PLATFORM_PUBLIC_KEY', '')
-    ALIPAY_NOTIFY_URL = os.environ.get('ALIPAY_NOTIFY_URL', '')
+# Alipay credentials (from env vars; cloud KMS may override below)
+ALIPAY_APP_ID = os.environ.get('ALIPAY_APP_ID', '')
+ALIPAY_PRIVATE_KEY = os.environ.get('ALIPAY_PRIVATE_KEY', '')
+ALIPAY_PLATFORM_PUBLIC_KEY = os.environ.get('ALIPAY_PLATFORM_PUBLIC_KEY', '')
+ALIPAY_NOTIFY_URL = os.environ.get('ALIPAY_NOTIFY_URL', '')
 ALIPAY_SERVER_URL = os.environ.get(
     'ALIPAY_SERVER_URL',
     'https://openapi.alipay.com/gateway.do',
@@ -854,12 +853,13 @@ if USE_AWS or USE_ALIYUN:
     if _agent_llm_secret.get('AGENT_LLM_API_KEY'):
         os.environ.setdefault('MINIMAX_API_KEY', _agent_llm_secret['AGENT_LLM_API_KEY'])
 
-    # Alipay credentials from Secrets Manager
+    # Alipay credentials from Secrets Manager (override env vars if available)
     _alipay_secret = _get_secret('hivecore/alipay-credentials')
-    ALIPAY_APP_ID = _alipay_secret.get('app_id', '')
-    ALIPAY_PRIVATE_KEY = _alipay_secret.get('private_key', '')
-    ALIPAY_PLATFORM_PUBLIC_KEY = _alipay_secret.get('alipay_public_key', '')
-    ALIPAY_NOTIFY_URL = _alipay_secret.get('notify_url', '')
+    if _alipay_secret.get('app_id'):
+        ALIPAY_APP_ID = _alipay_secret['app_id']
+        ALIPAY_PRIVATE_KEY = _alipay_secret.get('private_key', '') or ALIPAY_PRIVATE_KEY
+        ALIPAY_PLATFORM_PUBLIC_KEY = _alipay_secret.get('alipay_public_key', '') or ALIPAY_PLATFORM_PUBLIC_KEY
+        ALIPAY_NOTIFY_URL = _alipay_secret.get('notify_url', '') or ALIPAY_NOTIFY_URL
 
     # Note: LLM keys (Agent LLM, Claude Code) are now loaded on-demand
     # via agentscope.scripts._llm_config from Secrets Manager:
