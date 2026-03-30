@@ -1275,6 +1275,22 @@ _AGENT_CLAUDE_MD = """\
 - origin 指向本地共享仓库，**不是 GitHub**，不要修改
 - 只 `git add` 你创建或修改的文件，不要 `git add -A`
 - 安装依赖后确认 node_modules/、__pycache__/ 等在 .gitignore 中
+
+## 团队协作（API 协商）
+
+你有 `ask_peer` 和 `list_peers` MCP 工具，用于跨仓库协作。
+
+**当你需要调用其他仓库的 API 时（你是 consumer）**：
+1. 先检查 `/workspace/shared/contracts/` 是否有该端点的详细 schema
+2. 如果有 → 按 schema 编码
+3. 如果没有或字段格式不明确 → `ask_peer` 问 provider：
+   "GET /api/apps 的返回格式是什么？字段名和类型？"
+4. 对方已实现 → 告诉你实际格式；未实现 → 告诉你计划格式
+5. 把协商结果写入 `/workspace/shared/contracts/` 供双方参考
+
+**当你实现了 API 端点时（你是 provider）**：
+1. 实现完成后，把实际的请求/响应 schema 写入 `/workspace/shared/contracts/`
+2. 如果和之前约定不一致，`ask_peer` 通知 consumer 约定已变更
 """
 
 _SCAFFOLD_CLAUDE_MD = """\
@@ -1366,7 +1382,21 @@ ls /workspace/shared/contracts/ 2>/dev/null && cat /workspace/shared/contracts/*
 
 调用 `get_learnings()` MCP 工具，了解之前的踩坑记录。
 
-### 4. 确认工作范围
+### 4. 确认 API 依赖
+
+如果你需要调用其他仓库的 API（你是 consumer）：
+
+```bash
+# 查看 contracts 中是否有详细 response schema
+cat /workspace/shared/contracts/api_spec.json 2>/dev/null
+```
+
+如果 contracts 只有 path/method 没有 response 字段格式：
+1. 用 `list_peers` 查看队友
+2. 用 `ask_peer` 问 provider："GET /api/apps 的返回字段名和类型是什么？"
+3. 把确认的格式写入 `/workspace/shared/contracts/` 供双方参考
+
+### 5. 确认工作范围
 
 总结你要做的事情，列出关键文件和端点，然后开始编码。
 """
@@ -1493,6 +1523,27 @@ VERIFY_COMPLETE: 服务验证通过
 ```
 VERIFY_FAILED: 简要错误原因
 ```
+
+### Step 7: 更新 API 契约（如果你是 provider）
+
+如果你实现了 API 端点，把实际的请求/响应格式写入共享目录，
+让 consumer 能按真实格式编码：
+
+```bash
+cat > /workspace/shared/contracts/my_api_schema.json << 'EOF'
+{
+  "endpoints": [
+    {
+      "path": "/api/apps",
+      "method": "GET",
+      "response": {"apps": [{"id": "string", "name": "string", "rating": 4.8}]}
+    }
+  ]
+}
+EOF
+```
+
+如果格式和之前约定的不一致，用 `ask_peer` 通知 consumer 变更内容。
 """
 
 _SKILL_DELIVER = """\
