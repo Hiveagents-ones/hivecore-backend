@@ -383,7 +383,12 @@ class DeliveryAnalyzer:
     def _call_anthropic(
         self, client, system_prompt: str, user_prompt: str,
     ) -> dict[str, Any]:
-        """Call Anthropic-compatible API with tool use."""
+        """Call Anthropic-compatible API with tool use.
+
+        Explicitly disables thinking/extended-thinking so that
+        tool_choice={"type":"any"} is accepted by all providers
+        (e.g. Zhipu GLM-4.7 rejects tool_choice in thinking mode).
+        """
         response = client.messages.create(
             model=self._model,
             system=system_prompt,
@@ -391,6 +396,7 @@ class DeliveryAnalyzer:
             max_tokens=4096,
             tools=[_DELIVERY_ANALYSIS_TOOL],
             tool_choice={"type": "any"},
+            thinking={"type": "disabled"},
         )
 
         for block in response.content:

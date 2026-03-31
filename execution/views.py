@@ -63,7 +63,7 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         status_filter = self.request.query_params.get('status')
         if status_filter:
             qs = qs.filter(status=status_filter)
-        return qs.select_related('project').order_by('round_number')
+        return qs.select_related('project').order_by('-created_at')
 
     @action(detail=True, methods=['get'])
     def status(self, request, pk=None):
@@ -822,7 +822,8 @@ class SuggestAgentsStreamView(APIView):
             import uuid as _uuid
             stream_id = str(_uuid.uuid4())
 
-        channel = f"suggest:{project_id}:{stream_id}"
+        from observability.centrifugo import make_channel
+        channel = make_channel("suggest", str(project_id), stream_id)
 
         user_id = str(request.user.pk) if request.user and request.user.is_authenticated else ''
         tenant_id = str(tenant.pk) if tenant else ''
@@ -2099,13 +2100,15 @@ class OrchestratorCallbackView(APIView):
         try:
             import redis as redis_lib
 
+            import os
             redis_url = os.environ.get("REDIS_URL", "")
             if redis_url:
                 r = redis_lib.from_url(redis_url)
                 import json as _json
 
+                from observability.centrifugo import make_channel
                 r.publish(
-                    f"execution:{execution_round_id}",
+                    make_channel("execution", execution_round_id),
                     _json.dumps({"type": "__relay_stop__"}),
                 )
                 r.close()
@@ -2129,6 +2132,7 @@ class OrchestratorCallbackView(APIView):
     @staticmethod
     def _delete_eci_container(container_group_id: str) -> None:
         """Best-effort delete an ECI container group."""
+        import os
         cloud_provider = os.environ.get("CLOUD_PROVIDER", "aws")
         try:
             if cloud_provider == "aliyun":

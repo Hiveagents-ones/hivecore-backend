@@ -1,0 +1,36 @@
+# HiveCore Staging Backend (Gunicorn) - systemd service
+# Deploy to: /etc/systemd/system/hivecore-staging.service
+# After update: sudo systemctl daemon-reload && sudo systemctl restart hivecore-staging
+#
+# Runs on port 8101 to coexist with production on 8001.
+
+[Unit]
+Description=HiveCore Staging Backend (Gunicorn)
+After=network.target redis.service postgresql.service
+Wants=redis.service
+
+[Service]
+Type=simple
+User=ec2-user
+Group=ec2-user
+WorkingDirectory=/opt/hivecore-backend
+Environment=DJANGO_SETTINGS_MODULE=backend.settings
+EnvironmentFile=/opt/hivecore-backend/.env.staging
+
+ExecStart=/opt/miniconda3/envs/venv-uv/bin/gunicorn backend.wsgi:application \
+    --bind 127.0.0.1:8101 \
+    --workers 2 \
+    --timeout 120 \
+    --access-logfile - \
+    --error-logfile -
+
+MemoryMax=2G
+
+Restart=always
+RestartSec=5
+
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

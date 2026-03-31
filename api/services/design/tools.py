@@ -872,6 +872,8 @@ async def design_prototype_tool(
                                 ),
                                 project_id=str(project_id),
                                 tenant_id=tenant_id,
+                                width=elem.get("w"),
+                                height=elem.get("h"),
                             )
                             logger.info(
                                 "[design] Dispatched image gen for %s",

@@ -111,20 +111,32 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
     def get_acceptance_report_url(self, obj) -> str | None:
         """Get acceptance report CDN URL.
 
+        Searches for acceptance/QA/validation report artifacts by multiple
+        naming conventions, preferring non-empty files.
+
         Returns:
             `str | None`:
                 CloudFront URL if stored in S3, artifact content API URL
-                as fallback, or None if no report exists
+                as fallback, or None if no report exists.
         """
-        artifact = obj.artifacts.filter(
+        from django.db.models import Q
+
+        candidates = obj.artifacts.filter(
             artifact_type='document',
-            file_path__startswith='reports/acceptance_report_',
-        ).order_by('-created_at').first()
-        if artifact and artifact.s3_key:
-            from .storage import get_cloudfront_url
-            return get_cloudfront_url(artifact.s3_key)
-        if artifact and artifact.content:
-            return f'/api/v1/execution/artifacts/{artifact.id}/content/'
+        ).filter(
+            Q(file_path__startswith='reports/acceptance_report_')
+            | Q(file_name__icontains='validation-report')
+            | Q(file_name__icontains='qa-report')
+            | Q(file_name__icontains='QA-VALIDATION')
+            | Q(file_name__icontains='acceptance_report')
+        ).order_by('-size_bytes', '-created_at')
+
+        for artifact in candidates:
+            if artifact.s3_key and artifact.size_bytes > 0:
+                from .storage import get_cloudfront_url
+                return get_cloudfront_url(artifact.s3_key)
+            if artifact.content:
+                return f'/api/v1/execution/artifacts/{artifact.id}/content/'
         return None
 
     def _get_usage_stats(self, obj):

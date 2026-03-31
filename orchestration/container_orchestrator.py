@@ -205,9 +205,10 @@ class ContainerSSEBridge:
             try:
                 payload = json.dumps(message)
 
-                client.publish(f"sse:{self.tenant_id}", payload)
+                from observability.centrifugo import make_channel
+                client.publish(make_channel("sse", self.tenant_id), payload)
                 client.publish(
-                    f"execution:{self.execution_round_id}", payload
+                    make_channel("execution", self.execution_round_id), payload
                 )
 
                 # History list for reconnection replay.
@@ -231,7 +232,7 @@ class ContainerSSEBridge:
                 cfg["client"].post(
                     cfg["url"],
                     json={
-                        "channel": f"execution:{self.execution_round_id}",
+                        "channel": make_channel("execution", self.execution_round_id),
                         "data": centrifugo_data,
                     },
                     headers={"Authorization": f"apikey {cfg['key']}"},
@@ -5672,7 +5673,8 @@ class ContainerOrchestrator:
             logger.info("No REDIS_URL — requirement watcher disabled")
             return
 
-        channel = f"execution:{self.execution_round_id}"
+        from observability.centrifugo import make_channel
+        channel = make_channel("execution", self.execution_round_id)
         logger.info("Requirement watcher subscribing to %s", channel)
 
         try:
@@ -9881,6 +9883,23 @@ def _unwrap_tool_input(data: Any) -> Any:
                 return json.loads(m.group())
             except (json.JSONDecodeError, ValueError):
                 pass
+
+    # Repair common LLM JSON errors:
+    #   "key": ,   → "key": null,   (empty value)
+    #   "key": }   → "key": null}   (trailing empty value)
+    fixed = _re.sub(r":\s*,", ": null,", raw)
+    fixed = _re.sub(r":\s*}", ": null}", fixed)
+    try:
+        return json.loads(fixed)
+    except (json.JSONDecodeError, ValueError):
+        m = _re.search(r"\{[\s\S]*\}", fixed)
+        if m:
+            try:
+                return json.loads(m.group())
+            except (json.JSONDecodeError, ValueError):
+                pass
+
+    logger.warning("_unwrap_tool_input: failed to parse raw_arguments (len=%d)", len(raw))
     return data
 
 

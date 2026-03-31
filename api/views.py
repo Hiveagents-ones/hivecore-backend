@@ -989,7 +989,8 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             selected_elements=selected_elements if selected_elements else None,
         )
 
-        channel = f"chat:{conversation.id}:{stream_id}"
+        from observability.centrifugo import make_channel
+        channel = make_channel("chat", str(conversation.id), stream_id)
         return Response({
             'stream_id': stream_id,
             'user_message': {

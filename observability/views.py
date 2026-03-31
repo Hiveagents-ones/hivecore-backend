@@ -164,8 +164,9 @@ class IngestUsageView(APIView):
             
             r = redis.from_url(redis_url)
             
-            # 1. 发布原始 usage 事件到 sse:{tenant.id}（保持兼容）
-            r.publish(f"sse:{tenant.id}", json.dumps({
+            # 1. 发布原始 usage 事件到 sse channel（保持兼容）
+            from observability.centrifugo import make_channel
+            r.publish(make_channel("sse", str(tenant.id)), json.dumps({
                 'type': 'usage',
                 'data': {
                     'id': str(usage.id),
@@ -194,7 +195,7 @@ class IngestUsageView(APIView):
                     total_calls = stats['total_calls'] or 0
 
                     # 发布 progress 事件（使用 'type' 而非 'event' 以匹配 _redis_stream 期望的格式）
-                    channel = f"execution:{execution_round_id}"
+                    channel = make_channel("execution", execution_round_id)
                     progress_data = {
                         'type': 'execution_progress',
                         'data': {
@@ -298,7 +299,8 @@ class IngestExecutionView(APIView):
             redis_url = getattr(settings, 'REDIS_URL', None)
             if redis_url:
                 r = redis.from_url(redis_url)
-                r.publish(f"sse:{tenant.id}", json.dumps({
+                from observability.centrifugo import make_channel
+                r.publish(make_channel("sse", str(tenant.id)), json.dumps({
                     'type': event_type,
                     'data': data
                 }))
@@ -357,7 +359,8 @@ class IngestTimelineView(APIView):
             redis_url = getattr(settings, 'REDIS_URL', None)
             if redis_url:
                 r = redis.from_url(redis_url)
-                r.publish(f"sse:{tenant.id}", json.dumps({
+                from observability.centrifugo import make_channel
+                r.publish(make_channel("sse", str(tenant.id)), json.dumps({
                     'type': event_type,
                     'data': data
                 }))
@@ -482,7 +485,8 @@ class IngestDecisionView(APIView):
             redis_url = getattr(settings, 'REDIS_URL', None)
             if redis_url:
                 r = redis.from_url(redis_url)
-                r.publish(f"sse:{tenant.id}", json.dumps({
+                from observability.centrifugo import make_channel
+                r.publish(make_channel("sse", str(tenant.id)), json.dumps({
                     'type': event_type,
                     'data': data
                 }))
@@ -713,7 +717,8 @@ class IngestAgentSelectionView(APIView):
             redis_url = getattr(settings, 'REDIS_URL', None)
             if redis_url:
                 r = redis.from_url(redis_url)
-                r.publish(f"sse:{tenant.id}", json.dumps({
+                from observability.centrifugo import make_channel
+                r.publish(make_channel("sse", str(tenant.id)), json.dumps({
                     'type': event_type,
                     'data': data
                 }))
@@ -874,7 +879,8 @@ class IngestExecutionLogView(APIView):
             redis_url = getattr(settings, 'REDIS_URL', None)
             if redis_url:
                 r = redis.from_url(redis_url)
-                r.publish(f"sse:{tenant.id}", json.dumps({
+                from observability.centrifugo import make_channel
+                r.publish(make_channel("sse", str(tenant.id)), json.dumps({
                     'type': event_type,
                     'data': data
                 }))
@@ -1104,8 +1110,10 @@ class CentrifugoTokenView(APIView):
         )
 
         ws_url = getattr(settings, 'CENTRIFUGO_WS_URL', '')
+        channel_prefix = getattr(settings, 'CENTRIFUGO_CHANNEL_PREFIX', '')
 
         return Response({
             'token': token,
             'ws_url': ws_url,
+            'channel_prefix': channel_prefix,
         })

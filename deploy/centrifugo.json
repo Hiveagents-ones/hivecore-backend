@@ -6,6 +6,7 @@
   "internal_port": 8601,
   "allowed_origins": [
     "https://bit.yisuitec.com",
+    "https://test.yisuitec.com",
     "http://localhost:5173"
   ],
   "namespaces": [

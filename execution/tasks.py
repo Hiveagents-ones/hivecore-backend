@@ -1565,7 +1565,8 @@ def suggest_agents_task(self, project_id, requirements, stream_id, user_id, tena
     import uuid
     from typing import Any
 
-    channel = f"suggest:{project_id}:{stream_id}"
+    from observability.centrifugo import make_channel
+    channel = make_channel("suggest", str(project_id), stream_id)
 
     def _publish(event_type: str, data: dict[str, Any]) -> None:
         """Publish an event to the Centrifugo channel (fire-and-forget)."""

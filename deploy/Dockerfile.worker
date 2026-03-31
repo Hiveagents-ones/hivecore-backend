@@ -49,9 +49,14 @@ HEALTHCHECK --interval=60s --timeout=30s --start-period=10s --retries=3 \
 # --concurrency: 并发数
 # --max-tasks-per-child: 每个子进程处理N个任务后重启（防止内存泄漏）
 # --max-memory-per-child: 内存限制（KB）
-CMD ["celery", "-A", "backend", "worker", \
-     "--loglevel=INFO", \
-     "--concurrency=2", \
-     "--max-tasks-per-child=10", \
-     "--max-memory-per-child=500000", \
-     "-Q", "celery,default,tenant.business,tenant.team,tenant.free"]
+# Queue names use HIVECORE_ENV prefix for staging/prod isolation.
+# HIVECORE_ENV defaults to "production" (no prefix).
+ENV HIVECORE_ENV=production
+CMD ["sh", "-c", "QUEUE_PREFIX=\"\"; \
+     if [ \"$HIVECORE_ENV\" != 'production' ]; then QUEUE_PREFIX=\"${HIVECORE_ENV}-\"; fi; \
+     celery -A backend worker \
+     --loglevel=INFO \
+     --concurrency=2 \
+     --max-tasks-per-child=10 \
+     --max-memory-per-child=500000 \
+     -Q ${QUEUE_PREFIX}celery,${QUEUE_PREFIX}default,${QUEUE_PREFIX}file_processing"]

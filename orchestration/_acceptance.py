@@ -1918,6 +1918,18 @@ const {{ chromium }} = require('playwright');
 
             data = tool_input if isinstance(tool_input, dict) else json.loads(tool_input)
 
+            # Detect unwrap failure: data still has raw_arguments but no score
+            if "raw_arguments" in data and "score" not in data:
+                import re as _re
+                raw_str = str(data["raw_arguments"])
+                score_match = _re.search(r'"score"\s*:\s*(\d+)', raw_str)
+                if score_match:
+                    logger.warning(
+                        "raw_arguments unwrap failed, extracting score "
+                        "via regex: %s", score_match.group(1),
+                    )
+                    return self._parse_acceptance_output(raw_str)
+
             # Normalise score to 0.0-1.0
             score = data.get("score", 0)
             if isinstance(score, (int, float)) and score > 1:

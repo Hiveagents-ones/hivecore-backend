@@ -1,0 +1,41 @@
+# HiveCore Staging Celery Worker - systemd service
+# Deploy to: /etc/systemd/system/celery-staging.service
+# After update: sudo systemctl daemon-reload && sudo systemctl restart celery-staging
+#
+# Consumes staging-prefixed queues only. Shares Redis with production but
+# queue names are isolated via HIVECORE_ENV=staging prefix.
+
+[Unit]
+Description=HiveCore Staging Celery Worker
+After=network.target redis.service postgresql.service
+Wants=redis.service
+
+[Service]
+Type=simple
+User=ec2-user
+Group=ec2-user
+WorkingDirectory=/opt/hivecore-backend
+Environment=DJANGO_SETTINGS_MODULE=backend.settings
+Environment=DJANGO_ALLOW_ASYNC_UNSAFE=true
+Environment=C_FORCE_ROOT=0
+EnvironmentFile=/opt/hivecore-backend/.env.staging
+
+ExecStart=/bin/bash -c '/opt/miniconda3/envs/venv-uv/bin/celery -A backend worker \
+    --loglevel=INFO \
+    --concurrency=2 \
+    --max-tasks-per-child=5 \
+    --max-memory-per-child=300000 \
+    -Q staging-default,staging-file_processing \
+    -n staging-worker@%%h \
+    --without-mingle --without-gossip'
+
+MemoryMax=3G
+
+Restart=always
+RestartSec=5
+
+TimeoutStopSec=900
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

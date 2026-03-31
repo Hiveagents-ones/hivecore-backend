@@ -205,7 +205,7 @@ DESIGN_SYSTEM_PROMPT = """你是一个专业的视觉设计师助手。你的任
 - **text**: 文本 (x, y, text, fontSize, fontFamily, fontWeight, fill, textAlign)
 - **button**: 按钮 (x, y, w, h, text, fill, textColor, cornerRadius, fontSize)
 - **input**: 输入框 (x, y, w, h, placeholder, borderColor, borderWidth, cornerRadius, fontSize)
-- **image**: 图片占位符 (x, y, w, h, placeholder, borderColor)
+- **image**: AI 生图占位 (x, y, w, h, placeholder, borderColor)。**placeholder 必须详细描述图片内容**，系统会自动用 AI 生成真实图片替换。w/h 决定生成图片的尺寸
 - **icon**: 图标占位符 (x, y, size, name, fill)
 - **line**: 线条 (x1, y1, x2, y2, stroke, strokeWidth)
 - **circle**: 圆形 (cx, cy, r, fill, stroke, strokeWidth)
@@ -225,9 +225,10 @@ DESIGN_SYSTEM_PROMPT = """你是一个专业的视觉设计师助手。你的任
 - **每个可见元素都必须输出**
 - **使用合理的布局**，元素对齐整齐，间距一致
 - **典型页面应有 20-50 个元素**
-- **善用基础图形组合**：用 rect + circle + line 构建任意形状，用 text 标注信息，用 image 做图片占位
+- **善用基础图形组合**：用 rect + circle + line 构建形状，用 text 标注信息
+- **需要真实图片效果时（产品照片、插画、人物、场景等），务必使用 image 元素**，在 placeholder 中用详细的自然语言描述图片内容（如"暖棕色调的咖啡拉花特写，俯拍视角，柔和自然光"），系统会自动生成 AI 图片替换占位符
 - 对于 UI 类需求：按钮用 button，输入框用 input，文本用 text
-- 对于非 UI 类需求（海报、服装、LOGO 等）：灵活组合 rect、circle、line、text 来绘制和表达
+- 对于非 UI 类需求（海报、服装、LOGO 等）：结合 image（AI 生图）+ rect/circle/line/text（图形排版）来表达
 
 ## 重要规则
 

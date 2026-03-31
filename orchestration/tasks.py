@@ -71,7 +71,8 @@ async def _relay_until_done(execution_round_id: str) -> dict:
     if not client:
         return {"relayed": 0, "reason": "centrifugo_disabled"}
 
-    channel = f"execution:{execution_round_id}"
+    from observability.centrifugo import make_channel
+    channel = make_channel("execution", execution_round_id)
     relayed = 0
 
     try:
@@ -268,8 +269,9 @@ def check_stale_executions() -> dict:
             redis_url = os.environ.get("REDIS_URL", "")
             if redis_url:
                 r_conn = redis_lib.from_url(redis_url)
+                from observability.centrifugo import make_channel
                 r_conn.publish(
-                    f"execution:{execution_round_id}",
+                    make_channel("execution", execution_round_id),
                     json.dumps({"type": "__relay_stop__"}),
                 )
                 r_conn.close()
@@ -389,7 +391,8 @@ async def _execute_a2a_async(
     # Update project status to in_progress + working phase
     project.status = "in_progress"
     project.phase = "working"
-    project.save(update_fields=["status", "phase"])
+    project.latest_execution_round_id = str(execution_round.id)
+    project.save(update_fields=["status", "phase", "latest_execution_round_id"])
 
     sse = SSEBridge(
         execution_round_id=execution_round_id,
@@ -1224,7 +1227,8 @@ async def _relay_redis_to_centrifugo(
     if not client:
         return
 
-    channel = f"execution:{execution_round_id}"
+    from observability.centrifugo import make_channel
+    channel = make_channel("execution", execution_round_id)
 
     try:
         import redis as redis_lib

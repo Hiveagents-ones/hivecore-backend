@@ -120,13 +120,15 @@ def publish_event(
         if execution_round_id:
             message['execution_round_id'] = execution_round_id
 
+        from observability.centrifugo import make_channel
+
         # Publish to tenant channel (Redis)
-        channel = f"sse:{tenant_id}"
+        channel = make_channel("sse", tenant_id)
         client.publish(channel, json.dumps(message))
 
         # Also publish to execution-specific channel if provided (Redis)
         if execution_round_id:
-            exec_channel = f"execution:{execution_round_id}"
+            exec_channel = make_channel("execution", execution_round_id)
             client.publish(exec_channel, json.dumps(message))
 
         # Dual-write to Centrifugo
@@ -136,11 +138,11 @@ def publish_event(
         if execution_round_id:
             centrifugo_data['execution_round_id'] = execution_round_id
             _publish_to_centrifugo(
-                f"execution:{execution_round_id}",
+                make_channel("execution", execution_round_id),
                 centrifugo_data,
             )
         # Publish to tenant-level observability channel
-        _publish_to_centrifugo(f"sse:{tenant_id}", centrifugo_data)
+        _publish_to_centrifugo(make_channel("sse", tenant_id), centrifugo_data)
 
         return True
 
@@ -1252,17 +1254,19 @@ def publish_design_event(
         if project_id:
             message['project_id'] = project_id
 
+        from observability.centrifugo import make_channel
+
         # Publish to design session channel (Redis)
-        channel = f"design:{design_session_id}"
+        channel = make_channel("design", design_session_id)
         client.publish(channel, json.dumps(message))
 
         # Also publish to tenant channel for monitoring (Redis)
-        tenant_channel = f"sse:{tenant_id}"
+        tenant_channel = make_channel("sse", tenant_id)
         client.publish(tenant_channel, json.dumps(message))
 
         # Dual-write to Centrifugo
         _publish_to_centrifugo(
-            f"design:{design_session_id}",
+            make_channel("design", design_session_id),
             {'type': event_type, **data},
         )
 

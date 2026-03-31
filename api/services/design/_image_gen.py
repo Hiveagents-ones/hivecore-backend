@@ -133,15 +133,24 @@ async def generate_image_prompt(
 # MiniMax image generation
 # ---------------------------------------------------------------------------
 
+def _snap_to_8(value: int, lo: int = 512, hi: int = 2048) -> int:
+    """Clamp *value* into [lo, hi] and round to nearest multiple of 8."""
+    return max(lo, min(hi, round(value / 8) * 8))
+
+
 async def generate_image(
     prompt: str,
-    aspect_ratio: str = "3:4",
+    width: int | None = None,
+    height: int | None = None,
 ) -> str | None:
     """Call MiniMax image-01 to generate an image.
 
     Args:
         prompt: The image generation prompt.
-        aspect_ratio: Aspect ratio string (e.g. "3:4", "1:1").
+        width: Desired width in px (512-2048, multiples of 8).
+        height: Desired height in px (512-2048, multiples of 8).
+            When both are provided the API uses exact pixel size;
+            otherwise falls back to aspect_ratio "1:1".
 
     Returns:
         The image URL, or None on failure.
@@ -151,6 +160,19 @@ async def generate_image(
         logger.warning("[image_gen] No MiniMax API key available")
         return None
 
+    payload: dict[str, Any] = {
+        "model": "image-01",
+        "prompt": prompt,
+        "n": 1,
+        "prompt_optimizer": True,
+    }
+
+    if width and height:
+        payload["width"] = _snap_to_8(width)
+        payload["height"] = _snap_to_8(height)
+    else:
+        payload["aspect_ratio"] = "1:1"
+
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(
@@ -159,12 +181,7 @@ async def generate_image(
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
                 },
-                json={
-                    "model": "image-01",
-                    "prompt": prompt,
-                    "aspect_ratio": aspect_ratio,
-                    "n": 1,
-                },
+                json=payload,
             )
             data = resp.json()
             status_code = data.get("base_resp", {}).get("status_code", -1)
@@ -191,7 +208,8 @@ async def generate_image_for_element(
     placeholder: str,
     project_desc: str,
     previous_prompts: list[str],
-    aspect_ratio: str = "3:4",
+    width: int | None = None,
+    height: int | None = None,
 ) -> dict[str, Any]:
     """Full pipeline: flash LLM → image prompt → MiniMax image generation.
 
@@ -200,7 +218,8 @@ async def generate_image_for_element(
         placeholder: The image element's placeholder description.
         project_desc: Full project requirement description.
         previous_prompts: Previously generated prompts for consistency.
-        aspect_ratio: Image aspect ratio.
+        width: Element width in px (passed to MiniMax for exact sizing).
+        height: Element height in px.
 
     Returns:
         dict with keys: element_id, prompt, image_url (or None).
@@ -214,7 +233,7 @@ async def generate_image_for_element(
         "[image_gen] Element %s prompt: %s", element_id, prompt[:100],
     )
 
-    image_url = await generate_image(prompt, aspect_ratio=aspect_ratio)
+    image_url = await generate_image(prompt, width=width, height=height)
     logger.info(
         "[image_gen] Element %s url: %s",
         element_id,

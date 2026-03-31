@@ -6,11 +6,11 @@ Centrifugo acts as a dedicated real-time message broker, decoupling connection
 management from Django's request-response cycle.
 
 Usage:
-    from observability.centrifugo import get_centrifugo_client
+    from observability.centrifugo import get_centrifugo_client, make_channel
 
     client = get_centrifugo_client()
     if client:
-        client.publish("execution:round-123", {"status": "running"})
+        client.publish(make_channel("execution", round_id), {"status": "running"})
 """
 import json
 import logging
@@ -24,6 +24,38 @@ logger = logging.getLogger(__name__)
 # Module-level singleton
 _client = None
 _client_initialized = False
+
+
+def _get_channel_prefix() -> str:
+    """Return the environment-aware channel prefix.
+
+    Returns:
+        `str`:
+            Prefix string, e.g. "staging." or "" for production.
+    """
+    return getattr(settings, 'CENTRIFUGO_CHANNEL_PREFIX', '')
+
+
+def make_channel(namespace: str, *parts: str) -> str:
+    """Build a Centrifugo channel name with environment prefix.
+
+    Ensures staging and production channels never collide when sharing
+    the same Centrifugo instance.
+
+    Args:
+        namespace (`str`):
+            Channel namespace (e.g. "execution", "sse", "chat").
+        *parts (`str`):
+            Channel identifier parts joined by ":".
+
+    Returns:
+        `str`:
+            Full channel name, e.g. "staging.execution:round-123" or
+            "execution:round-123" (production).
+    """
+    prefix = _get_channel_prefix()
+    suffix = ':'.join(parts)
+    return f"{prefix}{namespace}:{suffix}"
 
 
 def get_centrifugo_client():

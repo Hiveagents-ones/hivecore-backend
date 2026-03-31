@@ -22,14 +22,15 @@ Environment=DJANGO_ALLOW_ASYNC_UNSAFE=true
 Environment=C_FORCE_ROOT=0
 Environment=HOME=/home/ec2-user
 Environment=PATH=/home/ec2-user/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+EnvironmentFile=/opt/hivecore/.env
 
-ExecStart=/opt/hivecore/venv-uv/bin/celery -A backend worker \
+ExecStart=/bin/bash -c '/opt/hivecore/venv-uv/bin/celery -A backend worker \
     --loglevel=INFO \
     --concurrency=4 \
     --max-tasks-per-child=5 \
     --max-memory-per-child=300000 \
-    -Q default,file_processing \
-    --without-mingle --without-gossip
+    -Q ${HIVECORE_ENV:+${HIVECORE_ENV}-}default,${HIVECORE_ENV:+${HIVECORE_ENV}-}file_processing \
+    --without-mingle --without-gossip'
 
 # Memory limit as safety net — machine has 8GB, gunicorn uses ~600MB
 MemoryMax=6G

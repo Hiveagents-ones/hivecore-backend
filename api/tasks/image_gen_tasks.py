@@ -36,12 +36,14 @@ def generate_design_image(
     previous_prompts: list[str],
     project_id: str,
     tenant_id: str,
+    width: int | None = None,
+    height: int | None = None,
 ) -> None:
     """Generate a real image for a design element placeholder.
 
     Steps:
       1. Call flash LLM to create a consistent image generation prompt.
-      2. Call MiniMax image-01 to generate the image.
+      2. Call MiniMax image-01 to generate the image (using element size).
       3. Update the element in DesignSession.current_state with imageUrl.
       4. Push an SSE ``element update`` event so the frontend swaps the
          placeholder for the real image in real time.
@@ -55,6 +57,8 @@ def generate_design_image(
             (for style consistency).
         project_id: Project ID (for SSE channel).
         tenant_id: Tenant UUID (for SSE channel).
+        width: Element width in design pixels.
+        height: Element height in design pixels.
     """
     import asyncio
 
@@ -69,6 +73,8 @@ def generate_design_image(
                 previous_prompts=previous_prompts,
                 project_id=project_id,
                 tenant_id=tenant_id,
+                width=width,
+                height=height,
             )
         )
     finally:
@@ -84,6 +90,8 @@ async def _run(
     previous_prompts: list[str],
     project_id: str,
     tenant_id: str,
+    width: int | None = None,
+    height: int | None = None,
 ) -> None:
     from api.models import DesignSession
     from api.services.design._image_gen import (
@@ -96,6 +104,8 @@ async def _run(
         placeholder=placeholder,
         project_desc=project_desc,
         previous_prompts=previous_prompts,
+        width=width,
+        height=height,
     )
 
     image_url = result.get("image_url")

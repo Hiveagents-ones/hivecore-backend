@@ -1,0 +1,42 @@
+# HiveCore Staging Celery Chat Worker (gevent) - systemd service
+# Deploy to: /etc/systemd/system/celery-chat-staging.service
+# After update: sudo systemctl daemon-reload && sudo systemctl restart celery-chat-staging
+#
+# Gevent worker for staging chat/suggest tasks. Queue name is hardcoded to
+# staging-chat since this service is exclusively for the staging environment.
+
+[Unit]
+Description=HiveCore Staging Celery Chat Worker (gevent)
+After=network.target redis.service postgresql.service
+Wants=redis.service
+
+[Service]
+Type=simple
+User=ec2-user
+Group=ec2-user
+WorkingDirectory=/opt/hivecore-backend
+Environment=DJANGO_SETTINGS_MODULE=backend.settings
+Environment=DJANGO_ALLOW_ASYNC_UNSAFE=true
+Environment=C_FORCE_ROOT=0
+Environment=CELERY_WORKER_POOL=gevent
+EnvironmentFile=/opt/hivecore-backend/.env.staging
+
+ExecStart=/bin/bash -c '/opt/miniconda3/envs/venv-uv/bin/celery -A backend worker \
+    --loglevel=INFO \
+    -Q staging-chat \
+    -c 16 \
+    -P gevent \
+    -n staging-chat-worker@%%h \
+    --max-memory-per-child=512000 \
+    --without-mingle --without-gossip'
+
+MemoryMax=2G
+
+Restart=always
+RestartSec=5
+
+TimeoutStopSec=900
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target
