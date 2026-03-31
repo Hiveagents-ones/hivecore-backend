@@ -1446,15 +1446,16 @@ ls /workspace/shared/contracts/ 2>/dev/null && cat /workspace/shared/contracts/*
 - 你需要调用的 API 端点（作为 consumer）
 - 请求/响应格式
 
-### 3. 读取验收标准
+### 3. 读取需求和验收标准
 
 ```bash
-cat /workspace/shared/acceptance_criteria.json 2>/dev/null || echo "无验收标准"
+cat /workspace/shared/requirements.json 2>/dev/null || echo "无需求文件"
 ```
 
 理解：
-- 你负责的需求对应哪些具体检查项
-- 验收时会用这些条件逐条验证，务必全部满足
+- 每条需求的 content（要做什么）和 delivery_standards（验收标准）
+- 验收时会按 delivery_standards 逐条检查，务必全部满足
+- 重点关注你负责的需求
 
 ### 4. 读取团队经验
 

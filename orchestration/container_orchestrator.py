@@ -1510,6 +1510,10 @@ class ContainerOrchestrator:
         }
         self._requirements_data = requirements_data
 
+        # Write requirements to shared dir so agents and acceptance
+        # validator can read the authoritative delivery standards.
+        self._write_requirements_to_shared(requirements_data)
+
         # 4. Fetch team members
         team_members = await self.api_client.get_team_members(
             self.project_id
@@ -6323,52 +6327,51 @@ class ContainerOrchestrator:
                             break
         return None
 
-    def _generate_acceptance_criteria(self) -> list[dict]:
-        """Generate acceptance criteria deterministically from requirements.
+    def _write_requirements_to_shared(
+        self, requirements_data: list[dict],
+    ) -> None:
+        """Write requirements with delivery standards to shared dir.
 
-        Each actionable requirement produces one entry with concrete
-        checks derived from its content and delivery standards.  No LLM
-        call — pure string extraction.
+        Creates ``/workspace/shared/requirements.json`` as the single
+        source of truth for both agents and acceptance validation.
 
-        Returns:
-            List of ``{"req_id": ..., "checks": [...]}`` dicts.
+        Args:
+            requirements_data: Raw requirements from API.
         """
-        reqs = getattr(self, "_requirements_data", None) or []
-        criteria: list[dict] = []
-        for req in reqs:
+        out: list[dict] = []
+        for req in requirements_data:
             if req.get("type") != "requirement":
                 continue
-            req_id = f"req-{req['id']}"
-            content = req.get("content", "")
-            if not content:
-                continue
-
-            checks: list[str] = []
-
-            # Extract delivery standards as checks
             standards = req.get("delivery_standards", [])
+            std_texts = []
             for s in standards:
                 text = (
                     s.get("content", "") if isinstance(s, dict)
                     else str(s)
                 )
                 if text:
-                    checks.append(text.strip())
-
-            # If no delivery standards, derive a check from
-            # the requirement content itself.
-            if not checks:
-                # Truncate long content to a reasonable check
-                check_text = content[:150].strip()
-                if check_text:
-                    checks.append(f"验证：{check_text}")
-
-            criteria.append({
-                "req_id": req_id,
-                "checks": checks,
+                    std_texts.append(text.strip())
+            out.append({
+                "req_id": f"req-{req['id']}",
+                "content": req.get("content", ""),
+                "delivery_standards": std_texts,
             })
 
-        return criteria
+        if not out:
+            return
+
+        req_path = os.path.join(self._shared_dir, "requirements.json")
+        os.makedirs(self._shared_dir, exist_ok=True)
+        try:
+            with open(req_path, "w", encoding="utf-8") as f:
+                json.dump(out, f, ensure_ascii=False, indent=2)
+            logger.info(
+                "Wrote requirements.json: %d requirements", len(out),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to write requirements.json: %s", exc,
+            )
 
     async def _run_consensus(
         self,
@@ -7019,25 +7022,11 @@ class ContainerOrchestrator:
                         contracts, f, ensure_ascii=False, indent=2,
                     )
 
-            # Generate acceptance_criteria deterministically from
-            # requirements — no LLM needed.
-            criteria = self._generate_acceptance_criteria()
-            if criteria:
-                criteria_path = os.path.join(
-                    self._shared_dir, "acceptance_criteria.json",
-                )
-                with open(criteria_path, "w", encoding="utf-8") as f:
-                    json.dump(
-                        criteria, f, ensure_ascii=False, indent=2,
-                    )
-
             logger.info(
-                "Consensus: wrote %s (%d repos, %d contracts, "
-                "%d acceptance criteria)",
+                "Consensus: wrote %s (%d repos, %d contracts)",
                 spec_name,
                 len(consensus.get("repos", [])),
                 len(contracts),
-                len(criteria),
             )
         except Exception as exc:
             logger.warning(
