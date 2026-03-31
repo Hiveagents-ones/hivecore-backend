@@ -6604,8 +6604,9 @@ class ContainerOrchestrator:
                                         "pages": {
                                             "type": "array",
                                             "description": (
-                                                "前端仓库必填：页面/路由列表。"
-                                                "后端仓库可省略。"
+                                                "前端仓库必填，不可省略。"
+                                                "列出所有页面路由，包括"
+                                                "管理后台页面。"
                                             ),
                                             "items": {
                                                 "type": "object",
@@ -6647,9 +6648,8 @@ class ContainerOrchestrator:
                                         "response_schema": {
                                             "type": "object",
                                             "description": (
-                                                "响应体结构，key 为字段名，"
-                                                "value 为类型（string/"
-                                                "number/boolean/array/object）"
+                                                "必填。响应体结构，"
+                                                "key 为字段名，value 为类型"
                                             ),
                                         },
                                     },
@@ -6658,7 +6658,8 @@ class ContainerOrchestrator:
                             "acceptance_criteria": {
                                 "type": "array",
                                 "description": (
-                                    "每条需求的可验证验收条件"
+                                    "必填。每条需求都必须有一条。"
+                                    "N 条需求 → N 条 criteria。"
                                 ),
                                 "items": {
                                     "type": "object",
@@ -6772,25 +6773,28 @@ class ContainerOrchestrator:
             "- 只要有后端 API，就必须规划管理后台（admin）页面\n"
             "- 管理后台 UI 由前端 Agent 负责，后端 Agent 提供 CRUD API\n"
             "- api_contracts 中必须包含管理后台所需的接口\n\n"
-            "**pages 规则**：\n"
-            "- 前端仓库**必须**列出所有页面/路由（route + description）\n"
-            "- 管理后台的页面也要列出（如 /admin/apps, /admin/stats）\n\n"
-            "**api_contracts 规则**：\n"
-            "- 多仓库时，列出仓库间的 API 调用契约\n"
-            "- 每个契约包含 response_schema（字段名+类型），"
-            "避免前后端字段不一致\n"
-            "- 单仓库可省略\n\n"
-            "**acceptance_criteria 规则**：\n"
-            "- 每条需求对应 1-3 个可验证的检查项\n"
-            "- 检查项要具体可执行（如「访问 /admin/apps 能看到应用列表」"
-            "「POST /api/apps 返回 201」），不能是模糊描述\n\n"
-            "**示例**：\n"
+            "**pages 规则（必填，不可省略）**：\n"
+            "- 前端仓库**必须**列出所有页面/路由\n"
+            "- 用户面向的页面 + 管理后台页面都要列出\n"
+            "- 缺少 pages 会导致前端 Agent 遗漏页面\n\n"
+            "**api_contracts 规则（必填，不可省略）**：\n"
+            "- 列出前后端之间**每一个** API 调用\n"
+            "- 每个契约必须包含 response_schema（字段名+类型）\n"
+            "- 缺少 response_schema 会导致前后端字段不一致\n\n"
+            "**acceptance_criteria 规则（必填，不可省略）**：\n"
+            "- **每条需求都必须有**对应的 acceptance_criteria\n"
+            "- 需求有 N 条，acceptance_criteria 就必须有 N 条\n"
+            "- 每条包含 1-3 个具体可验证的 checks\n"
+            "- checks 要可执行：「访问 URL 看到 X」"
+            "「POST /api/x 返回 201」\n\n"
+            "**示例**（2 个需求 → 2 条 acceptance_criteria）：\n"
             "```json\n"
             '{"repos": [\n'
             '  {"name": "frontend", "framework": "React", '
             '"port": 3000, "agents": ["frontend-dev"],\n'
             '   "pages": [\n'
             '     {"route": "/", "description": "应用列表首页"},\n'
+            '     {"route": "/app/:id", "description": "应用详情"},\n'
             '     {"route": "/admin/apps", '
             '"description": "管理后台-应用管理"}\n'
             "   ]},\n"
@@ -6801,12 +6805,19 @@ class ContainerOrchestrator:
             '  {"path": "/api/apps", "method": "GET", '
             '"provider": "backend", "consumer": "frontend",\n'
             '   "response_schema": {"items": [{"id": "number", '
-            '"name": "string", "rating": "number"}]}}\n'
+            '"name": "string", "rating": "number"}]}},\n'
+            '  {"path": "/api/apps/:id", "method": "GET", '
+            '"provider": "backend", "consumer": "frontend",\n'
+            '   "response_schema": {"id": "number", '
+            '"name": "string", "screenshots": ["string"]}}\n'
             "],\n"
             '"acceptance_criteria": [\n'
             '  {"req_id": "req-1", "checks": ['
             '"访问 / 显示应用列表", '
-            '"列表包含图标/评分/安装按钮"]}\n'
+            '"列表包含图标/评分/安装按钮"]},\n'
+            '  {"req_id": "req-2", "checks": ['
+            '"点击应用弹出详情", '
+            '"详情包含截图和评论"]}\n'
             "]}\n"
             "```\n"
         )
