@@ -371,6 +371,7 @@ class FileSerializer(serializers.ModelSerializer):
             "size",
             "mime_type",
             "url",
+            "s3_key",
             "thumbnail_url",
             "description",
             "content_status",
@@ -378,10 +379,50 @@ class FileSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "content_status", "created_at", "updated_at"]
+        read_only_fields = ["id", "s3_key", "content_status", "created_at", "updated_at"]
 
     def get_path(self, obj):
         return obj.get_path()
+
+
+class TenantFileSerializer(serializers.ModelSerializer):
+    """Serializer for tenant-level file listing with project name."""
+
+    path = serializers.SerializerMethodField()
+    project_name = serializers.SerializerMethodField()
+    uploaded_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = File
+        fields = [
+            "id",
+            "project",
+            "project_name",
+            "folder",
+            "name",
+            "file_type",
+            "size",
+            "mime_type",
+            "url",
+            "s3_key",
+            "thumbnail_url",
+            "content_status",
+            "path",
+            "uploaded_by",
+            "uploaded_by_name",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+    def get_path(self, obj):
+        return obj.get_path()
+
+    def get_project_name(self, obj):
+        return obj.project.name if obj.project else None
+
+    def get_uploaded_by_name(self, obj):
+        return obj.uploaded_by.username if obj.uploaded_by else None
 
 
 class FolderSerializer(serializers.ModelSerializer):

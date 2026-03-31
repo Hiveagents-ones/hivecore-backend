@@ -753,6 +753,14 @@ class File(models.Model):
     size = models.BigIntegerField(default=0, verbose_name="File size in bytes")
     mime_type = models.CharField(max_length=100, blank=True, verbose_name="MIME type")
     url = models.URLField(blank=True, verbose_name="File URL or path")
+    s3_key = models.CharField(
+        max_length=500, blank=True, db_index=True,
+        verbose_name="Cloud storage object key",
+    )
+    uploaded_by = models.ForeignKey(
+        "auth.User", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="uploaded_files", verbose_name="Uploaded by user",
+    )
     thumbnail_url = models.URLField(blank=True, verbose_name="Thumbnail URL")
     description = models.TextField(blank=True, verbose_name="File description")
     # Content extraction fields

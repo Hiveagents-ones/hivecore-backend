@@ -1,6 +1,8 @@
 """Tenant views."""
 
 from rest_framework import status
+from rest_framework.generics import ListAPIView
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
@@ -173,4 +175,132 @@ class QuotaView(APIView):
             },
             'monthly_credits': limits.monthly_credits,
             'support_response_hours': limits.support_response_hours,
+        })
+
+
+class TenantFileListView(ListAPIView):
+    """List all files across projects for current tenant.
+
+    Supports filtering by project, file_type, search, and ordering.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get_serializer_class(self):
+        from api.serializers import TenantFileSerializer
+        return TenantFileSerializer
+
+    def get_queryset(self):
+        from api.models import File
+
+        tenant = getattr(self.request, 'tenant', None)
+        if not tenant:
+            return File.objects.none()
+
+        qs = File.objects.filter(
+            project__tenant=tenant,
+        ).select_related('project', 'folder', 'uploaded_by')
+
+        # Filters
+        project_id = self.request.query_params.get('project')
+        if project_id:
+            qs = qs.filter(project_id=project_id)
+
+        file_type = self.request.query_params.get('file_type')
+        if file_type:
+            qs = qs.filter(file_type=file_type)
+
+        search = self.request.query_params.get('search')
+        if search:
+            qs = qs.filter(name__icontains=search)
+
+        # Ordering
+        ordering = self.request.query_params.get('ordering', '-created_at')
+        allowed_orderings = {
+            'name', '-name', 'size', '-size',
+            'created_at', '-created_at', 'updated_at', '-updated_at',
+        }
+        if ordering in allowed_orderings:
+            qs = qs.order_by(ordering)
+        else:
+            qs = qs.order_by('-created_at')
+
+        return qs
+
+
+class TenantStorageView(APIView):
+    """Get tenant storage overview with breakdown by project and file type."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        tenant = getattr(request, 'tenant', None)
+        if not tenant:
+            return Response(
+                {'error': 'No tenant found'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        from django.db.models import Sum, Count
+        from api.models import File
+        from .tier_config import get_tier_limits
+
+        limits = get_tier_limits(tenant.tier)
+
+        base_qs = File.objects.filter(project__tenant=tenant)
+
+        # Total
+        total_stats = base_qs.aggregate(
+            used_bytes=Sum('size'),
+            file_count=Count('id'),
+        )
+        used_bytes = total_stats['used_bytes'] or 0
+        file_count = total_stats['file_count'] or 0
+        limit_bytes = limits.max_storage_bytes
+
+        # By project
+        by_project_qs = (
+            base_qs
+            .values('project__id', 'project__name')
+            .annotate(used_bytes=Sum('size'), file_count=Count('id'))
+            .order_by('-used_bytes')
+        )
+        by_project = [
+            {
+                'project_id': row['project__id'],
+                'project_name': row['project__name'],
+                'used_bytes': row['used_bytes'] or 0,
+                'file_count': row['file_count'],
+            }
+            for row in by_project_qs
+        ]
+
+        # By type
+        by_type_qs = (
+            base_qs
+            .values('file_type')
+            .annotate(used_bytes=Sum('size'), file_count=Count('id'))
+            .order_by('-used_bytes')
+        )
+        by_type = [
+            {
+                'file_type': row['file_type'],
+                'used_bytes': row['used_bytes'] or 0,
+                'file_count': row['file_count'],
+            }
+            for row in by_type_qs
+        ]
+
+        return Response({
+            'total': {
+                'used_bytes': used_bytes,
+                'limit_bytes': limit_bytes,
+                'file_count': file_count,
+                'usage_percentage': round(
+                    used_bytes / limit_bytes * 100, 2,
+                ) if limit_bytes > 0 else 0,
+            },
+            'file_size_limit_bytes': limits.max_file_size_bytes,
+            'by_project': by_project,
+            'by_type': by_type,
         })

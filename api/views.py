@@ -1823,6 +1823,22 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # Quota guards
+        tenant = getattr(request, "tenant", None)
+        if tenant:
+            from tenants.guards import check_file_size, check_storage_limit
+
+            allowed, msg = check_file_size(tenant, size)
+            if not allowed:
+                return Response(
+                    {"error": msg}, status=status.HTTP_403_FORBIDDEN,
+                )
+            allowed, msg = check_storage_limit(tenant, size)
+            if not allowed:
+                return Response(
+                    {"error": msg}, status=status.HTTP_403_FORBIDDEN,
+                )
+
         # Get conversation to find project
         try:
             conversation = Conversation.objects.get(id=conversation_id)
@@ -1846,7 +1862,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         # Determine file type from extension/mime
         file_type = self._detect_file_type(filename, content_type)
 
-        # Create pending File record (url empty = pending)
+        # Create pending File record with s3_key field
         file_obj = File.objects.create(
             project=conversation.project,
             name=filename,
@@ -1854,7 +1870,8 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             size=size,
             mime_type=content_type,
             url="",  # Empty = pending upload
-            description=s3_key,  # Temporarily store s3_key in description
+            s3_key=s3_key,
+            uploaded_by=request.user if request.user.is_authenticated else None,
         )
 
         return Response({
@@ -1884,8 +1901,8 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        # Get s3_key from description (where we stored it temporarily)
-        s3_key = file_obj.description
+        # Read s3_key from dedicated field, fallback to description for legacy
+        s3_key = file_obj.s3_key or file_obj.description
 
         if not s3_key or not s3_key.startswith("uploads/"):
             return Response(
@@ -1900,14 +1917,14 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Update file with final URL
+        # Update file with final URL and persist s3_key
         file_url = get_file_url(s3_key)
         file_obj.url = file_url or s3_key
-        file_obj.description = ""  # Clear temporary s3_key storage
+        file_obj.s3_key = s3_key
         file_obj.content_status = "uploaded"
         file_obj.save(
             update_fields=[
-                "url", "description", "content_status", "updated_at",
+                "url", "s3_key", "content_status", "updated_at",
             ]
         )
 
@@ -1992,6 +2009,22 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # Quota guards
+        tenant = getattr(request, "tenant", None)
+        if tenant:
+            from tenants.guards import check_file_size, check_storage_limit
+
+            allowed, msg = check_file_size(tenant, size)
+            if not allowed:
+                return Response(
+                    {"error": msg}, status=status.HTTP_403_FORBIDDEN,
+                )
+            allowed, msg = check_storage_limit(tenant, size)
+            if not allowed:
+                return Response(
+                    {"error": msg}, status=status.HTTP_403_FORBIDDEN,
+                )
+
         # Get conversation to find project
         try:
             conversation = Conversation.objects.get(id=conversation_id)
@@ -2018,7 +2051,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         # Determine file type from extension/mime
         file_type = self._detect_file_type(filename, content_type)
 
-        # Create pending File record (url empty = pending)
+        # Create pending File record with s3_key field
         file_obj = File.objects.create(
             project=conversation.project,
             name=filename,
@@ -2026,7 +2059,8 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             size=size,
             mime_type=content_type,
             url="",  # Empty = pending upload
-            description=s3_key,  # Temporarily store s3_key in description
+            s3_key=s3_key,
+            uploaded_by=request.user if request.user.is_authenticated else None,
         )
 
         return Response({
@@ -2217,6 +2251,203 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 f"Failed to queue file extraction for {file_obj.id}: {e}"
             )
 
+        serializer = self.get_serializer(file_obj)
+        return Response(serializer.data)
+
+    def perform_destroy(self, instance):
+        """Delete file from DB and clean up cloud storage object."""
+        if instance.s3_key:
+            from .services.s3_upload import delete_file
+            delete_file(instance.s3_key)
+        instance.delete()
+
+    @extend_schema(
+        summary="Batch delete files",
+        tags=["Files"],
+        request={
+            "application/json": {
+                "type": "object",
+                "properties": {
+                    "file_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "List of file IDs to delete (max 100)",
+                    },
+                },
+                "required": ["file_ids"],
+            }
+        },
+        responses={200: {"type": "object", "properties": {
+            "deleted": {"type": "integer"},
+        }}},
+    )
+    @action(detail=False, methods=["post"], url_path="batch-delete")
+    def batch_delete(self, request):
+        """Batch delete files with cloud storage cleanup.
+
+        Deletes DB records first, then cleans up cloud storage objects.
+        Limited to 100 files per request.
+        """
+        file_ids = request.data.get("file_ids", [])
+        if not file_ids:
+            return Response(
+                {"error": "file_ids is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if len(file_ids) > 100:
+            return Response(
+                {"error": "Maximum 100 files per batch delete"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        files = self.get_queryset().filter(id__in=file_ids)
+        s3_keys = [f.s3_key for f in files if f.s3_key]
+        count = files.count()
+        files.delete()
+
+        # Clean up cloud storage objects
+        if s3_keys:
+            from backend.cloud_storage import delete_objects
+            delete_objects(s3_keys)
+
+        return Response({"deleted": count})
+
+    @extend_schema(
+        summary="Generate presigned download URL",
+        tags=["Files"],
+        responses={200: {"type": "object", "properties": {
+            "download_url": {"type": "string"},
+            "expires_in": {"type": "integer"},
+        }}},
+    )
+    @action(detail=True, methods=["post"], url_path="download-url")
+    def download_url(self, request, pk=None):
+        """Generate a fresh presigned download URL (1h expiry)."""
+        file_obj = self.get_object()
+
+        s3_key = file_obj.s3_key
+        if not s3_key:
+            return Response(
+                {"error": "File has no cloud storage key"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        from .services.s3_upload import generate_presigned_download_url
+
+        url = generate_presigned_download_url(s3_key, expires_in=3600)
+        if not url:
+            return Response(
+                {"error": "Failed to generate download URL"},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response({
+            "download_url": url,
+            "expires_in": 3600,
+        })
+
+    @extend_schema(
+        summary="Rename a file",
+        tags=["Files"],
+        request={
+            "application/json": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "New file name"},
+                },
+                "required": ["name"],
+            }
+        },
+        responses={200: FileSerializer},
+    )
+    @action(detail=True, methods=["post"])
+    def rename(self, request, pk=None):
+        """Rename a file (DB only, does not change cloud storage key)."""
+        file_obj = self.get_object()
+        new_name = request.data.get("name")
+        if not new_name or not new_name.strip():
+            return Response(
+                {"error": "name is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        file_obj.name = new_name.strip()
+        file_obj.save(update_fields=["name", "updated_at"])
+        serializer = self.get_serializer(file_obj)
+        return Response(serializer.data)
+
+    @extend_schema(
+        summary="Move a file to another folder or project",
+        tags=["Files"],
+        request={
+            "application/json": {
+                "type": "object",
+                "properties": {
+                    "folder": {
+                        "type": "integer",
+                        "nullable": True,
+                        "description": "Target folder ID (null = root)",
+                    },
+                    "project": {
+                        "type": "integer",
+                        "nullable": True,
+                        "description": "Target project ID (cross-project move)",
+                    },
+                },
+            }
+        },
+        responses={200: FileSerializer},
+    )
+    @action(detail=True, methods=["post"])
+    def move(self, request, pk=None):
+        """Move a file to a different folder or project.
+
+        Cross-project moves require both projects to belong to the
+        same tenant.
+        """
+        file_obj = self.get_object()
+        update_fields = ["updated_at"]
+
+        # Handle project change
+        target_project_id = request.data.get("project")
+        if target_project_id is not None:
+            try:
+                target_project = Project.objects.get(id=target_project_id)
+            except Project.DoesNotExist:
+                return Response(
+                    {"error": "Target project not found"},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            # Verify same tenant
+            tenant = getattr(request, "tenant", None)
+            if tenant and target_project.tenant_id != tenant.id:
+                return Response(
+                    {"error": "Cannot move file to a project in another tenant"},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            file_obj.project = target_project
+            file_obj.folder = None  # Reset folder on cross-project move
+            update_fields += ["project", "folder"]
+
+        # Handle folder change
+        if "folder" in request.data and "project" not in update_fields:
+            folder_id = request.data.get("folder")
+            if folder_id is None:
+                file_obj.folder = None
+            else:
+                try:
+                    folder = Folder.objects.get(
+                        id=folder_id, project=file_obj.project,
+                    )
+                except Folder.DoesNotExist:
+                    return Response(
+                        {"error": "Target folder not found in this project"},
+                        status=status.HTTP_404_NOT_FOUND,
+                    )
+                file_obj.folder = folder
+            if "folder" not in update_fields:
+                update_fields.append("folder")
+
+        file_obj.save(update_fields=update_fields)
         serializer = self.get_serializer(file_obj)
         return Response(serializer.data)
 
