@@ -1,5 +1,6 @@
 """Tenant views."""
 
+from drf_spectacular.utils import extend_schema, OpenApiParameter
 from rest_framework import status
 from rest_framework.generics import ListAPIView
 from rest_framework.pagination import PageNumberPagination
@@ -178,16 +179,43 @@ class QuotaView(APIView):
         })
 
 
+@extend_schema(
+    summary="租户文件列表",
+    description=(
+        "跨项目查看当前租户的所有文件。\n\n"
+        "通过 `source` 参数切换数据来源：\n"
+        "- `user_upload`（默认）：用户上传的文件\n"
+        "- `execution`：Agent 交付的代码/文档\n"
+        "- `design`：设计原型 EPGZ 文件\n\n"
+        "支持按项目、文件类型、关键词筛选和排序。"
+    ),
+    tags=["租户 - 文件管理"],
+    parameters=[
+        OpenApiParameter(
+            name="source", type=str, location="query",
+            description="数据来源：user_upload（用户上传）、execution（交付文件）、design（设计文件）",
+            enum=["user_upload", "execution", "design"],
+        ),
+        OpenApiParameter(
+            name="project", type=int, location="query",
+            description="按项目 ID 筛选",
+        ),
+        OpenApiParameter(
+            name="file_type", type=str, location="query",
+            description="按文件类型筛选（user_upload: document/image/video/…；execution: code/config/document/…）",
+        ),
+        OpenApiParameter(
+            name="search", type=str, location="query",
+            description="按文件名关键词搜索",
+        ),
+        OpenApiParameter(
+            name="ordering", type=str, location="query",
+            description="排序字段，如 -created_at、name、-size",
+        ),
+    ],
+)
 class TenantFileListView(ListAPIView):
-    """List files across projects for current tenant.
-
-    Switch data source via ``?source=`` query parameter:
-    - ``user_upload`` (default): user-uploaded files (File model)
-    - ``execution``: agent-generated delivery artifacts (ExecutionArtifact)
-    - ``design``: design session EPGZ files (DesignSession)
-
-    Common filters: ``project``, ``search``, ``ordering``.
-    """
+    """跨项目查看当前租户的所有文件，支持按来源切换。"""
 
     permission_classes = [IsAuthenticated]
 
@@ -297,14 +325,94 @@ class TenantFileListView(ListAPIView):
         return qs
 
 
+@extend_schema(
+    summary="租户存储概览",
+    description=(
+        "获取当前租户的存储使用情况。\n\n"
+        "返回内容：\n"
+        "- `quota`：用户上传配额用量（**仅用户上传计入配额**，交付文件不受限）\n"
+        "  - `used_bytes`：已用字节数\n"
+        "  - `limit_bytes`：套餐上限字节数\n"
+        "  - `file_count`：文件数量\n"
+        "  - `usage_percentage`：使用百分比\n"
+        "- `file_size_limit_bytes`：当前套餐单文件大小上限\n"
+        "- `breakdown`：按来源分类的存储明细\n"
+        "  - `user_upload`：用户上传文件\n"
+        "  - `execution`：Agent 交付文件（代码/文档/配置）\n"
+        "  - `design`：设计文件（EPGZ + 生成图片）\n"
+        "- `by_project`：按项目汇总（含上传 + 交付）"
+    ),
+    tags=["租户 - 文件管理"],
+    responses={200: {
+        "type": "object",
+        "properties": {
+            "quota": {
+                "type": "object",
+                "description": "用户上传配额（仅上传文件计入限额）",
+                "properties": {
+                    "used_bytes": {"type": "integer", "description": "已用字节数"},
+                    "limit_bytes": {"type": "integer", "description": "套餐存储上限（字节）"},
+                    "file_count": {"type": "integer", "description": "文件数量"},
+                    "usage_percentage": {"type": "number", "description": "使用百分比"},
+                },
+            },
+            "file_size_limit_bytes": {
+                "type": "integer",
+                "description": "当前套餐单文件大小上限（字节）",
+            },
+            "breakdown": {
+                "type": "object",
+                "description": "按来源分类的存储明细",
+                "properties": {
+                    "user_upload": {
+                        "type": "object",
+                        "description": "用户上传文件",
+                        "properties": {
+                            "bytes": {"type": "integer", "description": "总字节数"},
+                            "count": {"type": "integer", "description": "文件数量"},
+                        },
+                    },
+                    "execution": {
+                        "type": "object",
+                        "description": "Agent 交付文件",
+                        "properties": {
+                            "bytes": {"type": "integer", "description": "总字节数"},
+                            "count": {"type": "integer", "description": "文件数量"},
+                        },
+                    },
+                    "design": {
+                        "type": "object",
+                        "description": "设计文件（EPGZ + 生成图片）",
+                        "properties": {
+                            "bytes": {"type": "integer", "description": "总字节数"},
+                            "count": {"type": "integer", "description": "设计会话数"},
+                            "epgz_bytes": {"type": "integer", "description": "EPGZ 文件字节数"},
+                            "image_bytes": {"type": "integer", "description": "生成图片字节数"},
+                            "image_count": {"type": "integer", "description": "生成图片数量"},
+                        },
+                    },
+                },
+            },
+            "by_project": {
+                "type": "array",
+                "description": "按项目汇总",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "project_id": {"type": "integer", "description": "项目 ID"},
+                        "project_name": {"type": "string", "description": "项目名称"},
+                        "upload_bytes": {"type": "integer", "description": "上传文件字节数"},
+                        "upload_count": {"type": "integer", "description": "上传文件数量"},
+                        "artifact_bytes": {"type": "integer", "description": "交付文件字节数"},
+                        "artifact_count": {"type": "integer", "description": "交付文件数量"},
+                    },
+                },
+            },
+        },
+    }},
+)
 class TenantStorageView(APIView):
-    """Tenant storage overview.
-
-    Returns:
-    - ``quota``: user-upload usage vs tier limit (only uploads count toward limit)
-    - ``breakdown``: storage usage split by source (user_upload, execution, design)
-    - ``by_project``: per-project totals across all sources
-    """
+    """获取当前租户的存储使用概览，含配额、来源分类和项目汇总。"""
 
     permission_classes = [IsAuthenticated]
 

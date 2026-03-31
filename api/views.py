@@ -1762,16 +1762,21 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         return Response(serializer.data)
 
     @extend_schema(
-        summary="Get presigned URL for file upload",
-        tags=["Files"],
+        summary="获取文件上传预签名 URL",
+        description=(
+            "创建待上传的 File 记录，返回预签名 PUT URL。\n"
+            "客户端使用该 URL 直接上传文件到云存储，上传完成后调用 confirm-upload 确认。\n\n"
+            "**配额校验**：会检查单文件大小限制和租户总存储配额，超限返回 403。"
+        ),
+        tags=["文件管理"],
         request={
             "application/json": {
                 "type": "object",
                 "properties": {
-                    "filename": {"type": "string", "description": "Original filename"},
-                    "content_type": {"type": "string", "description": "MIME type"},
-                    "size": {"type": "integer", "description": "File size in bytes"},
-                    "conversation_id": {"type": "integer", "description": "Conversation ID"},
+                    "filename": {"type": "string", "description": "原始文件名"},
+                    "content_type": {"type": "string", "description": "MIME 类型"},
+                    "size": {"type": "integer", "description": "文件大小（字节）"},
+                    "conversation_id": {"type": "integer", "description": "所属对话 ID"},
                 },
                 "required": ["filename", "content_type", "size", "conversation_id"],
             }
@@ -1780,20 +1785,16 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             200: {
                 "type": "object",
                 "properties": {
-                    "file_id": {"type": "integer"},
-                    "upload_url": {"type": "string"},
-                    "s3_key": {"type": "string"},
+                    "file_id": {"type": "integer", "description": "创建的文件记录 ID"},
+                    "upload_url": {"type": "string", "description": "预签名上传 URL（PUT）"},
+                    "s3_key": {"type": "string", "description": "云存储对象 key"},
                 },
             }
         },
     )
     @action(detail=False, methods=["post"], url_path="presigned-upload")
     def presigned_upload(self, request):
-        """Get presigned URL for uploading file to S3.
-
-        Creates a pending File record and returns presigned PUT URL.
-        After upload completes, call confirm-upload to finalize.
-        """
+        """获取文件上传预签名 URL，含配额校验。"""
         from .services.s3_upload import (
             generate_upload_key,
             generate_presigned_upload_url,
@@ -1881,15 +1882,18 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         })
 
     @extend_schema(
-        summary="Confirm file upload completed",
-        tags=["Files"],
+        summary="确认文件上传完成",
+        description=(
+            "客户端完成云存储上传后调用此接口确认。\n"
+            "验证文件已在云存储中存在，更新 File 记录的 URL 和状态，"
+            "并触发异步内容提取任务。"
+        ),
+        tags=["文件管理"],
         responses={200: FileSerializer},
     )
     @action(detail=True, methods=["post"], url_path="confirm-upload")
     def confirm_upload(self, request, pk=None):
-        """Confirm that file upload to S3 has completed.
-
-        Updates the File record with the final URL.
+        """确认文件上传完成，更新 URL 并触发内容提取。
         """
         from .services.s3_upload import check_file_exists, get_file_url
 
@@ -1942,16 +1946,21 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         return Response(serializer.data)
 
     @extend_schema(
-        summary="Initialize multipart upload",
-        tags=["Files"],
+        summary="初始化分片上传",
+        description=(
+            "用于大文件上传。创建待上传的 File 记录，返回分片上传所需信息。\n"
+            "流程：init → presign（获取各分片 URL）→ complete（合并）。\n\n"
+            "**配额校验**：会检查单文件大小限制和租户总存储配额，超限返回 403。"
+        ),
+        tags=["文件管理"],
         request={
             "application/json": {
                 "type": "object",
                 "properties": {
-                    "filename": {"type": "string", "description": "Original filename"},
-                    "content_type": {"type": "string", "description": "MIME type"},
-                    "size": {"type": "integer", "description": "File size in bytes"},
-                    "conversation_id": {"type": "integer", "description": "Conversation ID"},
+                    "filename": {"type": "string", "description": "原始文件名"},
+                    "content_type": {"type": "string", "description": "MIME 类型"},
+                    "size": {"type": "integer", "description": "文件大小（字节）"},
+                    "conversation_id": {"type": "integer", "description": "所属对话 ID"},
                 },
                 "required": ["filename", "content_type", "size", "conversation_id"],
             }
@@ -1960,23 +1969,18 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             200: {
                 "type": "object",
                 "properties": {
-                    "file_id": {"type": "integer"},
-                    "upload_id": {"type": "string"},
-                    "s3_key": {"type": "string"},
-                    "part_count": {"type": "integer"},
-                    "part_size": {"type": "integer"},
+                    "file_id": {"type": "integer", "description": "创建的文件记录 ID"},
+                    "upload_id": {"type": "string", "description": "分片上传 ID"},
+                    "s3_key": {"type": "string", "description": "云存储对象 key"},
+                    "part_count": {"type": "integer", "description": "分片数量"},
+                    "part_size": {"type": "integer", "description": "每片大小（字节）"},
                 },
             }
         },
     )
     @action(detail=False, methods=["post"], url_path="multipart-upload/init")
     def multipart_init(self, request):
-        """Initialize a multipart upload to S3.
-
-        Creates a pending File record and returns multipart upload details.
-        Use multipart-presign to get presigned URLs for each part, then
-        call multipart-complete to finalize.
-        """
+        """初始化分片上传，含配额校验。"""
         import math
 
         from .services.s3_upload import (
@@ -2262,8 +2266,12 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         instance.delete()
 
     @extend_schema(
-        summary="Batch delete files",
-        tags=["Files"],
+        summary="批量删除文件",
+        description=(
+            "批量删除文件，同时清理云存储对象。\n"
+            "先删除数据库记录，再删除云存储文件。单次最多 100 个。"
+        ),
+        tags=["文件管理"],
         request={
             "application/json": {
                 "type": "object",
@@ -2271,23 +2279,19 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     "file_ids": {
                         "type": "array",
                         "items": {"type": "integer"},
-                        "description": "List of file IDs to delete (max 100)",
+                        "description": "要删除的文件 ID 列表（最多 100 个）",
                     },
                 },
                 "required": ["file_ids"],
             }
         },
         responses={200: {"type": "object", "properties": {
-            "deleted": {"type": "integer"},
+            "deleted": {"type": "integer", "description": "实际删除的文件数量"},
         }}},
     )
     @action(detail=False, methods=["post"], url_path="batch-delete")
     def batch_delete(self, request):
-        """Batch delete files with cloud storage cleanup.
-
-        Deletes DB records first, then cleans up cloud storage objects.
-        Limited to 100 files per request.
-        """
+        """批量删除文件并清理云存储。"""
         file_ids = request.data.get("file_ids", [])
         if not file_ids:
             return Response(
@@ -2313,16 +2317,17 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         return Response({"deleted": count})
 
     @extend_schema(
-        summary="Generate presigned download URL",
-        tags=["Files"],
+        summary="生成下载链接",
+        description="生成预签名下载 URL，有效期 1 小时。",
+        tags=["文件管理"],
         responses={200: {"type": "object", "properties": {
-            "download_url": {"type": "string"},
-            "expires_in": {"type": "integer"},
+            "download_url": {"type": "string", "description": "预签名下载 URL"},
+            "expires_in": {"type": "integer", "description": "有效期（秒）"},
         }}},
     )
     @action(detail=True, methods=["post"], url_path="download-url")
     def download_url(self, request, pk=None):
-        """Generate a fresh presigned download URL (1h expiry)."""
+        """生成预签名下载 URL（1 小时有效）。"""
         file_obj = self.get_object()
 
         s3_key = file_obj.s3_key
@@ -2347,13 +2352,14 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         })
 
     @extend_schema(
-        summary="Rename a file",
-        tags=["Files"],
+        summary="重命名文件",
+        description="仅修改数据库中的文件名，不改变云存储 key。",
+        tags=["文件管理"],
         request={
             "application/json": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "New file name"},
+                    "name": {"type": "string", "description": "新文件名"},
                 },
                 "required": ["name"],
             }
@@ -2362,7 +2368,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     )
     @action(detail=True, methods=["post"])
     def rename(self, request, pk=None):
-        """Rename a file (DB only, does not change cloud storage key)."""
+        """重命名文件（仅 DB，不改云存储 key）。"""
         file_obj = self.get_object()
         new_name = request.data.get("name")
         if not new_name or not new_name.strip():
@@ -2376,8 +2382,13 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         return Response(serializer.data)
 
     @extend_schema(
-        summary="Move a file to another folder or project",
-        tags=["Files"],
+        summary="移动文件",
+        description=(
+            "将文件移动到其他文件夹或项目。\n"
+            "- `folder=null` 移到根目录\n"
+            "- 跨项目移动需要两个项目属于同一租户"
+        ),
+        tags=["文件管理"],
         request={
             "application/json": {
                 "type": "object",
@@ -2385,12 +2396,12 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     "folder": {
                         "type": "integer",
                         "nullable": True,
-                        "description": "Target folder ID (null = root)",
+                        "description": "目标文件夹 ID（null = 根目录）",
                     },
                     "project": {
                         "type": "integer",
                         "nullable": True,
-                        "description": "Target project ID (cross-project move)",
+                        "description": "目标项目 ID（跨项目移动）",
                     },
                 },
             }
@@ -2399,11 +2410,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     )
     @action(detail=True, methods=["post"])
     def move(self, request, pk=None):
-        """Move a file to a different folder or project.
-
-        Cross-project moves require both projects to belong to the
-        same tenant.
-        """
+        """移动文件到其他文件夹或项目，跨项目需同租户。"""
         file_obj = self.get_object()
         update_fields = ["updated_at"]
 
