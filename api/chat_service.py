@@ -128,7 +128,7 @@ FEATURE_DECISIONS_TOOL = {
             "decisions": {
                 "type": "object",
                 "properties": {
-                    "generate_prototype": {"type": "boolean", "description": "是否生成/更新UI原型"},
+                    "generate_prototype": {"type": "boolean", "description": "是否生成/更新视觉设计预览。无论是UI原型、海报、服装效果图、LOGO等任何视觉设计需求，都应设为true"},
                     "prototype_action": {"type": "string", "enum": ["create", "modify"]},
                     "generate_image": {"type": "boolean"},
                     "trigger_reason": {"type": "string"},
