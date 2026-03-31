@@ -6799,7 +6799,20 @@ class ContainerOrchestrator:
             return None, None
 
         # ── Round 3 (if conflicts): focused resolution ────────────
-        if manager_data.get("has_conflicts"):
+        # Skip Round 3 if Round 2 already produced a valid consensus
+        # (MiniMax often returns has_conflicts=true but includes usable
+        # repos — Round 3 then wastes 3 LLM calls and often fails).
+        _r2_consensus = manager_data.get("consensus") if manager_data else None
+        if isinstance(_r2_consensus, str):
+            try:
+                _r2_consensus = json.loads(_r2_consensus)
+            except (json.JSONDecodeError, TypeError):
+                _r2_consensus = None
+        _r2_has_repos = (
+            isinstance(_r2_consensus, dict)
+            and bool(_r2_consensus.get("repos"))
+        )
+        if manager_data.get("has_conflicts") and not _r2_has_repos:
             self.sse.on_progress(
                 phase="consensus",
                 message="团队圆桌讨论 (Round 3: 分歧解决)...",
@@ -6907,6 +6920,15 @@ class ContainerOrchestrator:
                             "Consensus: extracted from final_data "
                             "top-level keys",
                         )
+        elif manager_data.get("has_conflicts") and _r2_has_repos:
+            # has_conflicts=true but Round 2 already has valid repos.
+            # Skip Round 3 — use Round 2 consensus directly.
+            consensus = _r2_consensus
+            logger.info(
+                "Consensus: skipped Round 3, Round 2 consensus "
+                "already has %d repos",
+                len(consensus.get("repos", [])),
+            )
         else:
             consensus = manager_data.get("consensus")
             # LLM may return consensus as JSON string
