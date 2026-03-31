@@ -320,13 +320,15 @@ def _post_parallel_chat(
     # ── Backfill tool_use_input with DB IDs ───────────────────────
     tool_use_input = req_result.get("tool_use_input")
     if tool_use_input and isinstance(tool_use_input, dict) and 'requirements' in tool_use_input:
-        all_processed = requirements_created + requirements_updated
-        for req_input in tool_use_input['requirements']:
-            if req_input.get('id') is None and req_input.get('content'):
-                for processed in all_processed:
-                    if processed['content'] == req_input['content']:
-                        req_input['id'] = processed['id']
-                        break
+        backfill_reqs = tool_use_input['requirements']
+        if isinstance(backfill_reqs, list):
+            all_processed = requirements_created + requirements_updated
+            for req_input in backfill_reqs:
+                if isinstance(req_input, dict) and req_input.get('id') is None and req_input.get('content'):
+                    for processed in all_processed:
+                        if processed['content'] == req_input['content']:
+                            req_input['id'] = processed['id']
+                            break
 
     # ── Create assistant message ──────────────────────────────────
     t_db_start = time.monotonic()

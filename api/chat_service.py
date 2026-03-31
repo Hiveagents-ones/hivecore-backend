@@ -2101,6 +2101,27 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                         if block.type == "tool_use" and block.name == "feature_decisions":
                             tool_input = block.input
                             reqs = tool_input.get("requirements", [])
+                            if not isinstance(reqs, list):
+                                logger.warning(
+                                    "[requirement_generate] DashScope returned requirements as %s (len=%d), "
+                                    "raw_value=%s",
+                                    type(reqs).__name__,
+                                    len(reqs) if reqs else 0,
+                                    repr(reqs)[:200],
+                                )
+                                # Attempt to parse if it's a JSON string
+                                if isinstance(reqs, str):
+                                    try:
+                                        parsed = json.loads(reqs)
+                                        if isinstance(parsed, list):
+                                            reqs = parsed
+                                            logger.info("[requirement_generate] Recovered %d requirements from JSON string", len(reqs))
+                                        else:
+                                            reqs = []
+                                    except (json.JSONDecodeError, ValueError):
+                                        reqs = []
+                                else:
+                                    reqs = []
                             return {
                                 "requirements": reqs,
                                 "completeness_assessment": tool_input.get("completeness_assessment"),
