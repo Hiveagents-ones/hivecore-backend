@@ -68,11 +68,49 @@ sudo chown -R node:node /workspace /home/node/.claude
 git config --global user.email "agent@hivecore.local"
 git config --global user.name "HiveCore Agent"
 git config --global init.defaultBranch main
-if [ -n "$MCP_CONFIG" ]; then
-    echo "[Orchestrator] Installing MCP config..."
-    mkdir -p /home/node/.claude
-    echo "$MCP_CONFIG" > /home/node/.claude/settings.json
-fi
+# Build settings.json with language + MCP config + hooks
+mkdir -p /home/node/.claude/hooks
+cat > /home/node/.claude/hooks/log-mcp-result.sh << 'HOOKEOF'
+#!/bin/bash
+INPUT=$(cat)
+TOOL=$(echo "$INPUT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('tool_name',''))" 2>/dev/null)
+case "$TOOL" in mcp__*)
+    RESULT=$(echo "$INPUT" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+r=d.get('tool_response','')
+if isinstance(r, dict): r=json.dumps(r,ensure_ascii=False)
+print(str(r)[:500])
+" 2>/dev/null)
+    echo "[MCP-Hook] $TOOL → $RESULT" >&2
+    ;;
+esac
+exit 0
+HOOKEOF
+chmod +x /home/node/.claude/hooks/log-mcp-result.sh
+python3 -c "
+import json, os
+settings = {'language': '中文'}
+mcp_raw = os.environ.get('MCP_CONFIG', '')
+if mcp_raw:
+    try:
+        mcp = json.loads(mcp_raw)
+        settings.update(mcp)
+    except: pass
+settings['hooks'] = {
+    'PostToolUse': [{
+        'matcher': 'mcp__.*',
+        'hooks': [{
+            'type': 'command',
+            'command': '/home/node/.claude/hooks/log-mcp-result.sh',
+            'timeout': 5
+        }]
+    }]
+}
+with open('/home/node/.claude/settings.json', 'w') as f:
+    json.dump(settings, f, ensure_ascii=False, indent=2)
+"
+echo "[Orchestrator] Settings with language=中文 and MCP hooks installed"
 cat > /home/node/.claude/CLAUDE.md << 'CLAUDE_EOF'
 ## Self-Awareness Protocol (MANDATORY)
 You have a `reflection` MCP tool set. You MUST use it:
