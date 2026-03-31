@@ -20,6 +20,9 @@ app.config_from_object('django.conf:settings', namespace='CELERY')
 # Auto-discover tasks from all registered Django apps
 app.autodiscover_tasks()
 
+# Explicitly register tasks from non-Django-app modules
+app.autodiscover_tasks(['orchestration', 'execution'])
+
 
 @app.task(bind=True, ignore_result=True)
 def debug_task(self):
