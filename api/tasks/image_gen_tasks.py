@@ -60,53 +60,25 @@ def generate_design_image(
         width: Element width in design pixels.
         height: Element height in design pixels.
     """
-    import asyncio
-
-    loop = asyncio.new_event_loop()
-    try:
-        loop.run_until_complete(
-            _run(
-                session_id=session_id,
-                element_id=element_id,
-                placeholder=placeholder,
-                project_desc=project_desc,
-                previous_prompts=previous_prompts,
-                project_id=project_id,
-                tenant_id=tenant_id,
-                width=width,
-                height=height,
-            )
-        )
-    finally:
-        loop.close()
-
-
-async def _run(
-    *,
-    session_id: str,
-    element_id: str,
-    placeholder: str,
-    project_desc: str,
-    previous_prompts: list[str],
-    project_id: str,
-    tenant_id: str,
-    width: int | None = None,
-    height: int | None = None,
-) -> None:
     from api.models import DesignSession
     from api.services.design._image_gen import (
-        generate_image_for_element,
+        generate_image_prompt_sync,
+        generate_image_sync,
     )
     from observability.pubsub import publish_design_operation
 
-    result = await generate_image_for_element(
-        element_id=element_id,
-        placeholder=placeholder,
+    # Step 1: Generate a consistent prompt via flash LLM
+    prompt = generate_image_prompt_sync(
         project_desc=project_desc,
+        placeholder=placeholder,
         previous_prompts=previous_prompts,
-        width=width,
-        height=height,
     )
+    logger.info("[image_gen] Element %s prompt: %s", element_id, prompt[:80])
+
+    # Step 2: Generate image via MiniMax
+    image_url = generate_image_sync(prompt=prompt, width=width, height=height)
+
+    result = {"image_url": image_url, "prompt": prompt}
 
     image_url = result.get("image_url")
     if not image_url:
@@ -154,11 +126,18 @@ async def _run(
     }
 
     try:
+        # Get version from session if available, otherwise use 0
+        version = 0
+        try:
+            s = DesignSession.objects.get(id=session_id)
+            version = s.version
+        except Exception:
+            pass
         publish_design_operation(
             design_session_id=session_id,
             tenant_id=tenant_id,
             operation=update_op,
-            version=session.version + 1,
+            version=version + 1,
             project_id=project_id,
         )
     except Exception:

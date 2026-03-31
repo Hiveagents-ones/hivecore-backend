@@ -250,3 +250,107 @@ async def generate_image_for_element(
         "prompt": prompt,
         "image_url": image_url,
     }
+
+
+# ---------------------------------------------------------------------------
+# Synchronous variants — for Celery gevent workers where asyncio doesn't work
+# ---------------------------------------------------------------------------
+
+
+def generate_image_prompt_sync(
+    project_desc: str,
+    placeholder: str,
+    previous_prompts: list[str],
+) -> str:
+    """Synchronous version of generate_image_prompt."""
+    from agentscope.scripts._llm_config import get_agent_llm_config
+
+    cfg = get_agent_llm_config()
+    api_key = cfg["api_key"]
+    base_url = cfg["base_url"]
+    provider = cfg["provider"]
+    model = os.environ.get("FLASH_LLM_MODEL", "") or cfg["model"]
+
+    prev_text = "\n".join(
+        f"{i + 1}. {p}" for i, p in enumerate(previous_prompts)
+    ) if previous_prompts else "（这是第一张图，请自行确定风格基调）"
+
+    user_msg = _PROMPT_GEN_USER.format(
+        project_desc=project_desc,
+        placeholder=placeholder,
+        previous_prompts=prev_text,
+    )
+
+    try:
+        from anthropic import Anthropic
+
+        if provider == "minimax":
+            client = Anthropic(auth_token=api_key, base_url=base_url)
+        else:
+            client = Anthropic(api_key=api_key, base_url=base_url)
+
+        resp = client.messages.create(
+            model=model,
+            system=_PROMPT_GEN_SYSTEM,
+            messages=[{"role": "user", "content": user_msg}],
+            max_tokens=512,
+        )
+        for block in resp.content:
+            if getattr(block, "type", None) == "text":
+                return block.text.strip()
+        return str(resp.content[0]).strip()
+    except Exception:
+        logger.exception("[image_gen] Flash LLM call failed, using fallback")
+        return f"professional product design, clean white background, {placeholder}"
+
+
+def generate_image_sync(
+    prompt: str,
+    width: int | None = None,
+    height: int | None = None,
+) -> str | None:
+    """Synchronous version of generate_image."""
+    import httpx as _httpx
+
+    api_key = _get_minimax_image_key()
+    if not api_key:
+        logger.warning("[image_gen] No MiniMax API key available")
+        return None
+
+    payload: dict[str, Any] = {
+        "model": "image-01",
+        "prompt": prompt,
+        "n": 1,
+        "prompt_optimizer": True,
+    }
+
+    if width and height:
+        payload["width"] = _snap_to_8(width)
+        payload["height"] = _snap_to_8(height)
+    else:
+        payload["aspect_ratio"] = "1:1"
+
+    try:
+        with _httpx.Client(timeout=120.0) as client:
+            resp = client.post(
+                f"{_MINIMAX_API_BASE}/v1/image_generation",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
+            data = resp.json()
+            status_code = data.get("base_resp", {}).get("status_code", -1)
+            if status_code == 0:
+                urls = data.get("data", {}).get("image_urls", [])
+                if urls:
+                    return urls[0]
+            logger.warning(
+                "[image_gen] MiniMax returned status %s: %s",
+                status_code,
+                data.get("base_resp", {}).get("status_msg", ""),
+            )
+    except Exception:
+        logger.exception("[image_gen] MiniMax API call failed")
+    return None
