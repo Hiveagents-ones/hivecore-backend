@@ -8,7 +8,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('api', '0033_add_notification_model'),
+        ('api', '0034_merge_20260326_0514'),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
 

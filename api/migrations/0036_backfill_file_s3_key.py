@@ -29,7 +29,7 @@ def backfill_s3_key(apps, schema_editor):
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("api", "0034_add_file_s3_key_and_uploaded_by"),
+        ("api", "0035_add_file_s3_key_and_uploaded_by"),
     ]
 
     operations = [
