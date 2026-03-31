@@ -67,6 +67,63 @@ def _get_redis_client():
         return None
 
 
+# ============================================================
+# Redis element cache — dual-write during streaming
+# ============================================================
+
+_ELEM_TTL = 1800  # 30 min — outlives any design session
+
+
+def _redis_put_element(session_id: str, element_id: str, element: dict) -> None:
+    """Write a single element to Redis hash (best-effort)."""
+    client = _get_redis_client()
+    if not client:
+        return
+    key = f"design:elements:{session_id}"
+    client.hset(key, element_id, json.dumps(element, ensure_ascii=False))
+    client.expire(key, _ELEM_TTL)
+
+
+def redis_get_element(session_id: str, element_id: str) -> dict | None:
+    """Read a single element from Redis hash. Returns None if missing."""
+    client = _get_redis_client()
+    if not client:
+        return None
+    raw = client.hget(f"design:elements:{session_id}", element_id)
+    if raw:
+        return json.loads(raw)
+    return None
+
+
+def redis_set_element_image_url(session_id: str, element_id: str, url: str) -> None:
+    """Update an element's imageUrl in the Redis cache."""
+    client = _get_redis_client()
+    if not client:
+        return
+    key = f"design:elements:{session_id}"
+    raw = client.hget(key, element_id)
+    if raw:
+        elem = json.loads(raw)
+        elem["imageUrl"] = url
+        client.hset(key, element_id, json.dumps(elem, ensure_ascii=False))
+
+
+def redis_get_all_image_urls(session_id: str) -> dict[str, str]:
+    """Get all element_id→imageUrl mappings from Redis cache."""
+    client = _get_redis_client()
+    if not client:
+        return {}
+    raw_all = client.hgetall(f"design:elements:{session_id}")
+    urls = {}
+    for eid, raw in raw_all.items():
+        elem = json.loads(raw)
+        url = elem.get("imageUrl")
+        if url:
+            eid_str = eid.decode() if isinstance(eid, bytes) else eid
+            urls[eid_str] = url
+    return urls
+
+
 def _get_session_signal(session_id: str) -> str | None:
     """Check Redis for a stop or background signal.
 
@@ -848,6 +905,17 @@ async def design_prototype_tool(
                         except Exception as pub_err:
                             logger.warning(f"Failed to publish extra op: {pub_err}")
 
+                # Write element to Redis immediately so image gen tasks
+                # and page refreshes can access it without waiting for
+                # the final DB save.
+                if op.get("event") == "element" and op.get("op") == "add":
+                    elem = op.get("element", {})
+                    if elem.get("id"):
+                        try:
+                            _redis_put_element(session_id_str, elem["id"], elem)
+                        except Exception:
+                            pass  # best-effort; DB save is the final authority
+
                 # Dispatch async image generation for image elements
                 if (
                     op.get("event") == "element"
@@ -932,6 +1000,23 @@ async def design_prototype_tool(
                             version=session.version,
                             project_id=str(project_id),
                         )
+
+            # Merge any imageUrls that image gen tasks wrote to Redis
+            # while we were streaming (they couldn't write to DB directly).
+            try:
+                cached_urls = redis_get_all_image_urls(session_id_str)
+                if cached_urls:
+                    state = state_manager.get_state()
+                    elements = state.get("elements", {})
+                    merged = 0
+                    for eid, url in cached_urls.items():
+                        if eid in elements and not elements[eid].get("imageUrl"):
+                            elements[eid]["imageUrl"] = url
+                            merged += 1
+                    if merged:
+                        logger.info("[design] Merged %d image URLs from Redis into state", merged)
+            except Exception:
+                logger.debug("[design] Failed to merge Redis image URLs", exc_info=True)
 
             # Save intermediate/final state
             await sync_to_async(state_manager.save)()
