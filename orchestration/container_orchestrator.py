@@ -6323,6 +6323,53 @@ class ContainerOrchestrator:
                             break
         return None
 
+    def _generate_acceptance_criteria(self) -> list[dict]:
+        """Generate acceptance criteria deterministically from requirements.
+
+        Each actionable requirement produces one entry with concrete
+        checks derived from its content and delivery standards.  No LLM
+        call — pure string extraction.
+
+        Returns:
+            List of ``{"req_id": ..., "checks": [...]}`` dicts.
+        """
+        reqs = getattr(self, "_requirements_data", None) or []
+        criteria: list[dict] = []
+        for req in reqs:
+            if req.get("type") != "requirement":
+                continue
+            req_id = f"req-{req['id']}"
+            content = req.get("content", "")
+            if not content:
+                continue
+
+            checks: list[str] = []
+
+            # Extract delivery standards as checks
+            standards = req.get("delivery_standards", [])
+            for s in standards:
+                text = (
+                    s.get("content", "") if isinstance(s, dict)
+                    else str(s)
+                )
+                if text:
+                    checks.append(text.strip())
+
+            # If no delivery standards, derive a check from
+            # the requirement content itself.
+            if not checks:
+                # Truncate long content to a reasonable check
+                check_text = content[:150].strip()
+                if check_text:
+                    checks.append(f"验证：{check_text}")
+
+            criteria.append({
+                "req_id": req_id,
+                "checks": checks,
+            })
+
+        return criteria
+
     async def _run_consensus(
         self,
         work_nodes: list[dict],
@@ -6601,33 +6648,6 @@ class ContainerOrchestrator:
                                             "type": "array",
                                             "items": {"type": "string"},
                                         },
-                                        "pages": {
-                                            "type": "array",
-                                            "description": (
-                                                "前端仓库必填，不可省略。"
-                                                "列出所有页面路由，包括"
-                                                "管理后台页面。"
-                                            ),
-                                            "items": {
-                                                "type": "object",
-                                                "properties": {
-                                                    "route": {
-                                                        "type": "string",
-                                                        "description": (
-                                                            "路由路径，如 /、"
-                                                            "/admin/apps"
-                                                        ),
-                                                    },
-                                                    "description": {
-                                                        "type": "string",
-                                                    },
-                                                },
-                                                "required": [
-                                                    "route",
-                                                    "description",
-                                                ],
-                                            },
-                                        },
                                     },
                                     "required": [
                                         "name", "framework", "language",
@@ -6645,44 +6665,7 @@ class ContainerOrchestrator:
                                         "provider": {"type": "string"},
                                         "consumer": {"type": "string"},
                                         "description": {"type": "string"},
-                                        "response_schema": {
-                                            "type": "object",
-                                            "description": (
-                                                "必填。响应体结构，"
-                                                "key 为字段名，value 为类型"
-                                            ),
-                                        },
                                     },
-                                },
-                            },
-                            "acceptance_criteria": {
-                                "type": "array",
-                                "description": (
-                                    "必填。每条需求都必须有一条。"
-                                    "N 条需求 → N 条 criteria。"
-                                ),
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "req_id": {
-                                            "type": "string",
-                                            "description": (
-                                                "需求 ID，如 req-679"
-                                            ),
-                                        },
-                                        "checks": {
-                                            "type": "array",
-                                            "items": {"type": "string"},
-                                            "description": (
-                                                "具体检查项，如"
-                                                "「访问 / 显示应用列表」"
-                                                "「POST /api/x 返回 201」"
-                                            ),
-                                        },
-                                    },
-                                    "required": [
-                                        "req_id", "checks",
-                                    ],
                                 },
                             },
                             "shared_env": {"type": "object"},
@@ -6770,54 +6753,27 @@ class ContainerOrchestrator:
             "- 同一 Agent 可负责多个同类仓库"
             "（如前端 Agent 开发 user-app + admin-panel）\n\n"
             "**管理后台规则**：\n"
-            "- 只要有后端 API，就必须规划管理后台（admin）页面\n"
+            "- 只要有后端 API，就必须规划管理后台\n"
             "- 管理后台 UI 由前端 Agent 负责，后端 Agent 提供 CRUD API\n"
             "- api_contracts 中必须包含管理后台所需的接口\n\n"
-            "**pages 规则（必填，不可省略）**：\n"
-            "- 前端仓库**必须**列出所有页面/路由\n"
-            "- 用户面向的页面 + 管理后台页面都要列出\n"
-            "- 缺少 pages 会导致前端 Agent 遗漏页面\n\n"
-            "**api_contracts 规则（必填，不可省略）**：\n"
-            "- 列出前后端之间**每一个** API 调用\n"
-            "- 每个契约必须包含 response_schema（字段名+类型）\n"
-            "- 缺少 response_schema 会导致前后端字段不一致\n\n"
-            "**acceptance_criteria 规则（必填，不可省略）**：\n"
-            "- **每条需求都必须有**对应的 acceptance_criteria\n"
-            "- 需求有 N 条，acceptance_criteria 就必须有 N 条\n"
-            "- 每条包含 1-3 个具体可验证的 checks\n"
-            "- checks 要可执行：「访问 URL 看到 X」"
-            "「POST /api/x 返回 201」\n\n"
-            "**示例**（2 个需求 → 2 条 acceptance_criteria）：\n"
+            "**api_contracts 规则**：\n"
+            "- 列出前后端之间的 API 调用契约\n"
+            "- 单仓库可省略\n\n"
+            "**示例**：\n"
             "```json\n"
             '{"repos": [\n'
             '  {"name": "frontend", "framework": "React", '
-            '"port": 3000, "agents": ["frontend-dev"],\n'
-            '   "pages": [\n'
-            '     {"route": "/", "description": "应用列表首页"},\n'
-            '     {"route": "/app/:id", "description": "应用详情"},\n'
-            '     {"route": "/admin/apps", '
-            '"description": "管理后台-应用管理"}\n'
-            "   ]},\n"
+            '"port": 3000, "agents": ["frontend-dev"]},\n'
             '  {"name": "backend", "framework": "Express", '
             '"port": 8000, "agents": ["backend-dev"]}\n'
             "],\n"
             '"api_contracts": [\n'
             '  {"path": "/api/apps", "method": "GET", '
-            '"provider": "backend", "consumer": "frontend",\n'
-            '   "response_schema": {"items": [{"id": "number", '
-            '"name": "string", "rating": "number"}]}},\n'
-            '  {"path": "/api/apps/:id", "method": "GET", '
-            '"provider": "backend", "consumer": "frontend",\n'
-            '   "response_schema": {"id": "number", '
-            '"name": "string", "screenshots": ["string"]}}\n'
-            "],\n"
-            '"acceptance_criteria": [\n'
-            '  {"req_id": "req-1", "checks": ['
-            '"访问 / 显示应用列表", '
-            '"列表包含图标/评分/安装按钮"]},\n'
-            '  {"req_id": "req-2", "checks": ['
-            '"点击应用弹出详情", '
-            '"详情包含截图和评论"]}\n'
+            '"provider": "backend", "consumer": "frontend", '
+            '"description": "获取应用列表"},\n'
+            '  {"path": "/api/stats/track", "method": "POST", '
+            '"provider": "backend", "consumer": "frontend", '
+            '"description": "打点统计"}\n'
             "]}\n"
             "```\n"
         )
@@ -7063,7 +7019,9 @@ class ContainerOrchestrator:
                         contracts, f, ensure_ascii=False, indent=2,
                     )
 
-            criteria = consensus.get("acceptance_criteria", [])
+            # Generate acceptance_criteria deterministically from
+            # requirements — no LLM needed.
+            criteria = self._generate_acceptance_criteria()
             if criteria:
                 criteria_path = os.path.join(
                     self._shared_dir, "acceptance_criteria.json",
