@@ -76,17 +76,23 @@ def generate_design_image(
     logger.info("[image_gen] Element %s prompt: %s", element_id, prompt[:80])
 
     # Step 2: Generate image via MiniMax
-    image_url = generate_image_sync(prompt=prompt, width=width, height=height)
+    minimax_url = generate_image_sync(prompt=prompt, width=width, height=height)
 
-    result = {"image_url": image_url, "prompt": prompt}
-
-    image_url = result.get("image_url")
-    if not image_url:
+    if not minimax_url:
         logger.warning(
             "[image_gen_task] Failed to generate image for element %s",
             element_id,
         )
         return
+
+    # Step 3: Persist to our own OSS (MiniMax URLs expire)
+    image_url = _persist_image_to_oss(
+        minimax_url, session_id, element_id, project_id,
+    )
+    if not image_url:
+        # Fallback to MiniMax URL if OSS upload fails
+        logger.warning("[image_gen_task] OSS persist failed, using MiniMax URL (may expire)")
+        image_url = minimax_url
 
     # ── Write imageUrl to Redis immediately ──────────────────────
     # During streaming, elements live in Redis (dual-write from tools.py).
@@ -148,7 +154,7 @@ def generate_design_image(
 
     # Store the prompt in Redis so subsequent image tasks can read it
     # for style consistency.
-    _store_image_prompt(session_id, result.get("prompt", ""))
+    _store_image_prompt(session_id, prompt)
 
 
 def _store_image_prompt(session_id: str, prompt: str) -> None:
@@ -182,3 +188,54 @@ def get_previous_prompts(session_id: str) -> list[str]:
         return [p.decode() for p in client.lrange(key, 0, -1)]
     except Exception:
         return []
+
+
+def _persist_image_to_oss(
+    source_url: str,
+    session_id: str,
+    element_id: str,
+    project_id: str,
+) -> str | None:
+    """Download image from MiniMax and upload to our own OSS.
+
+    MiniMax URLs are signed and expire quickly. We persist to our own
+    storage so images remain accessible permanently.
+
+    Returns:
+        Permanent CDN URL, or None on failure.
+    """
+    import httpx
+
+    try:
+        # Download from MiniMax
+        with httpx.Client(timeout=30.0) as client:
+            resp = client.get(source_url)
+            resp.raise_for_status()
+            image_bytes = resp.content
+            content_type = resp.headers.get("content-type", "image/jpeg")
+
+        # Determine file extension
+        ext = "jpg"
+        if "png" in content_type:
+            ext = "png"
+        elif "webp" in content_type:
+            ext = "webp"
+
+        # Upload to our OSS
+        from backend.cloud_storage import upload_object, get_cdn_url
+
+        key = f"design-images/{project_id}/{session_id}/{element_id}.{ext}"
+        ok = upload_object(key, image_bytes, content_type=content_type)
+        if not ok:
+            return None
+
+        url = get_cdn_url(key)
+        logger.info(
+            "[image_gen_task] Persisted image to OSS: %s (%d bytes)",
+            key, len(image_bytes),
+        )
+        return url
+
+    except Exception:
+        logger.exception("[image_gen_task] Failed to persist image to OSS")
+        return None
