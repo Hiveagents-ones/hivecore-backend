@@ -2671,6 +2671,14 @@ class ProjectViewSetExtended(ProjectViewSet):
         return Response(serializer.data)
 
 
+@extend_schema_view(
+    list=extend_schema(tags=["项目"], summary="项目决策列表"),
+    retrieve=extend_schema(tags=["项目"], summary="项目决策详情"),
+    create=extend_schema(tags=["项目"], summary="创建项目决策"),
+    update=extend_schema(tags=["项目"], summary="更新项目决策"),
+    partial_update=extend_schema(tags=["项目"], summary="部分更新项目决策"),
+    destroy=extend_schema(tags=["项目"], summary="删除项目决策"),
+)
 class ProjectDecisionViewSet(viewsets.ModelViewSet):
     """ViewSet for project decisions.
 
@@ -2729,6 +2737,14 @@ class ProjectDecisionViewSet(viewsets.ModelViewSet):
         return qs.select_related('project', 'made_by_agent', 'execution_round')
 
 
+@extend_schema_view(
+    list=extend_schema(tags=["文件管理"], summary="文件注册表列表"),
+    retrieve=extend_schema(tags=["文件管理"], summary="文件注册表详情"),
+    create=extend_schema(tags=["文件管理"], summary="创建文件注册表"),
+    update=extend_schema(tags=["文件管理"], summary="更新文件注册表"),
+    partial_update=extend_schema(tags=["文件管理"], summary="部分更新文件注册表"),
+    destroy=extend_schema(tags=["文件管理"], summary="删除文件注册表"),
+)
 class ProjectFileRegistryViewSet(viewsets.ModelViewSet):
     """ViewSet for project file registry.
 
@@ -2757,6 +2773,7 @@ class ProjectFileRegistryViewSet(viewsets.ModelViewSet):
         return qs.select_related('project', 'created_by_agent')
 
 
+@extend_schema(tags=["项目"], summary="获取项目上下文", methods=["GET"])
 class ProjectContextView(APIView):
     """Get complete project context for agent prompts.
 
@@ -3379,6 +3396,12 @@ class TicketViewSet(viewsets.GenericViewSet):
 # ============ Notifications ============
 
 
+@extend_schema_view(
+    list=extend_schema(tags=["通知"], summary="通知列表"),
+    retrieve=extend_schema(tags=["通知"], summary="通知详情"),
+    partial_update=extend_schema(tags=["通知"], summary="更新通知"),
+    destroy=extend_schema(tags=["通知"], summary="删除通知"),
+)
 class NotificationViewSet(viewsets.ModelViewSet):
     """User notification management.
 
@@ -3401,9 +3424,12 @@ class NotificationViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
     lookup_field = 'pk'
     http_method_names = ['get', 'patch', 'delete', 'head', 'options']
+    queryset = Notification.objects.none()  # placeholder for drf-spectacular schema generation
 
     def get_queryset(self):
         """Return notifications for the current user only."""
+        if getattr(self, 'swagger_fake_view', False):
+            return Notification.objects.none()
         qs = Notification.objects.filter(recipient=self.request.user)
         is_read = self.request.query_params.get('is_read')
         if is_read is not None:

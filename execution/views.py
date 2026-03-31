@@ -749,6 +749,7 @@ class ActiveExecutionsView(APIView):
         return Response(serializer.data)
 
 
+@extend_schema(tags=["项目"], summary="推荐 Agent", methods=["POST"])
 class SuggestAgentsView(APIView):
     """Suggest agents for project requirements using LLM.
 
@@ -808,6 +809,7 @@ class SuggestAgentsView(APIView):
         return Response(response_serializer.validated_data, status=status.HTTP_200_OK)
 
 
+@extend_schema(tags=["项目"], summary="流式推荐 Agent", methods=["POST"])
 class SuggestAgentsStreamView(APIView):
     """Trigger async agent suggestion via Celery + Centrifugo.
 
@@ -869,6 +871,7 @@ class SuggestAgentsStreamView(APIView):
         )
 
 
+@extend_schema(tags=["Agent 管理"], summary="批量生成 Agent 头像", methods=["POST"])
 class GenerateAvatarsView(APIView):
     """Generate avatars for agents using MiniMax image-01.
 
@@ -935,6 +938,7 @@ class GenerateAvatarsView(APIView):
         return Response(response_serializer.validated_data, status=status.HTTP_200_OK)
 
 
+@extend_schema(tags=["项目"], summary="Agent 排名评分", methods=["POST"])
 class RankAgentsView(APIView):
     """Rank agents for a role based on score.
 
@@ -1081,6 +1085,7 @@ def _trigger_agent_embedding(agent) -> None:
         logger.warning(f"[AgentEmbedding] Failed to trigger embedding for {agent.agent_no}: {e}")
 
 
+@extend_schema(tags=["Agent 管理"], summary="创建搜索引擎 Agent", methods=["POST"])
 class CreateMetasoAgentView(APIView):
     """Create a real agent from Metaso agent specification.
 
@@ -1148,6 +1153,7 @@ class CreateMetasoAgentView(APIView):
         }, status=status.HTTP_201_CREATED)
 
 
+@extend_schema(tags=["Agent 管理"], summary="批量创建搜索引擎 Agent", methods=["POST"])
 class BatchCreateMetasoAgentView(APIView):
     """Batch create agents from Metaso agent specifications.
 

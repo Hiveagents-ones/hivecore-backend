@@ -4,6 +4,7 @@ URL configuration for backend project.
 from django.contrib import admin
 from django.http import JsonResponse
 from django.urls import include, path
+from drf_spectacular.utils import extend_schema
 from drf_spectacular.views import (
     SpectacularAPIView,
     SpectacularRedocView,
@@ -83,8 +84,24 @@ urlpatterns = [
     path('api/v1/observability/', include('observability.urls')),
     path('api/v1/execution/', include('execution.urls')),
     # JWT authentication endpoints
-    path('api/v1/auth/token/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
-    path('api/v1/auth/token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
+    path(
+        'api/v1/auth/token/',
+        extend_schema(
+            tags=["认证"],
+            summary="获取 JWT Token",
+            description="使用用户名密码获取 access 和 refresh token。",
+        )(TokenObtainPairView).as_view(),
+        name='token_obtain_pair',
+    ),
+    path(
+        'api/v1/auth/token/refresh/',
+        extend_schema(
+            tags=["认证"],
+            summary="刷新 JWT Token",
+            description="使用 refresh token 换取新的 access token。",
+        )(TokenRefreshView).as_view(),
+        name='token_refresh',
+    ),
     # OAuth authentication endpoints
     path('api/v1/auth/oauth/', include('authentication.urls')),
     # Swagger/OpenAPI documentation
