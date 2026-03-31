@@ -12,6 +12,7 @@ Two streaming strategies:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass
@@ -846,6 +847,41 @@ async def design_prototype_tool(
                             )
                         except Exception as pub_err:
                             logger.warning(f"Failed to publish extra op: {pub_err}")
+
+                # Dispatch async image generation for image elements
+                if (
+                    op.get("event") == "element"
+                    and op.get("op") == "add"
+                    and current_action == "create"
+                ):
+                    elem = op.get("element", {})
+                    if elem.get("type") == "image" and elem.get("id"):
+                        try:
+                            from api.tasks.image_gen_tasks import (
+                                generate_design_image,
+                                get_previous_prompts,
+                            )
+
+                            generate_design_image.delay(
+                                session_id=session_id_str,
+                                element_id=elem["id"],
+                                placeholder=elem.get("placeholder", ""),
+                                project_desc=instructions,
+                                previous_prompts=get_previous_prompts(
+                                    session_id_str,
+                                ),
+                                project_id=str(project_id),
+                                tenant_id=tenant_id,
+                            )
+                            logger.info(
+                                "[design] Dispatched image gen for %s",
+                                elem["id"],
+                            )
+                        except Exception as img_err:
+                            logger.warning(
+                                "[design] Failed to dispatch image gen: %s",
+                                img_err,
+                            )
 
                 # Increment in-memory version for each operation
                 session.version += 1

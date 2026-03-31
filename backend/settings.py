@@ -433,12 +433,18 @@ SIMPLE_JWT = {
 # Redis URL (for SSE pub/sub and caching)
 REDIS_URL = os.environ.get('REDIS_URL', None)  # e.g., redis://localhost:6379/0
 
-# Cache configuration
+# Environment isolation
+# Set HIVECORE_ENV=staging on test server, production defaults to 'production'
+HIVECORE_ENV = os.environ.get('HIVECORE_ENV', 'production')
+
+# Cache configuration — key prefix prevents staging/prod collision on shared Redis
+_CACHE_KEY_PREFIX = f'{HIVECORE_ENV}:' if HIVECORE_ENV != 'production' else ''
 if REDIS_URL:
     CACHES = {
         'default': {
             'BACKEND': 'django.core.cache.backends.redis.RedisCache',
             'LOCATION': REDIS_URL,
+            'KEY_PREFIX': _CACHE_KEY_PREFIX,
         }
     }
 else:
@@ -447,6 +453,7 @@ else:
         'default': {
             'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
             'LOCATION': 'django_cache_table',
+            'KEY_PREFIX': _CACHE_KEY_PREFIX,
         }
     }
 
@@ -461,9 +468,7 @@ CELERY_TASK_TRACK_STARTED = True
 CELERY_TASK_TIME_LIMIT = 3600  # 1 hour max per task
 
 # Queue isolation: staging/prod share the same Redis, so prefix queues by env
-# Set HIVECORE_ENV=staging on test server, production defaults to no prefix
-_HIVECORE_ENV = os.environ.get('HIVECORE_ENV', 'production')
-_QUEUE_PREFIX = f'{_HIVECORE_ENV}-' if _HIVECORE_ENV != 'production' else ''
+_QUEUE_PREFIX = f'{HIVECORE_ENV}-' if HIVECORE_ENV != 'production' else ''
 
 CELERY_TASK_DEFAULT_QUEUE = f'{_QUEUE_PREFIX}default'
 # Worker-level memory protection (matches deploy/Dockerfile.worker)
@@ -481,6 +486,7 @@ CELERY_TASK_ROUTES = {
     'api.tasks.file_processing.*': {'queue': f'{_QUEUE_PREFIX}file_processing'},
     'api.tasks.chat_tasks.*': {'queue': f'{_QUEUE_PREFIX}chat'},
     'api.tasks.memory_tasks.*': {'queue': f'{_QUEUE_PREFIX}chat'},
+    'api.tasks.image_gen_tasks.*': {'queue': f'{_QUEUE_PREFIX}image_gen'},
     'execution.tasks.suggest_agents_task': {'queue': f'{_QUEUE_PREFIX}chat'},
     'orchestration.tasks.relay_redis_centrifugo_task': {'queue': f'{_QUEUE_PREFIX}chat'},
     'orchestration.tasks.check_stale_executions': {'queue': f'{_QUEUE_PREFIX}chat'},
@@ -502,6 +508,11 @@ CENTRIFUGO_API_URL = os.environ.get('CENTRIFUGO_API_URL', '')  # http://127.0.0.
 CENTRIFUGO_API_KEY = os.environ.get('CENTRIFUGO_API_KEY', '')
 CENTRIFUGO_TOKEN_SECRET = os.environ.get('CENTRIFUGO_TOKEN_SECRET', '')
 CENTRIFUGO_WS_URL = os.environ.get('CENTRIFUGO_WS_URL', '')  # wss://mainapi.yisuitec.com/connection/websocket
+
+# Centrifugo channel prefix for environment isolation
+# Staging channels: "staging.sse:xxx", "staging.execution:xxx"
+# Production channels: "sse:xxx", "execution:xxx" (no prefix)
+CENTRIFUGO_CHANNEL_PREFIX = f'{HIVECORE_ENV}.' if HIVECORE_ENV != 'production' else ''
 
 # Redis SSL configuration for AWS ElastiCache
 if REDIS_URL and REDIS_URL.startswith('rediss://'):
