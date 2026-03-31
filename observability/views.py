@@ -13,6 +13,8 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from django.conf import settings
 
+from drf_spectacular.utils import extend_schema, extend_schema_view, OpenApiParameter
+
 from observability.pubsub import _extract_user_friendly_message
 
 logger = logging.getLogger(__name__)
@@ -55,6 +57,11 @@ from .serializers import (
 # Ingest APIs (for agentscope)
 # =============================================================================
 
+@extend_schema(
+    tags=["可观测性 - 数据上报"],
+    summary="上报用量数据",
+    description="AgentScope 上报 LLM Token 用量记录。需通过 X-API-Key 请求头传入租户 API 密钥。",
+)
 class IngestUsageView(APIView):
     """Ingest token usage data from agentscope.
 
@@ -215,6 +222,11 @@ class IngestUsageView(APIView):
             pass
 
 
+@extend_schema(
+    tags=["可观测性 - 数据上报"],
+    summary="上报执行记录",
+    description="AgentScope 上报 Agent 执行状态记录（创建或更新）。需通过 X-API-Key 请求头传入租户 API 密钥。",
+)
 class IngestExecutionView(APIView):
     """Ingest agent execution data from agentscope.
 
@@ -308,6 +320,11 @@ class IngestExecutionView(APIView):
             pass
 
 
+@extend_schema(
+    tags=["可观测性 - 数据上报"],
+    summary="上报时间线事件",
+    description="AgentScope 上报执行过程中的时间线事件，消息将自动提取用户友好文本。需通过 X-API-Key 请求头传入租户 API 密钥。",
+)
 class IngestTimelineView(APIView):
     """Ingest timeline event from agentscope.
 
@@ -368,6 +385,15 @@ class IngestTimelineView(APIView):
             pass
 
 
+@extend_schema(
+    tags=["可观测性 - 数据上报"],
+    summary="上报决策记录",
+    description=(
+        "AgentScope 上报项目技术决策，包括技术栈、架构、API 设计等类别。"
+        "若同一 category+key 已存在活跃决策，将自动将其标记为被覆盖。"
+        "需通过 X-API-Key 请求头传入租户 API 密钥。"
+    ),
+)
 class IngestDecisionView(APIView):
     """Ingest project decision from agentscope.
 
@@ -494,6 +520,14 @@ class IngestDecisionView(APIView):
             pass
 
 
+@extend_schema(
+    tags=["可观测性 - 数据上报"],
+    summary="上报文件注册表",
+    description=(
+        "AgentScope 上报项目文件注册信息，记录由哪个 Agent 创建了哪些文件。"
+        "同一项目同一路径的条目将被更新。需通过 X-API-Key 请求头传入租户 API 密钥。"
+    ),
+)
 class IngestFileRegistryView(APIView):
     """Ingest file registry entry from agentscope.
 
@@ -577,6 +611,14 @@ class IngestFileRegistryView(APIView):
         }, status=status.HTTP_201_CREATED)
 
 
+@extend_schema(
+    tags=["可观测性 - 数据上报"],
+    summary="上报 Agent 选择记录",
+    description=(
+        "AgentScope 上报 AA 系统的 Agent 候选评分与选择决策，对应 SelectionDecision。"
+        "每次调用将完整替换该执行轮次的已有选择记录。需通过 X-API-Key 请求头传入租户 API 密钥。"
+    ),
+)
 class IngestAgentSelectionView(APIView):
     """Ingest agent selection decision from agentscope.
 
@@ -726,6 +768,14 @@ class IngestAgentSelectionView(APIView):
             pass
 
 
+@extend_schema(
+    tags=["可观测性 - 数据上报"],
+    summary="上报日志",
+    description=(
+        "AgentScope 上报执行日志，支持单条和批量（body 含 `logs` 数组）两种模式。"
+        "warning/error 级别日志会通过 SSE 实时推送给前端。需通过 X-API-Key 请求头传入租户 API 密钥。"
+    ),
+)
 class IngestExecutionLogView(APIView):
     """Ingest execution log from agentscope.
 
@@ -892,6 +942,23 @@ class IngestExecutionLogView(APIView):
 # Query APIs (for frontend)
 # =============================================================================
 
+@extend_schema_view(
+    list=extend_schema(
+        tags=["可观测性 - 用量"],
+        summary="用量记录列表",
+        description="查询当前租户的 LLM Token 用量记录，支持按项目、Agent 名称、模型名称过滤。",
+        parameters=[
+            OpenApiParameter("agentscope_project_id", str, description="按 AgentScope 项目 ID 过滤"),
+            OpenApiParameter("agent_name", str, description="按 Agent 名称过滤"),
+            OpenApiParameter("model_name", str, description="按模型名称过滤"),
+        ],
+    ),
+    retrieve=extend_schema(
+        tags=["可观测性 - 用量"],
+        summary="用量记录详情",
+        description="查询指定用量记录的详情。",
+    ),
+)
 class UsageViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
     """Query token usage records."""
 
@@ -900,6 +967,15 @@ class UsageViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticatedOrAPIKey]
     filterset_fields = ['agentscope_project_id', 'agent_name', 'model_name']
 
+    @extend_schema(
+        tags=["可观测性 - 用量"],
+        summary="用量汇总",
+        description="按时间范围和项目汇总 Token 用量，返回总量、按 Agent 分组及按模型分组统计。",
+        parameters=[
+            OpenApiParameter("project", str, description="AgentScope 项目 ID，不传则汇总全部项目"),
+            OpenApiParameter("days", int, description="统计最近 N 天，默认 30"),
+        ],
+    )
     @action(detail=False, methods=['get'])
     def summary(self, request):
         """Get usage summary.
@@ -948,6 +1024,15 @@ class UsageViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
             'by_model': by_model,
         })
 
+    @extend_schema(
+        tags=["可观测性 - 用量"],
+        summary="用量趋势",
+        description="按小时或天统计 Token 用量趋势，hour 模式返回最近 24 小时，day 模式返回最近 30 天。",
+        parameters=[
+            OpenApiParameter("project", str, description="AgentScope 项目 ID，不传则统计全部项目"),
+            OpenApiParameter("interval", str, description="时间粒度：hour（默认）或 day"),
+        ],
+    )
     @action(detail=False, methods=['get'])
     def trend(self, request):
         """Get usage trend over time.
@@ -984,6 +1069,23 @@ class UsageViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         return Response(trend)
 
 
+@extend_schema_view(
+    list=extend_schema(
+        tags=["可观测性 - 执行"],
+        summary="执行记录列表",
+        description="查询当前租户的 Agent 执行记录，支持按状态、项目 ID、Agent 名称过滤。",
+        parameters=[
+            OpenApiParameter("status", str, description="执行状态：running / completed / failed"),
+            OpenApiParameter("agentscope_project_id", str, description="按 AgentScope 项目 ID 过滤"),
+            OpenApiParameter("agent_name", str, description="按 Agent 名称过滤"),
+        ],
+    ),
+    retrieve=extend_schema(
+        tags=["可观测性 - 执行"],
+        summary="执行记录详情",
+        description="查询指定执行记录的详情。",
+    ),
+)
 class ExecutionViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
     """Query execution records."""
 
@@ -992,6 +1094,11 @@ class ExecutionViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticatedOrAPIKey]
     filterset_fields = ['status', 'agentscope_project_id', 'agent_name']
 
+    @extend_schema(
+        tags=["可观测性 - 执行"],
+        summary="活跃执行记录",
+        description="查询当前状态为 running 的所有执行记录。",
+    )
     @action(detail=False, methods=['get'])
     def active(self, request):
         """Get currently running executions.
@@ -1008,6 +1115,23 @@ class _TimelinePagination(LimitOffsetPagination):
     max_limit = 5000
 
 
+@extend_schema_view(
+    list=extend_schema(
+        tags=["可观测性 - 时间线"],
+        summary="时间线事件列表",
+        description="查询当前租户的时间线事件，支持按事件类型、项目 ID、Agent ID 过滤。默认分页 200 条，最大 5000 条。",
+        parameters=[
+            OpenApiParameter("event_type", str, description="按事件类型过滤"),
+            OpenApiParameter("agentscope_project_id", str, description="按 AgentScope 项目 ID 过滤"),
+            OpenApiParameter("agentscope_agent_id", str, description="按 AgentScope Agent ID 过滤"),
+        ],
+    ),
+    retrieve=extend_schema(
+        tags=["可观测性 - 时间线"],
+        summary="时间线事件详情",
+        description="查询指定时间线事件的详情。",
+    ),
+)
 class TimelineViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
     """Query timeline events."""
 
@@ -1018,6 +1142,17 @@ class TimelineViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
     pagination_class = _TimelinePagination
 
 
+@extend_schema(
+    tags=["可观测性 - 统计"],
+    summary="项目监控统计",
+    description=(
+        "获取指定项目的可观测性统计汇总，包括：LLM 用量（Token 总量、费用、调用次数）、"
+        "执行记录统计（总数、成功率、平均耗时）以及当前活跃 Agent 列表。"
+    ),
+    parameters=[
+        OpenApiParameter("project_id", str, location=OpenApiParameter.PATH, description="AgentScope 项目 ID"),
+    ],
+)
 class ProjectStatsView(APIView):
     """Get observability stats for a project.
 
@@ -1080,6 +1215,14 @@ class ProjectStatsView(APIView):
         })
 
 
+@extend_schema(
+    tags=["实时通信"],
+    summary="获取 Centrifugo SSE 令牌",
+    description=(
+        "为已登录用户生成 Centrifugo WebSocket/SSE 连接令牌，同时返回 WebSocket 地址和频道前缀。"
+        "前端建立实时连接前需先调用此接口获取 token。需要 JWT 认证。"
+    ),
+)
 class CentrifugoTokenView(APIView):
     """Generate Centrifugo connection token for authenticated users."""
 

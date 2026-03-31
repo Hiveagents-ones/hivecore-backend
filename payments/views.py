@@ -10,6 +10,7 @@ import os
 from decimal import Decimal
 
 from django.conf import settings
+from drf_spectacular.utils import extend_schema
 from django.db import transaction
 from django.http import HttpResponse
 from django.utils import timezone
@@ -31,6 +32,7 @@ from .services import AlipayService, WechatPayService, generate_order_no
 logger = logging.getLogger(__name__)
 
 
+@extend_schema(tags=["支付"], summary="创建支付订单", description="创建充值或订阅支付订单，调用支付宝等支付平台生成支付链接，返回订单详情及支付 URL。")
 class CreateOrderView(APIView):
     """Create a payment order and return the QR code URL.
 
@@ -139,6 +141,7 @@ class CreateOrderView(APIView):
         )
 
 
+@extend_schema(tags=["支付"], summary="支付宝回调通知", description="接收支付宝异步支付通知，验证签名后原子性地更新订单状态并为租户充值积分或激活订阅。")
 @method_decorator(csrf_exempt, name='dispatch')
 class AlipayNotifyView(APIView):
     """Handle Alipay async notification callback.
@@ -313,6 +316,7 @@ class AlipayNotifyView(APIView):
         )
 
 
+@extend_schema(tags=["支付"], summary="微信支付回调通知", description="接收微信支付异步通知（当前为占位实现，微信支付功能尚未上线）。")
 @method_decorator(csrf_exempt, name='dispatch')
 class WechatNotifyView(APIView):
     """Handle WeChat Pay async notification callback (placeholder).
@@ -340,6 +344,7 @@ class WechatNotifyView(APIView):
         )
 
 
+@extend_schema(tags=["支付"], summary="查询订单状态", description="查询指定订单号的当前支付状态，用于前端轮询。订单超期未支付将自动更新为已过期状态。")
 class OrderStatusView(APIView):
     """Query payment order status for frontend polling.
 

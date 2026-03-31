@@ -9,6 +9,7 @@ from django.db import models
 
 logger = logging.getLogger(__name__)
 from django.db.models import Sum, Avg
+from drf_spectacular.utils import extend_schema, extend_schema_view
 from rest_framework import viewsets, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -38,6 +39,10 @@ from .serializers import (
 )
 
 
+@extend_schema_view(
+    list=extend_schema(tags=["执行"], summary="执行轮次列表"),
+    retrieve=extend_schema(tags=["执行"], summary="执行轮次详情"),
+)
 class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
     """ViewSet for execution rounds.
 
@@ -65,6 +70,7 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
             qs = qs.filter(status=status_filter)
         return qs.select_related('project').order_by('-created_at')
 
+    @extend_schema(tags=["执行"], summary="执行状态")
     @action(detail=True, methods=['get'])
     def status(self, request, pk=None):
         """Get execution status with usage stats.
@@ -108,6 +114,7 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
             'progress': progress_data,
         })
 
+    @extend_schema(tags=["执行"], summary="取消执行")
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
         """Cancel a running execution.
@@ -154,6 +161,7 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
             'message': 'Execution cancelled',
         })
 
+    @extend_schema(tags=["执行"], summary="用户验收")
     @action(detail=True, methods=['post'], url_path='user-accept')
     def user_accept(self, request, pk=None):
         """Submit user acceptance for a completed delivery.
@@ -193,6 +201,7 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
             'user_accepted_at': round_obj.user_accepted_at.isoformat(),
         })
 
+    @extend_schema(tags=["执行"], summary="轮次 Agent 选择记录")
     @action(detail=True, methods=['get'])
     def agents(self, request, pk=None):
         """Get agent selection decisions for this round.
@@ -204,6 +213,7 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         serializer = AgentSelectionDecisionSerializer(selections, many=True)
         return Response(serializer.data)
 
+    @extend_schema(tags=["执行"], summary="轮次交付物列表")
     @action(detail=True, methods=['get'])
     def artifacts(self, request, pk=None):
         """Get artifacts generated in this round.
@@ -221,6 +231,7 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         serializer = ExecutionArtifactListSerializer(artifacts, many=True)
         return Response(serializer.data)
 
+    @extend_schema(tags=["执行"], summary="执行日志")
     @action(detail=True, methods=['get'])
     def logs(self, request, pk=None):
         """Get execution logs for this round.
@@ -242,6 +253,7 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         serializer = ExecutionLogSerializer(logs, many=True)
         return Response(serializer.data)
 
+    @extend_schema(tags=["执行"], summary="重新分析交付物")
     @action(detail=True, methods=['post'], url_path='reanalyze-delivery')
     def reanalyze_delivery(self, request, pk=None):
         """Re-trigger delivery manifest analysis.
@@ -278,6 +290,10 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         })
 
 
+@extend_schema_view(
+    list=extend_schema(tags=["Agent 选择"], summary="Agent 选择记录列表"),
+    retrieve=extend_schema(tags=["Agent 选择"], summary="Agent 选择记录详情"),
+)
 class AgentSelectionDecisionViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
     """ViewSet for agent selection decisions.
 
@@ -318,6 +334,7 @@ class AgentSelectionDecisionViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelV
 
         return qs.select_related('agent', 'execution_round')
 
+    @extend_schema(tags=["Agent 选择"], summary="按轮次查询选择记录")
     @action(detail=False, methods=['get'])
     def by_round(self, request):
         """Get selections grouped by execution round.
@@ -347,6 +364,7 @@ class AgentSelectionDecisionViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelV
 
         return Response(result)
 
+    @extend_schema(tags=["Agent 选择"], summary="Agent 选择历史")
     @action(detail=False, methods=['get'])
     def agent_history(self, request):
         """Get selection history for an agent.
@@ -378,6 +396,10 @@ class AgentSelectionDecisionViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelV
         })
 
 
+@extend_schema_view(
+    list=extend_schema(tags=["交付物"], summary="交付物列表"),
+    retrieve=extend_schema(tags=["交付物"], summary="交付物详情"),
+)
 class ExecutionArtifactViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
     """ViewSet for execution artifacts.
 
@@ -401,6 +423,7 @@ class ExecutionArtifactViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSe
             qs = qs.filter(execution_round_id=round_id)
         return qs
 
+    @extend_schema(tags=["交付物"], summary="交付物内容")
     @action(detail=True, methods=['get'])
     def content(self, request, pk=None):
         """Get artifact content.
@@ -441,6 +464,7 @@ class ExecutionArtifactViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSe
             'size_bytes': artifact.size_bytes,
         })
 
+    @extend_schema(tags=["交付物"], summary="交付物下载链接")
     @action(detail=True, methods=['get'])
     def download_url(self, request, pk=None):
         """Get download URL for artifact.
@@ -485,6 +509,7 @@ class ExecutionArtifactViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSe
             })
 
 
+@extend_schema(tags=["执行"], summary="启动项目执行", methods=["POST"])
 class ProjectExecuteView(APIView):
     """Start project execution.
 
@@ -699,6 +724,7 @@ class ProjectExecuteView(APIView):
         project.save(update_fields=['member_count'])
 
 
+@extend_schema(tags=["执行"], summary="活跃执行列表", methods=["GET"])
 class ActiveExecutionsView(APIView):
     """Get currently running executions.
 
@@ -1224,6 +1250,7 @@ class BatchCreateMetasoAgentView(APIView):
         return Response(response_data, status=status.HTTP_201_CREATED)
 
 
+@extend_schema(tags=["执行回调"], summary="工具执行回调", methods=["POST"])
 class ToolCallbackView(APIView):
     """接收容器内 Task Agent 的工具执行结果回调。
 
@@ -1601,6 +1628,7 @@ class ToolCallbackView(APIView):
             logger.warning(f"[ToolCallback] Failed to save UsageRecord: {e}")
 
 
+@extend_schema(tags=["执行回调"], summary="ECS 就绪回调", methods=["POST"])
 class EcsReadyCallbackView(APIView):
     """Receive ECS container ready notification from Task Agent.
 
@@ -1737,6 +1765,7 @@ class EcsReadyCallbackView(APIView):
         })
 
 
+@extend_schema(tags=["执行回调"], summary="容器初始化回调", methods=["POST"])
 class InitCallbackView(APIView):
     """Receive container init completion callback from Task Agent.
 
@@ -1848,6 +1877,7 @@ class InitCallbackView(APIView):
         return Response({'status': 'ok'})
 
 
+@extend_schema(tags=["执行回调"], summary="容器构建完成回调", methods=["POST"])
 class FinalizeCallbackView(APIView):
     """Receive finalize completion callback from ECS container Task Agent.
 
@@ -1964,6 +1994,7 @@ class FinalizeCallbackView(APIView):
         return Response({'status': 'ok', 'result': db_result})
 
 
+@extend_schema(tags=["执行回调"], summary="编排完成回调", methods=["POST"])
 class OrchestratorCallbackView(APIView):
     """Receive orchestration completion callback from ECI/ECS container.
 
@@ -2167,6 +2198,7 @@ class OrchestratorCallbackView(APIView):
             )
 
 
+@extend_schema(tags=["执行回调"], summary="信息收集回调", methods=["POST"])
 class InfoGatherCallbackView(APIView):
     """Receive info-gather completion callback from ECS Claude Code.
 
@@ -2388,6 +2420,7 @@ class InfoGatherCallbackView(APIView):
             )
 
 
+@extend_schema(tags=["执行"], summary="执行拓扑结构", methods=["GET"])
 class ExecutionTopologyView(APIView):
     """GET /api/v1/execution/rounds/{id}/topology/
 

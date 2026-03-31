@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 
 import requests
 from django.conf import settings
+from drf_spectacular.utils import extend_schema, extend_schema_view
 from django.contrib.auth.models import User
 from django.db import transaction
 from django.core.cache import cache
@@ -211,6 +212,7 @@ class OAuthBaseView(APIView):
         }
 
 
+@extend_schema(tags=["认证"], summary="GitHub 授权跳转", description="获取 GitHub OAuth 授权跳转 URL，返回 auth_url 和 state 参数。")
 class GitHubAuthorizeView(OAuthBaseView):
     """Get GitHub OAuth authorization URL."""
 
@@ -241,6 +243,7 @@ class GitHubAuthorizeView(OAuthBaseView):
         })
 
 
+@extend_schema(tags=["认证"], summary="GitHub 回调", description="处理 GitHub OAuth 授权回调，用 code 换取 access_token，返回 JWT 令牌和用户信息。")
 class GitHubCallbackView(OAuthBaseView):
     """Handle GitHub OAuth callback."""
 
@@ -340,6 +343,7 @@ class GitHubCallbackView(OAuthBaseView):
             )
 
 
+@extend_schema(tags=["认证"], summary="微信授权跳转", description="获取微信网页授权跳转 URL，返回 auth_url 和 state 参数。")
 class WeChatAuthorizeView(OAuthBaseView):
     """Get WeChat OAuth authorization URL."""
 
@@ -371,6 +375,7 @@ class WeChatAuthorizeView(OAuthBaseView):
         })
 
 
+@extend_schema(tags=["认证"], summary="微信回调", description="处理微信 OAuth 授权回调，用 code 换取 access_token，返回 JWT 令牌和用户信息。")
 class WeChatCallbackView(OAuthBaseView):
     """Handle WeChat OAuth callback."""
 
@@ -468,6 +473,7 @@ class WeChatCallbackView(OAuthBaseView):
             )
 
 
+@extend_schema(tags=["认证"], summary="QQ 授权跳转", description="获取 QQ OAuth 授权跳转 URL，返回 auth_url 和 state 参数。")
 class QQAuthorizeView(OAuthBaseView):
     """Get QQ OAuth authorization URL."""
 
@@ -499,6 +505,7 @@ class QQAuthorizeView(OAuthBaseView):
         })
 
 
+@extend_schema(tags=["认证"], summary="QQ 回调", description="处理 QQ OAuth 授权回调，用 code 换取 access_token，返回 JWT 令牌和用户信息。")
 class QQCallbackView(OAuthBaseView):
     """Handle QQ OAuth callback."""
 
@@ -605,6 +612,10 @@ class QQCallbackView(OAuthBaseView):
             )
 
 
+@extend_schema_view(
+    get=extend_schema(tags=["认证"], summary="获取当前用户信息", description="返回当前登录用户的个人信息，包括昵称、头像、邮箱、手机号等。"),
+    patch=extend_schema(tags=["认证"], summary="更新当前用户信息", description="更新当前登录用户的昵称或头像 URL（头像需先通过上传接口获取 URL）。"),
+)
 class UserProfileView(APIView):
     """Get and update current user profile.
 
@@ -691,6 +702,7 @@ class UserProfileView(APIView):
         return self.get(request)
 
 
+@extend_schema(tags=["认证"], summary="上传头像", description="为当前用户生成头像上传的预签名 URL，前端通过该 URL 直接 PUT 上传至 S3，完成后将返回的 avatarUrl 更新到用户信息。")
 class AvatarUploadView(APIView):
     """Generate presigned URL for avatar upload.
 
@@ -755,6 +767,7 @@ class AvatarUploadView(APIView):
         })
 
 
+@extend_schema(tags=["认证"], summary="已绑定账号列表", description="返回当前用户已绑定的所有第三方社交账号（GitHub、微信、QQ 等）列表。")
 class SocialAccountListView(APIView):
     """List user's bound social accounts."""
 
@@ -778,6 +791,7 @@ class SocialAccountListView(APIView):
         return Response(data)
 
 
+@extend_schema(tags=["认证"], summary="解绑第三方账号", description="解除当前用户与指定第三方平台账号（provider）的绑定关系。若该账号是唯一登录方式，解绑将被拒绝。")
 class SocialAccountUnbindView(APIView):
     """Unbind social account from user."""
 
@@ -820,6 +834,7 @@ class SocialAccountUnbindView(APIView):
             )
 
 
+@extend_schema(tags=["认证"], summary="手机号登录", description="使用手机号和短信验证码登录或注册。新用户需提供有效邀请码，登录成功后返回 JWT 令牌和用户信息。")
 class PhoneLoginView(APIView):
     """Phone number + verification code login.
 
@@ -955,6 +970,7 @@ class PhoneLoginView(APIView):
         })
 
 
+@extend_schema(tags=["认证"], summary="发送短信验证码", description="向指定手机号发送短信验证码，支持频率限制（同一号码冷却期内禁止重发）。")
 class SendVerificationCodeView(APIView):
     """Send verification code to phone.
 
@@ -1002,6 +1018,7 @@ class SendVerificationCodeView(APIView):
         return Response({'message': '验证码已发送到您的手机'})
 
 
+@extend_schema(tags=["认证"], summary="发送邮箱验证码", description="向指定邮箱发送验证码，支持频率限制（同一邮箱冷却期内禁止重发）。")
 class SendEmailCodeView(APIView):
     """Send verification code to email.
 
@@ -1050,6 +1067,7 @@ class SendEmailCodeView(APIView):
         return Response({'message': '验证码已发送到您的邮箱'})
 
 
+@extend_schema(tags=["认证"], summary="邮箱登录", description="使用邮箱和验证码登录或注册。新用户需提供有效邀请码，登录成功后返回 JWT 令牌和用户信息。")
 class EmailLoginView(APIView):
     """Email + verification code login.
 

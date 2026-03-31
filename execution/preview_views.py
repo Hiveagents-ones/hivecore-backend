@@ -10,6 +10,7 @@ import logging
 
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from drf_spectacular.utils import extend_schema
 from rest_framework import status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -24,6 +25,7 @@ from .preview_tasks import stop_preview_task, extend_preview_task
 logger = logging.getLogger(__name__)
 
 
+@extend_schema(tags=["预览"], summary="预览状态", methods=["GET"])
 class PreviewStatusView(TenantQuerySetMixin, APIView):
     """Get preview status for an execution round.
 
@@ -85,6 +87,7 @@ class PreviewStatusView(TenantQuerySetMixin, APIView):
         return Response(response_data)
 
 
+@extend_schema(tags=["预览"], summary="停止预览", methods=["POST"])
 class PreviewStopView(TenantQuerySetMixin, APIView):
     """Stop a preview service.
 
@@ -134,6 +137,7 @@ class PreviewStopView(TenantQuerySetMixin, APIView):
         })
 
 
+@extend_schema(tags=["预览"], summary="延长预览时间", methods=["POST"])
 class PreviewExtendView(TenantQuerySetMixin, APIView):
     """Extend preview expiry time.
 
@@ -192,6 +196,7 @@ class PreviewExtendView(TenantQuerySetMixin, APIView):
         })
 
 
+@extend_schema(tags=["预览"], summary="预览构建日志", methods=["GET"])
 class PreviewLogsView(TenantQuerySetMixin, APIView):
     """Get preview build logs.
 
@@ -241,6 +246,7 @@ class PreviewLogsView(TenantQuerySetMixin, APIView):
         })
 
 
+@extend_schema(tags=["预览"], summary="预览会话列表", methods=["GET"])
 class PreviewListView(TenantQuerySetMixin, APIView):
     """List all preview sessions.
 
@@ -307,6 +313,7 @@ class PreviewListView(TenantQuerySetMixin, APIView):
         })
 
 
+@extend_schema(tags=["执行回调"], summary="预览启动回调", methods=["POST"])
 class PreviewCallbackView(APIView):
     """Handle callback from ClaudeCode preview startup task.
 
@@ -478,6 +485,7 @@ class PreviewCallbackView(APIView):
         return {'success': False, 'error': 'Could not parse result'}
 
 
+@extend_schema(tags=["执行回调"], summary="容器预览就绪回调", methods=["POST"])
 class ContainerPreviewReadyView(APIView):
     """Handle notification from container that preview service is ready.
 

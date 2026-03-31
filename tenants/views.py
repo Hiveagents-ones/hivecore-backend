@@ -1,6 +1,6 @@
 """Tenant views."""
 
-from drf_spectacular.utils import extend_schema, OpenApiParameter
+from drf_spectacular.utils import extend_schema, extend_schema_view, OpenApiParameter
 from rest_framework import status
 from rest_framework.generics import ListAPIView
 from rest_framework.pagination import PageNumberPagination
@@ -12,6 +12,7 @@ from .models import Tenant, TenantUser
 from .serializers import TenantSerializer, TenantDetailSerializer
 
 
+@extend_schema(tags=["租户"], summary="租户详情", description="获取当前租户的基本信息。管理员可获取详细信息（含 API Key、配额等），普通成员仅返回基础字段。")
 class TenantDetailView(APIView):
     """Get current tenant details."""
 
@@ -40,6 +41,10 @@ class TenantDetailView(APIView):
         return Response(serializer.data)
 
 
+@extend_schema_view(
+    get=extend_schema(tags=["租户"], summary="获取 API Key", description="获取当前租户的 API Key，仅管理员可操作。"),
+    post=extend_schema(tags=["租户"], summary="重新生成 API Key", description="重新生成当前租户的 API Key，原 Key 立即失效，仅管理员可操作。"),
+)
 class APIKeyView(APIView):
     """Manage tenant API key."""
 
@@ -95,6 +100,7 @@ class APIKeyView(APIView):
         return Response({'api_key': new_key})
 
 
+@extend_schema(tags=["租户"], summary="配额用量", description="查询当前租户的套餐等级、积分余额、并发任务数、项目数、存储用量及功能权限等配额信息。")
 class QuotaView(APIView):
     """Get tenant quota usage with tier info, credits, and feature flags."""
 

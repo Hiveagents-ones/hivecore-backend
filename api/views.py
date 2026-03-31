@@ -79,12 +79,12 @@ from .serializers import (
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List all agents", tags=["Agents"]),
-    retrieve=extend_schema(summary="Get agent details", tags=["Agents"]),
-    create=extend_schema(summary="Create a new agent", tags=["Agents"]),
-    update=extend_schema(summary="Update an agent", tags=["Agents"]),
-    partial_update=extend_schema(summary="Partially update an agent", tags=["Agents"]),
-    destroy=extend_schema(summary="Delete an agent", tags=["Agents"]),
+    list=extend_schema(summary="Agent 列表", tags=["Agent 管理"]),
+    retrieve=extend_schema(summary="Agent 详情", tags=["Agent 管理"]),
+    create=extend_schema(summary="创建 Agent", tags=["Agent 管理"]),
+    update=extend_schema(summary="更新 Agent", tags=["Agent 管理"]),
+    partial_update=extend_schema(summary="部分更新 Agent", tags=["Agent 管理"]),
+    destroy=extend_schema(summary="删除 Agent", tags=["Agent 管理"]),
 )
 class AgentViewSet(viewsets.ModelViewSet):
     """ViewSet for Agent CRUD operations."""
@@ -98,14 +98,14 @@ class AgentViewSet(viewsets.ModelViewSet):
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List all projects", tags=["Projects"]),
-    retrieve=extend_schema(summary="Get project details", tags=["Projects"]),
-    create=extend_schema(summary="Create a new project", tags=["Projects"]),
-    update=extend_schema(summary="Update a project", tags=["Projects"]),
+    list=extend_schema(summary="项目列表", tags=["项目"]),
+    retrieve=extend_schema(summary="项目详情", tags=["项目"]),
+    create=extend_schema(summary="创建项目", tags=["项目"]),
+    update=extend_schema(summary="更新项目", tags=["项目"]),
     partial_update=extend_schema(
-        summary="Partially update a project", tags=["Projects"]
+        summary="部分更新项目", tags=["项目"]
     ),
-    destroy=extend_schema(summary="Delete a project", tags=["Projects"]),
+    destroy=extend_schema(summary="删除项目", tags=["项目"]),
 )
 class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
     """ViewSet for Project CRUD operations.
@@ -192,8 +192,9 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         return ProjectSerializer
 
     @extend_schema(
-        summary="Get project statistics",
-        tags=["Projects"],
+        summary="项目统计",
+        description="获取指定项目的统计信息，包含成员数、运行时长、消耗积分等。",
+        tags=["项目"],
         responses={200: ProjectStatsSerializer},
     )
     @action(detail=True, methods=["get"])
@@ -251,8 +252,9 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         return Response(serializer.data)
 
     @extend_schema(
-        summary="Get project tasks",
-        tags=["Projects"],
+        summary="项目任务列表",
+        description="获取指定项目下的所有任务。",
+        tags=["项目"],
         responses={200: TaskSerializer(many=True)},
     )
     @action(detail=True, methods=["get"])
@@ -264,8 +266,9 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         return Response(serializer.data)
 
     @extend_schema(
-        summary="Get project team members",
-        tags=["Projects"],
+        summary="项目团队成员列表",
+        description="获取指定项目的所有团队成员，若尚无成员则自动初始化。",
+        tags=["项目"],
         responses={200: TeamMemberSerializer(many=True)},
     )
     @action(detail=True, methods=["get"])
@@ -302,8 +305,9 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         project.save(update_fields=['member_count'])
 
     @extend_schema(
-        summary="Initialize project team with default agents",
-        tags=["Projects"],
+        summary="初始化项目团队",
+        description="若项目尚无团队成员，则从可用 Agent 中创建默认团队成员。",
+        tags=["项目"],
         responses={200: TeamMemberSerializer(many=True)},
     )
     @action(detail=True, methods=["post"])
@@ -335,27 +339,27 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         }, status=status.HTTP_201_CREATED)
 
     @extend_schema(
-        summary="Confirm team with selected agents",
+        summary="确认团队",
         description="""
-        Confirm team members from suggest_agents results.
+        从 suggest_agents 结果中确认团队成员。
 
-        This endpoint:
-        1. Creates Agent records for Metaso agents (source_type='metaso')
-        2. Creates TeamMember records linking agents to project
-        3. Updates project phase to 'working'
+        该接口将：
+        1. 为 Metaso Agent（source_type='metaso'）创建 Agent 记录
+        2. 创建 TeamMember 记录，将 Agent 与项目关联
+        3. 将项目阶段更新为 'working'
 
-        Request body:
+        请求体：
         {
             "selections": [
                 {
-                    "selected_type": "metaso",  // or "library"
-                    "metaso_agent": {...},      // from suggest_agents
-                    "library_agent_id": 123     // DB Agent.id for library
+                    "selected_type": "metaso",  // 或 "library"
+                    "metaso_agent": {...},      // 来自 suggest_agents
+                    "library_agent_id": 123     // 库中 Agent 的 DB ID
                 }
             ]
         }
         """,
-        tags=["Projects"],
+        tags=["项目"],
         responses={200: TeamMemberSerializer(many=True)},
     )
     @action(detail=True, methods=["post"], url_path="confirm-team")
@@ -545,14 +549,14 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List all conversations", tags=["Conversations"]),
-    retrieve=extend_schema(summary="Get conversation details", tags=["Conversations"]),
-    create=extend_schema(summary="Create a new conversation", tags=["Conversations"]),
-    update=extend_schema(summary="Update a conversation", tags=["Conversations"]),
+    list=extend_schema(summary="对话列表", tags=["对话"]),
+    retrieve=extend_schema(summary="对话详情", tags=["对话"]),
+    create=extend_schema(summary="创建对话", tags=["对话"]),
+    update=extend_schema(summary="更新对话", tags=["对话"]),
     partial_update=extend_schema(
-        summary="Partially update a conversation", tags=["Conversations"]
+        summary="部分更新对话", tags=["对话"]
     ),
-    destroy=extend_schema(summary="Delete a conversation", tags=["Conversations"]),
+    destroy=extend_schema(summary="删除对话", tags=["对话"]),
 )
 class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     """ViewSet for Conversation CRUD operations.
@@ -577,8 +581,9 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             project.save(update_fields=['main_conversation'])
 
     @extend_schema(
-        summary="Get conversation by source type",
-        tags=["Conversations"],
+        summary="按来源类型查询对话",
+        description="获取指定来源类型的第一条对话。",
+        tags=["对话"],
         responses={200: ConversationSerializer},
     )
     @action(detail=False, methods=["get"], url_path="by-source-type/(?P<source_type>[^/.]+)")
@@ -594,8 +599,9 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         return Response(serializer.data)
 
     @extend_schema(
-        summary="Add a message to conversation",
-        tags=["Conversations"],
+        summary="向对话添加消息",
+        description="向指定对话中新增一条消息。",
+        tags=["对话"],
         request=MessageSerializer,
         responses={201: MessageSerializer},
     )
@@ -610,8 +616,9 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     @extend_schema(
-        summary="Add a requirement to conversation",
-        tags=["Conversations"],
+        summary="向对话添加需求",
+        description="向指定对话中新增一条需求。",
+        tags=["对话"],
         request=RequirementCreateSerializer,
         responses={201: RequirementSerializer},
     )
@@ -628,22 +635,22 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     @extend_schema(
-        summary="Chat with AA assistant",
+        summary="与 AA 助手对话",
         description="""
-        Send a message to the AA assistant and receive a response.
+        向 AA 助手发送消息并获取回复。
 
-        The AA will:
-        1. Process the user message
-        2. Generate an intelligent response
-        3. Extract requirements and delivery standards from the conversation
-        4. Update the requirements list automatically
+        AA 将会：
+        1. 处理用户消息
+        2. 生成智能回复
+        3. 从对话中提取需求和交付标准
+        4. 自动更新需求列表
 
-        Each call creates:
-        - A user message (type='user')
-        - An assistant message (type='assistant')
-        - Optionally new requirements with delivery standards
+        每次调用将创建：
+        - 一条用户消息（type='user'）
+        - 一条助手消息（type='assistant'）
+        - 可选的新需求及交付标准
         """,
-        tags=["Conversations"],
+        tags=["对话"],
         request=ChatRequestSerializer,
         responses={201: ChatResponseSerializer},
     )
@@ -918,19 +925,18 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         return Response(response_data, status=status.HTTP_201_CREATED)
 
     @extend_schema(
-        summary="Start async chat with AA assistant",
+        summary="流式对话",
         description="""
-        Kick off an asynchronous chat with the AA assistant.
+        异步启动与 AA 助手的流式对话。
 
-        The endpoint validates the request, persists the user message,
-        and dispatches a Celery task that streams events via Centrifugo.
+        接口校验请求、持久化用户消息，并派发 Celery 任务通过 Centrifugo 推送事件流。
 
-        Returns immediately with a JSON payload containing:
-        - stream_id: identifier to subscribe to the Centrifugo channel
-        - user_message: the persisted user message
-        - channel: the Centrifugo channel name for real-time updates
+        立即返回 JSON，包含：
+        - stream_id：用于订阅 Centrifugo 频道的标识
+        - user_message：已持久化的用户消息
+        - channel：实时更新的 Centrifugo 频道名称
         """,
-        tags=["Conversations"],
+        tags=["对话"],
         request=ChatRequestSerializer,
         responses={200: None},
     )
@@ -1002,14 +1008,13 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         })
 
     @extend_schema(
-        summary="Extract requirements from conversation",
+        summary="提取需求",
         description="""
-        Re-analyze the entire conversation and extract/update all requirements.
+        重新分析整个对话并提取/更新所有需求。
 
-        This is useful when you want to refresh the requirements list
-        based on the full conversation context.
+        当需要基于完整对话内容刷新需求列表时，可调用此接口。
         """,
-        tags=["Conversations"],
+        tags=["对话"],
         responses={200: RequirementSerializer(many=True)},
     )
     @action(detail=True, methods=["post"])
@@ -1066,8 +1071,9 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     # ------------------------------------------------------------------
 
     @extend_schema(
-        summary="Send message to AA during execution",
-        tags=["Conversations"],
+        summary="执行中向 AA 发送消息",
+        description="在项目执行期间向 AA 推送用户消息，供 AA 聊天循环处理。",
+        tags=["对话"],
     )
     @action(detail=True, methods=["post"], url_path="chat-exec")
     def chat_exec(self, request, pk=None):
@@ -1124,8 +1130,9 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         return Response({"status": "sent"}, status=status.HTTP_202_ACCEPTED)
 
     @extend_schema(
-        summary="Confirm an AA proposal for requirement changes",
-        tags=["Conversations"],
+        summary="确认 AA 需求变更提案",
+        description="应用缓存的 AA 提案，对需求执行创建/更新/取消操作。",
+        tags=["对话"],
     )
     @action(detail=True, methods=["post"], url_path="confirm-proposal")
     def confirm_proposal(self, request, pk=None):
@@ -1258,14 +1265,14 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List all messages", tags=["Messages"]),
-    retrieve=extend_schema(summary="Get message details", tags=["Messages"]),
-    create=extend_schema(summary="Create a new message", tags=["Messages"]),
-    update=extend_schema(summary="Update a message", tags=["Messages"]),
+    list=extend_schema(summary="消息列表", tags=["消息"]),
+    retrieve=extend_schema(summary="消息详情", tags=["消息"]),
+    create=extend_schema(summary="创建消息", tags=["消息"]),
+    update=extend_schema(summary="更新消息", tags=["消息"]),
     partial_update=extend_schema(
-        summary="Partially update a message", tags=["Messages"]
+        summary="部分更新消息", tags=["消息"]
     ),
-    destroy=extend_schema(summary="Delete a message", tags=["Messages"]),
+    destroy=extend_schema(summary="删除消息", tags=["消息"]),
 )
 class MessageViewSet(viewsets.ModelViewSet):
     """ViewSet for Message CRUD operations."""
@@ -1276,14 +1283,14 @@ class MessageViewSet(viewsets.ModelViewSet):
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List all requirements", tags=["Requirements"]),
-    retrieve=extend_schema(summary="Get requirement details", tags=["Requirements"]),
-    create=extend_schema(summary="Create a new requirement", tags=["Requirements"]),
-    update=extend_schema(summary="Update a requirement", tags=["Requirements"]),
+    list=extend_schema(summary="需求列表", tags=["需求"]),
+    retrieve=extend_schema(summary="需求详情", tags=["需求"]),
+    create=extend_schema(summary="创建需求", tags=["需求"]),
+    update=extend_schema(summary="更新需求", tags=["需求"]),
     partial_update=extend_schema(
-        summary="Partially update a requirement", tags=["Requirements"]
+        summary="部分更新需求", tags=["需求"]
     ),
-    destroy=extend_schema(summary="Delete a requirement", tags=["Requirements"]),
+    destroy=extend_schema(summary="删除需求", tags=["需求"]),
 )
 class RequirementViewSet(viewsets.ModelViewSet):
     """ViewSet for Requirement CRUD operations."""
@@ -1382,22 +1389,22 @@ class RequirementViewSet(viewsets.ModelViewSet):
 
 @extend_schema_view(
     list=extend_schema(
-        summary="List all delivery standards", tags=["Delivery Standards"]
+        summary="交付标准列表", tags=["交付标准"]
     ),
     retrieve=extend_schema(
-        summary="Get delivery standard details", tags=["Delivery Standards"]
+        summary="交付标准详情", tags=["交付标准"]
     ),
     create=extend_schema(
-        summary="Create a new delivery standard", tags=["Delivery Standards"]
+        summary="创建交付标准", tags=["交付标准"]
     ),
     update=extend_schema(
-        summary="Update a delivery standard", tags=["Delivery Standards"]
+        summary="更新交付标准", tags=["交付标准"]
     ),
     partial_update=extend_schema(
-        summary="Partially update a delivery standard", tags=["Delivery Standards"]
+        summary="部分更新交付标准", tags=["交付标准"]
     ),
     destroy=extend_schema(
-        summary="Delete a delivery standard", tags=["Delivery Standards"]
+        summary="删除交付标准", tags=["交付标准"]
     ),
 )
 class DeliveryStandardViewSet(viewsets.ModelViewSet):
@@ -1409,14 +1416,14 @@ class DeliveryStandardViewSet(viewsets.ModelViewSet):
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List all team members", tags=["Team Members"]),
-    retrieve=extend_schema(summary="Get team member details", tags=["Team Members"]),
-    create=extend_schema(summary="Add a team member", tags=["Team Members"]),
-    update=extend_schema(summary="Update a team member", tags=["Team Members"]),
+    list=extend_schema(summary="团队成员列表", tags=["团队成员"]),
+    retrieve=extend_schema(summary="团队成员详情", tags=["团队成员"]),
+    create=extend_schema(summary="添加团队成员", tags=["团队成员"]),
+    update=extend_schema(summary="更新团队成员", tags=["团队成员"]),
     partial_update=extend_schema(
-        summary="Partially update a team member", tags=["Team Members"]
+        summary="部分更新团队成员", tags=["团队成员"]
     ),
-    destroy=extend_schema(summary="Remove a team member", tags=["Team Members"]),
+    destroy=extend_schema(summary="移除团队成员", tags=["团队成员"]),
 )
 class TeamMemberViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     """ViewSet for TeamMember CRUD operations.
@@ -1429,9 +1436,9 @@ class TeamMemberViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     filterset_fields = ["project", "agent"]
 
     @extend_schema(
-        summary="Batch add team members",
-        description="Add multiple team members to a project in a single request.",
-        tags=["Team Members"],
+        summary="批量添加团队成员",
+        description="在单次请求中向项目批量添加多名团队成员。",
+        tags=["团队成员"],
         request={
             "type": "object",
             "properties": {
@@ -1537,12 +1544,12 @@ class TeamMemberViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List all tasks", tags=["Tasks"]),
-    retrieve=extend_schema(summary="Get task details", tags=["Tasks"]),
-    create=extend_schema(summary="Create a new task", tags=["Tasks"]),
-    update=extend_schema(summary="Update a task", tags=["Tasks"]),
-    partial_update=extend_schema(summary="Partially update a task", tags=["Tasks"]),
-    destroy=extend_schema(summary="Delete a task", tags=["Tasks"]),
+    list=extend_schema(summary="任务列表", tags=["任务"]),
+    retrieve=extend_schema(summary="任务详情", tags=["任务"]),
+    create=extend_schema(summary="创建任务", tags=["任务"]),
+    update=extend_schema(summary="更新任务", tags=["任务"]),
+    partial_update=extend_schema(summary="部分更新任务", tags=["任务"]),
+    destroy=extend_schema(summary="删除任务", tags=["任务"]),
 )
 class TaskViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     """ViewSet for Task CRUD operations.
@@ -1559,14 +1566,14 @@ class TaskViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List all agent thinkings", tags=["Agent Detail"]),
-    retrieve=extend_schema(summary="Get agent thinking details", tags=["Agent Detail"]),
-    create=extend_schema(summary="Create agent thinking", tags=["Agent Detail"]),
-    update=extend_schema(summary="Update agent thinking", tags=["Agent Detail"]),
+    list=extend_schema(summary="Agent 思考列表", tags=["Agent 详情"]),
+    retrieve=extend_schema(summary="Agent 思考详情", tags=["Agent 详情"]),
+    create=extend_schema(summary="创建 Agent 思考记录", tags=["Agent 详情"]),
+    update=extend_schema(summary="更新 Agent 思考记录", tags=["Agent 详情"]),
     partial_update=extend_schema(
-        summary="Partially update agent thinking", tags=["Agent Detail"]
+        summary="部分更新 Agent 思考记录", tags=["Agent 详情"]
     ),
-    destroy=extend_schema(summary="Delete agent thinking", tags=["Agent Detail"]),
+    destroy=extend_schema(summary="删除 Agent 思考记录", tags=["Agent 详情"]),
 )
 class AgentThinkingViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     """ViewSet for AgentThinking CRUD operations.
@@ -1580,14 +1587,14 @@ class AgentThinkingViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List all agent task items", tags=["Agent Detail"]),
-    retrieve=extend_schema(summary="Get agent task item details", tags=["Agent Detail"]),
-    create=extend_schema(summary="Create agent task item", tags=["Agent Detail"]),
-    update=extend_schema(summary="Update agent task item", tags=["Agent Detail"]),
+    list=extend_schema(summary="Agent 任务项列表", tags=["Agent 详情"]),
+    retrieve=extend_schema(summary="Agent 任务项详情", tags=["Agent 详情"]),
+    create=extend_schema(summary="创建 Agent 任务项", tags=["Agent 详情"]),
+    update=extend_schema(summary="更新 Agent 任务项", tags=["Agent 详情"]),
     partial_update=extend_schema(
-        summary="Partially update agent task item", tags=["Agent Detail"]
+        summary="部分更新 Agent 任务项", tags=["Agent 详情"]
     ),
-    destroy=extend_schema(summary="Delete agent task item", tags=["Agent Detail"]),
+    destroy=extend_schema(summary="删除 Agent 任务项", tags=["Agent 详情"]),
 )
 class AgentTaskItemViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     """ViewSet for AgentTaskItem CRUD operations.
@@ -1601,16 +1608,16 @@ class AgentTaskItemViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List all agent collaborations", tags=["Agent Detail"]),
+    list=extend_schema(summary="Agent 协作列表", tags=["Agent 详情"]),
     retrieve=extend_schema(
-        summary="Get agent collaboration details", tags=["Agent Detail"]
+        summary="Agent 协作详情", tags=["Agent 详情"]
     ),
-    create=extend_schema(summary="Create agent collaboration", tags=["Agent Detail"]),
-    update=extend_schema(summary="Update agent collaboration", tags=["Agent Detail"]),
+    create=extend_schema(summary="创建 Agent 协作记录", tags=["Agent 详情"]),
+    update=extend_schema(summary="更新 Agent 协作记录", tags=["Agent 详情"]),
     partial_update=extend_schema(
-        summary="Partially update agent collaboration", tags=["Agent Detail"]
+        summary="部分更新 Agent 协作记录", tags=["Agent 详情"]
     ),
-    destroy=extend_schema(summary="Delete agent collaboration", tags=["Agent Detail"]),
+    destroy=extend_schema(summary="删除 Agent 协作记录", tags=["Agent 详情"]),
 )
 class AgentCollaborationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     """ViewSet for AgentCollaboration CRUD operations.
@@ -2510,19 +2517,20 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List all agents", tags=["Agents"]),
-    retrieve=extend_schema(summary="Get agent details", tags=["Agents"]),
-    create=extend_schema(summary="Create a new agent", tags=["Agents"]),
-    update=extend_schema(summary="Update an agent", tags=["Agents"]),
-    partial_update=extend_schema(summary="Partially update an agent", tags=["Agents"]),
-    destroy=extend_schema(summary="Delete an agent", tags=["Agents"]),
+    list=extend_schema(summary="Agent 列表", tags=["Agent 管理"]),
+    retrieve=extend_schema(summary="Agent 详情", tags=["Agent 管理"]),
+    create=extend_schema(summary="创建 Agent", tags=["Agent 管理"]),
+    update=extend_schema(summary="更新 Agent", tags=["Agent 管理"]),
+    partial_update=extend_schema(summary="部分更新 Agent", tags=["Agent 管理"]),
+    destroy=extend_schema(summary="删除 Agent", tags=["Agent 管理"]),
 )
 class AgentViewSetExtended(AgentViewSet):
     """Extended AgentViewSet with detail panel endpoint."""
 
     @extend_schema(
-        summary="Get agent detail panel data",
-        tags=["Agent Detail"],
+        summary="Agent 详情面板数据",
+        description="获取指定 Agent 在某项目中的完整详情面板数据，包含思考、任务项和协作记录。",
+        tags=["Agent 详情"],
         responses={200: AgentDetailPanelSerializer},
     )
     @action(detail=True, methods=["get"], url_path="detail-panel")
@@ -2562,14 +2570,14 @@ class AgentViewSetExtended(AgentViewSet):
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List all projects", tags=["Projects"]),
-    retrieve=extend_schema(summary="Get project details", tags=["Projects"]),
-    create=extend_schema(summary="Create a new project", tags=["Projects"]),
-    update=extend_schema(summary="Update a project", tags=["Projects"]),
+    list=extend_schema(summary="项目列表", tags=["项目"]),
+    retrieve=extend_schema(summary="项目详情", tags=["项目"]),
+    create=extend_schema(summary="创建项目", tags=["项目"]),
+    update=extend_schema(summary="更新项目", tags=["项目"]),
     partial_update=extend_schema(
-        summary="Partially update a project", tags=["Projects"]
+        summary="部分更新项目", tags=["项目"]
     ),
-    destroy=extend_schema(summary="Delete a project", tags=["Projects"]),
+    destroy=extend_schema(summary="删除项目", tags=["项目"]),
 )
 class ProjectViewSetExtended(ProjectViewSet):
     """Extended ProjectViewSet with file tree endpoint."""
@@ -2844,9 +2852,9 @@ class UserAssistantView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     @extend_schema(
-        summary="Get current user's assistant",
-        description="Get the AA (Assistant Agent) for the currently authenticated user.",
-        tags=["User Assistant"],
+        summary="获取当前用户的助手",
+        description="获取当前已认证用户的 AA（助手 Agent）信息。",
+        tags=["AI 助手"],
         responses={200: UserAssistantSerializer},
     )
     def get(self, request):
@@ -2860,9 +2868,9 @@ class UserAssistantView(APIView):
         return Response(serializer.data)
 
     @extend_schema(
-        summary="Update current user's assistant",
-        description="Update the AA configuration (name, system_prompt, preferences).",
-        tags=["User Assistant"],
+        summary="更新当前用户的助手",
+        description="更新 AA 配置（名称、系统提示词、偏好设置等）。",
+        tags=["AI 助手"],
         request=UserAssistantUpdateSerializer,
         responses={200: UserAssistantSerializer},
     )
@@ -2889,17 +2897,17 @@ class UserAssistantMemoryView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     @extend_schema(
-        summary="Get assistant memory",
+        summary="获取助手记忆",
         description="""
-        Get conversation history and knowledge entries for the user's AA.
+        获取用户 AA 的对话历史和知识条目。
 
-        Query parameters:
-        - entry_type: Filter by type (conversation, summary, fact)
-        - session_id: Filter by session ID
-        - limit: Maximum entries to return (default: 100)
-        - offset: Number of entries to skip
+        查询参数：
+        - entry_type：按类型过滤（conversation、summary、fact）
+        - session_id：按会话 ID 过滤
+        - limit：最多返回条目数（默认 100）
+        - offset：跳过条目数
         """,
-        tags=["User Assistant"],
+        tags=["AI 助手"],
         responses={200: AssistantMemoryListSerializer},
     )
     def get(self, request):
@@ -2929,9 +2937,9 @@ class UserAssistantMemoryView(APIView):
         })
 
     @extend_schema(
-        summary="Add memory entry",
-        description="Add a new memory entry (conversation message or fact).",
-        tags=["User Assistant"],
+        summary="添加记忆条目",
+        description="新增一条记忆条目（对话消息或知识事实）。",
+        tags=["AI 助手"],
         request=AssistantMemoryEntrySerializer,
         responses={201: AssistantMemoryEntrySerializer},
     )
@@ -2946,16 +2954,16 @@ class UserAssistantMemoryView(APIView):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     @extend_schema(
-        summary="Clear memory",
+        summary="清除记忆",
         description="""
-        Clear memory entries for the user's AA.
+        清除用户 AA 的记忆条目。
 
-        Query parameters:
-        - session_id: Only clear entries from this session
-        - entry_type: Only clear entries of this type
-        - all: Set to 'true' to clear all entries (requires confirmation)
+        查询参数：
+        - session_id：仅清除该会话的条目
+        - entry_type：仅清除该类型的条目
+        - all：设为 'true' 则清除全部条目（需显式确认）
         """,
-        tags=["User Assistant"],
+        tags=["AI 助手"],
         responses={200: {"type": "object", "properties": {"deleted_count": {"type": "integer"}}}},
     )
     def delete(self, request):
@@ -2988,14 +2996,14 @@ class UserAssistantMemoryView(APIView):
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List design sessions", tags=["Design"]),
-    retrieve=extend_schema(summary="Get design session details", tags=["Design"]),
-    create=extend_schema(summary="Create a design session", tags=["Design"]),
-    update=extend_schema(summary="Update a design session", tags=["Design"]),
+    list=extend_schema(summary="设计会话列表", tags=["设计"]),
+    retrieve=extend_schema(summary="设计会话详情", tags=["设计"]),
+    create=extend_schema(summary="创建设计会话", tags=["设计"]),
+    update=extend_schema(summary="更新设计会话", tags=["设计"]),
     partial_update=extend_schema(
-        summary="Partially update a design session", tags=["Design"]
+        summary="部分更新设计会话", tags=["设计"]
     ),
-    destroy=extend_schema(summary="Delete a design session", tags=["Design"]),
+    destroy=extend_schema(summary="删除设计会话", tags=["设计"]),
 )
 class DesignSessionViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
     """ViewSet for DesignSession CRUD operations.
@@ -3038,11 +3046,11 @@ class DesignSessionViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         serializer.save(tenant=tenant)
 
     @extend_schema(
-        summary="Apply design operation",
+        summary="应用设计操作",
         description="""
-        Apply a single design operation to the session.
+        向会话应用单个设计操作。
 
-        Operations are in JSON Lines format:
+        操作采用 JSON Lines 格式：
         - page_start: {"event":"page_start","page":{"id":"p1","name":"Page",...}}
         - element add: {"event":"element","op":"add","element":{...}}
         - element update: {"event":"element","op":"update","elementId":"e1","changes":{...}}
@@ -3050,7 +3058,7 @@ class DesignSessionViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         - page_end: {"event":"page_end","pageId":"p1"}
         - done: {"event":"done"}
         """,
-        tags=["Design"],
+        tags=["设计"],
         request=DesignOperationSerializer,
         responses={
             200: {
@@ -3104,9 +3112,9 @@ class DesignSessionViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         return Response({"success": True, "version": session.version})
 
     @extend_schema(
-        summary="Move design generation to background",
-        description="Signal the running design task to continue in background mode.",
-        tags=["Design"],
+        summary="后台设计生成",
+        description="通知运行中的设计任务切换到后台模式继续执行。",
+        tags=["设计"],
         responses={200: {"type": "object", "properties": {"ok": {"type": "boolean"}}}},
     )
     @action(detail=True, methods=["post"], url_path="background")
@@ -3124,9 +3132,9 @@ class DesignSessionViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         return Response({"ok": True})
 
     @extend_schema(
-        summary="Stop design generation",
-        description="Signal the running design task to stop.",
-        tags=["Design"],
+        summary="停止设计生成",
+        description="通知运行中的设计任务停止执行。",
+        tags=["设计"],
         responses={200: {"type": "object", "properties": {"ok": {"type": "boolean"}}}},
     )
     @action(detail=True, methods=["post"], url_path="stop")
@@ -3144,9 +3152,9 @@ class DesignSessionViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         return Response({"ok": True})
 
     @extend_schema(
-        summary="Get current design state",
-        description="Get the current design state JSON for the session.",
-        tags=["Design"],
+        summary="获取设计状态",
+        description="获取会话当前的设计状态 JSON 数据。",
+        tags=["设计"],
         responses={
             200: {
                 "type": "object",
@@ -3177,9 +3185,9 @@ class DesignSessionViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         )
 
     @extend_schema(
-        summary="Generate EPGZ file",
-        description="Generate the Pencil EPGZ file from current design state.",
-        tags=["Design"],
+        summary="生成 EPGZ 文件",
+        description="根据当前设计状态生成 Pencil EPGZ 文件并上传至 S3。",
+        tags=["设计"],
         responses={
             200: {
                 "type": "object",
@@ -3251,8 +3259,9 @@ class TicketViewSet(viewsets.GenericViewSet):
     lookup_field = 'pk'
 
     @extend_schema(
-        summary="Create ticket and get presigned upload URL",
-        tags=["Tickets"],
+        summary="创建工单并获取上传 URL",
+        description="创建用户反馈工单，返回截图上传的预签名 URL。",
+        tags=["工单"],
         request=TicketCreateSerializer,
         responses={
             201: {
@@ -3314,8 +3323,9 @@ class TicketViewSet(viewsets.GenericViewSet):
         )
 
     @extend_schema(
-        summary="Confirm ticket screenshot upload",
-        tags=["Tickets"],
+        summary="确认工单截图上传",
+        description="确认截图已成功上传至 S3，更新工单状态和文件 URL。",
+        tags=["工单"],
         responses={
             200: {
                 "type": "object",
@@ -3410,8 +3420,9 @@ class NotificationViewSet(viewsets.ModelViewSet):
             instance.save(update_fields=['read_at'])
 
     @extend_schema(
-        summary="Mark all notifications as read",
-        tags=["Notifications"],
+        summary="全部标记为已读",
+        description="将当前用户的所有未读通知标记为已读。",
+        tags=["通知"],
         responses={200: {"type": "object", "properties": {"updated": {"type": "integer"}}}},
     )
     @action(detail=False, methods=['post'], url_path='mark-all-read')
@@ -3423,8 +3434,9 @@ class NotificationViewSet(viewsets.ModelViewSet):
         return Response({"updated": updated})
 
     @extend_schema(
-        summary="Get unread notification count",
-        tags=["Notifications"],
+        summary="获取未读通知数量",
+        description="返回当前用户的未读通知条数。",
+        tags=["通知"],
         responses={200: {"type": "object", "properties": {"count": {"type": "integer"}}}},
     )
     @action(detail=False, methods=['get'], url_path='unread-count')
