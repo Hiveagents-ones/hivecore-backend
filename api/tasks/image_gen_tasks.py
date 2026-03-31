@@ -86,13 +86,14 @@ def generate_design_image(
         return
 
     # Step 3: Persist to our own OSS (MiniMax URLs expire)
-    image_url = _persist_image_to_oss(
+    image_url, image_size = _persist_image_to_oss(
         minimax_url, session_id, element_id, project_id,
     )
     if not image_url:
         # Fallback to MiniMax URL if OSS upload fails
         logger.warning("[image_gen_task] OSS persist failed, using MiniMax URL (may expire)")
         image_url = minimax_url
+        image_size = 0
 
     # ── Write imageUrl to Redis immediately ──────────────────────
     # During streaming, elements live in Redis (dual-write from tools.py).
@@ -111,6 +112,8 @@ def generate_design_image(
         elements = state.get("elements", {})
         if element_id in elements:
             elements[element_id]["imageUrl"] = image_url
+            if image_size:
+                elements[element_id]["imageSize"] = image_size
             session.current_state = state
             session.save(update_fields=["current_state", "updated_at"])
             logger.info("[image_gen_task] Updated element %s in DB", element_id)
@@ -124,11 +127,14 @@ def generate_design_image(
         logger.info("[image_gen_task] Session %s not in DB yet, Redis has it", session_id)
 
     # Push SSE update so frontend renders the real image immediately
+    changes = {"imageUrl": image_url}
+    if image_size:
+        changes["imageSize"] = image_size
     update_op = {
         "event": "element",
         "op": "update",
         "elementId": element_id,
-        "changes": {"imageUrl": image_url},
+        "changes": changes,
     }
 
     try:
@@ -195,14 +201,14 @@ def _persist_image_to_oss(
     session_id: str,
     element_id: str,
     project_id: str,
-) -> str | None:
+) -> tuple[str | None, int]:
     """Download image from MiniMax and upload to our own OSS.
 
     MiniMax URLs are signed and expire quickly. We persist to our own
     storage so images remain accessible permanently.
 
     Returns:
-        Permanent CDN URL, or None on failure.
+        (Permanent CDN URL or None, size in bytes).
     """
     import httpx
 
@@ -213,6 +219,8 @@ def _persist_image_to_oss(
             resp.raise_for_status()
             image_bytes = resp.content
             content_type = resp.headers.get("content-type", "image/jpeg")
+
+        image_size = len(image_bytes)
 
         # Determine file extension
         ext = "jpg"
@@ -227,15 +235,15 @@ def _persist_image_to_oss(
         key = f"design-images/{project_id}/{session_id}/{element_id}.{ext}"
         ok = upload_object(key, image_bytes, content_type=content_type)
         if not ok:
-            return None
+            return None, 0
 
         url = get_cdn_url(key)
         logger.info(
             "[image_gen_task] Persisted image to OSS: %s (%d bytes)",
-            key, len(image_bytes),
+            key, image_size,
         )
-        return url
+        return url, image_size
 
     except Exception:
         logger.exception("[image_gen_task] Failed to persist image to OSS")
-        return None
+        return None, 0

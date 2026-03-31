@@ -425,6 +425,76 @@ class TenantFileSerializer(serializers.ModelSerializer):
         return obj.uploaded_by.username if obj.uploaded_by else None
 
 
+class ExecutionArtifactFileSerializer(serializers.Serializer):
+    """Serializer that presents ExecutionArtifact as a unified file item."""
+
+    id = serializers.UUIDField()
+    name = serializers.CharField(source="file_name")
+    file_path = serializers.CharField()
+    size = serializers.IntegerField(source="size_bytes")
+    file_type = serializers.CharField(source="artifact_type")
+    source = serializers.SerializerMethodField()
+    s3_key = serializers.CharField()
+    project_id = serializers.SerializerMethodField()
+    project_name = serializers.SerializerMethodField()
+    execution_round_id = serializers.UUIDField(source="execution_round_id")
+    generated_by = serializers.SerializerMethodField()
+    created_at = serializers.DateTimeField()
+    updated_at = serializers.DateTimeField()
+
+    def get_source(self, obj):
+        return "execution"
+
+    def get_project_id(self, obj):
+        return obj.execution_round.project_id if obj.execution_round else None
+
+    def get_project_name(self, obj):
+        return obj.execution_round.project.name if obj.execution_round and obj.execution_round.project else None
+
+    def get_generated_by(self, obj):
+        return obj.generated_by_agent.name if obj.generated_by_agent else None
+
+
+class DesignSessionFileSerializer(serializers.Serializer):
+    """Serializer that presents DesignSession as a unified file item."""
+
+    id = serializers.UUIDField()
+    name = serializers.SerializerMethodField()
+    size = serializers.IntegerField(source="epgz_size")
+    file_type = serializers.SerializerMethodField()
+    source = serializers.SerializerMethodField()
+    s3_key = serializers.CharField(source="epgz_s3_key")
+    url = serializers.URLField(source="epgz_url")
+    project_id = serializers.IntegerField(source="project_id")
+    project_name = serializers.SerializerMethodField()
+    image_count = serializers.SerializerMethodField()
+    image_total_size = serializers.SerializerMethodField()
+    created_at = serializers.DateTimeField()
+    updated_at = serializers.DateTimeField()
+
+    def get_name(self, obj):
+        return f"{obj.project.name} - Design.epgz" if obj.project else f"Design-{str(obj.id)[:8]}.epgz"
+
+    def get_file_type(self, obj):
+        return "design"
+
+    def get_source(self, obj):
+        return "design"
+
+    def get_project_name(self, obj):
+        return obj.project.name if obj.project else None
+
+    def get_image_count(self, obj):
+        state = obj.current_state or {}
+        elements = state.get("elements", {})
+        return sum(1 for e in elements.values() if e.get("imageUrl"))
+
+    def get_image_total_size(self, obj):
+        state = obj.current_state or {}
+        elements = state.get("elements", {})
+        return sum(e.get("imageSize", 0) for e in elements.values() if e.get("imageUrl"))
+
+
 class FolderSerializer(serializers.ModelSerializer):
     """Serializer for Folder model."""
 

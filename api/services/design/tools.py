@@ -1095,14 +1095,14 @@ async def design_prototype_tool(
                 )
 
                 # Generate EPGZ file, upload to S3, and cache locally
-                epgz_url, epgz_cache_path = await _generate_upload_and_cache_epgz(
+                epgz_url, epgz_cache_path, epgz_size = await _generate_upload_and_cache_epgz(
                     session=session,
                     state_manager=state_manager,
                     tenant_id=tenant_id,
                     project_id=str(project_id),
                 )
 
-                # Update session with URLs/paths
+                # Update session with URLs/paths/size
                 update_fields = ["updated_at"]
                 if epgz_url:
                     session.epgz_url = epgz_url
@@ -1110,6 +1110,9 @@ async def design_prototype_tool(
                 if epgz_cache_path:
                     session.pen_file_path = epgz_cache_path
                     update_fields.append("pen_file_path")
+                if epgz_size:
+                    session.epgz_size = epgz_size
+                    update_fields.append("epgz_size")
 
                 if len(update_fields) > 1:
                     await sync_to_async(session.save)(update_fields=update_fields)
@@ -1182,7 +1185,7 @@ async def _generate_upload_and_cache_epgz(
     state_manager: DesignStateManager,
     tenant_id: str,
     project_id: str,
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, int]:
     """Generate EPGZ file, upload to S3, and cache locally.
 
     Args:
@@ -1192,16 +1195,19 @@ async def _generate_upload_and_cache_epgz(
         project_id: Project ID.
 
     Returns:
-        tuple[str | None, str | None]: (S3 presigned URL, local cache path).
+        tuple[str | None, str | None, int]:
+            (S3 presigned URL, local cache path, size in bytes).
     """
     epgz_url = None
     cache_path = None
+    epgz_size = 0
 
     try:
         from .pencil_generator import PencilGenerator
 
         generator = PencilGenerator()
         epgz_bytes = generator.generate_epgz(state_manager.get_state())
+        epgz_size = len(epgz_bytes)
 
         # Upload to S3
         try:
@@ -1230,11 +1236,11 @@ async def _generate_upload_and_cache_epgz(
         except Exception as e:
             logger.warning(f"Failed to cache EPGZ locally: {e}")
 
-        return epgz_url, cache_path
+        return epgz_url, cache_path, epgz_size
 
     except Exception as e:
         logger.warning(f"Failed to generate EPGZ: {e}")
-        return None, None
+        return None, None, 0
 
 
 def _get_hierarchical_context(

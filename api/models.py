@@ -1193,6 +1193,10 @@ class DesignSession(models.Model):
         verbose_name="EPGZ S3 key",
         help_text="S3 object key for the generated .epgz file",
     )
+    epgz_size = models.IntegerField(
+        default=0,
+        verbose_name="EPGZ file size in bytes",
+    )
     epgz_url = models.URLField(
         blank=True,
         verbose_name="EPGZ presigned URL",
