@@ -86,8 +86,24 @@ async def _relay_until_done(execution_round_id: str) -> dict:
         return {"relayed": 0, "reason": f"redis_error: {exc}"}
 
     logger.info("Started independent relay for %s", channel)
+
+    # Immediately publish startup progress so frontend isn't stuck on "等待中"
+    for startup_msg in [
+        {"type": "execution_progress", "phase": "preparing",
+         "message": "正在启动执行环境...", "progress_percent": 8},
+        {"type": "agent_status", "agent_id": "system", "role": "system",
+         "status": "working", "message": "容器初始化中，正在配置运行环境"},
+    ]:
+        try:
+            startup_msg["execution_round_id"] = execution_round_id
+            client.publish(channel, startup_msg)
+        except Exception:
+            pass
+
     db_check_interval = 30  # seconds
     last_db_check = time.time()
+    # Track if we've received any real message from the container
+    _got_first_message = False
 
     try:
         while True:
@@ -114,6 +130,12 @@ async def _relay_until_done(execution_round_id: str) -> dict:
                         )
                     client.publish(channel, centrifugo_data)
                     relayed += 1
+                    if not _got_first_message:
+                        _got_first_message = True
+                        logger.info(
+                            "Relay got first container message for %s",
+                            channel,
+                        )
                 except Exception:
                     pass
 
@@ -121,6 +143,20 @@ async def _relay_until_done(execution_round_id: str) -> dict:
             now = time.time()
             if now - last_db_check > db_check_interval:
                 last_db_check = now
+
+                # If no container message yet, push a "still preparing" update
+                if not _got_first_message:
+                    try:
+                        client.publish(channel, {
+                            "type": "execution_progress",
+                            "phase": "preparing",
+                            "message": "正在等待容器就绪，预计还需 1-2 分钟...",
+                            "progress_percent": 10,
+                            "execution_round_id": execution_round_id,
+                        })
+                    except Exception:
+                        pass
+
                 try:
                     from execution.models import ExecutionRound
                     er_status = (
