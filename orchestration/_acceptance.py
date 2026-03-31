@@ -1240,38 +1240,9 @@ const {{ chromium }} = require('playwright');
                 f"{_raw_contracts}\n\n"
             )
 
-        # Load requirements with delivery standards
-        _requirements_section = ""
-        if self._shared_dir:
-            _req_path = os.path.join(
-                self._shared_dir, "requirements.json",
-            )
-            if os.path.isfile(_req_path):
-                try:
-                    with open(_req_path, encoding="utf-8") as f:
-                        _reqs = json.load(f)
-                    if _reqs:
-                        _reqs_json = json.dumps(
-                            _reqs, ensure_ascii=False, indent=2,
-                        )[:4000]
-                        _requirements_section = (
-                            "## Delivery Standards "
-                            "(Per-Requirement)\n\n"
-                            "Each requirement has specific delivery "
-                            "standards defined by the user. Use "
-                            "these as the **primary** basis for "
-                            "per-requirement scoring. A requirement "
-                            "passes only if ALL its delivery "
-                            "standards are met.\n\n"
-                            f"```json\n{_reqs_json}\n```\n\n"
-                        )
-                except Exception:
-                    pass
-
         val_prompt += (
             f"## Requirements to Validate\n\n{requirements_block}\n\n"
             + _contracts_section
-            + _requirements_section
             + _evidence_section
             + f"## Files in Project\n\n{file_list}\n\n"
             + self._build_reference_context()

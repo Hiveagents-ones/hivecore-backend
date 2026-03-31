@@ -1510,10 +1510,6 @@ class ContainerOrchestrator:
         }
         self._requirements_data = requirements_data
 
-        # Write requirements to shared dir so agents and acceptance
-        # validator can read the authoritative delivery standards.
-        self._write_requirements_to_shared(requirements_data)
-
         # 4. Fetch team members
         team_members = await self.api_client.get_team_members(
             self.project_id
@@ -1696,7 +1692,6 @@ class ContainerOrchestrator:
 
             _team_member_map[agent_no] = {
                 "name": agent_name, "duty": duty,
-                "tags": set(),  # populated below
             }
 
             # Start with duty-derived tags
@@ -1718,8 +1713,6 @@ class ContainerOrchestrator:
                         break
                 if not duty_tags:
                     duty_tags = {"general", "developer"}
-
-            _team_member_map[agent_no]["tags"] = duty_tags
 
             candidate_profiles.append(AgentProfile(
                 agent_id=agent_no,
@@ -1955,23 +1948,16 @@ class ContainerOrchestrator:
                         }
                     else:
                         role = self._agent_id_to_role(aid)
-                        # Resolve display name + duty + tags from
-                        # team_members
+                        # Resolve display name from team_members
                         dn = ""
-                        tm_info: dict[str, Any] = {}
                         for tm_no, tm_name in name_map.items():
                             if aid == tm_no or tm_no in aid or aid in tm_no:
                                 dn = tm_name
-                                tm_info = _team_member_map.get(tm_no, {})
                                 break
                         seen_roles[aid] = {
                             "agent_id": aid,
                             "role": role,
                             "display_name": dn or meta.get("agent_name", ""),
-                            "duty": tm_info.get("duty", ""),
-                            "capability_tags": sorted(
-                                tm_info.get("tags", set()),
-                            ),
                             "system_prompt": self._get_agent_prompt(role),
                         }
 
@@ -6327,52 +6313,6 @@ class ContainerOrchestrator:
                             break
         return None
 
-    def _write_requirements_to_shared(
-        self, requirements_data: list[dict],
-    ) -> None:
-        """Write requirements with delivery standards to shared dir.
-
-        Creates ``/workspace/shared/requirements.json`` as the single
-        source of truth for both agents and acceptance validation.
-
-        Args:
-            requirements_data: Raw requirements from API.
-        """
-        out: list[dict] = []
-        for req in requirements_data:
-            if req.get("type") != "requirement":
-                continue
-            standards = req.get("delivery_standards", [])
-            std_texts = []
-            for s in standards:
-                text = (
-                    s.get("content", "") if isinstance(s, dict)
-                    else str(s)
-                )
-                if text:
-                    std_texts.append(text.strip())
-            out.append({
-                "req_id": f"req-{req['id']}",
-                "content": req.get("content", ""),
-                "delivery_standards": std_texts,
-            })
-
-        if not out:
-            return
-
-        req_path = os.path.join(self._shared_dir, "requirements.json")
-        os.makedirs(self._shared_dir, exist_ok=True)
-        try:
-            with open(req_path, "w", encoding="utf-8") as f:
-                json.dump(out, f, ensure_ascii=False, indent=2)
-            logger.info(
-                "Wrote requirements.json: %d requirements", len(out),
-            )
-        except Exception as exc:
-            logger.warning(
-                "Failed to write requirements.json: %s", exc,
-            )
-
     async def _run_consensus(
         self,
         work_nodes: list[dict],
@@ -6501,9 +6441,6 @@ class ContainerOrchestrator:
                 unique_agents.append({
                     "agent_id": aid,
                     "role": cfg.get("role", aid),
-                    "display_name": cfg.get("display_name", ""),
-                    "duty": cfg.get("duty", ""),
-                    "capability_tags": cfg.get("capability_tags", []),
                 })
 
         if len(unique_agents) < 2:
@@ -6528,12 +6465,6 @@ class ContainerOrchestrator:
         ) -> tuple[str, str, str]:
             aid = info["agent_id"]
             role = info["role"]
-            display_name = info.get("display_name", "") or role
-            duty = info.get("duty", "")
-            tags = info.get("capability_tags", [])
-            skills_summary = (
-                self.workspace.get_skills_summary_for_role(role)
-            )
             reqs = "\n".join(
                 f"- [{nid}] {r}"
                 for nid, r in agent_reqs.get(aid, [])
@@ -6542,10 +6473,8 @@ class ContainerOrchestrator:
                 f"# 项目需求\n\n{self.requirement[:2000]}\n\n"
                 f"# 你负责的需求\n\n{reqs}\n\n"
                 "# 运行环境\n\n"
-                "容器内 Node.js 22 + Python 3.12，中国 VPC 网络"
-                "（npm/pip 已配国内镜像），无预装数据库"
-                "（可通过 apt/pip/npm 安装 SQLite）。\n"
-                "工作目录是 git clone，代码通过 git push 交付。\n\n"
+                "容器内无预装数据库（可通过 apt/pip/npm 安装 SQLite），"
+                "中国 VPC 网络，Node.js 22 + Python 3.12\n\n"
                 "# 请讨论以下议题\n\n"
                 "1. 仓库拆分：你的代码应该独立仓库还是和谁共享？\n"
                 "2. 技术选型：你计划用什么技术栈？有什么约束？\n"
@@ -6555,32 +6484,16 @@ class ContainerOrchestrator:
                 "5. 端口和环境变量：你需要什么？\n"
                 "6. 子任务分解：列出你计划实现的子任务"
                 "（每个包含描述和涉及的文件路径）\n\n"
-                "**管理后台规则**：\n"
-                "- 只要项目有后端 API，就**必须**有管理后台"
-                "（用于数据管理/查看），不需要需求明确提出\n"
-                "- 管理后台的 UI 页面由前端 Agent 负责实现，"
-                "后端 Agent 只提供对应的 CRUD API 接口\n"
-                "- 管理后台可以是独立页面或集成在前端项目中\n\n"
+                "**注意**：如果需求中包含「管理系统/管理后台」，"
+                "管理后台的 UI 页面由前端 Agent 负责实现，"
+                "后端 Agent 只提供对应的 API 接口。\n\n"
                 "请用中文简洁回答，每个议题 2-3 句话。"
                 + feedback_section
             )
-
-            # Build capability-aware system prompt
-            sys_parts = [f"你是 {display_name}（{role}）。"]
-            if duty:
-                sys_parts.append(f"职责：{duty}")
-            if tags:
-                sys_parts.append(f"技术专长：{', '.join(tags)}")
-            sys_parts.append(f"\n你的工作 Skills：\n{skills_summary}")
-            sys_parts.append(
-                "\n协作工具：ask_peer（问其他 Agent）、"
-                "list_peers（查看队友）、"
-                "reflection（自省/记录经验）"
+            system = (
+                f"你是 {role}，负责项目中你对应的需求部分。"
+                "请从你的专业角度讨论团队协作议题。"
             )
-            sys_parts.append(
-                "\n请从你的专业角度讨论团队协作议题。"
-            )
-            system = "\n".join(sys_parts)
             text = await _call_llm(prompt, system=system)
             if text:
                 self.sse.on_collaboration(
@@ -6755,28 +6668,22 @@ class ContainerOrchestrator:
             "（如前端+UIUX 共同开发 frontend）\n"
             "- 同一 Agent 可负责多个同类仓库"
             "（如前端 Agent 开发 user-app + admin-panel）\n\n"
-            "**管理后台规则**：\n"
-            "- 只要有后端 API，就必须规划管理后台\n"
-            "- 管理后台 UI 由前端 Agent 负责，后端 Agent 提供 CRUD API\n"
-            "- api_contracts 中必须包含管理后台所需的接口\n\n"
             "**api_contracts 规则**：\n"
-            "- 列出前后端之间的 API 调用契约\n"
+            "- 多仓库时，列出仓库间的 API 调用契约\n"
             "- 单仓库可省略\n\n"
-            "**示例**：\n"
+            "**示例**（注意每个 Agent 只出现在自己角色的仓库中）：\n"
             "```json\n"
             '{"repos": [\n'
-            '  {"name": "frontend", "framework": "React", '
-            '"port": 3000, "agents": ["frontend-dev"]},\n'
-            '  {"name": "backend", "framework": "Express", '
-            '"port": 8000, "agents": ["backend-dev"]}\n'
-            "],\n"
+            '  {"name": "frontend", "framework": "React", "port": 3000, '
+            '"agents": ["frontend-dev"]},\n'
+            '  {"name": "backend", "framework": "Express", "port": 8000, '
+            '"agents": ["backend-dev"]}\n'
+            '],\n'
             '"api_contracts": [\n'
             '  {"path": "/api/apps", "method": "GET", '
-            '"provider": "backend", "consumer": "frontend", '
-            '"description": "获取应用列表"},\n'
+            '"provider": "backend", "consumer": "frontend"},\n'
             '  {"path": "/api/stats/track", "method": "POST", '
-            '"provider": "backend", "consumer": "frontend", '
-            '"description": "打点统计"}\n'
+            '"provider": "backend", "consumer": "frontend"}\n'
             "]}\n"
             "```\n"
         )
@@ -6799,20 +6706,7 @@ class ContainerOrchestrator:
             return None, None
 
         # ── Round 3 (if conflicts): focused resolution ────────────
-        # Skip Round 3 if Round 2 already produced a valid consensus
-        # (MiniMax often returns has_conflicts=true but includes usable
-        # repos — Round 3 then wastes 3 LLM calls and often fails).
-        _r2_consensus = manager_data.get("consensus") if manager_data else None
-        if isinstance(_r2_consensus, str):
-            try:
-                _r2_consensus = json.loads(_r2_consensus)
-            except (json.JSONDecodeError, TypeError):
-                _r2_consensus = None
-        _r2_has_repos = (
-            isinstance(_r2_consensus, dict)
-            and bool(_r2_consensus.get("repos"))
-        )
-        if manager_data.get("has_conflicts") and not _r2_has_repos:
+        if manager_data.get("has_conflicts"):
             self.sse.on_progress(
                 phase="consensus",
                 message="团队圆桌讨论 (Round 3: 分歧解决)...",
@@ -6834,8 +6728,6 @@ class ContainerOrchestrator:
             ) -> tuple[str, str, str]:
                 aid = info["agent_id"]
                 role = info["role"]
-                r3_name = info.get("display_name", "") or role
-                r3_tags = info.get("capability_tags", [])
                 q = questions.get(role, questions.get(aid, ""))
                 prompt = (
                     "# Manager 分歧分析\n\n"
@@ -6849,14 +6741,10 @@ class ContainerOrchestrator:
                     "请回应 Manager 的分析，表明你的立场"
                     "（同意/反对/修改）并说明理由。简洁回答。"
                 )
-                sys_r3 = f"你是 {r3_name}（{role}）。"
-                if r3_tags:
-                    sys_r3 += f"技术专长：{', '.join(r3_tags)}。"
-                sys_r3 += (
-                    "Manager 已分析了团队讨论的分歧，"
-                    "请从你的专业角度回应并给出最终立场。"
+                system = (
+                    f"你是 {role}。Manager 已分析了团队讨论的分歧，"
+                    "请回应并给出你的最终立场。"
                 )
-                system = sys_r3
                 text = await _call_llm(prompt, system=system)
                 if text:
                     self.sse.on_collaboration(
@@ -6920,15 +6808,6 @@ class ContainerOrchestrator:
                             "Consensus: extracted from final_data "
                             "top-level keys",
                         )
-        elif manager_data.get("has_conflicts") and _r2_has_repos:
-            # has_conflicts=true but Round 2 already has valid repos.
-            # Skip Round 3 — use Round 2 consensus directly.
-            consensus = _r2_consensus
-            logger.info(
-                "Consensus: skipped Round 3, Round 2 consensus "
-                "already has %d repos",
-                len(consensus.get("repos", [])),
-            )
         else:
             consensus = manager_data.get("consensus")
             # LLM may return consensus as JSON string
@@ -7013,32 +6892,6 @@ class ContainerOrchestrator:
                     "Consensus: extracted from manager_data "
                     "top-level keys",
                 )
-
-        if not consensus or not isinstance(consensus, dict):
-            # Last-resort retry: ask Manager to produce repos directly
-            logger.info(
-                "Consensus: all extraction failed, final retry",
-            )
-            _final_prompt = (
-                f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
-                "# 各 Agent 的讨论发言\n\n"
-                f"{agent_responses}\n\n"
-                "# 你的任务\n\n"
-                "之前的共识提取失败。请直接调用 submit_consensus，"
-                "将 has_conflicts 设为 false，并在 consensus 中"
-                "填写 repos 和 api_contracts。\n"
-                "repos 不能为空。"
-            )
-            _final_data = await _call_manager_tool(_final_prompt)
-            if _final_data:
-                consensus = _final_data.get("consensus")
-                if isinstance(consensus, str):
-                    try:
-                        consensus = json.loads(consensus)
-                    except (json.JSONDecodeError, TypeError):
-                        consensus = None
-                if not _has_repos(consensus) and _final_data.get("repos"):
-                    consensus = _extract_top_level(_final_data)
 
         if not consensus or not isinstance(consensus, dict):
             logger.warning(
@@ -7250,18 +7103,10 @@ class ContainerOrchestrator:
                 "  (c) 启动服务，curl 健康端点确认可用\n"
                 "  build 未通过不得标记完成。禁止写测试文件\n"
             )
-            r4_name = info.get("display_name", "") or role
-            r4_tags = info.get("capability_tags", [])
-            r4_skills = self.workspace.get_skills_summary_for_role(role)
-            sys_r4 = f"你是 {r4_name}（{role}）。"
-            if r4_tags:
-                sys_r4 += f"技术专长：{', '.join(r4_tags)}。"
-            sys_r4 += (
-                f"\n你的工作 Skills：\n{r4_skills}\n\n"
-                "基于团队圆桌共识，创建你的执行计划。"
-                "必须使用 submit_plan 工具。"
+            system_prompt = (
+                f"你是 {role}。基于团队圆桌共识，"
+                "创建你的执行计划。必须使用 submit_plan 工具。"
             )
-            system_prompt = sys_r4
             plan_data = await _call_agent_plan_tool(
                 prompt, system=system_prompt,
             )
