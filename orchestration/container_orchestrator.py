@@ -2815,8 +2815,65 @@ class ContainerOrchestrator:
         if built:
             logger.info("Built %d agent skill(s)", built)
 
+        # Step 3.5: Install built-in platform skills (e.g. image_generation)
+        self._install_builtin_skills(agents, skills_base)
+
         # Step 4: Search and install skills.sh Skills
         await self._install_external_skills(agents)
+
+    def _install_builtin_skills(
+        self,
+        agents: list[dict],
+        skills_base: str,
+    ) -> None:
+        """Copy built-in platform skills into every agent's skill directory.
+
+        Built-in skills live under ``skills/`` in the backend repo.
+        Currently includes ``image_generation`` which instructs agents
+        to use the ``text_to_image`` MCP tool instead of writing SVG.
+
+        Args:
+            agents: List of agent dicts (need ``agent_id``).
+            skills_base: Root skills directory (e.g. /home/node/.claude/skills).
+        """
+        import shutil
+
+        builtin_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "skills",
+        )
+        if not os.path.isdir(builtin_dir):
+            return
+
+        # Only install skills that have a SKILL.md
+        builtin_skills = [
+            d for d in os.listdir(builtin_dir)
+            if os.path.isfile(os.path.join(builtin_dir, d, "SKILL.md"))
+        ]
+        if not builtin_skills:
+            return
+
+        installed = 0
+        for agent_data in agents:
+            aid = agent_data.get("agent_id", "")
+            if not aid:
+                continue
+            for skill_name in builtin_skills:
+                src = os.path.join(builtin_dir, skill_name)
+                dst = os.path.join(skills_base, aid, f"_builtin_{skill_name}")
+                try:
+                    if os.path.exists(dst):
+                        shutil.rmtree(dst)
+                    shutil.copytree(src, dst)
+                    installed += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to install builtin skill %s for %s: %s",
+                        skill_name, aid, exc,
+                    )
+
+        if installed:
+            logger.info("Installed %d built-in skill(s) across agents", installed)
 
     async def _install_external_skills(
         self, agents: list[dict],
