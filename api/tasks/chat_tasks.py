@@ -493,7 +493,8 @@ def chat_stream_task(
     from observability.centrifugo import get_centrifugo_client
 
     cf_client = get_centrifugo_client()
-    channel = f"chat:{conversation_id}:{stream_id}"
+    from observability.centrifugo import make_channel
+    channel = make_channel("chat", str(conversation_id), stream_id)
 
     def pub(event_type: str, data: dict) -> None:
         _publish(cf_client, channel, event_type, data)
@@ -1067,7 +1068,15 @@ def _handle_design_prototype(
             parts.append(f"  - {t.get('element_id', '?')}: {t.get('modification', '')}")
         instructions = "\n".join(parts)
     else:
-        instructions = user_content
+        # For create: enrich instructions with project description (contains
+        # the full requirement breakdown from multi-turn clarification) so the
+        # design LLM has complete context, not just the last user message.
+        project = conversation.project
+        project_desc = getattr(project, 'description', None) if project else None
+        if action == 'create' and project_desc:
+            instructions = f"{user_content}\n\n## 完整需求描述\n{project_desc}"
+        else:
+            instructions = user_content
 
     # For modify, look up existing design session
     session_id = None
