@@ -48,6 +48,27 @@ logger = logging.getLogger(__name__)
 
 
 # -----------------------------------------------------------------------
+# Channel helper (no Django dependency — works inside containers)
+# -----------------------------------------------------------------------
+
+def _make_channel(namespace: str, *parts: str) -> str:
+    """Build a Centrifugo channel name.
+
+    Reads ``CENTRIFUGO_CHANNEL_PREFIX`` from env (set by container config).
+    Falls back to Django settings if available (server-side usage).
+    """
+    prefix = os.environ.get("CENTRIFUGO_CHANNEL_PREFIX", "")
+    if not prefix:
+        try:
+            from django.conf import settings
+            prefix = getattr(settings, "CENTRIFUGO_CHANNEL_PREFIX", "")
+        except Exception:
+            pass
+    suffix = ":".join(parts)
+    return f"{prefix}{namespace}:{suffix}"
+
+
+# -----------------------------------------------------------------------
 # Lightweight storage helper (S3 or OSS based on CLOUD_PROVIDER)
 # -----------------------------------------------------------------------
 
@@ -205,10 +226,9 @@ class ContainerSSEBridge:
             try:
                 payload = json.dumps(message)
 
-                from observability.centrifugo import make_channel
-                client.publish(make_channel("sse", self.tenant_id), payload)
+                client.publish(_make_channel("sse", self.tenant_id), payload)
                 client.publish(
-                    make_channel("execution", self.execution_round_id), payload
+                    _make_channel("execution", self.execution_round_id), payload
                 )
 
                 # History list for reconnection replay.
@@ -232,7 +252,7 @@ class ContainerSSEBridge:
                 cfg["client"].post(
                     cfg["url"],
                     json={
-                        "channel": make_channel("execution", self.execution_round_id),
+                        "channel": _make_channel("execution", self.execution_round_id),
                         "data": centrifugo_data,
                     },
                     headers={"Authorization": f"apikey {cfg['key']}"},
@@ -5730,8 +5750,7 @@ class ContainerOrchestrator:
             logger.info("No REDIS_URL — requirement watcher disabled")
             return
 
-        from observability.centrifugo import make_channel
-        channel = make_channel("execution", self.execution_round_id)
+        channel = _make_channel("execution", self.execution_round_id)
         logger.info("Requirement watcher subscribing to %s", channel)
 
         try:
