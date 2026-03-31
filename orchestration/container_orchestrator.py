@@ -6993,6 +6993,32 @@ class ContainerOrchestrator:
                 )
 
         if not consensus or not isinstance(consensus, dict):
+            # Last-resort retry: ask Manager to produce repos directly
+            logger.info(
+                "Consensus: all extraction failed, final retry",
+            )
+            _final_prompt = (
+                f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
+                "# 各 Agent 的讨论发言\n\n"
+                f"{agent_responses}\n\n"
+                "# 你的任务\n\n"
+                "之前的共识提取失败。请直接调用 submit_consensus，"
+                "将 has_conflicts 设为 false，并在 consensus 中"
+                "填写 repos 和 api_contracts。\n"
+                "repos 不能为空。"
+            )
+            _final_data = await _call_manager_tool(_final_prompt)
+            if _final_data:
+                consensus = _final_data.get("consensus")
+                if isinstance(consensus, str):
+                    try:
+                        consensus = json.loads(consensus)
+                    except (json.JSONDecodeError, TypeError):
+                        consensus = None
+                if not _has_repos(consensus) and _final_data.get("repos"):
+                    consensus = _extract_top_level(_final_data)
+
+        if not consensus or not isinstance(consensus, dict):
             logger.warning(
                 "Consensus: no final consensus produced. "
                 "manager_data keys: %s, consensus type: %s",
