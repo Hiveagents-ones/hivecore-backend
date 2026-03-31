@@ -116,31 +116,50 @@ async def _run(
         )
         return
 
-    # Update DesignSession.current_state atomically
-    try:
-        session = DesignSession.objects.get(id=session_id)
-        state = session.current_state or {}
-        elements = state.get("elements", {})
+    # Update DesignSession.current_state atomically.
+    # Retry up to 5 times because the design may still be streaming when
+    # the image gen task finishes — the element might not be saved yet.
+    import time as _time
 
-        if element_id not in elements:
+    session = None
+    max_retries = 5
+    for attempt in range(max_retries):
+        try:
+            session = DesignSession.objects.get(id=session_id)
+        except DesignSession.DoesNotExist:
+            if attempt < max_retries - 1:
+                _time.sleep(3)
+                continue
             logger.warning(
-                "[image_gen_task] Element %s not found in session %s",
-                element_id, session_id,
+                "[image_gen_task] Session %s not found after %d retries",
+                session_id, max_retries,
             )
             return
 
-        elements[element_id]["imageUrl"] = image_url
-        session.current_state = state
-        session.save(update_fields=["current_state", "updated_at"])
+        state = session.current_state or {}
+        elements = state.get("elements", {})
 
-        logger.info(
-            "[image_gen_task] Updated element %s with image URL", element_id,
-        )
-    except DesignSession.DoesNotExist:
-        logger.warning(
-            "[image_gen_task] Session %s not found", session_id,
-        )
-        return
+        if element_id in elements:
+            elements[element_id]["imageUrl"] = image_url
+            session.current_state = state
+            session.save(update_fields=["current_state", "updated_at"])
+            logger.info(
+                "[image_gen_task] Updated element %s with image URL (attempt %d)",
+                element_id, attempt + 1,
+            )
+            break
+        elif attempt < max_retries - 1:
+            logger.info(
+                "[image_gen_task] Element %s not yet in session %s, retry %d/%d",
+                element_id, session_id, attempt + 1, max_retries,
+            )
+            _time.sleep(3)
+        else:
+            logger.warning(
+                "[image_gen_task] Element %s not found in session %s after %d retries",
+                element_id, session_id, max_retries,
+            )
+            return
 
     # Push SSE update so frontend renders the real image immediately
     update_op = {
