@@ -1627,12 +1627,12 @@ class AgentCollaborationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSe
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List all folders", tags=["Files"]),
-    retrieve=extend_schema(summary="Get folder details", tags=["Files"]),
-    create=extend_schema(summary="Create a folder", tags=["Files"]),
-    update=extend_schema(summary="Update a folder", tags=["Files"]),
-    partial_update=extend_schema(summary="Partially update a folder", tags=["Files"]),
-    destroy=extend_schema(summary="Delete a folder", tags=["Files"]),
+    list=extend_schema(summary="文件夹列表", tags=["文件管理"]),
+    retrieve=extend_schema(summary="文件夹详情", tags=["文件管理"]),
+    create=extend_schema(summary="创建文件夹", tags=["文件管理"]),
+    update=extend_schema(summary="更新文件夹", tags=["文件管理"]),
+    partial_update=extend_schema(summary="部分更新文件夹", tags=["文件管理"]),
+    destroy=extend_schema(summary="删除文件夹", tags=["文件管理"]),
 )
 class FolderViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     """ViewSet for Folder CRUD operations.
@@ -1650,12 +1650,12 @@ class FolderViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
 
 @extend_schema_view(
-    list=extend_schema(summary="List all files", tags=["Files"]),
-    retrieve=extend_schema(summary="Get file details", tags=["Files"]),
-    create=extend_schema(summary="Create a file", tags=["Files"]),
-    update=extend_schema(summary="Update a file", tags=["Files"]),
-    partial_update=extend_schema(summary="Partially update a file", tags=["Files"]),
-    destroy=extend_schema(summary="Delete a file", tags=["Files"]),
+    list=extend_schema(summary="文件列表", tags=["文件管理"]),
+    retrieve=extend_schema(summary="文件详情", tags=["文件管理"]),
+    create=extend_schema(summary="创建文件记录", tags=["文件管理"]),
+    update=extend_schema(summary="更新文件", tags=["文件管理"]),
+    partial_update=extend_schema(summary="部分更新文件", tags=["文件管理"]),
+    destroy=extend_schema(summary="删除文件", description="删除文件记录并清理云存储对象。", tags=["文件管理"]),
 )
 class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     """ViewSet for File CRUD operations.
@@ -1675,8 +1675,9 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     ]
 
     @extend_schema(
-        summary="Search files",
-        tags=["Files"],
+        summary="搜索文件",
+        description="按文件名关键词搜索，支持按项目筛选。",
+        tags=["文件管理"],
         responses={200: FileSerializer(many=True)},
     )
     @action(detail=False, methods=["get"])
@@ -1691,8 +1692,9 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         return Response(serializer.data)
 
     @extend_schema(
-        summary="Search previewable files",
-        tags=["Files"],
+        summary="搜索可预览文件",
+        description="搜索文档、表格、演示文稿等可预览文件。",
+        tags=["文件管理"],
         responses={200: FileSerializer(many=True)},
     )
     @action(detail=False, methods=["get"], url_path="search-previewable")
@@ -1732,8 +1734,9 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         return Response(serializer.data)
 
     @extend_schema(
-        summary="Get previewable files",
-        tags=["Files"],
+        summary="获取可预览文件列表",
+        description="获取所有文档、表格、演示文稿等可预览文件。",
+        tags=["文件管理"],
         responses={200: FileSerializer(many=True)},
     )
     @action(detail=False, methods=["get"], url_path="previewable")
@@ -2076,18 +2079,19 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         })
 
     @extend_schema(
-        summary="Get presigned URLs for multipart upload parts",
-        tags=["Files"],
+        summary="获取分片上传预签名 URL",
+        description="为分片上传的各个分片生成预签名 PUT URL。",
+        tags=["文件管理"],
         request={
             "application/json": {
                 "type": "object",
                 "properties": {
-                    "s3_key": {"type": "string", "description": "S3 key from multipart-init"},
-                    "upload_id": {"type": "string", "description": "Upload ID from multipart-init"},
+                    "s3_key": {"type": "string", "description": "来自 multipart-init 的云存储 key"},
+                    "upload_id": {"type": "string", "description": "来自 multipart-init 的上传 ID"},
                     "part_numbers": {
                         "type": "array",
                         "items": {"type": "integer"},
-                        "description": "List of part numbers to get URLs for",
+                        "description": "需要获取 URL 的分片编号列表",
                     },
                 },
                 "required": ["s3_key", "upload_id", "part_numbers"],
@@ -2099,7 +2103,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 "properties": {
                     "urls": {
                         "type": "object",
-                        "description": "Mapping of part number to presigned URL",
+                        "description": "分片编号到预签名 URL 的映射",
                     },
                 },
             }
@@ -2107,10 +2111,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     )
     @action(detail=False, methods=["post"], url_path="multipart-upload/presign")
     def multipart_presign(self, request):
-        """Get presigned URLs for uploading parts of a multipart upload.
-
-        Returns a mapping of part number to presigned PUT URL.
-        """
+        """获取分片上传各分片的预签名 URL。"""
         from .services.s3_upload import generate_presigned_part_urls
 
         s3_key = request.data.get("s3_key")
@@ -2145,25 +2146,29 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         return Response({"urls": urls_map})
 
     @extend_schema(
-        summary="Complete multipart upload",
-        tags=["Files"],
+        summary="完成分片上传",
+        description=(
+            "合并所有已上传分片，完成分片上传。\n"
+            "更新 File 记录的 URL 和状态，并触发异步内容提取。"
+        ),
+        tags=["文件管理"],
         request={
             "application/json": {
                 "type": "object",
                 "properties": {
-                    "file_id": {"type": "integer", "description": "File ID from multipart-init"},
-                    "s3_key": {"type": "string", "description": "S3 key from multipart-init"},
-                    "upload_id": {"type": "string", "description": "Upload ID from multipart-init"},
+                    "file_id": {"type": "integer", "description": "来自 multipart-init 的文件 ID"},
+                    "s3_key": {"type": "string", "description": "来自 multipart-init 的云存储 key"},
+                    "upload_id": {"type": "string", "description": "来自 multipart-init 的上传 ID"},
                     "parts": {
                         "type": "array",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "part_number": {"type": "integer"},
-                                "etag": {"type": "string"},
+                                "part_number": {"type": "integer", "description": "分片编号"},
+                                "etag": {"type": "string", "description": "分片 ETag"},
                             },
                         },
-                        "description": "List of uploaded parts with part_number and etag",
+                        "description": "已上传分片列表，包含分片编号和 ETag",
                     },
                 },
                 "required": ["file_id", "s3_key", "upload_id", "parts"],
@@ -2173,11 +2178,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     )
     @action(detail=False, methods=["post"], url_path="multipart-upload/complete")
     def multipart_complete(self, request):
-        """Complete a multipart upload and finalize the File record.
-
-        Assembles all uploaded parts in S3 and updates the File record
-        with the final URL. Triggers async content extraction.
-        """
+        """完成分片上传，合并分片并更新文件记录。"""
         from .services.s3_upload import (
             complete_multipart_upload,
             check_file_exists,
@@ -2574,8 +2575,9 @@ class ProjectViewSetExtended(ProjectViewSet):
     """Extended ProjectViewSet with file tree endpoint."""
 
     @extend_schema(
-        summary="Get project file tree",
-        tags=["Files"],
+        summary="获取项目文件树",
+        description="获取项目的完整文件夹 + 文件树结构。",
+        tags=["文件管理"],
         responses={200: FileTreeSerializer},
     )
     @action(detail=True, methods=["get"], url_path="file-tree")
