@@ -1692,6 +1692,7 @@ class ContainerOrchestrator:
 
             _team_member_map[agent_no] = {
                 "name": agent_name, "duty": duty,
+                "tags": set(),  # populated below
             }
 
             # Start with duty-derived tags
@@ -1713,6 +1714,8 @@ class ContainerOrchestrator:
                         break
                 if not duty_tags:
                     duty_tags = {"general", "developer"}
+
+            _team_member_map[agent_no]["tags"] = duty_tags
 
             candidate_profiles.append(AgentProfile(
                 agent_id=agent_no,
@@ -1948,16 +1951,23 @@ class ContainerOrchestrator:
                         }
                     else:
                         role = self._agent_id_to_role(aid)
-                        # Resolve display name from team_members
+                        # Resolve display name + duty + tags from
+                        # team_members
                         dn = ""
+                        tm_info: dict[str, Any] = {}
                         for tm_no, tm_name in name_map.items():
                             if aid == tm_no or tm_no in aid or aid in tm_no:
                                 dn = tm_name
+                                tm_info = _team_member_map.get(tm_no, {})
                                 break
                         seen_roles[aid] = {
                             "agent_id": aid,
                             "role": role,
                             "display_name": dn or meta.get("agent_name", ""),
+                            "duty": tm_info.get("duty", ""),
+                            "capability_tags": sorted(
+                                tm_info.get("tags", set()),
+                            ),
                             "system_prompt": self._get_agent_prompt(role),
                         }
 
@@ -6441,6 +6451,9 @@ class ContainerOrchestrator:
                 unique_agents.append({
                     "agent_id": aid,
                     "role": cfg.get("role", aid),
+                    "display_name": cfg.get("display_name", ""),
+                    "duty": cfg.get("duty", ""),
+                    "capability_tags": cfg.get("capability_tags", []),
                 })
 
         if len(unique_agents) < 2:
@@ -6465,6 +6478,12 @@ class ContainerOrchestrator:
         ) -> tuple[str, str, str]:
             aid = info["agent_id"]
             role = info["role"]
+            display_name = info.get("display_name", "") or role
+            duty = info.get("duty", "")
+            tags = info.get("capability_tags", [])
+            skills_summary = (
+                self.workspace.get_skills_summary_for_role(role)
+            )
             reqs = "\n".join(
                 f"- [{nid}] {r}"
                 for nid, r in agent_reqs.get(aid, [])
@@ -6473,8 +6492,10 @@ class ContainerOrchestrator:
                 f"# 项目需求\n\n{self.requirement[:2000]}\n\n"
                 f"# 你负责的需求\n\n{reqs}\n\n"
                 "# 运行环境\n\n"
-                "容器内无预装数据库（可通过 apt/pip/npm 安装 SQLite），"
-                "中国 VPC 网络，Node.js 22 + Python 3.12\n\n"
+                "容器内 Node.js 22 + Python 3.12，中国 VPC 网络"
+                "（npm/pip 已配国内镜像），无预装数据库"
+                "（可通过 apt/pip/npm 安装 SQLite）。\n"
+                "工作目录是 git clone，代码通过 git push 交付。\n\n"
                 "# 请讨论以下议题\n\n"
                 "1. 仓库拆分：你的代码应该独立仓库还是和谁共享？\n"
                 "2. 技术选型：你计划用什么技术栈？有什么约束？\n"
@@ -6484,16 +6505,32 @@ class ContainerOrchestrator:
                 "5. 端口和环境变量：你需要什么？\n"
                 "6. 子任务分解：列出你计划实现的子任务"
                 "（每个包含描述和涉及的文件路径）\n\n"
-                "**注意**：如果需求中包含「管理系统/管理后台」，"
-                "管理后台的 UI 页面由前端 Agent 负责实现，"
-                "后端 Agent 只提供对应的 API 接口。\n\n"
+                "**管理后台规则**：\n"
+                "- 只要项目有后端 API，就**必须**有管理后台"
+                "（用于数据管理/查看），不需要需求明确提出\n"
+                "- 管理后台的 UI 页面由前端 Agent 负责实现，"
+                "后端 Agent 只提供对应的 CRUD API 接口\n"
+                "- 管理后台可以是独立页面或集成在前端项目中\n\n"
                 "请用中文简洁回答，每个议题 2-3 句话。"
                 + feedback_section
             )
-            system = (
-                f"你是 {role}，负责项目中你对应的需求部分。"
-                "请从你的专业角度讨论团队协作议题。"
+
+            # Build capability-aware system prompt
+            sys_parts = [f"你是 {display_name}（{role}）。"]
+            if duty:
+                sys_parts.append(f"职责：{duty}")
+            if tags:
+                sys_parts.append(f"技术专长：{', '.join(tags)}")
+            sys_parts.append(f"\n你的工作 Skills：\n{skills_summary}")
+            sys_parts.append(
+                "\n协作工具：ask_peer（问其他 Agent）、"
+                "list_peers（查看队友）、"
+                "reflection（自省/记录经验）"
             )
+            sys_parts.append(
+                "\n请从你的专业角度讨论团队协作议题。"
+            )
+            system = "\n".join(sys_parts)
             text = await _call_llm(prompt, system=system)
             if text:
                 self.sse.on_collaboration(
@@ -6564,6 +6601,32 @@ class ContainerOrchestrator:
                                             "type": "array",
                                             "items": {"type": "string"},
                                         },
+                                        "pages": {
+                                            "type": "array",
+                                            "description": (
+                                                "前端仓库必填：页面/路由列表。"
+                                                "后端仓库可省略。"
+                                            ),
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "route": {
+                                                        "type": "string",
+                                                        "description": (
+                                                            "路由路径，如 /、"
+                                                            "/admin/apps"
+                                                        ),
+                                                    },
+                                                    "description": {
+                                                        "type": "string",
+                                                    },
+                                                },
+                                                "required": [
+                                                    "route",
+                                                    "description",
+                                                ],
+                                            },
+                                        },
                                     },
                                     "required": [
                                         "name", "framework", "language",
@@ -6581,7 +6644,44 @@ class ContainerOrchestrator:
                                         "provider": {"type": "string"},
                                         "consumer": {"type": "string"},
                                         "description": {"type": "string"},
+                                        "response_schema": {
+                                            "type": "object",
+                                            "description": (
+                                                "响应体结构，key 为字段名，"
+                                                "value 为类型（string/"
+                                                "number/boolean/array/object）"
+                                            ),
+                                        },
                                     },
+                                },
+                            },
+                            "acceptance_criteria": {
+                                "type": "array",
+                                "description": (
+                                    "每条需求的可验证验收条件"
+                                ),
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "req_id": {
+                                            "type": "string",
+                                            "description": (
+                                                "需求 ID，如 req-679"
+                                            ),
+                                        },
+                                        "checks": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                            "description": (
+                                                "具体检查项，如"
+                                                "「访问 / 显示应用列表」"
+                                                "「POST /api/x 返回 201」"
+                                            ),
+                                        },
+                                    },
+                                    "required": [
+                                        "req_id", "checks",
+                                    ],
                                 },
                             },
                             "shared_env": {"type": "object"},
@@ -6668,22 +6768,45 @@ class ContainerOrchestrator:
             "（如前端+UIUX 共同开发 frontend）\n"
             "- 同一 Agent 可负责多个同类仓库"
             "（如前端 Agent 开发 user-app + admin-panel）\n\n"
+            "**管理后台规则**：\n"
+            "- 只要有后端 API，就必须规划管理后台（admin）页面\n"
+            "- 管理后台 UI 由前端 Agent 负责，后端 Agent 提供 CRUD API\n"
+            "- api_contracts 中必须包含管理后台所需的接口\n\n"
+            "**pages 规则**：\n"
+            "- 前端仓库**必须**列出所有页面/路由（route + description）\n"
+            "- 管理后台的页面也要列出（如 /admin/apps, /admin/stats）\n\n"
             "**api_contracts 规则**：\n"
             "- 多仓库时，列出仓库间的 API 调用契约\n"
+            "- 每个契约包含 response_schema（字段名+类型），"
+            "避免前后端字段不一致\n"
             "- 单仓库可省略\n\n"
-            "**示例**（注意每个 Agent 只出现在自己角色的仓库中）：\n"
+            "**acceptance_criteria 规则**：\n"
+            "- 每条需求对应 1-3 个可验证的检查项\n"
+            "- 检查项要具体可执行（如「访问 /admin/apps 能看到应用列表」"
+            "「POST /api/apps 返回 201」），不能是模糊描述\n\n"
+            "**示例**：\n"
             "```json\n"
             '{"repos": [\n'
-            '  {"name": "frontend", "framework": "React", "port": 3000, '
-            '"agents": ["frontend-dev"]},\n'
-            '  {"name": "backend", "framework": "Express", "port": 8000, '
-            '"agents": ["backend-dev"]}\n'
-            '],\n'
+            '  {"name": "frontend", "framework": "React", '
+            '"port": 3000, "agents": ["frontend-dev"],\n'
+            '   "pages": [\n'
+            '     {"route": "/", "description": "应用列表首页"},\n'
+            '     {"route": "/admin/apps", '
+            '"description": "管理后台-应用管理"}\n'
+            "   ]},\n"
+            '  {"name": "backend", "framework": "Express", '
+            '"port": 8000, "agents": ["backend-dev"]}\n'
+            "],\n"
             '"api_contracts": [\n'
             '  {"path": "/api/apps", "method": "GET", '
-            '"provider": "backend", "consumer": "frontend"},\n'
-            '  {"path": "/api/stats/track", "method": "POST", '
-            '"provider": "backend", "consumer": "frontend"}\n'
+            '"provider": "backend", "consumer": "frontend",\n'
+            '   "response_schema": {"items": [{"id": "number", '
+            '"name": "string", "rating": "number"}]}}\n'
+            "],\n"
+            '"acceptance_criteria": [\n'
+            '  {"req_id": "req-1", "checks": ['
+            '"访问 / 显示应用列表", '
+            '"列表包含图标/评分/安装按钮"]}\n'
             "]}\n"
             "```\n"
         )
@@ -6728,6 +6851,8 @@ class ContainerOrchestrator:
             ) -> tuple[str, str, str]:
                 aid = info["agent_id"]
                 role = info["role"]
+                r3_name = info.get("display_name", "") or role
+                r3_tags = info.get("capability_tags", [])
                 q = questions.get(role, questions.get(aid, ""))
                 prompt = (
                     "# Manager 分歧分析\n\n"
@@ -6741,10 +6866,14 @@ class ContainerOrchestrator:
                     "请回应 Manager 的分析，表明你的立场"
                     "（同意/反对/修改）并说明理由。简洁回答。"
                 )
-                system = (
-                    f"你是 {role}。Manager 已分析了团队讨论的分歧，"
-                    "请回应并给出你的最终立场。"
+                sys_r3 = f"你是 {r3_name}（{role}）。"
+                if r3_tags:
+                    sys_r3 += f"技术专长：{', '.join(r3_tags)}。"
+                sys_r3 += (
+                    "Manager 已分析了团队讨论的分歧，"
+                    "请从你的专业角度回应并给出最终立场。"
                 )
+                system = sys_r3
                 text = await _call_llm(prompt, system=system)
                 if text:
                     self.sse.on_collaboration(
@@ -6923,11 +7052,23 @@ class ContainerOrchestrator:
                         contracts, f, ensure_ascii=False, indent=2,
                     )
 
+            criteria = consensus.get("acceptance_criteria", [])
+            if criteria:
+                criteria_path = os.path.join(
+                    self._shared_dir, "acceptance_criteria.json",
+                )
+                with open(criteria_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        criteria, f, ensure_ascii=False, indent=2,
+                    )
+
             logger.info(
-                "Consensus: wrote %s (%d repos, %d contracts)",
+                "Consensus: wrote %s (%d repos, %d contracts, "
+                "%d acceptance criteria)",
                 spec_name,
                 len(consensus.get("repos", [])),
                 len(contracts),
+                len(criteria),
             )
         except Exception as exc:
             logger.warning(
@@ -7103,10 +7244,18 @@ class ContainerOrchestrator:
                 "  (c) 启动服务，curl 健康端点确认可用\n"
                 "  build 未通过不得标记完成。禁止写测试文件\n"
             )
-            system_prompt = (
-                f"你是 {role}。基于团队圆桌共识，"
-                "创建你的执行计划。必须使用 submit_plan 工具。"
+            r4_name = info.get("display_name", "") or role
+            r4_tags = info.get("capability_tags", [])
+            r4_skills = self.workspace.get_skills_summary_for_role(role)
+            sys_r4 = f"你是 {r4_name}（{role}）。"
+            if r4_tags:
+                sys_r4 += f"技术专长：{', '.join(r4_tags)}。"
+            sys_r4 += (
+                f"\n你的工作 Skills：\n{r4_skills}\n\n"
+                "基于团队圆桌共识，创建你的执行计划。"
+                "必须使用 submit_plan 工具。"
             )
+            system_prompt = sys_r4
             plan_data = await _call_agent_plan_tool(
                 prompt, system=system_prompt,
             )

@@ -1240,9 +1240,36 @@ const {{ chromium }} = require('playwright');
                 f"{_raw_contracts}\n\n"
             )
 
+        # Load acceptance criteria from consensus
+        _criteria_section = ""
+        if self._shared_dir:
+            _criteria_path = os.path.join(
+                self._shared_dir, "acceptance_criteria.json",
+            )
+            if os.path.isfile(_criteria_path):
+                try:
+                    with open(_criteria_path, encoding="utf-8") as f:
+                        _criteria = json.load(f)
+                    if _criteria:
+                        _criteria_json = json.dumps(
+                            _criteria, ensure_ascii=False, indent=2,
+                        )[:3000]
+                        _criteria_section = (
+                            "## Acceptance Criteria "
+                            "(Team Consensus)\n\n"
+                            "The team defined these specific "
+                            "acceptance checks during planning. "
+                            "Use them as the **primary** basis "
+                            "for per-requirement scoring.\n\n"
+                            f"```json\n{_criteria_json}\n```\n\n"
+                        )
+                except Exception:
+                    pass
+
         val_prompt += (
             f"## Requirements to Validate\n\n{requirements_block}\n\n"
             + _contracts_section
+            + _criteria_section
             + _evidence_section
             + f"## Files in Project\n\n{file_list}\n\n"
             + self._build_reference_context()

@@ -846,6 +846,40 @@ class WorkspaceManager:
             with open(skill_md, "w", encoding="utf-8") as f:
                 f.write(content)
 
+    @staticmethod
+    def get_skills_summary_for_role(role: str) -> str:
+        """Return a concise skill summary for the given role.
+
+        Used by the consensus round to tell simulated agents what
+        skills they will have during execution.
+
+        Args:
+            role (``str``):
+                Agent role name.
+
+        Returns:
+            ``str``:
+                Multi-line summary of skill names and descriptions.
+        """
+        _skill_descriptions = {
+            "setup": "开工前读取团队 API 契约和项目规范，理解职责范围",
+            "verify": "编码后写 startup manifest、安装依赖、构建、启动服务、健康检查",
+            "deliver": "verify 通过后提交代码并推送到共享仓库",
+            "fix": "根据验收反馈定向修复失败需求，保护已通过需求",
+            "env-fix": "紧急修复环境/构建/启动问题，不改业务逻辑",
+            "scaffold": "根据团队共识创建标准项目结构、配置文件、依赖声明",
+        }
+        if role in ("scaffold", "architect", "planner"):
+            selected = ("setup", "scaffold", "deliver")
+        else:
+            selected = ("setup", "verify", "deliver", "fix", "env-fix")
+
+        lines = []
+        for name in selected:
+            desc = _skill_descriptions.get(name, "")
+            lines.append(f"- /{name}：{desc}")
+        return "\n".join(lines)
+
     def list_files(self, directory: str) -> list[dict[str, str | int]]:
         """List deliverable files in a directory, respecting .gitignore.
 
@@ -1412,11 +1446,21 @@ ls /workspace/shared/contracts/ 2>/dev/null && cat /workspace/shared/contracts/*
 - 你需要调用的 API 端点（作为 consumer）
 - 请求/响应格式
 
-### 3. 读取团队经验
+### 3. 读取验收标准
+
+```bash
+cat /workspace/shared/acceptance_criteria.json 2>/dev/null || echo "无验收标准"
+```
+
+理解：
+- 你负责的需求对应哪些具体检查项
+- 验收时会用这些条件逐条验证，务必全部满足
+
+### 4. 读取团队经验
 
 调用 `get_learnings()` MCP 工具，了解之前的踩坑记录。
 
-### 4. 确认 API 依赖
+### 5. 确认 API 依赖
 
 如果你需要调用其他仓库的 API（你是 consumer）：
 
@@ -1430,7 +1474,7 @@ cat /workspace/shared/contracts/api_spec.json 2>/dev/null
 2. 用 `ask_peer` 问 provider："GET /api/apps 的返回字段名和类型是什么？"
 3. 把确认的格式写入 `/workspace/shared/contracts/` 供双方参考
 
-### 5. 确认工作范围
+### 6. 确认工作范围
 
 总结你要做的事情，列出关键文件和端点，然后开始编码。
 """
