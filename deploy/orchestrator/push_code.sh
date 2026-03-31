@@ -55,6 +55,12 @@ if [ -n "$AGENT_SRC" ]; then
     cp    "$AGENT_SRC/claude_runner.py" "$TMP_DIR/agent/"
 fi
 
+# ── skills/ → /opt/skills/  (Claude Code skills for container agents)
+if [ -d deploy/skills ]; then
+    cp -r deploy/skills "$TMP_DIR/skills"
+    echo "Included skills: $(ls deploy/skills | tr '\n' ' ')"
+fi
+
 # ── start.sh → /opt/orchestrator/start.sh (overlay on image version)
 cat > "$TMP_DIR/orchestrator/start.sh" << 'STARTEOF'
 #!/bin/bash
@@ -127,6 +133,12 @@ You are in a **China VPC**. All downloads MUST use China mirrors.
 Mirror env vars are pre-configured (npm, pip, Playwright, etc.).
 CLAUDE_EOF
 echo "[Orchestrator] Global CLAUDE.md installed"
+# Install Claude Code skills (docx, pdf, pptx, xlsx, web-access)
+if [ -d /opt/skills ]; then
+    mkdir -p /home/node/.claude/skills
+    cp -r /opt/skills/* /home/node/.claude/skills/
+    echo "[Orchestrator] Skills installed: $(ls /home/node/.claude/skills | tr '\n' ' ')"
+fi
 if [ -n "$CODE_BUNDLE_URL" ]; then
     echo "[Orchestrator] Hot-code update: $CODE_BUNDLE_URL"
     BUNDLE_TMP="/tmp/_code_bundle.tar.gz"
@@ -153,6 +165,7 @@ chmod -R a+rX "$TMP_DIR"
 DIRS_TO_TAR="orchestrator"
 [ -d "$TMP_DIR/packages" ] && DIRS_TO_TAR="$DIRS_TO_TAR packages"
 [ -d "$TMP_DIR/agent" ] && DIRS_TO_TAR="$DIRS_TO_TAR agent"
+[ -d "$TMP_DIR/skills" ] && DIRS_TO_TAR="$DIRS_TO_TAR skills"
 tar czf "/tmp/$BUNDLE" -C "$TMP_DIR" $DIRS_TO_TAR
 rm -rf "$TMP_DIR"
 
