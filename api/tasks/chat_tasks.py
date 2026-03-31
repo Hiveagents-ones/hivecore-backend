@@ -21,6 +21,10 @@ def _save_single_requirement(conversation, req_data):
     """
     from api.models import DeliveryStandard, Requirement
 
+    if not isinstance(req_data, dict):
+        logger.warning("[chat_task] req_data is not a dict: %s", type(req_data).__name__)
+        return None
+
     content = req_data.get('content')
     if not content:
         return None
@@ -225,10 +229,78 @@ def _run_parallel_chat(
         t_parallel_done - t_stream_start, conversation_id,
     )
 
+    # ── Post-parallel processing (wrapped to guarantee done event) ─
+    requirements_created = []
+    requirements_updated = []
+    completeness_assessment = None
+    project_name = None
+    deliverables = None
+    assistant_message = None
+
+    try:
+        _post_parallel_chat(
+            conversation=conversation,
+            req_result=req_result,
+            reply_content=reply_content,
+            user_message=user_message,
+            user_id=user_id,
+            tenant_id=tenant_id,
+            content=content,
+            pub=pub,
+            channel=channel,
+            t_task_start=t_task_start,
+            t_prepare_done=t_prepare_done,
+            t_parallel_done=t_parallel_done,
+        )
+        return  # _post_parallel_chat publishes done event
+    except Exception:
+        logger.exception(
+            "[parallel_chat] Post-parallel processing crashed (conv=%d)", conversation_id,
+        )
+        # Ensure done event is sent even on crash so frontend unblocks
+        pub('done', {
+            'user_message': {'id': user_message.id, 'type': 'user', 'content': content},
+            'assistant_message': None,
+            'requirements_created': [],
+            'requirements_updated': [],
+            'error': 'Internal processing error',
+        })
+
+
+def _post_parallel_chat(
+    *,
+    conversation,
+    req_result,
+    reply_content,
+    user_message,
+    user_id,
+    tenant_id,
+    content,
+    pub,
+    channel,
+    t_task_start,
+    t_prepare_done,
+    t_parallel_done,
+):
+    """Post-parallel processing: save requirements, create message, publish done.
+
+    Extracted so _run_parallel_chat can wrap it in try/except and guarantee
+    the done event is always published.
+    """
+    from api.models import DeliveryStandard, Message, Project, Requirement
+
+    conversation_id = conversation.id
+
     # ── Process requirement results ───────────────────────────────
     requirements_created = []
     requirements_updated = []
     reqs_data = req_result.get("requirements", [])
+    if not isinstance(reqs_data, list):
+        logger.warning(
+            "[parallel_chat] requirements is %s (len=%d), expected list (conv=%d)",
+            type(reqs_data).__name__, len(reqs_data) if reqs_data else 0, conversation_id,
+        )
+        reqs_data = []
 
     if reqs_data:
         for req in reqs_data:
@@ -324,10 +396,9 @@ def _run_parallel_chat(
         conversation_id,
     )
     logger.info(
-        "[parallel_chat][perf] TASK_TOTAL: %.2fs | prepare=%.2fs parallel=%.2fs db=%.2fs (conv=%d)",
+        "[parallel_chat][perf] TASK_TOTAL: %.2fs | prepare=%.2fs db=%.2fs (conv=%d)",
         t_db_done - t_task_start,
         t_prepare_done - t_task_start,
-        t_parallel_done - t_stream_start,
         t_db_done - t_db_start,
         conversation_id,
     )
