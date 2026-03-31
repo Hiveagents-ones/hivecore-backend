@@ -2598,6 +2598,22 @@ def _collect_design_sessions(project) -> list[dict]:
         summary = s.get_state_summary()
         if summary:
             entry["state_summary"] = summary
+
+        # Collect image element URLs so agents can use AI-generated images
+        elements = state.get("elements", {})
+        image_assets = []
+        for eid, elem in elements.items():
+            if elem.get("type") == "image" and elem.get("imageUrl"):
+                image_assets.append({
+                    "element_id": eid,
+                    "url": elem["imageUrl"],
+                    "placeholder": elem.get("placeholder", "")[:100],
+                    "width": elem.get("w"),
+                    "height": elem.get("h"),
+                })
+        if image_assets:
+            entry["image_assets"] = image_assets
+
         result.append(entry)
 
     return result

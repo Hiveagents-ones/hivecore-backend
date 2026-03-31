@@ -2332,7 +2332,8 @@ class ContainerOrchestrator:
 
             # Write state summary as readable reference
             state_summary = ds.get("state_summary", {})
-            if state_summary or pages:
+            image_assets = ds.get("image_assets", [])
+            if state_summary or pages or image_assets:
                 summary_path = os.path.join(
                     proto_dir, f"design_{sid[:8]}.md"
                 )
@@ -2345,6 +2346,19 @@ class ContainerOrchestrator:
                             state_summary, indent=2, ensure_ascii=False
                         ))
                         f.write("\n")
+                    if image_assets:
+                        f.write("\n## AI-Generated Images\n\n")
+                        f.write("These images were generated during design preview. "
+                                "Use them directly in your implementation.\n\n")
+                        for img in image_assets:
+                            f.write(f"- **{img.get('element_id', '?')}**: "
+                                    f"{img.get('placeholder', '')}\n")
+                            f.write(f"  - URL: `{img.get('url', '')}`\n")
+                            w = img.get("width")
+                            h = img.get("height")
+                            if w and h:
+                                f.write(f"  - Size: {w}x{h}\n")
+                            f.write("\n")
 
             # Download EPGZ from S3 if available
             epgz_key = ds.get("epgz_s3_key", "")
