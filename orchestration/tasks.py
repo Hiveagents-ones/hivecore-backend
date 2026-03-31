@@ -40,24 +40,135 @@ def relay_redis_centrifugo_task(self, execution_round_id: str) -> dict:
     on the Redis channel, or when the ExecutionRound reaches a terminal
     state, or when the time limit is reached.
 
+    Uses synchronous Redis pubsub (gevent-compatible) instead of asyncio.
+
     Args:
         execution_round_id: UUID of the execution round to relay.
 
     Returns:
         dict with relay stats.
     """
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+    return _relay_until_done_sync(execution_round_id)
+
+
+def _relay_until_done_sync(execution_round_id: str) -> dict:
+    """Synchronous relay (gevent-compatible). No asyncio needed."""
+    redis_url = os.environ.get("REDIS_URL", "")
+    if not redis_url:
+        return {"relayed": 0, "reason": "no_redis"}
+
     try:
-        return loop.run_until_complete(
-            _relay_until_done(execution_round_id)
-        )
+        from observability.centrifugo import get_centrifugo_client
+    except ImportError:
+        return {"relayed": 0, "reason": "no_centrifugo"}
+
+    client = get_centrifugo_client()
+    if not client:
+        return {"relayed": 0, "reason": "centrifugo_disabled"}
+
+    from observability.centrifugo import make_channel
+    channel = make_channel("execution", execution_round_id)
+    relayed = 0
+
+    try:
+        import redis as redis_lib
+        r = redis_lib.from_url(redis_url)
+        pubsub = r.pubsub()
+        pubsub.subscribe(channel)
+    except Exception as exc:
+        logger.warning("Redis subscribe failed for relay: %s", exc)
+        return {"relayed": 0, "reason": f"redis_error: {exc}"}
+
+    logger.info("Started sync relay for %s", channel)
+
+    # Immediately publish startup progress
+    for startup_msg in [
+        {"type": "execution_progress", "phase": "preparing",
+         "message": "正在启动执行环境...", "progress_percent": 8},
+        {"type": "agent_status", "agent_id": "system", "role": "system",
+         "status": "working", "message": "容器初始化中，正在配置运行环境"},
+    ]:
+        try:
+            startup_msg["execution_round_id"] = execution_round_id
+            client.publish(channel, startup_msg)
+        except Exception:
+            pass
+
+    db_check_interval = 30
+    last_db_check = time.time()
+    _got_first_message = False
+
+    try:
+        while True:
+            msg = pubsub.get_message(
+                ignore_subscribe_messages=True,
+                timeout=1.0,
+            )
+            if msg and msg["type"] == "message":
+                try:
+                    redis_msg = json.loads(msg["data"])
+                    event_type = redis_msg.get("type", "")
+
+                    if event_type == "__relay_stop__":
+                        logger.info("Relay stop signal received for %s", channel)
+                        break
+
+                    event_data = redis_msg.get("data", {})
+                    centrifugo_data = {"type": event_type, **event_data}
+                    if "execution_round_id" not in centrifugo_data:
+                        centrifugo_data["execution_round_id"] = execution_round_id
+                    client.publish(channel, centrifugo_data)
+                    relayed += 1
+                    if not _got_first_message:
+                        _got_first_message = True
+                        logger.info("Relay got first container message for %s", channel)
+                except Exception:
+                    pass
+
+            now = time.time()
+            if now - last_db_check > db_check_interval:
+                last_db_check = now
+
+                if not _got_first_message:
+                    try:
+                        client.publish(channel, {
+                            "type": "execution_progress",
+                            "phase": "preparing",
+                            "message": "正在等待容器就绪，预计还需 1-2 分钟...",
+                            "progress_percent": 10,
+                            "execution_round_id": execution_round_id,
+                        })
+                    except Exception:
+                        pass
+
+                try:
+                    from execution.models import ExecutionRound
+                    er_status = (
+                        ExecutionRound.objects
+                        .filter(id=execution_round_id)
+                        .values_list("status", flat=True)
+                        .first()
+                    )
+                    if er_status in ("completed", "failed", "cancelled"):
+                        logger.info("Relay stopping: execution %s is %s", execution_round_id, er_status)
+                        break
+                except Exception:
+                    pass
+    except Exception:
+        logger.exception("Relay error for %s", channel)
     finally:
-        loop.close()
+        try:
+            pubsub.unsubscribe()
+            pubsub.close()
+        except Exception:
+            pass
+
+    logger.info("Relay finished for %s: %d messages relayed", channel, relayed)
+    return {"relayed": relayed, "reason": "done"}
 
 
 async def _relay_until_done(execution_round_id: str) -> dict:
-    """Relay with automatic termination on stop signal or DB status change."""
+    """Async relay (legacy, kept for reference). Use _relay_until_done_sync instead."""
     redis_url = os.environ.get("REDIS_URL", "")
     if not redis_url:
         return {"relayed": 0, "reason": "no_redis"}
