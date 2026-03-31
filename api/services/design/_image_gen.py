@@ -122,7 +122,12 @@ async def generate_image_prompt(
             messages=[{"role": "user", "content": user_msg}],
             max_tokens=512,
         )
-        return resp.content[0].text.strip()
+        # Skip ThinkingBlock, find the TextBlock
+        for block in resp.content:
+            if getattr(block, "type", None) == "text":
+                return block.text.strip()
+        # If no text block found, use the first block's string repr
+        return str(resp.content[0]).strip()
     except Exception:
         logger.exception("[image_gen] Flash LLM call failed, using fallback")
         # Fallback: construct a basic prompt from the placeholder
