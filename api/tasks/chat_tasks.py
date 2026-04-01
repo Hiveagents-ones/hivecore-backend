@@ -516,7 +516,14 @@ def _post_parallel_chat(
             pub('design_error', {'error': 'Failed to start design generation'})
 
 
-@shared_task(bind=True, ignore_result=True, time_limit=3600, soft_time_limit=3300)
+@shared_task(
+    bind=True,
+    ignore_result=True,
+    time_limit=3600,
+    soft_time_limit=3300,
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
 def chat_stream_task(
     self,
     conversation_id: int,

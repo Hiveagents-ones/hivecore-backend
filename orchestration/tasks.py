@@ -467,7 +467,14 @@ def _check_ecs_container_done(task_arn: str) -> bool:
 # Main execution task
 # ---------------------------------------------------------------------------
 
-@shared_task(bind=True, max_retries=0, time_limit=300, soft_time_limit=270)
+@shared_task(
+    bind=True,
+    max_retries=1,
+    time_limit=300,
+    soft_time_limit=270,
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
 def execute_project_a2a(self, execution_round_id: str) -> dict:
     """Main A2A execution task — lifecycle management only.
 
