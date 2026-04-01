@@ -10970,116 +10970,80 @@ def _send_command_callback(
         logger.warning("[PreviewCallback] Failed: %s", exc)
 
 
-async def _start_caddy_proxy(
+async def _start_preview_proxy(
     services: list[dict],
-) -> asyncio.subprocess.Process | None:
-    """Start Caddy as a reverse proxy from 0.0.0.0:8080 to local services.
+) -> asyncio.Task | None:
+    """Start a TCP proxy from 0.0.0.0:80 to the first service's localhost port.
 
-    For single-service projects, proxies everything to that service's port.
-    For multi-service (frontend+backend), routes /api/* to backend and
-    everything else to frontend.
+    Uses Python asyncio (no external tools needed).  Port 80 is used
+    because ECI security groups typically only allow 22/80/443.
 
     Args:
-        services: List of service dicts from startup manifest, each with
-            'name', 'port', 'health' keys.
+        services: List of service dicts from startup manifest.
 
     Returns:
-        The Caddy subprocess, or None if startup failed.
+        The asyncio task running the proxy server, or None on failure.
     """
     if not services:
-        logger.warning("[CaddyProxy] No services to proxy")
+        logger.warning("[PreviewProxy] No services to proxy")
         return None
 
-    listen_port = 8080
+    # Use port 80 (open in security group) for public access
+    listen_port = 80
+    upstream_port = services[0].get("port", 3000)
 
-    # Build Caddyfile
-    if len(services) == 1:
-        # Single service: proxy everything
-        svc = services[0]
-        upstream = f"localhost:{svc.get('port', 3000)}"
-        caddyfile = f":{listen_port} {{\n  reverse_proxy {upstream}\n}}\n"
-    else:
-        # Multi-service: route by path
-        # Find backend (has /api or name contains 'backend/api/server')
-        backend_svc = None
-        frontend_svc = None
-        for svc in services:
-            name = (svc.get("name") or "").lower()
-            health = (svc.get("health") or "").lower()
-            if any(k in name for k in ("backend", "api", "server")):
-                backend_svc = svc
-            elif any(k in name for k in ("frontend", "web", "app")):
-                frontend_svc = svc
-        if not frontend_svc:
-            frontend_svc = services[0]
-        if not backend_svc and len(services) > 1:
-            backend_svc = services[1]
-
-        lines = [f":{listen_port} {{"]
-        if backend_svc:
-            bp = backend_svc.get("port", 8000)
-            lines.append(f"  handle_path /api/* {{")
-            lines.append(f"    reverse_proxy localhost:{bp}")
-            lines.append(f"  }}")
-        fp = frontend_svc.get("port", 3000)
-        lines.append(f"  reverse_proxy localhost:{fp}")
-        lines.append("}")
-        caddyfile = "\n".join(lines) + "\n"
-
-    caddyfile_path = "/tmp/Caddyfile.preview"
-    try:
-        with open(caddyfile_path, "w") as f:
-            f.write(caddyfile)
-    except OSError as exc:
-        logger.error("[CaddyProxy] Failed to write Caddyfile: %s", exc)
-        return None
-
-    logger.info(
-        "[CaddyProxy] Starting: 0.0.0.0:%d → %s",
-        listen_port,
-        ", ".join(f"{s.get('name','?')}=:{s.get('port','?')}" for s in services),
-    )
-
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "caddy", "run", "--config", caddyfile_path, "--adapter", "caddyfile",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        # Wait briefly to check it didn't crash immediately
-        import asyncio as _aio
+    async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
-            await _aio.wait_for(proc.wait(), timeout=2)
-            # If we get here, caddy exited within 2s — failure
-            stderr = (await proc.stderr.read()).decode()[-300:]
-            logger.error("[CaddyProxy] Caddy exited immediately: %s", stderr)
-            return None
-        except _aio.TimeoutError:
-            pass  # Still running — good
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            pass
+        finally:
+            writer.close()
 
-        logger.info("[CaddyProxy] Caddy running (pid=%d)", proc.pid)
-        return proc
-
-    except FileNotFoundError:
-        logger.warning("[CaddyProxy] Caddy not found, falling back to socat")
-        # Fallback: socat for simple single-port proxy
-        port = services[0].get("port", 3000)
+    async def _handle_client(
+        client_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+    ):
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "socat",
-                f"TCP-LISTEN:{listen_port},fork,reuseaddr,bind=0.0.0.0",
-                f"TCP:localhost:{port}",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
+            upstream_reader, upstream_writer = await asyncio.open_connection(
+                "127.0.0.1", upstream_port,
             )
-            logger.info("[CaddyProxy] socat fallback running (pid=%d)", proc.pid)
-            return proc
-        except FileNotFoundError:
-            logger.error("[CaddyProxy] Neither caddy nor socat available")
-            return None
-    except Exception as exc:
-        logger.error("[CaddyProxy] Failed to start: %s", exc)
+        except OSError:
+            client_writer.close()
+            return
+        await asyncio.gather(
+            _pipe(client_reader, upstream_writer),
+            _pipe(upstream_reader, client_writer),
+        )
+
+    async def _run_proxy():
+        try:
+            server = await asyncio.start_server(
+                _handle_client, "0.0.0.0", listen_port,
+            )
+            logger.info(
+                "[PreviewProxy] Listening on 0.0.0.0:%d → localhost:%d",
+                listen_port, upstream_port,
+            )
+            async with server:
+                await server.serve_forever()
+        except OSError as exc:
+            logger.error("[PreviewProxy] Failed to bind :%d: %s", listen_port, exc)
+        except asyncio.CancelledError:
+            logger.info("[PreviewProxy] Proxy stopped")
+
+    task = asyncio.create_task(_run_proxy())
+    # Brief pause to check it started
+    await asyncio.sleep(0.5)
+    if task.done():
+        logger.error("[PreviewProxy] Proxy task exited immediately")
         return None
+    return task
 
 
 async def _preview_keepalive_if_needed(
@@ -11106,12 +11070,12 @@ async def _preview_keepalive_if_needed(
         )
         return
 
-    # ── Start Caddy reverse proxy: 0.0.0.0:8080 → localhost:{port} ──
+    # ── Start TCP proxy: 0.0.0.0:80 → localhost:{port} ──
     services = manifest.get("services", [])
-    caddy_proc = await _start_caddy_proxy(services)
+    proxy_task = await _start_preview_proxy(services)
 
-    # Determine the public-facing port (Caddy listens on 8080)
-    preview_port = 8080 if caddy_proc else (
+    # Public port is 80 (open in security group); fallback to service port
+    preview_port = 80 if proxy_task else (
         services[0].get("port", 3000) if services else 3000
     )
     manifest["service_url"] = f"http://localhost:{preview_port}"
@@ -11173,14 +11137,14 @@ async def _preview_keepalive_if_needed(
     except asyncio.CancelledError:
         pass
 
-    # Clean up Caddy proxy
-    if caddy_proc and caddy_proc.returncode is None:
-        caddy_proc.terminate()
+    # Clean up proxy
+    if proxy_task and not proxy_task.done():
+        proxy_task.cancel()
         try:
-            await asyncio.wait_for(caddy_proc.wait(), timeout=5)
-        except asyncio.TimeoutError:
-            caddy_proc.kill()
-        logger.info("[PreviewKeepAlive] Caddy proxy stopped")
+            await proxy_task
+        except asyncio.CancelledError:
+            pass
+        logger.info("[PreviewKeepAlive] Preview proxy stopped")
 
     logger.info("[PreviewKeepAlive] Exiting keepalive")
 
