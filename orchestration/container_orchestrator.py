@@ -10988,8 +10988,8 @@ async def _start_preview_proxy(
         logger.warning("[PreviewProxy] No services to proxy")
         return None
 
-    # Use port 80 (open in security group) for public access
-    listen_port = 80
+    # Use port 8080 (open in security group, no root needed)
+    listen_port = 8080
     upstream_port = services[0].get("port", 3000)
 
     async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -11075,7 +11075,7 @@ async def _preview_keepalive_if_needed(
     proxy_task = await _start_preview_proxy(services)
 
     # Public port is 80 (open in security group); fallback to service port
-    preview_port = 80 if proxy_task else (
+    preview_port = 8080 if proxy_task else (
         services[0].get("port", 3000) if services else 3000
     )
     manifest["service_url"] = f"http://localhost:{preview_port}"
