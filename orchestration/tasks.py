@@ -511,9 +511,13 @@ def execute_project_a2a(self, execution_round_id: str) -> dict:
         t.start()
         return gr.get(timeout=290)
     except ImportError:
-        # Not running under gevent — use asyncio directly
+        # Not running under gevent — use asyncio directly.
+        # IMPORTANT: Do NOT call asyncio.set_event_loop() — it pollutes
+        # the process-global state.  In prefork workers the same process
+        # handles multiple tasks; a closed global loop causes subsequent
+        # tasks (and Celery's own Redis I/O) to silently fail, making
+        # the worker appear alive but unable to consume new messages.
         loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
         try:
             return loop.run_until_complete(
                 _execute_a2a_async(execution_round_id, self)
