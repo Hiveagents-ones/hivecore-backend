@@ -477,14 +477,42 @@ def execute_project_a2a(self, execution_round_id: str) -> dict:
     Returns:
         dict with execution summary.
     """
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+    # Use gevent-safe asyncio execution when running under gevent pool.
+    # Plain asyncio.new_event_loop() silently fails in gevent workers
+    # because gevent patches the threading/socket layer but not asyncio.
     try:
-        return loop.run_until_complete(
-            _execute_a2a_async(execution_round_id, self)
-        )
-    finally:
-        loop.close()
+        import gevent  # noqa: F401
+        # Running under gevent — use gevent's own hub
+        from gevent.event import AsyncResult as _GResult
+
+        gr = _GResult()
+
+        def _run():
+            loop = asyncio.new_event_loop()
+            try:
+                result = loop.run_until_complete(
+                    _execute_a2a_async(execution_round_id, self)
+                )
+                gr.set(result)
+            except Exception as exc:
+                gr.set_exception(exc)
+            finally:
+                loop.close()
+
+        import threading
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        return gr.get(timeout=290)
+    except ImportError:
+        # Not running under gevent — use asyncio directly
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            return loop.run_until_complete(
+                _execute_a2a_async(execution_round_id, self)
+            )
+        finally:
+            loop.close()
 
 
 async def _execute_a2a_async(

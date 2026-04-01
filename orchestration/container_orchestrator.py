@@ -672,13 +672,15 @@ class ContainerSSEBridge:
             update["completed_at"] = completed_at
 
         total = self._total_nodes or 1
-        percent = int(self._completed_nodes / total * 100)
+        # Clamp completed to total so progress never exceeds 100%
+        clamped = min(self._completed_nodes, total)
+        percent = int(clamped / total * 100)
 
         self._publish("topology_update", {
             "execution_round_id": self.execution_round_id,
             "updates": [update],
             "progress": {
-                "completed_nodes": self._completed_nodes,
+                "completed_nodes": clamped,
                 "total_nodes": self._total_nodes,
                 "percent": percent,
             },
@@ -4115,11 +4117,68 @@ class ContainerOrchestrator:
             )
 
         if board_coros:
-            await asyncio.gather(*board_coros, return_exceptions=True)
+            gather_results = await asyncio.gather(
+                *board_coros, return_exceptions=True,
+            )
+            # Process gather results — each is either an execute_board
+            # return dict or an Exception.  For exceptions, synthesise
+            # a failed output so the orchestrator has visibility.
+            for i, res in enumerate(gather_results):
+                if isinstance(res, Exception):
+                    agent_id = list(agent_tasks_map.keys())[i] if i < len(agent_tasks_map) else f"agent-{i}"
+                    logger.error(
+                        "Fix round: agent %s board execution raised %s: %s",
+                        agent_id, type(res).__name__, res,
+                    )
+                    all_outputs.append({
+                        "node_id": agent_id,
+                        "agent_role": agent_id,
+                        "success": False,
+                        "output_text": "",
+                        "artifacts": [],
+                        "usage": {},
+                        "error": f"{type(res).__name__}: {res}",
+                    })
+                elif isinstance(res, dict):
+                    # execute_board returned normally but may have
+                    # partially succeeded — promote its task_results
+                    # into all_outputs if callbacks weren't triggered.
+                    if not any(
+                        r.get("success") for r in res.get("task_results", [])
+                    ) and res.get("error"):
+                        all_outputs.append({
+                            "node_id": res.get("agent_role", ""),
+                            "agent_role": res.get("agent_role", ""),
+                            "success": False,
+                            "output_text": "",
+                            "artifacts": [],
+                            "usage": res.get("usage", {}),
+                            "error": res.get("error", ""),
+                        })
 
         round_result["outputs"] = all_outputs
-        succeeded = [o for o in all_outputs if o["success"]]
-        if not succeeded:
+        failed = [o for o in all_outputs if not o.get("success")]
+        succeeded = [o for o in all_outputs if o.get("success")]
+
+        # If some agents succeeded, consider the round executable
+        # even if others failed — partial progress is better than
+        # discarding all work.
+        if succeeded:
+            round_result["execution_ok"] = True
+        elif not all_outputs:
+            # No outputs at all — gather produced only exceptions
+            logger.error("Fix round: no outputs collected (all agents failed)")
+            round_result["acceptance"] = {
+                "status": "failed",
+                "score": 0,
+                "recommendations": [
+                    "Fix round: all agent board executions failed "
+                    "(possible timeout or connection error)"
+                ],
+            }
+            return round_result
+        else:
+            # All outputs are failures
             round_result["acceptance"] = {
                 "status": "failed",
                 "score": 0,
@@ -4128,8 +4187,6 @@ class ContainerOrchestrator:
                 ],
             }
             return round_result
-
-        round_result["execution_ok"] = True
         service_url: str | None = None
 
         # --- Step 4: Re-merge into delivery ---
@@ -9931,6 +9988,7 @@ class ContainerOrchestrator:
 
         try:
             import json as _json
+            import subprocess
 
             with open(pkg_path) as f:
                 pkg = _json.load(f)
