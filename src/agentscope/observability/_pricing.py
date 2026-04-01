@@ -51,6 +51,7 @@ _MODEL_PRICING: Dict[str, Dict[str, float]] = {
     "minimax-m2.1": {"input_per_1k": 0.002, "output_per_1k": 0.008},
     "minimax-m2.5": {"input_per_1k": 0.002, "output_per_1k": 0.008},
     "MiniMax-M2.5": {"input_per_1k": 0.002, "output_per_1k": 0.008},
+    "MiniMax-M2.7": {"input_per_1k": 0.002, "output_per_1k": 0.008},
     # Local models (free)
     "default_local": {"input_per_1k": 0.0, "output_per_1k": 0.0},
 }

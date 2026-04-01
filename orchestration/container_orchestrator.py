@@ -1445,14 +1445,50 @@ class ContainerOrchestrator:
         self._conversation_id: str | int = ""
 
     def _accumulate_usage(self, usage: dict) -> None:
-        """Accumulate agent usage data and emit a progress event with totals."""
+        """Accumulate agent usage data and emit a progress event with totals.
+
+        If the incoming usage lacks ``total_cost_usd``, we calculate it
+        from input/output tokens using the model pricing table.  We also
+        count each call as one turn if ``num_turns`` is not provided.
+        """
         if not usage:
             return
+
+        # Accumulate raw counters
         for k, v in usage.items():
             if isinstance(v, (int, float)):
                 self._cumulative_usage[k] = (
                     self._cumulative_usage.get(k, 0) + v
                 )
+
+        # Calculate cost from tokens if not already provided
+        inp = int(usage.get("input_tokens", 0))
+        out = int(usage.get("output_tokens", 0))
+        if (inp or out) and not usage.get("total_cost_usd"):
+            try:
+                from agentscope.observability._pricing import calculate_cost
+
+                model_name = os.environ.get(
+                    "SANDBOX_CLAUDE_CODE_MODEL",
+                    os.environ.get("CLAUDE_CODE_MODEL", ""),
+                )
+                cost_cny = calculate_cost(inp, out, model_name)
+                self._cumulative_usage["total_cost_usd"] = (
+                    self._cumulative_usage.get("total_cost_usd", 0)
+                    + cost_cny
+                )
+            except Exception:
+                pass
+
+        # Count turns: use provided num_turns, or count as 1 call
+        turns = int(usage.get("num_turns", 0))
+        if not turns and (inp or out):
+            turns = 1
+        if turns:
+            self._cumulative_usage["num_turns"] = (
+                self._cumulative_usage.get("num_turns", 0) + turns
+            )
+
         total_tokens = int(
             self._cumulative_usage.get("input_tokens", 0)
             + self._cumulative_usage.get("output_tokens", 0)
