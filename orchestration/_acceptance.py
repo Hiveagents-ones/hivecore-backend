@@ -535,6 +535,15 @@ class AcceptanceValidator:
         if report_s3_key:
             acceptance["report_s3_key"] = report_s3_key
 
+        # Aggregate usage from prep + validation phases
+        total_usage: dict[str, int | float] = {}
+        for u in [prep_result.get("usage", {}), getattr(self, "_validation_usage", {})]:
+            for k, v in (u or {}).items():
+                if isinstance(v, (int, float)):
+                    total_usage[k] = total_usage.get(k, 0) + v
+        if total_usage:
+            acceptance["usage"] = total_usage
+
         return acceptance
 
     # ------------------------------------------------------------------
@@ -853,7 +862,7 @@ class AcceptanceValidator:
             idx = prep_text.index("PREP_COMPLETE")
             summary = prep_text[idx:idx + 500]
             logger.info("Acceptance prep OK: %s", summary[:200])
-            return {"success": True, "summary": summary}
+            return {"success": True, "summary": summary, "usage": result.usage}
 
         # Prep failed or didn't finish
         error = ""
@@ -867,7 +876,7 @@ class AcceptanceValidator:
             error = "Prep produced no output (timeout or crash)"
 
         logger.warning("Acceptance prep FAILED: %s", error[:200])
-        return {"success": False, "summary": "", "error": error}
+        return {"success": False, "summary": "", "error": error, "usage": result.usage if 'result' in dir() else {}}
 
     async def _auto_install_deps(self) -> None:
         """Detect project type and install dependencies automatically.
@@ -1334,6 +1343,8 @@ const {{ chromium }} = require('playwright');
             phase="acceptance-validation",
             disable_thinking=cli_config.get("disable_thinking", False),
         )
+        # Store usage for caller to accumulate
+        self._validation_usage = result.usage
         return result.text
 
     # ------------------------------------------------------------------

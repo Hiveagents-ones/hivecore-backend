@@ -1444,12 +1444,19 @@ class ContainerOrchestrator:
         # Conversation ID — resolved from project during Phase A-1
         self._conversation_id: str | int = ""
 
-    def _accumulate_usage(self, usage: dict) -> None:
+    def _accumulate_usage(
+        self, usage: dict, model: str = "",
+    ) -> None:
         """Accumulate agent usage data and emit a progress event with totals.
 
         If the incoming usage lacks ``total_cost_usd``, we calculate it
         from input/output tokens using the model pricing table.  We also
         count each call as one turn if ``num_turns`` is not provided.
+
+        Args:
+            usage: Token usage dict from ClaudeRunner.
+            model: Model name for pricing lookup. Defaults to the
+                sandbox model (SANDBOX_CLAUDE_CODE_MODEL).
         """
         if not usage:
             return
@@ -1470,7 +1477,7 @@ class ContainerOrchestrator:
             try:
                 from agentscope.observability._pricing import calculate_cost
 
-                model_name = os.environ.get(
+                model_name = model or os.environ.get(
                     "SANDBOX_CLAUDE_CODE_MODEL",
                     os.environ.get("CLAUDE_CODE_MODEL", ""),
                 )
@@ -3881,6 +3888,11 @@ class ContainerOrchestrator:
             acceptance = await self._run_acceptance(
                 acceptance_llm, service_url=service_url,
             )
+            # Accumulate acceptance token usage with the acceptance model
+            accept_model = acceptance_llm.get("model", "")
+            self._accumulate_usage(
+                acceptance.get("usage", {}), model=accept_model,
+            )
 
         self.sse.on_topology_update("accept-main", "completed")
         round_result["acceptance"] = acceptance
@@ -4274,6 +4286,11 @@ class ContainerOrchestrator:
                 acceptance_llm = llm_config
             acceptance = await self._run_acceptance(
                 acceptance_llm, service_url=service_url,
+            )
+            # Accumulate acceptance token usage with the acceptance model
+            accept_model = acceptance_llm.get("model", "")
+            self._accumulate_usage(
+                acceptance.get("usage", {}), model=accept_model,
             )
 
         self.sse.on_topology_update("accept-main", "completed")
