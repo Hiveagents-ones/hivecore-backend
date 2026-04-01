@@ -7,51 +7,59 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-# Model pricing database (CNY per 1K tokens)
-# Updated: 2026-03
+# Selling price database (CNY per 1K tokens, 2× cost markup)
+# Pricing = cost × 2.  Credits = CNY × 10.
+# Updated: 2026-04
+_MARKUP = 1.5
+
 _MODEL_PRICING: Dict[str, Dict[str, float]] = {
-    # OpenAI (官方定价 × 汇率)
-    "gpt-4o": {"input_per_1k": 0.035, "output_per_1k": 0.105},
-    "gpt-4o-mini": {"input_per_1k": 0.001, "output_per_1k": 0.004},
-    "gpt-4-turbo": {"input_per_1k": 0.07, "output_per_1k": 0.21},
-    "gpt-4": {"input_per_1k": 0.21, "output_per_1k": 0.42},
-    "gpt-3.5-turbo": {"input_per_1k": 0.0035, "output_per_1k": 0.0105},
-    "o1": {"input_per_1k": 0.105, "output_per_1k": 0.42},
-    "o1-mini": {"input_per_1k": 0.021, "output_per_1k": 0.084},
-    # Anthropic (官方定价 × 汇率)
-    "claude-3-5-sonnet": {"input_per_1k": 0.021, "output_per_1k": 0.105},
-    "claude-3-5-haiku": {"input_per_1k": 0.007, "output_per_1k": 0.035},
-    "claude-3-opus": {"input_per_1k": 0.105, "output_per_1k": 0.525},
-    "claude-3-sonnet": {"input_per_1k": 0.021, "output_per_1k": 0.105},
-    "claude-3-haiku": {"input_per_1k": 0.00175, "output_per_1k": 0.00875},
-    # Google (官方定价 × 汇率)
-    "gemini-1.5-pro": {"input_per_1k": 0.00875, "output_per_1k": 0.035},
-    "gemini-1.5-flash": {"input_per_1k": 0.000525, "output_per_1k": 0.0021},
-    "gemini-2.0-flash": {"input_per_1k": 0.0007, "output_per_1k": 0.0028},
-    # DashScope / Qwen (SiliconFlow CNY 定价)
-    "qwen-turbo": {"input_per_1k": 0.0007, "output_per_1k": 0.0014},
-    "qwen-plus": {"input_per_1k": 0.003, "output_per_1k": 0.009},
-    "qwen-max": {"input_per_1k": 0.014, "output_per_1k": 0.042},
-    "qwen2.5": {"input_per_1k": 0.0007, "output_per_1k": 0.0014},
-    "qwen3": {"input_per_1k": 0.0007, "output_per_1k": 0.0014},
-    # DashScope 百炼 (2026-03 官方定价, 元/百万token → 元/千token)
-    "qwen3-coder-plus": {"input_per_1k": 0.004, "output_per_1k": 0.016},
-    "qwen3.5-plus": {"input_per_1k": 0.0008, "output_per_1k": 0.0048},
-    # Kimi K2.5 via DashScope (2026-03)
-    "kimi-k2.5": {"input_per_1k": 0.004, "output_per_1k": 0.021},
-    # DeepSeek (SiliconFlow CNY 定价)
-    "deepseek-chat": {"input_per_1k": 0.001, "output_per_1k": 0.002},
-    "deepseek-coder": {"input_per_1k": 0.001, "output_per_1k": 0.002},
-    # Zhipu GLM (SiliconFlow CNY 定价)
-    "glm-4": {"input_per_1k": 0.0015, "output_per_1k": 0.0015},
-    "glm-4.7": {"input_per_1k": 0.0015, "output_per_1k": 0.0015},
-    "glm-4-flash": {"input_per_1k": 0.0001, "output_per_1k": 0.0001},
-    # MiniMax (官方 CNY 定价)
-    "minimax-m2": {"input_per_1k": 0.002, "output_per_1k": 0.008},
-    "minimax-m2.1": {"input_per_1k": 0.002, "output_per_1k": 0.008},
-    "minimax-m2.5": {"input_per_1k": 0.002, "output_per_1k": 0.008},
-    "MiniMax-M2.5": {"input_per_1k": 0.002, "output_per_1k": 0.008},
-    "MiniMax-M2.7": {"input_per_1k": 0.002, "output_per_1k": 0.008},
+    # OpenAI (官方定价 × 汇率 × 2)
+    "gpt-4o": {"input_per_1k": 0.035 * _MARKUP, "output_per_1k": 0.105 * _MARKUP},
+    "gpt-4o-mini": {"input_per_1k": 0.001 * _MARKUP, "output_per_1k": 0.004 * _MARKUP},
+    "gpt-4-turbo": {"input_per_1k": 0.07 * _MARKUP, "output_per_1k": 0.21 * _MARKUP},
+    "gpt-4": {"input_per_1k": 0.21 * _MARKUP, "output_per_1k": 0.42 * _MARKUP},
+    "gpt-3.5-turbo": {"input_per_1k": 0.0035 * _MARKUP, "output_per_1k": 0.0105 * _MARKUP},
+    "o1": {"input_per_1k": 0.105 * _MARKUP, "output_per_1k": 0.42 * _MARKUP},
+    "o1-mini": {"input_per_1k": 0.021 * _MARKUP, "output_per_1k": 0.084 * _MARKUP},
+    # Anthropic (官方定价 × 汇率 × 2)
+    "claude-3-5-sonnet": {"input_per_1k": 0.021 * _MARKUP, "output_per_1k": 0.105 * _MARKUP},
+    "claude-3-5-haiku": {"input_per_1k": 0.007 * _MARKUP, "output_per_1k": 0.035 * _MARKUP},
+    "claude-3-opus": {"input_per_1k": 0.105 * _MARKUP, "output_per_1k": 0.525 * _MARKUP},
+    "claude-3-sonnet": {"input_per_1k": 0.021 * _MARKUP, "output_per_1k": 0.105 * _MARKUP},
+    "claude-3-haiku": {"input_per_1k": 0.00175 * _MARKUP, "output_per_1k": 0.00875 * _MARKUP},
+    # Google (官方定价 × 汇率 × 2)
+    "gemini-1.5-pro": {"input_per_1k": 0.00875 * _MARKUP, "output_per_1k": 0.035 * _MARKUP},
+    "gemini-1.5-flash": {"input_per_1k": 0.000525 * _MARKUP, "output_per_1k": 0.0021 * _MARKUP},
+    "gemini-2.0-flash": {"input_per_1k": 0.0007 * _MARKUP, "output_per_1k": 0.0028 * _MARKUP},
+    # DashScope / Qwen (× 2)
+    "qwen-turbo": {"input_per_1k": 0.0007 * _MARKUP, "output_per_1k": 0.0014 * _MARKUP},
+    "qwen-plus": {"input_per_1k": 0.003 * _MARKUP, "output_per_1k": 0.009 * _MARKUP},
+    "qwen-max": {"input_per_1k": 0.014 * _MARKUP, "output_per_1k": 0.042 * _MARKUP},
+    "qwen2.5": {"input_per_1k": 0.0007 * _MARKUP, "output_per_1k": 0.0014 * _MARKUP},
+    "qwen3": {"input_per_1k": 0.0007 * _MARKUP, "output_per_1k": 0.0014 * _MARKUP},
+    # DashScope 百炼 (× 2)
+    "qwen3-coder-plus": {"input_per_1k": 0.004 * _MARKUP, "output_per_1k": 0.016 * _MARKUP},
+    "qwen3.5-plus": {"input_per_1k": 0.0008 * _MARKUP, "output_per_1k": 0.0048 * _MARKUP},
+    # Kimi K2.5 via DashScope (× 2)
+    "kimi-k2.5": {"input_per_1k": 0.004 * _MARKUP, "output_per_1k": 0.021 * _MARKUP},
+    # DeepSeek (× 2)
+    "deepseek-chat": {"input_per_1k": 0.001 * _MARKUP, "output_per_1k": 0.002 * _MARKUP},
+    "deepseek-coder": {"input_per_1k": 0.001 * _MARKUP, "output_per_1k": 0.002 * _MARKUP},
+    # Zhipu GLM (× 2)
+    "glm-4": {"input_per_1k": 0.0015 * _MARKUP, "output_per_1k": 0.0015 * _MARKUP},
+    "glm-4.7": {"input_per_1k": 0.0015 * _MARKUP, "output_per_1k": 0.0015 * _MARKUP},
+    "glm-4-flash": {"input_per_1k": 0.0001 * _MARKUP, "output_per_1k": 0.0001 * _MARKUP},
+    # MiniMax-M2.7 (官方: input=2.1/M output=8.4/M cache_read=0.42/M cache_write=2.625/M, × 2)
+    "minimax-m2": {"input_per_1k": 0.0021 * _MARKUP, "output_per_1k": 0.0084 * _MARKUP,
+                    "cache_read_per_1k": 0.00042 * _MARKUP, "cache_write_per_1k": 0.002625 * _MARKUP},
+    "minimax-m2.1": {"input_per_1k": 0.0021 * _MARKUP, "output_per_1k": 0.0084 * _MARKUP,
+                      "cache_read_per_1k": 0.00042 * _MARKUP, "cache_write_per_1k": 0.002625 * _MARKUP},
+    "minimax-m2.5": {"input_per_1k": 0.0021 * _MARKUP, "output_per_1k": 0.0084 * _MARKUP,
+                      "cache_read_per_1k": 0.00042 * _MARKUP, "cache_write_per_1k": 0.002625 * _MARKUP},
+    "MiniMax-M2.5": {"input_per_1k": 0.0021 * _MARKUP, "output_per_1k": 0.0084 * _MARKUP,
+                      "cache_read_per_1k": 0.00042 * _MARKUP, "cache_write_per_1k": 0.002625 * _MARKUP},
+    "MiniMax-M2.7": {"input_per_1k": 0.0021 * _MARKUP, "output_per_1k": 0.0084 * _MARKUP,
+                      "cache_read_per_1k": 0.00042 * _MARKUP, "cache_write_per_1k": 0.002625 * _MARKUP},
     # Local models (free)
     "default_local": {"input_per_1k": 0.0, "output_per_1k": 0.0},
 }
@@ -221,23 +229,35 @@ def calculate_cost(
     input_tokens: int,
     output_tokens: int,
     model_name: str,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
 ) -> float:
-    """Calculate the cost of an LLM call.
+    """Calculate the cost of an LLM call (selling price, 2× markup).
 
     Args:
         input_tokens (`int`):
-            Number of input tokens.
+            Number of input tokens (excluding cache tokens).
         output_tokens (`int`):
             Number of output tokens.
         model_name (`str`):
             The model used.
+        cache_read_tokens (`int`):
+            Number of cache read (hit) tokens.
+        cache_write_tokens (`int`):
+            Number of cache creation tokens.
 
     Returns:
         `float`:
-            Estimated cost in CNY.
+            Estimated cost in CNY (selling price = cost × 2).
     """
     pricing = get_model_pricing(model_name)
-    return (
+    cost = (
         input_tokens * pricing["input_per_1k"] / 1000
         + output_tokens * pricing["output_per_1k"] / 1000
     )
+    # Cache tokens (cheaper than regular input)
+    if cache_read_tokens and "cache_read_per_1k" in pricing:
+        cost += cache_read_tokens * pricing["cache_read_per_1k"] / 1000
+    if cache_write_tokens and "cache_write_per_1k" in pricing:
+        cost += cache_write_tokens * pricing["cache_write_per_1k"] / 1000
+    return cost

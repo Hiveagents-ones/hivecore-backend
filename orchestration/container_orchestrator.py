@@ -1464,7 +1464,9 @@ class ContainerOrchestrator:
         # Calculate cost from tokens if not already provided
         inp = int(usage.get("input_tokens", 0))
         out = int(usage.get("output_tokens", 0))
-        if (inp or out) and not usage.get("total_cost_usd"):
+        cache_read = int(usage.get("cache_read_input_tokens", 0))
+        cache_write = int(usage.get("cache_creation_input_tokens", 0))
+        if (inp or out or cache_read or cache_write) and not usage.get("total_cost_usd"):
             try:
                 from agentscope.observability._pricing import calculate_cost
 
@@ -1472,7 +1474,11 @@ class ContainerOrchestrator:
                     "SANDBOX_CLAUDE_CODE_MODEL",
                     os.environ.get("CLAUDE_CODE_MODEL", ""),
                 )
-                cost_cny = calculate_cost(inp, out, model_name)
+                cost_cny = calculate_cost(
+                    inp, out, model_name,
+                    cache_read_tokens=cache_read,
+                    cache_write_tokens=cache_write,
+                )
                 self._cumulative_usage["total_cost_usd"] = (
                     self._cumulative_usage.get("total_cost_usd", 0)
                     + cost_cny
