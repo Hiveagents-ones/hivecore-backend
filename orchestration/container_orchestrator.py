@@ -3841,13 +3841,36 @@ class ContainerOrchestrator:
             phase="uploading",
             message=f"[Round {round_num}] Uploading artifacts...",
         )
+
+        # Try to build frontend project for static delivery
+        upload_dir = self.workspace.repo_dir
+        build_dir = self._build_frontend_if_needed(upload_dir)
+
         if self._use_delivery_repo:
-            files = self.workspace.list_files(self.workspace.repo_dir)
+            files = self.workspace.list_files(upload_dir)
         else:
             files = self.workspace.list_merged_files()
-        round_result["files"] = files
 
+        # Upload source files
         s3_keys, file_details = await self._upload_to_s3(files)
+
+        # If build succeeded, also upload build output under "frontend/"
+        # so the CDN index.html references work correctly
+        if build_dir:
+            built_files = self.workspace.list_files(build_dir)
+            built_keys, built_details = await self._upload_to_s3(
+                built_files,
+                base_dir=build_dir,
+                path_prefix="frontend/",
+            )
+            s3_keys.update(built_keys)
+            file_details.extend(built_details)
+            files.extend([
+                {"path": f"frontend/{bf['path']}", "size": bf.get("size", 0)}
+                for bf in built_files
+            ])
+
+        round_result["files"] = files
         round_result["s3_keys"] = s3_keys
         round_result["file_details"] = file_details
         self.sse.on_topology_update("deliver-main", "completed")
@@ -4157,13 +4180,32 @@ class ContainerOrchestrator:
             phase="uploading",
             message=f"[Round {round_num}] Uploading artifacts...",
         )
+
+        upload_dir = self.workspace.repo_dir
+        build_dir = self._build_frontend_if_needed(upload_dir)
+
         if self._use_delivery_repo:
-            files = self.workspace.list_files(self.workspace.repo_dir)
+            files = self.workspace.list_files(upload_dir)
         else:
             files = self.workspace.list_merged_files()
-        round_result["files"] = files
 
         s3_keys, file_details = await self._upload_to_s3(files)
+
+        if build_dir:
+            built_files = self.workspace.list_files(build_dir)
+            built_keys, built_details = await self._upload_to_s3(
+                built_files,
+                base_dir=build_dir,
+                path_prefix="frontend/",
+            )
+            s3_keys.update(built_keys)
+            file_details.extend(built_details)
+            files.extend([
+                {"path": f"frontend/{bf['path']}", "size": bf.get("size", 0)}
+                for bf in built_files
+            ])
+
+        round_result["files"] = files
         round_result["s3_keys"] = s3_keys
         round_result["file_details"] = file_details
         self.sse.on_topology_update("deliver-main", "completed")
@@ -5177,7 +5219,10 @@ class ContainerOrchestrator:
                     "安装依赖，构建，启动服务，健康检查，"
                     "验证通过后保持服务运行（框架直接使用）\n"
                     "2. /deliver — 检查 manifest 存在且格式合法，"
-                    "提交代码，push 到共享仓库（失败则 rebase 重试）"
+                    "提交代码，push 到共享仓库（失败则 rebase 重试）\n\n"
+                    "⚠️ 重要：如果某条验证命令失败，禁止不做修改就重复执行同一命令。"
+                    "必须先编辑代码或更换方案再重试。"
+                    "连续两次修改后仍失败则跳过该步骤，在说明中标注未通过原因，继续后续流程。"
                 ),
                 "status": "pending",
             })
@@ -9853,13 +9898,115 @@ class ContainerOrchestrator:
         return False
 
     # ------------------------------------------------------------------
-    # Phase F: S3 upload
+    # Phase F: Build + S3 upload
     # ------------------------------------------------------------------
 
+    def _build_frontend_if_needed(self, repo_dir: str) -> str | None:
+        """Detect and build frontend projects before upload.
+
+        Checks for package.json with a ``build`` script. If found,
+        runs ``npm install && npm run build`` and returns the path to
+        the build output directory (``dist/`` or ``build/``).
+
+        Args:
+            repo_dir: Root directory of the project.
+
+        Returns:
+            Path to the build output directory, or None if no build
+            was needed or if the build failed.
+        """
+        # Find package.json — could be at root or in a subdirectory
+        pkg_path = None
+        for candidate in [
+            os.path.join(repo_dir, "package.json"),
+            os.path.join(repo_dir, "frontend", "package.json"),
+            os.path.join(repo_dir, "client", "package.json"),
+        ]:
+            if os.path.isfile(candidate):
+                pkg_path = candidate
+                break
+
+        if not pkg_path:
+            return None
+
+        try:
+            import json as _json
+
+            with open(pkg_path) as f:
+                pkg = _json.load(f)
+
+            scripts = pkg.get("scripts", {})
+            if "build" not in scripts:
+                logger.info("package.json has no build script, skipping build")
+                return None
+
+            pkg_dir = os.path.dirname(pkg_path)
+            logger.info("Detected frontend project at %s, running build", pkg_dir)
+
+            self.sse.on_progress(
+                phase="building",
+                message="Building frontend project for delivery...",
+            )
+
+            # npm install
+            result = subprocess.run(
+                ["npm", "install", "--prefer-offline", "--no-audit",
+                 "--no-fund"],
+                cwd=pkg_dir,
+                capture_output=True, text=True, timeout=120,
+                env={**os.environ, "NODE_ENV": "production"},
+            )
+            if result.returncode != 0:
+                logger.warning(
+                    "npm install failed (exit %d): %s",
+                    result.returncode, result.stderr[:500],
+                )
+                return None
+
+            # npm run build
+            result = subprocess.run(
+                ["npm", "run", "build"],
+                cwd=pkg_dir,
+                capture_output=True, text=True, timeout=180,
+                env={**os.environ, "NODE_ENV": "production"},
+            )
+            if result.returncode != 0:
+                logger.warning(
+                    "npm run build failed (exit %d): %s",
+                    result.returncode, result.stderr[:500],
+                )
+                return None
+
+            # Detect output directory
+            for out_dir in ["dist", "build", "out", ".next/out"]:
+                candidate = os.path.join(pkg_dir, out_dir)
+                if os.path.isdir(candidate):
+                    logger.info(
+                        "Build succeeded, output at %s", candidate,
+                    )
+                    return candidate
+
+            logger.warning("Build succeeded but no output directory found")
+            return None
+
+        except Exception as exc:
+            logger.warning("Frontend build failed: %s", exc)
+            return None
+
     async def _upload_to_s3(
-        self, files: list[dict]
+        self,
+        files: list[dict],
+        base_dir: str = "",
+        path_prefix: str = "",
     ) -> tuple[dict[str, str], list[dict]]:
         """Upload merged files to cloud storage (S3 or OSS).
+
+        Args:
+            files: List of file dicts with 'path' keys.
+            base_dir: Override base directory for resolving file paths.
+                Defaults to ``self.workspace.repo_dir``.
+            path_prefix: Extra prefix added to each file's storage key
+                (e.g. ``"frontend/"`` for built output).
 
         Returns:
             Tuple of (s3_keys mapping, file_details list).
@@ -9868,6 +10015,8 @@ class ContainerOrchestrator:
         """
         import hashlib
         import mimetypes
+
+        resolve_dir = base_dir or self.workspace.repo_dir
 
         prefix = (
             f"deliveries/{self.tenant_id}/{self.project_id}/"
@@ -9879,20 +10028,21 @@ class ContainerOrchestrator:
 
         for file_info in files:
             rel_path = file_info["path"]
-            full_path = os.path.join(self.workspace.repo_dir, rel_path)
+            full_path = os.path.join(resolve_dir, rel_path)
 
             try:
                 with open(full_path, "rb") as f:
                     content = f.read()
 
                 content_hash = hashlib.sha256(content).hexdigest()
-                s3_key = f"{prefix}/{rel_path}"
+                stored_path = f"{path_prefix}{rel_path}" if path_prefix else rel_path
+                s3_key = f"{prefix}/{stored_path}"
                 content_type, _ = mimetypes.guess_type(rel_path)
 
                 if _upload_bytes(s3_key, content, content_type or ""):
-                    s3_keys[rel_path] = s3_key
+                    s3_keys[stored_path] = s3_key
                     file_details.append({
-                        "path": rel_path,
+                        "path": stored_path,
                         "s3_key": s3_key,
                         "size_bytes": len(content),
                         "content_hash": content_hash,
