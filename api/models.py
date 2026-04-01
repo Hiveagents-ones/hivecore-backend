@@ -493,6 +493,17 @@ class Requirement(models.Model):
         verbose_name="Inferred technologies",
         help_text="Technology stack inferred by Chat LLM (e.g. ['React', 'Django'])",
     )
+    is_implicit = models.BooleanField(
+        default=False,
+        verbose_name="Is implicit requirement",
+        help_text="Whether this requirement was derived by system, not explicitly stated by user",
+    )
+    reason = models.TextField(
+        blank=True,
+        default="",
+        verbose_name="Derivation reason",
+        help_text="Why this implicit requirement was derived",
+    )
     cancelled_at = models.DateTimeField(null=True, blank=True)
     cancelled_reason = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)

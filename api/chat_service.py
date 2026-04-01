@@ -74,6 +74,41 @@ FEATURE_DECISIONS_TOOL = {
                     "required": ["content", "type", "delivery_standards", "role", "technologies"]
                 }
             },
+            "implicit_requirements": {
+                "type": "array",
+                "description": "隐式需求列表：用户未提及但项目正常运行/交付所必需的配套需求。",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "content": {
+                            "type": "string",
+                            "description": "隐式需求的具体内容"
+                        },
+                        "type": {
+                            "type": "string",
+                            "enum": ["requirement", "constraint", "preference"],
+                        },
+                        "delivery_standards": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "可验证的交付标准"
+                        },
+                        "role": {
+                            "type": ["string", "null"],
+                            "description": "负责该需求的角色(如前端开发、后端开发、UI设计师、内容创作者)"
+                        },
+                        "technologies": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "推导依据：为什么这条需求是必要的"
+                        },
+                    },
+                    "required": ["content", "type", "role", "reason"]
+                }
+            },
             "completeness_assessment": {
                 "type": "object",
                 "description": "需求完善度评估",
@@ -151,7 +186,7 @@ FEATURE_DECISIONS_TOOL = {
                 "required": ["generate_prototype"]
             }
         },
-        "required": ["requirements", "completeness_assessment", "artifact_type", "deployment_topology", "deliverables", "decisions", "project_name"]
+        "required": ["requirements", "implicit_requirements", "completeness_assessment", "artifact_type", "deployment_topology", "deliverables", "decisions", "project_name"]
     }
 }
 
@@ -375,6 +410,8 @@ class ExtractedRequirement:
     id: int | None = None  # 已有需求的数据库 ID，新增需求为 None
     role: str = ''  # 负责该需求的角色名称
     technologies: list[str] = field(default_factory=list)  # 该需求涉及的技术栈
+    is_implicit: bool = False  # Whether derived by system
+    reason: str = ''  # Derivation reason for implicit requirements
 
 
 @dataclass
@@ -449,6 +486,7 @@ class ChatResponse:
     """Response from AA chat."""
     content: str
     requirements: list[ExtractedRequirement] = field(default_factory=list)
+    implicit_requirements: list[ExtractedRequirement] = field(default_factory=list)
     completeness_assessment: CompletenessAssessment | None = None
     project_name: str | None = None
     artifact_type: str | None = None
@@ -512,23 +550,87 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
 - 一条需求只分配一个主要角色
 - constraint/preference 填 null
 
-## 隐含需求识别
+## 隐式需求推导
 
-分析用户需求时，主动识别用户未明确提出但逻辑上必要的配套需求：
-- 有数据存储/持久化 → 通常需要管理数据的后台界面
-- 有用户体系/账号 → 通常需要认证和权限管理
-- 有内容发布/文章 → 通常需要内容编辑和管理后台
-- 有业务流程/订单 → 通常需要状态监控和管理面板
+显式需求是用户直接提出的功能，放入 requirements 数组。隐式需求是用户未提及、但项目正常运行/交付所必需的配套需求，放入 implicit_requirements 数组。
 
-识别到隐含需求后，以追问形式向用户确认，不要直接添加。
-例："博客系统通常需要一个管理后台来管理文章和标签，是否需要加上？"
+### 推导角度
+
+从两个方向思考用户没说但一定需要的东西：
+
+**功能支撑**：用户看到的功能，背后还需要什么来支撑运营？
+- 有数据存储/后端服务 → 谁来管理这些数据？→ 管理后台
+- 有用户体系/个人中心 → 用户怎么进来？→ 认证与权限
+- 有内容发布/文章 → 谁来审核发布？→ 内容管理
+- 有交易/订单 → 谁来处理异常订单？→ 订单管理
+- 有文件/图片上传 → 存满了怎么办？→ 存储管理
+
+**运行保障**：项目要跑起来/交付完整，还缺什么？
+- 前端+后端分离 → 接口怎么对齐？→ API 契约规范
+- 涉及用户隐私 → 数据安全合规
+- 多角色使用 → 角色权限划分
+- 线下活动 → 预算、应急、物料
+- 多页面设计 → 设计规范、组件规范、异常状态
+
+### 注意
+- 隐式需求同样要拆到具体角色：管理后台 = 前端页面（前端开发）+ 后端接口（后端开发）
+- 每条必须附带 reason，说明推导依据
+- 不要过度推导，只推导"没有就无法正常运营/交付"的需求
+
+### 示例
+
+**示例 1（web/多服务）**
+用户："做一个旅行向导小程序，规划行程、实时推荐、多平台比价"
+
+requirements（显式）：
+- 首页：目的地搜索、时间选择、风格筛选（前端开发）
+- 行程规划页：多方案展示、价格对比、行程微调（前端开发）
+- 实时向导页：地图导航、沿途推荐（前端开发）
+- 个人中心：历史行程、收藏管理（前端开发）
+- 行程规划服务（后端开发）
+- 实时推荐服务（后端开发）
+- 价格聚合服务（后端开发）
+
+implicit_requirements（隐式）：
+- 运营管理后台页面（前端开发）reason: 3个后端服务持续产生数据，运营人员需要界面来管理和监控
+- 运营管理后台接口（后端开发）reason: 管理后台页面需要配套的后端接口
+- 用户认证服务（后端开发）reason: 涉及个人行程和偏好数据，需要用户身份识别
+
+**示例 2（web/内容型）**
+用户："做一个学校官网，展示学校介绍、师资力量、新闻动态、招生信息"
+
+requirements：首页、师资力量页、新闻动态页、招生信息页（前端开发）、内容数据接口（后端开发）
+implicit_requirements：
+- 内容管理后台页面（前端开发）reason: 官网内容需要持续更新，工作人员需要管理界面
+- 内容管理后台接口（后端开发）reason: 管理后台页面需要配套的后端接口
+- 图片/文件存储方案（constraint）reason: 轮播图、教师照片需要可靠的文件存储
+
+**示例 3（document/活动策划）**
+用户："策划一场公司产品发布会，需要活动方案、邀请函、现场流程"
+
+requirements：活动整体方案、邀请函设计、现场流程表（内容创作者）
+implicit_requirements：
+- 预算方案（内容创作者）reason: 活动落地必须有预算框架
+- 应急预案（内容创作者）reason: 线下活动不可控因素多
+- 物料清单（内容创作者）reason: 现场流程涉及多环节物料配合
+
+**示例 4（design/UI设计）**
+用户："设计一个外卖APP的界面，包括首页、商家详情、购物车、订单页"
+
+requirements：首页设计、商家详情页、购物车页、订单页（UI设计师）
+implicit_requirements：
+- 设计规范：色板、字体、间距（UI设计师）reason: 多页面需保持视觉一致性
+- 空状态与异常状态（UI设计师）reason: 用户一定会遇到，缺少设计会导致体验断裂
+- 组件规范（UI设计师）reason: 多页面复用相同组件
 
 ## 部署拓扑判定（deployment_topology）
 
-根据需求的语义判定项目运行时需要什么环境，不要依据技术栈名称判断：
+根据需求的运行时语义判定，而非技术栈名称：
 - **static**：纯浏览器即可，无服务端进程（计算器、动画、纯展示页、静态文档站）
 - **server**：需要至少一个服务端进程（如有数据存取、用户认证、API 调用、实时通信、文件上传等语义）
 - **multi_service**：需要多个独立服务协作（如前端+后端+管理后台、微服务架构）
+
+**注意**：当 artifact_type=design 时，交付物是设计稿，不需要运行环境，topology 应为 static。
 
 ## 功能决策（generate_prototype）
 
@@ -1494,6 +1596,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                     current_block_type = None
                     current_tool_name = None
                     requirement_index = 0
+                    implicit_requirement_index = 0
                     _t_first_event = None
                     _t_first_text = None
                     _t_tool_use_start = None
@@ -1501,6 +1604,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                     # Collected across all tool_use blocks in this round
                     round_tool_calls: list[tuple[str, str, str]] = []  # (name, id, json)
                     collected_requirements: list[dict] = []
+                    collected_implicit_requirements: list[dict] = []
                     collected_tool_use_id = ""
                     collected_tool_use_input = None
                     collected_completeness_assessment = None
@@ -1603,6 +1707,55 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                                         except Exception:
                                             pass
 
+                                        # Incremental implicit_requirements streaming
+                                        try:
+                                            if '"implicit_requirements"' in tool_use_json:
+                                                imp_match = re.search(
+                                                    r'"implicit_requirements"\s*:\s*\[(.*)',
+                                                    tool_use_json,
+                                                    re.DOTALL,
+                                                )
+                                                if imp_match:
+                                                    imp_array = imp_match.group(1)
+                                                    imp_depth = 0
+                                                    imp_start = -1
+                                                    imp_complete = 0
+
+                                                    for ci, char in enumerate(imp_array):
+                                                        if char == '{':
+                                                            if imp_depth == 0:
+                                                                imp_start = ci
+                                                            imp_depth += 1
+                                                        elif char == '}':
+                                                            imp_depth -= 1
+                                                            if imp_depth == 0 and imp_start >= 0:
+                                                                imp_complete += 1
+                                                                if imp_complete > implicit_requirement_index:
+                                                                    imp_text = imp_array[imp_start:ci + 1]
+                                                                    try:
+                                                                        imp_data = json.loads(imp_text)
+                                                                        yield {
+                                                                            'type': 'requirement',
+                                                                            'index': implicit_requirement_index,
+                                                                            'is_implicit': True,
+                                                                            'requirement': {
+                                                                                'content': imp_data.get('content', ''),
+                                                                                'type': imp_data.get('type', 'requirement'),
+                                                                                'delivery_standards': imp_data.get('delivery_standards', []),
+                                                                                'reason': imp_data.get('reason', ''),
+                                                                            },
+                                                                        }
+                                                                    except (json.JSONDecodeError, ValueError):
+                                                                        pass
+                                                                    yield {'type': 'requirement_end', 'index': implicit_requirement_index, 'is_implicit': True}
+                                                                    implicit_requirement_index += 1
+                                                                imp_start = -1
+
+                                                    if imp_depth > 0 and imp_complete == implicit_requirement_index:
+                                                        yield {'type': 'requirement_start', 'index': implicit_requirement_index, 'is_implicit': True}
+                                        except Exception:
+                                            pass
+
                         elif event.type == 'content_block_stop':
                             if current_block_type == 'tool_use':
                                 round_tool_calls.append((current_tool_name or '', tool_use_id, tool_use_json))
@@ -1628,9 +1781,26 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                                                     'delivery_standards': req_data.get('delivery_standards', []),
                                                     'role': req_data.get('role') or '',
                                                 })
-                                        logger.info(f"[stream] Extracted {len(pending_requirements)} requirements from feature_decisions")
+                                        # Extract implicit requirements
+                                        pending_implicit = []
+                                        for imp_data in tool_input.get('implicit_requirements', []):
+                                            if imp_data.get('content'):
+                                                pending_implicit.append({
+                                                    'content': imp_data.get('content', ''),
+                                                    'type': imp_data.get('type', 'requirement'),
+                                                    'delivery_standards': imp_data.get('delivery_standards', []),
+                                                    'role': imp_data.get('role') or '',
+                                                    'reason': imp_data.get('reason', ''),
+                                                    'is_implicit': True,
+                                                })
+
+                                        logger.info(
+                                            "[stream] Extracted %d requirements + %d implicit from feature_decisions",
+                                            len(pending_requirements), len(pending_implicit),
+                                        )
 
                                         collected_requirements = pending_requirements
+                                        collected_implicit_requirements = pending_implicit
                                         collected_tool_use_id = tool_use_id
                                         collected_tool_use_input = tool_input
 
@@ -1733,10 +1903,11 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                             yield {'type': 'token', 'content': content}
 
                         # ── Yield requirements independently before done ──
-                        if collected_requirements:
+                        if collected_requirements or collected_implicit_requirements:
                             yield {
                                 'type': 'requirements_final',
                                 'requirements': collected_requirements,
+                                'implicit_requirements': collected_implicit_requirements,
                                 'tool_use_id': collected_tool_use_id,
                                 'tool_use_input': collected_tool_use_input,
                             }
@@ -1745,6 +1916,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                             'type': 'done',
                             'content': content,
                             'requirements': collected_requirements,
+                            'implicit_requirements': collected_implicit_requirements,
                             'completeness_assessment': collected_completeness_assessment,
                             'decisions': collected_decisions,
                             'project_name': collected_project_name,
@@ -2124,6 +2296,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
                                     reqs = []
                             return {
                                 "requirements": reqs,
+                                "implicit_requirements": tool_input.get("implicit_requirements", []),
                                 "completeness_assessment": tool_input.get("completeness_assessment"),
                                 "project_name": tool_input.get("project_name"),
                                 "artifact_type": tool_input.get("artifact_type"),

@@ -34,6 +34,8 @@ def _save_single_requirement(conversation, req_data):
     role = req_data.get('role') or ''
     technologies = req_data.get('technologies') or []
     delivery_standards = req_data.get('delivery_standards', [])
+    is_implicit = req_data.get('is_implicit', False)
+    reason = req_data.get('reason', '')
 
     try:
         if req_id:
@@ -43,6 +45,8 @@ def _save_single_requirement(conversation, req_data):
                 requirement.type = req_type
                 requirement.role = role
                 requirement.technologies = technologies
+                requirement.is_implicit = is_implicit
+                requirement.reason = reason
                 requirement.save()
                 requirement.delivery_standards.all().delete()
                 action = 'updated'
@@ -53,6 +57,8 @@ def _save_single_requirement(conversation, req_data):
                     type=req_type,
                     role=role,
                     technologies=technologies,
+                    is_implicit=is_implicit,
+                    reason=reason,
                 )
                 action = 'created'
         else:
@@ -62,6 +68,8 @@ def _save_single_requirement(conversation, req_data):
                 type=req_type,
                 role=role,
                 technologies=technologies,
+                is_implicit=is_implicit,
+                reason=reason,
             )
             action = 'created'
 
@@ -312,6 +320,21 @@ def _post_parallel_chat(
                 else:
                     requirements_updated.append(saved)
 
+    # ── Process implicit requirements ─────────────────────────────
+    implicit_reqs_data = req_result.get("implicit_requirements", [])
+    if isinstance(implicit_reqs_data, list):
+        for req in implicit_reqs_data:
+            if isinstance(req, dict):
+                req['is_implicit'] = True
+            saved = _save_single_requirement(conversation, req)
+            if saved:
+                action = saved.pop('_action', 'created')
+                if action == 'created':
+                    requirements_created.append(saved)
+                else:
+                    requirements_updated.append(saved)
+
+    if requirements_created or requirements_updated:
         pub('requirements_saved', {
             'requirements_created': requirements_created,
             'requirements_updated': requirements_updated,
@@ -771,7 +794,10 @@ def chat_stream_task(
                         t_first_requirement - t_stream_start, conversation_id,
                     )
                     pub('status', {'phase': 'extracting', 'message': '正在提取需求列表...'})
-                pub('requirement_start', {'index': index})
+                pub('requirement_start', {
+                    'index': index,
+                    'is_implicit': event.get('is_implicit', False),
+                })
 
             elif event['type'] == 'status':
                 # Forward status events from agentic loop (design query phases)
@@ -787,12 +813,16 @@ def chat_stream_task(
                 })
 
             elif event['type'] == 'requirement_end':
-                pub('requirement_end', {'index': event.get('index', 0)})
+                pub('requirement_end', {
+                    'index': event.get('index', 0),
+                    'is_implicit': event.get('is_implicit', False),
+                })
 
             elif event['type'] == 'requirement':
                 pub('requirement', {
                     'requirement': event.get('requirement', {}),
                     'index': event.get('index', 0),
+                    'is_implicit': event.get('is_implicit', False),
                 })
 
             elif event['type'] == 'requirements':
@@ -802,10 +832,25 @@ def chat_stream_task(
             elif event['type'] == 'requirements_final':
                 # ── Save requirements to DB immediately (before done) ──
                 reqs_final = event.get('requirements', [])
+                implicit_reqs_final = event.get('implicit_requirements', [])
                 tool_use_id = event.get('tool_use_id', '')
                 tool_use_input = event.get('tool_use_input')
-                logger.info("[chat_task] requirements_final: saving %d requirements (conv=%d)", len(reqs_final), conversation_id)
+                logger.info(
+                    "[chat_task] requirements_final: saving %d + %d implicit requirements (conv=%d)",
+                    len(reqs_final), len(implicit_reqs_final), conversation_id,
+                )
                 for req in reqs_final:
+                    saved = _save_single_requirement(conversation, req)
+                    if saved:
+                        action = saved.pop('_action', 'created')
+                        if action == 'created':
+                            _requirements_created.append(saved)
+                        else:
+                            _requirements_updated.append(saved)
+                        _saved_requirement_ids.add(saved['id'])
+                for req in implicit_reqs_final:
+                    if isinstance(req, dict):
+                        req['is_implicit'] = True
                     saved = _save_single_requirement(conversation, req)
                     if saved:
                         action = saved.pop('_action', 'created')
@@ -888,10 +933,16 @@ def chat_stream_task(
                 if not _saved_requirement_ids:
                     # requirements_final event was never received — save now
                     requirements_data = event.get('requirements', [])
-                    if requirements_data:
+                    implicit_reqs_data = event.get('implicit_requirements', [])
+                    all_reqs = list(requirements_data or [])
+                    for imp in (implicit_reqs_data or []):
+                        if isinstance(imp, dict):
+                            imp['is_implicit'] = True
+                        all_reqs.append(imp)
+                    if all_reqs:
                         logger.info("[chat_task] Fallback: saving %d requirements in done handler (conv=%d)",
-                                    len(requirements_data), conversation_id)
-                        for req in requirements_data:
+                                    len(all_reqs), conversation_id)
+                        for req in all_reqs:
                             saved = _save_single_requirement(conversation, req)
                             if saved:
                                 action = saved.pop('_action', 'created')

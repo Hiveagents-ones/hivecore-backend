@@ -86,6 +86,7 @@ class RequirementSerializer(serializers.ModelSerializer):
         model = Requirement
         fields = [
             "id", "content", "type", "status", "role",
+            "is_implicit", "reason",
             "cancelled_at", "cancelled_reason",
             "delivery_standards", "created_at",
         ]
