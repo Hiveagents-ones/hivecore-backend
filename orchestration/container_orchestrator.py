@@ -10614,18 +10614,69 @@ def _check_preview_needed() -> bool:
 
 
 def _read_startup_manifest() -> dict | None:
-    """Read the startup manifest written by self-test.
+    """Read the startup manifest written by agents.
+
+    Searches for both the legacy single ``startup_manifest.json`` and
+    per-agent ``startup_*.json`` fragments, merging their services
+    arrays into one manifest.
 
     Returns:
         `dict | None`:
-            Parsed manifest, or None if not found.
+            Parsed manifest with merged services, or None if not found.
     """
-    manifest_path = "/workspace/shared/startup_manifest.json"
+    import glob as _glob
+
+    shared_dir = "/workspace/shared"
+    all_services: list[dict] = []
+    found_manifest: dict | None = None
+
+    # 1. Per-agent fragments: startup_*.json (most common)
+    for fpath in sorted(_glob.glob(os.path.join(shared_dir, "startup_*.json"))):
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                data = json.loads(f.read())
+            if found_manifest is None:
+                found_manifest = data
+            for svc in data.get("services", []):
+                all_services.append(svc)
+        except (json.JSONDecodeError, OSError):
+            continue
+
+    # 2. Legacy single manifest
+    legacy_path = os.path.join(shared_dir, "startup_manifest.json")
     try:
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            return json.loads(f.read())
+        with open(legacy_path, "r", encoding="utf-8") as f:
+            data = json.loads(f.read())
+        if found_manifest is None:
+            found_manifest = data
+        for svc in data.get("services", []):
+            if svc not in all_services:
+                all_services.append(svc)
     except (FileNotFoundError, json.JSONDecodeError):
+        pass
+
+    # 3. Delivery dir manifest
+    delivery_manifest = "/workspace/delivery/startup_manifest.json"
+    try:
+        with open(delivery_manifest, "r", encoding="utf-8") as f:
+            data = json.loads(f.read())
+        if found_manifest is None:
+            found_manifest = data
+        for svc in data.get("services", []):
+            if svc not in all_services:
+                all_services.append(svc)
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+
+    if found_manifest is None:
         return None
+
+    # Merge services and infer project_type if missing
+    found_manifest["services"] = all_services
+    if not found_manifest.get("project_type") and all_services:
+        found_manifest["project_type"] = "frontend"
+
+    return found_manifest
 
 
 async def _notify_preview_ready(
@@ -10693,6 +10744,216 @@ async def _notify_preview_ready(
         return False
 
 
+async def _preview_command_consumer(
+    orchestrator: ContainerOrchestrator,
+    shutdown: asyncio.Event,
+) -> None:
+    """Consume commands from Redis queue during preview keepalive.
+
+    Listens on ``claudecode:tasks:{project_id}:{eci_id}`` for commands
+    sent by the backend (preview build, extend, stop, etc.).
+
+    Args:
+        orchestrator: The orchestrator instance.
+        shutdown: Event to signal graceful exit.
+    """
+    redis_url = orchestrator.sse._redis_url
+    if not redis_url:
+        logger.warning("[PreviewConsumer] No REDIS_URL, cannot consume commands")
+        return
+
+    execution_round_id = orchestrator.execution_round_id or os.environ.get(
+        "EXECUTION_ROUND_ID", ""
+    )
+    project_id = orchestrator.project_id or os.environ.get("PROJECT_ID", "")
+
+    # Primary queue: keyed by execution_round_id (always available in container)
+    queues = []
+    if execution_round_id:
+        queues.append(f"preview:commands:{execution_round_id}")
+
+    # Secondary: legacy project-based queues for backward compat
+    if project_id:
+        queues.append(f"claudecode:tasks:{project_id}")
+
+    if not queues:
+        logger.warning("[PreviewConsumer] Cannot determine queue name")
+        return
+
+    logger.info("[PreviewConsumer] Listening on queues: %s", queues)
+
+    try:
+        import redis as _redis
+
+        r = _redis.from_url(redis_url, decode_responses=True)
+    except Exception as exc:
+        logger.error("[PreviewConsumer] Redis connect failed: %s", exc)
+        return
+
+    while not shutdown.is_set():
+        try:
+            # BRPOP with 5s timeout so we can check shutdown regularly
+            result = await asyncio.to_thread(r.brpop, queues, timeout=5)
+            if result is None:
+                continue
+
+            queue_name, raw_msg = result
+            logger.info(
+                "[PreviewConsumer] Received command from %s", queue_name,
+            )
+
+            try:
+                msg = json.loads(raw_msg)
+            except (json.JSONDecodeError, TypeError):
+                logger.warning("[PreviewConsumer] Invalid JSON: %s", raw_msg[:200])
+                continue
+
+            cmd_type = msg.get("type", msg.get("tool_call", {}).get("name", ""))
+            task_id = msg.get("task_id", "")
+            callback_url = msg.get("callback_url", "")
+
+            logger.info(
+                "[PreviewConsumer] Processing: type=%s task_id=%s",
+                cmd_type, task_id[:16],
+            )
+
+            if cmd_type == "preview_startup" or msg.get("is_preview"):
+                # Preview build task — run ClaudeCode to install/build/start
+                await _handle_preview_build(orchestrator, msg)
+            elif cmd_type == "extend":
+                # Extend keepalive — nothing to do in container, just ack
+                logger.info("[PreviewConsumer] Extend acknowledged")
+            elif cmd_type == "stop":
+                logger.info("[PreviewConsumer] Stop command received")
+                shutdown.set()
+                break
+            else:
+                logger.info(
+                    "[PreviewConsumer] Unknown command type: %s", cmd_type,
+                )
+
+            # Send callback if requested
+            if callback_url and task_id:
+                _send_command_callback(callback_url, task_id, success=True)
+
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.error("[PreviewConsumer] Error: %s", exc)
+            await asyncio.sleep(5)
+
+    try:
+        r.close()
+    except Exception:
+        pass
+    logger.info("[PreviewConsumer] Consumer stopped")
+
+
+async def _handle_preview_build(
+    orchestrator: ContainerOrchestrator,
+    msg: dict,
+) -> None:
+    """Handle preview build command by running ClaudeCode CLI.
+
+    Args:
+        orchestrator: The orchestrator instance.
+        msg: The task message from Redis.
+    """
+    import subprocess
+
+    prompt = msg.get("tool_call", {}).get("input", {}).get("prompt", "")
+    worktree_dir = msg.get("worktree_dir", "/workspace/delivery")
+    timeout = msg.get("timeout", 900)
+    session_id = msg.get("session_id", "")
+    callback_url = msg.get("callback_url", "")
+
+    if not prompt:
+        logger.warning("[PreviewBuild] No prompt in task, skipping")
+        return
+
+    logger.info(
+        "[PreviewBuild] Starting build in %s (timeout=%ds)",
+        worktree_dir, timeout,
+    )
+
+    try:
+        # Run ClaudeCode CLI for preview setup
+        cmd = [
+            "claude", "--print", "--verbose",
+            "--output-format", "stream-json",
+            "-p", prompt,
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=worktree_dir,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            logger.error("[PreviewBuild] Timed out after %ds", timeout)
+            if callback_url and session_id:
+                _send_command_callback(
+                    callback_url, session_id,
+                    success=False, error="Build timed out",
+                )
+            return
+
+        rc = proc.returncode
+        logger.info("[PreviewBuild] ClaudeCode exited with rc=%d", rc)
+
+        if callback_url and session_id:
+            _send_command_callback(
+                callback_url, session_id,
+                success=(rc == 0),
+                error=stderr.decode()[-500:] if rc != 0 else "",
+            )
+
+    except Exception as exc:
+        logger.error("[PreviewBuild] Failed: %s", exc)
+        if callback_url and session_id:
+            _send_command_callback(
+                callback_url, session_id,
+                success=False, error=str(exc),
+            )
+
+
+def _send_command_callback(
+    url: str,
+    task_id: str,
+    success: bool = True,
+    error: str = "",
+) -> None:
+    """Send callback to backend after processing a command."""
+    import urllib.request
+    import urllib.error
+
+    payload = json.dumps({
+        "task_id": task_id,
+        "success": success,
+        "error": error,
+    }).encode("utf-8")
+
+    headers = {
+        "Content-Type": "application/json",
+    }
+
+    try:
+        req = urllib.request.Request(url, data=payload, headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            logger.info(
+                "[PreviewCallback] %s → %d", url, resp.status,
+            )
+    except Exception as exc:
+        logger.warning("[PreviewCallback] Failed: %s", exc)
+
+
 async def _preview_keepalive_if_needed(
     orchestrator: ContainerOrchestrator,
 ) -> None:
@@ -10747,7 +11008,7 @@ async def _preview_keepalive_if_needed(
         message=f"Preview service running at {manifest.get('service_url', '?')}",
     )
 
-    # Enter keepalive loop — wait for SIGTERM (container stop)
+    # Enter keepalive loop — consume Redis commands until SIGTERM
     shutdown = asyncio.Event()
 
     def _handle_sigterm(*_args):
@@ -10759,8 +11020,19 @@ async def _preview_keepalive_if_needed(
     loop.add_signal_handler(signal.SIGTERM, _handle_sigterm)
     loop.add_signal_handler(signal.SIGINT, _handle_sigterm)
 
-    logger.info("[PreviewKeepAlive] Keepalive active, waiting for SIGTERM...")
+    # Start Redis command consumer alongside keepalive
+    consumer_task = asyncio.create_task(
+        _preview_command_consumer(orchestrator, shutdown)
+    )
+
+    logger.info("[PreviewKeepAlive] Keepalive active, consuming commands...")
     await shutdown.wait()
+
+    consumer_task.cancel()
+    try:
+        await consumer_task
+    except asyncio.CancelledError:
+        pass
     logger.info("[PreviewKeepAlive] Exiting keepalive")
 
 

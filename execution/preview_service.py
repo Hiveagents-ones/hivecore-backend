@@ -282,9 +282,20 @@ wait
                 else f"claudecode:tasks:{project_id}"
             )
 
-            redis_client.lpush(queue_name, json.dumps(task_request))
+            task_payload = json.dumps(task_request)
+            redis_client.lpush(queue_name, task_payload)
             logger.info(
                 f"[PreviewStartup] Task {task_id} submitted to queue {queue_name}"
+            )
+
+            # Also push to execution-round-id keyed queue so the
+            # container's keepalive consumer (which only knows its
+            # EXECUTION_ROUND_ID) can pick it up.
+            er_id = str(session.execution_round_id)
+            er_queue = f"preview:commands:{er_id}"
+            redis_client.lpush(er_queue, task_payload)
+            logger.info(
+                f"[PreviewStartup] Also queued to {er_queue}"
             )
 
             # Update session status

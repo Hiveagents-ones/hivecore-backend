@@ -490,6 +490,8 @@ CELERY_TASK_ROUTES = {
     'execution.tasks.suggest_agents_task': {'queue': f'{_QUEUE_PREFIX}chat'},
     'orchestration.tasks.relay_redis_centrifugo_task': {'queue': f'{_QUEUE_PREFIX}chat'},
     'orchestration.tasks.check_stale_executions': {'queue': f'{_QUEUE_PREFIX}chat'},
+    # Execution tasks use dedicated prefork worker to avoid gevent+asyncio conflict
+    'orchestration.tasks.execute_project_a2a': {'queue': f'{_QUEUE_PREFIX}execution'},
 }
 
 # Periodic tasks (Celery Beat)

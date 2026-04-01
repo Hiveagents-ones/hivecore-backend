@@ -2152,12 +2152,18 @@ class OrchestratorCallbackView(APIView):
         except Exception:
             pass
 
-        # Delete container (unless preview keepalive)
+        # Delete container (unless preview keepalive or preview decision pending)
+        # When success=True and preview_ready=False, the async
+        # preview_decision_task will decide whether to keep the container
+        # for a live preview or stop it.  Deleting here races with that
+        # task and destroys the container before preview can start.
         container_group_id = ecs_context.get(
             "container_group_id",
             ecs_context.get("task_arn", ""),
         )
-        if container_group_id and not preview_ready:
+        if container_group_id and not preview_ready and not result.get("success"):
+            # Only delete on failure; on success, preview_decision_task
+            # handles container lifecycle (keep for preview or stop).
             self._delete_eci_container(container_group_id)
 
         logger.info(
