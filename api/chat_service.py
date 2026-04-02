@@ -2297,6 +2297,10 @@ implicit_requirements：
                     for block in resp.content:
                         if block.type == "tool_use" and block.name == "feature_decisions":
                             tool_input = block.input
+                            # DashScope may return raw_arguments when JSON is malformed
+                            if isinstance(tool_input, dict) and 'raw_arguments' in tool_input and 'requirements' not in tool_input:
+                                logger.info("[requirement_generate] Repairing raw_arguments (len=%d)", len(tool_input['raw_arguments']))
+                                tool_input = _repair_json(tool_input['raw_arguments'])
                             reqs = tool_input.get("requirements", [])
                             if not isinstance(reqs, list):
                                 logger.warning(
