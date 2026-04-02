@@ -496,6 +496,31 @@ class ChatResponse:
     referenced_files: list[str] = field(default_factory=list)  # Files mentioned in response
 
 
+def _repair_json(raw: str) -> Any:
+    """Parse JSON with fault tolerance for LLM output quirks.
+
+    Falls back to json_repair when standard json.loads fails,
+    handling extra braces, missing quotes, trailing commas, etc.
+
+    Args:
+        raw (`str`):
+            Raw JSON string from LLM tool_use output.
+
+    Returns:
+        Parsed Python object (dict/list).
+
+    Raises:
+        ValueError: If repair also fails.
+    """
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        from json_repair import repair_json
+        result = repair_json(raw, return_objects=True)
+        logger.info("[repair_json] Repaired malformed JSON (len=%d)", len(raw))
+        return result
+
+
 class AAChatService:
     """Service for handling AA conversations using Tool Use for structured output."""
 
@@ -1250,7 +1275,7 @@ implicit_requirements：
                     msg = response.choices[0].message
                     # Check for tool calls
                     if msg.tool_calls:
-                        tool_input = json.loads(msg.tool_calls[0].function.arguments)
+                        tool_input = _repair_json(msg.tool_calls[0].function.arguments)
                         parsed = self._parse_tool_input_dict(tool_input, msg.content or '')
                         if parsed.requirements:
                             logger.info(f"[chat] Got {len(parsed.requirements)} requirements via OpenAI function calling")
@@ -1764,7 +1789,7 @@ implicit_requirements：
                                     feature_decisions_called = True
                                     # Parse the complete tool input
                                     try:
-                                        tool_input = json.loads(tool_use_json)
+                                        tool_input = _repair_json(tool_use_json)
                                         pending_requirements = []
                                         for req_data in tool_input.get('requirements', []):
                                             if req_data.get('content'):
@@ -2343,7 +2368,7 @@ implicit_requirements：
                     msg = resp.choices[0].message
                     if msg.tool_calls:
                         tc = msg.tool_calls[0]
-                        tool_input = json.loads(tc.function.arguments)
+                        tool_input = _repair_json(tc.function.arguments)
                         reqs = tool_input.get("requirements", [])
                         return {
                             "requirements": reqs,
