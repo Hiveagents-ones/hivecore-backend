@@ -33,13 +33,13 @@ class _MalformedToolInput(Exception):
 # =============================================================================
 FEATURE_DECISIONS_TOOL = {
     "name": "feature_decisions",
-    "description": "分析用户需求并做出功能决策。每次对话必须调用。保留旧需求(带原id)、新增(id=null)、仅用户明确要求时删除。",
+    "description": "分析用户需求并做出功能决策。每次对话必须调用。增量模式：已有需求时只输出新增(id=null)和修改(带原id)的需求，未变更的不重复输出。",
     "input_schema": {
         "type": "object",
         "properties": {
             "requirements": {
                 "type": "array",
-                "description": "完整需求列表，必须细粒度拆解（每个页面/功能独立一条，最少3条）。禁止输出AA工作步骤。",
+                "description": "需求列表。首轮对话输出完整需求（细粒度拆解，每个页面/功能独立一条，最少3条）；后续对话仅输出新增或修改的需求（未变更的不需要重复输出）。禁止输出AA工作步骤。",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -76,10 +76,14 @@ FEATURE_DECISIONS_TOOL = {
             },
             "implicit_requirements": {
                 "type": "array",
-                "description": "隐式需求列表：用户未提及但项目正常运行/交付所必需的配套需求。",
+                "description": "隐式需求列表：用户未提及但项目正常运行/交付所必需的配套需求。后续对话仅输出新增或修改的隐式需求。",
                 "items": {
                     "type": "object",
                     "properties": {
+                        "id": {
+                            "type": ["integer", "null"],
+                            "description": "已有隐式需求填原ID，新增填null"
+                        },
                         "content": {
                             "type": "string",
                             "description": "隐式需求的具体内容"
@@ -558,7 +562,9 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
 
 ## 需求管理
 
-**已有需求处理**：保留旧需求（带原 id）、追加新需求（id=null）、仅用户明确要求时才删除。
+**增量模式**：当已有需求时，只输出新增（id=null）和修改（带原 id）的需求，未变更的不需要重复输出。如果用户的消息不需要增删改需求，requirements 和 implicit_requirements 都输出空数组。
+**首轮模式**：无已有需求时，输出完整需求列表。
+**删除**：仅用户明确要求时才不包含该需求（即从输出中移除）。
 
 **拆解规则**：必须细粒度拆解，每个页面/功能模块独立一条，最少 3 条。
 - ❌ "做一个健身房网站" → ✅ 拆为：首页、教练页、课程页、预约功能、联系页
@@ -839,18 +845,20 @@ implicit_requirements：
                 req_content = req.get('content', '')
                 req_type = req.get('type', 'requirement')
                 delivery_standards = req.get('delivery_standards', [])
-                req_context += f"### 需求 {i} (ID: {req_id})\n"
+                is_implicit = req.get('is_implicit', False)
+                implicit_label = "（隐式需求）" if is_implicit else ""
+                req_context += f"### 需求 {i} (ID: {req_id}){implicit_label}\n"
                 req_context += f"- **内容**: {req_content}\n"
                 req_context += f"- **类型**: {req_type}\n"
                 if delivery_standards:
                     req_context += f"- **交付标准**: {', '.join(delivery_standards)}\n"
                 req_context += "\n"
-            req_context += """【重要】调用 feature_decisions 时的规则：
-1. **保留旧需求**：必须在返回的需求中带上原来的 id 字段
-2. **更新旧需求**：带上原来的 id，可以修改 content 或 delivery_standards
-3. **新增需求**：id 填 null 或不填
-4. **删除需求**：仅当用户明确要求删除某个需求时，才不包含该需求
-5. 如果用户没有提新需求，返回所有已有需求（带原 ID）即可
+            req_context += """【增量模式】当前已有需求列表如上。本轮只需输出：
+1. 新增的需求（id 填 null）
+2. 需要修改的需求（带上原 id 和修改后的内容）
+未提及的需求自动保留，不需要重复输出。
+如果用户的消息不需要增删改需求，requirements 和 implicit_requirements 都输出空数组。
+如果不需要修改需求，suggested_questions 也输出空数组。
 """
             system_content += req_context
 
@@ -1716,6 +1724,7 @@ implicit_requirements：
                                                                             'type': 'requirement',
                                                                             'index': requirement_index,
                                                                             'requirement': {
+                                                                                'id': obj_data.get('id'),
                                                                                 'content': obj_data.get('content', ''),
                                                                                 'type': obj_data.get('type', 'requirement'),
                                                                                 'delivery_standards': obj_data.get('delivery_standards', []),
@@ -1764,6 +1773,7 @@ implicit_requirements：
                                                                             'index': implicit_requirement_index,
                                                                             'is_implicit': True,
                                                                             'requirement': {
+                                                                                'id': imp_data.get('id'),
                                                                                 'content': imp_data.get('content', ''),
                                                                                 'type': imp_data.get('type', 'requirement'),
                                                                                 'delivery_standards': imp_data.get('delivery_standards', []),
@@ -1810,7 +1820,14 @@ implicit_requirements：
                                         pending_implicit = []
                                         for imp_data in tool_input.get('implicit_requirements', []):
                                             if imp_data.get('content'):
+                                                imp_id = imp_data.get('id')
+                                                if imp_id is not None:
+                                                    try:
+                                                        imp_id = int(imp_id)
+                                                    except (ValueError, TypeError):
+                                                        imp_id = None
                                                 pending_implicit.append({
+                                                    'id': imp_id,
                                                     'content': imp_data.get('content', ''),
                                                     'type': imp_data.get('type', 'requirement'),
                                                     'delivery_standards': imp_data.get('delivery_standards', []),
@@ -1869,10 +1886,15 @@ implicit_requirements：
                                             }
 
                                         # Detect malformed tool_input
+                                        # In incremental mode (existing_requirements present),
+                                        # empty requirements is valid (no changes needed)
+                                        _is_incremental = bool(existing_requirements)
                                         _tool_input_malformed = (
                                             len(pending_requirements) == 0
+                                            and len(pending_implicit) == 0
                                             and collected_completeness_assessment is None
                                             and len(tool_use_json) > 200
+                                            and not _is_incremental
                                         )
                                         if _tool_input_malformed:
                                             logger.warning(f"[stream] Malformed tool_input detected (0 reqs, json_len={len(tool_use_json)}), retrying...")

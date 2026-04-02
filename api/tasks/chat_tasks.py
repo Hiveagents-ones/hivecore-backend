@@ -703,6 +703,7 @@ def chat_stream_task(
             'content': req.content,
             'type': req.type,
             'delivery_standards': [ds.content for ds in req.delivery_standards.all()],
+            'is_implicit': getattr(req, 'is_implicit', False),
         })
     logger.info(
         "[chat_task][perf] existing_requirements: %.2fs, count=%d",
