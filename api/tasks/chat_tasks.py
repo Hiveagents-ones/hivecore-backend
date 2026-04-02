@@ -86,6 +86,8 @@ def _save_single_requirement(conversation, req_data):
             'content': requirement.content,
             'type': requirement.type,
             'role': requirement.role,
+            'is_implicit': requirement.is_implicit,
+            'reason': requirement.reason,
             'delivery_standards': [
                 {'id': ds.id, 'content': ds.content, 'order': ds.order}
                 for ds in requirement.delivery_standards.all()
