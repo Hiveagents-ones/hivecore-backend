@@ -749,6 +749,26 @@ class ActiveExecutionsView(APIView):
         return Response(serializer.data)
 
 
+def _load_requirements_from_project(project):
+    """Load requirements from database via project's main_conversation.
+
+    Returns a list of dicts ``[{"id": ..., "content": ...}, ...]``
+    compatible with what ``suggest_agents_for_requirements`` expects,
+    or an empty list when the project has no persisted requirements.
+    """
+    from api.models import Requirement
+
+    conv = project.main_conversation
+    if not conv:
+        return []
+    qs = Requirement.objects.filter(
+        conversation=conv,
+        status='active',
+        type='requirement',
+    ).values('id', 'content')
+    return [{'id': str(r['id']), 'content': r['content']} for r in qs]
+
+
 @extend_schema(tags=["项目"], summary="推荐 Agent", methods=["POST"])
 class SuggestAgentsView(APIView):
     """Suggest agents for project requirements using LLM.
@@ -759,7 +779,7 @@ class SuggestAgentsView(APIView):
     permission_classes = [IsAuthenticatedOrAPIKey]
 
     def post(self, request, project_id):
-        from api.models import Project
+        from api.models import Project, Requirement
         from .serializers import (
             SuggestAgentsRequestSerializer,
             SuggestAgentsResponseSerializer,
@@ -777,12 +797,21 @@ class SuggestAgentsView(APIView):
                 status=status.HTTP_403_FORBIDDEN
             )
 
-        # Validate input
-        serializer = SuggestAgentsRequestSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        # Load requirements from database (primary source)
+        requirements = _load_requirements_from_project(project)
 
-        requirements = serializer.validated_data['requirements']
+        # Fallback to request body if database has none
+        if not requirements:
+            serializer = SuggestAgentsRequestSerializer(data=request.data)
+            if not serializer.is_valid():
+                return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+            requirements = serializer.validated_data['requirements']
+
+        if not requirements:
+            return Response(
+                {'error': 'No requirements found for this project'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         # Call LLM to suggest agents
         try:
@@ -838,13 +867,23 @@ class SuggestAgentsStreamView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        # Validate input
-        serializer = SuggestAgentsRequestSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        # Load requirements from database (primary source)
+        requirements = _load_requirements_from_project(project)
 
-        requirements = serializer.validated_data['requirements']
-        stream_id = serializer.validated_data.get('stream_id', '')
+        # Fallback to request body if database has none
+        if not requirements:
+            serializer = SuggestAgentsRequestSerializer(data=request.data)
+            if not serializer.is_valid():
+                return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+            requirements = serializer.validated_data['requirements']
+
+        if not requirements:
+            return Response(
+                {'error': 'No requirements found for this project'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        stream_id = request.data.get('stream_id', '')
 
         if not stream_id:
             import uuid as _uuid
@@ -2000,6 +2039,133 @@ class FinalizeCallbackView(APIView):
         return Response({'status': 'ok', 'result': db_result})
 
 
+def _ingest_observability_jsonl(
+    execution_round, tenant_id: str, project_id: str, execution_round_id: str,
+) -> int:
+    """Download observability.jsonl from cloud storage and bulk-create
+    TimelineEvent records.
+
+    Returns the number of records created, or 0 if the file is missing.
+    """
+    import os as _os
+    import json as _json
+
+    key = (
+        f"deliveries/{tenant_id}/{project_id}/"
+        f"{execution_round_id}/observability.jsonl"
+    )
+    provider = _os.environ.get("CLOUD_PROVIDER", "aws")
+
+    # ── Download JSONL from OSS/S3 ──
+    try:
+        if provider == "aliyun":
+            import oss2
+            auth = oss2.Auth(
+                _os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", ""),
+                _os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", ""),
+            )
+            bucket = oss2.Bucket(
+                auth,
+                _os.environ.get("OSS_ENDPOINT", "https://oss-cn-hangzhou.aliyuncs.com"),
+                _os.environ.get("OSS_BUCKET_NAME", "pro-hive"),
+            )
+            raw = bucket.get_object(key).read().decode("utf-8")
+        else:
+            import boto3
+            s3 = boto3.client("s3")
+            obj = s3.get_object(
+                Bucket=_os.environ.get("S3_BUCKET", "hivecore-media-1766251565"),
+                Key=key,
+            )
+            raw = obj["Body"].read().decode("utf-8")
+    except Exception:
+        # File doesn't exist (older execution or upload failed)
+        return 0
+
+    if not raw.strip():
+        return 0
+
+    # ── Parse and map events ──
+    from datetime import datetime as _dt
+    from observability.models import TimelineEvent
+
+    # SSE event type → TimelineEvent.event_type mapping
+    _TYPE_MAP = {
+        "agent_started": "agent_start",
+        "agent_completed": "agent_end",
+        "agent_error": "agent_end",
+        "agent_thinking": "agent_start",
+        "tool_called": "llm_call",
+        "execution_progress": "task_status",
+        "round_completed": "acceptance_end",
+        "agent_artifact": "artifact_shared",
+        "collaboration_message": "collaboration_message",
+    }
+
+    records = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = _json.loads(line)
+        except (ValueError, _json.JSONDecodeError):
+            continue
+
+        sse_type = event.get("type", "")
+        timeline_type = _TYPE_MAP.get(sse_type)
+        if not timeline_type:
+            continue
+
+        data = event.get("data", {})
+        ts_str = event.get("timestamp")
+
+        # Parse original timestamp
+        ts = None
+        if ts_str:
+            try:
+                ts = _dt.fromisoformat(ts_str)
+            except (ValueError, TypeError):
+                pass
+
+        # Extract a human-readable message
+        message = (
+            data.get("task")
+            or data.get("message")
+            or data.get("output")
+            or data.get("error")
+            or data.get("thinking_content", "")[:500]
+            or data.get("description", "")
+            or ""
+        )
+
+        kwargs = {
+            "tenant_id": execution_round.tenant_id,
+            "event_type": timeline_type,
+            "agentscope_project_id": str(project_id),
+            "agentscope_agent_id": data.get("agent_name", ""),
+            "node_id": data.get("node_id", ""),
+            "message": str(message)[:500],
+            "metadata": {
+                "original_type": sse_type,
+                "execution_round_id": execution_round_id,
+                **{k: v for k, v in data.items()
+                   if k not in ("execution_round_id",)
+                   and isinstance(v, (str, int, float, bool, type(None)))},
+            },
+        }
+        if ts:
+            kwargs["timestamp"] = ts
+
+        records.append(TimelineEvent(**kwargs))
+
+    if not records:
+        return 0
+
+    TimelineEvent.objects.bulk_create(records, batch_size=1000)
+    return len(records)
+
+
 @extend_schema(tags=["执行回调"], summary="编排完成回调", methods=["POST"])
 class OrchestratorCallbackView(APIView):
     """Receive orchestration completion callback from ECI/ECS container.
@@ -2115,6 +2281,22 @@ class OrchestratorCallbackView(APIView):
             execution_round.error_message = str(exc)[:500]
             execution_round.completed_at = timezone.now()
             execution_round.save()
+
+        # Ingest observability data from container JSONL (best-effort)
+        try:
+            count = _ingest_observability_jsonl(
+                execution_round, tenant_id, project_id, execution_round_id,
+            )
+            if count:
+                logger.info(
+                    "[OrchestratorCallback] Ingested %d observability events",
+                    count,
+                )
+        except Exception as exc:
+            logger.warning(
+                "[OrchestratorCallback] Observability ingestion failed: %s",
+                exc,
+            )
 
         # Send SSE events
         sse = SSEBridge(

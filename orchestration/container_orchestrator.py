@@ -152,6 +152,16 @@ class ContainerSSEBridge:
         self._total_nodes = 0
         self._role_name_map: dict[str, str] = {}
 
+        # ── Observability: local JSONL persistence ──
+        self._jsonl_path = "/workspace/observability.jsonl"
+        self._jsonl_file = None
+        try:
+            self._jsonl_file = open(  # noqa: SIM115
+                self._jsonl_path, "a", encoding="utf-8",
+            )
+        except Exception as exc:
+            logger.warning("Cannot open observability JSONL: %s", exc)
+
     def set_agent_names(self, mapping: dict[str, str]) -> None:
         """Register a role → display-name mapping.
 
@@ -209,6 +219,16 @@ class ContainerSSEBridge:
     })
     _HISTORY_MAX = 2000  # Increased from 500 to retain topology_init
 
+    # Event types to skip when persisting to local JSONL.
+    # These are either too noisy or already captured elsewhere.
+    _PERSIST_SKIP_TYPES = frozenset({
+        "agent_thinking_delta",  # Streaming fragments, high volume
+        "filetree_updated",      # File tree diffs
+        "artifact_created",      # Already in ExecutionArtifact table
+        "topology_init",         # Topology state snapshots
+        "topology_update",       # Topology incremental updates
+    })
+
     def _publish(self, event_type: str, data: dict) -> None:
         """Publish an event to Redis channels + history list + Centrifugo."""
         message = {
@@ -259,6 +279,25 @@ class ContainerSSEBridge:
                 )
         except Exception:
             pass  # fire-and-forget
+
+        # 3. Local JSONL persistence (best-effort)
+        if self._jsonl_file and event_type not in self._PERSIST_SKIP_TYPES:
+            try:
+                self._jsonl_file.write(json.dumps(message, default=str))
+                self._jsonl_file.write("\n")
+                self._jsonl_file.flush()
+            except Exception as exc:
+                logger.debug("JSONL write failed: %s", exc)
+
+    def close_jsonl(self) -> None:
+        """Flush and close the observability JSONL file."""
+        if self._jsonl_file:
+            try:
+                self._jsonl_file.flush()
+                self._jsonl_file.close()
+            except Exception:
+                pass
+            self._jsonl_file = None
 
     # -- High-level event methods (same interface as SSEBridge) --
 
@@ -10261,6 +10300,28 @@ class ContainerOrchestrator:
         else:
             logger.warning("Failed to upload final result")
 
+        # Upload observability JSONL alongside final_result.json
+        jsonl_path = self.sse._jsonl_path
+        try:
+            with open(jsonl_path, "rb") as f:
+                jsonl_data = f.read()
+            if jsonl_data:
+                jsonl_key = (
+                    f"deliveries/{self.tenant_id}/{self.project_id}/"
+                    f"{self.execution_round_id}/observability.jsonl"
+                )
+                if _upload_bytes(jsonl_key, jsonl_data, "application/x-ndjson"):
+                    logger.info(
+                        "Observability JSONL uploaded: %s (%d bytes)",
+                        jsonl_key, len(jsonl_data),
+                    )
+                else:
+                    logger.warning("Failed to upload observability JSONL")
+        except FileNotFoundError:
+            logger.debug("No observability JSONL file to upload")
+        except Exception as exc:
+            logger.warning("Failed to upload observability JSONL: %s", exc)
+
     # ------------------------------------------------------------------
     # Cleanup
     # ------------------------------------------------------------------
@@ -10517,6 +10578,9 @@ async def main() -> int:
     config = _load_config()
     orchestrator = ContainerOrchestrator(config)
     result = await orchestrator.run()
+
+    # Close observability JSONL before upload
+    orchestrator.sse.close_jsonl()
 
     # Upload final result to cloud storage
     orchestrator._upload_final_result(result)

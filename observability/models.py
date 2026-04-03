@@ -7,6 +7,7 @@ pushed from agentscope's ObservabilityHub.
 
 import uuid
 from django.db import models
+from django.utils import timezone
 from tenants.mixins import TenantModelMixin
 
 
@@ -175,7 +176,7 @@ class TimelineEvent(TenantModelMixin):
         ARTIFACT_SHARED = 'artifact_shared', 'Artifact Shared'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    timestamp = models.DateTimeField(auto_now_add=True, db_index=True)
+    timestamp = models.DateTimeField(default=timezone.now, db_index=True)
 
     event_type = models.CharField(max_length=50)
 
