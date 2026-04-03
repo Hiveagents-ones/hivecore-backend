@@ -1015,11 +1015,43 @@ class _A2AExecutor:
             )
             resp.raise_for_status()
             return resp.json()
-        except Exception:
-            logger.warning(
-                "Failed to push tasks to %s", agent_url, exc_info=True,
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            body = ""
+            if hasattr(exc, "response") and exc.response is not None:
+                try:
+                    body = exc.response.text[:300]
+                except Exception:
+                    pass
+            logger.error(
+                "Failed to push %d tasks to %s (HTTP %s): %s — %s",
+                len(tasks), agent_url, status, exc, body,
             )
             return None
+
+    async def clear_agent_board(self, agent_url: str) -> bool:
+        """Clear completed/failed tasks from an agent's board.
+
+        Called before pushing fix-round tasks to prevent task ID conflicts
+        with entries from previous rounds.
+
+        Args:
+            agent_url: Agent's base URL.
+
+        Returns:
+            True if the board was cleared successfully.
+        """
+        client = await self._get_http_client(agent_url)
+        try:
+            resp = await client.delete(f"{agent_url}/taskboard/tasks")
+            resp.raise_for_status()
+            return True
+        except Exception:
+            logger.warning(
+                "Failed to clear agent board at %s", agent_url,
+                exc_info=True,
+            )
+            return False
 
     async def update_agent_task(
         self,
@@ -4101,6 +4133,22 @@ class ContainerOrchestrator:
                     "status": "pending",
                 })
 
+        # Clear previous round's completed tasks from agent boards
+        # to prevent task ID conflicts (e.g. req-1667 from round N
+        # still exists as "completed" when round N+1 pushes the same ID).
+        clear_coros = []
+        for aid in agent_tasks_map:
+            inst = self._agent_instances.get(aid)
+            if inst:
+                clear_coros.append(
+                    self.executor.clear_agent_board(inst.url)
+                )
+        if clear_coros:
+            await asyncio.gather(*clear_coros, return_exceptions=True)
+            logger.info(
+                "Fix round: cleared boards for %d agent(s)", len(clear_coros),
+            )
+
         # Push tasks to agents
         push_coros = []
         for aid, task_list in agent_tasks_map.items():
@@ -4110,9 +4158,16 @@ class ContainerOrchestrator:
                     self.executor.push_tasks_to_agent(inst.url, task_list)
                 )
         if push_coros:
-            await asyncio.gather(*push_coros, return_exceptions=True)
+            push_results = await asyncio.gather(
+                *push_coros, return_exceptions=True,
+            )
+            push_ok = sum(
+                1 for r in push_results
+                if r is not None and not isinstance(r, Exception)
+            )
             logger.info(
-                "Fix round: pushed tasks to %d agent(s)", len(push_coros),
+                "Fix round: pushed tasks to %d/%d agent(s)",
+                push_ok, len(push_coros),
             )
 
         # --- Step 3: Trigger execution + wait for completion ---
