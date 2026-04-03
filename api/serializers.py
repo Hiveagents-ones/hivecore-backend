@@ -438,7 +438,7 @@ class ExecutionArtifactFileSerializer(serializers.Serializer):
     s3_key = serializers.CharField()
     project_id = serializers.SerializerMethodField()
     project_name = serializers.SerializerMethodField()
-    execution_round_id = serializers.UUIDField(source="execution_round_id")
+    execution_round_id = serializers.UUIDField()
     generated_by = serializers.SerializerMethodField()
     created_at = serializers.DateTimeField()
     updated_at = serializers.DateTimeField()
