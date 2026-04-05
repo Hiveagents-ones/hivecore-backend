@@ -11918,13 +11918,8 @@ async def _start_preview_proxy(
     )
 
     # Check if Caddy is available
-    caddy_check = await asyncio.create_subprocess_exec(
-        "caddy", "version",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    await caddy_check.wait()
-    if caddy_check.returncode != 0:
+    import shutil
+    if not shutil.which("caddy"):
         logger.warning(
             "[PreviewProxy] Caddy not available, falling back to "
             "TCP proxy (single service only)"
