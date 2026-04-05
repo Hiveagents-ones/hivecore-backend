@@ -1299,6 +1299,19 @@ _AGENT_CLAUDE_MD = """\
 环境变量 `NPM_CONFIG_REGISTRY` 和 `PIP_INDEX_URL` 已设置国内镜像，
 直接使用 `npm install` / `pip install` 即可。
 
+## 前端 API 配置（重要）
+
+前端调用后端 API 时**必须使用相对路径**（如 `/api/members`），
+**禁止**使用 `http://localhost:8000/api/members` 这种绝对 URL。
+同时配置 Vite dev server 代理：
+
+```js
+// vite.config.js
+server: {{ proxy: {{ '/api': 'http://localhost:8000' }} }}
+```
+
+这样开发和预览部署环境都能正常工作。
+
 ## 自省与经验共享
 
 你有一个 `reflection` MCP 工具集，**必须**使用它来保持自我意识：
