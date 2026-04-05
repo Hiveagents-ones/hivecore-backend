@@ -9821,11 +9821,19 @@ class ContainerOrchestrator:
                             name, exc,
                         )
 
-                # Start service in background
+                # Start service in background.
+                # Inject PORT env and append --port for Vite/Next
+                # so the service binds to the manifest-declared port.
+                port_cmd = start_cmd
+                if any(
+                    kw in start_cmd
+                    for kw in ("vite", "next dev", "npm run dev")
+                ) and f"--port" not in start_cmd:
+                    port_cmd = f"{start_cmd} --port {port}"
                 try:
                     await asyncio.create_subprocess_shell(
-                        f"nohup {start_cmd} > /tmp/svc-{name}.log "
-                        f"2>&1 &",
+                        f"PORT={port} nohup {port_cmd} "
+                        f"> /tmp/svc-{name}.log 2>&1 &",
                         cwd=work_dir,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,

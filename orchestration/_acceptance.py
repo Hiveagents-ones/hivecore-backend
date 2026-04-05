@@ -1388,11 +1388,14 @@ const {{ chromium }} = require('playwright');
 
         # Playwright MCP — headless browser for acceptance validation
         # Uses pre-installed @playwright/mcp + chromium in the container.
+        # env must include NODE_PATH so the MCP server process can find
+        # the globally-installed playwright module.
         servers["playwright"] = {
             "command": "npx",
             "args": ["@playwright/mcp", "--headless"],
             "env": {
                 "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
+                "NODE_PATH": "/usr/local/lib/node_modules",
             },
         }
 
