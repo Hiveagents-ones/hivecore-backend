@@ -3483,6 +3483,7 @@ class ContainerOrchestrator:
             _best_score = 0.0
             _best_result: dict[str, Any] | None = None
             _best_round = 0
+            _consecutive_regressions = 0
 
             for round_num in range(1, self.max_rounds + 1):
                 self.sse.on_progress(
@@ -3585,6 +3586,7 @@ class ContainerOrchestrator:
                         "outputs": round_result.get("outputs", []),
                     }
                     _best_round = round_num
+                    _consecutive_regressions = 0
                     # Git tag best state in each agent clone
                     for aid, inst in self._agent_instances.items():
                         if "mcp" in aid:
@@ -3634,6 +3636,84 @@ class ContainerOrchestrator:
                                 )
                             except Exception:
                                 pass
+                    # Force-push reverted state to delivery bare repos
+                    # so clone_for_acceptance gets clean "best" code.
+                    if self._use_delivery_repo:
+                        for aid2, _ in self._agent_instances.items():
+                            if "mcp" in aid2:
+                                continue
+                            clone2 = os.path.join(
+                                self.workspace.worktree_base,
+                                f"agent-{aid2}",
+                            )
+                            for repo_dir in (
+                                self.workspace.iter_repo_dirs(clone2)
+                            ):
+                                try:
+                                    subprocess.run(
+                                        ["git", "push", "--force",
+                                         "origin", "HEAD:main"],
+                                        cwd=repo_dir,
+                                        capture_output=True, timeout=15,
+                                    )
+                                except Exception:
+                                    pass
+                        logger.info(
+                            "Delivery bare repos reverted to best"
+                        )
+                    # Early exit on consecutive regressions
+                    _consecutive_regressions += 1
+                    if _consecutive_regressions >= 3:
+                        logger.warning(
+                            "3 consecutive regressions — stopping "
+                            "early. Delivering best round %d (%.0f%%)",
+                            _best_round, _best_score * 100,
+                        )
+                        if _best_result:
+                            deliver = _best_result
+                            deliver_score = _best_score
+                            is_deliverable = deliver_score >= 0.5
+                            final_result.update({
+                                "success": is_deliverable,
+                                **deliver,
+                            })
+                        break
+
+                # ── Per-requirement regression detection ─────────
+                # Even when overall score improves, individual
+                # requirements may regress (fix 2, break 1).
+                # Flag these so the next round explicitly addresses
+                # the regressions.
+                _regressed_reqs: list[str] = []
+                if round_num > 1:
+                    prev_per_req = self.config.get(
+                        "_prev_acceptance_per_req", {},
+                    )
+                    cur_per_req = acceptance.get(
+                        "per_requirement", {},
+                    )
+                    for rid, prev in prev_per_req.items():
+                        if not isinstance(prev, dict):
+                            continue
+                        cur = cur_per_req.get(rid, {})
+                        if not isinstance(cur, dict):
+                            continue
+                        if prev.get("passed") and not cur.get("passed"):
+                            _regressed_reqs.append(rid)
+                    if _regressed_reqs:
+                        logger.warning(
+                            "Per-requirement regression in round %d: "
+                            "%s (were passing, now failing)",
+                            round_num, _regressed_reqs,
+                        )
+                        self.sse.on_progress(
+                            phase="regression_detected",
+                            message=(
+                                f"⚠️ 回归检测: {len(_regressed_reqs)} 个"
+                                "之前通过的需求现在失败了: "
+                                + ", ".join(_regressed_reqs)
+                            ),
+                        )
 
                 # ── Per-requirement regression detection ─────────
                 # Even when overall score improves, individual
@@ -4133,7 +4213,13 @@ class ContainerOrchestrator:
         config_map = {c["agent_id"]: c for c in agent_configs}
 
         consensus_plans: dict[str, dict] | None = None
-        if len(work_nodes) > 1:
+        # Run consensus when multiple non-MCP agents exist, even for
+        # a single failed requirement — the original agent may not be
+        # the right one to fix a cross-cutting issue.
+        non_mcp_agents = [
+            aid for aid in self._agent_instances if "mcp" not in aid
+        ]
+        if len(non_mcp_agents) > 1 and work_nodes:
             _, consensus_plans = await self._run_consensus(
                 work_nodes, config_map, llm_config,
                 acceptance_feedback=acceptance_feedback,
@@ -4314,6 +4400,14 @@ class ContainerOrchestrator:
                 "Fix round: pushed tasks to %d/%d agent(s)",
                 push_ok, len(push_coros),
             )
+            if push_ok == 0 and agent_tasks_map:
+                logger.error(
+                    "Fix round: all %d agent(s) unreachable — "
+                    "cannot push fix tasks",
+                    len(agent_tasks_map),
+                )
+                round_result["execution_ok"] = False
+                return round_result
 
         # --- Step 3: Trigger execution + wait for completion ---
         async def _on_fix_task_complete(
@@ -5278,8 +5372,18 @@ class ContainerOrchestrator:
                     repos_for_agent = [
                         name for name, roles
                         in self._repo_layout.items()
-                        if role in roles or not roles
+                        if role in roles or aid in roles or not roles
                     ]
+                    if not repos_for_agent:
+                        # No match — clone all repos as safety net
+                        logger.warning(
+                            "Agent %s (role=%s) matched no repo in "
+                            "layout %s — cloning all repos",
+                            aid, role, self._repo_layout,
+                        )
+                        repos_for_agent = list(
+                            self._repo_layout.keys()
+                        )
                 else:
                     repos_for_agent = None  # single repo — clone all
                 work_dir = self.workspace.create_agent_clone(
@@ -5615,19 +5719,40 @@ class ContainerOrchestrator:
                     cross_blocks[blocked_nid].discard(board_task_id)
                     if not cross_blocks[blocked_nid]:
                         # All cross-agent deps met — unblock
-                        del cross_blocks[blocked_nid]
                         inst = self._agent_instances.get(blocked_aid)
                         if inst:
                             logger.info(
                                 "Unblocking task %s on agent %s",
                                 blocked_nid, blocked_aid,
                             )
-                            asyncio.create_task(
-                                self.executor.update_agent_task(
-                                    inst.url, blocked_nid,
-                                    status="pending",
+                            ok = False
+                            for _retry in range(3):
+                                result = (
+                                    await self.executor.update_agent_task(
+                                        inst.url, blocked_nid,
+                                        status="pending",
+                                    )
                                 )
-                            )
+                                if result is not None:
+                                    ok = True
+                                    break
+                                await asyncio.sleep(1)
+                            if ok:
+                                del cross_blocks[blocked_nid]
+                            else:
+                                logger.error(
+                                    "Failed to unblock %s on %s "
+                                    "after 3 attempts — will retry "
+                                    "on next task completion",
+                                    blocked_nid, blocked_aid,
+                                )
+                                # Re-add the dep so next completion
+                                # triggers another unblock attempt
+                                cross_blocks[blocked_nid].add(
+                                    "__retry__"
+                                )
+                        else:
+                            del cross_blocks[blocked_nid]
 
             # Check for pending rollbacks (requirement deleted/modified
             # while this task was in_progress)
@@ -7365,6 +7490,74 @@ class ContainerOrchestrator:
                 type(consensus).__name__ if consensus else "None",
             )
             return None, None
+
+        # ── Validate repo-agent mapping ─────────────────────────
+        # Ensure every agent's role matches at least one repo's
+        # agents list.  If not, retry with actual agent IDs so the
+        # LLM uses the correct identifiers.
+        repos_list = consensus.get("repos", [])
+        if repos_list and len(repos_list) > 1:
+            all_repo_agents: set[str] = set()
+            for rdef in repos_list:
+                for a in rdef.get("agents", []):
+                    all_repo_agents.add(a)
+
+            unmatched: list[dict[str, str]] = []
+            for ua in unique_agents:
+                aid = ua["agent_id"]
+                role = ua["role"]
+                matched = any(
+                    role in rdef.get("agents", [])
+                    or aid in rdef.get("agents", [])
+                    for rdef in repos_list
+                )
+                if not matched:
+                    unmatched.append({"agent_id": aid, "role": role})
+
+            if unmatched:
+                unmatched_desc = ", ".join(
+                    f"{u['role']} (ID: {u['agent_id']})"
+                    for u in unmatched
+                )
+                agent_id_list = ", ".join(
+                    f"{ua['role']} (ID: {ua['agent_id']})"
+                    for ua in unique_agents
+                )
+                logger.warning(
+                    "Consensus: %d agent(s) not assigned to any "
+                    "repo: %s. Repo agents: %s. Retrying...",
+                    len(unmatched), unmatched_desc, all_repo_agents,
+                )
+                fix_prompt = (
+                    f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
+                    "# 你之前的共识\n\n"
+                    f"```json\n{json.dumps(consensus, ensure_ascii=False, indent=2)}\n```\n\n"
+                    "# 错误\n\n"
+                    f"以下 Agent 在 repos 的 agents 列表中找不到匹配：\n"
+                    f"  未匹配: {unmatched_desc}\n\n"
+                    "# 实际 Agent 列表（必须使用这些 ID）\n\n"
+                    f"  {agent_id_list}\n\n"
+                    "# 修复要求\n\n"
+                    "repos 的 agents 数组中**必须使用上述 Agent ID**"
+                    "（不是角色描述名），确保每个 Agent 至少出现在一个"
+                    " repo 中。请重新调用 submit_consensus。"
+                )
+                fix_data = await _call_manager_tool(fix_prompt)
+                if fix_data:
+                    fix_consensus = fix_data.get("consensus")
+                    if isinstance(fix_consensus, str):
+                        try:
+                            fix_consensus = json.loads(fix_consensus)
+                        except (json.JSONDecodeError, TypeError):
+                            fix_consensus = None
+                    if not fix_consensus and fix_data.get("repos"):
+                        fix_consensus = _extract_top_level(fix_data)
+                    if fix_consensus and fix_consensus.get("repos"):
+                        consensus = fix_consensus
+                        logger.info(
+                            "Consensus: repo-agent mapping fixed "
+                            "after retry",
+                        )
 
         # ── Write outputs ─────────────────────────────────────────
         try:
@@ -11677,26 +11870,113 @@ def _send_command_callback(
 async def _start_preview_proxy(
     services: list[dict],
 ) -> asyncio.Task | None:
-    """Start a TCP proxy from 0.0.0.0:80 to the first service's localhost port.
+    """Start Caddy reverse proxy for preview.
 
-    Uses Python asyncio (no external tools needed).  Port 80 is used
-    because ECI security groups typically only allow 22/80/443.
+    Generates a Caddyfile that routes API requests to the backend
+    service and everything else to the frontend service.  Falls back
+    to a simple TCP proxy if Caddy is not available.
 
     Args:
         services: List of service dicts from startup manifest.
 
     Returns:
-        The asyncio task running the proxy server, or None on failure.
+        The asyncio task running the proxy, or None on failure.
     """
     if not services:
         logger.warning("[PreviewProxy] No services to proxy")
         return None
 
-    # Use port 8080 (open in security group, no root needed)
     listen_port = 8080
-    upstream_port = services[0].get("port", 3000)
 
-    async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    # Classify services into frontend and backend by name/port
+    _backend_hints = ("backend", "api", "server", "express", "django",
+                      "fastapi", "flask")
+    frontend_port = None
+    backend_port = None
+    for svc in services:
+        name = (svc.get("name") or "").lower()
+        port = svc.get("port", 0)
+        if any(h in name for h in _backend_hints) or port == 8000:
+            backend_port = port
+        elif frontend_port is None:
+            frontend_port = port
+    if frontend_port is None:
+        frontend_port = services[0].get("port", 3000)
+
+    # Build Caddyfile
+    caddyfile = f":{listen_port} {{\n"
+    if backend_port and backend_port != frontend_port:
+        caddyfile += (
+            f"    handle /api/* {{\n"
+            f"        reverse_proxy localhost:{backend_port}\n"
+            f"    }}\n"
+        )
+        logger.info(
+            "[PreviewProxy] /api/* → localhost:%d", backend_port,
+        )
+    caddyfile += (
+        f"    handle {{\n"
+        f"        reverse_proxy localhost:{frontend_port}\n"
+        f"    }}\n"
+        f"}}\n"
+    )
+
+    # Check if Caddy is available
+    caddy_check = await asyncio.create_subprocess_exec(
+        "caddy", "version",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    await caddy_check.wait()
+    if caddy_check.returncode != 0:
+        logger.warning(
+            "[PreviewProxy] Caddy not available, falling back to "
+            "TCP proxy (single service only)"
+        )
+        # Fallback: simple TCP proxy to frontend only
+        return await _start_tcp_proxy(listen_port, frontend_port)
+
+    # Write Caddyfile and start Caddy
+    caddyfile_path = "/tmp/Caddyfile"
+    with open(caddyfile_path, "w") as f:
+        f.write(caddyfile)
+    logger.info("[PreviewProxy] Caddyfile:\n%s", caddyfile)
+
+    async def _run_caddy():
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "caddy", "run", "--config", caddyfile_path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            logger.info(
+                "[PreviewProxy] Caddy started on :%d → "
+                "frontend:%d, backend:%s",
+                listen_port, frontend_port,
+                backend_port or "none",
+            )
+            await proc.wait()
+        except asyncio.CancelledError:
+            proc.terminate()
+            logger.info("[PreviewProxy] Caddy stopped")
+
+    task = asyncio.create_task(_run_caddy())
+    await asyncio.sleep(1.0)
+    if task.done():
+        logger.error("[PreviewProxy] Caddy exited immediately")
+        return None
+    return task
+
+
+async def _start_tcp_proxy(
+    listen_port: int,
+    upstream_port: int,
+) -> asyncio.Task | None:
+    """Simple TCP proxy fallback when Caddy is unavailable."""
+
+    async def _pipe(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    ):
         try:
             while True:
                 data = await reader.read(65536)
@@ -11709,43 +11989,41 @@ async def _start_preview_proxy(
         finally:
             writer.close()
 
-    async def _handle_client(
-        client_reader: asyncio.StreamReader,
-        client_writer: asyncio.StreamWriter,
+    async def _handle(
+        cr: asyncio.StreamReader, cw: asyncio.StreamWriter,
     ):
         try:
-            upstream_reader, upstream_writer = await asyncio.open_connection(
+            ur, uw = await asyncio.open_connection(
                 "127.0.0.1", upstream_port,
             )
         except OSError:
-            client_writer.close()
+            cw.close()
             return
-        await asyncio.gather(
-            _pipe(client_reader, upstream_writer),
-            _pipe(upstream_reader, client_writer),
-        )
+        await asyncio.gather(_pipe(cr, uw), _pipe(ur, cw))
 
-    async def _run_proxy():
+    async def _run():
         try:
             server = await asyncio.start_server(
-                _handle_client, "0.0.0.0", listen_port,
+                _handle, "0.0.0.0", listen_port,
             )
             logger.info(
-                "[PreviewProxy] Listening on 0.0.0.0:%d → localhost:%d",
+                "[PreviewProxy] TCP fallback: 0.0.0.0:%d → "
+                "localhost:%d",
                 listen_port, upstream_port,
             )
             async with server:
                 await server.serve_forever()
         except OSError as exc:
-            logger.error("[PreviewProxy] Failed to bind :%d: %s", listen_port, exc)
+            logger.error(
+                "[PreviewProxy] Failed to bind :%d: %s",
+                listen_port, exc,
+            )
         except asyncio.CancelledError:
-            logger.info("[PreviewProxy] Proxy stopped")
+            logger.info("[PreviewProxy] TCP proxy stopped")
 
-    task = asyncio.create_task(_run_proxy())
-    # Brief pause to check it started
+    task = asyncio.create_task(_run())
     await asyncio.sleep(0.5)
     if task.done():
-        logger.error("[PreviewProxy] Proxy task exited immediately")
         return None
     return task
 
