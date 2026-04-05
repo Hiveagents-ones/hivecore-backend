@@ -11917,8 +11917,35 @@ async def _start_preview_proxy(
         f"}}\n"
     )
 
-    # Check if Caddy is available
+    # Check if Caddy is available; try to install from OSS if missing
     import shutil
+    if not shutil.which("caddy"):
+        logger.info("[PreviewProxy] Caddy not found, downloading from OSS...")
+        try:
+            import oss2 as _oss2
+            _ak = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
+            _sk = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
+            if _ak and _sk:
+                _auth = _oss2.Auth(_ak, _sk)
+                _ep = os.environ.get(
+                    "OSS_ENDPOINT",
+                    "oss-cn-hangzhou-internal.aliyuncs.com",
+                )
+                _bkt = _oss2.Bucket(
+                    _auth, _ep,
+                    os.environ.get("OSS_BUCKET", "pro-hive"),
+                )
+                _bkt.get_object_to_file(
+                    "tools/caddy-linux-amd64",
+                    "/usr/local/bin/caddy",
+                )
+                os.chmod("/usr/local/bin/caddy", 0o755)
+                logger.info("[PreviewProxy] Caddy installed from OSS")
+        except Exception as exc:
+            logger.warning(
+                "[PreviewProxy] Caddy download failed: %s", exc,
+            )
+
     if not shutil.which("caddy"):
         logger.warning(
             "[PreviewProxy] Caddy not available, falling back to "
