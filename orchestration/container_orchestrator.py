@@ -7406,43 +7406,6 @@ class ContainerOrchestrator:
                 except (json.JSONDecodeError, TypeError):
                     consensus = None
 
-            # Retry if consensus is null/empty — LLM sometimes
-            # returns {has_conflicts: false, consensus: null}
-            if not consensus and manager_data:
-                logger.info(
-                    "Consensus: Round 2 returned null consensus, "
-                    "retrying with explicit instruction",
-                )
-                retry_prompt = (
-                    f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
-                    "# 各 Agent 的讨论发言\n\n"
-                    f"{agent_responses}\n\n"
-                    "# 你的任务\n\n"
-                    "你之前回答了 has_conflicts=false 但没有填写 "
-                    "consensus 内容。请重新调用 submit_consensus，"
-                    "将 has_conflicts 设为 false，并在 consensus "
-                    "字段中填写完整的 repos 和 api_contracts。\n\n"
-                    "**重要**：repos 不能为空，根据项目需要合理拆分仓库。"
-                    "如果有多个仓库，api_contracts 必须列出仓库间的 API 调用。"
-                )
-                retry_data = await _call_manager_tool(retry_prompt)
-                if retry_data:
-                    consensus = retry_data.get("consensus")
-                    if isinstance(consensus, str):
-                        try:
-                            consensus = json.loads(consensus)
-                        except (json.JSONDecodeError, TypeError):
-                            consensus = None
-                    # Try top-level repos
-                    if not consensus and retry_data.get("repos"):
-                        consensus = {
-                            k: v for k, v in retry_data.items()
-                            if k not in (
-                                "has_conflicts", "conflicts",
-                                "questions",
-                            )
-                        }
-
             self.sse.on_collaboration(
                 sender_agent_id="manager",
                 sender_role="Manager",
@@ -7451,6 +7414,39 @@ class ContainerOrchestrator:
                     consensus, ensure_ascii=False,
                 )[:500] if consensus else "",
             )
+
+        # ── Unified null-consensus retry ──────────────────────────
+        # Both has_conflicts paths converge here.  If consensus is
+        # still None/empty, retry once with explicit instruction.
+        if not consensus or not isinstance(consensus, dict) or not consensus.get("repos"):
+            logger.info(
+                "Consensus: null/empty consensus after Round %s, "
+                "retrying with explicit instruction",
+                "3 (conflicts resolved)" if manager_data.get("has_conflicts") else "2",
+            )
+            retry_prompt = (
+                f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
+                "# 各 Agent 的讨论发言\n\n"
+                f"{agent_responses}\n\n"
+                "# 你的任务\n\n"
+                "你之前没有填写 consensus 内容。"
+                "请重新调用 submit_consensus，"
+                "将 has_conflicts 设为 false，并在 consensus "
+                "字段中填写完整的 repos 和 api_contracts。\n\n"
+                "**重要**：repos 不能为空，根据项目需要合理拆分仓库。"
+                "如果有多个仓库，api_contracts 必须列出仓库间的 API 调用。"
+            )
+            retry_data = await _call_manager_tool(retry_prompt)
+            if retry_data:
+                consensus = retry_data.get("consensus")
+                if isinstance(consensus, str):
+                    try:
+                        consensus = json.loads(consensus)
+                    except (json.JSONDecodeError, TypeError):
+                        consensus = None
+                # Try top-level repos
+                if not consensus and retry_data.get("repos"):
+                    consensus = _extract_top_level(retry_data)
 
         # ── Multi-layer fallback for consensus extraction ────────
         def _has_repos(d: dict | None) -> bool:
