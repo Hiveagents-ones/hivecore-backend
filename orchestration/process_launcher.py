@@ -143,10 +143,9 @@ class ProcessLauncher:
             "AGENT_SYSTEM_PROMPT": system_prompt,
             "A2A_PORT": str(port),
             "WORKSPACE_DIR": workspace_dir,
-            "CLAUDE_CODE_MAX_TURNS": str(
-                max_turns
-                or int(os.environ.get("CLAUDE_CODE_MAX_TURNS", "200"))
-            ),
+            # 0 = no artificial turn limit; rely on idle_timeout
+            # for loop prevention.
+            "CLAUDE_CODE_MAX_TURNS": "0",
             "CLAUDE_CODE_TASK_TIMEOUT": os.environ.get("CLAUDE_CODE_TASK_TIMEOUT", "1200"),
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         }
