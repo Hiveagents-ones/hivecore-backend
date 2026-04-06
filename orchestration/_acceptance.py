@@ -962,24 +962,13 @@ class AcceptanceValidator:
                 await asyncio.wait_for(_inst.communicate(), timeout=60)
                 logger.info("@playwright/mcp installed (rc=%d)", _inst.returncode)
 
-                # Sync chromium binary to match the newly installed
-                # playwright version (China mirror for download).
-                logger.info("Syncing chromium binary for new playwright...")
-                _sync_env = {
-                    **pw_env,
-                    "PLAYWRIGHT_DOWNLOAD_HOST":
-                        "https://cdn.npmmirror.com/binaries/playwright",
-                }
-                _br = await asyncio.create_subprocess_exec(
-                    "npx", "playwright", "install", "chromium",
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=_sync_env,
-                )
-                await asyncio.wait_for(_br.communicate(), timeout=120)
-                logger.info(
-                    "Chromium sync done (rc=%d)", _br.returncode,
-                )
+                # @playwright/mcp bundles its own playwright-core
+                # which may expect a different chromium revision than
+                # the one pre-installed in the Docker image.  Rather
+                # than downloading a new chromium (often unavailable on
+                # China mirrors for alpha versions), symlink the
+                # existing chromium dirs to the expected revision.
+                self._fix_chromium_symlinks(pw_env)
         except Exception as exc:
             logger.warning("@playwright/mcp pre-install failed: %s", exc)
 
@@ -1056,6 +1045,68 @@ class AcceptanceValidator:
                 f"Use `curl` and `node` for validation instead. "
                 f"Do NOT try to install Chromium — it will fail.\n"
             )
+
+    @staticmethod
+    def _fix_chromium_symlinks(pw_env: dict[str, str]) -> None:
+        """Symlink pre-installed chromium dirs to the revision expected
+        by the MCP-bundled playwright-core.
+
+        @playwright/mcp bundles its own playwright-core which may
+        expect a different chromium revision (e.g. 1217) than the one
+        baked into the Docker image (e.g. 1208).  Downloading the new
+        revision often fails in China VPC (npmmirror doesn't mirror
+        alpha-channel builds).  Instead, we create symlinks from the
+        expected revision dirs to the existing ones — the chromium
+        binary is ABI-compatible across minor revisions.
+        """
+        import glob
+        import json
+
+        browsers_dir = pw_env.get(
+            "PLAYWRIGHT_BROWSERS_PATH", "/opt/playwright-browsers",
+        )
+        mcp_browsers_json = (
+            "/usr/local/lib/node_modules/@playwright/mcp/"
+            "node_modules/playwright-core/browsers.json"
+        )
+        if not os.path.exists(mcp_browsers_json):
+            return
+
+        try:
+            with open(mcp_browsers_json) as f:
+                data = json.load(f)
+        except Exception:
+            return
+
+        # Find existing chromium dirs (e.g. chromium-1208)
+        existing: dict[str, str] = {}
+        for d in glob.glob(os.path.join(browsers_dir, "chromium*")):
+            if os.path.isdir(d) and not os.path.islink(d):
+                # e.g. "chromium_headless_shell" from "chromium_headless_shell-1208"
+                base = os.path.basename(d)
+                parts = base.rsplit("-", 1)
+                if len(parts) == 2:
+                    existing[parts[0]] = d
+
+        for browser in data.get("browsers", []):
+            name = browser.get("name", "").replace("-", "_")
+            rev = browser.get("revision", "")
+            if "chromium" not in name or not rev:
+                continue
+            expected = os.path.join(browsers_dir, f"{name}-{rev}")
+            if os.path.exists(expected):
+                continue
+            # Find a real dir with the same prefix
+            if name in existing:
+                try:
+                    os.symlink(existing[name], expected)
+                    logger.info(
+                        "Chromium symlink: %s → %s",
+                        os.path.basename(expected),
+                        os.path.basename(existing[name]),
+                    )
+                except OSError:
+                    pass
 
     # ------------------------------------------------------------------
     # Deterministic browser evidence capture
