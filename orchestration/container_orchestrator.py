@@ -6934,7 +6934,8 @@ class ContainerOrchestrator:
             Tuple of (project_spec, agent_plans_raw).  Either may be
             ``None`` on failure.
         """
-        if len(work_nodes) < 2:
+        is_fix_round = bool(acceptance_feedback)
+        if len(work_nodes) < 2 and not is_fix_round:
             return None, None
 
         import anthropic
@@ -7000,10 +7001,13 @@ class ContainerOrchestrator:
                     return ""
             return ""
 
-        # --- Gather per-agent info, deduplicate by agent_id ---
+        # --- Gather per-agent info ---
+        # Collect requirements per agent from work_nodes, and build
+        # the full agent roster from config_map.  ALL non-MCP agents
+        # participate in consensus regardless of whether they currently
+        # have assigned requirements — consensus exists precisely to
+        # (re-)distribute work.
         agent_reqs: dict[str, list[tuple[str, str]]] = {}
-        unique_agents: list[dict[str, str]] = []
-        seen: set[str] = set()
 
         for node in work_nodes:
             aids = (
@@ -7014,7 +7018,6 @@ class ContainerOrchestrator:
             aid = aids[0] if aids else ""
             if not aid:
                 continue
-            cfg = config_map.get(aid, {})
             req_text = node.get("requirement", "")
             if isinstance(req_text, dict):
                 req_text = (
@@ -7025,12 +7028,22 @@ class ContainerOrchestrator:
             agent_reqs.setdefault(aid, []).append(
                 (node.get("node_id", ""), req_text[:500])
             )
-            if aid not in seen:
-                seen.add(aid)
-                unique_agents.append({
-                    "agent_id": aid,
-                    "role": cfg.get("role", aid),
-                })
+
+        # Build unique_agents from ALL non-MCP agents in config_map
+        unique_agents: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for aid, cfg in config_map.items():
+            if "mcp" in aid or aid in seen:
+                continue
+            if aid not in self._agent_instances:
+                continue
+            seen.add(aid)
+            unique_agents.append({
+                "agent_id": aid,
+                "role": cfg.get("role", aid),
+            })
+            # Ensure every agent has an entry in agent_reqs
+            agent_reqs.setdefault(aid, [])
 
         if len(unique_agents) < 2:
             return None, None
@@ -7702,12 +7715,28 @@ class ContainerOrchestrator:
                     return None
             return None
 
+        # Pre-build all-requirements text for Round 4 prompt
+        all_reqs_text = "\n".join(
+            f"- [{nid}] {r}"
+            for reqs_list in agent_reqs.values()
+            for nid, r in reqs_list
+        )
+        # Dedupe (same req may appear under multiple agents)
+        _seen_req_ids: set[str] = set()
+        _deduped_lines: list[str] = []
+        for reqs_list in agent_reqs.values():
+            for nid, r in reqs_list:
+                if nid not in _seen_req_ids:
+                    _seen_req_ids.add(nid)
+                    _deduped_lines.append(f"- [{nid}] {r}")
+        all_reqs_text = "\n".join(_deduped_lines)
+
         async def _agent_plan(
             info: dict[str, str],
         ) -> tuple[str, str, dict | None]:
             aid = info["agent_id"]
             role = info["role"]
-            reqs = "\n".join(
+            my_reqs = "\n".join(
                 f"- [{nid}] {r}"
                 for nid, r in agent_reqs.get(aid, [])
             )
@@ -7720,11 +7749,15 @@ class ContainerOrchestrator:
             prompt = (
                 f"## 团队架构共识\n\n"
                 f"```json\n{consensus_json}\n```\n\n"
-                f"## 你负责的需求\n\n{reqs}\n\n"
+                f"## 全部需求\n\n{all_reqs_text}\n\n"
             )
+            if my_reqs:
+                prompt += (
+                    f"## 预分配给你的需求\n\n{my_reqs}\n\n"
+                )
             if others:
                 prompt += (
-                    f"## 其他 Agent 的任务概要\n\n{others}\n\n"
+                    f"## 其他 Agent 的讨论概要\n\n{others}\n\n"
                 )
             if acceptance_feedback:
                 fb = "\n".join(f"- {f}" for f in acceptance_feedback)
@@ -7744,7 +7777,10 @@ class ContainerOrchestrator:
                 "## 创建执行计划\n\n"
                 "基于团队共识，使用 submit_plan 工具提交你的详细执行计划。\n"
                 "规则：\n"
-                "- 只规划分配给你的任务\n"
+                "- 根据共识中你的角色和仓库，规划你应负责的需求\n"
+                "- 预分配仅供参考，你应根据共识自主判断\n"
+                "- 如果某个需求属于你的仓库但未预分配给你，也应规划\n"
+                "- 跨仓库需求由各相关 Agent 各自规划己方部分\n"
                 "- 具体列出文件路径\n"
                 "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
                 "- 声明对其他 Agent 的依赖\n"
@@ -7848,6 +7884,134 @@ class ContainerOrchestrator:
                     msg_type="consensus_plan_review",
                     content="\n".join(notes),
                 )
+
+            # ── Orphan requirement rescue ─────────────────────────
+            # If some requirements are not covered by any subtask,
+            # distribute orphans to agents and re-run Round 4 planning
+            # so each agent generates proper subtasks using the same
+            # tool_use flow as the initial planning round.
+            if missing_reqs and agent_plans_data:
+                orphan_details: list[str] = []
+                for nid in missing_reqs:
+                    for reqs in agent_reqs.values():
+                        for rid, rtxt in reqs:
+                            if rid == nid:
+                                orphan_details.append(
+                                    f"- {rid}: {rtxt[:200]}"
+                                )
+                orphan_text = "\n".join(orphan_details)
+                agent_summary = "\n".join(
+                    f"- {aid} ({config_map.get(aid, {}).get('role', aid)})"
+                    f": repos={config_map.get(aid, {}).get('repos', [])}"
+                    for aid in agent_plans_data
+                )
+                logger.info(
+                    "Orphan rescue: %d uncovered reqs, "
+                    "asking manager to distribute then re-planning",
+                    len(missing_reqs),
+                )
+
+                # Step 1: Manager distributes orphans to agents
+                dist_prompt = (
+                    "以下需求未被任何 Agent 的计划覆盖：\n"
+                    + orphan_text
+                    + "\n\n可用 Agent：\n" + agent_summary
+                    + "\n\n每个需求可以分配给一个或多个 Agent"
+                    "（如果需要多 Agent 协作）。\n"
+                    "返回 JSON：\n"
+                    '{"agent_id": ["req-id", ...], ...}\n'
+                    "例如：\n"
+                    '{"Agent-A": ["req-1", "req-2"], '
+                    '"Agent-B": ["req-2", "req-3"]}'
+                )
+                try:
+                    import re as _re
+
+                    dist_raw = await _call_llm(
+                        dist_prompt,
+                        system=(
+                            "你是项目经理。根据每个 Agent 的"
+                            "角色和仓库，将孤儿需求分配给最合适"
+                            "的 Agent。一个需求可以分配给多个 "
+                            "Agent（多对多）。"
+                        ),
+                    )
+                    _json_match = _re.search(
+                        r"\{[\s\S]*\}", dist_raw,
+                    )
+                    if not _json_match:
+                        raise ValueError("No JSON in manager response")
+                    distribution: dict[str, list[str]] = json.loads(
+                        _json_match.group(),
+                    )
+
+                    # Step 2: Append orphan reqs to agent_reqs, then
+                    # re-run _agent_plan for affected agents only.
+                    orphan_req_map: dict[str, str] = {}
+                    for nid in missing_reqs:
+                        for reqs in agent_reqs.values():
+                            for rid, rtxt in reqs:
+                                if rid == nid:
+                                    orphan_req_map[rid] = rtxt
+
+                    affected_agents: set[str] = set()
+                    for aid, req_ids in distribution.items():
+                        if aid not in agent_plans_data:
+                            continue
+                        for rid in req_ids:
+                            if rid in orphan_req_map:
+                                agent_reqs.setdefault(aid, []).append(
+                                    (rid, orphan_req_map[rid]),
+                                )
+                                affected_agents.add(aid)
+
+                    if affected_agents:
+                        logger.info(
+                            "Orphan rescue: re-planning %d agent(s) "
+                            "with new reqs: %s",
+                            len(affected_agents),
+                            list(affected_agents),
+                        )
+                        # Re-run Round 4 planning for affected agents
+                        replan_infos = [
+                            ua for ua in unique_agents
+                            if ua["agent_id"] in affected_agents
+                        ]
+                        replan_results = await asyncio.gather(
+                            *[_agent_plan(info) for info in replan_infos],
+                        )
+                        for aid, role, plan_data in replan_results:
+                            if not plan_data:
+                                continue
+                            # Merge new subtasks into existing plan
+                            existing = agent_plans_data.get(aid, {})
+                            new_sts = plan_data.get("subtasks", [])
+                            existing_ids = {
+                                st.get("id")
+                                for st in existing.get("subtasks", [])
+                            }
+                            added = 0
+                            for st in new_sts:
+                                # Only add subtasks covering orphan reqs
+                                prs = set(
+                                    st.get("parent_requirements", []),
+                                )
+                                if prs & missing_reqs:
+                                    if st.get("id") not in existing_ids:
+                                        existing.setdefault(
+                                            "subtasks", [],
+                                        ).append(st)
+                                        added += 1
+                            if added:
+                                logger.info(
+                                    "Orphan rescue: %s gained "
+                                    "%d new subtask(s)",
+                                    aid, added,
+                                )
+                except Exception as exc:
+                    logger.warning(
+                        "Orphan rescue failed: %s", exc,
+                    )
 
         # ── Round 5: Fine-grained cross-agent dependencies ─────
         # Each agent sees ALL subtask plans and declares which
