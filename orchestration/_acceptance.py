@@ -936,6 +936,30 @@ class AcceptanceValidator:
             "NODE_PATH": "/usr/local/lib/node_modules",
         }
 
+        # Pre-install @playwright/mcp globally so the MCP server
+        # doesn't need to download it on every launch via npx.
+        try:
+            _check = await asyncio.create_subprocess_exec(
+                "npm", "list", "-g", "@playwright/mcp",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=pw_env,
+            )
+            await asyncio.wait_for(_check.communicate(), timeout=10)
+            if _check.returncode != 0:
+                logger.info("Installing @playwright/mcp globally...")
+                _inst = await asyncio.create_subprocess_exec(
+                    "npm", "install", "-g", "@playwright/mcp",
+                    "--registry=https://registry.npmmirror.com",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=pw_env,
+                )
+                await asyncio.wait_for(_inst.communicate(), timeout=60)
+                logger.info("@playwright/mcp installed (rc=%d)", _inst.returncode)
+        except Exception as exc:
+            logger.warning("@playwright/mcp pre-install failed: %s", exc)
+
         # 1. Check playwright CLI
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -1396,6 +1420,7 @@ const {{ chromium }} = require('playwright');
             "env": {
                 "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
                 "NODE_PATH": "/usr/local/lib/node_modules",
+                "HOME": os.environ.get("HOME", "/home/node"),
             },
         }
 
