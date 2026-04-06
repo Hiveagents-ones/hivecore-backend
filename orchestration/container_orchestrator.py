@@ -7797,6 +7797,8 @@ class ContainerOrchestrator:
             covered_reqs: set[str] = set()
             for aid, plan in agent_plans_data.items():
                 for st in plan.get("subtasks", []):
+                    if isinstance(st, str):
+                        continue  # LLM returned string instead of dict
                     for f in st.get("files", []):
                         all_plan_files.setdefault(f, []).append(aid)
                     for pr in st.get("parent_requirements", []):
