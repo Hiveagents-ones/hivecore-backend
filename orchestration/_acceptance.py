@@ -938,6 +938,10 @@ class AcceptanceValidator:
 
         # Pre-install @playwright/mcp globally so the MCP server
         # doesn't need to download it on every launch via npx.
+        # After install, also sync chromium binary to match the
+        # playwright version — prevents "Executable doesn't exist"
+        # when hot-update installs a newer @playwright/mcp than
+        # the Dockerfile's pre-installed chromium binary.
         try:
             _check = await asyncio.create_subprocess_exec(
                 "npm", "list", "-g", "@playwright/mcp",
@@ -957,6 +961,25 @@ class AcceptanceValidator:
                 )
                 await asyncio.wait_for(_inst.communicate(), timeout=60)
                 logger.info("@playwright/mcp installed (rc=%d)", _inst.returncode)
+
+                # Sync chromium binary to match the newly installed
+                # playwright version (China mirror for download).
+                logger.info("Syncing chromium binary for new playwright...")
+                _sync_env = {
+                    **pw_env,
+                    "PLAYWRIGHT_DOWNLOAD_HOST":
+                        "https://cdn.npmmirror.com/binaries/playwright",
+                }
+                _br = await asyncio.create_subprocess_exec(
+                    "npx", "playwright", "install", "chromium",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=_sync_env,
+                )
+                await asyncio.wait_for(_br.communicate(), timeout=120)
+                logger.info(
+                    "Chromium sync done (rc=%d)", _br.returncode,
+                )
         except Exception as exc:
             logger.warning("@playwright/mcp pre-install failed: %s", exc)
 
