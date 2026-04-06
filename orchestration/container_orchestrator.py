@@ -7783,6 +7783,21 @@ class ContainerOrchestrator:
         for aid, role, plan_data in plan_results:
             if not plan_data or not plan_data.get("subtasks"):
                 continue
+            # Normalize subtasks: LLM may return JSON strings instead
+            # of dicts (DashScope raw_arguments quirk).  Parse them
+            # once here so all downstream code can assume dicts.
+            clean_subtasks = []
+            for st in plan_data["subtasks"]:
+                if isinstance(st, str):
+                    try:
+                        st = json.loads(st)
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                if isinstance(st, dict):
+                    clean_subtasks.append(st)
+            plan_data["subtasks"] = clean_subtasks
+            if not clean_subtasks:
+                continue
             agent_plans_data[aid] = plan_data
             logger.info(
                 "[Consensus] %s plan: %d subtasks, %d files",
@@ -7797,8 +7812,6 @@ class ContainerOrchestrator:
             covered_reqs: set[str] = set()
             for aid, plan in agent_plans_data.items():
                 for st in plan.get("subtasks", []):
-                    if isinstance(st, str):
-                        continue  # LLM returned string instead of dict
                     for f in st.get("files", []):
                         all_plan_files.setdefault(f, []).append(aid)
                     for pr in st.get("parent_requirements", []):
