@@ -7035,8 +7035,6 @@ class ContainerOrchestrator:
         for aid, cfg in config_map.items():
             if "mcp" in aid or aid in seen:
                 continue
-            if aid not in self._agent_instances:
-                continue
             seen.add(aid)
             unique_agents.append({
                 "agent_id": aid,
