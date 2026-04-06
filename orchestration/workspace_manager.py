@@ -375,7 +375,23 @@ class WorkspaceManager:
 
         pushed = 0
         for agent_id, clone_root in self._clones.items():
+            # Only push repos that this agent was assigned to.
+            # Agents can clone/modify any repo in their workspace,
+            # but we only propagate changes to their designated repos
+            # to prevent cross-repo contamination.
+            allowed_repos = set(self._agent_repos.get(agent_id, []))
+
             for repo_dir in self.iter_repo_dirs(clone_root):
+                repo_name = os.path.basename(repo_dir)
+                if allowed_repos and repo_name not in allowed_repos:
+                    logger.info(
+                        "[EnsurePush] %s/%s skipped (not in "
+                        "agent's assigned repos: %s)",
+                        agent_id[:12], repo_name,
+                        list(allowed_repos),
+                    )
+                    continue
+
                 try:
                     # Check if there are local commits at all
                     has_commits = subprocess.run(
