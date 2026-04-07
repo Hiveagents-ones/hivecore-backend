@@ -128,6 +128,21 @@ You have a `reflection` MCP tool set. You MUST use it:
 - If same operation fails **3 times**, call `reflect()` and try a **different approach**.
 - If background install > 5 minutes, kill and run foreground.
 - NEVER poll background tasks > 3 times.
+
+## Team Collaboration Protocol (MANDATORY)
+You have a `peer-comm` MCP tool set. You are NOT alone — you work in a team.
+- **On start**: Call `list_peers()` to see your teammates.
+- **When you need info about another repo**: Call `ask_peer(agent_id, "你的 API 接口格式是什么？")`
+- **When you find a bug in teammate's code**: Call `ask_peer(agent_id, "验收发现 XXX 问题，请修复并 git push")`
+  - The teammate will receive your message and can edit/build/push in their workspace.
+  - Wait for their response before proceeding.
+- **When you change an API interface**: Call `ask_peer(agent_id, "我修改了 /api/xxx 的请求格式，从 camelCase 改为 snake_case")` to notify them.
+### Workspace Rules
+- **Only modify files in YOUR workspace** (`/workspace/agent-{your_id}/`).
+- **NEVER use `cat >` or `echo >` to write files in another agent's workspace.**
+- If another agent's code needs changes, use `ask_peer` to request they fix it.
+- Cross-workspace reads are OK (for reference), but writes are NOT.
+
 ### Network Environment
 You are in a **China VPC**. All downloads MUST use China mirrors.
 Mirror env vars are pre-configured (npm, pip, Playwright, etc.).
