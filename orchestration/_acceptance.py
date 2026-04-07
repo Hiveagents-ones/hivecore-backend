@@ -535,9 +535,17 @@ class AcceptanceValidator:
         if report_s3_key:
             acceptance["report_s3_key"] = report_s3_key
 
-        # Aggregate usage from prep + validation phases
+        # Aggregate usage from prep + all validation sub-phases
         total_usage: dict[str, int | float] = {}
-        for u in [prep_result.get("usage", {}), getattr(self, "_validation_usage", {})]:
+        _usage_sources = [
+            prep_result.get("usage", {}),
+            getattr(self, "_code_validation_usage", {}),
+            getattr(self, "_api_validation_usage", {}),
+            getattr(self, "_ux_validation_usage", {}),
+            # Legacy: single-phase validation usage (if still set)
+            getattr(self, "_validation_usage", {}),
+        ]
+        for u in _usage_sources:
             for k, v in (u or {}).items():
                 if isinstance(v, (int, float)):
                     total_usage[k] = total_usage.get(k, 0) + v
@@ -1272,163 +1280,20 @@ const {{ chromium }} = require('playwright');
         prep_summary: str,
         browser_evidence: str = "",
     ) -> str:
-        """Run multi-phase validation via Claude Code CLI.
+        """Run three-phase validation: code review, API testing, UX.
+
+        Code and API validation run in parallel, then UX runs alone
+        (it needs exclusive access to the headless browser).
 
         Returns:
-            Full text output from the validation run.
+            Merged validation report text from all three phases.
 
         Raises:
             asyncio.TimeoutError: If validation times out.
         """
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
-            message="开始多阶段验收验证...",
-        )
-
-        val_prompt = (
-            "You are a QA acceptance validator. Your job is to TEST "
-            "and EVALUATE, not to fix or modify code.\n\n"
-            "## ABSOLUTE RULES\n\n"
-            "⚠️ The workspace is **READ-ONLY** (enforced at OS level). "
-            "Any attempt to write files WILL fail with Permission Denied. "
-            "Do not waste turns trying to modify code.\n\n"
-            "- **NEVER modify any project files** — the filesystem is "
-            "read-only, all writes will fail\n"
-            "- **NEVER start or restart services** — if a service URL is "
-            "provided below, use it directly; do NOT run your own server\n"
-            "- **ONLY use**: Read, Grep, Glob, curl, and headless "
-            "browser (Playwright) for testing\n"
-            "- If a service is not running, report it as a failure — "
-            "do NOT try to start it yourself\n"
-            "- If code has bugs, report them — do NOT fix them\n\n"
-            f"## Original Requirement\n\n{self.requirement}\n\n"
-        )
-        if artifact_desc:
-            val_prompt += f"## Project Type\n\n{artifact_desc}\n\n"
-        if self._all_service_urls or self._service_url:
-            svc_lines = []
-            if self._all_service_urls:
-                for svc in self._all_service_urls:
-                    svc_lines.append(
-                        f"- **{svc['name']}**: {svc['url']}"
-                    )
-            elif self._service_url:
-                svc_lines.append(f"- **service**: {self._service_url}")
-            val_prompt += (
-                f"## Running Services (VERIFIED — USE THESE)\n\n"
-                f"The following services are **already running** and "
-                f"verified healthy:\n"
-                + "\n".join(svc_lines) + "\n\n"
-                f"Test ALL of them. For API backends, use `curl`. "
-                f"For web frontends, use Playwright "
-                f"(`mcp__playwright__browser_navigate`) to open the "
-                f"page, take screenshots, and verify the UI.\n\n"
-                f"**Rules**:\n"
-                f"- Do NOT start, restart, or rebuild any service\n"
-                f"- Do NOT run `npm start`, `node`, or ANY server command\n"
-                f"- Use the URLs above directly\n\n"
-            )
-        if prep_summary:
-            val_prompt += (
-                f"## Environment Setup (done by prep engineer)\n\n"
-                f"{prep_summary}\n\n"
-            )
-        _evidence_section = ""
-        if browser_evidence:
-            _evidence_section = (
-                "## Browser Evidence (pre-captured by orchestrator)\n\n"
-                "The orchestrator has already captured browser screenshots "
-                "and page content. Use this as UX validation evidence.\n\n"
-                f"{browser_evidence}\n\n"
-                "If the screenshots show a working page with correct "
-                "content, the UX score should be > 0. Only give UX=0 if "
-                "the page is completely blank or shows an error.\n\n"
-            )
-
-        # Inject team consensus contracts so acceptance validates
-        # against the same API specs the agents were given.
-        _raw_contracts = self._load_contracts_section(max_chars=4000)
-        _contracts_section = ""
-        if _raw_contracts:
-            _contracts_section = (
-                "## API Contracts (Team Consensus)\n\n"
-                "The team agreed on these API contracts during "
-                "planning. Validate that the implementation "
-                "matches these specs — correct endpoints, "
-                "request/response formats, and ports.\n\n"
-                f"{_raw_contracts}\n\n"
-            )
-
-        val_prompt += (
-            f"## Requirements to Validate\n\n{requirements_block}\n\n"
-            + _contracts_section
-            + _evidence_section
-            + f"## Files in Project\n\n{file_list}\n\n"
-            + self._build_reference_context()
-            + "## Validation Phases\n\n"
-            "### Phase 1: Technical Validation (critical)\n\n"
-            "Check if services are running and responding:\n"
-            "- `curl` the service URL to verify it responds\n"
-            "- If the service is NOT running, report failure "
-            "(do NOT start it yourself)\n"
-            "- Check for runtime errors via headless browser console\n"
-            "- Any runtime error means score < 40\n\n"
-            "If technical validation fails critically, stop and report.\n\n"
-            "### Phase 2: Per-Requirement Fulfillment\n\n"
-            "For EACH requirement, verify its implementation. "
-            "Check for missing features, incomplete logic, edge cases.\n\n"
-            "**通用完整性检查**（不满足则对应需求扣分）：\n"
-            "- 如果项目有后端 API，必须有对应的管理后台 UI 页面"
-            "（不能只有 API 没有界面）\n"
-            "- 如果需求提到管理系统/管理后台/dashboard，"
-            "必须有可操作的 Web 界面，纯 API 不算实现\n"
-            "- 前后端交互的功能必须端到端验证"
-            "（前端调后端 API 能正常工作）\n\n"
-            "### Phase 3: User Experience Validation (MANDATORY)\n\n"
-            "This is the most important phase. You must validate the "
-            "deliverable as a real end user would experience it.\n\n"
-            "You have a **Playwright MCP** tool set. You MUST follow "
-            "this EXACT sequence for UX validation — do NOT write your "
-            "own Node.js/Playwright scripts:\n\n"
-            "**Step 1** (MANDATORY): "
-            "`mcp__playwright__browser_navigate` → open the service URL\n"
-            "**Step 2** (MANDATORY): "
-            "`mcp__playwright__browser_snapshot` → get page structure, "
-            "verify content elements exist\n"
-            "**Step 3** (MANDATORY): "
-            "`mcp__playwright__browser_take_screenshot` → save visual "
-            "evidence (this is REQUIRED for UX scoring)\n"
-            "**Step 4**: "
-            "`mcp__playwright__browser_console_messages` → check for "
-            "JS errors (any error = score < 40)\n"
-            "**Step 5**: "
-            "`mcp__playwright__browser_click` / `browser_type` → "
-            "test interactive features (buttons, forms, theme toggle)\n\n"
-            "⚠️ If you skip Steps 1-3, UX score will be 0%. "
-            "Screenshots are the ONLY accepted visual evidence.\n\n"
-            "Also verify:\n"
-            "- If an API server is running, make real HTTP requests and "
-            "verify response correctness.\n"
-            "- If it's a CLI tool, run it with various inputs.\n"
-            "- If it's a document, check structure and content quality.\n\n"
-            "**Critical UX rules**:\n"
-            "- A page with JS console errors is NOT acceptable — "
-            "score < 40, regardless of how it looks.\n"
-            "- A page that looks correct but has non-functional "
-            "interactive elements is NOT 95% — it is a failure.\n"
-            "- Visual validation alone is not enough. You must also "
-            "verify that the code actually runs without errors.\n\n"
-            "## Output\n\n"
-            "After running all checks, write a detailed validation "
-            "report **in Chinese (简体中文)** summarizing:\n"
-            "1. 技术验证结果 (构建、测试、运行时)\n"
-            "2. 各需求的实现验证情况\n"
-            "3. 用户体验观察和发现的问题\n"
-            "4. 具体的修复建议\n\n"
-            "Be detailed about what you tested, what passed, what "
-            "failed, and include exact error messages. "
-            "Technical terms and code can remain in English, "
-            "but all descriptions and explanations must be in Chinese.\n"
+            message="开始多阶段验收验证（代码审查 + API测试 + UX验证）...",
         )
 
         # Inject Playwright env so Claude CLI subprocess can find it
@@ -1439,23 +1304,410 @@ const {{ chromium }} = require('playwright');
             "NODE_PATH", "/usr/local/lib/node_modules",
         )
 
+        # ── Code and API validation run in parallel ──────────────
+        code_task = asyncio.create_task(self._run_code_validation(
+            cli_config, file_list, artifact_desc,
+            requirements_block, prep_summary,
+        ))
+        api_task = asyncio.create_task(self._run_api_validation(
+            cli_config, artifact_desc,
+            requirements_block, prep_summary,
+        ))
+        code_report, api_report = await asyncio.gather(
+            code_task, api_task,
+        )
+
+        # ── UX validation runs alone (exclusive Playwright) ─────
+        ux_report = await self._run_ux_validation(
+            cli_config, artifact_desc,
+            requirements_block, prep_summary,
+        )
+
+        # ── Merge reports ────────────────────────────────────────
+        return self._merge_validation_reports(
+            code_report, api_report, ux_report,
+        )
+
+    # ------------------------------------------------------------------
+    # Sub-validation: Code Review
+    # ------------------------------------------------------------------
+
+    async def _run_code_validation(
+        self,
+        cli_config: dict,
+        file_list: str,
+        artifact_desc: str,
+        requirements_block: str,
+        prep_summary: str,
+    ) -> str:
+        """Code structure and quality review (no curl, no Playwright).
+
+        Uses Read/Grep/Glob only.  Checks project structure, dependency
+        completeness, code quality, and field naming consistency against
+        the API contracts.
+
+        Returns:
+            Code review report text.
+        """
+        self.sse.on_agent_status(
+            self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
+            message="代码审查：分析项目结构与代码质量...",
+        )
+
+        # Load API contracts for field-naming cross-check
+        _raw_contracts = self._load_contracts_section(max_chars=4000)
+        _contracts_section = ""
+        if _raw_contracts:
+            _contracts_section = (
+                "## API Contracts (Team Consensus)\n\n"
+                "The team agreed on these API contracts during planning. "
+                "Check that the code implementation matches these specs — "
+                "field names, types, endpoint paths, and ports.\n\n"
+                f"{_raw_contracts}\n\n"
+            )
+
+        prompt = (
+            "你是一名代码审查工程师。你的任务是 **只读审查** 项目代码，"
+            "评估其结构和质量。\n\n"
+            "## 绝对规则\n\n"
+            "⚠️ 工作区是 **只读的**（OS级强制）。\n"
+            "- **只允许使用**: Read、Grep、Glob 工具\n"
+            "- **严禁使用**: Bash（包括 curl）、Write、Edit\n"
+            "- **严禁**: 启动/重启服务、修改任何文件\n"
+            "- 如果发现问题，报告它们 — 不要修复\n\n"
+            f"## 原始需求\n\n{self.requirement}\n\n"
+        )
+        if artifact_desc:
+            prompt += f"## 项目类型\n\n{artifact_desc}\n\n"
+        prompt += (
+            f"## 待验证需求\n\n{requirements_block}\n\n"
+            + _contracts_section
+            + f"## 项目文件列表\n\n{file_list}\n\n"
+            + self._build_reference_context()
+            + "## 审查要点\n\n"
+            "### 1. 项目结构完整性\n"
+            "- 入口文件是否存在\n"
+            "- 路由/控制器/模型等关键模块是否齐全\n"
+            "- 配置文件是否完整\n\n"
+            "### 2. 依赖完整性\n"
+            "- package.json / requirements.txt 中声明的依赖是否与实际 import 一致\n"
+            "- 是否有遗漏的依赖\n\n"
+            "### 3. 代码质量\n"
+            "- 是否存在明显的 bug 或逻辑错误\n"
+            "- 错误处理是否完善\n"
+            "- 是否有硬编码的配置值\n\n"
+            "### 4. 前后端字段命名一致性\n"
+            "- 前端请求的字段名是否与后端 API 期望的一致\n"
+            "- 响应字段名是否与前端渲染代码匹配\n"
+            "- 对照 API 契约验证\n\n"
+            "## 输出\n\n"
+            "用 **中文（简体中文）** 输出详细的代码审查报告，包含：\n"
+            "1. 项目结构评估\n"
+            "2. 依赖完整性检查结果\n"
+            "3. 代码质量问题\n"
+            "4. 字段命名一致性问题\n"
+            "5. 改进建议\n\n"
+            "技术术语和代码可以保留英文。\n"
+        )
+
         from claude_runner import ClaudeRunner
         runner = ClaudeRunner(sse=self.sse)
-        mcp_json = self._build_cli_mcp_config(phase="acceptance-validation")
+        mcp_json = self._build_cli_mcp_config(phase="code-validation")
         result = await runner.run(
-            val_prompt,
+            prompt,
             cwd=self.workspace.repo_dir,
             model=cli_config.get("model", ""),
-            max_turns=0, idle_timeout=300,
+            max_turns=30, idle_timeout=300,
             mcp_config=mcp_json,
             api_key=cli_config.get("anthropic_api_key", ""),
             base_url=cli_config.get("anthropic_base_url", ""),
-            phase="acceptance-validation",
+            phase="code-validation",
             disable_thinking=cli_config.get("disable_thinking", False),
         )
-        # Store usage for caller to accumulate
-        self._validation_usage = result.usage
+        self._code_validation_usage = result.usage
         return result.text
+
+    # ------------------------------------------------------------------
+    # Sub-validation: API Testing
+    # ------------------------------------------------------------------
+
+    async def _run_api_validation(
+        self,
+        cli_config: dict,
+        artifact_desc: str,
+        requirements_block: str,
+        prep_summary: str,
+    ) -> str:
+        """API endpoint testing via curl (no source code reading).
+
+        Tests each endpoint against the API contracts: request format,
+        response format, status codes, auth flow, error handling.
+
+        Returns:
+            API test report text.
+        """
+        self.sse.on_agent_status(
+            self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
+            message="API 接口测试：逐个验证端点...",
+        )
+
+        # Build service URLs section
+        svc_section = ""
+        if self._all_service_urls or self._service_url:
+            svc_lines = []
+            if self._all_service_urls:
+                for svc in self._all_service_urls:
+                    svc_lines.append(
+                        f"- **{svc['name']}**: {svc['url']}"
+                    )
+            elif self._service_url:
+                svc_lines.append(f"- **service**: {self._service_url}")
+            svc_section = (
+                "## Running Services (VERIFIED — USE THESE)\n\n"
+                "The following services are **already running** and "
+                "verified healthy:\n"
+                + "\n".join(svc_lines) + "\n\n"
+                "**Rules**:\n"
+                "- Do NOT start, restart, or rebuild any service\n"
+                "- Use the URLs above directly with curl\n\n"
+            )
+
+        # Load API contracts — this is the primary test spec
+        _raw_contracts = self._load_contracts_section(max_chars=6000)
+        _contracts_section = ""
+        if _raw_contracts:
+            _contracts_section = (
+                "## API Contracts (Team Consensus — TEST SPEC)\n\n"
+                "The team agreed on these API contracts during planning. "
+                "You MUST test **every endpoint** listed here.\n\n"
+                f"{_raw_contracts}\n\n"
+            )
+
+        prompt = (
+            "你是一名 API 测试工程师。你的任务是用 curl 对每个 API 端点进行"
+            "实际的 HTTP 请求测试。\n\n"
+            "## 绝对规则\n\n"
+            "⚠️ 工作区是 **只读的**（OS级强制）。\n"
+            "- **只允许使用**: Bash（仅限 curl 命令）\n"
+            "- **严禁使用**: Read、Grep、Glob（不能看源代码）\n"
+            "- **严禁使用**: Write、Edit（不能修改文件）\n"
+            "- **严禁**: 启动/重启服务\n"
+            "- 你的工作是 **黑盒测试** — 只通过 HTTP 请求验证\n\n"
+            f"## 原始需求\n\n{self.requirement}\n\n"
+        )
+        if artifact_desc:
+            prompt += f"## 项目类型\n\n{artifact_desc}\n\n"
+        prompt += svc_section
+        if prep_summary:
+            prompt += (
+                f"## 环境准备（已完成）\n\n{prep_summary}\n\n"
+            )
+        prompt += (
+            f"## 待验证需求\n\n{requirements_block}\n\n"
+            + _contracts_section
+            + "## 测试要点\n\n"
+            "### 1. 逐个端点测试\n"
+            "- 对照 API 契约，用 curl 测试每个端点\n"
+            "- 包含正常请求和异常请求（缺少字段、错误格式等）\n\n"
+            "### 2. 请求/响应格式验证\n"
+            "- 请求 Content-Type 是否正确\n"
+            "- 响应 JSON 结构是否与契约一致\n"
+            "- 字段名和类型是否匹配\n\n"
+            "### 3. 状态码验证\n"
+            "- 成功请求返回正确的 2xx 状态码\n"
+            "- 错误请求返回正确的 4xx/5xx 状态码\n"
+            "- 认证失败返回 401/403\n\n"
+            "### 4. 认证流程\n"
+            "- 如果 API 需要认证，先测试认证端点获取 token\n"
+            "- 用 token 访问受保护端点\n"
+            "- 无 token 访问受保护端点应返回 401\n\n"
+            "### 5. 错误处理\n"
+            "- 发送畸形请求验证错误响应格式\n"
+            "- 访问不存在的端点验证 404\n\n"
+            "## 输出\n\n"
+            "用 **中文（简体中文）** 输出详细的 API 测试报告，包含：\n"
+            "1. 每个端点的测试结果（请求、响应、状态码）\n"
+            "2. 通过/失败统计\n"
+            "3. 发现的问题及具体错误信息\n"
+            "4. 修复建议\n\n"
+            "技术术语和代码可以保留英文。\n"
+        )
+
+        from claude_runner import ClaudeRunner
+        runner = ClaudeRunner(sse=self.sse)
+        mcp_json = self._build_cli_mcp_config(phase="api-validation")
+        result = await runner.run(
+            prompt,
+            cwd=self.workspace.repo_dir,
+            model=cli_config.get("model", ""),
+            max_turns=30, idle_timeout=300,
+            mcp_config=mcp_json,
+            api_key=cli_config.get("anthropic_api_key", ""),
+            base_url=cli_config.get("anthropic_base_url", ""),
+            phase="api-validation",
+            disable_thinking=cli_config.get("disable_thinking", False),
+        )
+        self._api_validation_usage = result.usage
+        return result.text
+
+    # ------------------------------------------------------------------
+    # Sub-validation: UX Validation
+    # ------------------------------------------------------------------
+
+    async def _run_ux_validation(
+        self,
+        cli_config: dict,
+        artifact_desc: str,
+        requirements_block: str,
+        prep_summary: str,
+    ) -> str:
+        """User experience validation via Playwright MCP (no source code).
+
+        Navigates pages, takes screenshots, checks console errors,
+        and tests interactive elements.
+
+        Returns:
+            UX validation report text.
+        """
+        self.sse.on_agent_status(
+            self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
+            message="UX 验证：使用 Playwright 进行用户体验测试...",
+        )
+
+        # Build service URLs section
+        svc_section = ""
+        if self._all_service_urls or self._service_url:
+            svc_lines = []
+            if self._all_service_urls:
+                for svc in self._all_service_urls:
+                    svc_lines.append(
+                        f"- **{svc['name']}**: {svc['url']}"
+                    )
+            elif self._service_url:
+                svc_lines.append(f"- **service**: {self._service_url}")
+            svc_section = (
+                "## Running Services (VERIFIED — USE THESE)\n\n"
+                "The following services are **already running** and "
+                "verified healthy:\n"
+                + "\n".join(svc_lines) + "\n\n"
+                "**Rules**:\n"
+                "- Do NOT start, restart, or rebuild any service\n"
+                "- Use the URLs above directly with Playwright\n\n"
+            )
+
+        prompt = (
+            "你是一名 UX 验证工程师。你的任务是用 Playwright 浏览器从"
+            "**真实用户视角** 验证交付物的用户体验。\n\n"
+            "## 绝对规则\n\n"
+            "⚠️ 工作区是 **只读的**（OS级强制）。\n"
+            "- **只允许使用**: Playwright MCP 工具（browser_navigate、"
+            "browser_snapshot、browser_take_screenshot、"
+            "browser_console_messages、browser_click、browser_type 等）\n"
+            "- **严禁使用**: Read、Grep、Glob（不能看源代码）\n"
+            "- **严禁使用**: Write、Edit、Bash\n"
+            "- **严禁**: 启动/重启服务\n"
+            "- 你是 **终端用户** — 只通过浏览器交互验证\n\n"
+            f"## 原始需求\n\n{self.requirement}\n\n"
+        )
+        if artifact_desc:
+            prompt += f"## 项目类型\n\n{artifact_desc}\n\n"
+        prompt += svc_section
+        if prep_summary:
+            prompt += (
+                f"## 环境准备（已完成）\n\n{prep_summary}\n\n"
+            )
+        prompt += (
+            f"## 待验证需求\n\n{requirements_block}\n\n"
+            "## 验证步骤（必须按顺序执行）\n\n"
+            "对每个服务 URL 和主要页面，**必须** 执行以下步骤：\n\n"
+            "**Step 1** (必须): "
+            "`mcp__playwright__browser_navigate` → 打开服务 URL\n"
+            "**Step 2** (必须): "
+            "`mcp__playwright__browser_snapshot` → 获取页面结构，"
+            "验证内容元素存在\n"
+            "**Step 3** (必须): "
+            "`mcp__playwright__browser_take_screenshot` → 保存视觉"
+            "证据（UX 评分必须依据）\n"
+            "**Step 4** (必须): "
+            "`mcp__playwright__browser_console_messages` → 检查 "
+            "JS 错误（**有任何 error = 扣分**）\n"
+            "**Step 5**: "
+            "`mcp__playwright__browser_click` / `browser_type` → "
+            "测试交互功能（按钮、表单、主题切换等）\n\n"
+            "⚠️ 跳过 Step 1-4 的任何一步 = UX 评分为 0%。\n"
+            "截图是唯一被接受的视觉证据。\n\n"
+            "## 检查要点\n\n"
+            "### 1. 页面可访问性\n"
+            "- 每个主要页面都能正常加载\n"
+            "- 无白屏、无 404\n\n"
+            "### 2. Console 错误检查（关键）\n"
+            "- **有任何 JS console error = 该页面 UX 不及格**\n"
+            "- 记录所有 console error 的完整信息\n\n"
+            "### 3. 视觉完整性\n"
+            "- 页面布局是否正确\n"
+            "- 组件是否正常渲染\n"
+            "- 响应式设计是否工作\n\n"
+            "### 4. 交互功能\n"
+            "- 按钮点击是否有响应\n"
+            "- 表单提交是否工作\n"
+            "- 导航链接是否正确跳转\n\n"
+            "### 5. 每个主要页面截图\n"
+            "- 对应用的每个主要页面/路由都截图\n"
+            "- 截图是 UX 评分的必要证据\n\n"
+            "## 输出\n\n"
+            "用 **中文（简体中文）** 输出详细的 UX 验证报告，包含：\n"
+            "1. 每个页面的访问结果和截图记录\n"
+            "2. Console 错误汇总\n"
+            "3. 交互功能测试结果\n"
+            "4. 视觉问题和改进建议\n\n"
+            "技术术语和代码可以保留英文。\n"
+        )
+
+        from claude_runner import ClaudeRunner
+        runner = ClaudeRunner(sse=self.sse)
+        mcp_json = self._build_cli_mcp_config(phase="ux-validation")
+        result = await runner.run(
+            prompt,
+            cwd=self.workspace.repo_dir,
+            model=cli_config.get("model", ""),
+            max_turns=30, idle_timeout=180,
+            mcp_config=mcp_json,
+            api_key=cli_config.get("anthropic_api_key", ""),
+            base_url=cli_config.get("anthropic_base_url", ""),
+            phase="ux-validation",
+            disable_thinking=cli_config.get("disable_thinking", False),
+        )
+        self._ux_validation_usage = result.usage
+        return result.text
+
+    # ------------------------------------------------------------------
+    # Merge validation reports
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _merge_validation_reports(
+        code_report: str,
+        api_report: str,
+        ux_report: str,
+    ) -> str:
+        """Merge three sub-validation reports into a single text.
+
+        Args:
+            code_report: Code review report text.
+            api_report: API test report text.
+            ux_report: UX validation report text.
+
+        Returns:
+            Combined report with section headers.
+        """
+        parts = []
+        parts.append("# 代码审查报告\n")
+        parts.append(code_report.strip() if code_report else "(代码审查未产出报告)")
+        parts.append("\n\n# API 接口测试报告\n")
+        parts.append(api_report.strip() if api_report else "(API 测试未产出报告)")
+        parts.append("\n\n# 用户体验验证报告\n")
+        parts.append(ux_report.strip() if ux_report else "(UX 验证未产出报告)")
+        return "\n".join(parts)
 
     # ------------------------------------------------------------------
     # MCP config for CLI runs
@@ -1469,6 +1721,10 @@ const {{ chromium }} = require('playwright');
         the **reflection** MCP server so that self-test / acceptance CLI
         processes have the same self-awareness and anti-loop capabilities
         as regular agents.
+
+        Playwright is only included for phases that need browser access:
+        ``ux-validation`` and ``acceptance-validation``.  Code review
+        and API testing phases get reflection only.
 
         Returns:
             JSON string suitable for ``claude --mcp-config``.
@@ -1495,19 +1751,18 @@ const {{ chromium }} = require('playwright');
             },
         }
 
-        # Playwright MCP — headless browser for acceptance validation
-        # Uses pre-installed @playwright/mcp + chromium in the container.
-        # env must include NODE_PATH so the MCP server process can find
-        # the globally-installed playwright module.
-        servers["playwright"] = {
-            "command": "npx",
-            "args": ["--no-install", "@playwright/mcp", "--headless"],
-            "env": {
-                "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
-                "NODE_PATH": "/usr/local/lib/node_modules",
-                "HOME": os.environ.get("HOME", "/home/node"),
-            },
-        }
+        # Playwright MCP — only for UX and legacy acceptance-validation
+        _playwright_phases = {"ux-validation", "acceptance-validation"}
+        if phase in _playwright_phases:
+            servers["playwright"] = {
+                "command": "npx",
+                "args": ["--no-install", "@playwright/mcp", "--headless"],
+                "env": {
+                    "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
+                    "NODE_PATH": "/usr/local/lib/node_modules",
+                    "HOME": os.environ.get("HOME", "/home/node"),
+                },
+            }
 
         return json.dumps({"mcpServers": servers}, ensure_ascii=False)
 
@@ -1847,6 +2102,13 @@ const {{ chromium }} = require('playwright');
                         "type": "string",
                         "enum": ["passed", "partial", "failed"],
                     },
+                    "api_score": {
+                        "type": "integer",
+                        "description": (
+                            "API test pass rate 0-100. "
+                            "Based on how many API endpoints passed testing."
+                        ),
+                    },
                     "ux_score": {
                         "type": "integer",
                         "description": "UX/visual quality score 0-100.",
@@ -1912,11 +2174,14 @@ const {{ chromium }} = require('playwright');
             "- Overall score 90-100 = passed, 50-89 = partial, 0-49 = failed\n"
             "- Runtime errors → overall < 40\n"
             "- Critical build failures → overall < 50\n"
+            "- api_score = percentage of API endpoints that passed testing\n"
             "- ux_score weighs 30% of overall\n"
             "- Non-functional features = failure, not 95%\n\n"
             "## Browser Evidence\n\n"
             "If report includes screenshots/page content → score UX normally.\n"
             "If ONLY code review + curl → ux_score 10-30.\n"
+            "If API test report shows endpoint results → set api_score "
+            "based on pass rate.\n"
         )
 
         try:
@@ -2563,14 +2828,17 @@ const {{ chromium }} = require('playwright');
         return artifact_desc
 
     @staticmethod
-    @staticmethod
     def _recalculate_score(acceptance: dict[str, Any]) -> None:
         """Deterministic score calculation from per-requirement data.
 
-        Formula:
-            requirement_avg = mean(per_requirement scores)  [70% weight]
-            ux_score        = acceptance.get("ux_score", 0) [30% weight]
-            overall         = 0.7 * requirement_avg + 0.3 * ux_score
+        Formula (with api_score):
+            requirement_avg = mean(per_requirement scores)  [40% weight]
+            api_score       = acceptance.get("api_score")   [30% weight]
+            ux_score        = from user_experience           [30% weight]
+            overall         = 0.4 * req_avg + 0.3 * api + 0.3 * ux
+
+        Fallback (no api_score):
+            overall = 0.7 * requirement_avg + 0.3 * ux_score
 
         If ux_score is missing (no browser validation), it defaults to 0
         and overall is capped at 70%.
@@ -2597,6 +2865,17 @@ const {{ chromium }} = require('playwright');
 
         req_avg = sum(req_scores) / len(req_scores)
 
+        # API score (0-100 or 0-1)
+        api_raw = acceptance.get("api_score")
+        has_api_score = (
+            api_raw is not None
+            and isinstance(api_raw, (int, float))
+        )
+        if has_api_score:
+            api_score = api_raw / 100.0 if api_raw > 1 else api_raw
+        else:
+            api_score = 0.0
+
         # UX score (from LLM, 0-100 or 0-1)
         # Tool schema returns user_experience: {score: N}, also check
         # legacy ux_score field.
@@ -2611,15 +2890,28 @@ const {{ chromium }} = require('playwright');
             ux_score = 0.0  # no UX validation evidence
 
         # Weighted overall.
-        # When UX evidence exists (even from curl/code-review without
-        # Playwright), use the full 70/30 formula.  Only cap at 70%
-        # when there is literally zero UX input (ux_raw is None).
-        if ux_raw is not None and ux_raw > 0:
-            overall = 0.7 * req_avg + 0.3 * ux_score
+        if has_api_score:
+            # New 3-dimension formula: 40% req + 30% api + 30% ux
+            if ux_raw is not None and ux_raw > 0:
+                overall = (
+                    0.4 * req_avg
+                    + 0.3 * api_score
+                    + 0.3 * ux_score
+                )
+            else:
+                # No UX evidence — cap at 70%
+                overall = min(
+                    0.4 * req_avg + 0.3 * api_score,
+                    0.70,
+                )
         else:
-            # No UX evidence at all — score purely on requirements
-            # but cap at 70% to signal missing visual validation.
-            overall = min(req_avg, 0.70)
+            # Fallback: legacy 70/30 formula (no api_score)
+            if ux_raw is not None and ux_raw > 0:
+                overall = 0.7 * req_avg + 0.3 * ux_score
+            else:
+                # No UX evidence at all — score purely on requirements
+                # but cap at 70% to signal missing visual validation.
+                overall = min(req_avg, 0.70)
 
         # Determine status
         if overall >= 0.90:
@@ -2636,9 +2928,9 @@ const {{ chromium }} = require('playwright');
         if abs(old_score - overall) > 0.02:
             logger.info(
                 "Score recalculated: LLM=%.0f%% → deterministic=%.0f%% "
-                "(req_avg=%.0f%%, ux=%.0f%%)",
+                "(req_avg=%.0f%%, api=%.0f%%, ux=%.0f%%)",
                 old_score * 100, overall * 100,
-                req_avg * 100, ux_score * 100,
+                req_avg * 100, api_score * 100, ux_score * 100,
             )
 
     @staticmethod

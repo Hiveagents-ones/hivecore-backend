@@ -12120,11 +12120,16 @@ async def _start_preview_proxy(
                     _auth, _ep,
                     os.environ.get("OSS_BUCKET", "pro-hive"),
                 )
+                _caddy_path = "/tmp/caddy"
                 _bkt.get_object_to_file(
                     "tools/caddy-linux-amd64",
-                    "/usr/local/bin/caddy",
+                    _caddy_path,
                 )
-                os.chmod("/usr/local/bin/caddy", 0o755)
+                os.chmod(_caddy_path, 0o755)
+                # Add to PATH so shutil.which finds it
+                os.environ["PATH"] = (
+                    "/tmp:" + os.environ.get("PATH", "")
+                )
                 logger.info("[PreviewProxy] Caddy installed from OSS")
         except Exception as exc:
             logger.warning(
