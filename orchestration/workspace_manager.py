@@ -181,8 +181,73 @@ class WorkspaceManager:
         # Backward compat: first repo created becomes the default
         if not self.delivery_repo:
             self.delivery_repo = bare_path
+
+        # Install pre-receive hook: reject pushes from unauthorized
+        # agents.  The hook reads an allowed_agents file that gets
+        # updated when create_agent_clone assigns repos.
+        self._install_repo_access_hook(bare_path)
+
         logger.info("Delivery repo '%s' created at %s", name, bare_path)
         return bare_path
+
+    def _install_repo_access_hook(self, bare_path: str) -> None:
+        """Install a pre-receive hook that checks pusher identity.
+
+        Checks the committer email of incoming commits against an
+        allowed_agents file.  This is a best-effort guard — the
+        authoritative enforcement is in ensure_all_pushed.
+        """
+        hooks_dir = os.path.join(bare_path, "hooks")
+        os.makedirs(hooks_dir, exist_ok=True)
+        hook_path = os.path.join(hooks_dir, "pre-receive")
+        allowed_file = os.path.join(bare_path, "allowed_agents")
+        with open(hook_path, "w") as f:
+            f.write(
+                "#!/bin/sh\n"
+                f'ALLOWED="{allowed_file}"\n'
+                '[ ! -f "$ALLOWED" ] && exit 0\n'
+                "# Check each pushed commit's committer\n"
+                'while read old new ref; do\n'
+                '  [ "$new" = "0000000000000000000000000000000000000000" ] '
+                "&& continue\n"
+                '  if [ "$old" = "0000000000000000000000000000000000000000" ]'
+                "; then\n"
+                '    COMMITS=$(git rev-list "$new")\n'
+                "  else\n"
+                '    COMMITS=$(git rev-list "$old..$new")\n'
+                "  fi\n"
+                '  for commit in $COMMITS; do\n'
+                '    EMAIL=$(git log -1 --format="%ce" "$commit")\n'
+                '    AGENT=$(echo "$EMAIL" | sed "s/@hivecore//")\n'
+                '    if ! grep -qF "$AGENT" "$ALLOWED" 2>/dev/null; then\n'
+                '      echo "REJECTED: $AGENT not authorized for this repo"\n'
+                '      echo "Allowed: $(cat $ALLOWED 2>/dev/null)"\n'
+                "      exit 1\n"
+                "    fi\n"
+                "  done\n"
+                "done\n"
+                "exit 0\n"
+            )
+        os.chmod(hook_path, 0o755)
+
+    def _update_repo_access(
+        self, repo_name: str, agent_id: str,
+    ) -> None:
+        """Add an agent to a repo's allowed_agents list."""
+        bare = self._delivery_repos.get(repo_name)
+        if not bare:
+            return
+        allowed_file = os.path.join(bare, "allowed_agents")
+        existing: set[str] = set()
+        if os.path.isfile(allowed_file):
+            with open(allowed_file) as f:
+                existing = {
+                    line.strip() for line in f if line.strip()
+                }
+        if agent_id not in existing:
+            existing.add(agent_id)
+            with open(allowed_file, "w") as f:
+                f.write("\n".join(sorted(existing)) + "\n")
 
     def create_agent_clone(
         self,
@@ -284,6 +349,10 @@ class WorkspaceManager:
 
         self._clones[agent_id] = agent_root
         self._agent_repos[agent_id] = repo_names
+
+        # Register this agent in each repo's access control list
+        for rname in repo_names:
+            self._update_repo_access(rname, agent_id)
 
         # Symlink shared contracts into clone for easy agent access
         self._link_shared_contracts(agent_root)
