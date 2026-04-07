@@ -417,10 +417,10 @@ class AcceptanceValidator:
             prep_summary = prep_result["summary"]
 
         # ── Deterministic Playwright screenshots ──────────────
-        # Capture page screenshots + console errors + HTML before
-        # handing to LLM.  This ensures ux evidence exists even if
-        # the LLM fails to use Playwright MCP tools.
-        browser_evidence = await self._capture_browser_evidence()
+        # Skipped: ux-validation now has its own Playwright MCP
+        # and captures evidence directly.  The old deterministic
+        # script only captured primary_url (often the backend API)
+        # which produced useless screenshots.
 
         # ── Make workspace read-only (OS-level enforcement) ───
         # disallowed_tools is unreliable — LLM can bypass via Bash.
@@ -432,7 +432,6 @@ class AcceptanceValidator:
             full_text = await self._run_validation_phase(
                 cli_config, file_list, artifact_desc,
                 requirements_block, prep_summary,
-                browser_evidence=browser_evidence,
             )
         except asyncio.TimeoutError:
             logger.warning("Acceptance validation timed out")
@@ -1278,7 +1277,6 @@ const {{ chromium }} = require('playwright');
         artifact_desc: str,
         requirements_block: str,
         prep_summary: str,
-        browser_evidence: str = "",
     ) -> str:
         """Run three-phase validation: code review, API testing, UX.
 
