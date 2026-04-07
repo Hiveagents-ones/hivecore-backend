@@ -760,7 +760,18 @@ class AcceptanceValidator:
         prep_prompt += (
             f"## Files in Project\n\n{file_list}\n\n"
         )
-        if self._service_url:
+        if self._all_service_urls:
+            svc_lines = [
+                f"- **{svc['name']}**: {svc['url']}"
+                for svc in self._all_service_urls
+            ]
+            prep_prompt += (
+                "## Running Services\n\n"
+                "The following services are **ALREADY running**. "
+                "Do NOT kill, restart, or modify them.\n"
+                + "\n".join(svc_lines) + "\n\n"
+            )
+        elif self._service_url:
             prep_prompt += (
                 f"## Running Service\n\n"
                 f"The service is ALREADY running at **{self._service_url}**. "
@@ -788,7 +799,15 @@ class AcceptanceValidator:
             "- pip must include `--break-system-packages`\n\n"
             "### Step 3: Verify readiness\n"
         )
-        if self._service_url:
+        if self._all_service_urls:
+            verify_cmds = " && ".join(
+                f'curl -sf {svc["url"]} >/dev/null && echo "{svc["name"]} OK"'
+                for svc in self._all_service_urls
+            )
+            prep_prompt += (
+                f"Verify all services: `{verify_cmds}`\n\n"
+            )
+        elif self._service_url:
             prep_prompt += (
                 f"Run `curl -sf {self._service_url}` to confirm "
                 "the service is reachable.\n\n"
