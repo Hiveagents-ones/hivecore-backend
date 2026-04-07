@@ -910,21 +910,14 @@ class AcceptanceValidator:
         Supports: npm/yarn/pnpm (Node.js), pip (Python), bundler (Ruby).
         Runs before the LLM prep phase to ensure a reliable baseline.
 
-        Scans both the repo root and immediate subdirectories (e.g.
-        ``frontend/``, ``backend/``) so multi-repo deliveries get
-        their dependencies installed too.
+        Note: Only installs in the delivery root.  Multi-repo sub-
+        directories (frontend/, backend/) are NOT rebuilt here — the
+        orchestrator reuses build artifacts from agent workspaces.
         """
         repo_dir = self.workspace.repo_dir
+        steps: list[str] = []
 
-        # Collect directories to scan: root + immediate subdirs
-        dirs_to_scan = [repo_dir]
-        try:
-            for entry in os.scandir(repo_dir):
-                if entry.is_dir() and not entry.name.startswith("."):
-                    dirs_to_scan.append(entry.path)
-        except OSError:
-            pass
-
+        # Detect and install based on manifest files
         _MIRROR = "--registry https://registry.npmmirror.com"
         manifests = {
             "package-lock.json": f"npm ci --ignore-scripts {_MIRROR} 2>/dev/null || npm install --ignore-scripts {_MIRROR} 2>/dev/null || true",
@@ -935,43 +928,27 @@ class AcceptanceValidator:
             "Pipfile": "pip3 install --break-system-packages pipenv 2>/dev/null && pipenv install 2>/dev/null || true",
             "Gemfile": "bundle install 2>/dev/null || true",
         }
+        for manifest, cmd in manifests.items():
+            path = os.path.join(repo_dir, manifest)
+            if os.path.exists(path):
+                steps.append(cmd)
+                break  # Use the most specific match
 
-        for scan_dir in dirs_to_scan:
-            for manifest, cmd in manifests.items():
-                path = os.path.join(scan_dir, manifest)
-                if os.path.exists(path):
-                    logger.info(
-                        "Auto-install deps in %s (%s)",
-                        os.path.basename(scan_dir) or "root",
-                        manifest,
-                    )
-                    try:
-                        proc = await asyncio.create_subprocess_shell(
-                            cmd,
-                            cwd=scan_dir,
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE,
-                        )
-                        await asyncio.wait_for(
-                            proc.wait(), timeout=120,
-                        )
-                        logger.info(
-                            "Auto-install deps done in %s (rc=%s)",
-                            os.path.basename(scan_dir) or "root",
-                            proc.returncode,
-                        )
-                    except asyncio.TimeoutError:
-                        logger.warning(
-                            "Auto-install deps timed out in %s",
-                            os.path.basename(scan_dir) or "root",
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "Auto-install deps failed in %s: %s",
-                            os.path.basename(scan_dir) or "root",
-                            exc,
-                        )
-                    break  # Use the most specific match per directory
+        if not steps:
+            return
+
+        script = " && ".join(steps)
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                script,
+                cwd=repo_dir,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.wait()
+            logger.info("Auto-install deps done (rc=%s)", proc.returncode)
+        except Exception as exc:
+            logger.warning("Auto-install deps failed: %s", exc)
 
     async def _check_playwright(self) -> str:
         """Deterministic check: is Playwright + Chromium available?

@@ -10913,21 +10913,44 @@ class ContainerOrchestrator:
     # Phase F: Build + S3 upload
     # ------------------------------------------------------------------
 
-    def _build_frontend_if_needed(self, repo_dir: str) -> str | None:
-        """Detect and build frontend projects before upload.
+    def _build_frontend_if_needed(self, repo_dir: str) -> str | None:  # noqa: C901
+        """Find or build frontend project output for upload.
 
-        Checks for package.json with a ``build`` script. If found,
-        runs ``npm install && npm run build`` and returns the path to
-        the build output directory (``dist/`` or ``build/``).
+        First checks agent workspaces for existing build output
+        (agents already ran ``npm run build`` during verify).
+        Only falls back to building in delivery if no pre-built
+        output is found.
 
         Args:
-            repo_dir: Root directory of the project.
+            repo_dir: Root directory of the delivery project.
 
         Returns:
             Path to the build output directory, or None if no build
             was needed or if the build failed.
         """
-        # Find package.json — could be at root or in a subdirectory
+        import glob as _glob
+
+        # ── Step 1: Look for pre-built output in agent workspaces ──
+        # Agents already built during /verify. Reuse their dist/
+        # instead of rebuilding in delivery (which lacks node_modules).
+        out_dirs = ["dist", "build", "out", ".next/out"]
+        agent_workspace_pattern = "/workspace/agent-*/*/{}".format  # noqa
+        for out_dir in out_dirs:
+            for pattern in [
+                f"/workspace/agent-*/{out_dir}",
+                f"/workspace/agent-*/frontend/{out_dir}",
+                f"/workspace/agent-*/client/{out_dir}",
+            ]:
+                matches = sorted(_glob.glob(pattern))
+                if matches:
+                    best = matches[-1]  # latest
+                    logger.info(
+                        "Reusing agent build output at %s "
+                        "(skipping delivery rebuild)", best,
+                    )
+                    return best
+
+        # ── Step 2: Check if delivery has a buildable frontend ─────
         pkg_path = None
         for candidate in [
             os.path.join(repo_dir, "package.json"),
@@ -10991,8 +11014,8 @@ class ContainerOrchestrator:
                 return None
 
             # Detect output directory
-            for out_dir in ["dist", "build", "out", ".next/out"]:
-                candidate = os.path.join(pkg_dir, out_dir)
+            for out_dir_name in out_dirs:
+                candidate = os.path.join(pkg_dir, out_dir_name)
                 if os.path.isdir(candidate):
                     logger.info(
                         "Build succeeded, output at %s", candidate,
