@@ -1716,21 +1716,27 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
     @extend_schema(
         summary="搜索文件",
-        description="按文件名关键词搜索，支持按项目筛选。",
+        description=(
+            "按文件名关键词搜索，支持按项目、来源、文件类型筛选。\n"
+            "关键词参数: `q` 或 `name`（二选一）。"
+        ),
         tags=["文件管理"],
         responses={200: FileSerializer(many=True)},
     )
     @action(detail=False, methods=["get"])
     def search(self, request):
         """Search files by name."""
-        query = request.query_params.get("q", "")
+        query = request.query_params.get("q") or request.query_params.get("name", "")
         project_id = request.query_params.get("project")
         source = request.query_params.get("source")
+        file_type = request.query_params.get("file_type")
         files = self.get_queryset().filter(name__icontains=query)
         if project_id:
             files = files.filter(project_id=project_id)
         if source:
             files = files.filter(source=source)
+        if file_type:
+            files = files.filter(file_type=file_type)
         serializer = self.get_serializer(files, many=True)
         return Response(serializer.data)
 
