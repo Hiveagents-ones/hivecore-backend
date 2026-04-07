@@ -10913,121 +10913,106 @@ class ContainerOrchestrator:
     # Phase F: Build + S3 upload
     # ------------------------------------------------------------------
 
-    def _build_frontend_if_needed(self, repo_dir: str) -> str | None:  # noqa: C901
-        """Find or build frontend project output for upload.
+    def _build_frontend_if_needed(self, repo_dir: str) -> str | None:
+        """Find frontend build output from agent workspaces.
 
-        First checks agent workspaces for existing build output
-        (agents already ran ``npm run build`` during verify).
-        Only falls back to building in delivery if no pre-built
-        output is found.
+        Agents already ran ``npm run build`` (or equivalent) during
+        their /verify phase.  This method scans agent workspaces for
+        existing build output directories rather than rebuilding in
+        delivery (which lacks node_modules / devDependencies).
+
+        Scans startup manifests to find the correct workspace and
+        build directory, falling back to common directory name
+        patterns if manifests don't specify.
 
         Args:
             repo_dir: Root directory of the delivery project.
 
         Returns:
-            Path to the build output directory, or None if no build
-            was needed or if the build failed.
+            Path to the build output directory, or None if not found.
         """
         import glob as _glob
 
-        # ── Step 1: Look for pre-built output in agent workspaces ──
-        # Agents already built during /verify. Reuse their dist/
-        # instead of rebuilding in delivery (which lacks node_modules).
-        out_dirs = ["dist", "build", "out", ".next/out"]
-        agent_workspace_pattern = "/workspace/agent-*/*/{}".format  # noqa
-        for out_dir in out_dirs:
-            for pattern in [
-                f"/workspace/agent-*/{out_dir}",
-                f"/workspace/agent-*/frontend/{out_dir}",
-                f"/workspace/agent-*/client/{out_dir}",
-            ]:
-                matches = sorted(_glob.glob(pattern))
-                if matches:
-                    best = matches[-1]  # latest
+        # ── Step 1: Read startup manifests to find build info ──
+        # Manifests contain cwd and build commands — use them to
+        # locate the correct workspace and infer build output.
+        manifest_pattern = os.path.join(
+            self._shared_dir, "startup_*.json",
+        )
+        for manifest_path in sorted(_glob.glob(manifest_pattern)):
+            try:
+                with open(manifest_path) as f:
+                    data = json.load(f)
+                for svc in data.get("services", []):
+                    svc_type = svc.get("type", "").lower()
+                    svc_name = svc.get("name", "").lower()
+                    build_cmd = svc.get("build", "")
+                    cwd = svc.get("cwd", "")
+                    # Only care about frontend-like services
+                    if not (
+                        svc_type == "frontend"
+                        or "frontend" in svc_name
+                        or "vite" in build_cmd.lower()
+                        or "next" in build_cmd.lower()
+                        or "react" in build_cmd.lower()
+                        or "vue" in build_cmd.lower()
+                    ):
+                        continue
+                    # Resolve cwd to absolute path
+                    if cwd and not os.path.isabs(cwd):
+                        # cwd is relative to the agent workspace
+                        # Try to find the agent workspace from manifest name
+                        # e.g. startup_Agent-365-1-xxx.json → agent-Agent-365-1-xxx
+                        base = os.path.basename(manifest_path)
+                        agent_id = base.replace("startup_", "").replace(".json", "")
+                        workspace = f"/workspace/agent-{agent_id}"
+                        if not os.path.isdir(workspace):
+                            workspace = f"/workspace/{agent_id}"
+                        abs_cwd = os.path.join(workspace, cwd)
+                    elif cwd:
+                        abs_cwd = cwd
+                    else:
+                        continue
+                    # Check for build output in that directory
+                    for out_dir in [
+                        "dist", "build", "out", ".next", ".output",
+                        "public", "_site", "storybook-static",
+                    ]:
+                        candidate = os.path.join(abs_cwd, out_dir)
+                        if os.path.isdir(candidate):
+                            logger.info(
+                                "Found agent build output at %s "
+                                "(from manifest %s)",
+                                candidate,
+                                os.path.basename(manifest_path),
+                            )
+                            return candidate
+            except (json.JSONDecodeError, OSError):
+                continue
+
+        # ── Step 2: Fallback — scan all agent workspaces ──────
+        # If manifests didn't help, glob for common output dirs.
+        for out_dir in ["dist", "build", "out"]:
+            matches = sorted(_glob.glob(
+                f"/workspace/agent-*/**/{out_dir}",
+                recursive=True,
+            ))
+            # Filter to directories that look like build output
+            # (contain index.html or assets/)
+            for m in reversed(matches):
+                if not os.path.isdir(m):
+                    continue
+                has_index = os.path.isfile(os.path.join(m, "index.html"))
+                has_assets = os.path.isdir(os.path.join(m, "assets"))
+                if has_index or has_assets:
                     logger.info(
-                        "Reusing agent build output at %s "
-                        "(skipping delivery rebuild)", best,
+                        "Found agent build output at %s (glob fallback)",
+                        m,
                     )
-                    return best
+                    return m
 
-        # ── Step 2: Check if delivery has a buildable frontend ─────
-        pkg_path = None
-        for candidate in [
-            os.path.join(repo_dir, "package.json"),
-            os.path.join(repo_dir, "frontend", "package.json"),
-            os.path.join(repo_dir, "client", "package.json"),
-        ]:
-            if os.path.isfile(candidate):
-                pkg_path = candidate
-                break
-
-        if not pkg_path:
-            return None
-
-        try:
-            import json as _json
-            import subprocess
-
-            with open(pkg_path) as f:
-                pkg = _json.load(f)
-
-            scripts = pkg.get("scripts", {})
-            if "build" not in scripts:
-                logger.info("package.json has no build script, skipping build")
-                return None
-
-            pkg_dir = os.path.dirname(pkg_path)
-            logger.info("Detected frontend project at %s, running build", pkg_dir)
-
-            self.sse.on_progress(
-                phase="building",
-                message="Building frontend project for delivery...",
-            )
-
-            # npm install
-            result = subprocess.run(
-                ["npm", "install", "--prefer-offline", "--no-audit",
-                 "--no-fund"],
-                cwd=pkg_dir,
-                capture_output=True, text=True, timeout=120,
-                env={**os.environ, "NODE_ENV": "production"},
-            )
-            if result.returncode != 0:
-                logger.warning(
-                    "npm install failed (exit %d): %s",
-                    result.returncode, result.stderr[:500],
-                )
-                return None
-
-            # npm run build
-            result = subprocess.run(
-                ["npm", "run", "build"],
-                cwd=pkg_dir,
-                capture_output=True, text=True, timeout=180,
-                env={**os.environ, "NODE_ENV": "production"},
-            )
-            if result.returncode != 0:
-                logger.warning(
-                    "npm run build failed (exit %d): %s",
-                    result.returncode, result.stderr[:500],
-                )
-                return None
-
-            # Detect output directory
-            for out_dir_name in out_dirs:
-                candidate = os.path.join(pkg_dir, out_dir_name)
-                if os.path.isdir(candidate):
-                    logger.info(
-                        "Build succeeded, output at %s", candidate,
-                    )
-                    return candidate
-
-            logger.warning("Build succeeded but no output directory found")
-            return None
-
-        except Exception as exc:
-            logger.warning("Frontend build failed: %s", exc)
-            return None
+        logger.info("No pre-built frontend output found in agent workspaces")
+        return None
 
     async def _upload_to_s3(
         self,
