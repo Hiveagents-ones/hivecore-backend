@@ -368,6 +368,7 @@ class FileSerializer(serializers.ModelSerializer):
             "project",
             "folder",
             "name",
+            "source",
             "file_type",
             "size",
             "mime_type",

@@ -737,6 +737,11 @@ class Folder(models.Model):
 class File(models.Model):
     """File model for file management."""
 
+    class Source(models.TextChoices):
+        USER_UPLOAD = "user_upload", "User Upload"
+        EXECUTION = "execution", "Execution"
+        DESIGN = "design", "Design"
+
     class FileType(models.TextChoices):
         DOCUMENT = "document", "Document"
         IMAGE = "image", "Image"
@@ -763,6 +768,10 @@ class File(models.Model):
         related_name="files", verbose_name="Parent folder"
     )
     name = models.CharField(max_length=200, verbose_name="File name")
+    source = models.CharField(
+        max_length=20, choices=Source.choices, default=Source.USER_UPLOAD,
+        db_index=True, verbose_name="File source",
+    )
     file_type = models.CharField(
         max_length=20, choices=FileType.choices, default=FileType.OTHER
     )

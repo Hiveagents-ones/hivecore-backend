@@ -1705,7 +1705,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
     queryset = File.objects.all()
     serializer_class = FileSerializer
-    filterset_fields = ["project", "folder", "file_type"]
+    filterset_fields = ["project", "folder", "file_type", "source"]
 
     # 可预览文件的类型和扩展名
     PREVIEWABLE_FILE_TYPES = ["document", "spreadsheet", "presentation"]
@@ -1725,9 +1725,12 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         """Search files by name."""
         query = request.query_params.get("q", "")
         project_id = request.query_params.get("project")
+        source = request.query_params.get("source")
         files = self.get_queryset().filter(name__icontains=query)
         if project_id:
             files = files.filter(project_id=project_id)
+        if source:
+            files = files.filter(source=source)
         serializer = self.get_serializer(files, many=True)
         return Response(serializer.data)
 
