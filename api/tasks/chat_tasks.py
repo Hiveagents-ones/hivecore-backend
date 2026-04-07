@@ -13,6 +13,47 @@ from celery import shared_task
 logger = logging.getLogger(__name__)
 
 
+def _run_async_in_celery(coro):
+    """Run an async coroutine safely inside a Celery task.
+
+    Handles both gevent-patched and prefork workers:
+    - gevent: spawns a daemon thread with its own event loop to avoid
+      conflicts with gevent's hub.
+    - prefork: creates a local event loop without polluting global state.
+    """
+    import asyncio
+
+    try:
+        import gevent  # noqa: F401
+        from gevent.event import AsyncResult as _GResult
+        import threading
+
+        gr = _GResult()
+
+        def _run():
+            loop = asyncio.new_event_loop()
+            try:
+                result = loop.run_until_complete(coro)
+                gr.set(result)
+            except Exception as exc:
+                gr.set_exception(exc)
+            finally:
+                loop.close()
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        return gr.get(timeout=1500)
+    except ImportError:
+        # Not running under gevent — use asyncio directly.
+        # Do NOT call asyncio.set_event_loop() to avoid polluting
+        # process-global state in prefork workers.
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            loop.close()
+
+
 def _save_single_requirement(conversation, req_data):
     """Save or update a single requirement to DB and return its serialised form.
 
@@ -1226,8 +1267,6 @@ def _handle_design_prototype(
         pub:
             Callable ``pub(event_type, data)`` for Centrifugo publishing.
     """
-    import asyncio
-
     from api.models import Project
 
     action = decisions.get('prototype_action', 'create')
@@ -1311,40 +1350,36 @@ def _handle_design_prototype(
 
         pub('design_start', {'action': action, 'instructions': instructions})
 
-        # Run the async generator synchronously
-        loop = asyncio.new_event_loop()
-        try:
-            async def _drain():
-                async for resp in design_prototype_tool(
-                    action=action,
-                    instructions=instructions,
-                    conversation_id=str(conversation.id),
-                    project_id=project_id,
-                    tenant_id=resolved_tenant_id or '',
-                    session_id=session_id,
-                ):
-                    if resp.content == "design_session_ready" and resp.metadata:
-                        ready_session_id = resp.metadata.get('session_id')
-                        logger.info("[chat_task] design_session_ready session_id=%s", ready_session_id)
-                        pub('design_session_ready', {'session_id': ready_session_id, 'action': action})
-                    elif resp.is_last:
-                        design_data = {
-                            'content': resp.content,
-                            'session_id': resp.metadata.get('session_id') if resp.metadata else None,
-                            'epgz_url': resp.metadata.get('epgz_url') if resp.metadata else None,
-                        }
-                        logger.info(
-                            "[chat_task] design_done session_id=%s, epgz_url=%s",
-                            design_data.get('session_id'),
-                            (design_data.get('epgz_url') or '')[:50],
-                        )
-                        pub('design_done', design_data)
-                    else:
-                        pub('design_operation', {'operation': resp.content})
+        # Run the async generator synchronously (gevent-safe)
+        async def _drain():
+            async for resp in design_prototype_tool(
+                action=action,
+                instructions=instructions,
+                conversation_id=str(conversation.id),
+                project_id=project_id,
+                tenant_id=resolved_tenant_id or '',
+                session_id=session_id,
+            ):
+                if resp.content == "design_session_ready" and resp.metadata:
+                    ready_session_id = resp.metadata.get('session_id')
+                    logger.info("[chat_task] design_session_ready session_id=%s", ready_session_id)
+                    pub('design_session_ready', {'session_id': ready_session_id, 'action': action})
+                elif resp.is_last:
+                    design_data = {
+                        'content': resp.content,
+                        'session_id': resp.metadata.get('session_id') if resp.metadata else None,
+                        'epgz_url': resp.metadata.get('epgz_url') if resp.metadata else None,
+                    }
+                    logger.info(
+                        "[chat_task] design_done session_id=%s, epgz_url=%s",
+                        design_data.get('session_id'),
+                        (design_data.get('epgz_url') or '')[:50],
+                    )
+                    pub('design_done', design_data)
+                else:
+                    pub('design_operation', {'operation': resp.content})
 
-            loop.run_until_complete(_drain())
-        finally:
-            loop.close()
+        _run_async_in_celery(_drain())
 
     except ImportError as e:
         logger.warning("[chat_task] Design tools not available: %s", e)
@@ -1379,8 +1414,6 @@ def design_prototype_task(
         instructions: Design instructions text.
         chat_channel: Chat Centrifugo channel for design_session_ready fallback.
     """
-    import asyncio
-
     from observability.centrifugo import get_centrifugo_client
 
     cf_client = get_centrifugo_client()
@@ -1406,44 +1439,40 @@ def design_prototype_task(
                 status="generating",
             )
 
-        loop = asyncio.new_event_loop()
-        try:
-            async def _drain():
-                async for resp in design_prototype_tool(
-                    action=action,
-                    instructions=instructions,
-                    conversation_id=str(conversation_id),
-                    project_id=project_id,
-                    tenant_id=tenant_id,
-                    session_id=session_id,
-                ):
-                    if resp.content == "design_session_ready" and resp.metadata:
-                        ready_session_id = resp.metadata.get('session_id')
-                        logger.info("[design_task] design_session_ready session_id=%s", ready_session_id)
-                        # Notify frontend via chat channel (if session wasn't pre-created)
-                        pub_chat('design_session_ready', {
-                            'session_id': ready_session_id,
-                            'action': action,
-                        })
-                    elif resp.is_last:
-                        design_data = {
-                            'content': resp.content,
-                            'session_id': resp.metadata.get('session_id') if resp.metadata else None,
-                            'epgz_url': resp.metadata.get('epgz_url') if resp.metadata else None,
-                        }
-                        logger.info(
-                            "[design_task] design_done session_id=%s, epgz_url=%s",
-                            design_data.get('session_id'),
-                            (design_data.get('epgz_url') or '')[:50],
-                        )
-                        # Notify via chat channel so frontend knows design is complete
-                        pub_chat('design_done', design_data)
-                    # design_operation events are published by design_prototype_tool
-                    # directly to design:{sessionId} via publish_design_operation
+        async def _drain():
+            async for resp in design_prototype_tool(
+                action=action,
+                instructions=instructions,
+                conversation_id=str(conversation_id),
+                project_id=project_id,
+                tenant_id=tenant_id,
+                session_id=session_id,
+            ):
+                if resp.content == "design_session_ready" and resp.metadata:
+                    ready_session_id = resp.metadata.get('session_id')
+                    logger.info("[design_task] design_session_ready session_id=%s", ready_session_id)
+                    # Notify frontend via chat channel (if session wasn't pre-created)
+                    pub_chat('design_session_ready', {
+                        'session_id': ready_session_id,
+                        'action': action,
+                    })
+                elif resp.is_last:
+                    design_data = {
+                        'content': resp.content,
+                        'session_id': resp.metadata.get('session_id') if resp.metadata else None,
+                        'epgz_url': resp.metadata.get('epgz_url') if resp.metadata else None,
+                    }
+                    logger.info(
+                        "[design_task] design_done session_id=%s, epgz_url=%s",
+                        design_data.get('session_id'),
+                        (design_data.get('epgz_url') or '')[:50],
+                    )
+                    # Notify via chat channel so frontend knows design is complete
+                    pub_chat('design_done', design_data)
+                # design_operation events are published by design_prototype_tool
+                # directly to design:{sessionId} via publish_design_operation
 
-            loop.run_until_complete(_drain())
-        finally:
-            loop.close()
+        _run_async_in_celery(_drain())
 
     except ImportError as e:
         logger.warning("[design_task] Design tools not available: %s", e)

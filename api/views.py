@@ -1658,6 +1658,7 @@ class FolderViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     """ViewSet for Folder CRUD operations.
 
     Tenant-isolated through project relationship.
+    When project is NULL, folders are isolated per user via created_by.
     """
 
     queryset = Folder.objects.all()
@@ -1667,6 +1668,25 @@ class FolderViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         if self.action == "list":
             return FolderListSerializer
         return FolderSerializer
+
+    def get_queryset(self):
+        """Filter by tenant (via project) and by user for personal folders."""
+        from django.db.models import Q
+
+        qs = super().get_queryset()
+        user = self.request.user
+        if user.is_authenticated:
+            # Personal folders (project=null) are only visible to their creator
+            qs = qs.filter(
+                Q(project__isnull=False) | Q(created_by=user),
+            )
+        return qs
+
+    def perform_create(self, serializer):
+        """Auto-set created_by to the current user."""
+        serializer.save(
+            created_by=self.request.user if self.request.user.is_authenticated else None,
+        )
 
 
 @extend_schema_view(
@@ -1789,7 +1809,8 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         description=(
             "创建待上传的 File 记录，返回预签名 PUT URL。\n"
             "客户端使用该 URL 直接上传文件到云存储，上传完成后调用 confirm-upload 确认。\n\n"
-            "**配额校验**：会检查单文件大小限制和租户总存储配额，超限返回 403。"
+            "**配额校验**：会检查单文件大小限制和租户总存储配额，超限返回 403。\n"
+            "conversation_id 和 folder 均为可选，不传则作为用户个人文件上传。"
         ),
         tags=["文件管理"],
         request={
@@ -1799,9 +1820,10 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     "filename": {"type": "string", "description": "原始文件名"},
                     "content_type": {"type": "string", "description": "MIME 类型"},
                     "size": {"type": "integer", "description": "文件大小（字节）"},
-                    "conversation_id": {"type": "integer", "description": "所属对话 ID"},
+                    "conversation_id": {"type": "integer", "description": "所属对话 ID（可选）"},
+                    "folder": {"type": "integer", "description": "目标文件夹 ID（可选）"},
                 },
-                "required": ["filename", "content_type", "size", "conversation_id"],
+                "required": ["filename", "content_type", "size"],
             }
         },
         responses={
@@ -1827,17 +1849,12 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         filename = request.data.get("filename")
         content_type = request.data.get("content_type", "application/octet-stream")
         size = request.data.get("size", 0)
-        conversation_id = request.data.get("conversation_id")
+        conversation_id = request.data.get("conversation_id")  # optional
+        folder_id = request.data.get("folder")  # optional
 
         if not filename:
             return Response(
                 {"error": "filename is required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if not conversation_id:
-            return Response(
-                {"error": "conversation_id is required"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -1863,17 +1880,36 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     {"error": msg}, status=status.HTTP_403_FORBIDDEN,
                 )
 
-        # Get conversation to find project
-        try:
-            conversation = Conversation.objects.get(id=conversation_id)
-        except Conversation.DoesNotExist:
-            return Response(
-                {"error": "Conversation not found"},
-                status=status.HTTP_404_NOT_FOUND,
-            )
+        # Resolve project from conversation (if provided)
+        project = None
+        if conversation_id:
+            try:
+                conversation = Conversation.objects.get(id=conversation_id)
+                project = conversation.project
+            except Conversation.DoesNotExist:
+                return Response(
+                    {"error": "Conversation not found"},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+        # Resolve folder (if provided)
+        folder = None
+        if folder_id:
+            try:
+                folder = Folder.objects.get(id=folder_id)
+            except Folder.DoesNotExist:
+                return Response(
+                    {"error": "Folder not found"},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
 
         # Generate S3 key
-        s3_key = generate_upload_key(conversation_id, filename)
+        user_id = request.user.id if request.user.is_authenticated else None
+        s3_key = generate_upload_key(
+            filename,
+            conversation_id=conversation_id,
+            user_id=user_id,
+        )
 
         # Generate presigned URL
         upload_url = generate_presigned_upload_url(s3_key, content_type)
@@ -1888,7 +1924,8 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
         # Create pending File record with s3_key field
         file_obj = File.objects.create(
-            project=conversation.project,
+            project=project,
+            folder=folder,
             name=filename,
             file_type=file_type,
             size=size,
@@ -1973,7 +2010,8 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         description=(
             "用于大文件上传。创建待上传的 File 记录，返回分片上传所需信息。\n"
             "流程：init → presign（获取各分片 URL）→ complete（合并）。\n\n"
-            "**配额校验**：会检查单文件大小限制和租户总存储配额，超限返回 403。"
+            "**配额校验**：会检查单文件大小限制和租户总存储配额，超限返回 403。\n"
+            "conversation_id 和 folder 均为可选，不传则作为用户个人文件上传。"
         ),
         tags=["文件管理"],
         request={
@@ -1983,9 +2021,10 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     "filename": {"type": "string", "description": "原始文件名"},
                     "content_type": {"type": "string", "description": "MIME 类型"},
                     "size": {"type": "integer", "description": "文件大小（字节）"},
-                    "conversation_id": {"type": "integer", "description": "所属对话 ID"},
+                    "conversation_id": {"type": "integer", "description": "所属对话 ID（可选）"},
+                    "folder": {"type": "integer", "description": "目标文件夹 ID（可选）"},
                 },
-                "required": ["filename", "content_type", "size", "conversation_id"],
+                "required": ["filename", "content_type", "size"],
             }
         },
         responses={
@@ -2016,17 +2055,12 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         filename = request.data.get("filename")
         content_type = request.data.get("content_type", "application/octet-stream")
         size = request.data.get("size", 0)
-        conversation_id = request.data.get("conversation_id")
+        conversation_id = request.data.get("conversation_id")  # optional
+        folder_id = request.data.get("folder")  # optional
 
         if not filename:
             return Response(
                 {"error": "filename is required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if not conversation_id:
-            return Response(
-                {"error": "conversation_id is required"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -2052,17 +2086,36 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     {"error": msg}, status=status.HTTP_403_FORBIDDEN,
                 )
 
-        # Get conversation to find project
-        try:
-            conversation = Conversation.objects.get(id=conversation_id)
-        except Conversation.DoesNotExist:
-            return Response(
-                {"error": "Conversation not found"},
-                status=status.HTTP_404_NOT_FOUND,
-            )
+        # Resolve project from conversation (if provided)
+        project = None
+        if conversation_id:
+            try:
+                conversation = Conversation.objects.get(id=conversation_id)
+                project = conversation.project
+            except Conversation.DoesNotExist:
+                return Response(
+                    {"error": "Conversation not found"},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+        # Resolve folder (if provided)
+        folder = None
+        if folder_id:
+            try:
+                folder = Folder.objects.get(id=folder_id)
+            except Folder.DoesNotExist:
+                return Response(
+                    {"error": "Folder not found"},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
 
         # Generate S3 key
-        s3_key = generate_upload_key(conversation_id, filename)
+        user_id = request.user.id if request.user.is_authenticated else None
+        s3_key = generate_upload_key(
+            filename,
+            conversation_id=conversation_id,
+            user_id=user_id,
+        )
 
         # Create multipart upload
         upload_id = create_multipart_upload(s3_key, content_type)
@@ -2080,7 +2133,8 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
         # Create pending File record with s3_key field
         file_obj = File.objects.create(
-            project=conversation.project,
+            project=project,
+            folder=folder,
             name=filename,
             file_type=file_type,
             size=size,
