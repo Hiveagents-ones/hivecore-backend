@@ -452,7 +452,15 @@ class WorkspaceManager:
 
             for repo_dir in self.iter_repo_dirs(clone_root):
                 repo_name = os.path.basename(repo_dir)
-                if allowed_repos and repo_name not in allowed_repos:
+                # Single-repo mode: clone root IS the repo, its
+                # basename won't match the logical name ("main").
+                # Skip the check — no cross-repo risk with one repo.
+                is_single_repo = len(self._delivery_repos) <= 1
+                if (
+                    not is_single_repo
+                    and allowed_repos
+                    and repo_name not in allowed_repos
+                ):
                     logger.info(
                         "[EnsurePush] %s/%s skipped (not in "
                         "agent's assigned repos: %s)",
