@@ -1818,28 +1818,10 @@ const {{ chromium }} = require('playwright');
                 "recommendations": ["No validation output to score"],
             }
 
-        # Build per-requirement properties for the tool schema
-        per_req_props = {}
-        for rid in req_ids:
-            per_req_props[rid] = {
-                "type": "object",
-                "properties": {
-                    "score": {
-                        "type": "integer",
-                        "description": f"Score for requirement {rid} (0-100)",
-                    },
-                    "passed": {"type": "boolean"},
-                    "reason": {"type": "string"},
-                },
-                "required": ["score", "passed", "reason"],
-            }
-
-        tool_def = {
-            "name": "submit_acceptance_result",
-            "description": (
-                "Submit the structured acceptance validation result. "
-                "You MUST call this tool with the scoring."
-            ),
+        # ── Tool 1: Overall score (simple, reliable) ──────────
+        score_tool = {
+            "name": "submit_score",
+            "description": "Submit the overall acceptance score.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -1847,78 +1829,55 @@ const {{ chromium }} = require('playwright');
                         "type": "integer",
                         "description": (
                             "Overall score 0-100. "
-                            "90-100=passed, 50-89=partial, 0-49=failed. "
-                            "Runtime errors → <40. "
-                            "Critical build failures → <50."
+                            "90-100=passed, 50-89=partial, 0-49=failed."
                         ),
                     },
                     "status": {
                         "type": "string",
                         "enum": ["passed", "partial", "failed"],
                     },
-                    "checks": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "name": {"type": "string"},
-                                "phase": {
-                                    "type": "string",
-                                    "enum": [
-                                        "technical",
-                                        "fulfillment",
-                                        "user_experience",
-                                    ],
-                                },
-                                "passed": {"type": "boolean"},
-                                "reason": {"type": "string"},
-                            },
-                            "required": [
-                                "name", "phase", "passed", "reason",
-                            ],
-                        },
-                    },
-                    "per_requirement": {
-                        "type": "object",
-                        "properties": per_req_props,
-                    } if per_req_props else {
-                        "type": "object",
-                        "additionalProperties": {
-                            "type": "object",
-                            "properties": {
-                                "score": {"type": "integer"},
-                                "passed": {"type": "boolean"},
-                                "reason": {"type": "string"},
-                            },
-                        },
-                    },
-                    "user_experience": {
-                        "type": "object",
-                        "properties": {
-                            "environment": {"type": "string"},
-                            "findings": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                            },
-                            "visual_issues": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                            },
-                            "score": {"type": "integer"},
-                        },
-                        "required": ["score"],
+                    "ux_score": {
+                        "type": "integer",
+                        "description": "UX/visual quality score 0-100.",
                     },
                     "recommendations": {
                         "type": "array",
                         "items": {"type": "string"},
                     },
                 },
-                "required": [
-                    "score", "status", "checks", "recommendations",
-                    "user_experience",
-                ],
+                "required": ["score", "status", "ux_score"],
             },
         }
+
+        # ── Tool 2: Per-requirement details (array, not dynamic keys) ─
+        req_tool = {
+            "name": "submit_requirements",
+            "description": "Submit per-requirement pass/fail details.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "results": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {
+                                    "type": "string",
+                                    "description": "Requirement ID",
+                                },
+                                "passed": {"type": "boolean"},
+                                "reason": {"type": "string"},
+                            },
+                            "required": ["id", "passed", "reason"],
+                        },
+                    },
+                },
+                "required": ["results"],
+            },
+        }
+
+        # Keep legacy tool for backward compat (single-call models)
+        tool_def = score_tool
 
         # Include contracts in scoring context so LLM scores
         # against the agreed specs, not its own assumptions.
@@ -1932,33 +1891,21 @@ const {{ chromium }} = require('playwright');
 
         scoring_prompt = (
             "You are a QA scoring engine. Based on the validation report "
-            "below, call the `submit_acceptance_result` tool with "
-            "accurate scores.\n\n"
-            "**IMPORTANT: ALL text fields (reason, recommendations, "
-            "check names, findings, visual_issues) MUST be written in "
-            "Chinese (简体中文). Technical terms and code identifiers "
-            "can remain in English.**\n\n"
+            "below, call `submit_score` with the overall score.\n\n"
+            "**IMPORTANT: ALL text fields MUST be in Chinese (简体中文). "
+            "Technical terms can remain in English.**\n\n"
             f"## Requirements\n\n{requirements_block}\n\n"
             + _scoring_contracts
             + f"## Validation Report\n\n{validation_text[-6000:]}\n\n"
             "## Scoring Rules\n\n"
             "- Overall score 90-100 = passed, 50-89 = partial, 0-49 = failed\n"
-            "- Runtime errors (JS exceptions, Python tracebacks, "
-            "build failures) → overall score < 40\n"
-            "- Critical technical failures → overall score < 50\n"
-            "- UX score weighs 30% of overall\n"
-            "- Non-functional interactive features = failure, not 95%\n"
-            "- Be specific in recommendations — include exact errors\n\n"
-            "## Browser Validation Evidence\n\n"
-            "The framework captures screenshots BEFORE validation runs. "
-            "If the validation report mentions screenshots or page "
-            "content extraction, that IS browser evidence — score UX "
-            "based on visual quality observed in those screenshots.\n\n"
-            "If the report contains ONLY code review + curl without "
-            "ANY visual/page evidence:\n"
-            "- UX score should be low (10-30) but not necessarily 0\n"
-            "- Deduct points for lack of visual verification\n"
-            "- Add recommendation: '需要进行浏览器渲染验证'\n"
+            "- Runtime errors → overall < 40\n"
+            "- Critical build failures → overall < 50\n"
+            "- ux_score weighs 30% of overall\n"
+            "- Non-functional features = failure, not 95%\n\n"
+            "## Browser Evidence\n\n"
+            "If report includes screenshots/page content → score UX normally.\n"
+            "If ONLY code review + curl → ux_score 10-30.\n"
         )
 
         try:
@@ -1986,7 +1933,7 @@ const {{ chromium }} = require('playwright');
             # Scoring is a structured extraction task — thinking adds
             # latency without benefit.  Disabling thinking also unlocks
             # tool_choice=tool on DashScope (qwen), which guarantees the
-            # model calls submit_acceptance_result instead of responding
+            # model calls submit_score instead of responding
             # with plain text.  Tested: all providers work with
             # thinking=disabled + tool_choice=tool.
             create_kwargs = dict(
@@ -1998,7 +1945,7 @@ const {{ chromium }} = require('playwright');
                 tools=[tool_def],
                 tool_choice={
                     "type": "tool",
-                    "name": "submit_acceptance_result",
+                    "name": "submit_score",
                 },
                 thinking={"type": "disabled"},
             )
@@ -2011,7 +1958,7 @@ const {{ chromium }} = require('playwright');
             # Extract tool_use block from response content
             tool_input = None
             for block in response.content:
-                if block.type == "tool_use" and block.name == "submit_acceptance_result":
+                if block.type == "tool_use" and block.name == "submit_score":
                     tool_input = block.input
                     break
 
@@ -2050,82 +1997,86 @@ const {{ chromium }} = require('playwright');
                 score = score / 100.0
             data["score"] = score
 
+            # Map ux_score to user_experience for downstream compat
+            if "ux_score" in data and "user_experience" not in data:
+                data["user_experience"] = {
+                    "score": data.pop("ux_score"),
+                }
+
             logger.info(
                 "Acceptance scored via tool_use: score=%s, status=%s",
                 data.get("score"), data.get("status"),
             )
 
-            # Retry if per_requirement is missing/empty — LLM sometimes
-            # omits it on first call (especially qwen).
-            per_req = data.get("per_requirement", {})
-            if not per_req and _retry_count < 1:
-                logger.warning(
-                    "Scoring tool_use returned empty per_requirement, "
-                    "retrying (%d/1)...", _retry_count,
+            # ── Call 2: per-requirement details (separate, simpler) ──
+            # Uses an array schema (not dynamic keys) which LLMs
+            # handle much more reliably.
+            try:
+                req_list = ", ".join(req_ids)
+                req_prompt = (
+                    f"Based on the same validation report, call "
+                    f"`submit_requirements` with pass/fail for EACH "
+                    f"requirement: {req_list}\n\n"
+                    f"## Requirements\n\n{requirements_block}\n\n"
+                    f"## Validation Report (excerpt)\n\n"
+                    f"{validation_text[-4000:]}\n"
                 )
-                _retry_count += 1
-                # Retry with explicit instruction
-                retry_prompt = (
-                    f"Your previous scoring was missing per_requirement. "
-                    f"Call submit_acceptance_result again with the SAME "
-                    f"score ({data.get('score')}) and status "
-                    f"({data.get('status')}) but this time INCLUDE "
-                    f"per_requirement with a score for EACH requirement."
-                )
-                response = await asyncio.wait_for(
+                req_response = await asyncio.wait_for(
                     client.messages.create(
                         model=model,
                         max_tokens=4096,
                         messages=[
-                            {"role": "user", "content": scoring_prompt},
-                            {"role": "assistant", "content": [
-                                {"type": "tool_use", "id": "retry",
-                                 "name": "submit_acceptance_result",
-                                 "input": data},
-                            ]},
-                            {"role": "user", "content": [
-                                {"type": "tool_result", "tool_use_id": "retry",
-                                 "content": retry_prompt},
-                            ]},
+                            {"role": "user", "content": req_prompt},
                         ],
-                        tools=[tool_def],
+                        tools=[req_tool],
+                        tool_choice={
+                            "type": "tool",
+                            "name": "submit_requirements",
+                        },
+                        thinking={"type": "disabled"},
                     ),
                     timeout=60,
                 )
-                for block in response.content:
-                    if (block.type == "tool_use"
-                            and block.name == "submit_acceptance_result"):
-                        retry_data = _unwrap_tool_input(block.input)
-                        if isinstance(retry_data, dict):
-                            retry_per = retry_data.get("per_requirement", {})
-                            if retry_per:
-                                data["per_requirement"] = retry_per
-                                # Also merge other fields the first
-                                # call may have omitted
-                                for key in ("user_experience", "checks",
-                                            "recommendations", "score",
-                                            "status"):
-                                    if retry_data.get(key) and not data.get(key):
-                                        data[key] = retry_data[key]
+                for block in req_response.content:
+                    if (
+                        block.type == "tool_use"
+                        and block.name == "submit_requirements"
+                    ):
+                        req_data = _unwrap_tool_input(block.input)
+                        if isinstance(req_data, dict):
+                            results = req_data.get("results", [])
+                            if results:
+                                # Convert array to dict for downstream
+                                per_req = {}
+                                for item in results:
+                                    rid = item.get("id", "")
+                                    if rid:
+                                        per_req[rid] = {
+                                            "score": (
+                                                100 if item.get("passed")
+                                                else 0
+                                            ),
+                                            "passed": item.get("passed"),
+                                            "reason": item.get(
+                                                "reason", "",
+                                            ),
+                                        }
+                                data["per_requirement"] = per_req
                                 logger.info(
-                                    "Retry succeeded: got %d per_requirement",
-                                    len(retry_per),
+                                    "Per-requirement scored: %d/%d reqs",
+                                    len(per_req), len(req_ids),
                                 )
                         break
+            except Exception as req_exc:
+                logger.warning(
+                    "Per-requirement scoring failed (%s), "
+                    "continuing with overall score only",
+                    req_exc,
+                )
 
             return data
 
         except Exception as exc:
-            # If we already got a valid tool_use score before the
-            # retry failed, use it rather than falling back to text
-            # parsing (which often fails → score=0).
-            if data and isinstance(data, dict) and data.get("score"):
-                logger.warning(
-                    "Per-requirement retry failed (%s), keeping "
-                    "tool_use score=%.2f",
-                    exc, data.get("score", 0),
-                )
-                return data
             logger.warning(
                 "Tool-call scoring failed (%s), falling back to parse",
                 exc,
