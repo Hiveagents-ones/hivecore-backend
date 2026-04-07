@@ -4839,10 +4839,11 @@ class ContainerOrchestrator:
                         fn["requirement"] = fn["requirement"] + anti_regression
 
         # Edge case: all requirements passed individually but overall
-        # score is below threshold (e.g., environment issues like
-        # missing pytest).  Build fix tasks from acceptance feedback
-        # (failed checks + recommendations) instead of redoing all
-        # requirements.
+        # score is below threshold (e.g., quality issues, missing UX
+        # polish).  Convert acceptance feedback (failed checks +
+        # recommendations) into work nodes so they go through the
+        # normal consensus flow — agents discuss and self-assign
+        # which fixes belong to them, just like the first round.
         work_failed = [n for n in failed_nodes
                        if not (n.get("metadata", {}) or {}).get("is_scaffold")]
         if passed_ids and not work_failed:
@@ -4853,7 +4854,7 @@ class ContainerOrchestrator:
                 if isinstance(c, dict) and not c.get("passed", True)
             ]
 
-            # Build fix tasks from failed checks + recommendations
+            # Build individual fix items
             fix_items: list[str] = []
             for c in failed_checks:
                 fix_items.append(
@@ -4866,17 +4867,9 @@ class ContainerOrchestrator:
             if not fix_items:
                 fix_items = ["整体质量需要提高，请review并优化代码"]
 
-            # Create a single fix node assigned to the first agent
-            # found in the original graph
-            first_agent = None
-            for node in nodes:
-                meta = node.get("metadata", {}) or {}
-                if not meta.get("is_scaffold"):
-                    aids = node.get("assigned_agent_ids", [])
-                    if aids:
-                        first_agent = aids[0]
-                        break
-
+            # Convert fix items into work nodes (unassigned) so they
+            # go through consensus — agents will self-assign based on
+            # their repo/role.  No more hardcoding to first_agent.
             fix_requirement = (
                 "验收未通过（所有需求已实现但整体评分不足）。"
                 "请根据以下反馈在已有代码基础上修复：\n\n"
@@ -4885,7 +4878,7 @@ class ContainerOrchestrator:
             fix_node = {
                 "node_id": "fix-acceptance",
                 "requirement": fix_requirement,
-                "assigned_agent_ids": [first_agent] if first_agent else [],
+                "assigned_agent_ids": [],  # unassigned → consensus
                 "metadata": {"agent_name": "fix"},
             }
             fix_nodes = [n for n in failed_nodes]  # scaffold
@@ -4896,6 +4889,8 @@ class ContainerOrchestrator:
                 "created %d fix tasks from acceptance feedback",
                 len(fix_items),
             )
+            # Return nodes WITHOUT pre-assignment — the caller's
+            # consensus step will let agents discuss and self-assign.
             return {
                 **original_graph_data,
                 "nodes": fix_nodes,
