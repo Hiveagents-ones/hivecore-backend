@@ -962,15 +962,14 @@ class AcceptanceValidator:
                 await asyncio.wait_for(_inst.communicate(), timeout=60)
                 logger.info("@playwright/mcp installed (rc=%d)", _inst.returncode)
 
-                # @playwright/mcp bundles its own playwright-core
-                # which may expect a different chromium revision than
-                # the one pre-installed in the Docker image.  Rather
-                # than downloading a new chromium (often unavailable on
-                # China mirrors for alpha versions), symlink the
-                # existing chromium dirs to the expected revision.
                 self._fix_chromium_symlinks(pw_env)
         except Exception as exc:
             logger.warning("@playwright/mcp pre-install failed: %s", exc)
+
+        # Always fix chromium symlinks — any globally installed
+        # playwright package (mcp, test, or core) may expect a
+        # different chromium revision than the Docker image provides.
+        self._fix_chromium_symlinks(pw_env)
 
         # 1. Check playwright CLI
         try:
@@ -1065,17 +1064,24 @@ class AcceptanceValidator:
         browsers_dir = pw_env.get(
             "PLAYWRIGHT_BROWSERS_PATH", "/opt/playwright-browsers",
         )
-        mcp_browsers_json = (
+        # Check all playwright-core installations for expected revisions
+        candidate_paths = [
             "/usr/local/lib/node_modules/@playwright/mcp/"
-            "node_modules/playwright-core/browsers.json"
-        )
-        if not os.path.exists(mcp_browsers_json):
-            return
-
-        try:
-            with open(mcp_browsers_json) as f:
-                data = json.load(f)
-        except Exception:
+            "node_modules/playwright-core/browsers.json",
+            "/usr/local/lib/node_modules/playwright-core/browsers.json",
+            "/usr/local/lib/node_modules/playwright/"
+            "node_modules/playwright-core/browsers.json",
+        ]
+        data = None
+        for p in candidate_paths:
+            if os.path.exists(p):
+                try:
+                    with open(p) as f:
+                        data = json.load(f)
+                    break
+                except Exception:
+                    continue
+        if not data:
             return
 
         # Find existing chromium dirs (e.g. chromium-1208)
