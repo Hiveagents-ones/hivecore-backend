@@ -705,12 +705,17 @@ class Folder(models.Model):
     """Folder model for file management."""
 
     project = models.ForeignKey(
-        Project, on_delete=models.CASCADE, related_name="folders"
+        Project, on_delete=models.CASCADE, related_name="folders",
+        null=True, blank=True,
     )
     name = models.CharField(max_length=200, verbose_name="Folder name")
     parent = models.ForeignKey(
         "self", on_delete=models.CASCADE, null=True, blank=True,
         related_name="children", verbose_name="Parent folder"
+    )
+    created_by = models.ForeignKey(
+        "auth.User", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="created_folders", verbose_name="Created by user",
     )
     created_at = models.DateTimeField(auto_now_add=True)
 

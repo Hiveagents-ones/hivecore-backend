@@ -510,12 +510,13 @@ class FolderSerializer(serializers.ModelSerializer):
             "project",
             "name",
             "parent",
+            "created_by",
             "path",
             "children",
             "files",
             "created_at",
         ]
-        read_only_fields = ["id", "created_at"]
+        read_only_fields = ["id", "created_by", "created_at"]
 
     def get_path(self, obj):
         return obj.get_path()
@@ -533,7 +534,7 @@ class FolderListSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Folder
-        fields = ["id", "name", "parent", "path", "file_count", "created_at"]
+        fields = ["id", "name", "parent", "created_by", "path", "file_count", "created_at"]
 
     def get_path(self, obj):
         return obj.get_path()

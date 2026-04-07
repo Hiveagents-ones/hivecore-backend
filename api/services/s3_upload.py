@@ -61,26 +61,35 @@ MULTIPART_PART_SIZE = 10 * 1024 * 1024
 
 
 def generate_upload_key(
-    conversation_id: int,
     filename: str,
+    *,
+    conversation_id: int | None = None,
+    user_id: int | None = None,
 ) -> str:
     """Generate unique storage key for uploaded file.
 
-    Format: uploads/conversations/{conversation_id}/{uuid}_{filename}
+    When *conversation_id* is given the key lives under the conversation
+    path (legacy behaviour).  Otherwise it is placed under the user path.
 
     Args:
-        conversation_id (`int`):
-            ID of the conversation
         filename (`str`):
-            Original filename
+            Original filename.
+        conversation_id (`int | None`, optional):
+            ID of the conversation.
+        user_id (`int | None`, optional):
+            ID of the uploading user.
 
     Returns:
         `str`:
-            Storage key path
+            Storage key path.
     """
     unique_id = uuid.uuid4().hex[:8]
     safe_filename = filename.replace('/', '_').replace('\\', '_')
-    return f"{UPLOAD_PREFIX}/conversations/{conversation_id}/{unique_id}_{safe_filename}"
+    if conversation_id:
+        return f"{UPLOAD_PREFIX}/conversations/{conversation_id}/{unique_id}_{safe_filename}"
+    if user_id:
+        return f"{UPLOAD_PREFIX}/users/{user_id}/{unique_id}_{safe_filename}"
+    return f"{UPLOAD_PREFIX}/anonymous/{unique_id}_{safe_filename}"
 
 
 def generate_avatar_key(
