@@ -2116,6 +2116,16 @@ const {{ chromium }} = require('playwright');
             return data
 
         except Exception as exc:
+            # If we already got a valid tool_use score before the
+            # retry failed, use it rather than falling back to text
+            # parsing (which often fails → score=0).
+            if data and isinstance(data, dict) and data.get("score"):
+                logger.warning(
+                    "Per-requirement retry failed (%s), keeping "
+                    "tool_use score=%.2f",
+                    exc, data.get("score", 0),
+                )
+                return data
             logger.warning(
                 "Tool-call scoring failed (%s), falling back to parse",
                 exc,
