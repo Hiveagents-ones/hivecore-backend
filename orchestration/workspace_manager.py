@@ -297,13 +297,35 @@ class WorkspaceManager:
     def _setup_clone_identity(
         self, clone_path: str, agent_id: str, role: str,
     ) -> None:
-        """Set git user identity in a clone for blame attribution."""
+        """Set git user identity and install guardrail hooks."""
         self._run_git(
             "config", "user.name", role, cwd=clone_path,
         )
         self._run_git(
             "config", "user.email", f"{agent_id}@hivecore", cwd=clone_path,
         )
+        # Install pre-push hook: reject pushes to any branch other
+        # than main.  This forces agents to resolve conflicts on main
+        # instead of creating feature branches to bypass them.
+        hooks_dir = os.path.join(clone_path, ".git", "hooks")
+        os.makedirs(hooks_dir, exist_ok=True)
+        hook_path = os.path.join(hooks_dir, "pre-push")
+        with open(hook_path, "w") as f:
+            f.write(
+                "#!/bin/sh\n"
+                '# Reject push to any branch other than main\n'
+                'while read local_ref local_sha remote_ref remote_sha; do\n'
+                '  branch=$(echo "$remote_ref" | sed "s|refs/heads/||")\n'
+                '  if [ "$branch" != "main" ]; then\n'
+                '    echo "ERROR: Push to branch \'$branch\' rejected."\n'
+                '    echo "Only push to main. Resolve conflicts instead '\
+                'of creating new branches."\n'
+                '    exit 1\n'
+                '  fi\n'
+                'done\n'
+                'exit 0\n'
+            )
+        os.chmod(hook_path, 0o755)
 
     def iter_repo_dirs(self, root_dir: str) -> list[str]:
         """Return actual git repo directories within *root_dir*.
@@ -428,19 +450,41 @@ class WorkspaceManager:
                             capture_output=True, text=True, timeout=30,
                         )
                         if rebase.returncode != 0:
-                            # Rebase conflict — abort and accept theirs
+                            # Rebase conflict — abort rebase first
                             subprocess.run(
                                 ["git", "rebase", "--abort"],
                                 cwd=repo_dir,
                                 capture_output=True, timeout=10,
                             )
-                            subprocess.run(
+                            # Merge with -X ours: auto-resolve all
+                            # conflicts in favour of THIS agent's
+                            # version.  Guarantees the merge always
+                            # succeeds (no leftover MERGING state).
+                            merge = subprocess.run(
                                 ["git", "pull", "--no-rebase",
-                                 "--no-edit", "origin", "main",
+                                 "--no-edit", "-X", "ours",
+                                 "origin", "main",
                                  "--allow-unrelated-histories"],
                                 cwd=repo_dir,
-                                capture_output=True, timeout=30,
+                                capture_output=True, text=True,
+                                timeout=30,
                             )
+                            if merge.returncode != 0:
+                                # Even -X ours failed (e.g. unrelated
+                                # histories edge case).  Abort merge
+                                # to clean up MERGING state so next
+                                # attempt starts fresh.
+                                subprocess.run(
+                                    ["git", "merge", "--abort"],
+                                    cwd=repo_dir,
+                                    capture_output=True, timeout=10,
+                                )
+                                logger.warning(
+                                    "[EnsurePush] %s/%s merge -X ours "
+                                    "failed: %s",
+                                    agent_id[:12], repo_name,
+                                    merge.stderr.strip()[:200],
+                                )
                     else:
                         logger.warning(
                             "[EnsurePush] %s/%s failed after 3 "
@@ -1290,6 +1334,28 @@ _AGENT_CLAUDE_MD = """\
 - origin 指向本地共享仓库，**不是 GitHub**，不要修改
 - 只 `git add` 你创建或修改的文件，不要 `git add -A`
 - 安装依赖后确认 node_modules/、__pycache__/ 等在 .gitignore 中
+- 其他 Agent 也在向同一个仓库推送，push 前先 pull：
+
+```bash
+# 推送代码的标准流程
+git add -A && git commit -m "feat: 你的改动描述"
+git pull --no-rebase origin main   # 先拉取队友的最新代码
+git push origin main
+```
+
+- 如果 pull 后出现冲突（`<<<<<<<` 标记），说明你和队友改了同一个文件，\
+  这是正常的。读懂双方代码，合并保留两边功能：
+
+```bash
+# 冲突解决流程
+# 1. 打开冲突文件，阅读 <<<<<<< 和 >>>>>>> 之间的两段代码
+# 2. 理解"我的版本"和"队友的版本"各自的意图
+# 3. 写出合并版本，保留双方的功能代码
+# 4. 删除所有冲突标记
+git add <已解决的文件>
+git commit -m "merge: resolve conflict with teammate"
+git push origin main
+```
 
 ## 团队协作（API 协商）
 

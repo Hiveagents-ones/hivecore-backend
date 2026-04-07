@@ -25,20 +25,40 @@ def _save_single_requirement(conversation, req_data):
         logger.warning("[chat_task] req_data is not a dict: %s", type(req_data).__name__)
         return None
 
-    content = req_data.get('content')
-    if not content:
-        return None
-
+    action = req_data.get('action', 'create')
     req_id = req_data.get('id')
-    req_type = req_data.get('type', 'requirement')
-    role = req_data.get('role') or ''
-    technologies = req_data.get('technologies') or []
-    delivery_standards = req_data.get('delivery_standards', [])
-    is_implicit = req_data.get('is_implicit', False)
-    reason = req_data.get('reason', '')
+    content = req_data.get('content')
 
     try:
-        if req_id:
+        # Handle delete action
+        if action == 'delete':
+            if not req_id:
+                return None
+            try:
+                requirement = Requirement.objects.get(id=req_id, conversation=conversation)
+                requirement.status = 'cancelled'
+                requirement.save(update_fields=['status'])
+                return {
+                    'id': requirement.id,
+                    'content': requirement.content,
+                    'type': requirement.type,
+                    '_action': 'deleted',
+                }
+            except Requirement.DoesNotExist:
+                return None
+
+        if not content:
+            return None
+
+        req_type = req_data.get('type', 'requirement')
+        role = req_data.get('role') or ''
+        technologies = req_data.get('technologies') or []
+        delivery_standards = req_data.get('delivery_standards', [])
+        is_implicit = req_data.get('is_implicit', False) or False
+        reason = req_data.get('reason') or ''
+
+        # Handle update action
+        if action == 'update' and req_id:
             try:
                 requirement = Requirement.objects.get(id=req_id, conversation=conversation)
                 requirement.content = content
@@ -49,8 +69,30 @@ def _save_single_requirement(conversation, req_data):
                 requirement.reason = reason
                 requirement.save()
                 requirement.delivery_standards.all().delete()
-                action = 'updated'
+                db_action = 'updated'
             except Requirement.DoesNotExist:
+                # ID invalid, fall through to create
+                action = 'create'
+
+        # Handle create action (or fallback from invalid update)
+        if action == 'create':
+            # Dedup: if an active requirement with the same content exists, update it instead
+            existing = Requirement.objects.filter(
+                conversation=conversation,
+                content=content,
+                status='active',
+            ).first()
+            if existing:
+                existing.type = req_type
+                existing.role = role
+                existing.technologies = technologies
+                existing.is_implicit = is_implicit
+                existing.reason = reason
+                existing.save()
+                existing.delivery_standards.all().delete()
+                requirement = existing
+                db_action = 'updated'
+            else:
                 requirement = Requirement.objects.create(
                     conversation=conversation,
                     content=content,
@@ -60,18 +102,7 @@ def _save_single_requirement(conversation, req_data):
                     is_implicit=is_implicit,
                     reason=reason,
                 )
-                action = 'created'
-        else:
-            requirement = Requirement.objects.create(
-                conversation=conversation,
-                content=content,
-                type=req_type,
-                role=role,
-                technologies=technologies,
-                is_implicit=is_implicit,
-                reason=reason,
-            )
-            action = 'created'
+                db_action = 'created'
 
         for idx, ds_content in enumerate(delivery_standards):
             if isinstance(ds_content, str) and ds_content.strip():
@@ -92,10 +123,10 @@ def _save_single_requirement(conversation, req_data):
                 {'id': ds.id, 'content': ds.content, 'order': ds.order}
                 for ds in requirement.delivery_standards.all()
             ],
-            '_action': action,
+            '_action': db_action,
         }
     except Exception:
-        logger.warning("[chat_task] Failed to save requirement: %s", content[:60], exc_info=True)
+        logger.warning("[chat_task] Failed to save requirement: %s", (content or '')[:60], exc_info=True)
         return None
 
 
@@ -304,7 +335,9 @@ def _post_parallel_chat(
     # ── Process requirement results ───────────────────────────────
     requirements_created = []
     requirements_updated = []
-    reqs_data = req_result.get("requirements", [])
+    requirements_deleted = []
+    # New format: requirement_operations; fallback to old "requirements" key
+    reqs_data = req_result.get("requirement_operations") or req_result.get("requirements", [])
     if not isinstance(reqs_data, list):
         logger.warning(
             "[parallel_chat] requirements is %s (len=%d), expected list (conv=%d)",
@@ -312,40 +345,39 @@ def _post_parallel_chat(
         )
         reqs_data = []
 
-    if reqs_data:
-        for req in reqs_data:
-            saved = _save_single_requirement(conversation, req)
-            if saved:
-                action = saved.pop('_action', 'created')
-                if action == 'created':
-                    requirements_created.append(saved)
-                else:
-                    requirements_updated.append(saved)
-
-    # ── Process implicit requirements ─────────────────────────────
+    # Also merge implicit_requirements (old format) into the ops list
     implicit_reqs_data = req_result.get("implicit_requirements", [])
     if isinstance(implicit_reqs_data, list):
         for req in implicit_reqs_data:
             if isinstance(req, dict):
                 req['is_implicit'] = True
+                if 'action' not in req:
+                    req['action'] = 'create'
+                reqs_data.append(req)
+
+    if reqs_data:
+        for req in reqs_data:
             saved = _save_single_requirement(conversation, req)
             if saved:
-                action = saved.pop('_action', 'created')
-                if action == 'created':
+                db_action = saved.pop('_action', 'created')
+                if db_action == 'created':
                     requirements_created.append(saved)
+                elif db_action == 'deleted':
+                    requirements_deleted.append(saved)
                 else:
                     requirements_updated.append(saved)
 
-    if requirements_created or requirements_updated:
+    if requirements_created or requirements_updated or requirements_deleted:
         pub('requirements_saved', {
             'requirements_created': requirements_created,
             'requirements_updated': requirements_updated,
+            'requirements_deleted': requirements_deleted,
         })
 
     # ── Backfill tool_use_input with DB IDs ───────────────────────
     tool_use_input = req_result.get("tool_use_input")
-    if tool_use_input and isinstance(tool_use_input, dict) and 'requirements' in tool_use_input:
-        backfill_reqs = tool_use_input['requirements']
+    if tool_use_input and isinstance(tool_use_input, dict):
+        backfill_reqs = tool_use_input.get('requirement_operations') or tool_use_input.get('requirements')
         if isinstance(backfill_reqs, list):
             all_processed = requirements_created + requirements_updated
             for req_input in backfill_reqs:
@@ -501,6 +533,8 @@ def _post_parallel_chat(
                 )
                 conversation.project = project
                 conversation.save(update_fields=['project'])
+                project.main_conversation = conversation
+                project.save(update_fields=['main_conversation'])
 
             if session_id_design:
                 from api.services.design.tools import (
@@ -912,6 +946,8 @@ def chat_stream_task(
                     if project:
                         conversation.project = project
                         conversation.save(update_fields=['project'])
+                        project.main_conversation = conversation
+                        project.save(update_fields=['main_conversation'])
                         logger.info("Fixed conversation %s project FK -> %s", conversation.id, project.id)
 
                 # ── Create assistant message ────────────────────────
@@ -1108,6 +1144,8 @@ def chat_stream_task(
                             )
                             conversation.project = project
                             conversation.save(update_fields=['project'])
+                            project.main_conversation = conversation
+                            project.save(update_fields=['main_conversation'])
 
                         # If task is running, write pending modification instead of new task
                         if session_id:
@@ -1244,6 +1282,8 @@ def _handle_design_prototype(
             )
             conversation.project = project
             conversation.save(update_fields=['project'])
+            project.main_conversation = conversation
+            project.save(update_fields=['main_conversation'])
             logger.info("[chat_task] Created project %s", project.id)
 
             # Back-fill artifact_type and deployment_topology from assessment

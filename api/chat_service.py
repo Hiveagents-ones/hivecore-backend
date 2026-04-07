@@ -33,28 +33,33 @@ class _MalformedToolInput(Exception):
 # =============================================================================
 FEATURE_DECISIONS_TOOL = {
     "name": "feature_decisions",
-    "description": "分析用户需求并做出功能决策。每次对话必须调用。增量模式：已有需求时只输出新增(id=null)和修改(带原id)的需求，未变更的不重复输出。",
+    "description": "分析用户需求并做出功能决策。每次对话必须调用。增量操作模式：用create/update/delete操作需求，只输出本轮变更的部分，未变更的不要输出。",
     "input_schema": {
         "type": "object",
         "properties": {
-            "requirements": {
+            "requirement_operations": {
                 "type": "array",
-                "description": "需求列表。首轮对话输出完整需求（细粒度拆解，每个页面/功能独立一条，最少3条）；后续对话仅输出新增或修改的需求（未变更的不需要重复输出）。禁止输出AA工作步骤。",
+                "description": "需求增量操作列表。只输出本轮对话中需要变更的需求，未变更的不要输出。首轮对话全部用create。禁止输出AA工作步骤。",
                 "items": {
                     "type": "object",
                     "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["create", "update", "delete"],
+                            "description": "create=新增需求; update=修改已有需求; delete=删除已有需求"
+                        },
                         "id": {
                             "type": ["integer", "null"],
-                            "description": "旧需求填原ID，新需求填null"
+                            "description": "update/delete必填已有需求ID; create填null"
                         },
                         "content": {
                             "type": "string",
-                            "description": "用户最终获得的具体功能或产出物"
+                            "description": "需求描述。create/update必填; delete可省略"
                         },
                         "type": {
                             "type": "string",
                             "enum": ["requirement", "constraint", "preference"],
-                            "description": "requirement=可独立验收的功能; constraint=约束条件(技术栈/形态); preference=非功能性偏好"
+                            "description": "requirement=可独立验收的功能; constraint=约束条件; preference=非功能性偏好"
                         },
                         "delivery_standards": {
                             "type": "array",
@@ -68,49 +73,19 @@ FEATURE_DECISIONS_TOOL = {
                         "technologies": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "该需求涉及的具体技术栈/框架（如 React, Django, PostgreSQL, TailwindCSS）。constraint/preference填空数组"
-                        }
-                    },
-                    "required": ["content", "type", "delivery_standards", "role", "technologies"]
-                }
-            },
-            "implicit_requirements": {
-                "type": "array",
-                "description": "隐式需求列表：用户未提及但项目正常运行/交付所必需的配套需求。后续对话仅输出新增或修改的隐式需求。",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "id": {
-                            "type": ["integer", "null"],
-                            "description": "已有隐式需求填原ID，新增填null"
+                            "description": "该需求涉及的具体技术栈/框架。constraint/preference填空数组"
                         },
-                        "content": {
-                            "type": "string",
-                            "description": "隐式需求的具体内容"
-                        },
-                        "type": {
-                            "type": "string",
-                            "enum": ["requirement", "constraint", "preference"],
-                        },
-                        "delivery_standards": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "可验证的交付标准"
-                        },
-                        "role": {
-                            "type": ["string", "null"],
-                            "description": "负责该需求的角色(如前端开发、后端开发、UI设计师、内容创作者)"
-                        },
-                        "technologies": {
-                            "type": "array",
-                            "items": {"type": "string"},
+                        "is_implicit": {
+                            "type": "boolean",
+                            "description": "是否为隐式需求（用户未提及但项目必需的配套需求）",
+                            "default": False
                         },
                         "reason": {
-                            "type": "string",
-                            "description": "推导依据：为什么这条需求是必要的"
-                        },
+                            "type": ["string", "null"],
+                            "description": "隐式需求的推导依据; 显式需求填null"
+                        }
                     },
-                    "required": ["content", "type", "role", "reason"]
+                    "required": ["action"]
                 }
             },
             "completeness_assessment": {
@@ -254,19 +229,24 @@ _DESIGN_QUERY_TOOL_NAMES = frozenset(t["name"] for t in _DESIGN_QUERY_TOOLS)
 # 精简提取工具：重试时只提取需求列表和交付标准
 _REQUIREMENTS_EXTRACTION_TOOL = {
     "name": "save_requirements",
-    "description": "从对话内容中提取需求列表和交付标准。",
+    "description": "从对话内容中提取需求的增量操作（create/update/delete）。",
     "input_schema": {
         "type": "object",
         "properties": {
-            "requirements": {
+            "requirement_operations": {
                 "type": "array",
-                "description": "提取出的需求列表",
+                "description": "需求增量操作列表",
                 "items": {
                     "type": "object",
                     "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["create", "update", "delete"],
+                            "description": "create=新增; update=修改已有; delete=删除已有"
+                        },
                         "id": {
                             "type": ["integer", "null"],
-                            "description": "已有需求的ID，新增填null"
+                            "description": "update/delete填已有ID; create填null"
                         },
                         "content": {
                             "type": "string",
@@ -282,11 +262,11 @@ _REQUIREMENTS_EXTRACTION_TOOL = {
                             "description": "交付/验收标准"
                         }
                     },
-                    "required": ["content", "type", "delivery_standards"]
+                    "required": ["action"]
                 }
             }
         },
-        "required": ["requirements"]
+        "required": ["requirement_operations"]
     }
 }
 
@@ -412,6 +392,7 @@ class ExtractedRequirement:
     delivery_standards: list[str] = field(default_factory=list)
     source_files: list[str] = field(default_factory=list)  # Referenced file names
     id: int | None = None  # 已有需求的数据库 ID，新增需求为 None
+    action: str = 'create'  # 'create', 'update', or 'delete'
     role: str = ''  # 负责该需求的角色名称
     technologies: list[str] = field(default_factory=list)  # 该需求涉及的技术栈
     is_implicit: bool = False  # Whether derived by system
@@ -550,8 +531,31 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
 
 ## 平台与角色
 
-HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团队 → 团队执行交付。
+HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团队 → 团队在隔离容器中执行交付。
 你只负责需求梳理，禁止问用户"想自己做还是找人做"。
+
+## 执行环境能力
+
+Agent 团队在隔离容器中工作，理解这些能力边界来引导需求：
+
+**能做的事**：
+- 编写前端/后端代码并在容器内构建、运行
+- 安装开源依赖（npm/pip/apt 包）
+- 在容器内启动数据库、API 服务等
+- 生成 UI 设计稿、文档、报告
+- Mock 外部接口，预留集成点
+
+**做不了的事**（需要人工在容器外完成）：
+- 配置云服务：CDN、DNS、域名、SSL 证书、云存储桶
+- 对接需要商户密钥的外部服务：支付网关（微信/支付宝）、短信发送、OAuth 第三方登录
+- 访问外部 API：Google Analytics、地图服务、AI API
+- 部署到生产环境、配置 CI/CD
+
+**引导原则**：
+- 将需求引导到容器能力范围内。例如用户说"接入 CDN"→ 拆为"静态资源优化 + 可配置的资源路径"
+- 用户说"接入微信支付"→ 拆为"支付流程页面 + 订单管理后端 + 支付接口预留（Mock）"
+- 确实超出能力、无法用替代方案覆盖的需求，仍然记录，但 type 设为 constraint，并在 delivery_standards 中注明"⚠️ 需人工在容器外配置"
+- 在文字回复中简要提醒用户哪些部分需要后续人工介入
 
 ## 强制规则
 
@@ -607,6 +611,7 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
 - 隐式需求同样要拆到具体角色：管理后台 = 前端页面（前端开发）+ 后端接口（后端开发）
 - 每条必须附带 reason，说明推导依据
 - 不要过度推导，只推导"没有就无法正常运营/交付"的需求
+- 隐式需求也必须在容器能力范围内，不要推导需要外部云服务的需求（如 CDN 配置、GA 集成、生产部署等）
 
 ### 示例
 
@@ -1130,23 +1135,49 @@ implicit_requirements：
                 # Extract requirements from tool input
                 tool_input = block.input
                 if isinstance(tool_input, dict):
-                    for req_data in tool_input.get("requirements", []):
-                        if req_data.get("content"):
-                            # 解析 id 字段，可能是 int、None 或不存在
+                    # New format: requirement_operations with explicit actions
+                    ops = tool_input.get("requirement_operations", [])
+                    # Backward compatibility: fall back to old "requirements" key
+                    if not ops:
+                        ops = tool_input.get("requirements", [])
+                    for req_data in ops:
+                        action = req_data.get("action", "create")
+                        # delete only needs id
+                        if action == "delete":
                             req_id = req_data.get("id")
                             if req_id is not None:
                                 try:
                                     req_id = int(req_id)
                                 except (ValueError, TypeError):
-                                    req_id = None
-                            requirements.append(ExtractedRequirement(
-                                content=req_data.get("content", ""),
-                                type=req_data.get("type", "requirement"),
-                                delivery_standards=req_data.get("delivery_standards", []),
-                                id=req_id,
-                                role=req_data.get("role") or "",
-                                technologies=req_data.get("technologies") or [],
-                            ))
+                                    continue
+                                requirements.append(ExtractedRequirement(
+                                    content="",
+                                    action="delete",
+                                    id=req_id,
+                                ))
+                            continue
+                        if not req_data.get("content"):
+                            continue
+                        req_id = req_data.get("id")
+                        if req_id is not None:
+                            try:
+                                req_id = int(req_id)
+                            except (ValueError, TypeError):
+                                req_id = None
+                        # If LLM sends update without id, treat as create
+                        if action == "update" and req_id is None:
+                            action = "create"
+                        requirements.append(ExtractedRequirement(
+                            content=req_data.get("content", ""),
+                            type=req_data.get("type", "requirement"),
+                            delivery_standards=req_data.get("delivery_standards", []),
+                            id=req_id,
+                            action=action,
+                            role=req_data.get("role") or "",
+                            technologies=req_data.get("technologies") or [],
+                            is_implicit=req_data.get("is_implicit", False),
+                            reason=req_data.get("reason") or "",
+                        ))
 
                     # Extract completeness assessment
                     assessment_data = tool_input.get("completeness_assessment")
@@ -1452,8 +1483,9 @@ implicit_requirements：
         context_parts.append("【AI 回复内容】\n" + full_text)
 
         extraction_prompt = (
-            "请从以上 AI 回复内容中提取所有需求和对应的交付标准，"
-            "调用 save_requirements 工具保存。保留已有需求的 id，新增需求 id 填 null。"
+            "请从以上 AI 回复内容中提取需求变更，"
+            "调用 save_requirements 工具保存。对新增需求用 action=create，"
+            "对已有需求的修改用 action=update 并保留原 id。"
         )
 
         for attempt in range(2):
@@ -1461,7 +1493,7 @@ implicit_requirements：
                 logger.info(f"[retry_extract] Attempt {attempt + 1}/2")
                 extract_kwargs = dict(
                     model=self._model,
-                    system="你是一个需求提取助手，从对话内容中精确提取需求列表和交付标准。",
+                    system="你是一个需求提取助手，从对话内容中精确提取需求的增量操作。",
                     messages=[
                         {"role": "user", "content": "\n\n".join(context_parts) + "\n\n" + extraction_prompt},
                     ],
@@ -1472,13 +1504,19 @@ implicit_requirements：
                 )
                 if self._supports_thinking_param():
                     extract_kwargs["thinking"] = {"type": "disabled"}
-                resp = client.messages.create(**extract_kwargs
-                )
+                resp = client.messages.create(**extract_kwargs)
                 for block in resp.content:
                     if block.type == 'tool_use' and block.name == 'save_requirements':
                         tool_input = block.input
                         reqs = []
-                        for req_data in tool_input.get('requirements', []):
+                        ops = tool_input.get('requirement_operations') or tool_input.get('requirements', [])
+                        for req_data in ops:
+                            action = req_data.get('action', 'create')
+                            if action == 'delete':
+                                req_id = req_data.get('id')
+                                if req_id is not None:
+                                    reqs.append({'id': req_id, 'action': 'delete'})
+                                continue
                             if not req_data.get('content'):
                                 continue
                             req_id = req_data.get('id')
@@ -1489,11 +1527,12 @@ implicit_requirements：
                                     req_id = None
                             reqs.append({
                                 'id': req_id,
+                                'action': action,
                                 'content': req_data.get('content', ''),
                                 'type': req_data.get('type', 'requirement'),
                                 'delivery_standards': req_data.get('delivery_standards', []),
                             })
-                        logger.info(f"[retry_extract] Extracted {len(reqs)} requirements on attempt {attempt + 1}")
+                        logger.info(f"[retry_extract] Extracted {len(reqs)} requirement ops on attempt {attempt + 1}")
                         if reqs:
                             return reqs
             except Exception as e:
@@ -1695,8 +1734,12 @@ implicit_requirements：
                                     # Incremental requirement streaming (only for feature_decisions)
                                     if current_tool_name == 'feature_decisions':
                                         try:
-                                            if '"requirements"' in tool_use_json:
+                                            if '"requirement_operations"' in tool_use_json or '"requirements"' in tool_use_json:
                                                 match = re.search(
+                                                    r'"requirement_operations"\s*:\s*\[(.*)',
+                                                    tool_use_json,
+                                                    re.DOTALL,
+                                                ) or re.search(
                                                     r'"requirements"\s*:\s*\[(.*)',
                                                     tool_use_json,
                                                     re.DOTALL,
@@ -2320,10 +2363,10 @@ implicit_requirements：
                         if block.type == "tool_use" and block.name == "feature_decisions":
                             tool_input = block.input
                             # DashScope may return raw_arguments when JSON is malformed
-                            if isinstance(tool_input, dict) and 'raw_arguments' in tool_input and 'requirements' not in tool_input:
+                            if isinstance(tool_input, dict) and 'raw_arguments' in tool_input and 'requirement_operations' not in tool_input and 'requirements' not in tool_input:
                                 logger.info("[requirement_generate] Repairing raw_arguments (len=%d)", len(tool_input['raw_arguments']))
                                 tool_input = _repair_json(tool_input['raw_arguments'])
-                            reqs = tool_input.get("requirements", [])
+                            reqs = tool_input.get("requirement_operations") or tool_input.get("requirements", [])
                             if not isinstance(reqs, list):
                                 logger.warning(
                                     "[requirement_generate] DashScope returned requirements as %s (len=%d), "
@@ -2346,8 +2389,7 @@ implicit_requirements：
                                 else:
                                     reqs = []
                             return {
-                                "requirements": reqs,
-                                "implicit_requirements": tool_input.get("implicit_requirements", []),
+                                "requirement_operations": reqs,
                                 "completeness_assessment": tool_input.get("completeness_assessment"),
                                 "project_name": tool_input.get("project_name"),
                                 "artifact_type": tool_input.get("artifact_type"),

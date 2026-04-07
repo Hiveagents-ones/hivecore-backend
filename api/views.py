@@ -812,27 +812,35 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             import logging
             logging.getLogger(__name__).warning(f"Failed to save assistant message to AA memory: {e}")
 
-        # Process extracted requirements - incremental update based on ID
+        # Process extracted requirements - action-based incremental ops
         requirements_created = []
         requirements_updated = []
-        returned_ids = set()
+        requirements_deleted = []
 
         if chat_response.requirements:
             for extracted in chat_response.requirements:
+                action = getattr(extracted, 'action', 'create')
+
+                if action == 'delete':
+                    if extracted.id:
+                        try:
+                            req = Requirement.objects.get(id=extracted.id, conversation=conversation)
+                            req.status = 'cancelled'
+                            req.save(update_fields=['status'])
+                            requirements_deleted.append(req)
+                        except Requirement.DoesNotExist:
+                            pass
+                    continue
+
                 if not extracted.content:
                     continue
 
-                req_id = extracted.id  # 从 ExtractedRequirement 获取 ID
-
-                if req_id:
-                    # 更新已有需求
-                    returned_ids.add(req_id)
+                if action == 'update' and extracted.id:
                     try:
-                        requirement = Requirement.objects.get(id=req_id, conversation=conversation)
+                        requirement = Requirement.objects.get(id=extracted.id, conversation=conversation)
                         requirement.content = extracted.content
                         requirement.type = extracted.type
                         requirement.save()
-                        # 更新交付标准：先删除旧的，再创建新的
                         requirement.delivery_standards.all().delete()
                         for idx, ds_content in enumerate(extracted.delivery_standards):
                             DeliveryStandard.objects.create(
@@ -842,26 +850,31 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                             )
                         requirements_updated.append(requirement)
                     except Requirement.DoesNotExist:
-                        # ID 无效，当作新需求处理
-                        req_id = None
+                        # ID invalid, fall through to create
+                        action = 'create'
 
-                if not req_id:
-                    # 新增需求
-                    requirement = Requirement.objects.create(
+                if action == 'create':
+                    # Dedup: skip if identical active requirement already exists
+                    existing = Requirement.objects.filter(
                         conversation=conversation,
                         content=extracted.content,
-                        type=extracted.type,
-                    )
-                    for idx, ds_content in enumerate(extracted.delivery_standards):
-                        DeliveryStandard.objects.create(
-                            requirement=requirement,
-                            content=ds_content,
-                            order=idx,
+                        status='active',
+                    ).first()
+                    if existing:
+                        requirements_updated.append(existing)
+                    else:
+                        requirement = Requirement.objects.create(
+                            conversation=conversation,
+                            content=extracted.content,
+                            type=extracted.type,
                         )
-                    requirements_created.append(requirement)
-
-        # 注意：不删除未返回的需求（防止丢失）
-        # 如果需要支持删除，可以让 LLM 显式标记要删除的需求
+                        for idx, ds_content in enumerate(extracted.delivery_standards):
+                            DeliveryStandard.objects.create(
+                                requirement=requirement,
+                                content=ds_content,
+                                order=idx,
+                            )
+                        requirements_created.append(requirement)
 
         # Ensure main_conversation is set on the project
         if conversation.project and not conversation.project.main_conversation_id:

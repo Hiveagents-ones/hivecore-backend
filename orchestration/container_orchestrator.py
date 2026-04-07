@@ -3635,6 +3635,42 @@ class ContainerOrchestrator:
                             except Exception:
                                 pass
 
+                # ── Per-requirement regression detection ─────────
+                # Even when overall score improves, individual
+                # requirements may regress (fix 2, break 1).
+                # Flag these so the next round explicitly addresses
+                # the regressions.
+                _regressed_reqs: list[str] = []
+                if round_num > 1:
+                    prev_per_req = self.config.get(
+                        "_prev_acceptance_per_req", {},
+                    )
+                    cur_per_req = acceptance.get(
+                        "per_requirement", {},
+                    )
+                    for rid, prev in prev_per_req.items():
+                        if not isinstance(prev, dict):
+                            continue
+                        cur = cur_per_req.get(rid, {})
+                        if not isinstance(cur, dict):
+                            continue
+                        if prev.get("passed") and not cur.get("passed"):
+                            _regressed_reqs.append(rid)
+                    if _regressed_reqs:
+                        logger.warning(
+                            "Per-requirement regression in round %d: "
+                            "%s (were passing, now failing)",
+                            round_num, _regressed_reqs,
+                        )
+                        self.sse.on_progress(
+                            phase="regression_detected",
+                            message=(
+                                f"⚠️ 回归检测: {len(_regressed_reqs)} 个"
+                                "之前通过的需求现在失败了: "
+                                + ", ".join(_regressed_reqs)
+                            ),
+                        )
+
                 # Not passed — prepare feedback for next round
                 if round_num < self.max_rounds:
                     acceptance_feedback = acceptance.get(
@@ -3676,6 +3712,18 @@ class ContainerOrchestrator:
                             f"⚠️ PASSED requirements (DO NOT BREAK): "
                             f"{', '.join(passed_reqs)}. "
                             f"Only fix the FAILED ones."
+                        )
+
+                    # Highlight regressions from this round so agents
+                    # prioritise restoring previously-passing features.
+                    if _regressed_reqs:
+                        acceptance_feedback.insert(
+                            0,
+                            f"🚨 REGRESSION: {', '.join(_regressed_reqs)} "
+                            "were PASSING in the previous round but "
+                            "are now FAILING.  Restoring these is the "
+                            "highest priority — revert your changes "
+                            "to these areas if needed."
                         )
 
                     # Persist per-requirement acceptance for next round
@@ -4076,7 +4124,7 @@ class ContainerOrchestrator:
             ),
         )
 
-        # --- Step 1: Fix consensus (optional, lightweight) ---
+        # --- Step 1: Fix consensus — agents discuss who fixes what ---
         nodes = fix_graph_data.get("nodes", [])
         work_nodes = [
             n for n in nodes
@@ -4084,13 +4132,14 @@ class ContainerOrchestrator:
         ]
         config_map = {c["agent_id"]: c for c in agent_configs}
 
+        consensus_plans: dict[str, dict] | None = None
         if len(work_nodes) > 1:
-            _, _ = await self._run_consensus(
+            _, consensus_plans = await self._run_consensus(
                 work_nodes, config_map, llm_config,
                 acceptance_feedback=acceptance_feedback,
             )
 
-        # --- Step 2: Push fix tasks to still-running agents ---
+        # --- Step 2: Build per-agent fix tasks ---
         all_outputs: list[dict] = []
         completed: set[str] = set()
 
@@ -4100,61 +4149,118 @@ class ContainerOrchestrator:
         self._subtask_to_reqs.clear()
         self._req_to_subtasks.clear()
 
-        # Populate global task board — fix tasks may have multiple
-        # assigned agents (broadcast to all for cross-repo bugs).
-        for node in nodes:
-            nid = node.get("node_id", "")
-            req_text = node.get("requirement", "")
-            if isinstance(req_text, dict):
-                req_text = (
-                    req_text.get("description")
-                    or req_text.get("notes")
-                    or str(req_text)
-                )
-            agent_ids = (
-                node.get("assigned_agent_ids")
-                or node.get("agent_ids")
-                or []
-            )
-            for aid in (agent_ids or ["unassigned"]):
-                meta = node.get("metadata", {}) or {}
-                role = meta.get("agent_name", aid)
-                task_item = TaskItem(task_id=nid, description=req_text)
-                self.task_board.assign_task_to_agent(
-                    task_item, aid, role,
-                )
-
-        # Build per-agent fix task map — each agent gets all
-        # fix nodes they're assigned to (may be broadcast).
         agent_tasks_map: dict[str, list[dict]] = {}
-        for node in work_nodes:
-            nid = node.get("node_id", "")
-            aids = (
-                node.get("assigned_agent_ids")
-                or node.get("agent_ids")
-                or []
+
+        if consensus_plans:
+            # ── Consensus-driven: agents planned their own subtasks ──
+            # Each agent proposed subtasks with parent_requirements and
+            # file paths.  Use these plans directly instead of
+            # broadcasting all failed requirements to all agents.
+            logger.info(
+                "Fix round: using consensus plans from %d agent(s)",
+                len(consensus_plans),
             )
-            req_text = node.get("requirement", "")
-            if isinstance(req_text, dict):
-                req_text = (
-                    req_text.get("description")
-                    or req_text.get("notes")
-                    or str(req_text)
-                )
-            for agent_id in aids:
-                if not agent_id or agent_id not in self._agent_instances:
+            for aid, plan_data in consensus_plans.items():
+                if aid not in self._agent_instances:
                     continue
-                task_dict = {
-                    "task_id": nid,
-                    "description": (
-                        "执行 /fix 修复以下失败需求：\n\n"
-                        + req_text
-                    ),
-                    "status": "pending",
-                }
-                agent_tasks_map.setdefault(agent_id, []).append(
-                    task_dict,
+                cfg = config_map.get(aid, {})
+                role = cfg.get("role", aid)
+                subtasks = plan_data.get("subtasks", [])
+                for st in subtasks:
+                    st_id = st.get("id", f"fix-{aid}")
+                    st_desc = st.get("description", "")
+                    parent_reqs = st.get("parent_requirements", [])
+                    files = st.get("files", [])
+                    # Track subtask → requirement mapping
+                    for pr in parent_reqs:
+                        self._subtask_to_reqs.setdefault(
+                            st_id, set(),
+                        ).add(pr)
+                        self._req_to_subtasks.setdefault(
+                            pr, set(),
+                        ).add(st_id)
+                    task_item = TaskItem(
+                        task_id=st_id,
+                        description=st_desc,
+                        metadata={
+                            "files": ",".join(files),
+                            "parent_requirements": ",".join(parent_reqs),
+                        },
+                    )
+                    self.task_board.assign_task_to_agent(
+                        task_item, aid, role,
+                    )
+                    agent_tasks_map.setdefault(aid, []).append({
+                        "task_id": st_id,
+                        "description": (
+                            "执行 /fix 修复以下失败需求：\n\n"
+                            + st_desc
+                        ),
+                        "status": "pending",
+                    })
+        else:
+            # ── Fallback: use original graph assignments ─────────────
+            # No consensus available (single agent or consensus failed).
+            # Route each failed requirement back to its original agent.
+            logger.info(
+                "Fix round: no consensus plans, using original "
+                "agent assignments",
+            )
+            for node in nodes:
+                nid = node.get("node_id", "")
+                req_text = node.get("requirement", "")
+                if isinstance(req_text, dict):
+                    req_text = (
+                        req_text.get("description")
+                        or req_text.get("notes")
+                        or str(req_text)
+                    )
+                agent_ids = (
+                    node.get("assigned_agent_ids")
+                    or node.get("agent_ids")
+                    or []
                 )
+                for aid in (agent_ids or ["unassigned"]):
+                    meta = node.get("metadata", {}) or {}
+                    role = meta.get("agent_name", aid)
+                    task_item = TaskItem(
+                        task_id=nid, description=req_text,
+                    )
+                    self.task_board.assign_task_to_agent(
+                        task_item, aid, role,
+                    )
+
+            for node in work_nodes:
+                nid = node.get("node_id", "")
+                aids = (
+                    node.get("assigned_agent_ids")
+                    or node.get("agent_ids")
+                    or []
+                )
+                req_text = node.get("requirement", "")
+                if isinstance(req_text, dict):
+                    req_text = (
+                        req_text.get("description")
+                        or req_text.get("notes")
+                        or str(req_text)
+                    )
+                for agent_id in aids:
+                    if (
+                        not agent_id
+                        or agent_id not in self._agent_instances
+                    ):
+                        continue
+                    task_dict = {
+                        "task_id": nid,
+                        "description": (
+                            "执行 /fix 修复以下失败需求：\n\n"
+                            + req_text
+                        ),
+                        "status": "pending",
+                    }
+                    agent_tasks_map.setdefault(agent_id, []).append(
+                        task_dict,
+                    )
 
         # Append verify+deliver to each agent's fix tasks
         for aid, task_list in agent_tasks_map.items():
@@ -4602,24 +4708,13 @@ class ContainerOrchestrator:
                     "4. 修改后**必须重启服务**再用 curl 验证\n"
                     "5. 不要重写无关代码，不要重构目录结构"
                 )
-                # Broadcast fix to ALL agents — each agent can only
-                # push to their own repo, so repo isolation prevents
-                # cross-boundary modifications naturally.
-                all_agent_ids = list({
-                    aids[0]
-                    for n in nodes
-                    for aids in [
-                        n.get("assigned_agent_ids")
-                        or n.get("agent_ids")
-                        or []
-                    ]
-                    if aids
-                })
+                # Keep original agent assignment — each failed
+                # requirement goes back to the agent(s) that built it.
+                # The consensus planning phase (if enabled) will
+                # reassign cross-cutting fixes to the right agents.
                 fix_node = {
                     **node,
                     "requirement": fix_req,
-                    "assigned_agent_ids": all_agent_ids,
-                    "agent_ids": all_agent_ids,
                 }
                 failed_nodes.append(fix_node)
 
@@ -5283,6 +5378,7 @@ class ContainerOrchestrator:
                     d for d in _deps
                     if isinstance(d, dict)
                 ]
+                # Store coarse cross-agent deps (Round 4)
                 if _deps:
                     _ap_board.tasks.setdefault("_meta", TaskItem(
                         task_id="_meta",
@@ -5290,6 +5386,16 @@ class ContainerOrchestrator:
                     ))
                     _ap_board.tasks["_meta"].metadata["cross_deps"] = (
                         json.dumps(_deps, ensure_ascii=False)
+                    )
+                # Store fine-grained deps (Round 5) if present
+                _fine = _ap_data.get("_fine_deps", [])
+                if _fine:
+                    _ap_board.tasks.setdefault("_meta", TaskItem(
+                        task_id="_meta",
+                        description="Agent dependencies metadata",
+                    ))
+                    _ap_board.tasks["_meta"].metadata["fine_deps"] = (
+                        json.dumps(_fine, ensure_ascii=False)
                     )
                 agent_plans[_ap_aid] = _ap_board
             logger.info(
@@ -7539,6 +7645,174 @@ class ContainerOrchestrator:
                     content="\n".join(notes),
                 )
 
+        # ── Round 5: Fine-grained cross-agent dependencies ─────
+        # Each agent sees ALL subtask plans and declares which
+        # specific subtasks it needs to wait for.  This replaces
+        # the coarse "wait for entire agent" dependency with
+        # precise subtask-to-subtask edges.
+        if len(agent_plans_data) >= 2:
+            self.sse.on_progress(
+                phase="consensus",
+                message="团队圆桌讨论 (Round 5: 声明细粒度依赖)...",
+            )
+
+            # Build a summary of ALL agents' subtasks
+            all_plans_summary: list[str] = []
+            for aid, plan in agent_plans_data.items():
+                cfg = config_map.get(aid, {})
+                role = cfg.get("role", aid)
+                lines = [f"### {role} ({aid})"]
+                for st in plan.get("subtasks", []):
+                    st_id = st.get("id", "?")
+                    st_desc = st.get("description", "")[:120]
+                    st_files = ", ".join(st.get("files", [])[:5])
+                    lines.append(
+                        f"- **{st_id}**: {st_desc}"
+                        + (f" [{st_files}]" if st_files else "")
+                    )
+                all_plans_summary.append("\n".join(lines))
+
+            plans_text = "\n\n".join(all_plans_summary)
+
+            _dep_tool = {
+                "name": "declare_dependencies",
+                "description": "声明你的 subtask 对其他 Agent subtask 的依赖",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "dependencies": {
+                            "type": "array",
+                            "description": "依赖列表",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "my_task": {
+                                        "type": "string",
+                                        "description": (
+                                            "你的 subtask ID"
+                                        ),
+                                    },
+                                    "depends_on": {
+                                        "type": "string",
+                                        "description": (
+                                            "对方的 subtask ID，"
+                                            "格式: agent_id/task_id"
+                                        ),
+                                    },
+                                    "reason": {
+                                        "type": "string",
+                                        "description": "依赖原因",
+                                    },
+                                },
+                                "required": [
+                                    "my_task", "depends_on",
+                                ],
+                            },
+                        },
+                    },
+                    "required": ["dependencies"],
+                },
+            }
+
+            async def _agent_declare_deps(
+                info: dict[str, str],
+            ) -> tuple[str, dict | None]:
+                aid = info["agent_id"]
+                role = info["role"]
+                my_plan = agent_plans_data.get(aid, {})
+                my_subtasks = my_plan.get("subtasks", [])
+                if not my_subtasks:
+                    return aid, None
+
+                my_lines = "\n".join(
+                    f"- {st.get('id', '?')}: "
+                    f"{st.get('description', '')[:100]}"
+                    for st in my_subtasks
+                )
+
+                prompt = (
+                    f"## 所有 Agent 的执行计划\n\n"
+                    f"{plans_text}\n\n"
+                    f"## 你的计划 ({role})\n\n{my_lines}\n\n"
+                    "## 声明依赖\n\n"
+                    "查看其他 Agent 的 subtask 列表，"
+                    "声明你的哪些 subtask 需要等待哪个"
+                    "其他 Agent 的 subtask 完成后才能开始。\n\n"
+                    "规则：\n"
+                    "- 只声明**真正需要等待**的依赖，"
+                    "不要过度声明\n"
+                    "- 如果你的工作完全独立（如后端 API "
+                    "不依赖前端），可以声明空列表\n"
+                    "- depends_on 格式: `agent_id/task_id`\n"
+                    "- 如果没有任何依赖，返回空数组 []\n"
+                )
+                system = (
+                    f"你是 {role}。根据所有 Agent 的计划，"
+                    "声明你的细粒度 subtask 依赖。"
+                    "使用 declare_dependencies 工具。"
+                )
+
+                max_retries = 3
+                for attempt in range(max_retries):
+                    try:
+                        resp = await asyncio.wait_for(
+                            client.messages.create(
+                                model=model,
+                                max_tokens=2048,
+                                system=system,
+                                tools=[_dep_tool],
+                                tool_choice={"type": "auto"},
+                                messages=[
+                                    {"role": "user", "content": prompt},
+                                ],
+                            ),
+                            timeout=60,
+                        )
+                        for block in resp.content:
+                            if block.type == "tool_use":
+                                data = block.input
+                                if isinstance(data, str):
+                                    data = json.loads(data)
+                                return aid, _unwrap_tool_input(data)
+                        return aid, None
+                    except Exception as exc:
+                        if "429" in str(exc) and attempt < max_retries - 1:
+                            await asyncio.sleep(2 ** attempt + 1)
+                            continue
+                        logger.warning(
+                            "Round 5 dep call failed for %s: %s",
+                            aid, exc,
+                        )
+                        return aid, None
+                return aid, None
+
+            dep_results = await asyncio.gather(
+                *[_agent_declare_deps(info) for info in unique_agents],
+            )
+
+            # Merge fine-grained deps into agent plans
+            for aid, dep_data in dep_results:
+                if not dep_data:
+                    continue
+                deps = dep_data.get("dependencies", [])
+                if not deps:
+                    continue
+                # Store as _fine_deps on the plan for
+                # _expand_graph_with_subtasks to use
+                if aid in agent_plans_data:
+                    agent_plans_data[aid]["_fine_deps"] = deps
+                    logger.info(
+                        "[Consensus R5] %s declared %d fine deps",
+                        aid, len(deps),
+                    )
+                    for d in deps[:5]:
+                        logger.info(
+                            "  %s → %s (%s)",
+                            d.get("my_task", "?"),
+                            d.get("depends_on", "?"),
+                            d.get("reason", "")[:60],
+                        )
+
         logger.info(
             "Consensus+Planning complete: spec=%s, plans=%d",
             bool(consensus),
@@ -8352,68 +8626,136 @@ class ContainerOrchestrator:
             agent_first_subtasks[agent_id] = first_ids
             agent_last_subtask[agent_id] = last_id
 
-        # Resolve original inter-node dependencies for expanded subtasks.
-        # If original REQ-B depended on REQ-A, then first subtasks of REQ-B's
-        # agent should depend on last subtask of REQ-A's agent.
-        node_to_agent: dict[str, str] = {}
-        for agent_id, nids in agent_work_nodes.items():
-            for nid in nids:
-                node_to_agent[nid] = agent_id
+        # ── Cross-agent dependency resolution ────────────────────
+        # Priority: Round 5 fine-grained deps > Round 4 coarse deps
+        #           > heuristic requirement-level deps
 
-        # Scaffold node IDs for dependency resolution
-        scaffold_ids = {
-            n["node_id"] for n in graph_data.get("nodes", [])
-            if (n.get("metadata") or {}).get("is_scaffold")
-        }
+        # Collect fine-grained deps from Round 5 (_fine_deps)
+        # Build a global subtask_id_map: local_id -> global_id
+        # across ALL agents (Round 5 deps reference local IDs).
+        global_subtask_map: dict[str, str] = {}
+        for agent_id, board in agent_plans.items():
+            subtasks = [
+                (tid, t)
+                for tid, t in (board.tasks if board else {}).items()
+                if tid != "_meta"
+            ] if board else []
+            for task_id, _ in subtasks:
+                global_id = f"{agent_id}/{task_id}"
+                global_subtask_map[task_id] = global_id
+                # Also map with agent prefix for explicit references
+                global_subtask_map[global_id] = global_id
 
-        for agent_id, first_ids in agent_first_subtasks.items():
-            # Collect all original deps of this agent's requirement nodes
-            incoming_agents: set[str] = set()
-            for nid in agent_work_nodes.get(agent_id, []):
-                for dep_nid in original_deps.get(nid, []):
-                    dep_agent = node_to_agent.get(dep_nid, "")
-                    if dep_agent and dep_agent != agent_id:
-                        incoming_agents.add(dep_agent)
-                    elif dep_nid in kept_node_ids or dep_nid in scaffold_ids:
-                        # Depend on kept/scaffold node directly
-                        for fid in first_ids:
-                            expanded_deps.setdefault(fid, []).append(dep_nid)
-
-            for dep_agent in incoming_agents:
-                dep_last = agent_last_subtask.get(dep_agent)
-                if dep_last:
-                    for fid in first_ids:
-                        expanded_deps.setdefault(fid, []).append(dep_last)
-
-        # Resolve cross-agent dependencies from planning output
+        # Check if ANY agent declared fine-grained deps (Round 5)
+        # Fine deps are stored in the _meta task's metadata as JSON.
+        has_fine_deps = False
+        all_fine_deps: dict[str, list[dict]] = {}
         for agent_id, board in agent_plans.items():
             meta = board.tasks.get("_meta")
-            if not meta:
-                continue
-            cross_deps_raw = meta.metadata.get("cross_deps", "")
-            if not cross_deps_raw:
-                continue
-            try:
-                cross_deps = json.loads(cross_deps_raw)
-            except (json.JSONDecodeError, ValueError):
-                continue
+            if meta and meta.metadata.get("fine_deps"):
+                try:
+                    fine = json.loads(meta.metadata["fine_deps"])
+                    if fine:
+                        all_fine_deps[agent_id] = fine
+                        has_fine_deps = True
+                except (json.JSONDecodeError, ValueError):
+                    pass
 
-            first_ids = agent_first_subtasks.get(agent_id, [])
-            for dep in cross_deps:
-                if isinstance(dep, str):
-                    continue  # Skip malformed deps
-                if not isinstance(dep, dict):
+        if has_fine_deps:
+            # ── Round 5 fine-grained: subtask → subtask ──────────
+            # Agent declared exactly which subtask depends on which.
+            # No heuristic or coarse-grained fallback needed.
+            for agent_id in agent_work_nodes:
+                fine_deps = all_fine_deps.get(agent_id, [])
+                for dep in fine_deps:
+                    if not isinstance(dep, dict):
+                        continue
+                    my_task = dep.get("my_task", "")
+                    depends_on = dep.get("depends_on", "")
+                    if not my_task or not depends_on:
+                        continue
+                    # Resolve to global IDs
+                    my_global = global_subtask_map.get(
+                        my_task,
+                        global_subtask_map.get(
+                            f"{agent_id}/{my_task}", ""
+                        ),
+                    )
+                    dep_global = global_subtask_map.get(
+                        depends_on, depends_on,
+                    )
+                    if my_global and dep_global:
+                        existing = expanded_deps.setdefault(
+                            my_global, [],
+                        )
+                        if dep_global not in existing:
+                            existing.append(dep_global)
+                            logger.info(
+                                "Fine dep: %s → %s",
+                                my_global, dep_global,
+                            )
+        else:
+            # ── Fallback: coarse-grained from heuristic + Round 4 ─
+            node_to_agent: dict[str, str] = {}
+            for agent_id, nids in agent_work_nodes.items():
+                for nid in nids:
+                    node_to_agent[nid] = agent_id
+
+            scaffold_ids = {
+                n["node_id"] for n in graph_data.get("nodes", [])
+                if (n.get("metadata") or {}).get("is_scaffold")
+            }
+
+            for agent_id, first_ids in agent_first_subtasks.items():
+                incoming_agents: set[str] = set()
+                for nid in agent_work_nodes.get(agent_id, []):
+                    for dep_nid in original_deps.get(nid, []):
+                        dep_agent = node_to_agent.get(dep_nid, "")
+                        if dep_agent and dep_agent != agent_id:
+                            incoming_agents.add(dep_agent)
+                        elif dep_nid in kept_node_ids or dep_nid in scaffold_ids:
+                            for fid in first_ids:
+                                expanded_deps.setdefault(
+                                    fid, [],
+                                ).append(dep_nid)
+
+                for dep_agent in incoming_agents:
+                    dep_last = agent_last_subtask.get(dep_agent)
+                    if dep_last:
+                        for fid in first_ids:
+                            expanded_deps.setdefault(
+                                fid, [],
+                            ).append(dep_last)
+
+            # Round 4 coarse cross-agent deps
+            for agent_id, board in agent_plans.items():
+                meta = board.tasks.get("_meta")
+                if not meta:
                     continue
-                target_agent = dep.get("agent", "")
-                blocking = dep.get("blocking", False)
-                if not blocking or not target_agent:
+                cross_deps_raw = meta.metadata.get("cross_deps", "")
+                if not cross_deps_raw:
                     continue
-                dep_last = agent_last_subtask.get(target_agent)
-                if dep_last:
-                    for fid in first_ids:
-                        existing = expanded_deps.setdefault(fid, [])
-                        if dep_last not in existing:
-                            existing.append(dep_last)
+                try:
+                    cross_deps = json.loads(cross_deps_raw)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+
+                first_ids = agent_first_subtasks.get(agent_id, [])
+                for dep in cross_deps:
+                    if not isinstance(dep, dict):
+                        continue
+                    target_agent = dep.get("agent", "")
+                    blocking = dep.get("blocking", False)
+                    if not blocking or not target_agent:
+                        continue
+                    dep_last = agent_last_subtask.get(target_agent)
+                    if dep_last:
+                        for fid in first_ids:
+                            existing = expanded_deps.setdefault(
+                                fid, [],
+                            )
+                            if dep_last not in existing:
+                                existing.append(dep_last)
 
         # Merge scaffold node (unchanged) back into expanded graph
         scaffold_nodes = [
@@ -9223,14 +9565,21 @@ class ContainerOrchestrator:
             [(s.get("name"), s.get("port")) for s in all_services],
         )
 
-        # Health-check each service (already running from Agent /verify)
+        # Health-check each service.  If a service is not responding,
+        # try to start it from the manifest (Agent process may have
+        # died after push/clone).
         primary_url = None
         healthy: list[dict] = []
         for svc in all_services:
             name = svc.get("name", "service")
             port = svc.get("port", 0)
             health = svc.get("health", "/")
+            start_cmd = svc.get("start", "")
+            install_cmd = svc.get("install", "")
+            cwd = svc.get("cwd", "")
             url = f"http://localhost:{port}{health}"
+
+            alive = False
             try:
                 proc = await asyncio.create_subprocess_exec(
                     "curl", "-sf", "--max-time", "3", url,
@@ -9238,22 +9587,99 @@ class ContainerOrchestrator:
                     stderr=asyncio.subprocess.PIPE,
                 )
                 await asyncio.wait_for(proc.communicate(), timeout=10)
-                if proc.returncode == 0:
-                    logger.info(
-                        "[CollectURLs] %s alive at port %d", name, port,
-                    )
-                    svc_url = f"http://localhost:{port}"
-                    healthy.append({"name": name, "url": svc_url})
-                    if primary_url is None:
-                        primary_url = svc_url
-                else:
-                    logger.warning(
-                        "[CollectURLs] %s not responding at %s",
-                        name, url,
-                    )
+                alive = proc.returncode == 0
             except Exception:
+                pass
+
+            # If not alive, try to start from manifest
+            if not alive and start_cmd:
+                work_dir = cwd or "/workspace/delivery"
+                # Resolve relative cwd against delivery dir
+                if not os.path.isabs(work_dir):
+                    work_dir = os.path.join(
+                        "/workspace/delivery", work_dir,
+                    )
+                if not os.path.isdir(work_dir):
+                    # Try repo subdirectories
+                    for sub in os.listdir("/workspace/delivery"):
+                        candidate = os.path.join(
+                            "/workspace/delivery", sub,
+                        )
+                        if os.path.isdir(candidate):
+                            work_dir = candidate
+                            break
+
+                logger.info(
+                    "[CollectURLs] %s not alive, starting: %s (cwd=%s)",
+                    name, start_cmd[:100], work_dir,
+                )
+
+                # Install deps if specified
+                if install_cmd:
+                    try:
+                        inst = await asyncio.create_subprocess_shell(
+                            install_cmd,
+                            cwd=work_dir,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        await asyncio.wait_for(
+                            inst.communicate(), timeout=120,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "[CollectURLs] %s install failed: %s",
+                            name, exc,
+                        )
+
+                # Start service in background
+                try:
+                    await asyncio.create_subprocess_shell(
+                        f"nohup {start_cmd} > /tmp/svc-{name}.log "
+                        f"2>&1 &",
+                        cwd=work_dir,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    await asyncio.sleep(3)  # wait for startup
+
+                    # Re-check health
+                    proc = await asyncio.create_subprocess_exec(
+                        "curl", "-sf", "--max-time", "5", url,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    await asyncio.wait_for(
+                        proc.communicate(), timeout=10,
+                    )
+                    alive = proc.returncode == 0
+                    if alive:
+                        logger.info(
+                            "[CollectURLs] %s started successfully "
+                            "at port %d", name, port,
+                        )
+                    else:
+                        logger.warning(
+                            "[CollectURLs] %s started but health "
+                            "check failed at %s", name, url,
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "[CollectURLs] %s start failed: %s",
+                        name, exc,
+                    )
+
+            if alive:
+                logger.info(
+                    "[CollectURLs] %s alive at port %d", name, port,
+                )
+                svc_url = f"http://localhost:{port}"
+                healthy.append({"name": name, "url": svc_url})
+                if primary_url is None:
+                    primary_url = svc_url
+            else:
                 logger.warning(
-                    "[CollectURLs] %s health check error at %s",
+                    "[CollectURLs] %s not responding at %s",
                     name, url,
                 )
 
@@ -10377,22 +10803,63 @@ def _unwrap_tool_input(data: Any) -> Any:
             except (json.JSONDecodeError, ValueError):
                 pass
 
-    # Repair common LLM JSON errors:
-    #   "key": ,   → "key": null,   (empty value)
-    #   "key": }   → "key": null}   (trailing empty value)
-    fixed = _re.sub(r":\s*,", ": null,", raw)
-    fixed = _re.sub(r":\s*}", ": null}", fixed)
+    # Use json_repair library — handles truncated strings,
+    # unescaped quotes, trailing commas, missing brackets, etc.
     try:
-        return json.loads(fixed)
-    except (json.JSONDecodeError, ValueError):
-        m = _re.search(r"\{[\s\S]*\}", fixed)
-        if m:
-            try:
-                return json.loads(m.group())
-            except (json.JSONDecodeError, ValueError):
-                pass
+        from json_repair import repair_json
+        repaired = repair_json(raw, return_objects=True)
+        if isinstance(repaired, dict):
+            logger.info(
+                "_unwrap_tool_input: json_repair recovered dict "
+                "with %d keys", len(repaired),
+            )
+            return repaired
+    except Exception:
+        pass
 
-    logger.warning("_unwrap_tool_input: failed to parse raw_arguments (len=%d)", len(raw))
+    # Last resort: try to extract score, status, per_requirement
+    # using targeted regex even from malformed JSON.
+    # This handles cases where the JSON is almost valid but has
+    # minor formatting issues that json.loads can't handle.
+    import re as _re2
+    result: dict[str, Any] = {}
+    score_m = _re2.search(r'"score"\s*:\s*(\d+(?:\.\d+)?)', raw)
+    status_m = _re2.search(r'"status"\s*:\s*"(\w+)"', raw)
+    if score_m:
+        result["score"] = float(score_m.group(1))
+    if status_m:
+        result["status"] = status_m.group(1)
+
+    # Extract per_requirement entries
+    per_req: dict[str, dict] = {}
+    req_pattern = _re2.compile(
+        r'"(req-\d+)"\s*:\s*\{[^}]*?"score"\s*:\s*(\d+(?:\.\d+)?)'
+        r'[^}]*?"passed"\s*:\s*(true|false)'
+        r'[^}]*?"reason"\s*:\s*"([^"]*)"',
+        _re2.DOTALL,
+    )
+    for m in req_pattern.finditer(raw):
+        rid = m.group(1)
+        per_req[rid] = {
+            "score": float(m.group(2)),
+            "passed": m.group(3) == "true",
+            "reason": m.group(4),
+        }
+    if per_req:
+        result["per_requirement"] = per_req
+
+    if result.get("score") is not None:
+        logger.warning(
+            "_unwrap_tool_input: regex extraction recovered "
+            "score=%s, per_req=%d from malformed raw_arguments",
+            result.get("score"), len(per_req),
+        )
+        return result
+
+    logger.warning(
+        "_unwrap_tool_input: failed to parse raw_arguments (len=%d):\n%s",
+        len(raw), raw[:2000],
+    )
     return data
 
 
@@ -10565,9 +11032,60 @@ def _notify_orchestration_complete(
     return False
 
 
+def _upload_log_to_oss(log_file: str, round_id: str) -> None:
+    """Upload orchestrator log file to OSS for persistence."""
+    if not os.path.isfile(log_file):
+        return
+    try:
+        import oss2
+        ak = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
+        sk = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
+        if not ak or not sk:
+            return
+        ep = os.environ.get(
+            "OSS_ENDPOINT", "oss-cn-hangzhou-internal.aliyuncs.com",
+        )
+        bucket_name = os.environ.get("OSS_BUCKET", "pro-hive")
+        auth = oss2.Auth(ak, sk)
+        bucket = oss2.Bucket(auth, ep, bucket_name)
+        key = f"logs/{round_id}/orchestrator.log"
+        bucket.put_object_from_file(key, log_file)
+        logger.debug("Log uploaded to OSS: %s", key)
+    except Exception:
+        pass  # Best-effort, don't fail the orchestrator
+
+
 async def main() -> int:
     """Main entry point for container orchestration."""
     logger.info("Container Orchestrator starting...")
+
+    # ── Persist logs to file + periodic OSS upload ──────────
+    # ECI DescribeContainerLog has a rolling buffer limit and
+    # loses old logs.  Write everything to a local file and
+    # upload to OSS periodically so we never lose visibility.
+    _log_file = "/tmp/orchestrator.log"
+    _file_handler = logging.FileHandler(_log_file, encoding="utf-8")
+    _file_handler.setLevel(logging.DEBUG)
+    _file_handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s %(message)s",
+    ))
+    logging.getLogger().addHandler(_file_handler)
+
+    _upload_stop = asyncio.Event()
+
+    async def _periodic_log_upload() -> None:
+        """Upload log file to OSS every 5 minutes."""
+        round_id = os.environ.get("EXECUTION_ROUND_ID", "unknown")
+        while not _upload_stop.is_set():
+            try:
+                await asyncio.sleep(300)
+                _upload_log_to_oss(_log_file, round_id)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                pass
+
+    _upload_task = asyncio.create_task(_periodic_log_upload())
 
     # ── Install PostToolUse hook for MCP tool result logging ──
     # Must be done here (not in start.sh) because hot-code update
@@ -10578,6 +11096,14 @@ async def main() -> int:
     config = _load_config()
     orchestrator = ContainerOrchestrator(config)
     result = await orchestrator.run()
+
+    # ── Final log upload ──────────────────────────────────────
+    _upload_stop.set()
+    _upload_task.cancel()
+    _upload_log_to_oss(
+        _log_file,
+        os.environ.get("EXECUTION_ROUND_ID", "unknown"),
+    )
 
     # Close observability JSONL before upload
     orchestrator.sse.close_jsonl()

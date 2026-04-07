@@ -996,7 +996,8 @@ class AcceptanceValidator:
                 f"```\n"
                 f"**CRITICAL**: Do NOT run `npx playwright install`, "
                 f"`npm install playwright`, or any install command for "
-                f"Playwright. It is ALREADY installed and working.\n"
+                f"Playwright. Do NOT call `mcp__playwright__browser_install` "
+                f"— browsers are ALREADY installed and working.\n"
             )
         else:
             logger.warning(
@@ -1992,7 +1993,7 @@ const {{ chromium }} = require('playwright');
                 for block in response.content:
                     if (block.type == "tool_use"
                             and block.name == "submit_acceptance_result"):
-                        retry_data = block.input
+                        retry_data = _unwrap_tool_input(block.input)
                         if isinstance(retry_data, dict):
                             retry_per = retry_data.get("per_requirement", {})
                             if retry_per:
