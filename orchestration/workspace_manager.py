@@ -262,7 +262,7 @@ class WorkspaceManager:
                 capture_output=True, text=True, check=True, timeout=60,
             )
             self._setup_clone_identity(agent_root, agent_id, role)
-            self._inject_claude_commands(agent_root, role)
+            self._inject_claude_commands(agent_root, role, agent_id)
         else:
             # Multi repo: each repo in a subdirectory
             os.makedirs(agent_root, exist_ok=True)
@@ -280,7 +280,7 @@ class WorkspaceManager:
                 )
                 self._setup_clone_identity(sub, agent_id, role)
             # CLAUDE.md at agent root (above repo dirs)
-            self._inject_claude_commands(agent_root, role)
+            self._inject_claude_commands(agent_root, role, agent_id)
 
         self._clones[agent_id] = agent_root
         self._agent_repos[agent_id] = repo_names
@@ -820,6 +820,7 @@ class WorkspaceManager:
 
     def _inject_claude_commands(
         self, clone_path: str, role: str,
+        agent_id: str = "",
     ) -> None:
         """Write CLAUDE.md and .claude/skills/ into a clone.
 
@@ -831,6 +832,8 @@ class WorkspaceManager:
                 Root of the agent's working directory.
             role (``str``):
                 Agent role name.
+            agent_id (``str``):
+                Agent identifier (for repo access list).
         """
         # Choose CLAUDE.md template
         if role in ("scaffold", "architect", "planner"):
@@ -841,22 +844,26 @@ class WorkspaceManager:
         # Multi-repo: inject repo directory layout so Agent knows
         # where to cd and that it must NOT git init at root.
         if len(self._delivery_repos) > 1:
+            my_repos = set(self._agent_repos.get(agent_id, []))
             repo_lines = []
-            for name, bare in self._delivery_repos.items():
-                repo_lines.append(
-                    f"- `{name}/` → origin: `{bare}`"
-                )
+            for name in self._delivery_repos:
+                if name in my_repos:
+                    repo_lines.append(f"- ✅ `{name}/` — **你的仓库**")
+                else:
+                    repo_lines.append(f"- ❌ `{name}/` — 其他 Agent 负责")
             layout_section = (
-                "\n## ⚠️ 工作目录规则（最高优先级）\n\n"
-                "这是一个**多仓库**项目。当前目录（根目录）**不是 git 仓库**，"
-                "不包含 `.git`。子目录才是独立的 git repo：\n\n"
+                "\n## ⚠️ 仓库权限（最高优先级）\n\n"
+                "这是一个**多仓库**项目。你只能修改分配给你的仓库：\n\n"
                 + "\n".join(repo_lines)
                 + "\n\n### 必须遵守\n\n"
-                "1. **接到任何任务后第一步**：`cd` 到你负责的子目录\n"
-                "2. **所有操作**（编码、git、npm/pip）都在子目录中执行\n"
-                "3. **绝对禁止**在根目录执行 `git init`、`git status`、"
-                "`git add` 等任何 git 命令\n"
-                "4. 如果你负责多个子目录，每次操作前 `cd` 到对应目录\n"
+                "1. **只在 ✅ 标记的仓库中编码和提交**\n"
+                "2. **绝对禁止**修改 ❌ 标记的仓库中的任何文件\n"
+                "3. 如果任务需要其他仓库的配合，通过 "
+                "`/workspace/shared/contracts/` 定义 API 契约，"
+                "让对应 Agent 去实现\n"
+                "4. **绝对禁止**在根目录执行 git 命令"
+                "（根目录不是 git 仓库）\n"
+                "5. **绝对禁止** `git clone` 其他仓库到你的工作目录\n"
             )
             claude_content += layout_section
 
