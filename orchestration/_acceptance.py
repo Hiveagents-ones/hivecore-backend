@@ -936,12 +936,12 @@ class AcceptanceValidator:
             "NODE_PATH": "/usr/local/lib/node_modules",
         }
 
-        # Pre-install @playwright/mcp globally so the MCP server
-        # doesn't need to download it on every launch via npx.
-        # After install, also sync chromium binary to match the
-        # playwright version — prevents "Executable doesn't exist"
-        # when hot-update installs a newer @playwright/mcp than
-        # the Dockerfile's pre-installed chromium binary.
+        # Pin all Playwright packages to the Docker image's version
+        # to avoid chromium revision mismatches.  The image has
+        # playwright@1.58.2 + chromium-1208; any newer version would
+        # expect chromium-1217+ which doesn't exist.
+        _PW_VERSION = "1.58.2"
+
         try:
             _check = await asyncio.create_subprocess_exec(
                 "npm", "list", "-g", "@playwright/mcp",
@@ -951,24 +951,29 @@ class AcceptanceValidator:
             )
             await asyncio.wait_for(_check.communicate(), timeout=10)
             if _check.returncode != 0:
-                logger.info("Installing @playwright/mcp globally...")
+                logger.info(
+                    "Installing @playwright/mcp (pinned to pw %s)...",
+                    _PW_VERSION,
+                )
+                # Install MCP with pinned playwright-core to match
+                # the Docker image's chromium binary.
                 _inst = await asyncio.create_subprocess_exec(
-                    "npm", "install", "-g", "@playwright/mcp",
+                    "npm", "install", "-g",
+                    f"@playwright/mcp",
+                    f"playwright-core@{_PW_VERSION}",
                     "--registry=https://registry.npmmirror.com",
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     env=pw_env,
                 )
                 await asyncio.wait_for(_inst.communicate(), timeout=60)
-                logger.info("@playwright/mcp installed (rc=%d)", _inst.returncode)
-
-                self._fix_chromium_symlinks(pw_env)
+                logger.info(
+                    "@playwright/mcp installed (rc=%d)", _inst.returncode,
+                )
         except Exception as exc:
             logger.warning("@playwright/mcp pre-install failed: %s", exc)
 
-        # Always fix chromium symlinks — any globally installed
-        # playwright package (mcp, test, or core) may expect a
-        # different chromium revision than the Docker image provides.
+        # Safety net: symlink chromium dirs if any version mismatch
         self._fix_chromium_symlinks(pw_env)
 
         # 1. Check playwright CLI
@@ -1496,7 +1501,7 @@ const {{ chromium }} = require('playwright');
         # the globally-installed playwright module.
         servers["playwright"] = {
             "command": "npx",
-            "args": ["@playwright/mcp", "--headless"],
+            "args": ["--no-install", "@playwright/mcp", "--headless"],
             "env": {
                 "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
                 "NODE_PATH": "/usr/local/lib/node_modules",
