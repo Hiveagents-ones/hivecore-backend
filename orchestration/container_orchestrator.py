@@ -4782,7 +4782,7 @@ class ContainerOrchestrator:
         if not keep_agents:
             # Stop all running agent processes
             instances = list(self._agent_instances.values())
-            if instances:
+            if instances and not self._sidecar_mode:
                 await self.launcher.stop_all(instances)
             self._agent_instances.clear()
 
@@ -5442,8 +5442,11 @@ class ContainerOrchestrator:
                         output.get("error", "")[:200]
                     )
 
-            # Stop scaffold agent (done with it)
-            await self.launcher.stop_agent(instance)
+            # Stop scaffold agent (done with it).
+            # Scaffold always runs via ProcessLauncher even in sidecar
+            # mode (it runs before agent containers are utilized).
+            if not self._sidecar_mode:
+                await self.launcher.stop_agent(instance)
 
             # Repo layout is now set from consensus in
             # _init_repos_from_consensus(), no longer from scaffold.
@@ -11369,7 +11372,7 @@ class ContainerOrchestrator:
             logger.info("Cleanup: keeping agent processes alive for preview")
         else:
             instances = list(self._agent_instances.values())
-            if instances:
+            if instances and not self._sidecar_mode:
                 await self.launcher.stop_all(instances)
         self.workspace.cleanup()
         await self.executor.close()
