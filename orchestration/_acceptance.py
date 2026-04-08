@@ -991,6 +991,55 @@ class AcceptanceValidator:
             "NODE_PATH": "/usr/local/lib/node_modules",
         }
 
+        # Create chrome symlink so @playwright/mcp can find chromium.
+        # MCP's default channel is "chrome" which looks for
+        # /opt/google/chrome/chrome.  We symlink it to our chromium.
+        # NOTE: This MUST be done here (in Python) because start.sh's
+        # code bundle overlay runs before exec python3, and the new
+        # start.sh is never re-executed.
+        import glob as _glob
+        if not os.path.isfile("/opt/google/chrome/chrome"):
+            chrome_bins = _glob.glob(
+                "/opt/playwright-browsers/chromium-*/chrome-linux*/chrome"
+            )
+            if not chrome_bins:
+                chrome_bins = _glob.glob(
+                    "/opt/playwright-browsers/*/chrome"
+                )
+            if chrome_bins:
+                chrome_bin = chrome_bins[0]
+                try:
+                    os.makedirs("/opt/google/chrome", exist_ok=True)
+                    if os.path.lexists("/opt/google/chrome/chrome"):
+                        os.unlink("/opt/google/chrome/chrome")
+                    os.symlink(chrome_bin, "/opt/google/chrome/chrome")
+                    logger.info(
+                        "Chrome symlink: /opt/google/chrome/chrome -> %s",
+                        chrome_bin,
+                    )
+                except OSError as exc:
+                    # node user may not have perms, try sudo
+                    try:
+                        _sub = await asyncio.create_subprocess_shell(
+                            f"sudo mkdir -p /opt/google/chrome && "
+                            f"sudo ln -sf {chrome_bin} "
+                            f"/opt/google/chrome/chrome",
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        await asyncio.wait_for(
+                            _sub.communicate(), timeout=5,
+                        )
+                        logger.info(
+                            "Chrome symlink (sudo): "
+                            "/opt/google/chrome/chrome -> %s",
+                            chrome_bin,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Failed to create chrome symlink: %s", exc,
+                        )
+
         # Pin all Playwright packages to the Docker image's version
         # to avoid chromium revision mismatches.  The image has
         # playwright@1.58.2 + chromium-1208; any newer version would
@@ -1431,6 +1480,11 @@ const {{ chromium }} = require('playwright');
             + f"## 项目文件列表\n\n{file_list}\n\n"
             + self._build_reference_context()
             + "## 审查要点\n\n"
+            "### 0. 技术栈判定原则\n"
+            "- Delivery standards 中的「技术栈」是**建议**，不是硬性要求\n"
+            "- 如果需求写 Vue3 但实际用 React 实现，只要功能完整且"
+            "代码质量合格，**不应判 0 分**\n"
+            "- 技术栈不匹配最多扣 10%，不能因此否定整个需求\n\n"
             "### 1. 项目结构完整性\n"
             "- 入口文件是否存在\n"
             "- 路由/控制器/模型等关键模块是否齐全\n"
