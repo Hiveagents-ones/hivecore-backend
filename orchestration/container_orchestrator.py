@@ -1443,7 +1443,6 @@ class ContainerOrchestrator:
         self.skip_acceptance = config.get("skip_acceptance", False)
 
         from .workspace_manager import WorkspaceManager
-        from .process_launcher import ProcessLauncher
 
         self.workspace = WorkspaceManager(
             repo_dir="/workspace/repo",
@@ -1451,7 +1450,21 @@ class ContainerOrchestrator:
         )
         self._use_delivery_repo = config.get("use_delivery_repo", True)
         self._repo_layout: dict[str, list[str]] | None = None
-        self.launcher = ProcessLauncher()
+
+        self._sidecar_mode = os.environ.get("AGENT_SIDECAR_MODE") == "true"
+        self._sidecar_map: dict[str, dict] = {}
+
+        if self._sidecar_mode:
+            import json as _json
+            self._sidecar_map = _json.loads(
+                os.environ.get("AGENT_SIDECAR_MAP", "{}"),
+            )
+            logger.info(
+                "Sidecar mode: %d agents pre-started", len(self._sidecar_map),
+            )
+        else:
+            from .process_launcher import ProcessLauncher
+            self.launcher = ProcessLauncher()
         self.sse = ContainerSSEBridge(
             execution_round_id=self.execution_round_id,
             tenant_id=self.tenant_id,
@@ -2503,6 +2516,96 @@ class ContainerOrchestrator:
                 "Prepared %d reference materials (%d files, %d prototypes)",
                 total, len(project_files), len(design_sessions),
             )
+
+    # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Sidecar agent lifecycle
+    # ------------------------------------------------------------------
+
+    async def _start_sidecar_agents(
+        self,
+        work_agent_ids: set[str],
+        config_map: dict[str, Any],
+        llm_config: dict[str, Any],
+    ) -> list[Any]:
+        """Health-check pre-started sidecar agents and return ready instances.
+
+        In sidecar mode the agents are already running as separate containers
+        in the same ECI ContainerGroup.  This method does NOT spawn new
+        processes; it simply waits for each agent's ``/health`` endpoint to
+        return HTTP 200.
+
+        Args:
+            work_agent_ids (`set[str]`):
+                Agent IDs to bring online.
+            config_map (`dict[str, Any]`):
+                Per-agent config keyed by agent_id.
+            llm_config (`dict[str, Any]`):
+                LLM configuration (unused here, kept for interface parity).
+
+        Returns:
+            `list[Any]`:
+                List of healthy ``AgentInstance`` objects.
+        """
+        import httpx
+        from .process_launcher import AgentInstance
+
+        health_timeout = int(
+            os.environ.get("AGENT_HEALTH_TIMEOUT", "120")
+        )
+
+        instances: list[AgentInstance] = []
+        for aid in work_agent_ids:
+            sidecar_info = self._sidecar_map.get(aid, {})
+            port = int(sidecar_info.get("port", 0))
+            role = sidecar_info.get(
+                "role", config_map.get(aid, {}).get("role", aid)
+            )
+            url = f"http://127.0.0.1:{port}"
+            inst = AgentInstance(
+                agent_id=aid,
+                role=role,
+                url=url,
+                port=port,
+                status="pending",
+            )
+            instances.append(inst)
+
+        ready: list[AgentInstance] = []
+        deadline = asyncio.get_event_loop().time() + health_timeout
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            pending = list(instances)
+            while pending and asyncio.get_event_loop().time() < deadline:
+                still_pending = []
+                for inst in pending:
+                    try:
+                        resp = await client.get(f"{inst.url}/health")
+                        if resp.status_code == 200:
+                            inst.status = "running"
+                            ready.append(inst)
+                            logger.info(
+                                "Sidecar agent %s (%s) healthy at %s",
+                                inst.agent_id, inst.role, inst.url,
+                            )
+                        else:
+                            still_pending.append(inst)
+                    except Exception:
+                        still_pending.append(inst)
+                pending = still_pending
+                if pending:
+                    await asyncio.sleep(3)
+
+        for inst in pending:
+            inst.status = "failed"
+            logger.warning(
+                "Sidecar agent %s (%s) did not become healthy within %ds",
+                inst.agent_id, inst.role, health_timeout,
+            )
+
+        for inst in ready:
+            self._agent_instances[inst.agent_id] = inst
+
+        return ready
 
     # ------------------------------------------------------------------
     # ------------------------------------------------------------------
@@ -5337,24 +5440,41 @@ class ContainerOrchestrator:
             work_agent_ids.update(aids)
 
         # Pre-compute agent roles and ports for team_peers injection.
-        # Port order must match the start order: work agents first,
-        # then MCP Agent.
+        # In sidecar mode, ports come from _sidecar_map; otherwise ports
+        # are allocated sequentially by ProcessLauncher.
         agent_port_map: dict[str, dict] = {}
-        current_port = self.launcher._next_port
-        for aid in sorted(work_agent_ids):
-            cfg = config_map.get(aid, {})
-            agent_port_map[aid] = {
-                "url": f"http://127.0.0.1:{current_port}",
-                "role": cfg.get("role", aid),
-            }
-            current_port += 1
+        if self._sidecar_mode:
+            for aid in sorted(work_agent_ids):
+                sidecar_info = self._sidecar_map.get(aid, {})
+                port = int(sidecar_info.get("port", 0))
+                cfg = config_map.get(aid, {})
+                agent_port_map[aid] = {
+                    "url": f"http://127.0.0.1:{port}",
+                    "role": cfg.get("role", aid),
+                }
+            # MCP Agent port from sidecar map if present, else leave absent
+            mcp_sidecar = self._sidecar_map.get("mcp-agent", {})
+            if mcp_sidecar:
+                agent_port_map["mcp-agent"] = {
+                    "url": f"http://127.0.0.1:{mcp_sidecar['port']}",
+                    "role": "mcp-manager",
+                }
+        else:
+            current_port = self.launcher._next_port
+            for aid in sorted(work_agent_ids):
+                cfg = config_map.get(aid, {})
+                agent_port_map[aid] = {
+                    "url": f"http://127.0.0.1:{current_port}",
+                    "role": cfg.get("role", aid),
+                }
+                current_port += 1
 
-        # Pre-compute MCP Agent port (comes after all work agents).
-        # Added to agent_port_map so work agents see it in TEAM_PEERS.
-        agent_port_map["mcp-agent"] = {
-            "url": f"http://127.0.0.1:{current_port}",
-            "role": "mcp-manager",
-        }
+            # Pre-compute MCP Agent port (comes after all work agents).
+            # Added to agent_port_map so work agents see it in TEAM_PEERS.
+            agent_port_map["mcp-agent"] = {
+                "url": f"http://127.0.0.1:{current_port}",
+                "role": "mcp-manager",
+            }
 
         agent_instances: list = []
         for aid in work_agent_ids:
@@ -5409,23 +5529,29 @@ class ContainerOrchestrator:
                 if identity_prompt else base_prompt
             )
 
-            inst = await self.launcher.start_agent(
-                agent_id=aid,
-                role=role,
-                system_prompt=full_prompt,
-                workspace_dir=work_dir,
-                team_peers=team_peers_json,
-                mcp_config=agent_mcp_json,
-                **{k: v for k, v in llm_config.items()
-                   if k not in ("agent_id", "role", "system_prompt",
-                                "workspace_dir", "team_peers",
-                                "mcp_config")},
-            )
-            agent_instances.append(inst)
+            if not self._sidecar_mode:
+                inst = await self.launcher.start_agent(
+                    agent_id=aid,
+                    role=role,
+                    system_prompt=full_prompt,
+                    workspace_dir=work_dir,
+                    team_peers=team_peers_json,
+                    mcp_config=agent_mcp_json,
+                    **{k: v for k, v in llm_config.items()
+                       if k not in ("agent_id", "role", "system_prompt",
+                                    "workspace_dir", "team_peers",
+                                    "mcp_config")},
+                )
+                agent_instances.append(inst)
 
-        ready_agents = await self.launcher.wait_for_agents(agent_instances)
-        for inst in ready_agents:
-            self._agent_instances[inst.agent_id] = inst
+        if self._sidecar_mode:
+            ready_agents = await self._start_sidecar_agents(
+                work_agent_ids, config_map, llm_config,
+            )
+        else:
+            ready_agents = await self.launcher.wait_for_agents(agent_instances)
+            for inst in ready_agents:
+                self._agent_instances[inst.agent_id] = inst
 
         if not ready_agents and work_nodes:
             logger.error("No work agents became ready")
