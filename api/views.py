@@ -1701,11 +1701,24 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     """ViewSet for File CRUD operations.
 
     Tenant-isolated through project relationship.
+    When project is NULL, files are isolated per user via uploaded_by.
     """
 
     queryset = File.objects.all()
     serializer_class = FileSerializer
     filterset_fields = ["project", "folder", "file_type", "source"]
+
+    def get_queryset(self):
+        """Filter by tenant (via project) and by user for personal files."""
+        from django.db.models import Q
+
+        qs = super().get_queryset()
+        user = self.request.user
+        if user.is_authenticated:
+            qs = qs.filter(
+                Q(project__isnull=False) | Q(uploaded_by=user),
+            )
+        return qs
 
     # 可预览文件的类型和扩展名
     PREVIEWABLE_FILE_TYPES = ["document", "spreadsheet", "presentation"]
