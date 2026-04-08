@@ -5568,6 +5568,30 @@ class ContainerOrchestrator:
                                     "mcp_config")},
                 )
                 agent_instances.append(inst)
+            else:
+                # Sidecar mode: write MCP config and TEAM_PEERS to the
+                # agent's home volume so the pre-started container can
+                # pick them up from files instead of env vars.
+                agent_home = self._agent_home_dir(aid)
+                os.makedirs(agent_home, exist_ok=True)
+
+                # Write MCP settings.json
+                settings_path = os.path.join(agent_home, "settings.json")
+                with open(settings_path, "w") as f:
+                    f.write(agent_mcp_json)
+                logger.debug(
+                    "Wrote MCP settings.json for agent %s → %s",
+                    aid, settings_path,
+                )
+
+                # Write TEAM_PEERS file
+                peers_path = os.path.join(agent_home, "team_peers.json")
+                with open(peers_path, "w") as f:
+                    json.dump(peers, f, ensure_ascii=False)
+                logger.debug(
+                    "Wrote team_peers.json for agent %s → %s",
+                    aid, peers_path,
+                )
 
         if self._sidecar_mode:
             ready_agents = await self._start_sidecar_agents(
