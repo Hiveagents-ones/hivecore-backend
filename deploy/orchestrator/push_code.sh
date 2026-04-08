@@ -69,8 +69,11 @@ echo "[Orchestrator] ========================================="
 echo "[Orchestrator] HiveCore Container Orchestrator starting"
 echo "[Orchestrator] Execution: ${EXECUTION_ROUND_ID:-unknown}"
 echo "[Orchestrator] ========================================="
-sudo mkdir -p /workspace/repo /home/node/.claude
-sudo chown -R node:node /workspace /home/node/.claude
+sudo mkdir -p /workspace/repo /home/node/.claude /home/node/.cache/ms-playwright /tmp/playwright-userdata
+sudo chown -R node:node /workspace /home/node/.claude /home/node/.cache /tmp/playwright-userdata
+# Playwright MCP expects "chrome" at /opt/google/chrome/chrome — symlink to pre-installed chromium
+sudo mkdir -p /opt/google/chrome
+sudo ln -sf /opt/playwright-browsers/chromium-1208/chrome-linux64/chrome /opt/google/chrome/chrome 2>/dev/null || true
 git config --global user.email "agent@hivecore.local"
 git config --global user.name "HiveCore Agent"
 git config --global init.defaultBranch main

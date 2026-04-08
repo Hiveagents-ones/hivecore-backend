@@ -39,6 +39,26 @@ _LOOP_THRESHOLD = 3    # same pattern N times = loop
 # Helpers
 # -----------------------------------------------------------------------
 
+def _normalize_bash_desc(desc: str) -> str:
+    """Normalize a Bash command description for loop detection.
+
+    Strips ``export VAR=...`` prefixes and inline token/JWT values
+    so that commands testing *different* API endpoints are not
+    mistakenly flagged as identical.
+    """
+    import re
+    # Remove leading "export VAR=VALUE && " or "export VAR=VALUE; "
+    desc = re.sub(
+        r'^(export\s+\w+=\S+\s*[;&]+\s*)+', '', desc,
+    ).strip()
+    # Collapse inline JWT tokens (long base64 strings)
+    desc = re.sub(
+        r'eyJ[A-Za-z0-9_-]{20,}[.][A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?',
+        '<TOKEN>', desc,
+    )
+    return desc
+
+
 def _detect_loop(recent: list[dict]) -> tuple[bool, str]:
     """Detect repetitive patterns in a sliding window of tool calls.
 
@@ -48,7 +68,12 @@ def _detect_loop(recent: list[dict]) -> tuple[bool, str]:
     if len(recent) < _LOOP_THRESHOLD:
         return False, ""
 
-    descs = [t["desc"][:100] for t in recent]
+    descs = []
+    for t in recent:
+        d = t["desc"][:300]
+        if t["name"] in ("Bash", "bash"):
+            d = _normalize_bash_desc(d)
+        descs.append(d[:100])
 
     # Pattern 1: Same command repeated N times
     from collections import Counter
@@ -1702,6 +1727,7 @@ const {{ chromium }} = require('playwright');
             base_url=cli_config.get("anthropic_base_url", ""),
             phase="ux-validation",
             disable_thinking=cli_config.get("disable_thinking", False),
+            disallowed_tools=["mcp__playwright__browser_install"],
         )
         self._ux_validation_usage = result.usage
         return result.text
@@ -1780,9 +1806,15 @@ const {{ chromium }} = require('playwright');
         # Playwright MCP — only for UX and legacy acceptance-validation
         _playwright_phases = {"ux-validation", "acceptance-validation"}
         if phase in _playwright_phases:
+            # start.sh symlinks chromium → /opt/google/chrome/chrome
+            # so MCP's default "chrome" channel finds our chromium.
+            # --user-data-dir keeps profile in /tmp (always writable).
             servers["playwright"] = {
                 "command": "npx",
-                "args": ["--no-install", "@playwright/mcp", "--headless"],
+                "args": [
+                    "--no-install", "@playwright/mcp", "--headless",
+                    "--user-data-dir", "/tmp/playwright-userdata",
+                ],
                 "env": {
                     "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
                     "NODE_PATH": "/usr/local/lib/node_modules",
