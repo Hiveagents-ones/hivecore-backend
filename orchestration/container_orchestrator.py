@@ -7195,6 +7195,7 @@ class ContainerOrchestrator:
             Only one tool is provided so the model naturally calls it.
             """
             max_retries = 3
+            messages = [{"role": "user", "content": prompt}]
             for attempt in range(max_retries):
                 try:
                     resp = await asyncio.wait_for(
@@ -7203,16 +7204,16 @@ class ContainerOrchestrator:
                             max_tokens=4096,
                             system=(
                                 "你是项目经理，负责综合各 Agent 的观点"
-                                "并解决分歧。必须使用 submit_consensus "
-                                "工具输出结果，不要用纯文字回答。"
+                                "并解决分歧。你**必须**调用 "
+                                "submit_consensus 工具来输出结果。"
+                                "**禁止**用纯文字回答，只能通过工具"
+                                "调用来提交。"
                             ),
                             tools=[_consensus_tool],
                             tool_choice={"type": "auto"},
-                            messages=[
-                                {"role": "user", "content": prompt},
-                            ],
+                            messages=messages,
                         ),
-                        timeout=90,
+                        timeout=180,
                     )
                     for block in resp.content:
                         if block.type == "tool_use":
@@ -7220,6 +7221,41 @@ class ContainerOrchestrator:
                             if isinstance(data, str):
                                 data = json.loads(data)
                             return _unwrap_tool_input(data)
+                    # LLM replied with text instead of tool call.
+                    # Append its response + a reminder, then retry.
+                    text_reply = "".join(
+                        b.text for b in resp.content
+                        if hasattr(b, "text")
+                    )
+                    logger.warning(
+                        "Consensus manager: no tool call on "
+                        "attempt %d, retrying with reminder",
+                        attempt + 1,
+                    )
+                    messages.append({
+                        "role": "assistant",
+                        "content": text_reply[:2000],
+                    })
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "你没有调用 submit_consensus 工具。"
+                            "请不要用文字回答，必须调用 "
+                            "submit_consensus 工具来提交你的结论。"
+                        ),
+                    })
+                    continue
+                except asyncio.TimeoutError:
+                    if attempt < max_retries - 1:
+                        logger.warning(
+                            "Consensus manager: timeout on attempt "
+                            "%d/%d, retrying", attempt + 1, max_retries,
+                        )
+                        continue
+                    logger.warning(
+                        "Consensus manager: timeout after %d attempts",
+                        max_retries,
+                    )
                     return None
                 except Exception as exc:
                     if "429" in str(exc) and attempt < max_retries - 1:
