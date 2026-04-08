@@ -2946,6 +2946,16 @@ class ContainerOrchestrator:
     # Phase A-1: Build agent skills (enrich + search → SKILL.md)
     # ------------------------------------------------------------------
 
+    def _agent_home_dir(self, agent_id: str) -> str:
+        """Return the base .claude dir for an agent.
+
+        In sidecar mode this is a volume mount the orchestrator can write
+        to; in process mode it is the shared /home/node/.claude.
+        """
+        if self._sidecar_mode:
+            return os.path.join("/workspace/_agent-homes", agent_id)
+        return "/home/node/.claude"
+
     async def _build_agent_skills(
         self, agent_configs: list[dict],
     ) -> None:
@@ -3011,7 +3021,6 @@ class ContainerOrchestrator:
         reader_results = await provider.batch_read(search_results)
 
         # Step 3: Write SKILL.md + references
-        skills_base = "/home/node/.claude/skills"
         built = 0
         for agent_data in agents:
             aid = agent_data["agent_id"]
@@ -3020,7 +3029,7 @@ class ContainerOrchestrator:
             search_data = {"summary": sr.summary} if sr else {}
             articles = reader_results.get(aid, [])
 
-            skill_dir = os.path.join(skills_base, aid)
+            skill_dir = os.path.join(self._agent_home_dir(aid), "skills", aid)
             os.makedirs(skill_dir, exist_ok=True)
 
             # Write base skills layer (creator knowledge) if available
@@ -3075,7 +3084,18 @@ class ContainerOrchestrator:
             logger.info("Built %d agent skill(s)", built)
 
         # Step 3.5: Install built-in platform skills (e.g. image_generation)
-        self._install_builtin_skills(agents, skills_base)
+        self._install_builtin_skills(agents)
+
+        # Step 3.6: Copy global CLAUDE.md to each agent home volume (sidecar only)
+        if self._sidecar_mode:
+            import shutil
+            global_claude_md = "/home/node/.claude/CLAUDE.md"
+            if os.path.isfile(global_claude_md):
+                for cfg in agent_configs:
+                    aid = cfg["agent_id"]
+                    dst = os.path.join(self._agent_home_dir(aid), "CLAUDE.md")
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copy2(global_claude_md, dst)
 
         # Step 4: Search and install skills.sh Skills
         await self._install_external_skills(agents)
@@ -3083,7 +3103,6 @@ class ContainerOrchestrator:
     def _install_builtin_skills(
         self,
         agents: list[dict],
-        skills_base: str,
     ) -> None:
         """Copy built-in platform skills into every agent's skill directory.
 
@@ -3091,9 +3110,12 @@ class ContainerOrchestrator:
         Currently includes ``image_generation`` which instructs agents
         to use the ``text_to_image`` MCP tool instead of writing SVG.
 
+        In sidecar mode each agent's skills land inside its own home volume
+        (``/workspace/_agent-homes/{agent_id}/skills/{agent_id}/``); in
+        process mode the shared ``/home/node/.claude/skills/`` is used.
+
         Args:
             agents: List of agent dicts (need ``agent_id``).
-            skills_base: Root skills directory (e.g. /home/node/.claude/skills).
         """
         import shutil
 
@@ -3119,7 +3141,10 @@ class ContainerOrchestrator:
                 continue
             for skill_name in builtin_skills:
                 src = os.path.join(builtin_dir, skill_name)
-                dst = os.path.join(skills_base, aid, f"_builtin_{skill_name}")
+                dst = os.path.join(
+                    self._agent_home_dir(aid), "skills", aid,
+                    f"_builtin_{skill_name}",
+                )
                 try:
                     if os.path.exists(dst):
                         shutil.rmtree(dst)
