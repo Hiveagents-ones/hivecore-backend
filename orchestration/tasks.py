@@ -934,6 +934,8 @@ async def _launch_orchestrator_eci(
     if backend_auth_token:
         env_pairs.append(("BACKEND_AUTH_TOKEN", backend_auth_token))
 
+    env_dict = dict(env_pairs)
+
     # If config too large for env var (>6KB), upload to OSS
     oss_config_key = ""
     if len(config_b64) > 6000:
@@ -969,6 +971,7 @@ async def _launch_orchestrator_eci(
         CreateContainerGroupRequestContainer,
         CreateContainerGroupRequestTag,
     )
+    from .multi_container import build_multi_container_group
 
     orchestrator_image = os.environ.get(
         "ECI_ORCHESTRATOR_IMAGE",
@@ -992,32 +995,88 @@ async def _launch_orchestrator_eci(
     except Exception as e:
         logger.warning("Failed to get ACR token: %s", e)
 
-    container = CreateContainerGroupRequestContainer(
-        name="orchestrator",
-        image=orchestrator_image,
-        image_pull_policy="Always",
-        environment_var=launcher._env_list(env_pairs),
-        cpu=4.0,
-        memory=16.0,
+    agent_configs_list = config.get("agent_configs", [])
+    use_sidecar = bool(agent_configs_list) and config.get(
+        "use_sidecar_agents", True,
     )
 
     vswitch_id = launcher.vswitch_ids[0] if launcher.vswitch_ids else ""
 
-    request = CreateContainerGroupRequest(
-        region_id=launcher.region,
-        container_group_name=f"hivecore-orch-{execution_round_id[:8]}",
-        container=[container],
-        security_group_id=launcher.security_group_id,
-        v_switch_id=vswitch_id,
-        restart_policy="Never",
-        auto_create_eip=False,  # Use VPC NAT Gateway for outbound
-        tag=[
-            CreateContainerGroupRequestTag(key="execution_id", value=execution_round_id),
-            CreateContainerGroupRequestTag(key="tenant_id", value=tenant_id),
-            CreateContainerGroupRequestTag(key="role", value="orchestrator"),
-        ],
-        image_registry_credential=image_registry_credential,
-    )
+    if use_sidecar:
+        agent_image = os.environ.get(
+            "ECI_AGENT_IMAGE",
+            "hivecore-registry.cn-hangzhou.cr.aliyuncs.com/hivecore/agent:latest",
+        )
+        agent_base_env = {
+            k: env_dict.get(k, os.environ.get(k, ""))
+            for k in [
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_AUTH_TOKEN",
+            ]
+        }
+        agent_base_env["CLAUDE_CODE_MODEL"] = os.environ.get(
+            "SANDBOX_CLAUDE_CODE_MODEL", "",
+        )
+        agent_base_env["CLAUDE_CODE_MAX_TURNS"] = "0"
+        agent_base_env["CLAUDE_CODE_TASK_TIMEOUT"] = os.environ.get(
+            "CLAUDE_CODE_TASK_TIMEOUT", "",
+        )
+        agent_base_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+
+        mc = build_multi_container_group(
+            agent_configs=agent_configs_list,
+            orchestrator_image=orchestrator_image,
+            agent_image=agent_image,
+            orchestrator_env=env_dict,
+            agent_base_env=agent_base_env,
+        )
+        logger.info(
+            "Multi-container mode: %d agent sidecars, %d volumes",
+            len(agent_configs_list),
+            len(mc["volumes"]),
+        )
+        request = CreateContainerGroupRequest(
+            region_id=launcher.region,
+            container_group_name=f"hivecore-orch-{execution_round_id[:8]}",
+            container=mc["containers"],
+            volume=mc["volumes"],
+            security_group_id=launcher.security_group_id,
+            v_switch_id=vswitch_id,
+            restart_policy="Never",
+            auto_create_eip=False,  # Use VPC NAT Gateway for outbound
+            tag=[
+                CreateContainerGroupRequestTag(key="execution_id", value=execution_round_id),
+                CreateContainerGroupRequestTag(key="tenant_id", value=tenant_id),
+                CreateContainerGroupRequestTag(key="role", value="orchestrator"),
+            ],
+            image_registry_credential=image_registry_credential,
+        )
+    else:
+        container = CreateContainerGroupRequestContainer(
+            name="orchestrator",
+            image=orchestrator_image,
+            image_pull_policy="Always",
+            environment_var=launcher._env_list(env_pairs),
+            cpu=4.0,
+            memory=16.0,
+        )
+
+        request = CreateContainerGroupRequest(
+            region_id=launcher.region,
+            container_group_name=f"hivecore-orch-{execution_round_id[:8]}",
+            container=[container],
+            security_group_id=launcher.security_group_id,
+            v_switch_id=vswitch_id,
+            restart_policy="Never",
+            auto_create_eip=False,  # Use VPC NAT Gateway for outbound
+            tag=[
+                CreateContainerGroupRequestTag(key="execution_id", value=execution_round_id),
+                CreateContainerGroupRequestTag(key="tenant_id", value=tenant_id),
+                CreateContainerGroupRequestTag(key="role", value="orchestrator"),
+            ],
+            image_registry_credential=image_registry_credential,
+        )
 
     try:
         response = await asyncio.to_thread(
