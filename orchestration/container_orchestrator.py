@@ -9944,9 +9944,21 @@ class ContainerOrchestrator:
             try:
                 with open(fpath, encoding="utf-8") as f:
                     data = json.load(f)
+                # Resolve source directory: agent workspace where
+                # deps are installed (not /workspace/delivery which
+                # is a bare clone without node_modules/venv).
+                source_dir = ""
+                fname = os.path.basename(fpath)
+                if fname.startswith("startup_") and fname.endswith(".json"):
+                    agent_id = fname[len("startup_"):-len(".json")]
+                    candidate = f"/workspace/agent-{agent_id}"
+                    if os.path.isdir(candidate):
+                        source_dir = candidate
                 for svc in data.get("services", []):
                     port = svc.get("port", 0)
                     if port and port not in seen_ports:
+                        if source_dir:
+                            svc["_source_dir"] = source_dir
                         all_services.append(svc)
                         seen_ports.add(port)
             except (json.JSONDecodeError, OSError):
@@ -9988,23 +10000,28 @@ class ContainerOrchestrator:
             except Exception:
                 pass
 
-            # If not alive, try to start from manifest
+            # If not alive, try to start from manifest.
+            # Use the agent workspace (where deps are installed),
+            # NOT /workspace/delivery (bare clone without deps).
             if not alive and start_cmd:
-                work_dir = cwd or "/workspace/delivery"
-                # Resolve relative cwd against delivery dir
-                if not os.path.isabs(work_dir):
-                    work_dir = os.path.join(
-                        "/workspace/delivery", work_dir,
-                    )
+                base_dir = svc.get(
+                    "_source_dir", "/workspace/delivery",
+                )
+                cwd_rel = cwd or "."
+                if os.path.isabs(cwd_rel):
+                    work_dir = cwd_rel
+                else:
+                    work_dir = os.path.join(base_dir, cwd_rel)
                 if not os.path.isdir(work_dir):
-                    # Try repo subdirectories
-                    for sub in os.listdir("/workspace/delivery"):
-                        candidate = os.path.join(
-                            "/workspace/delivery", sub,
-                        )
-                        if os.path.isdir(candidate):
-                            work_dir = candidate
-                            break
+                    # Fallback: scan base_dir subdirectories
+                    try:
+                        for sub in os.listdir(base_dir):
+                            candidate = os.path.join(base_dir, sub)
+                            if os.path.isdir(candidate):
+                                work_dir = candidate
+                                break
+                    except OSError:
+                        pass
 
                 logger.info(
                     "[CollectURLs] %s not alive, starting: %s (cwd=%s)",
@@ -12275,6 +12292,100 @@ async def _start_tcp_proxy(
     return task
 
 
+async def _service_health_watchdog(
+    services: list[dict],
+    shutdown: asyncio.Event,
+) -> None:
+    """Periodically check service health, restart dead services.
+
+    Runs every 30s during preview keepalive.  If a service is dead,
+    restarts it from the agent workspace (where deps are installed).
+    """
+    import time as _time
+
+    check_interval = 30
+    last_restart: dict[str, float] = {}
+
+    while not shutdown.is_set():
+        try:
+            await asyncio.sleep(check_interval)
+        except asyncio.CancelledError:
+            break
+
+        for svc in services:
+            name = svc.get("name", "service")
+            port = svc.get("port", 0)
+            health = svc.get("health", "/")
+            start_cmd = svc.get("start", "")
+            url = f"http://localhost:{port}{health}"
+
+            # Quick health check
+            alive = False
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "curl", "-sf", "--max-time", "2", url,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await asyncio.wait_for(proc.communicate(), timeout=5)
+                alive = proc.returncode == 0
+            except Exception:
+                pass
+
+            if alive:
+                continue
+
+            # Backoff: don't restart more than once per 60s
+            now = _time.time()
+            if now - last_restart.get(name, 0) < 60:
+                continue
+            last_restart[name] = now
+
+            if not start_cmd:
+                continue
+
+            source_dir = svc.get("_source_dir", "/workspace/delivery")
+            cwd_rel = svc.get("cwd", ".")
+            work_dir = os.path.join(source_dir, cwd_rel)
+            if not os.path.isdir(work_dir):
+                work_dir = source_dir
+
+            logger.warning(
+                "[ServiceWatchdog] %s down at %s, restarting in %s",
+                name, url, work_dir,
+            )
+            try:
+                await asyncio.create_subprocess_shell(
+                    f"PORT={port} nohup {start_cmd} "
+                    f"> /tmp/svc-{name}-watchdog.log 2>&1 &",
+                    cwd=work_dir,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await asyncio.sleep(3)
+                # Verify
+                proc = await asyncio.create_subprocess_exec(
+                    "curl", "-sf", "--max-time", "3", url,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await asyncio.wait_for(proc.communicate(), timeout=8)
+                if proc.returncode == 0:
+                    logger.info(
+                        "[ServiceWatchdog] %s restarted OK", name,
+                    )
+                else:
+                    logger.warning(
+                        "[ServiceWatchdog] %s restart failed", name,
+                    )
+            except Exception as exc:
+                logger.error(
+                    "[ServiceWatchdog] %s restart error: %s", name, exc,
+                )
+
+    logger.info("[ServiceWatchdog] Stopped")
+
+
 async def _preview_keepalive_if_needed(
     orchestrator: ContainerOrchestrator,
 ) -> None:
@@ -12357,12 +12468,22 @@ async def _preview_keepalive_if_needed(
         _preview_command_consumer(orchestrator, shutdown)
     )
 
+    # Start service health watchdog — restarts dead services
+    watchdog_task = asyncio.create_task(
+        _service_health_watchdog(services, shutdown)
+    )
+
     logger.info("[PreviewKeepAlive] Keepalive active, consuming commands...")
     await shutdown.wait()
 
+    watchdog_task.cancel()
     consumer_task.cancel()
     try:
         await consumer_task
+    except asyncio.CancelledError:
+        pass
+    try:
+        await watchdog_task
     except asyncio.CancelledError:
         pass
 
