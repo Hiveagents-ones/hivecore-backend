@@ -562,6 +562,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
     """ViewSet for Conversation CRUD operations.
 
     Tenant-isolated through project relationship.
+    When project is NULL, conversations are isolated per user via created_by.
     """
 
     queryset = Conversation.objects.all()
@@ -572,9 +573,23 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             return ConversationListSerializer
         return ConversationSerializer
 
+    def get_queryset(self):
+        """Filter conversations: tenant-scoped via project, user-scoped when project is NULL."""
+        from django.db.models import Q
+
+        qs = super().get_queryset()
+        user = self.request.user
+        if user.is_authenticated:
+            qs = qs.filter(
+                Q(project__isnull=False) | Q(created_by=user),
+            )
+        return qs
+
     def perform_create(self, serializer):
-        """Create conversation and set as project's main_conversation if not already set."""
-        conversation = serializer.save()
+        """Create conversation, set created_by and project's main_conversation if not already set."""
+        conversation = serializer.save(
+            created_by=self.request.user if self.request.user.is_authenticated else None,
+        )
         project = conversation.project
         if project and not project.main_conversation_id:
             project.main_conversation = conversation

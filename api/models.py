@@ -355,6 +355,14 @@ class Conversation(models.Model):
         verbose_name="Requirement completeness assessment",
         help_text="Latest assessment of requirement completeness from AA",
     )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="created_conversations",
+        verbose_name="Created by user",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
