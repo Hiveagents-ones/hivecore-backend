@@ -402,6 +402,7 @@ class TenantFileSerializer(serializers.ModelSerializer):
             "project_name",
             "folder",
             "name",
+            "source",
             "file_type",
             "size",
             "mime_type",

@@ -256,10 +256,12 @@ class TenantFileListView(ListAPIView):
             return self._qs_user_upload(tenant)
 
     def _qs_user_upload(self, tenant):
+        from django.db.models import Q
         from api.models import File
 
         qs = File.objects.filter(
-            project__tenant=tenant,
+            Q(project__tenant=tenant) |
+            Q(project__isnull=True, uploaded_by__tenant_profile__tenant=tenant)
         ).select_related('project', 'folder', 'uploaded_by')
 
         project_id = self.request.query_params.get('project')
