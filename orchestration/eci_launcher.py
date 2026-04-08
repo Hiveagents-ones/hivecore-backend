@@ -221,9 +221,7 @@ class ECIAgentLauncher:
             container=[container],
             security_group_id=self.security_group_id,
             v_switch_id=vswitch_id,
-            eip_instance_id="",  # Auto-allocate EIP
-            auto_create_eip=True,
-            eip_bandwidth=5,
+            auto_create_eip=False,  # Use VPC NAT Gateway for outbound
             tag=tags,
             restart_policy="Never",
         )
@@ -352,19 +350,15 @@ class ECIAgentLauncher:
                     instance.status = "failed"
                     return False
 
-                if status == "Running" and not instance.eip_address:
-                    eip = getattr(group, "eci_security_context", None)
+                if status == "Running" and not instance.url:
+                    # Prefer intranet IP (VPC) — no EIP needed
+                    # when NAT Gateway handles outbound traffic.
+                    intranet_ip = getattr(group, "intranet_ip", "")
                     internet_ip = getattr(group, "internet_ip", "")
-                    if internet_ip:
-                        instance.eip_address = internet_ip
-                        instance.url = f"http://{internet_ip}:8000"
-
-                    # Fallback: check intranet IP
-                    if not instance.url:
-                        intranet_ip = getattr(group, "intranet_ip", "")
-                        if intranet_ip:
-                            instance.eip_address = intranet_ip
-                            instance.url = f"http://{intranet_ip}:8000"
+                    chosen_ip = intranet_ip or internet_ip
+                    if chosen_ip:
+                        instance.eip_address = chosen_ip
+                        instance.url = f"http://{chosen_ip}:8000"
 
                 if instance.url:
                     break
