@@ -3594,9 +3594,8 @@ class ContainerOrchestrator:
         # Phase A-1: Build agent skills (Metaso profile → SKILL.md)
         await self._build_agent_skills(agent_configs)
 
-        # Phase A-1.5: Install built-in platform skills for ALL agents
-        skills_base = "/home/node/.claude/skills"
-        self._install_builtin_skills(agent_configs, skills_base)
+        # Phase A-1.5: Built-in skills are already installed inside
+        # _build_agent_skills() → _install_builtin_skills().
 
         acceptance_feedback: list[str] | None = self.config.get(
             "acceptance_feedback"
