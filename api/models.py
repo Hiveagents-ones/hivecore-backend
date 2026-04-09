@@ -363,13 +363,17 @@ class Conversation(models.Model):
         related_name="created_conversations",
         verbose_name="Created by user",
     )
+    is_pinned = models.BooleanField(default=False, verbose_name="Pinned by user")
+    pinned_at = models.DateTimeField(
+        null=True, blank=True, verbose_name="Pin timestamp"
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         verbose_name = "Conversation"
         verbose_name_plural = "Conversations"
-        ordering = ["-created_at"]
+        ordering = ["-is_pinned", "-pinned_at", "-created_at"]
 
     def __str__(self):
         return self.title or f"Conversation {self.id}"

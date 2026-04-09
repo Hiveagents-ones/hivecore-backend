@@ -596,6 +596,23 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             project.save(update_fields=['main_conversation'])
 
     @extend_schema(
+        summary="切换对话置顶状态",
+        tags=["对话"],
+        responses={200: ConversationListSerializer},
+    )
+    @action(detail=True, methods=["post"], url_path="toggle-pin")
+    def toggle_pin(self, request, pk=None):
+        """Toggle pin status of a conversation."""
+        from django.utils import timezone
+
+        conversation = self.get_object()
+        conversation.is_pinned = not conversation.is_pinned
+        conversation.pinned_at = timezone.now() if conversation.is_pinned else None
+        conversation.save(update_fields=["is_pinned", "pinned_at"])
+        serializer = ConversationListSerializer(conversation)
+        return Response(serializer.data)
+
+    @extend_schema(
         summary="按来源类型查询对话",
         description="获取指定来源类型的第一条对话。",
         tags=["对话"],

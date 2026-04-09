@@ -131,6 +131,8 @@ class ConversationSerializer(serializers.ModelSerializer):
             "messages",
             "requirements",
             "completeness_assessment",
+            "is_pinned",
+            "pinned_at",
             "created_at",
             "updated_at",
         ]
@@ -152,6 +154,8 @@ class ConversationListSerializer(serializers.ModelSerializer):
             "first_user_message",
             "completeness_assessment",
             "message_count",
+            "is_pinned",
+            "pinned_at",
             "created_at",
         ]
 
