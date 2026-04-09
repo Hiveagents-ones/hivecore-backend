@@ -2587,6 +2587,34 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         serializer = self.get_serializer(file_obj)
         return Response(serializer.data)
 
+    @extend_schema(
+        summary="文件类型统计",
+        description="按 file_type 分组统计当前用户可见文件的数量，用于快速访问面板。",
+        tags=["文件管理"],
+        responses={
+            200: {
+                "type": "object",
+                "properties": {
+                    "total": {"type": "integer"},
+                    "counts": {
+                        "type": "object",
+                        "additionalProperties": {"type": "integer"},
+                    },
+                },
+            }
+        },
+    )
+    @action(detail=False, methods=["get"])
+    def stats(self, request):
+        """Get file count grouped by file_type."""
+        from django.db.models import Count
+
+        qs = self.get_queryset()
+        rows = qs.values("file_type").annotate(count=Count("id"))
+        counts = {row["file_type"]: row["count"] for row in rows}
+        total = sum(counts.values())
+        return Response({"total": total, "counts": counts})
+
     def _detect_file_type(self, filename: str, mime_type: str) -> str:
         """Detect file type from filename and mime type.
 

@@ -1095,7 +1095,7 @@ async def design_prototype_tool(
                 )
 
                 # Generate EPGZ file, upload to S3, and cache locally
-                epgz_url, epgz_cache_path, epgz_size = await _generate_upload_and_cache_epgz(
+                epgz_url, epgz_cache_path, epgz_size, epgz_s3_key = await _generate_upload_and_cache_epgz(
                     session=session,
                     state_manager=state_manager,
                     tenant_id=tenant_id,
@@ -1104,6 +1104,9 @@ async def design_prototype_tool(
 
                 # Update session with URLs/paths/size
                 update_fields = ["updated_at"]
+                if epgz_s3_key:
+                    session.epgz_s3_key = epgz_s3_key
+                    update_fields.append("epgz_s3_key")
                 if epgz_url:
                     session.epgz_url = epgz_url
                     update_fields.append("epgz_url")
@@ -1185,7 +1188,7 @@ async def _generate_upload_and_cache_epgz(
     state_manager: DesignStateManager,
     tenant_id: str,
     project_id: str,
-) -> tuple[str | None, str | None, int]:
+) -> tuple[str | None, str | None, int, str]:
     """Generate EPGZ file, upload to S3, and cache locally.
 
     Args:
@@ -1195,12 +1198,13 @@ async def _generate_upload_and_cache_epgz(
         project_id: Project ID.
 
     Returns:
-        tuple[str | None, str | None, int]:
-            (S3 presigned URL, local cache path, size in bytes).
+        tuple[str | None, str | None, int, str]:
+            (S3 presigned URL, local cache path, size in bytes, S3 key).
     """
     epgz_url = None
     cache_path = None
     epgz_size = 0
+    s3_key = ""
 
     try:
         from .pencil_generator import PencilGenerator
@@ -1236,11 +1240,11 @@ async def _generate_upload_and_cache_epgz(
         except Exception as e:
             logger.warning(f"Failed to cache EPGZ locally: {e}")
 
-        return epgz_url, cache_path, epgz_size
+        return epgz_url, cache_path, epgz_size, s3_key
 
     except Exception as e:
         logger.warning(f"Failed to generate EPGZ: {e}")
-        return None, None, 0
+        return None, None, 0, ""
 
 
 def _get_hierarchical_context(

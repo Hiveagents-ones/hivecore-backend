@@ -225,6 +225,12 @@ class TenantFileListView(ListAPIView):
 
     permission_classes = [IsAuthenticated]
 
+    def paginate_queryset(self, queryset):
+        """Skip pagination when filtering by project (bounded result set)."""
+        if self.request.query_params.get('project'):
+            return None
+        return super().paginate_queryset(queryset)
+
     # ---- serializer dispatch ----
 
     def get_serializer_class(self):
@@ -314,11 +320,12 @@ class TenantFileListView(ListAPIView):
         return qs
 
     def _qs_design(self, tenant):
+        from django.db.models import Q
         from api.models import DesignSession
 
         qs = DesignSession.objects.filter(
+            Q(epgz_s3_key__gt='') | Q(epgz_url__gt=''),
             tenant=tenant,
-            epgz_s3_key__gt='',  # only sessions that have an EPGZ file
         ).select_related('project')
 
         project_id = self.request.query_params.get('project')
@@ -331,6 +338,130 @@ class TenantFileListView(ListAPIView):
 
         qs = qs.order_by('-created_at')
         return qs
+
+
+@extend_schema(
+    summary="租户文件按项目分组统计",
+    description=(
+        "返回当前租户的文件按项目分组的统计信息。\n\n"
+        "通过 `source` 参数选择数据来源（execution / design / user_upload）。\n"
+        "返回每个项目的文件数量和总大小。"
+    ),
+    tags=["租户 - 文件管理"],
+    parameters=[
+        OpenApiParameter(
+            name="source", type=str, location="query",
+            description="数据来源",
+            enum=["user_upload", "execution", "design"],
+        ),
+    ],
+    responses={
+        200: {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "integer"},
+                    "project_name": {"type": "string"},
+                    "file_count": {"type": "integer"},
+                    "total_size": {"type": "integer"},
+                },
+            },
+        }
+    },
+)
+class TenantFileProjectSummaryView(APIView):
+    """按项目分组统计租户文件数量和大小。"""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from django.db.models import Count, Sum
+
+        tenant = getattr(request, 'tenant', None)
+        if not tenant:
+            return Response([], status=status.HTTP_200_OK)
+
+        source = request.query_params.get('source', 'user_upload')
+
+        if source == 'execution':
+            from execution.models import ExecutionArtifact
+
+            rows = (
+                ExecutionArtifact.objects
+                .filter(execution_round__tenant=tenant)
+                .values(
+                    'execution_round__project__id',
+                    'execution_round__project__name',
+                )
+                .annotate(
+                    file_count=Count('id'),
+                    total_size=Sum('size_bytes'),
+                )
+                .order_by('-file_count')
+            )
+            result = [
+                {
+                    'project_id': r['execution_round__project__id'],
+                    'project_name': r['execution_round__project__name'] or '未关联项目',
+                    'file_count': r['file_count'],
+                    'total_size': r['total_size'] or 0,
+                }
+                for r in rows
+                if r['execution_round__project__id'] is not None
+            ]
+        elif source == 'design':
+            from django.db.models import Q
+            from api.models import DesignSession
+
+            rows = (
+                DesignSession.objects
+                .filter(
+                    Q(epgz_s3_key__gt='') | Q(epgz_url__gt=''),
+                    tenant=tenant,
+                )
+                .values('project__id', 'project__name')
+                .annotate(
+                    file_count=Count('id'),
+                    total_size=Sum('epgz_size'),
+                )
+                .order_by('-file_count')
+            )
+            result = [
+                {
+                    'project_id': r['project__id'],
+                    'project_name': r['project__name'] or '未关联项目',
+                    'file_count': r['file_count'],
+                    'total_size': r['total_size'] or 0,
+                }
+                for r in rows
+                if r['project__id'] is not None
+            ]
+        else:
+            from api.models import File
+
+            rows = (
+                File.objects
+                .filter(project__tenant=tenant)
+                .values('project__id', 'project__name')
+                .annotate(
+                    file_count=Count('id'),
+                    total_size=Sum('size'),
+                )
+                .order_by('-file_count')
+            )
+            result = [
+                {
+                    'project_id': r['project__id'],
+                    'project_name': r['project__name'] or '未关联项目',
+                    'file_count': r['file_count'],
+                    'total_size': r['total_size'] or 0,
+                }
+                for r in rows
+                if r['project__id'] is not None
+            ]
+
+        return Response(result)
 
 
 @extend_schema(
@@ -432,7 +563,7 @@ class TenantStorageView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        from django.db.models import Sum, Count
+        from django.db.models import Sum, Count, Q
         from api.models import File, DesignSession
         from execution.models import ExecutionArtifact
         from .tier_config import get_tier_limits
@@ -459,7 +590,8 @@ class TenantStorageView(APIView):
 
         # ── Design files (EPGZ + element images) ──
         design_qs = DesignSession.objects.filter(
-            tenant=tenant, epgz_s3_key__gt='',
+            Q(epgz_s3_key__gt='') | Q(epgz_url__gt=''),
+            tenant=tenant,
         )
         design_stats = design_qs.aggregate(
             epgz_bytes=Sum('epgz_size'), session_count=Count('id'),
