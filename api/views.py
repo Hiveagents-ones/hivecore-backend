@@ -913,16 +913,25 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             conversation.project.main_conversation = conversation
             conversation.project.save(update_fields=['main_conversation'])
 
-        # Update project name if AI generated one
+        # Update project name if AI generated one, or fallback to conversation title
         project_name = chat_response.project_name
-        if project_name and conversation.project:
-            # Only update if current name is a temporary placeholder
+        if conversation.project:
             current_name = conversation.project.name
-            if current_name.startswith('项目 ') or current_name.startswith('设计项目 ') or not current_name:
-                conversation.project.name = project_name
-                conversation.project.save(update_fields=['name'])
-                import logging
-                logging.getLogger(__name__).info(f"Updated project name to: {project_name}")
+            is_placeholder = (
+                current_name.startswith('项目 ')
+                or current_name.startswith('设计项目 ')
+                or not current_name
+            )
+            if is_placeholder:
+                # Prefer AI-generated name, fallback to conversation title
+                new_name = project_name or (
+                    conversation.title[:50] if conversation.title else None
+                )
+                if new_name:
+                    conversation.project.name = new_name
+                    conversation.project.save(update_fields=['name'])
+                    import logging
+                    logging.getLogger(__name__).info(f"Updated project name to: {new_name}")
 
         # Update artifact_type if AA classified it
         if chat_response.artifact_type and conversation.project:
