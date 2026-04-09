@@ -7815,8 +7815,8 @@ class ContainerOrchestrator:
         # real agent_id, and its subtasks describe work for a specific
         # repo.  We match plan files/descriptions to repo names.
         repos_list = consensus.get("repos", []) if consensus else []
-        if repos_list and agent_plans:
-            real_aids = set(agent_plans.keys())
+        if repos_list and agent_plans_data:
+            real_aids = set(agent_plans_data.keys())
             all_repo_agents: set[str] = set()
             for rdef in repos_list:
                 for a in rdef.get("agents", []):
@@ -7833,7 +7833,7 @@ class ContainerOrchestrator:
                 # name appears most in its subtask descriptions/files.
                 repo_names = [r.get("name", "") for r in repos_list]
                 aid_to_repo: dict[str, str] = {}
-                for aid, plan in agent_plans.items():
+                for aid, plan in agent_plans_data.items():
                     subtasks = plan.get("subtasks", [])
                     files = plan.get("estimated_files", [])
                     # Concatenate all text for matching
