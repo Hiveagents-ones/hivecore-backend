@@ -885,7 +885,15 @@ async def _launch_orchestrator_eci(
         # Generate a pre-signed URL so ECI containers can download
         # from private OSS without credentials.
         signed_url = code_bundle_url
-        if "oss-cn-" in code_bundle_url and cloud_provider == "aliyun":
+        # Sign the bundle URL for private OSS access.  Supports both
+        # full URLs (https://bucket.oss-cn-*.com/key) and bare OSS
+        # keys (code-bundles/orchestrator-v42.23.tar.gz).
+        _is_oss_url = "oss-cn-" in code_bundle_url
+        _is_bare_key = (
+            not code_bundle_url.startswith("http")
+            and "/" in code_bundle_url
+        )
+        if (_is_oss_url or _is_bare_key) and cloud_provider == "aliyun":
             try:
                 import oss2
 
@@ -900,9 +908,12 @@ async def _launch_orchestrator_eci(
                 )
                 auth = oss2.Auth(ak, sk)
                 bucket = oss2.Bucket(auth, endpoint, bucket_name)
-                # Extract object key from URL
-                # URL: https://bucket.endpoint/key
-                key = code_bundle_url.split(".com/", 1)[-1]
+                # Extract object key: bare key as-is, URL after .com/
+                key = (
+                    code_bundle_url
+                    if _is_bare_key
+                    else code_bundle_url.split(".com/", 1)[-1]
+                )
                 signed_url = bucket.sign_url("GET", key, 7200)
                 logger.info("Code bundle signed URL generated (%s)", key)
             except Exception as exc:
