@@ -439,7 +439,13 @@ class WorkspaceManager:
         ``clone_for_acceptance`` always produces complete code without
         needing post-merge fallbacks.
         """
+        logger.info(
+            "[EnsurePush] Start: %d clones, delivery_repos=%s",
+            len(self._clones),
+            list(self._delivery_repos.keys()),
+        )
         if not self._clones:
+            logger.info("[EnsurePush] No clones, skipping")
             return
 
         pushed = 0
