@@ -7806,58 +7806,66 @@ class ContainerOrchestrator:
                             "after retry",
                         )
 
-        # ── Post-fix: verify role↔repo alignment ─────────────────
-        # LLM retry may assign correct agent IDs but to wrong repos
-        # (e.g. frontend dev → backend repo).  Detect and swap.
+        # ── Post-fix: ensure repos[].agents uses real agent IDs ────
+        # The consensus LLM sometimes fills repos[].agents with role
+        # descriptions ("backend-developer") instead of actual agent
+        # IDs.  The retry prompt asks it to fix this, but results are
+        # unreliable.  Instead of guessing, derive the correct mapping
+        # from consensus_plans: each agent's plan was keyed by their
+        # real agent_id, and its subtasks describe work for a specific
+        # repo.  We match plan files/descriptions to repo names.
         repos_list = consensus.get("repos", []) if consensus else []
-        if len(repos_list) > 1 and len(unique_agents) >= 2:
-            # Build role map from BOTH unique_agents role AND the
-            # original team_members duty/role (more descriptive).
-            _tm_roles: dict[str, str] = {}
-            for tm in self.config.get("team_members", []):
-                _tm_roles[tm.get("agent_id", "")] = tm.get("role", "")
-            agent_role_map = {
-                ua["agent_id"]: (
-                    _tm_roles.get(ua["agent_id"])
-                    or ua["role"]
-                    or ua["agent_id"]
-                )
-                for ua in unique_agents
-            }
-            _BACKEND_HINTS = {"backend", "后端", "api", "server", "service"}
-            _FRONTEND_HINTS = {"frontend", "前端", "web", "ui", "app"}
-
-            def _is_backend_repo(rdef: dict) -> bool:
-                name = (rdef.get("name", "") + " " + rdef.get("framework", "")).lower()
-                return any(h in name for h in _BACKEND_HINTS)
-
-            def _is_backend_role(role: str) -> bool:
-                return any(h in role.lower() for h in _BACKEND_HINTS)
-
-            # Check for swapped assignments
+        if repos_list and agent_plans:
+            real_aids = set(agent_plans.keys())
+            all_repo_agents: set[str] = set()
             for rdef in repos_list:
-                agents_in_repo = rdef.get("agents", [])
-                if len(agents_in_repo) == 1:
-                    aid = agents_in_repo[0]
-                    role = agent_role_map.get(aid, "")
-                    repo_is_backend = _is_backend_repo(rdef)
-                    role_is_backend = _is_backend_role(role)
-                    if repo_is_backend != role_is_backend:
-                        # Find the other repo and swap
-                        for other in repos_list:
-                            if other is not rdef and len(other.get("agents", [])) == 1:
-                                other_aid = other["agents"][0]
-                                logger.warning(
-                                    "Consensus: swapping agents — "
-                                    "%s (%s) ↔ %s (%s) "
-                                    "(role↔repo mismatch)",
-                                    aid, role, other_aid,
-                                    agent_role_map.get(other_aid, ""),
-                                )
-                                rdef["agents"] = [other_aid]
-                                other["agents"] = [aid]
-                                break
-                        break  # Only one swap needed for 2-agent case
+                for a in rdef.get("agents", []):
+                    all_repo_agents.add(a)
+
+            # Check if any repo agent is NOT a real agent ID
+            if not all_repo_agents.issubset(real_aids):
+                logger.info(
+                    "Consensus: repo agents %s don't match real IDs %s"
+                    " — deriving from plans",
+                    all_repo_agents, real_aids,
+                )
+                # Strategy: for each agent's plan, count which repo
+                # name appears most in its subtask descriptions/files.
+                repo_names = [r.get("name", "") for r in repos_list]
+                aid_to_repo: dict[str, str] = {}
+                for aid, plan in agent_plans.items():
+                    subtasks = plan.get("subtasks", [])
+                    files = plan.get("estimated_files", [])
+                    # Concatenate all text for matching
+                    text = " ".join(
+                        st.get("description", "") for st in subtasks
+                    ) + " " + " ".join(files)
+                    text_lower = text.lower()
+                    best_repo = ""
+                    best_score = 0
+                    for rname in repo_names:
+                        score = text_lower.count(rname.lower())
+                        if score > best_score:
+                            best_score = score
+                            best_repo = rname
+                    if best_repo:
+                        aid_to_repo[aid] = best_repo
+
+                # Apply mapping
+                if len(aid_to_repo) == len(real_aids):
+                    for rdef in repos_list:
+                        rname = rdef.get("name", "")
+                        matched = [
+                            a for a, r in aid_to_repo.items()
+                            if r == rname
+                        ]
+                        if matched:
+                            rdef["agents"] = matched
+                    logger.info(
+                        "Consensus: repo-agent mapping derived from "
+                        "plans: %s",
+                        {r.get("name"): r.get("agents") for r in repos_list},
+                    )
 
         # ── Write outputs ─────────────────────────────────────────
         try:
