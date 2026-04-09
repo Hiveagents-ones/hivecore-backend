@@ -995,7 +995,16 @@ async def _launch_orchestrator_eci(
     except Exception as e:
         logger.warning("Failed to get ACR token: %s", e)
 
+    # agent_configs may come from legacy Celery-side graph building,
+    # or from team_members in the in-container-planning path.
     agent_configs_list = config.get("agent_configs", [])
+    if not agent_configs_list:
+        # In-container planning: derive agent list from team_members
+        agent_configs_list = [
+            {"agent_id": tm["agent_id"], "role": tm.get("role", "developer")}
+            for tm in config.get("team_members", [])
+            if tm.get("agent_id")
+        ]
     use_sidecar = bool(agent_configs_list) and config.get(
         "use_sidecar_agents", True,
     )
