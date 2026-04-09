@@ -292,9 +292,13 @@ def _build_agent_container(
     # ECI nested-mount issue where writes to an overlay path fall
     # through to the parent volume.  Agent start.sh creates a
     # symlink /workspace/shared → /shared for code compatibility.
+    # Mount repos at /repos (same nested-mount avoidance as shared).
+    # Symlink /workspace/repos → /repos created in executor.py so
+    # git remote URLs (/workspace/repos/X.git) work in agent containers.
     mounts = [
         VolumeMount(name=f"ws-{index}", mount_path="/workspace/"),
         VolumeMount(name="shared", mount_path="/shared/"),
+        VolumeMount(name="repos", mount_path="/repos/"),
         VolumeMount(name=f"home-{index}", mount_path="/home/node/.claude/"),
         VolumeMount(name="logs", mount_path="/logs/"),
     ]
