@@ -7321,6 +7321,11 @@ class ContainerOrchestrator:
             return None, None
 
         # ── Tool schemas for Manager function calling ─────────────
+        # Build agent ID enum so the LLM can only pick from real IDs.
+        _agent_id_enum = [ua["agent_id"] for ua in unique_agents]
+        _agent_id_desc = ", ".join(
+            f"{ua['agent_id']} ({ua['role']})" for ua in unique_agents
+        )
         _consensus_tool = {
             "name": "submit_consensus",
             "description": "提交团队共识或分歧分析结果",
@@ -7357,11 +7362,15 @@ class ContainerOrchestrator:
                                         "port": {"type": "integer"},
                                         "agents": {
                                             "type": "array",
-                                            "items": {"type": "string"},
+                                            "items": {
+                                                "type": "string",
+                                                "enum": _agent_id_enum,
+                                            },
                                             "description": (
-                                                "负责该仓库的 Agent role 列表，"
-                                                "如 ['frontend-developer']。"
-                                                "每个仓库至少一个 Agent。"
+                                                "负责该仓库的 Agent ID 列表。"
+                                                "只能从以下 ID 中选择: "
+                                                + _agent_id_desc
+                                                + "。每个仓库至少一个 Agent。"
                                             ),
                                         },
                                         "dirs": {
