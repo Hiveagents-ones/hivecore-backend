@@ -1033,6 +1033,9 @@ async def _launch_orchestrator_eci(
             "CLAUDE_CODE_TASK_TIMEOUT", "",
         )
         agent_base_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        # Share CODE_BUNDLE_URL so agent containers can hot-update too
+        if env_dict.get("CODE_BUNDLE_URL"):
+            agent_base_env["CODE_BUNDLE_URL"] = env_dict["CODE_BUNDLE_URL"]
 
         mc = build_multi_container_group(
             agent_configs=agent_configs_list,
