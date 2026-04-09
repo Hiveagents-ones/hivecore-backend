@@ -357,6 +357,19 @@ class WorkspaceManager:
         # Symlink shared contracts into clone for easy agent access
         self._link_shared_contracts(agent_root)
 
+        # In sidecar mode, agent containers mount repos-vol at /repos
+        # and shared-vol at /shared (not under /workspace/ to avoid
+        # nested-mount issues).  Create symlinks so paths like
+        # /workspace/repos/X.git (git remote URLs) work inside agents.
+        for vol_name in ("repos", "shared"):
+            link_path = os.path.join(agent_root, vol_name)
+            target = f"/{vol_name}"
+            if not os.path.exists(link_path):
+                try:
+                    os.symlink(target, link_path)
+                except OSError:
+                    pass
+
         logger.info(
             "Created clone for %s (%s): %s (repos: %s)",
             agent_id, role, agent_root, repo_names,
