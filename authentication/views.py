@@ -326,7 +326,7 @@ class GitHubCallbackView(OAuthBaseView):
                     'username': user.username,
                     'email': user.email,
                 },
-                'is_new_user': True,  # TODO: 临时强制为 True，测试完后改回 is_new
+                'is_new_user': is_new,
             })
 
         except requests.RequestException as e:
@@ -462,7 +462,7 @@ class WeChatCallbackView(OAuthBaseView):
                     'id': user.id,
                     'username': user.username,
                 },
-                'is_new_user': True,  # TODO: 临时强制为 True，测试完后改回 is_new
+                'is_new_user': is_new,
             })
 
         except requests.RequestException as e:
@@ -601,7 +601,7 @@ class QQCallbackView(OAuthBaseView):
                     'id': user.id,
                     'username': user.username,
                 },
-                'is_new_user': True,  # TODO: 临时强制为 True，测试完后改回 is_new
+                'is_new_user': is_new,
             })
 
         except requests.RequestException as e:
@@ -966,7 +966,7 @@ class PhoneLoginView(APIView):
                 'username': user.username,
                 'phone': phone,
             },
-            'is_new_user': True,  # TODO: 临时强制为 True，测试完后改回 is_new
+            'is_new_user': is_new,
         })
 
 
@@ -1204,5 +1204,5 @@ class EmailLoginView(APIView):
                 'username': user.username,
                 'email': email,
             },
-            'is_new_user': True,  # TODO: 临时强制为 True，测试完后改回 is_new
+            'is_new_user': is_new,
         })
