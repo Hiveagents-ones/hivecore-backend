@@ -288,9 +288,13 @@ def _build_agent_container(
     port = 8001 + index
 
     # ---- Mounts ----
+    # Mount shared at /shared (NOT /workspace/shared/) to avoid
+    # ECI nested-mount issue where writes to an overlay path fall
+    # through to the parent volume.  Agent start.sh creates a
+    # symlink /workspace/shared → /shared for code compatibility.
     mounts = [
         VolumeMount(name=f"ws-{index}", mount_path="/workspace/"),
-        VolumeMount(name="shared", mount_path="/workspace/shared/"),
+        VolumeMount(name="shared", mount_path="/shared/"),
         VolumeMount(name=f"home-{index}", mount_path="/home/node/.claude/"),
         VolumeMount(name="logs", mount_path="/logs/"),
     ]
