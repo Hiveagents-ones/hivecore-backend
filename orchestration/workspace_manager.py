@@ -1627,9 +1627,13 @@ allowed-tools: Read, Write, Bash, Grep, Glob
 
 你已完成编码，现在必须验证服务能正常启动。
 
-### Step 1: 写 startup_manifest.json
+### Step 1: 写 startup manifest
 
-在仓库根目录创建 `startup_manifest.json`：
+**重要**：写到 `/workspace/shared/` 目录（共享目录），文件名用你的 agent ID：
+`/workspace/shared/startup_{你的agent_id}.json`
+
+如果你不知道自己的 agent ID，用角色名代替（如 `startup_frontend.json`）。
+**不要**写 `startup_manifest.json` 到仓库根目录。
 
 ```json
 {{
@@ -1789,17 +1793,23 @@ allowed-tools: Read, Bash, Grep, Glob
 ### Step 1: 检查 manifest
 
 ```bash
-test -f startup_manifest.json || echo "ERROR: startup_manifest.json 不存在"
+# 检查 /workspace/shared/ 中的 startup manifest
+ls /workspace/shared/startup_*.json 2>/dev/null || echo "WARNING: 共享目录中没有 startup manifest"
+# 也检查仓库根目录（兼容旧模式）
+test -f startup_manifest.json && echo "Found startup_manifest.json in repo root"
 ```
 
-如果 manifest 不存在，**停止交付**，先执行 /verify。
+如果两个位置都没有 manifest，**停止交付**，先执行 /verify。
 
 ### Step 2: 验证 manifest 格式
 
 ```bash
+# 优先检查 /workspace/shared/ 中的 manifest
+MANIFEST=$(ls /workspace/shared/startup_*.json 2>/dev/null | head -1)
+[ -z "$MANIFEST" ] && MANIFEST="startup_manifest.json"
 python3 -c "
 import json, sys
-with open('startup_manifest.json') as f:
+with open('$MANIFEST') as f:
     data = json.load(f)
 svcs = data.get('services', [])
 if not svcs:
