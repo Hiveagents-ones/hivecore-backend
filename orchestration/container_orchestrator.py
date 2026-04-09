@@ -7308,16 +7308,27 @@ class ContainerOrchestrator:
                 )
             return aid, role, text
 
-        round1_results = await asyncio.gather(
-            *[_agent_round1(info) for info in unique_agents],
-        )
+        # Round 1 with retry — LLM calls may fail transiently (429,
+        # timeout, etc.).  Retry up to 2 times before giving up.
+        agent_responses = ""
+        for _r1_attempt in range(3):
+            round1_results = await asyncio.gather(
+                *[_agent_round1(info) for info in unique_agents],
+            )
+            agent_responses = "\n\n".join(
+                f"### {role} ({aid})\n{text}"
+                for aid, role, text in round1_results if text
+            )
+            if agent_responses:
+                break
+            logger.warning(
+                "Consensus Round 1: all agents empty (attempt %d/3), "
+                "retrying in 3s...", _r1_attempt + 1,
+            )
+            await asyncio.sleep(3)
 
-        agent_responses = "\n\n".join(
-            f"### {role} ({aid})\n{text}"
-            for aid, role, text in round1_results if text
-        )
         if not agent_responses:
-            logger.warning("Consensus: all agents returned empty, skipping")
+            logger.warning("Consensus: all agents returned empty after 3 attempts, skipping")
             return None, None
 
         # ── Tool schemas for Manager function calling ─────────────
