@@ -7806,6 +7806,49 @@ class ContainerOrchestrator:
                             "after retry",
                         )
 
+        # ── Post-fix: verify role↔repo alignment ─────────────────
+        # LLM retry may assign correct agent IDs but to wrong repos
+        # (e.g. frontend dev → backend repo).  Detect and swap.
+        repos_list = consensus.get("repos", []) if consensus else []
+        if len(repos_list) > 1 and len(unique_agents) >= 2:
+            agent_role_map = {
+                ua["agent_id"]: ua["role"] for ua in unique_agents
+            }
+            _BACKEND_HINTS = {"backend", "后端", "api", "server", "service"}
+            _FRONTEND_HINTS = {"frontend", "前端", "web", "ui", "app"}
+
+            def _is_backend_repo(rdef: dict) -> bool:
+                name = (rdef.get("name", "") + " " + rdef.get("framework", "")).lower()
+                return any(h in name for h in _BACKEND_HINTS)
+
+            def _is_backend_role(role: str) -> bool:
+                return any(h in role.lower() for h in _BACKEND_HINTS)
+
+            # Check for swapped assignments
+            for rdef in repos_list:
+                agents_in_repo = rdef.get("agents", [])
+                if len(agents_in_repo) == 1:
+                    aid = agents_in_repo[0]
+                    role = agent_role_map.get(aid, "")
+                    repo_is_backend = _is_backend_repo(rdef)
+                    role_is_backend = _is_backend_role(role)
+                    if repo_is_backend != role_is_backend:
+                        # Find the other repo and swap
+                        for other in repos_list:
+                            if other is not rdef and len(other.get("agents", [])) == 1:
+                                other_aid = other["agents"][0]
+                                logger.warning(
+                                    "Consensus: swapping agents — "
+                                    "%s (%s) ↔ %s (%s) "
+                                    "(role↔repo mismatch)",
+                                    aid, role, other_aid,
+                                    agent_role_map.get(other_aid, ""),
+                                )
+                                rdef["agents"] = [other_aid]
+                                other["agents"] = [aid]
+                                break
+                        break  # Only one swap needed for 2-agent case
+
         # ── Write outputs ─────────────────────────────────────────
         try:
             spec_name = (
