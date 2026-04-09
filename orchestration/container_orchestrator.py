@@ -10139,7 +10139,21 @@ class ContainerOrchestrator:
         # Collect manifests from shared dir + delivery sub-repos
         manifest_files: list[str] = []
         fragment_pattern = os.path.join(self._shared_dir, "startup_*.json")
-        manifest_files.extend(sorted(_glob.glob(fragment_pattern)))
+        glob_results = sorted(_glob.glob(fragment_pattern))
+        manifest_files.extend(glob_results)
+        logger.info(
+            "[CollectURLs] glob '%s' → %d file(s): %s",
+            fragment_pattern, len(glob_results), glob_results,
+        )
+        # Also list shared dir for debugging
+        try:
+            shared_contents = os.listdir(self._shared_dir)
+            logger.info(
+                "[CollectURLs] /workspace/shared/ contents: %s",
+                shared_contents,
+            )
+        except OSError as e:
+            logger.warning("[CollectURLs] Cannot list shared dir: %s", e)
         legacy = os.path.join(self._shared_dir, "startup_manifest.json")
         if os.path.isfile(legacy) and legacy not in manifest_files:
             manifest_files.append(legacy)
@@ -10170,8 +10184,10 @@ class ContainerOrchestrator:
                             svc["_source_dir"] = source_dir
                         all_services.append(svc)
                         seen_ports.add(port)
-            except (json.JSONDecodeError, OSError):
-                pass
+            except (json.JSONDecodeError, OSError) as exc:
+                logger.warning(
+                    "[CollectURLs] Failed to parse %s: %s", fpath, exc,
+                )
 
         if not all_services:
             logger.warning("[CollectURLs] No services in manifests")
