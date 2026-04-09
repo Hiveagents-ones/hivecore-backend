@@ -10158,8 +10158,17 @@ class ContainerOrchestrator:
         if os.path.isfile(legacy) and legacy not in manifest_files:
             manifest_files.append(legacy)
         if delivery_dir:
-            for repo_dir in self.workspace.iter_repo_dirs(delivery_dir):
+            repo_dirs_found = list(self.workspace.iter_repo_dirs(delivery_dir))
+            logger.info(
+                "[CollectURLs] delivery_dir=%s, repo_dirs=%s",
+                delivery_dir, repo_dirs_found,
+            )
+            for repo_dir in repo_dirs_found:
                 dm = os.path.join(repo_dir, "startup_manifest.json")
+                logger.info(
+                    "[CollectURLs] checking %s → exists=%s",
+                    dm, os.path.isfile(dm),
+                )
                 if os.path.isfile(dm):
                     manifest_files.append(dm)
 
