@@ -1012,10 +1012,11 @@ async def _launch_orchestrator_eci(
     vswitch_id = launcher.vswitch_ids[0] if launcher.vswitch_ids else ""
 
     if use_sidecar:
-        agent_image = os.environ.get(
-            "ECI_AGENT_IMAGE",
-            "hivecore-registry.cn-hangzhou.cr.aliyuncs.com/hivecore/agent:latest",
-        )
+        # Agent containers use the same image as orchestrator by default
+        # (single image = version consistency + shared CODE_BUNDLE_URL).
+        # Override with ECI_AGENT_IMAGE env var only if a dedicated
+        # lighter agent image is available.
+        agent_image = os.environ.get("ECI_AGENT_IMAGE", "")
         agent_base_env = {
             k: env_dict.get(k, os.environ.get(k, ""))
             for k in [

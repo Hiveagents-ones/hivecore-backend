@@ -43,7 +43,7 @@ def build_multi_container_group(
     *,
     agent_configs: list[dict[str, Any]],
     orchestrator_image: str,
-    agent_image: str,
+    agent_image: str = "",
     orchestrator_env: dict[str, str],
     agent_base_env: dict[str, str],
     orchestrator_cpu: float = 4.0,
@@ -53,14 +53,25 @@ def build_multi_container_group(
 ) -> dict[str, Any]:
     """Build ECI Volume + Container configuration for a multi-container group.
 
+    All containers use the same image (``orchestrator_image``) but with
+    different startup commands.  The orchestrator runs
+    ``/opt/orchestrator/start.sh`` while agent sidecars run
+    ``/opt/agent/start.sh``.  This ensures code version consistency and
+    allows a single ``CODE_BUNDLE_URL`` hot update to cover both roles.
+
+    If ``agent_image`` is provided it is used for agent containers instead
+    (useful for testing or when a lighter agent image is available).
+
     Args:
         agent_configs (`list[dict[str, Any]]`):
             List of per-agent configuration dicts.  Each dict must contain
             at least ``agent_id`` (``str``) and ``role`` (``str``).
         orchestrator_image (`str`):
-            Full container image URL for the orchestrator container.
-        agent_image (`str`):
-            Full container image URL for agent sidecar containers.
+            Full container image URL.  Used for both orchestrator and
+            agent containers unless ``agent_image`` is specified.
+        agent_image (`str`, optional):
+            Override image for agent containers.  Defaults to
+            ``orchestrator_image`` (recommended).
         orchestrator_env (`dict[str, str]`):
             Base environment variables injected into the orchestrator.
             ``AGENT_SIDECAR_MODE`` and ``AGENT_SIDECAR_MAP`` are appended
@@ -96,12 +107,13 @@ def build_multi_container_group(
         cpu=orchestrator_cpu,
         memory=orchestrator_memory,
     )
+    effective_agent_image = agent_image or orchestrator_image
     agents = [
         _build_agent_container(
             index=i,
             agent_id=cfg["agent_id"],
             role=cfg["role"],
-            image=agent_image,
+            image=effective_agent_image,
             base_env=agent_base_env,
             cpu=agent_cpu,
             memory=agent_memory,
@@ -297,6 +309,9 @@ def _build_agent_container(
         name=f"agent-{index}",
         image=image,
         image_pull_policy="Always",
+        # Override CMD — same image as orchestrator but different entrypoint.
+        command=["/bin/bash"],
+        arg=["/opt/agent/start.sh"],
         port=[ContainerPort(port=port, protocol="TCP")],
         volume_mount=mounts,
         environment_var=env_vars,
