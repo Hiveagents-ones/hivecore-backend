@@ -5170,6 +5170,11 @@ class ContainerOrchestrator:
             self._repo_layout = None
             logger.info("Single repo mode (no multi-repo consensus)")
 
+        # In sidecar mode, start git daemon so agents can push/pull
+        # via git://localhost:9418/ instead of needing repos-vol mount.
+        if self._sidecar_mode:
+            self.workspace.start_git_daemon()
+
     # ------------------------------------------------------------------
     # Phase B + C: Agent execution with worktree lifecycle
     # ------------------------------------------------------------------
@@ -7385,6 +7390,15 @@ class ContainerOrchestrator:
                                                 + "。每个仓库至少一个 Agent。"
                                             ),
                                         },
+                                        "scaffold_agent": {
+                                            "type": "string",
+                                            "enum": _agent_id_enum,
+                                            "description": (
+                                                "负责项目初始化（骨架搭建）"
+                                                "的 Agent ID。"
+                                                "多 Agent 共享仓库时必填。"
+                                            ),
+                                        },
                                         "dirs": {
                                             "type": "array",
                                             "items": {"type": "string"},
@@ -7518,36 +7532,57 @@ class ContainerOrchestrator:
             "2. 针对每个分歧提出解决建议\n"
             "3. 如果没有分歧，直接输出共识\n\n"
             "**仓库拆分原则**：\n"
-            "- 按**部署单元**拆分：前端一个仓库，后端一个仓库\n"
-            "- API 定义放在后端仓库中，前端通过 api_contracts 知道接口规范\n"
+            "- 按**部署单元**拆分：不同语言/运行时必须分仓库\n"
+            "- API 定义放在后端仓库中，前端通过 api_contracts "
+            "知道接口规范\n"
             "- 不要把 API 拆成独立仓库——API 属于后端\n\n"
             "**Agent 分配原则**：\n"
-            "- 每个 Agent 只分配到与自己角色匹配的仓库\n"
-            "- 前端 Agent → 只负责前端仓库，后端 Agent → 只负责后端仓库\n"
-            "- 前端 Agent 不写后端代码，后端 Agent 不写前端代码\n"
-            "- 前后端之间的协作通过 api_contracts 定义，不通过共享仓库\n"
-            "- 同一角色的多个 Agent 可以共享仓库"
-            "（如前端+UIUX 共同开发 frontend）\n"
-            "- 同一 Agent 可负责多个同类仓库"
-            "（如前端 Agent 开发 user-app + admin-panel）\n\n"
+            "- 每个 Agent 分配到与自己职责匹配的仓库\n"
+            "- 不同部署单元的 Agent 分到不同仓库\n"
+            "- 同一部署单元的多个 Agent 可以共享仓库\n"
+            "- 跨仓库协作通过 api_contracts 定义\n\n"
+            "**共享仓库协作原则**：\n"
+            "- 同仓库多 Agent 时，必须指定 scaffold_agent"
+            "（负责项目初始化的 Agent）\n"
+            "- scaffold_agent 负责：创建项目骨架（包管理器配置、"
+            "构建工具、目录结构、路由框架）\n"
+            "- 其他 Agent 在执行计划中声明 blocking 依赖 "
+            "scaffold_agent\n"
+            "- 共享仓库的 Agent 应明确各自负责的目录范围，"
+            "减少文件冲突\n\n"
             "**api_contracts 规则**：\n"
             "- 多仓库时，列出仓库间的 API 调用契约\n"
             "- 单仓库可省略\n\n"
-            "**示例**（注意每个 Agent 只出现在自己角色的仓库中）：\n"
+            "**示例1**（各自独立仓库）：\n"
             "```json\n"
             '{"repos": [\n'
-            '  {"name": "frontend", "framework": "React", "port": 3000, '
-            '"agents": ["frontend-dev"]},\n'
-            '  {"name": "backend", "framework": "Express", "port": 8000, '
-            '"agents": ["backend-dev"]}\n'
+            '  {"name": "frontend", "framework": "React", '
+            '"port": 3000, "agents": ["agent-A"]},\n'
+            '  {"name": "backend", "framework": "Express", '
+            '"port": 8000, "agents": ["agent-B"]}\n'
             '],\n'
             '"api_contracts": [\n'
-            '  {"path": "/api/apps", "method": "GET", '
-            '"provider": "backend", "consumer": "frontend"},\n'
-            '  {"path": "/api/stats/track", "method": "POST", '
+            '  {"path": "/api/todos", "method": "GET", '
+            '"provider": "backend", "consumer": "frontend"}\n'
+            "]}\n"
+            "```\n\n"
+            "**示例2**（多 Agent 共享仓库 + scaffold_agent）：\n"
+            "```json\n"
+            '{"repos": [\n'
+            '  {"name": "frontend", "framework": "React+Vite", '
+            '"port": 3000, "agents": ["agent-A", "agent-C"], '
+            '"scaffold_agent": "agent-A"},\n'
+            '  {"name": "backend", "framework": "Express", '
+            '"port": 8000, "agents": ["agent-B"]}\n'
+            '],\n'
+            '"api_contracts": [\n'
+            '  {"path": "/api/todos", "method": "GET", '
             '"provider": "backend", "consumer": "frontend"}\n'
             "]}\n"
             "```\n"
+            "示例2中 agent-C 共享 frontend 仓库，"
+            "scaffold_agent 为 agent-A，"
+            "agent-C 在执行计划中声明 blocking 依赖 agent-A。\n"
         )
         manager_data = await _call_manager_tool(manager_prompt)
 
@@ -8097,6 +8132,33 @@ class ContainerOrchestrator:
                         "## 已有代码\n\n"
                         f"{fl}\n\n"
                     )
+            # Build scaffold dependency hint from consensus
+            _scaffold_hint = ""
+            for _repo_def in consensus.get("repos", []):
+                _sc = _repo_def.get("scaffold_agent")
+                if _sc and _sc != aid and aid in _repo_def.get(
+                    "agents", [],
+                ):
+                    _scaffold_hint = (
+                        f"\n**注意**：你与 {_sc} 共享仓库 "
+                        f"'{_repo_def.get('name')}'。"
+                        f"{_sc} 是 scaffold_agent（负责项目骨架）。"
+                        "你必须在 dependencies_on_others 中声明 "
+                        f'blocking 依赖 {_sc}（{{"agent": "{_sc}", '
+                        f'"what": "项目骨架就位", "blocking": true}}）。'
+                        "你的第一个子任务应等待骨架就绪后再开始。\n"
+                    )
+                    break
+                if _sc and _sc == aid:
+                    _scaffold_hint = (
+                        f"\n**注意**：你是仓库 "
+                        f"'{_repo_def.get('name')}' 的 "
+                        "scaffold_agent。你的前几个子任务必须优先完成"
+                        "项目初始化（包管理器配置、构建工具、目录结构、"
+                        "路由框架），让共享仓库的其他 Agent 尽早开始。\n"
+                    )
+                    break
+
             prompt += (
                 "## 创建执行计划\n\n"
                 "基于团队共识，使用 submit_plan 工具提交你的详细执行计划。\n"
@@ -8107,7 +8169,8 @@ class ContainerOrchestrator:
                 "- 跨仓库需求由各相关 Agent 各自规划己方部分\n"
                 "- 具体列出文件路径\n"
                 "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
-                "- 声明对其他 Agent 的依赖\n"
+                "- 声明对其他 Agent 的依赖（dependencies_on_others）\n"
+                + _scaffold_hint +
                 "- 最后一个子任务必须是自验证：\n"
                 "  (a) **第一步**：写 /workspace/shared/"
                 "startup_{你的agent_id}.json\n"

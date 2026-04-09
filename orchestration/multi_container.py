@@ -23,8 +23,11 @@ Orchestrator mounts
 Agent-{i} mounts
 ----------------
 - ``ws-{i}``   → ``/workspace/``
-- ``shared``   → ``/workspace/shared/``
+- ``shared``   → ``/shared/``
 - ``home-{i}`` → ``/home/node/.claude/``
+
+Note: Agents do **not** mount ``repos``.  They access bare repos via
+``git://localhost:9418/`` (git daemon running on the orchestrator).
 
 Agent ports: ``8001 + i`` (agent-0 → 8001, agent-1 → 8002, …).
 """
@@ -292,13 +295,12 @@ def _build_agent_container(
     # ECI nested-mount issue where writes to an overlay path fall
     # through to the parent volume.  Agent start.sh creates a
     # symlink /workspace/shared → /shared for code compatibility.
-    # Mount repos at /repos (same nested-mount avoidance as shared).
-    # Symlink /workspace/repos → /repos created in executor.py so
-    # git remote URLs (/workspace/repos/X.git) work in agent containers.
+    # NOTE: repos-vol is NOT mounted here.  Agents access bare repos
+    # via git://localhost:9418/ (git daemon on orchestrator), so they
+    # don't need local filesystem access to the bare repo volume.
     mounts = [
         VolumeMount(name=f"ws-{index}", mount_path="/workspace/"),
         VolumeMount(name="shared", mount_path="/shared/"),
-        VolumeMount(name="repos", mount_path="/repos/"),
         VolumeMount(name=f"home-{index}", mount_path="/home/node/.claude/"),
         VolumeMount(name="logs", mount_path="/logs/"),
     ]

@@ -40,6 +40,10 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+# Port for git daemon serving bare repos to agent containers.
+# Agents use git://localhost:9418/{repo}.git as remote URL.
+GIT_DAEMON_PORT = 9418
+
 
 @dataclass
 class MergeResult:
@@ -187,8 +191,89 @@ class WorkspaceManager:
         # updated when create_agent_clone assigns repos.
         self._install_repo_access_hook(bare_path)
 
+        # Allow git daemon to serve this repo (idempotent marker file)
+        open(os.path.join(bare_path, "git-daemon-export-ok"), "w").close()
+
         logger.info("Delivery repo '%s' created at %s", name, bare_path)
         return bare_path
+
+    def start_git_daemon(self) -> None:
+        """Start ``git daemon`` to serve bare repos over the git protocol.
+
+        Runs ``git daemon --enable=receive-pack`` in the background so
+        that agent containers can push/pull via
+        ``git://localhost:9418/{name}.git`` instead of needing a local
+        filesystem mount to the bare repo volume.
+
+        Safe to call multiple times — skips if already running.
+        """
+        repos_dir = os.path.join(self.worktree_base, "repos")
+        if not os.path.isdir(repos_dir):
+            logger.warning(
+                "[GitDaemon] repos dir %s does not exist, skipping",
+                repos_dir,
+            )
+            return
+
+        if getattr(self, "_git_daemon_proc", None) is not None:
+            if self._git_daemon_proc.poll() is None:
+                logger.info("[GitDaemon] Already running (pid %d)", self._git_daemon_proc.pid)
+                return
+
+        # Enable export on all repos (git daemon requires this)
+        for entry in os.listdir(repos_dir):
+            repo_path = os.path.join(repos_dir, entry)
+            if os.path.isdir(repo_path):
+                marker = os.path.join(repo_path, "git-daemon-export-ok")
+                if not os.path.exists(marker):
+                    open(marker, "w").close()
+
+        self._git_daemon_proc = subprocess.Popen(
+            [
+                "git", "daemon",
+                "--reuseaddr",
+                f"--port={GIT_DAEMON_PORT}",
+                f"--base-path={repos_dir}",
+                "--export-all",
+                "--enable=receive-pack",
+                repos_dir,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+        # Readiness check — wait for port to accept connections
+        import socket
+        import time
+        for attempt in range(20):
+            try:
+                with socket.create_connection(
+                    ("127.0.0.1", GIT_DAEMON_PORT), timeout=0.5,
+                ):
+                    break
+            except OSError:
+                # Check if daemon died during startup
+                if self._git_daemon_proc.poll() is not None:
+                    stderr = self._git_daemon_proc.stderr.read().decode(
+                        errors="replace",
+                    )[:500]
+                    logger.error(
+                        "[GitDaemon] Died on startup (rc=%d): %s",
+                        self._git_daemon_proc.returncode, stderr,
+                    )
+                    self._git_daemon_proc = None
+                    return
+                time.sleep(0.25)
+        else:
+            logger.warning(
+                "[GitDaemon] Port %d not ready after 5s, proceeding anyway",
+                GIT_DAEMON_PORT,
+            )
+
+        logger.info(
+            "[GitDaemon] Started on port %d, serving %s (pid %d)",
+            GIT_DAEMON_PORT, repos_dir, self._git_daemon_proc.pid,
+        )
 
     def _install_repo_access_hook(self, bare_path: str) -> None:
         """Install a pre-receive hook that checks pusher identity.
@@ -357,18 +442,11 @@ class WorkspaceManager:
         # Symlink shared contracts into clone for easy agent access
         self._link_shared_contracts(agent_root)
 
-        # In sidecar mode, agent containers mount repos-vol at /repos
-        # and shared-vol at /shared (not under /workspace/ to avoid
-        # nested-mount issues).  Create symlinks so paths like
-        # /workspace/repos/X.git (git remote URLs) work inside agents.
-        for vol_name in ("repos", "shared"):
-            link_path = os.path.join(agent_root, vol_name)
-            target = f"/{vol_name}"
-            if not os.path.exists(link_path):
-                try:
-                    os.symlink(target, link_path)
-                except OSError:
-                    pass
+        # In sidecar mode, rewrite git remote from local bare-repo path
+        # to git://localhost:9418/ so agents push/pull over the network
+        # instead of needing a local repos-vol mount.
+        if os.environ.get("AGENT_SIDECAR_MODE"):
+            self._rewrite_remote_to_daemon(agent_root, repo_names)
 
         logger.info(
             "Created clone for %s (%s): %s (repos: %s)",
@@ -408,6 +486,61 @@ class WorkspaceManager:
                 'exit 0\n'
             )
         os.chmod(hook_path, 0o755)
+
+    def _rewrite_remote_to_daemon(
+        self, agent_root: str, repo_names: list[str],
+    ) -> None:
+        """Rewrite git remote URLs to use ``git://localhost:9418/``.
+
+        Called in sidecar mode so agent containers access bare repos
+        over the network (via git daemon on the orchestrator) instead
+        of requiring a local repos-vol filesystem mount.
+
+        Args:
+            agent_root: Path to the agent's working directory root.
+            repo_names: List of repo names cloned for this agent.
+        """
+        is_single = len(self._delivery_repos) == 1
+
+        if is_single:
+            # Single repo cloned directly into agent_root
+            dirs = [agent_root]
+        else:
+            dirs = [
+                os.path.join(agent_root, rname)
+                for rname in repo_names
+            ]
+
+        for repo_dir in dirs:
+            git_dir = os.path.join(repo_dir, ".git")
+            if not os.path.isdir(git_dir):
+                continue
+
+            # Determine which bare repo name this clone maps to
+            rname = None
+            for name, bare_path in self._delivery_repos.items():
+                result = subprocess.run(
+                    ["git", "remote", "get-url", "origin"],
+                    cwd=repo_dir,
+                    capture_output=True, text=True, timeout=10,
+                )
+                if result.returncode == 0 and bare_path in result.stdout.strip():
+                    rname = name
+                    break
+            if rname is None and len(self._delivery_repos) == 1:
+                rname = next(iter(self._delivery_repos))
+            if rname is None:
+                continue
+
+            daemon_url = f"git://localhost:{GIT_DAEMON_PORT}/{rname}.git"
+            subprocess.run(
+                ["git", "remote", "set-url", "origin", daemon_url],
+                cwd=repo_dir,
+                capture_output=True, text=True, timeout=10,
+            )
+            logger.info(
+                "[GitRemote] %s → %s", repo_dir, daemon_url,
+            )
 
     def iter_repo_dirs(self, root_dir: str) -> list[str]:
         """Return actual git repo directories within *root_dir*.
@@ -639,11 +772,16 @@ class WorkspaceManager:
         has_origin = result.returncode == 0
         current_url = result.stdout.strip() if has_origin else ""
 
-        # Check if it already points to a known bare repo
+        # Check if it already points to a known local bare repo path.
+        # NOTE: git daemon URLs (git://localhost:9418/) are NOT skipped
+        # here because _fix_remote_url runs on the orchestrator side
+        # (ensure_all_pushed).  The orchestrator has local filesystem
+        # access to bare repos and should use local paths for reliability
+        # (avoids depending on git daemon being alive at shutdown time).
         if has_origin:
             known_paths = set(self._delivery_repos.values())
             if current_url in known_paths:
-                return  # already correct
+                return  # already correct (local path)
 
         # Try to find the correct bare repo by matching repo_name
         # against delivery repo names (e.g. "frontend" -> frontend.git)
