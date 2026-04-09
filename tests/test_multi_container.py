@@ -41,9 +41,10 @@ class TestBuildVolumes:
         )
         volumes = result["volumes"]
         names = [v.name for v in volumes]
-        assert len(volumes) == 6, f"Expected 6 volumes, got {len(volumes)}: {names}"
+        assert len(volumes) == 7, f"Expected 7 volumes, got {len(volumes)}: {names}"
         assert "repos" in names
         assert "shared" in names
+        assert "logs" in names
         assert "ws-0" in names
         assert "ws-1" in names
         assert "home-0" in names

@@ -3086,16 +3086,33 @@ class ContainerOrchestrator:
         # Step 3.5: Install built-in platform skills (e.g. image_generation)
         self._install_builtin_skills(agents)
 
-        # Step 3.6: Copy global CLAUDE.md to each agent home volume (sidecar only)
+        # Step 3.6: Copy global CLAUDE.md + hooks to each agent home volume
+        #           (sidecar only — agent containers have separate /home/node/)
         if self._sidecar_mode:
             import shutil
+
             global_claude_md = "/home/node/.claude/CLAUDE.md"
-            if os.path.isfile(global_claude_md):
-                for cfg in agent_configs:
-                    aid = cfg["agent_id"]
-                    dst = os.path.join(self._agent_home_dir(aid), "CLAUDE.md")
-                    os.makedirs(os.path.dirname(dst), exist_ok=True)
-                    shutil.copy2(global_claude_md, dst)
+            global_hooks_dir = "/home/node/.claude/hooks"
+
+            for cfg in agent_configs:
+                aid = cfg["agent_id"]
+                agent_home = self._agent_home_dir(aid)
+                os.makedirs(agent_home, exist_ok=True)
+
+                # Global CLAUDE.md
+                if os.path.isfile(global_claude_md):
+                    shutil.copy2(
+                        global_claude_md,
+                        os.path.join(agent_home, "CLAUDE.md"),
+                    )
+
+                # MCP hooks (log-mcp-result.sh etc.)
+                if os.path.isdir(global_hooks_dir):
+                    shutil.copytree(
+                        global_hooks_dir,
+                        os.path.join(agent_home, "hooks"),
+                        dirs_exist_ok=True,
+                    )
 
         # Step 4: Search and install skills.sh Skills
         await self._install_external_skills(agents)

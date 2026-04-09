@@ -164,18 +164,18 @@ class TestAgentCannotSeeOtherAgentVolume:
         agent0 = next(c for c in containers if c.name == "agent-0")
         mount_names = {m.name for m in agent0.volume_mount}
 
-        assert mount_names == {"ws-0", "shared", "home-0"}, (
+        assert mount_names == {"ws-0", "shared", "home-0", "logs"}, (
             f"Agent-0 mount names: {mount_names}"
         )
 
     def test_agent1_mounts_exactly_own_volumes(self):
-        """Agent-1 volume mounts must be exactly {ws-1, shared, home-1}."""
+        """Agent-1 volume mounts must be exactly {ws-1, shared, home-1, logs}."""
         result = self._build_result(["a0", "a1"])
         containers = result["containers"]
         agent1 = next(c for c in containers if c.name == "agent-1")
         mount_names = {m.name for m in agent1.volume_mount}
 
-        assert mount_names == {"ws-1", "shared", "home-1"}, (
+        assert mount_names == {"ws-1", "shared", "home-1", "logs"}, (
             f"Agent-1 mount names: {mount_names}"
         )
 

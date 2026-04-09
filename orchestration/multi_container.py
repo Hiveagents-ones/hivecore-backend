@@ -8,6 +8,7 @@ Volume layout
 -------------
 - ``repos``   (EmptyDir) — bare git repos; mounted by orchestrator only.
 - ``shared``  (EmptyDir) — inter-agent shared directory; mounted by all containers.
+- ``logs``    (EmptyDir) — agent log files; agents write, orchestrator reads/uploads.
 - ``ws-{i}``  (EmptyDir) — per-agent workspace; orchestrator writes, agent reads/writes.
 - ``home-{i}``(EmptyDir) — per-agent ``/home/node/.claude``; orchestrator writes skills,
                             agent reads.
@@ -144,6 +145,7 @@ def _build_volumes(agent_configs: list[dict[str, Any]]):
     volumes = [
         _emptydir("repos"),
         _emptydir("shared"),
+        _emptydir("logs"),
     ]
     for i in range(len(agent_configs)):
         volumes.append(_emptydir(f"ws-{i}"))
@@ -187,6 +189,7 @@ def _build_orchestrator_container(
     mounts = [
         VolumeMount(name="repos", mount_path="/workspace/repos/"),
         VolumeMount(name="shared", mount_path="/workspace/shared/"),
+        VolumeMount(name="logs", mount_path="/workspace/_logs/"),
     ]
     for i, cfg in enumerate(agent_configs):
         agent_id = cfg["agent_id"]
@@ -277,6 +280,7 @@ def _build_agent_container(
         VolumeMount(name=f"ws-{index}", mount_path="/workspace/"),
         VolumeMount(name="shared", mount_path="/workspace/shared/"),
         VolumeMount(name=f"home-{index}", mount_path="/home/node/.claude/"),
+        VolumeMount(name="logs", mount_path="/logs/"),
     ]
 
     # ---- Env vars ----
