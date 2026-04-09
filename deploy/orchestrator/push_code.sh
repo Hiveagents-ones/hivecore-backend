@@ -30,6 +30,12 @@ cp orchestration/workspace_manager.py      "$TMP_DIR/orchestrator/orchestration/
 cp orchestration/process_launcher.py       "$TMP_DIR/orchestrator/orchestration/"
 cp orchestration/_acceptance.py            "$TMP_DIR/orchestrator/orchestration/"
 cp orchestration/api_client.py             "$TMP_DIR/orchestrator/orchestration/"
+cp orchestration/multi_container.py        "$TMP_DIR/orchestrator/orchestration/"
+cp orchestration/eci_launcher.py           "$TMP_DIR/orchestrator/orchestration/"
+# search_providers sub-package
+if [ -d orchestration/search_providers ]; then
+    cp -r orchestration/search_providers "$TMP_DIR/orchestrator/orchestration/"
+fi
 
 # ── packages/ → /opt/packages/
 mkdir -p "$TMP_DIR/packages"
@@ -53,6 +59,8 @@ if [ -n "$AGENT_SRC" ]; then
     cp -r "$AGENT_SRC/mcp_manager"   "$TMP_DIR/agent/"
     cp -r "$AGENT_SRC/reflection"    "$TMP_DIR/agent/"
     cp    "$AGENT_SRC/claude_runner.py" "$TMP_DIR/agent/"
+    # Agent start.sh (contains CODE_BUNDLE_URL hot update + sidecar support)
+    [ -f "$AGENT_SRC/start.sh" ] && cp "$AGENT_SRC/start.sh" "$TMP_DIR/agent/"
 fi
 
 # ── skills/ → /opt/skills/  (Claude Code skills for container agents)
