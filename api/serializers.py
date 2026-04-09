@@ -472,7 +472,7 @@ class DesignSessionFileSerializer(serializers.Serializer):
     source = serializers.SerializerMethodField()
     s3_key = serializers.CharField(source="epgz_s3_key")
     url = serializers.URLField(source="epgz_url")
-    project_id = serializers.IntegerField(source="project_id")
+    project_id = serializers.IntegerField()
     project_name = serializers.SerializerMethodField()
     image_count = serializers.SerializerMethodField()
     image_total_size = serializers.SerializerMethodField()
