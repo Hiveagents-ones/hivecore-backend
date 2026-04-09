@@ -5772,8 +5772,10 @@ class ContainerOrchestrator:
         # Group work nodes by assigned agent.  Tasks with unmet cross-agent
         # dependencies start as "blocked"; the orchestrator will PATCH them
         # to "pending" once their deps complete.
+
+        # Step 1: Build full node→agent mapping FIRST so cross-agent
+        # dependency detection works regardless of iteration order.
         node_agent: dict[str, str] = {}   # node_id -> agent_id
-        agent_tasks_map: dict[str, list[dict]] = {}
         for node in work_nodes:
             nid = node.get("node_id", "")
             aids = (
@@ -5781,10 +5783,16 @@ class ContainerOrchestrator:
                 or node.get("agent_ids")
                 or []
             )
-            agent_id = aids[0] if aids else ""
+            if aids:
+                node_agent[nid] = aids[0]
+
+        # Step 2: Build task dicts with correct blocked/pending status.
+        agent_tasks_map: dict[str, list[dict]] = {}
+        for node in work_nodes:
+            nid = node.get("node_id", "")
+            agent_id = node_agent.get(nid, "")
             if not agent_id:
                 continue
-            node_agent[nid] = agent_id
 
             # Determine initial status: if all deps are completed or belong
             # to the same agent (same board will order them), start as pending.
@@ -5793,7 +5801,7 @@ class ContainerOrchestrator:
             cross_agent_deps = {
                 d for d in deps
                 if d not in completed
-                and node_agent.get(d, agent_id) != agent_id
+                and node_agent.get(d) and node_agent[d] != agent_id
             }
             initial_status = "blocked" if cross_agent_deps else "pending"
 
