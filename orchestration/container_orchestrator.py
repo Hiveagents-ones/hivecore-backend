@@ -2694,6 +2694,13 @@ class ContainerOrchestrator:
         )
         os.makedirs(mcp_work_dir, exist_ok=True)
 
+        if self._sidecar_mode:
+            # MCP Agent is not available as a sidecar container;
+            # skip silently.  Agents can still install MCP servers
+            # via the dynamic install protocol.
+            logger.info("[MCP Agent] Skipped in sidecar mode")
+            return None
+
         try:
             inst = await self.launcher.start_agent(
                 agent_id=mcp_agent_id,
