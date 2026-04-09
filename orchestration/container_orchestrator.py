@@ -7200,7 +7200,8 @@ class ContainerOrchestrator:
                         await asyncio.sleep(wait)
                         continue
                     logger.warning(
-                        "Consensus LLM call failed: %s", exc,
+                        "Consensus LLM call failed: %r",
+                        exc, exc_info=True,
                     )
                     return ""
             return ""
@@ -7496,7 +7497,8 @@ class ContainerOrchestrator:
                         await asyncio.sleep(wait)
                         continue
                     logger.warning(
-                        "Consensus manager tool call failed: %s", exc,
+                        "Consensus manager tool call failed: %r",
+                        exc, exc_info=True,
                     )
                     return None
             return None
@@ -8032,7 +8034,7 @@ class ContainerOrchestrator:
                         await asyncio.sleep(wait)
                         continue
                     logger.warning(
-                        "Plan tool call failed: %s", exc,
+                        "Plan tool call failed: %r", exc, exc_info=True,
                     )
                     return None
             return None
