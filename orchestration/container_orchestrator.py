@@ -7811,8 +7811,18 @@ class ContainerOrchestrator:
         # (e.g. frontend dev → backend repo).  Detect and swap.
         repos_list = consensus.get("repos", []) if consensus else []
         if len(repos_list) > 1 and len(unique_agents) >= 2:
+            # Build role map from BOTH unique_agents role AND the
+            # original team_members duty/role (more descriptive).
+            _tm_roles: dict[str, str] = {}
+            for tm in self.config.get("team_members", []):
+                _tm_roles[tm.get("agent_id", "")] = tm.get("role", "")
             agent_role_map = {
-                ua["agent_id"]: ua["role"] for ua in unique_agents
+                ua["agent_id"]: (
+                    _tm_roles.get(ua["agent_id"])
+                    or ua["role"]
+                    or ua["agent_id"]
+                )
+                for ua in unique_agents
             }
             _BACKEND_HINTS = {"backend", "后端", "api", "server", "service"}
             _FRONTEND_HINTS = {"frontend", "前端", "web", "ui", "app"}
