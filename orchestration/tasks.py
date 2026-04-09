@@ -628,6 +628,9 @@ async def _execute_a2a_async(
                     "CONSENSUS_MODEL",
                     os.environ.get("SANDBOX_CLAUDE_CODE_MODEL", ""),
                 ),
+                # team_members needed by multi-container builder
+                # to determine agent sidecar count and roles.
+                "team_members": _collect_team_members(project),
             }
         else:
             # Legacy mode: Celery builds the graph
