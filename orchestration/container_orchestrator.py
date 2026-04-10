@@ -2104,15 +2104,24 @@ class ContainerOrchestrator:
                         }
                     else:
                         role = self._agent_id_to_role(aid)
-                        # Resolve display name from team_members
+                        # Resolve display name + template from team_members
                         dn = ""
-                        for tm_no, tm_name in name_map.items():
-                            if aid == tm_no or tm_no in aid or aid in tm_no:
-                                dn = tm_name
+                        tmpl = ""
+                        for tm in self.config.get("team_members", []):
+                            tm_id = tm.get("agent_id", "")
+                            if aid == tm_id or tm_id in aid or aid in tm_id:
+                                dn = tm.get("name", "")
+                                tmpl = tm.get("template", "")
                                 break
+                        if not dn:
+                            for tm_no, tm_name in name_map.items():
+                                if aid == tm_no or tm_no in aid or aid in tm_no:
+                                    dn = tm_name
+                                    break
                         seen_roles[aid] = {
                             "agent_id": aid,
                             "role": role,
+                            "template": tmpl,
                             "display_name": dn or meta.get("agent_name", ""),
                             "system_prompt": self._get_agent_prompt(role),
                         }
@@ -8165,6 +8174,10 @@ class ContainerOrchestrator:
             _agent_cfg = config_map.get(aid, {})
             _agent_template = _agent_cfg.get("template", "")
             _template_guidance = ""
+            logger.info(
+                "[Plan] %s role=%s template=%s",
+                aid[:20], role, _agent_template or "NONE",
+            )
             if _agent_template:
                 from orchestration.agent_templates import get_plan_guidance
                 _tg = get_plan_guidance(_agent_template)
@@ -10297,6 +10310,13 @@ class ContainerOrchestrator:
         """
         import glob as _glob
 
+        logger.info(
+            "[CollectURLs] sidecar_mode=%s shared_dir=%s exists=%s symlink=%s",
+            self._sidecar_mode,
+            self._shared_dir,
+            os.path.isdir(self._shared_dir),
+            os.path.islink(self._shared_dir),
+        )
         delivery_dir = self.workspace.repo_dir
         all_services: list[dict] = []
         seen_ports: set[int] = set()
@@ -10363,8 +10383,56 @@ class ContainerOrchestrator:
                     "[CollectURLs] Failed to parse %s: %s", fpath, exc,
                 )
 
+        # Sidecar fallback: also check /shared/ (agent mount point)
+        if not all_services and self._sidecar_mode:
+            alt_pattern = "/shared/startup_*.json"
+            alt_results = sorted(_glob.glob(alt_pattern))
+            logger.info(
+                "[CollectURLs] Sidecar fallback: /shared/ glob → %d: %s",
+                len(alt_results), alt_results,
+            )
+            for fpath in alt_results:
+                try:
+                    with open(fpath, encoding="utf-8") as f:
+                        data = json.load(f)
+                    for svc in data.get("services", []):
+                        port = svc.get("port", 0)
+                        if port and port not in seen_ports:
+                            all_services.append(svc)
+                            seen_ports.add(port)
+                except (json.JSONDecodeError, OSError):
+                    pass
+
+        # Port scan fallback: if still no services, probe common ports
         if not all_services:
-            logger.warning("[CollectURLs] No services in manifests")
+            logger.warning(
+                "[CollectURLs] No manifests found. "
+                "Scanning common ports as fallback..."
+            )
+            for port in [3000, 5173, 8000, 8004, 8080]:
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        "curl", "-sf", "--max-time", "2",
+                        f"http://localhost:{port}/",
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    await asyncio.wait_for(proc.communicate(), timeout=5)
+                    if proc.returncode == 0:
+                        all_services.append({
+                            "name": f"port-{port}",
+                            "port": port,
+                            "health": "/",
+                        })
+                        logger.info(
+                            "[CollectURLs] Port scan found service at %d",
+                            port,
+                        )
+                except Exception:
+                    pass
+
+        if not all_services:
+            logger.warning("[CollectURLs] No services found (manifests + port scan)")
             return None
 
         logger.info(
@@ -11230,6 +11298,12 @@ class ContainerOrchestrator:
                     "Restored requirement %s for full re-validation",
                     rid,
                 )
+
+        logger.info(
+            "[Acceptance] service_url=%s all_services=%s",
+            service_url,
+            [s.get("name") for s in getattr(self, "_healthy_services", [])],
+        )
 
         for attempt in range(1 + self._ENV_FIX_MAX_RETRIES):
             validator = AcceptanceValidator(

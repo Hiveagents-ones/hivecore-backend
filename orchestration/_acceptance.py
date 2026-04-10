@@ -1598,6 +1598,17 @@ const {{ chromium }} = require('playwright');
         if artifact_desc:
             prompt += f"## 项目类型\n\n{artifact_desc}\n\n"
         prompt += svc_section
+        if not svc_section:
+            prompt += (
+                "## 端口发现\n\n"
+                "没有已知的服务 URL。先发现存活端口：\n"
+                "```bash\n"
+                "npx port-whisperer 2>/dev/null || "
+                "ss -tlnp 2>/dev/null | grep LISTEN\n"
+                "```\n"
+                "对发现的端口逐个 `curl -sf http://localhost:{port}/` 测试。\n"
+                "注意：$A2A_PORT 端口是系统进程，不要测试它。\n\n"
+            )
         if prep_summary:
             prompt += (
                 f"## 环境准备（已完成）\n\n{prep_summary}\n\n"
@@ -1717,6 +1728,14 @@ const {{ chromium }} = require('playwright');
         if artifact_desc:
             prompt += f"## 项目类型\n\n{artifact_desc}\n\n"
         prompt += svc_section
+        if not svc_section:
+            prompt += (
+                "## 端口发现\n\n"
+                "没有已知的服务 URL。尝试访问常见端口：\n"
+                "http://localhost:3000, http://localhost:5173, "
+                "http://localhost:8000, http://localhost:8004, "
+                "http://localhost:8080\n\n"
+            )
         if prep_summary:
             prompt += (
                 f"## 环境准备（已完成）\n\n{prep_summary}\n\n"

@@ -2581,6 +2581,7 @@ def _collect_team_members(project) -> list[dict]:
                 "db_agent_id": agent.id,
                 "name": agent.name,
                 "role": tm.role or agent.duty or "",
+                "template": getattr(agent, "template", ""),
                 "source_type": agent.source_type or "predefined",
                 "tags": agent.tags or [],
                 "domains": agent.domains or [],
