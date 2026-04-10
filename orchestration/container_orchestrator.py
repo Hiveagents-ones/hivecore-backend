@@ -4526,18 +4526,35 @@ class ContainerOrchestrator:
                         task_dict,
                     )
 
-        # Append verify+deliver to each agent's fix tasks
+        # Append verify+deliver to each agent's fix tasks — inline
+        # key steps so the agent executes them directly.
         for aid, task_list in agent_tasks_map.items():
             if task_list:
                 task_list.append({
                     "task_id": f"{aid}/fix-verify-deliver",
                     "description": (
-                        "修复完成后，依次执行：\n"
-                        "1. /verify — 更新 startup_manifest.json，"
-                        "重新构建，启动服务，健康检查，"
-                        "验证通过后保持服务运行（框架直接使用）\n"
-                        "2. /deliver — 提交代码，push 到共享仓库"
-                        "（失败则 pull --rebase 重试，最多 3 次）"
+                        "修复完成后，执行以下验证和交付步骤：\n\n"
+                        "## Step 1: 更新 startup manifest\n\n"
+                        "更新仓库根目录的 `startup_manifest.json`"
+                        "（格式：`{\"services\": [{\"name\",\"install\","
+                        "\"start\",\"port\",\"health\"}]}`）。\n\n"
+                        "## Step 2: 重新构建并启动服务\n\n"
+                        "```bash\n"
+                        "fuser -k {port}/tcp 2>/dev/null || true\n"
+                        "sleep 1\n"
+                        "# 执行 install + build（如果有）\n"
+                        "nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
+                        "sleep 3\n"
+                        "curl -sf http://localhost:{port}{health}\n"
+                        "```\n"
+                        "**验证通过后保持服务运行。**\n\n"
+                        "## Step 3: 提交并推送代码\n\n"
+                        "```bash\n"
+                        "git add -A && git commit -m 'fix: 修复验收问题'\n"
+                        "git pull --no-rebase origin main\n"
+                        "git push origin main\n"
+                        "```\n"
+                        "push 失败则 pull 后重试，最多 3 次。"
                     ),
                     "status": "pending",
                 })
@@ -4688,6 +4705,19 @@ class ContainerOrchestrator:
                             "usage": res.get("usage", {}),
                             "error": res.get("error", ""),
                         })
+
+        # Post-board verify fallback for fix round
+        if board_coros and self._use_delivery_repo:
+            fix_board_agents = list(agent_tasks_map.keys())
+            fix_config_map = {}
+            for _aid in fix_board_agents:
+                _inst = self._agent_instances.get(_aid)
+                fix_config_map[_aid] = {
+                    "role": _inst.role if _inst else _aid,
+                }
+            await self._post_board_verify_fallback(
+                fix_board_agents, fix_config_map,
+            )
 
         round_result["outputs"] = all_outputs
         failed = [o for o in all_outputs if not o.get("success")]
@@ -5878,19 +5908,51 @@ class ContainerOrchestrator:
                 "然后再开始以下任务：\n\n"
                 + first["description"]
             )
-            # Append verify+deliver as final task
+            # Append verify+deliver as final task — inline key steps
+            # so the agent executes them directly without relying on
+            # skill invocation.
             task_list.append({
                 "task_id": f"{aid}/task-verify-deliver",
                 "description": (
-                    "所有编码任务完成后，依次执行：\n"
-                    "1. /verify — 写 startup_manifest.json，"
-                    "安装依赖，构建，启动服务，健康检查，"
-                    "验证通过后保持服务运行（框架直接使用）\n"
-                    "2. /deliver — 检查 manifest 存在且格式合法，"
-                    "提交代码，push 到共享仓库（失败则 rebase 重试）\n\n"
-                    "⚠️ 重要：如果某条验证命令失败，禁止不做修改就重复执行同一命令。"
-                    "必须先编辑代码或更换方案再重试。"
-                    "连续两次修改后仍失败则跳过该步骤，在说明中标注未通过原因，继续后续流程。"
+                    "所有编码任务完成后，执行以下验证和交付步骤：\n\n"
+                    "## Step 1: 写 startup manifest\n\n"
+                    "在你的**仓库根目录**写 `startup_manifest.json`：\n"
+                    '```json\n'
+                    '{\n'
+                    '  "services": [{\n'
+                    '    "name": "服务名",\n'
+                    '    "cwd": ".",\n'
+                    '    "install": "安装命令",\n'
+                    '    "build": "构建命令（可选）",\n'
+                    '    "start": "启动命令（必须绑定 0.0.0.0）",\n'
+                    '    "port": 端口号,\n'
+                    '    "health": "健康检查路径"\n'
+                    '  }]\n'
+                    '}\n'
+                    '```\n'
+                    "规则：`start` 用 `npx/node/python -m`，禁止裸命令；"
+                    "必须绑定 `0.0.0.0`；`health` 必须返回 2xx。\n\n"
+                    "## Step 2: 安装依赖并构建\n\n"
+                    "执行 manifest 中的 install 和 build 命令。\n\n"
+                    "## Step 3: 启动服务并验证\n\n"
+                    "```bash\n"
+                    "fuser -k {port}/tcp 2>/dev/null || true\n"
+                    "sleep 1\n"
+                    "nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
+                    "sleep 3\n"
+                    "curl -sf http://localhost:{port}{health}\n"
+                    "```\n"
+                    "健康检查失败则查看 `/tmp/svc-test.log`，修复后重试（最多 3 次）。\n"
+                    "**验证通过后保持服务运行，不要杀掉进程。**\n\n"
+                    "## Step 4: 提交并推送代码\n\n"
+                    "```bash\n"
+                    "git add -A && git commit -m 'feat: 完成开发'\n"
+                    "git pull --no-rebase origin main\n"
+                    "git push origin main\n"
+                    "```\n"
+                    "push 失败则 pull 后重试，最多 3 次。\n\n"
+                    "⚠️ 重要：验证命令失败时，必须先修改代码再重试。"
+                    "连续两次仍失败则跳过并标注原因。"
                 ),
                 "status": "pending",
             })
@@ -6279,7 +6341,211 @@ class ContainerOrchestrator:
                         aid, res.get("error", ""),
                     )
 
+            # --- Post-board verify fallback ---
+            # Check which agents failed to produce a startup manifest
+            # during board execution.  For those, send a dedicated A2A
+            # message with inline verify instructions.
+            await self._post_board_verify_fallback(
+                board_agents, config_map,
+            )
+
         return all_outputs
+
+    # ------------------------------------------------------------------
+    # Post-board verify fallback
+    # ------------------------------------------------------------------
+
+    async def _post_board_verify_fallback(
+        self,
+        board_agents: list[str],
+        config_map: dict[str, dict],
+    ) -> None:
+        """Check for missing manifests and re-trigger verify via A2A.
+
+        After board execution completes, some agents may have skipped
+        the verify step (no startup_manifest.json written, no service
+        started).  This method detects the gap and sends a dedicated
+        A2A message to each affected agent with inline verify
+        instructions — a deterministic fallback that does not rely on
+        skill invocation.
+        """
+        import glob as _glob
+
+        if not self._use_delivery_repo:
+            return
+
+        # Build map: agent_id -> list of repo dirs it owns
+        agent_repos: dict[str, list[str]] = {}
+        for aid in board_agents:
+            cfg = config_map.get(aid, {})
+            role = cfg.get("role", aid)
+            repos = []
+            if self._repo_layout:
+                repos = [
+                    name for name, roles in self._repo_layout.items()
+                    if role in roles or aid in roles or not roles
+                ]
+            if repos:
+                agent_repos[aid] = repos
+
+        # Check which agents have at least one manifest
+        agents_missing_manifest: list[str] = []
+        for aid in board_agents:
+            repos = agent_repos.get(aid, [])
+            has_manifest = False
+
+            # Check in agent workspace
+            agent_dir = f"/workspace/agent-{aid}"
+            for repo_name in repos:
+                manifest_path = os.path.join(
+                    agent_dir, repo_name, "startup_manifest.json",
+                )
+                if os.path.isfile(manifest_path):
+                    has_manifest = True
+                    break
+
+            # Also check shared dir
+            if not has_manifest:
+                shared_pattern = os.path.join(
+                    self._shared_dir, f"startup_{aid}*.json",
+                )
+                if _glob.glob(shared_pattern):
+                    has_manifest = True
+
+            # Also check if agent wrote manifest with role name
+            if not has_manifest:
+                cfg = config_map.get(aid, {})
+                role = cfg.get("role", "")
+                if role:
+                    shared_pattern2 = os.path.join(
+                        self._shared_dir, f"startup_{role}*.json",
+                    )
+                    if _glob.glob(shared_pattern2):
+                        has_manifest = True
+
+            if not has_manifest:
+                agents_missing_manifest.append(aid)
+
+        if not agents_missing_manifest:
+            logger.info(
+                "[PostVerify] All %d agent(s) have manifests, "
+                "no fallback needed",
+                len(board_agents),
+            )
+            return
+
+        logger.warning(
+            "[PostVerify] %d/%d agent(s) missing manifest: %s — "
+            "sending verify fallback",
+            len(agents_missing_manifest),
+            len(board_agents),
+            agents_missing_manifest,
+        )
+
+        # Send verify fallback to each agent missing manifest
+        verify_coros = []
+        for aid in agents_missing_manifest:
+            inst = self._agent_instances.get(aid)
+            if not inst:
+                logger.warning(
+                    "[PostVerify] Agent %s not found, skipping", aid,
+                )
+                continue
+
+            repos = agent_repos.get(aid, ["(unknown)"])
+            repo_names = ", ".join(repos)
+
+            verify_prompt = (
+                "⚠️ 你还没有完成服务验证。请立即执行以下步骤：\n\n"
+                f"你负责的仓库: {repo_names}\n\n"
+                "## Step 1: 写 startup_manifest.json\n\n"
+                f"在每个仓库根目录写 `startup_manifest.json`：\n"
+                '```json\n'
+                '{\n'
+                '  "services": [{\n'
+                '    "name": "服务名",\n'
+                '    "cwd": ".",\n'
+                '    "install": "npm install 或 pip install -r ...",\n'
+                '    "build": "构建命令（可选）",\n'
+                '    "start": "启动命令（必须绑定 0.0.0.0）",\n'
+                '    "port": 端口号,\n'
+                '    "health": "/health 或 /"\n'
+                '  }]\n'
+                '}\n'
+                '```\n\n'
+                "## Step 2: 安装、构建、启动\n\n"
+                "```bash\n"
+                "# 安装依赖\n"
+                "{install_cmd}\n"
+                "# 构建（如果需要）\n"
+                "{build_cmd}\n"
+                "# 杀掉旧进程，启动服务\n"
+                "fuser -k {port}/tcp 2>/dev/null || true\n"
+                "sleep 1\n"
+                "nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
+                "sleep 3\n"
+                "curl -sf http://localhost:{port}{health}\n"
+                "```\n\n"
+                "## Step 3: 提交并推送\n\n"
+                "```bash\n"
+                "git add -A && git commit -m 'feat: add startup manifest'\n"
+                "git pull --no-rebase origin main\n"
+                "git push origin main\n"
+                "```\n\n"
+                "**这是最高优先级任务。验证通过后保持服务运行。**"
+            )
+
+            # Use the same timeout as the agent's task timeout so we
+            # don't cut the agent off prematurely.  Falls back to 1200s
+            # (the default CLAUDE_CODE_TASK_TIMEOUT).
+            _verify_timeout = int(
+                os.environ.get("CLAUDE_CODE_TASK_TIMEOUT", "0") or "0"
+            ) or 1200
+
+            async def _run_verify(
+                _aid: str, _inst: object, _prompt: str,
+            ) -> None:
+                try:
+                    result = await asyncio.wait_for(
+                        self.executor.execute_node(
+                            f"{_aid}/post-verify",
+                            _inst.url,
+                            _inst.role,
+                            _prompt,
+                        ),
+                        timeout=_verify_timeout,
+                    )
+                    success = result.get("success", False)
+                    logger.info(
+                        "[PostVerify] Agent %s verify %s",
+                        _aid, "OK" if success else "FAILED",
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "[PostVerify] Agent %s verify timed out", _aid,
+                    )
+                except Exception:
+                    logger.exception(
+                        "[PostVerify] Agent %s verify error", _aid,
+                    )
+
+            verify_coros.append(
+                _run_verify(aid, inst, verify_prompt)
+            )
+
+        if verify_coros:
+            self.sse.on_progress(
+                phase="verify-fallback",
+                message=(
+                    f"Verify fallback: {len(verify_coros)} agent(s) "
+                    "missing manifest"
+                ),
+            )
+            await asyncio.gather(*verify_coros, return_exceptions=True)
+            logger.info(
+                "[PostVerify] Fallback complete for %d agent(s)",
+                len(verify_coros),
+            )
 
     # ------------------------------------------------------------------
     # AA Chat Loop (PokeBall execution-time chat)
