@@ -8301,6 +8301,229 @@ class ContainerOrchestrator:
                     content="\n".join(notes),
                 )
 
+            # ── Round 5.5: Plan review (file conflict resolution) ──
+            # When file conflicts exist and multiple agents are
+            # involved, show each agent the full team plan and let
+            # them self-correct overlaps.  This mirrors the Round 1→2
+            # pattern (express → see global picture → adjust).
+            if file_conflicts and len(agent_plans_data) > 1:
+                logger.info(
+                    "[Consensus R5.5] %d file conflict(s), "
+                    "asking %d agent(s) to review full plan",
+                    len(file_conflicts), len(agent_plans_data),
+                )
+                self.sse.on_progress(
+                    phase="consensus",
+                    message="团队圆桌讨论 (Round 5.5: 分工确认)...",
+                )
+
+                # Build full team plan view
+                team_plan_text = ""
+                for _aid, _plan in agent_plans_data.items():
+                    _cfg = config_map.get(_aid, {})
+                    _role = _cfg.get("role", _aid)
+                    team_plan_text += f"### {_role} ({_aid})\n"
+                    for _st in _plan.get("subtasks", []):
+                        _files = ", ".join(
+                            _st.get("files", []),
+                        ) or "(无文件)"
+                        team_plan_text += (
+                            f"- **{_st.get('id', '?')}**: "
+                            f"{_st.get('description', '')[:80]}\n"
+                            f"  文件: {_files}\n"
+                        )
+                    team_plan_text += "\n"
+
+                conflict_text = "以下文件被多个 Agent 计划修改：\n"
+                for _f, _agents in list(file_conflicts.items())[:15]:
+                    _names = [
+                        config_map.get(a, {}).get("role", a)
+                        for a in _agents
+                    ]
+                    conflict_text += (
+                        f"- {_f}: {', '.join(_names)}\n"
+                    )
+
+                _review_tool = {
+                    "name": "submit_revised_plan",
+                    "description": "审阅团队分工后提交调整后的计划",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "changes_made": {
+                                "type": "string",
+                                "description": (
+                                    "调整说明（无调整则写'无调整'）"
+                                ),
+                            },
+                            "subtasks": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": {"type": "string"},
+                                        "description": {
+                                            "type": "string",
+                                        },
+                                        "parent_requirements": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                        },
+                                        "files": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                        },
+                                        "depends_on": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                        },
+                                    },
+                                    "required": [
+                                        "id", "description", "files",
+                                    ],
+                                },
+                            },
+                            "estimated_files": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                        },
+                        "required": ["changes_made", "subtasks"],
+                    },
+                }
+
+                async def _agent_review(
+                    info: dict[str, str],
+                ) -> tuple[str, str, dict | None]:
+                    _aid = info["agent_id"]
+                    _role = info["role"]
+                    _cfg = config_map.get(_aid, {})
+                    _tmpl = _cfg.get("template", "")
+
+                    _tmpl_guidance = ""
+                    if _tmpl:
+                        from orchestration.agent_templates import (
+                            get_plan_guidance,
+                        )
+                        _tg = get_plan_guidance(_tmpl)
+                        if _tg:
+                            _tmpl_guidance = (
+                                f"\n## 你的职能模板：{_tmpl}\n\n"
+                                f"{_tg}\n"
+                            )
+
+                    _prompt = (
+                        f"## 团队架构共识\n\n"
+                        f"```json\n{consensus_json}\n```\n\n"
+                        f"## 团队完整分工\n\n{team_plan_text}"
+                        f"## ⚠️ 文件冲突\n\n{conflict_text}\n"
+                        + _tmpl_guidance
+                        + "\n## 你的任务\n\n"
+                        "审阅以上团队完整分工。如果你发现：\n"
+                        "- 你计划修改的文件已经由负责该仓库的 "
+                        "Agent 认领了\n"
+                        "- 有文件冲突需要解决\n"
+                        "- 你的分工有不合理的地方\n\n"
+                        "请调整你的 plan 并用 "
+                        "submit_revised_plan 工具提交。\n"
+                        "如果无需调整，也要提交"
+                        "（changes_made='无调整'）。\n"
+                    )
+                    _system = (
+                        f"你是 {_role}。审阅团队完整分工后，"
+                        "调整你的执行计划。"
+                        "必须使用 submit_revised_plan 工具。"
+                    )
+                    for _attempt in range(3):
+                        try:
+                            resp = await asyncio.wait_for(
+                                client.messages.create(
+                                    model=model,
+                                    max_tokens=4096,
+                                    system=_system,
+                                    tools=[_review_tool],
+                                    tool_choice={"type": "auto"},
+                                    messages=[
+                                        {"role": "user", "content": _prompt},
+                                    ],
+                                ),
+                                timeout=90,
+                            )
+                            for block in resp.content:
+                                if block.type == "tool_use":
+                                    data = block.input
+                                    if isinstance(data, str):
+                                        data = json.loads(data)
+                                    return _aid, _role, data
+                            return _aid, _role, None
+                        except Exception as exc:
+                            if (
+                                "429" in str(exc)
+                                and _attempt < 2
+                            ):
+                                await asyncio.sleep(2 ** _attempt + 1)
+                                continue
+                            logger.warning(
+                                "Plan review failed for %s: %r",
+                                _aid, exc,
+                            )
+                            return _aid, _role, None
+                    return _aid, _role, None
+
+                review_results = await asyncio.gather(
+                    *[
+                        _agent_review(info)
+                        for info in unique_agents
+                        if info["agent_id"] in agent_plans_data
+                    ],
+                )
+
+                # Apply revised plans
+                revised_count = 0
+                for _aid, _role, _revised in review_results:
+                    if not _revised:
+                        continue
+                    changes = _revised.get("changes_made", "")
+                    new_subtasks = _revised.get("subtasks", [])
+                    if (
+                        changes
+                        and changes != "无调整"
+                        and new_subtasks
+                    ):
+                        # Normalize subtasks
+                        clean = []
+                        for st in new_subtasks:
+                            if isinstance(st, str):
+                                try:
+                                    st = json.loads(st)
+                                except (json.JSONDecodeError, TypeError):
+                                    continue
+                            if isinstance(st, dict):
+                                clean.append(st)
+                        if clean:
+                            agent_plans_data[_aid]["subtasks"] = clean
+                            if _revised.get("estimated_files"):
+                                agent_plans_data[_aid][
+                                    "estimated_files"
+                                ] = _revised["estimated_files"]
+                            revised_count += 1
+                            logger.info(
+                                "[Consensus R5.5] %s revised: %s "
+                                "(%d subtasks)",
+                                _role, changes[:100],
+                                len(clean),
+                            )
+                    else:
+                        logger.info(
+                            "[Consensus R5.5] %s: 无调整", _role,
+                        )
+
+                if revised_count:
+                    logger.info(
+                        "[Consensus R5.5] %d agent(s) revised plans",
+                        revised_count,
+                    )
+
             # ── Orphan requirement rescue ─────────────────────────
             # If some requirements are not covered by any subtask,
             # distribute orphans to agents and re-run Round 4 planning
