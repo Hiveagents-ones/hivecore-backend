@@ -22,11 +22,14 @@ AGENT_IDS = [
     {"agent_id": "agent-335-3-dd324a", "role": "UI 设计师", "template": "design"},
 ]
 
-CONSENSUS_JSON = json.dumps({
+# Actual Round 1 consensus from project 335 (3 repos)
+ORIGINAL_CONSENSUS = {
     "repos": [
         {"name": "frontend", "framework": "Vue 3 + Vite", "language": "TypeScript",
          "port": 5173, "agents": ["agent-335-1-e0e4f9", "agent-335-3-dd324a"],
          "scaffold_agent": "agent-335-1-e0e4f9"},
+        {"name": "backend-main", "framework": "Express", "language": "JavaScript",
+         "port": 3001, "agents": ["agent-335-1-e0e4f9"]},
         {"name": "backend-tracking", "framework": "Express", "language": "JavaScript",
          "port": 8000, "agents": ["agent-335-2-6cda2e"]},
     ],
@@ -36,7 +39,15 @@ CONSENSUS_JSON = json.dumps({
         {"path": "/api/v1/tracking", "method": "POST", "provider": "backend-tracking", "consumer": "frontend"},
         {"path": "/api/v1/shares", "method": "POST", "provider": "backend-tracking", "consumer": "frontend"},
     ],
-}, ensure_ascii=False, indent=2)
+}
+
+# Test both: with and without locked repo feedback
+LOCKED_REPO_FEEDBACK = (
+    "**仓库分配已锁定（不可修改）**：" + json.dumps(ORIGINAL_CONSENSUS["repos"], ensure_ascii=False)
+    + "\nFix round 禁止修改仓库拆分。每个 Agent 只修复属于自己仓库的代码。"
+)
+
+CONSENSUS_JSON = json.dumps(ORIGINAL_CONSENSUS, ensure_ascii=False, indent=2)
 
 # Actual acceptance feedback from the failed round
 ACCEPTANCE_FEEDBACK = [
@@ -114,7 +125,7 @@ PLAN_TOOL = {
 }
 
 
-def build_prompt(agent_info: dict) -> tuple[str, str]:
+def build_prompt(agent_info: dict, *, with_locked_repos: bool = False) -> tuple[str, str]:
     aid = agent_info["agent_id"]
     role = agent_info["role"]
     template = agent_info["template"]
@@ -124,7 +135,10 @@ def build_prompt(agent_info: dict) -> tuple[str, str]:
         for a in AGENT_IDS if a["agent_id"] != aid
     )
 
-    fb = "\n".join(f"- {f}" for f in ACCEPTANCE_FEEDBACK)
+    feedback_items = list(ACCEPTANCE_FEEDBACK)
+    if with_locked_repos:
+        feedback_items.insert(0, LOCKED_REPO_FEEDBACK)
+    fb = "\n".join(f"- {f}" for f in feedback_items)
 
     from orchestration.agent_templates import get_plan_guidance
     tg = get_plan_guidance(template)
@@ -152,7 +166,7 @@ def build_prompt(agent_info: dict) -> tuple[str, str]:
     return prompt, system
 
 
-async def test_agent(agent_info: dict) -> dict | None:
+async def test_agent(agent_info: dict, *, with_locked_repos: bool = False) -> dict | None:
     from anthropic import AsyncAnthropic
     client = AsyncAnthropic(
         api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
@@ -160,7 +174,7 @@ async def test_agent(agent_info: dict) -> dict | None:
     )
     model = os.environ.get("AGENT_LLM_MODEL", "qwen3.5-plus")
 
-    prompt, system = build_prompt(agent_info)
+    prompt, system = build_prompt(agent_info, with_locked_repos=with_locked_repos)
     resp = await client.messages.create(
         model=model, max_tokens=4096, system=system,
         tools=[PLAN_TOOL], tool_choice={"type": "auto"},
@@ -172,53 +186,68 @@ async def test_agent(agent_info: dict) -> dict | None:
     return None
 
 
+def analyze_plan(agent: dict, plan: dict | None) -> dict:
+    """Analyze a plan and return summary."""
+    if not plan:
+        return {"subtasks": 0, "backend": 0, "frontend": 0, "other": 0, "ok": True}
+
+    subtasks = plan.get("subtasks", [])
+    all_files = set()
+    for st in subtasks:
+        all_files.update(st.get("files", []))
+
+    backend_files = [f for f in all_files if "backend" in f.lower()]
+    frontend_files = [f for f in all_files if "frontend" in f.lower() or f.startswith("src/")]
+    other_files = [f for f in all_files if f not in backend_files and f not in frontend_files]
+
+    is_design = agent["template"] == "design"
+    ok = not (is_design and len(backend_files) > 0)
+
+    return {
+        "subtasks": len(subtasks),
+        "backend": len(backend_files),
+        "frontend": len(frontend_files),
+        "other": len(other_files),
+        "ok": ok,
+        "backend_files": backend_files,
+        "deps": plan.get("dependencies_on_others", []),
+    }
+
+
 async def main():
     from dotenv import load_dotenv
     load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
     os.environ.setdefault("ANTHROPIC_API_KEY", "YOUR_LLM_API_KEY")
     os.environ.setdefault("ANTHROPIC_BASE_URL", "https://dashscope.aliyuncs.com/apps/anthropic")
 
-    print("=== Fix Round 335 Test ===")
-    print(f"Feedback: {len(ACCEPTANCE_FEEDBACK)} items (all API 500)")
+    print("=" * 60)
+    print("  Fix Round 335 — A/B Test: locked repos vs no lock")
+    print("=" * 60)
+    print(f"  Feedback: {len(ACCEPTANCE_FEEDBACK)} items (all API 500)")
+    print(f"  Repos: {len(ORIGINAL_CONSENSUS['repos'])} (frontend + backend-main + backend-tracking)")
     print()
 
-    for agent in AGENT_IDS:
-        plan = await test_agent(agent)
-        if not plan:
-            print(f"--- {agent['role']} ({agent['template']}): NO PLAN ---\n")
-            continue
+    # Only test UI designer (the problematic agent)
+    ui_agent = AGENT_IDS[2]  # design template
 
-        subtasks = plan.get("subtasks", [])
-        deps = plan.get("dependencies_on_others", [])
-        all_files = set()
-        for st in subtasks:
-            all_files.update(st.get("files", []))
+    for label, locked in [("WITHOUT lock", False), ("WITH lock", True)]:
+        print(f"--- UI 设计师: {label} ---")
+        plan = await test_agent(ui_agent, with_locked_repos=locked)
+        result = analyze_plan(ui_agent, plan)
 
-        backend_files = [f for f in all_files if "backend" in f.lower()]
-        frontend_files = [f for f in all_files if "frontend" in f.lower()]
+        print(f"  Subtasks: {result['subtasks']}")
+        print(f"  Files: {result['backend']} backend + {result['frontend']} frontend + {result['other']} other")
 
-        print(f"--- {agent['role']} ({agent['template']}) ---")
-        print(f"  Subtasks: {len(subtasks)}")
-        print(f"  Files: {len(backend_files)} backend + {len(frontend_files)} frontend")
+        if result["backend"] > 0:
+            print(f"  ❌ Design agent touches backend files:")
+            for f in result["backend_files"][:5]:
+                print(f"    {f}")
+        else:
+            print(f"  ✅ Design agent stays in frontend scope")
 
-        if agent["template"] == "design":
-            if backend_files:
-                print(f"  ❌ Design agent plans to touch {len(backend_files)} backend files:")
-                for f in backend_files[:5]:
-                    print(f"    {f}")
-            else:
-                print(f"  ✅ Design agent stays in frontend scope")
-
-        if deps:
-            print(f"  Dependencies:")
-            for d in deps:
-                print(f"    → {d.get('agent', '?')}: {d.get('what', '')[:50]} blocking={d.get('blocking')}")
-
-        for st in subtasks[:5]:
-            files = ", ".join(st.get("files", []))[:60]
-            print(f"    {st.get('id', '?')}: {st.get('description', '')[:50]} → {files}")
-        if len(subtasks) > 5:
-            print(f"    ... ({len(subtasks)-5} more)")
+        if result["deps"]:
+            for d in result["deps"]:
+                print(f"  dep → {d.get('agent', '?')[:20]}: {d.get('what', '')[:40]} blocking={d.get('blocking')}")
         print()
 
 
