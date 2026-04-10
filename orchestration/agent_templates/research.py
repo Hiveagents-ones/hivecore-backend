@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
 """research agent template."""
 
+REPO_GUIDANCE = """\
+我不需要独立仓库。我的产出是文档，写到 /workspace/shared/ 共享目录即可。\
+如果必须分配仓库，可以和任意 Agent 共享。\
+"""
+
 PLAN_GUIDANCE = """\
 你负责技术调研和文档产出。规划时注意：
 - 你的子任务产出文档到 /workspace/shared/，不写业务代码

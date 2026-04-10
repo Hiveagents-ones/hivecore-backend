@@ -7547,6 +7547,7 @@ class ContainerOrchestrator:
             unique_agents.append({
                 "agent_id": aid,
                 "role": cfg.get("role", aid),
+                "template": cfg.get("template", ""),
             })
             # Ensure every agent has an entry in agent_reqs
             agent_reqs.setdefault(aid, [])
@@ -7573,10 +7574,27 @@ class ContainerOrchestrator:
         ) -> tuple[str, str, str]:
             aid = info["agent_id"]
             role = info["role"]
+            _agent_template = info.get("template", "")
             reqs = "\n".join(
                 f"- [{nid}] {r}"
                 for nid, r in agent_reqs.get(aid, [])
             )
+
+            # Inject template's repo preference so the agent can
+            # communicate it to the Manager during discussion.
+            repo_hint = ""
+            if _agent_template:
+                from orchestration.agent_templates import (
+                    get_repo_guidance,
+                )
+                _rg = get_repo_guidance(_agent_template)
+                if _rg:
+                    repo_hint = (
+                        f"\n\n# 你的仓库偏好（基于你的职能模板 "
+                        f"{_agent_template}）\n\n{_rg}\n"
+                        "请在讨论仓库拆分时明确表达这个偏好。"
+                    )
+
             prompt = (
                 f"# 项目需求\n\n{self.requirement[:2000]}\n\n"
                 f"# 你负责的需求\n\n{reqs}\n\n"
@@ -7596,9 +7614,14 @@ class ContainerOrchestrator:
                 "管理后台的 UI 页面由前端 Agent 负责实现，"
                 "后端 Agent 只提供对应的 API 接口。\n\n"
                 "请用中文简洁回答，每个议题 2-3 句话。"
+                + repo_hint
                 + feedback_section
             )
             system = (
+                f"你是 {role}（模板：{_agent_template}），"
+                "负责项目中你对应的需求部分。"
+                "请从你的专业角度讨论团队协作议题。"
+                if _agent_template else
                 f"你是 {role}，负责项目中你对应的需求部分。"
                 "请从你的专业角度讨论团队协作议题。"
             )

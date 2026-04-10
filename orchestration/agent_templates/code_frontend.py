@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
 """code-frontend agent template."""
 
+REPO_GUIDANCE = """\
+我需要独立的前端仓库。如果团队中有 design 模板的 Agent，\
+他应该和我共享前端仓库（我负责组件结构和业务逻辑，他负责样式优化）。\
+"""
+
 PLAN_GUIDANCE = """\
 你是前端项目的主要构建者。规划时注意：
 - 你的子任务应从项目初始化开始（框架、构建工具、目录结构、路由）

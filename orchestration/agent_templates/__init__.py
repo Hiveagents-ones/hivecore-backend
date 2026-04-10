@@ -29,6 +29,13 @@ _PLAN_GUIDANCE: dict[str, str] = {
     "research": research.PLAN_GUIDANCE,
 }
 
+_REPO_GUIDANCE: dict[str, str] = {
+    "code-backend": code_backend.REPO_GUIDANCE,
+    "code-frontend": code_frontend.REPO_GUIDANCE,
+    "design": design.REPO_GUIDANCE,
+    "research": research.REPO_GUIDANCE,
+}
+
 # Fallback: the original generic work agent template
 _FALLBACK = """\
 # 工作规范
@@ -66,6 +73,21 @@ def get_plan_guidance(template_name: str) -> str:
         Plan guidance string (may be empty for unknown templates).
     """
     return _PLAN_GUIDANCE.get(template_name, "")
+
+
+def get_repo_guidance(template_name: str) -> str:
+    """Get repo preference guidance for a template.
+
+    Injected into Round 1 discussion prompt so the agent can
+    communicate its repo needs to the Manager.
+
+    Args:
+        template_name: Template identifier.
+
+    Returns:
+        Repo guidance string (may be empty for unknown templates).
+    """
+    return _REPO_GUIDANCE.get(template_name, "")
 
 
 def list_templates() -> list[str]:

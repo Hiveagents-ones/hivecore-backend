@@ -1,6 +1,12 @@
 # -*- coding: utf-8 -*-
 """design agent template."""
 
+REPO_GUIDANCE = """\
+我不需要独立仓库。我必须和前端开发 Agent 共享同一个前端仓库，\
+因为我的工作是在已有前端代码上进行视觉和交互优化（修改 CSS、添加动效等），\
+独立仓库的话我的样式代码无法生效。\
+"""
+
 PLAN_GUIDANCE = """\
 你负责视觉和交互优化，在已有代码上工作。规划时注意：
 - 你必须在 dependencies_on_others 中声明 blocking 依赖共享仓库的构建者 Agent
