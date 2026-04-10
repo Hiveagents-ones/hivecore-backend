@@ -151,6 +151,7 @@ class AcceptanceValidator:
         shared_dir: str = "",
         service_url: str | None = None,
         all_service_urls: list[dict] | None = None,
+        raw_manifests: list[dict] | None = None,
         agent_instances: dict[str, Any] | None = None,
         executor: Any | None = None,
     ) -> None:
@@ -162,6 +163,7 @@ class AcceptanceValidator:
         self._shared_dir = shared_dir
         self._service_url = service_url
         self._all_service_urls = all_service_urls or []
+        self._raw_manifests = raw_manifests or []
         self._agent_instances = agent_instances or {}
         self._executor = executor
         self._readonly_active = False
@@ -803,6 +805,17 @@ class AcceptanceValidator:
                 f"Do NOT kill, restart, or modify it.\n"
                 f"Verify with: `curl -sf {self._service_url}`\n\n"
             )
+        # Inject raw manifest content so prep agent can discover ports
+        if self._raw_manifests:
+            prep_prompt += "## Agent Startup Manifests（原始内容）\n\n"
+            prep_prompt += (
+                "以下是各 Agent 写的启动配置文件原始内容。"
+                "格式不固定，请自行理解并从中提取端口、启动命令、"
+                "健康检查路径等信息。\n\n"
+            )
+            for m in self._raw_manifests:
+                prep_prompt += f"**{m['path']}**:\n```json\n{m['content'][:2000]}\n```\n\n"
+
         prep_prompt += (
             "## Your Task\n\n"
             "### Step 1: Identify project type\n"
@@ -1609,6 +1622,10 @@ const {{ chromium }} = require('playwright');
                 "对发现的端口逐个 `curl -sf http://localhost:{port}/` 测试。\n"
                 "注意：$A2A_PORT 端口是系统进程，不要测试它。\n\n"
             )
+        if self._raw_manifests:
+            prompt += "## Agent 启动配置（参考）\n\n"
+            for m in self._raw_manifests:
+                prompt += f"**{m['path']}**:\n```json\n{m['content'][:1500]}\n```\n\n"
         if prep_summary:
             prompt += (
                 f"## 环境准备（已完成）\n\n{prep_summary}\n\n"
@@ -1728,6 +1745,22 @@ const {{ chromium }} = require('playwright');
         if artifact_desc:
             prompt += f"## 项目类型\n\n{artifact_desc}\n\n"
         prompt += svc_section
+        if self._raw_manifests:
+            # UX agent 不能用 Bash，但可以从 manifest 中知道端口
+            ports = set()
+            for m in self._raw_manifests:
+                # 尝试提取端口号
+                import re as _re
+                for match in _re.findall(r'"port"\s*[:=]\s*(\d+)', m["content"]):
+                    ports.add(int(match))
+            if ports:
+                port_urls = ", ".join(
+                    f"http://localhost:{p}" for p in sorted(ports)
+                )
+                prompt += (
+                    f"## 已知服务端口（来自 Agent 配置）\n\n"
+                    f"尝试访问: {port_urls}\n\n"
+                )
         if not svc_section:
             prompt += (
                 "## 端口发现\n\n"

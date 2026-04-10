@@ -10297,6 +10297,92 @@ class ContainerOrchestrator:
     # Phase D.5: Collect Agent Service URLs
     # ------------------------------------------------------------------
 
+    def _collect_raw_manifests(self) -> list[dict]:
+        """Find and read all startup manifest files without parsing structure.
+
+        Returns raw file content so acceptance agents can interpret any
+        format.  No JSON schema validation — the LLM handles that.
+
+        Returns:
+            List of dicts with ``path`` and ``content`` keys.
+        """
+        import glob as _glob
+
+        results: list[dict] = []
+        seen_paths: set[str] = set()
+
+        # 1. /workspace/shared/startup_*.json (per-agent fragments)
+        for fpath in sorted(_glob.glob(
+            os.path.join(self._shared_dir, "startup_*.json"),
+        )):
+            if fpath not in seen_paths:
+                seen_paths.add(fpath)
+                try:
+                    with open(fpath, encoding="utf-8") as f:
+                        results.append({"path": fpath, "content": f.read()})
+                except OSError:
+                    pass
+
+        # 2. /shared/startup_*.json (sidecar agent mount fallback)
+        if self._sidecar_mode:
+            for fpath in sorted(_glob.glob("/shared/startup_*.json")):
+                if fpath not in seen_paths:
+                    seen_paths.add(fpath)
+                    try:
+                        with open(fpath, encoding="utf-8") as f:
+                            results.append({"path": fpath, "content": f.read()})
+                    except OSError:
+                        pass
+
+        # 3. startup_manifest.json inside each delivery repo
+        delivery_dir = self.workspace.repo_dir
+        if delivery_dir:
+            for repo_dir in self.workspace.iter_repo_dirs(delivery_dir):
+                fpath = os.path.join(repo_dir, "startup_manifest.json")
+                if os.path.isfile(fpath) and fpath not in seen_paths:
+                    seen_paths.add(fpath)
+                    try:
+                        with open(fpath, encoding="utf-8") as f:
+                            results.append({"path": fpath, "content": f.read()})
+                    except OSError:
+                        pass
+
+        # 4. Agent workspace manifests (any json with startup in name)
+        for clone_id, clone_path in self.workspace._clones.items():
+            for candidate in [
+                os.path.join(clone_path, "startup_manifest.json"),
+                os.path.join(clone_path, "startup.json"),
+            ]:
+                if os.path.isfile(candidate) and candidate not in seen_paths:
+                    seen_paths.add(candidate)
+                    try:
+                        with open(candidate, encoding="utf-8") as f:
+                            results.append({"path": candidate, "content": f.read()})
+                    except OSError:
+                        pass
+            # Also check repo subdirs (multi-repo: clone/frontend/, clone/backend/)
+            try:
+                for sub in os.listdir(clone_path):
+                    sub_path = os.path.join(clone_path, sub)
+                    if os.path.isdir(sub_path):
+                        for name in ("startup_manifest.json", "startup.json"):
+                            candidate = os.path.join(sub_path, name)
+                            if os.path.isfile(candidate) and candidate not in seen_paths:
+                                seen_paths.add(candidate)
+                                try:
+                                    with open(candidate, encoding="utf-8") as f:
+                                        results.append({"path": candidate, "content": f.read()})
+                                except OSError:
+                                    pass
+            except OSError:
+                pass
+
+        logger.info(
+            "[RawManifests] Found %d manifest(s): %s",
+            len(results), [r["path"] for r in results],
+        )
+        return results
+
     async def _collect_agent_service_urls(self) -> str | None:
         """Collect service URLs from Agent manifests and verify liveness.
 
@@ -11299,10 +11385,12 @@ class ContainerOrchestrator:
                     rid,
                 )
 
+        raw_manifests = self._collect_raw_manifests()
         logger.info(
-            "[Acceptance] service_url=%s all_services=%s",
+            "[Acceptance] service_url=%s all_services=%s raw_manifests=%d",
             service_url,
             [s.get("name") for s in getattr(self, "_healthy_services", [])],
+            len(raw_manifests),
         )
 
         for attempt in range(1 + self._ENV_FIX_MAX_RETRIES):
@@ -11315,6 +11403,7 @@ class ContainerOrchestrator:
                 shared_dir=self._shared_dir,
                 service_url=service_url,
                 all_service_urls=getattr(self, "_healthy_services", []),
+                raw_manifests=raw_manifests,
                 agent_instances=self._agent_instances,
                 executor=self.executor,
             )
