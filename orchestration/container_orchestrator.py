@@ -4380,9 +4380,27 @@ class ContainerOrchestrator:
             aid for aid in self._agent_instances if "mcp" not in aid
         ]
         if len(non_mcp_agents) > 1 and work_nodes:
+            # Inject original repo layout into acceptance_feedback
+            # so Manager preserves it instead of re-splitting.
+            fix_feedback = list(acceptance_feedback or [])
+            original_consensus = self.config.get("_original_consensus")
+            if original_consensus and original_consensus.get("repos"):
+                repos_desc = json.dumps(
+                    original_consensus["repos"],
+                    ensure_ascii=False,
+                )[:1000]
+                fix_feedback.insert(0, (
+                    "**仓库分配已锁定（不可修改）**：" + repos_desc
+                    + "\nFix round 禁止修改仓库拆分。"
+                    "每个 Agent 只修复属于自己仓库的代码。"
+                ))
+                logger.info(
+                    "[FixRound] Injected locked repo layout: %d repos",
+                    len(original_consensus["repos"]),
+                )
             _, consensus_plans = await self._run_consensus(
                 work_nodes, config_map, llm_config,
-                acceptance_feedback=acceptance_feedback,
+                acceptance_feedback=fix_feedback,
             )
 
         # --- Step 2: Build per-agent fix tasks ---
@@ -5341,6 +5359,9 @@ class ContainerOrchestrator:
             project_spec, consensus_plans = await self._run_consensus(
                 work_nodes, config_map, llm_config,
             )
+            # Save original consensus for fix rounds (preserve repo layout)
+            if project_spec:
+                self.config["_original_consensus"] = project_spec
             if project_spec and scaffold_node:
                 _s_aids = (
                     scaffold_node.get("assigned_agent_ids")
