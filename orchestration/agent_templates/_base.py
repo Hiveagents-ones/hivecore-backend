@@ -54,6 +54,20 @@ SECTION_WORKFLOW = """\
 - **/env-fix** — 只修复构建/启动问题，不改业务逻辑
 """
 
+SECTION_SERVICE_MGMT = """\
+## 服务管理（重要）
+
+你的容器中有两类进程：
+- **A2A Server**（端口 `$A2A_PORT`）— 系统进程，**绝对禁止 kill**
+- **业务服务**（你自己启动的）— 可以安全重启
+
+需要重启业务服务时，使用 **/restart-service** skill。
+**绝对禁止**：
+- `killall uvicorn`、`killall node` 等全局 kill 命令
+- 遍历 `/proc` kill 所有匹配进程
+- kill `$A2A_PORT` 端口的进程
+"""
+
 SECTION_GIT = """\
 ## Git 规则
 

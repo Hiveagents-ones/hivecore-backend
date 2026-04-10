@@ -17,6 +17,7 @@ from ._base import (
     SECTION_NETWORK,
     SECTION_PEER_COMM,
     SECTION_REFLECTION,
+    SECTION_SERVICE_MGMT,
     SECTION_WORKFLOW,
 )
 
@@ -54,6 +55,7 @@ CLAUDE_MD = """\
 - 核心功能可操作（增删改查/导航/表单提交）
 
 {network}
+{service_mgmt}
 {frontend_api}
 {reflection}
 {workflow}
@@ -63,6 +65,8 @@ CLAUDE_MD = """\
     "{network}", SECTION_NETWORK,
 ).replace(
     "{frontend_api}", SECTION_FRONTEND_API,
+).replace(
+    "{service_mgmt}", SECTION_SERVICE_MGMT,
 ).replace(
     "{reflection}", SECTION_REFLECTION,
 ).replace(

@@ -14,6 +14,7 @@ from ._base import (
     SECTION_NETWORK,
     SECTION_PEER_COMM,
     SECTION_REFLECTION,
+    SECTION_SERVICE_MGMT,
     SECTION_WORKFLOW,
 )
 
@@ -47,12 +48,15 @@ CLAUDE_MD = """\
 - 错误请求返回合适的 HTTP 状态码（400/404/500）
 
 {network}
+{service_mgmt}
 {reflection}
 {workflow}
 {git}
 {peer_comm}
 """.replace(
     "{network}", SECTION_NETWORK,
+).replace(
+    "{service_mgmt}", SECTION_SERVICE_MGMT,
 ).replace(
     "{reflection}", SECTION_REFLECTION,
 ).replace(

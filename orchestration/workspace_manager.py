@@ -1135,6 +1135,7 @@ class WorkspaceManager:
             "deliver": _SKILL_DELIVER,
             "fix": _SKILL_FIX,
             "env-fix": _SKILL_ENV_FIX,
+            "restart-service": _SKILL_RESTART_SERVICE,
             "scaffold": _SKILL_SCAFFOLD,
         }
 
@@ -1143,8 +1144,11 @@ class WorkspaceManager:
             # Scaffold agents: only scaffold + setup + deliver
             selected = ("setup", "scaffold", "deliver")
         else:
-            # Work agents: full lifecycle
-            selected = ("setup", "verify", "deliver", "fix", "env-fix")
+            # Work agents: full lifecycle + restart-service
+            selected = (
+                "setup", "verify", "deliver", "fix",
+                "env-fix", "restart-service",
+            )
 
         for skill_name in selected:
             content = all_skills[skill_name]
@@ -2302,4 +2306,55 @@ ENV_FIX_COMPLETE: 环境问题已修复，服务可正常启动
 ```
 ENV_FIX_FAILED: 无法修复，原因：{具体原因}
 ```
+"""
+
+_SKILL_RESTART_SERVICE = """\
+---
+name: restart-service
+description: >
+  安全重启业务服务进程，保护 A2A server 不被误杀。
+  需要重启服务时必须使用此 skill。
+user-invocable: true
+allowed-tools: Bash
+---
+
+## 安全重启业务服务
+
+当你需要重启自己启动的业务服务（Express、FastAPI、Vite 等）时使用。
+
+### ⚠️ 危险警告
+
+容器中有两类进程：
+- **A2A Server**（端口 `$A2A_PORT`）— 系统进程，**绝对禁止 kill**
+- **业务服务**（你自己启动的）— 可以安全重启
+
+### 操作步骤
+
+```bash
+# 1. 查看端口占用
+npx port-whisperer 2>/dev/null || ss -tlnp
+
+# 2. 确认目标端口（必须 != $A2A_PORT）
+TARGET_PORT=8000  # 替换为你要重启的端口
+echo "Target: $TARGET_PORT | Protected: $A2A_PORT"
+if [ "$TARGET_PORT" = "$A2A_PORT" ]; then
+    echo "ERROR: 禁止 kill A2A server"; exit 1
+fi
+
+# 3. Kill 目标端口进程
+fuser -k ${TARGET_PORT}/tcp 2>/dev/null || true
+sleep 2
+
+# 4. 重启服务（替换为你的启动命令）
+cd /workspace && nohup your-start-command --port $TARGET_PORT &
+sleep 3
+curl -sf http://localhost:$TARGET_PORT && echo "OK"
+```
+
+### 绝对禁止
+
+- ❌ `killall uvicorn` / `killall node`（会杀死 A2A server）
+- ❌ 遍历 `/proc` kill 所有匹配进程
+- ❌ kill `$A2A_PORT` 端口的进程
+- ❌ `pkill -f uvicorn`（匹配所有 uvicorn 进程）
 """
