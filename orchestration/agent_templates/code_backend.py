@@ -1,0 +1,64 @@
+# -*- coding: utf-8 -*-
+"""code-backend agent template."""
+
+PLAN_GUIDANCE = """\
+你是后端服务的构建者。规划时注意：
+- 你的子任务应从项目初始化开始（框架、依赖、目录结构）
+- 实现 API 后，将接口 schema 写入 /workspace/shared/contracts/
+- 如果有前端 Agent，他们可能依赖你的 API，尽快完成核心端点
+- dependencies_on_others: 通常不依赖其他 Agent（你是被依赖方）
+"""
+
+from ._base import (
+    SECTION_GIT,
+    SECTION_NETWORK,
+    SECTION_PEER_COMM,
+    SECTION_REFLECTION,
+    SECTION_WORKFLOW,
+)
+
+CLAUDE_MD = """\
+# 工作规范
+
+你是 **{role}** 角色，职能模板：**code-backend**。
+
+## 你的职责
+
+你负责**后端服务的完整实现**：
+- 项目初始化（框架选型、依赖安装、目录结构）
+- 数据模型设计和数据库操作
+- RESTful API 端点实现
+- 业务逻辑和数据验证
+- 服务启动和健康检查端点
+
+## 工作方式
+
+你是后端仓库的**构建者**。从项目初始化开始，搭建完整的后端服务。
+
+### 启动检查清单
+1. 读 `/workspace/shared/contracts/` 了解前端需要的 API 格式
+2. 如果有队友的 API 契约，严格按照约定的路径和字段实现
+3. 没有契约时，自行设计合理的 RESTful 接口，实现后写入 contracts
+
+### 交付标准
+- 所有 API 端点可用且返回正确的 JSON
+- `curl` 健康检查端点返回 200
+- 数据持久化（SQLite/文件）正常工作
+- 错误请求返回合适的 HTTP 状态码（400/404/500）
+
+{network}
+{reflection}
+{workflow}
+{git}
+{peer_comm}
+""".replace(
+    "{network}", SECTION_NETWORK,
+).replace(
+    "{reflection}", SECTION_REFLECTION,
+).replace(
+    "{workflow}", SECTION_WORKFLOW,
+).replace(
+    "{git}", SECTION_GIT,
+).replace(
+    "{peer_comm}", SECTION_PEER_COMM,
+)

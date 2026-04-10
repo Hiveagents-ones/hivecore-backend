@@ -1015,7 +1015,11 @@ async def _launch_orchestrator_eci(
     if not agent_configs_list:
         # In-container planning: derive agent list from team_members
         agent_configs_list = [
-            {"agent_id": tm["agent_id"], "role": tm.get("role", "developer")}
+            {
+                "agent_id": tm["agent_id"],
+                "role": tm.get("role", "developer"),
+                "template": tm.get("template", ""),
+            }
             for tm in config.get("team_members", [])
             if tm.get("agent_id")
         ]
@@ -2424,6 +2428,7 @@ def _build_agent_config(
         config["tags"] = db_agent.tags or []
         config["domains"] = db_agent.domains or []
         config["role"] = db_agent.duty or _agent_id_to_role(agent_id)
+        config["template"] = getattr(db_agent, "template", "")
 
         # Metaso agents: use their LLM-generated system_prompt
         metaso_prompt = profile.get("system_prompt", "")

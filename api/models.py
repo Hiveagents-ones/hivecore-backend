@@ -115,6 +115,22 @@ class Agent(models.Model):
         help_text="SKILL.md content accumulated from successful executions (creator base layer)",
     )
 
+    # === Template (work mode) ===
+    class TemplateType(models.TextChoices):
+        """Agent template type — defines work mode, not domain knowledge."""
+        CODE_BACKEND = "code-backend", "Code Backend"
+        CODE_FRONTEND = "code-frontend", "Code Frontend"
+        DESIGN = "design", "Design"
+        RESEARCH = "research", "Research"
+
+    template = models.CharField(
+        max_length=30,
+        choices=TemplateType.choices,
+        default=TemplateType.CODE_FRONTEND,
+        verbose_name="Agent template",
+        help_text="Work mode template (code-backend, code-frontend, design, research)",
+    )
+
     # === Tenant (for metaso/custom agents) ===
     tenant = models.ForeignKey(
         'tenants.Tenant',

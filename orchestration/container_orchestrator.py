@@ -5557,8 +5557,10 @@ class ContainerOrchestrator:
                         )
                 else:
                     repos_for_agent = None  # single repo — clone all
+                agent_template = cfg.get("template", "")
                 work_dir = self.workspace.create_agent_clone(
                     aid, role, repos=repos_for_agent,
+                    template=agent_template,
                 )
             else:
                 work_dir = self.workspace.create_worktree(aid)
@@ -8159,9 +8161,23 @@ class ContainerOrchestrator:
                     )
                     break
 
+            # Template-specific plan guidance
+            _agent_cfg = config_map.get(aid, {})
+            _agent_template = _agent_cfg.get("template", "")
+            _template_guidance = ""
+            if _agent_template:
+                from orchestration.agent_templates import get_plan_guidance
+                _tg = get_plan_guidance(_agent_template)
+                if _tg:
+                    _template_guidance = (
+                        f"\n## 你的职能模板：{_agent_template}\n\n"
+                        f"{_tg}\n"
+                    )
+
             prompt += (
                 "## 创建执行计划\n\n"
                 "基于团队共识，使用 submit_plan 工具提交你的详细执行计划。\n"
+                + _template_guidance +
                 "规则：\n"
                 "- 根据共识中你的角色和仓库，规划你应负责的需求\n"
                 "- 预分配仅供参考，你应根据共识自主判断\n"

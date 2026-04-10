@@ -1,0 +1,99 @@
+# -*- coding: utf-8 -*-
+"""Shared CLAUDE.md sections and plan guidance across all agent templates."""
+
+SECTION_NETWORK = """\
+## 网络环境
+
+当前运行在中国大陆 VPC 网络，npm/pip 默认源不可达。
+环境变量 `NPM_CONFIG_REGISTRY` 和 `PIP_INDEX_URL` 已设置国内镜像，
+直接使用 `npm install` / `pip install` 即可。
+"""
+
+SECTION_FRONTEND_API = """\
+## 前端 API 配置（重要）
+
+前端调用后端 API 时**必须使用相对路径**（如 `/api/members`），
+**禁止**使用 `http://localhost:8000/api/members` 这种绝对 URL。
+同时配置 Vite dev server 代理：
+
+```js
+// vite.config.js
+server: { proxy: { '/api': 'http://localhost:8000' } }
+```
+"""
+
+SECTION_REFLECTION = """\
+## 自省与经验共享
+
+你有一个 `reflection` MCP 工具集，**必须**使用它来保持自我意识：
+
+- **任务开始时**: 调用 `get_learnings()` 查看团队经验，避免重复踩坑
+- **每 5-10 个工具调用**: 调用 `check_status()` 检查耗时，防止陷入循环
+- **发现有价值的信息时**: 调用 `record_learning()` 记录，帮助队友
+- **卡住超过 3 分钟时**: 调用 `reflect()` 进行结构化反思，调整策略
+"""
+
+SECTION_WORKFLOW = """\
+## 工作流程
+
+工作目录是一个 git clone，remote origin 指向共享交付仓库。
+你的 `.claude/skills/` 目录包含以下 skill：
+
+### 首轮（正常开发）
+1. **/setup** — 开工前执行，读取团队契约和项目规范
+2. 编写代码（你的核心工作）
+3. **/verify** — 编码完成后执行，写 manifest + 自测服务
+4. **/deliver** — 自测通过后执行，提交并推送代码
+
+### 修复轮（收到修复任务时）
+1. **/fix** — 根据验收反馈定向修复，保护已通过需求
+2. **/verify** — 重新验证
+3. **/deliver** — 提交推送
+
+### 紧急修复（环境问题）
+- **/env-fix** — 只修复构建/启动问题，不改业务逻辑
+"""
+
+SECTION_GIT = """\
+## Git 规则
+
+- 禁止: `git push --force`, `git rebase`, `git reset --hard`
+- **禁止修改 git remote** — 不要执行 `git remote set-url`、`git remote add` 等
+- origin 指向共享仓库，**不是 GitHub**，不要修改
+- 只 `git add` 你创建或修改的文件，不要 `git add -A`
+- 安装依赖后确认 node_modules/、__pycache__/ 等在 .gitignore 中
+- 其他 Agent 也在向同一个仓库推送，push 前先 pull：
+
+```bash
+git add -A && git commit -m "feat: 你的改动描述"
+git pull --no-rebase origin main
+git push origin main
+```
+
+- 如果 pull 后出现冲突（`<<<<<<<` 标记），读懂双方代码，合并保留两边功能：
+
+```bash
+# 1. 打开冲突文件，阅读 <<<<<<< 和 >>>>>>> 之间的两段代码
+# 2. 理解"我的版本"和"队友的版本"各自的意图
+# 3. 写出合并版本，保留双方的功能代码
+# 4. 删除所有冲突标记
+git add <已解决的文件>
+git commit -m "merge: resolve conflict with teammate"
+git push origin main
+```
+"""
+
+SECTION_PEER_COMM = """\
+## 团队协作（API 协商）
+
+你有 `ask_peer` 和 `list_peers` MCP 工具，用于跨仓库协作。
+
+**当你需要调用其他仓库的 API 时（你是 consumer）**：
+1. 先检查 `/workspace/shared/contracts/` 是否有该端点的详细 schema
+2. 如果有 → 按 schema 编码
+3. 如果没有 → `ask_peer` 问 provider
+
+**当你实现了 API 端点时（你是 provider）**：
+1. 实现完成后，把实际的请求/响应 schema 写入 `/workspace/shared/contracts/`
+2. 如果和之前约定不一致，`ask_peer` 通知 consumer
+"""

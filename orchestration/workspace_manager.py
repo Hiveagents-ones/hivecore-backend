@@ -339,6 +339,7 @@ class WorkspaceManager:
         agent_id: str,
         role: str,
         repos: list[str] | None = None,
+        template: str = "",
     ) -> str:
         """Clone delivery repo(s) for an agent.
 
@@ -412,7 +413,7 @@ class WorkspaceManager:
                 capture_output=True, text=True, check=True, timeout=60,
             )
             self._setup_clone_identity(agent_root, agent_id, role)
-            self._inject_claude_commands(agent_root, role, agent_id)
+            self._inject_claude_commands(agent_root, role, agent_id, template)
         else:
             # Multi repo: each repo in a subdirectory
             os.makedirs(agent_root, exist_ok=True)
@@ -430,7 +431,7 @@ class WorkspaceManager:
                 )
                 self._setup_clone_identity(sub, agent_id, role)
             # CLAUDE.md at agent root (above repo dirs)
-            self._inject_claude_commands(agent_root, role, agent_id)
+            self._inject_claude_commands(agent_root, role, agent_id, template)
 
         self._clones[agent_id] = agent_root
         self._agent_repos[agent_id] = repo_names
@@ -1055,6 +1056,7 @@ class WorkspaceManager:
     def _inject_claude_commands(
         self, clone_path: str, role: str,
         agent_id: str = "",
+        template: str = "",
     ) -> None:
         """Write CLAUDE.md and .claude/skills/ into a clone.
 
@@ -1068,10 +1070,17 @@ class WorkspaceManager:
                 Agent role name.
             agent_id (``str``):
                 Agent identifier (for repo access list).
+            template (``str``):
+                Agent template name (e.g. ``"code-frontend"``,
+                ``"design"``).  If provided, uses the template's
+                CLAUDE.md instead of the generic one.
         """
-        # Choose CLAUDE.md template
+        # Choose CLAUDE.md content based on template
         if role in ("scaffold", "architect", "planner"):
             claude_content = _SCAFFOLD_CLAUDE_MD.format(role=role)
+        elif template:
+            from orchestration.agent_templates import get_template
+            claude_content = get_template(template, role=role)
         else:
             claude_content = _AGENT_CLAUDE_MD.format(role=role)
 
