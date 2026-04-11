@@ -25,6 +25,7 @@ from .preview_views import (
     PreviewListView,
     PreviewCallbackView,
     ContainerPreviewReadyView,
+    PreviewCaddyConfigView,
 )
 
 router = DefaultRouter()
@@ -59,6 +60,8 @@ urlpatterns = [
     path('preview/callback/', PreviewCallbackView.as_view(), name='preview-callback'),
     # Internal callback from container when preview service is ready
     path('preview/container-ready/', ContainerPreviewReadyView.as_view(), name='preview-container-ready'),
+    # Caddy config sync for ECS-side wildcard subdomain reverse proxy
+    path('preview/caddy-config/', PreviewCaddyConfigView.as_view(), name='preview-caddy-config'),
 ]
 
 # Note: ProjectExecuteView is mounted under /api/v1/projects/{id}/execute/

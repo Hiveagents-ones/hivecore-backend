@@ -806,6 +806,19 @@ class PreviewSession(TenantModelMixin):
     container_ip = models.GenericIPAddressField(null=True, blank=True)
     exposed_port = models.IntegerField(default=3000)
 
+    # Dual-port routing (set by orchestrator after service verification)
+    # Frontend port serves static pages; backend port serves /api/*.
+    # These are used by the ECS-side Caddy reverse proxy to route
+    # requests under https://p{round_prefix}.ones.yisuitec.com/.
+    frontend_port = models.IntegerField(null=True, blank=True)
+    backend_port = models.IntegerField(null=True, blank=True)
+
+    # Short execution_round id prefix (first 8 hex chars) used as the
+    # subdomain slug in the preview URL.  Populated in save().
+    round_prefix = models.CharField(
+        max_length=8, db_index=True, blank=True, default="",
+    )
+
     # Access info
     preview_hash = models.CharField(max_length=12, unique=True, db_index=True)
 
@@ -842,13 +855,34 @@ class PreviewSession(TenantModelMixin):
         if not self.expires_at:
             self.expires_at = timezone.now() + timedelta(hours=24)
 
+        # Derive round_prefix from execution_round.id if not set
+        if not self.round_prefix and self.execution_round_id:
+            self.round_prefix = str(self.execution_round_id).replace(
+                "-", "",
+            )[:8]
+
         super().save(*args, **kwargs)
 
     @property
     def preview_url(self) -> str:
-        """Generate preview URL from container IP and port.
+        """Generate preview URL served via ones.yisuitec.com.
 
-        Returns direct HTTP access URL (no ALB).
+        Returns the wildcard subdomain URL.  The ECS-side Caddy
+        reverse proxies requests to this subdomain based on the
+        container_ip / frontend_port / backend_port stored here.
+
+        Returns:
+            Wildcard subdomain URL, or empty string if not ready.
+        """
+        if self.status == "running" and self.round_prefix:
+            return f"https://p{self.round_prefix}.ones.yisuitec.com/"
+        return ""
+
+    @property
+    def direct_preview_url(self) -> str:
+        """Legacy direct URL using container_ip:port.
+
+        Only usable from within the VPC.  Kept for debugging.
         """
         if self.container_ip and self.exposed_port:
             return f"http://{self.container_ip}:{self.exposed_port}/"

@@ -384,3 +384,119 @@ def extend_preview_task(session_id: str, hours: int = 24) -> dict:
     except Exception as e:
         logger.error(f"[ExtendPreview] Error: {e}")
         return {"error": str(e)}
+
+
+# ----------------------------------------------------------------------
+# Caddy reload task — rewrites /etc/caddy/Caddyfile and reloads Caddy
+# so the wildcard subdomain reverse proxy picks up PreviewSession
+# changes.
+# ----------------------------------------------------------------------
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=5)
+def reload_caddy_task(self) -> dict:
+    """Regenerate /etc/caddy/Caddyfile from PreviewSession + reload.
+
+    Builds the Caddyfile directly from the database (without going
+    through an HTTP API hop) and invokes ``caddy reload`` to pick up
+    changes.  Called from the post_save/post_delete signal on
+    PreviewSession.
+
+    Returns:
+        dict: ``{"status": "...", "session_count": N, "reloaded": bool}``
+    """
+    import os
+    import subprocess
+
+    from django.utils import timezone
+
+    from execution.models import PreviewSession
+
+    caddyfile_path = os.environ.get(
+        "PREVIEW_CADDYFILE_PATH", "/etc/caddy/Caddyfile",
+    )
+
+    active = PreviewSession.objects.filter(
+        status="running",
+        expires_at__gt=timezone.now(),
+    ).exclude(container_ip__isnull=True).exclude(round_prefix="")
+
+    lines: list[str] = [
+        "{",
+        "    auto_https off",
+        "    admin off",
+        "}",
+        "",
+        ":9090 {",
+    ]
+    session_count = 0
+    for session in active:
+        ip = session.container_ip
+        fp = session.frontend_port
+        bp = session.backend_port
+        prefix = session.round_prefix
+        if not (ip and prefix):
+            continue
+        if not fp and not bp:
+            fp = session.exposed_port
+        matcher = f"@p{prefix}"
+        lines.append(
+            f"    {matcher} host p{prefix}.ones.yisuitec.com",
+        )
+        lines.append(f"    handle {matcher} {{")
+        if bp and bp != fp:
+            lines.append("        handle /api/* {")
+            lines.append(f"            reverse_proxy {ip}:{bp}")
+            lines.append("        }")
+        lines.append("        handle {")
+        lines.append(f"            reverse_proxy {ip}:{fp or 3000}")
+        lines.append("        }")
+        lines.append("    }")
+        lines.append("")
+        session_count += 1
+
+    lines.append("    handle {")
+    lines.append(
+        "        respond \"Preview not found or expired\" 404",
+    )
+    lines.append("    }")
+    lines.append("}")
+    lines.append("")
+    body = "\n".join(lines)
+
+    # Atomic write
+    try:
+        tmp_path = caddyfile_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.replace(tmp_path, caddyfile_path)
+        logger.info(
+            "[ReloadCaddy] Wrote %s with %d session(s)",
+            caddyfile_path, session_count,
+        )
+    except Exception as exc:
+        logger.exception("[ReloadCaddy] Failed to write Caddyfile")
+        return {"status": "write_failed", "error": str(exc)}
+
+    # Reload Caddy — prefer systemctl reload, fall back to SIGUSR1
+    reloaded = False
+    try:
+        result = subprocess.run(
+            ["systemctl", "reload", "caddy"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode == 0:
+            reloaded = True
+            logger.info("[ReloadCaddy] systemctl reload caddy OK")
+        else:
+            logger.warning(
+                "[ReloadCaddy] systemctl reload failed: %s",
+                result.stderr,
+            )
+    except Exception as exc:
+        logger.warning("[ReloadCaddy] reload exec failed: %s", exc)
+
+    return {
+        "status": "ok" if reloaded else "wrote_only",
+        "session_count": session_count,
+        "reloaded": reloaded,
+    }

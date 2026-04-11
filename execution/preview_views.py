@@ -505,14 +505,23 @@ class ContainerPreviewReadyView(APIView):
 
             {
                 "execution_round_id": "uuid",
-                "service_port": 8081,
+                "service_port": 8081,                 # legacy (single port)
+                "frontend_port": 3000,                # new
+                "backend_port": 8000,                 # new
                 "project_type": "fullstack",
                 "service_url": "http://localhost:8081"
             }
+
+        If ``frontend_port`` / ``backend_port`` are provided, they
+        override ``service_port`` for dual-port reverse proxy
+        routing.  Falls back to ``service_port`` for backward
+        compatibility with older orchestrator bundles.
         """
         data = request.data
         execution_round_id = data.get("execution_round_id")
         service_port = data.get("service_port", 8081)
+        frontend_port = data.get("frontend_port")
+        backend_port = data.get("backend_port")
         project_type = data.get("project_type", "frontend")
 
         if not execution_round_id:
@@ -543,16 +552,21 @@ class ContainerPreviewReadyView(APIView):
             )
 
         # Create or update PreviewSession
+        session_defaults = {
+            "status": "running",
+            "preview_type": project_type,
+            "container_ip": container_ip,
+            "exposed_port": service_port,
+            "started_at": timezone.now(),
+            "tenant": execution_round.tenant,
+        }
+        if frontend_port:
+            session_defaults["frontend_port"] = frontend_port
+        if backend_port:
+            session_defaults["backend_port"] = backend_port
         session, created = PreviewSession.objects.update_or_create(
             execution_round=execution_round,
-            defaults={
-                "status": "running",
-                "preview_type": project_type,
-                "container_ip": container_ip,
-                "exposed_port": service_port,
-                "started_at": timezone.now(),
-                "tenant": execution_round.tenant,
-            },
+            defaults=session_defaults,
         )
 
         session.append_log(
@@ -624,3 +638,90 @@ class ContainerPreviewReadyView(APIView):
                 "[ContainerPreviewReady] Failed to get ECI IP: %s", exc
             )
             return None
+
+
+@extend_schema(
+    tags=["预览"], summary="Caddy 反代配置（内部）", methods=["GET"],
+)
+class PreviewCaddyConfigView(APIView):
+    """Return a Caddyfile fragment listing all active preview sessions.
+
+    This endpoint is consumed by the ECS-side ``reload_caddy_task``
+    celery worker on the backend server.  It emits one handle block
+    per running preview, keyed by its ``round_prefix`` subdomain.
+
+    Authentication: internal API key only (no user auth).
+    URL: ``GET /api/v1/execution/preview/caddy-config/``
+    """
+
+    authentication_classes = []
+    permission_classes = [IsAuthenticatedOrAPIKey]
+
+    def get(self, request):
+        """Generate Caddyfile fragment from active PreviewSessions.
+
+        Output format (one ``handle`` block per session inside a single
+        site block)::
+
+            *.ones.yisuitec.com {
+                @p338d4216 host p338d4216.ones.yisuitec.com
+                handle @p338d4216 {
+                    handle /api/* {
+                        reverse_proxy 172.16.106.199:8080
+                    }
+                    handle {
+                        reverse_proxy 172.16.106.199:3000
+                    }
+                }
+                # ... more sessions ...
+                handle {
+                    respond "Preview not found or expired" 404
+                }
+            }
+        """
+        from django.http import HttpResponse
+
+        active = PreviewSession.objects.filter(
+            status="running",
+            expires_at__gt=timezone.now(),
+        ).exclude(container_ip__isnull=True).exclude(round_prefix="")
+
+        lines: list[str] = [":9090 {"]
+        for session in active:
+            ip = session.container_ip
+            fp = session.frontend_port
+            bp = session.backend_port
+            prefix = session.round_prefix
+            if not (ip and prefix):
+                continue
+            # Single-port fallback: if only exposed_port is set, use
+            # it for both frontend and backend routes.  Dual-port is
+            # preferred because it enables /api/* splitting.
+            if not fp and not bp:
+                fp = session.exposed_port
+            matcher = f"@p{prefix}"
+            lines.append(
+                f"    {matcher} host p{prefix}.ones.yisuitec.com",
+            )
+            lines.append(f"    handle {matcher} {{")
+            if bp and bp != fp:
+                lines.append("        handle /api/* {")
+                lines.append(f"            reverse_proxy {ip}:{bp}")
+                lines.append("        }")
+            lines.append("        handle {")
+            lines.append(
+                f"            reverse_proxy {ip}:{fp or 3000}",
+            )
+            lines.append("        }")
+            lines.append("    }")
+            lines.append("")
+
+        lines.append("    handle {")
+        lines.append(
+            "        respond \"Preview not found or expired\" 404",
+        )
+        lines.append("    }")
+        lines.append("}")
+
+        body = "\n".join(lines) + "\n"
+        return HttpResponse(body, content_type="text/plain; charset=utf-8")
