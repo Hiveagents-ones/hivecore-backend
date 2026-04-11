@@ -476,13 +476,21 @@ def _build_caddyfile_body() -> str:
             if primary_backend:
                 lines.append("        handle /api/* {")
                 lines.append(
-                    f"            reverse_proxy {ip}:{primary_backend.port}",
+                    f"            reverse_proxy {ip}:{primary_backend.port} {{",
                 )
+                lines.append(
+                    "                header_up Host {upstream_hostport}",
+                )
+                lines.append("            }")
                 lines.append("        }")
             lines.append("        handle {")
             lines.append(
-                f"            reverse_proxy {ip}:{primary_frontend.port}",
+                f"            reverse_proxy {ip}:{primary_frontend.port} {{",
             )
+            lines.append(
+                "                header_up Host {upstream_hostport}",
+            )
+            lines.append("            }")
             lines.append("        }")
             lines.append("    }")
             lines.append("")
@@ -499,19 +507,31 @@ def _build_caddyfile_body() -> str:
                 if primary_backend:
                     lines.append("        handle /api/* {")
                     lines.append(
-                        f"            reverse_proxy {ip}:{primary_backend.port}",
+                        f"            reverse_proxy {ip}:{primary_backend.port} {{",
                     )
+                    lines.append(
+                        "                header_up Host {upstream_hostport}",
+                    )
+                    lines.append("            }")
                     lines.append("        }")
                 lines.append("        handle {")
                 lines.append(
-                    f"            reverse_proxy {ip}:{svc.port}",
+                    f"            reverse_proxy {ip}:{svc.port} {{",
                 )
+                lines.append(
+                    "                header_up Host {upstream_hostport}",
+                )
+                lines.append("            }")
                 lines.append("        }")
             else:
                 # Backend subdomain: proxy everything to this backend
                 lines.append(
-                    f"        reverse_proxy {ip}:{svc.port}",
+                    f"        reverse_proxy {ip}:{svc.port} {{",
                 )
+                lines.append(
+                    "            header_up Host {upstream_hostport}",
+                )
+                lines.append("        }")
             lines.append("    }")
             lines.append("")
 
