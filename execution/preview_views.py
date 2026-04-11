@@ -76,6 +76,7 @@ class PreviewStatusView(TenantQuerySetMixin, APIView):
                 "started_at": session.started_at.isoformat() if session.started_at else None,
                 "expires_at": session.expires_at.isoformat(),
                 "is_expired": session.is_expired,
+                "services": session.service_entries,
             })
 
         if session.status in ("building", "error"):
@@ -499,29 +500,39 @@ class ContainerPreviewReadyView(APIView):
     permission_classes = []
 
     def post(self, request):
-        """Create PreviewSession with container's public IP.
+        """Create PreviewSession + PreviewService rows from container.
 
         Expected payload::
 
             {
                 "execution_round_id": "uuid",
-                "service_port": 8081,                 # legacy (single port)
-                "frontend_port": 3000,                # new
-                "backend_port": 8000,                 # new
+                "service_port": 8081,              # legacy single port
+                "services": [                      # new N:1 array
+                    {
+                        "name": "user-app",
+                        "type": "frontend",
+                        "slug": "user",
+                        "label": "用户端",
+                        "port": 3000,
+                        "is_primary": true,
+                        "metadata": {"credentials": [...], "description": ""}
+                    },
+                    ...
+                ],
                 "project_type": "fullstack",
                 "service_url": "http://localhost:8081"
             }
 
-        If ``frontend_port`` / ``backend_port`` are provided, they
-        override ``service_port`` for dual-port reverse proxy
-        routing.  Falls back to ``service_port`` for backward
-        compatibility with older orchestrator bundles.
+        Backward compatible: older bundles may send
+        ``frontend_port`` / ``backend_port`` instead of ``services``.
         """
         data = request.data
         execution_round_id = data.get("execution_round_id")
         service_port = data.get("service_port", 8081)
-        frontend_port = data.get("frontend_port")
-        backend_port = data.get("backend_port")
+        services_payload = data.get("services") or []
+        # Legacy fields (older orchestrator bundles)
+        legacy_fp = data.get("frontend_port")
+        legacy_bp = data.get("backend_port")
         project_type = data.get("project_type", "frontend")
 
         if not execution_round_id:
@@ -538,9 +549,7 @@ class ContainerPreviewReadyView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        # Get container public IP from ECI API
         container_ip = self._get_eci_public_ip(execution_round)
-
         if not container_ip:
             logger.warning(
                 "[ContainerPreviewReady] No public IP for round %s",
@@ -551,23 +560,79 @@ class ContainerPreviewReadyView(APIView):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
-        # Create or update PreviewSession
-        session_defaults = {
-            "status": "running",
-            "preview_type": project_type,
-            "container_ip": container_ip,
-            "exposed_port": service_port,
-            "started_at": timezone.now(),
-            "tenant": execution_round.tenant,
-        }
-        if frontend_port:
-            session_defaults["frontend_port"] = frontend_port
-        if backend_port:
-            session_defaults["backend_port"] = backend_port
-        session, created = PreviewSession.objects.update_or_create(
+        # Legacy fallback: synthesize a services list
+        if not services_payload:
+            services_payload = []
+            if legacy_fp:
+                services_payload.append({
+                    "name": "frontend",
+                    "type": "frontend",
+                    "slug": "user",
+                    "label": "前端",
+                    "port": int(legacy_fp),
+                    "is_primary": True,
+                    "metadata": {},
+                })
+            if legacy_bp:
+                services_payload.append({
+                    "name": "backend",
+                    "type": "backend",
+                    "slug": "api",
+                    "label": "后端 API",
+                    "port": int(legacy_bp),
+                    "is_primary": False,
+                    "metadata": {},
+                })
+
+        # Keep exposed_port field: pick primary frontend or first service
+        primary_port = service_port
+        for s in services_payload:
+            if s.get("is_primary") and s.get("type") == "frontend":
+                primary_port = int(s.get("port") or service_port)
+                break
+        else:
+            if services_payload:
+                primary_port = int(
+                    services_payload[0].get("port") or service_port,
+                )
+
+        session, _ = PreviewSession.objects.update_or_create(
             execution_round=execution_round,
-            defaults=session_defaults,
+            defaults={
+                "status": "running",
+                "preview_type": project_type,
+                "container_ip": container_ip,
+                "exposed_port": primary_port,
+                "started_at": timezone.now(),
+                "tenant": execution_round.tenant,
+            },
         )
+
+        # Replace existing services atomically
+        from .models import PreviewService
+
+        session.services.all().delete()
+        for s in services_payload:
+            slug = (s.get("slug") or "").strip().lower()
+            svc_type = (s.get("type") or "").strip().lower()
+            port = s.get("port")
+            if not (slug and svc_type and port):
+                logger.warning(
+                    "[ContainerPreviewReady] skipping invalid service %r",
+                    s,
+                )
+                continue
+            PreviewService.objects.create(
+                session=session,
+                name=s.get("name") or slug,
+                service_type=svc_type,
+                slug=slug,
+                label=s.get("label") or slug,
+                port=int(port),
+                is_primary=bool(s.get("is_primary", False)),
+                metadata=s.get("metadata") or {},
+            )
+        created = False  # update_or_create variant
 
         session.append_log(
             f"[Preview] Container-side preview ready at "
@@ -681,54 +746,10 @@ class PreviewCaddyConfigView(APIView):
         """
         from django.http import HttpResponse
 
-        active = PreviewSession.objects.filter(
-            status="running",
-            expires_at__gt=timezone.now(),
-        ).exclude(container_ip__isnull=True).exclude(round_prefix="")
+        # Delegate generation to the celery task's helper so the
+        # two code paths never drift.  The task writes to disk and
+        # reloads; here we just return the generated body.
+        from .preview_tasks import _build_caddyfile_body
 
-        lines: list[str] = [
-            "{",
-            "    auto_https off",
-            "    admin localhost:2019",
-            "}",
-            "",
-            ":9090 {",
-        ]
-        for session in active:
-            ip = session.container_ip
-            fp = session.frontend_port
-            bp = session.backend_port
-            prefix = session.round_prefix
-            if not (ip and prefix):
-                continue
-            # Single-port fallback: if only exposed_port is set, use
-            # it for both frontend and backend routes.  Dual-port is
-            # preferred because it enables /api/* splitting.
-            if not fp and not bp:
-                fp = session.exposed_port
-            matcher = f"@p{prefix}"
-            lines.append(
-                f"    {matcher} host p{prefix}.ones.yisuitec.com",
-            )
-            lines.append(f"    handle {matcher} {{")
-            if bp and bp != fp:
-                lines.append("        handle /api/* {")
-                lines.append(f"            reverse_proxy {ip}:{bp}")
-                lines.append("        }")
-            lines.append("        handle {")
-            lines.append(
-                f"            reverse_proxy {ip}:{fp or 3000}",
-            )
-            lines.append("        }")
-            lines.append("    }")
-            lines.append("")
-
-        lines.append("    handle {")
-        lines.append(
-            "        respond \"Preview not found or expired\" 404",
-        )
-        lines.append("    }")
-        lines.append("}")
-
-        body = "\n".join(lines) + "\n"
+        body = _build_caddyfile_body()
         return HttpResponse(body, content_type="text/plain; charset=utf-8")

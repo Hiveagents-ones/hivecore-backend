@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 
 @receiver(post_save, sender="execution.PreviewSession")
 @receiver(post_delete, sender="execution.PreviewSession")
+@receiver(post_save, sender="execution.PreviewService")
+@receiver(post_delete, sender="execution.PreviewService")
 def _reload_caddy_on_preview_change(
     sender, instance, **kwargs,
 ) -> None:

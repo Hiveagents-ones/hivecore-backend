@@ -889,6 +889,20 @@ class PreviewSession(TenantModelMixin):
         return ""
 
     @property
+    def service_entries(self) -> list[dict]:
+        """Serialize child PreviewServices to a front-end-friendly list.
+
+        Returns a list of ``{slug, label, type, url, credentials}``
+        dicts — one per declared service — for UI rendering.
+        """
+        out = []
+        for svc in self.services.all().order_by(
+            "-is_primary", "service_type", "slug",
+        ):
+            out.append(svc.to_dict())
+        return out
+
+    @property
     def ecs_task_arn(self) -> str | None:
         """Get ECS task ARN from associated execution round."""
         if self.execution_round and self.execution_round.ecs_context:
@@ -951,3 +965,139 @@ class PreviewSession(TenantModelMixin):
         """
         self.build_logs += f"{log_line}\n"
         self.save(update_fields=['build_logs'])
+
+
+class PreviewService(models.Model):
+    """A single service inside a PreviewSession.
+
+    Replaces the old single ``frontend_port`` / ``backend_port``
+    fields with an N:1 relation so a project can expose multiple
+    frontends (user / admin / merchant) and backends.
+
+    Agents declare each service in ``startup_manifest.json``::
+
+        {
+          "services": [
+            {
+              "name": "user-app",
+              "type": "frontend",
+              "slug": "user",
+              "label": "用户端",
+              "port": 3000,
+              "is_primary": true,
+              "credentials": [
+                {"role": "测试账号", "username": "u1", "password": "123"}
+              ]
+            },
+            {
+              "name": "admin-dashboard",
+              "type": "frontend",
+              "slug": "admin",
+              "label": "管理后台",
+              "port": 3001,
+              "credentials": [
+                {"role": "管理员", "username": "admin",
+                 "password": "admin123", "login_url": "/admin/login"}
+              ]
+            },
+            {
+              "name": "main-api",
+              "type": "backend",
+              "slug": "api",
+              "port": 8000
+            }
+          ]
+        }
+
+    The ECS-side Caddy uses ``slug`` to generate per-service
+    subdomains: ``{slug}-p{round_prefix}.ones.yisuitec.com``.
+    The ``is_primary`` frontend is additionally served at the bare
+    ``p{round_prefix}.ones.yisuitec.com``.
+    """
+
+    SERVICE_TYPE_CHOICES = [
+        ("frontend", "Frontend"),
+        ("backend", "Backend"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    session = models.ForeignKey(
+        PreviewSession,
+        on_delete=models.CASCADE,
+        related_name="services",
+    )
+    name = models.CharField(
+        max_length=100,
+        help_text="Agent-declared service name (e.g. 'user-app')",
+    )
+    service_type = models.CharField(
+        max_length=20,
+        choices=SERVICE_TYPE_CHOICES,
+    )
+    slug = models.CharField(
+        max_length=32,
+        help_text="URL slug; forms {slug}-p{round}.ones.yisuitec.com",
+    )
+    label = models.CharField(
+        max_length=100,
+        blank=True,
+        help_text="Human-readable label shown in the Delivery UI",
+    )
+    port = models.IntegerField()
+    is_primary = models.BooleanField(
+        default=False,
+        help_text="If true, this frontend is served at the bare subdomain",
+    )
+    metadata = models.JSONField(
+        default=dict, blank=True,
+        help_text="Free-form metadata: credentials, entry paths, description",
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["session", "service_type"]),
+            models.Index(fields=["session", "slug"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["session", "slug"],
+                name="unique_slug_per_session",
+            ),
+        ]
+        ordering = ["-is_primary", "service_type", "slug"]
+
+    def __str__(self) -> str:
+        return (
+            f"{self.slug}/{self.service_type}:{self.port} "
+            f"@ session={self.session_id}"
+        )
+
+    @property
+    def url(self) -> str:
+        """Public URL for this service via ones.yisuitec.com."""
+        prefix = self.session.round_prefix
+        if not prefix:
+            return ""
+        # Primary frontend → bare subdomain
+        if self.is_primary and self.service_type == "frontend":
+            return f"https://p{prefix}.ones.yisuitec.com/"
+        return f"https://{self.slug}-p{prefix}.ones.yisuitec.com/"
+
+    def to_dict(self) -> dict:
+        """Serialize for the frontend Delivery page."""
+        creds = self.metadata.get("credentials") or []
+        if isinstance(creds, dict):
+            creds = [creds]
+        return {
+            "name": self.name,
+            "type": self.service_type,
+            "slug": self.slug,
+            "label": self.label or self.slug,
+            "port": self.port,
+            "is_primary": self.is_primary,
+            "url": self.url,
+            "credentials": creds,
+            "description": self.metadata.get("description", ""),
+        }

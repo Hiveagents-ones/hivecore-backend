@@ -392,33 +392,26 @@ def extend_preview_task(session_id: str, hours: int = 24) -> dict:
 # changes.
 # ----------------------------------------------------------------------
 
-@shared_task(bind=True, max_retries=3, default_retry_delay=5)
-def reload_caddy_task(self) -> dict:
-    """Regenerate /etc/caddy/Caddyfile from PreviewSession + reload.
+def _build_caddyfile_body() -> str:
+    """Render the full Caddyfile from current PreviewSession + services.
 
-    Builds the Caddyfile directly from the database (without going
-    through an HTTP API hop) and invokes ``caddy reload`` to pick up
-    changes.  Called from the post_save/post_delete signal on
-    PreviewSession.
+    Extracted from ``reload_caddy_task`` so that the
+    ``PreviewCaddyConfigView`` HTTP endpoint can reuse the same
+    generation logic without duplicating string-building code.
 
     Returns:
-        dict: ``{"status": "...", "session_count": N, "reloaded": bool}``
+        The Caddyfile text (ends with newline).
     """
-    import os
-    import subprocess
-
     from django.utils import timezone
 
     from execution.models import PreviewSession
 
-    caddyfile_path = os.environ.get(
-        "PREVIEW_CADDYFILE_PATH", "/etc/caddy/Caddyfile",
-    )
-
     active = PreviewSession.objects.filter(
         status="running",
         expires_at__gt=timezone.now(),
-    ).exclude(container_ip__isnull=True).exclude(round_prefix="")
+    ).exclude(container_ip__isnull=True).exclude(
+        round_prefix="",
+    ).prefetch_related("services")
 
     lines: list[str] = [
         "{",
@@ -433,27 +426,95 @@ def reload_caddy_task(self) -> dict:
     session_count = 0
     for session in active:
         ip = session.container_ip
-        fp = session.frontend_port
-        bp = session.backend_port
         prefix = session.round_prefix
         if not (ip and prefix):
             continue
-        if not fp and not bp:
-            fp = session.exposed_port
-        matcher = f"@p{prefix}"
-        lines.append(
-            f"    {matcher} host p{prefix}.ones.yisuitec.com",
+
+        services = list(session.services.all())
+        # Find the primary frontend (serves bare p{prefix} subdomain)
+        primary_frontend = next(
+            (s for s in services
+             if s.service_type == "frontend" and s.is_primary),
+            None,
         )
-        lines.append(f"    handle {matcher} {{")
-        if bp and bp != fp:
-            lines.append("        handle /api/* {")
-            lines.append(f"            reverse_proxy {ip}:{bp}")
+        # Fallback: first frontend
+        if not primary_frontend:
+            primary_frontend = next(
+                (s for s in services if s.service_type == "frontend"),
+                None,
+            )
+        # Backend used for /api/* routing on all frontend subdomains
+        primary_backend = next(
+            (s for s in services if s.service_type == "backend"),
+            None,
+        )
+
+        # Skip legacy sessions without services
+        if not services:
+            if session.exposed_port:
+                # Legacy single-port session
+                lines.append(
+                    f"    @p{prefix}legacy "
+                    f"host p{prefix}.ones.yisuitec.com",
+                )
+                lines.append(f"    handle @p{prefix}legacy {{")
+                lines.append(
+                    f"        reverse_proxy {ip}:{session.exposed_port}",
+                )
+                lines.append("    }")
+                lines.append("")
+                session_count += 1
+            continue
+
+        # Primary subdomain: p{prefix}.ones.yisuitec.com
+        if primary_frontend:
+            matcher = f"@p{prefix}primary"
+            lines.append(
+                f"    {matcher} host p{prefix}.ones.yisuitec.com",
+            )
+            lines.append(f"    handle {matcher} {{")
+            if primary_backend:
+                lines.append("        handle /api/* {")
+                lines.append(
+                    f"            reverse_proxy {ip}:{primary_backend.port}",
+                )
+                lines.append("        }")
+            lines.append("        handle {")
+            lines.append(
+                f"            reverse_proxy {ip}:{primary_frontend.port}",
+            )
             lines.append("        }")
-        lines.append("        handle {")
-        lines.append(f"            reverse_proxy {ip}:{fp or 3000}")
-        lines.append("        }")
-        lines.append("    }")
-        lines.append("")
+            lines.append("    }")
+            lines.append("")
+
+        # Per-service subdomains: {slug}-p{prefix}.ones.yisuitec.com
+        for svc in services:
+            slug = svc.slug
+            matcher = f"@p{prefix}{slug}"
+            host = f"{slug}-p{prefix}.ones.yisuitec.com"
+            lines.append(f"    {matcher} host {host}")
+            lines.append(f"    handle {matcher} {{")
+            if svc.service_type == "frontend":
+                # Frontend subdomain: also proxy /api/* to backend
+                if primary_backend:
+                    lines.append("        handle /api/* {")
+                    lines.append(
+                        f"            reverse_proxy {ip}:{primary_backend.port}",
+                    )
+                    lines.append("        }")
+                lines.append("        handle {")
+                lines.append(
+                    f"            reverse_proxy {ip}:{svc.port}",
+                )
+                lines.append("        }")
+            else:
+                # Backend subdomain: proxy everything to this backend
+                lines.append(
+                    f"        reverse_proxy {ip}:{svc.port}",
+                )
+            lines.append("    }")
+            lines.append("")
+
         session_count += 1
 
     lines.append("    handle {")
@@ -463,7 +524,32 @@ def reload_caddy_task(self) -> dict:
     lines.append("    }")
     lines.append("}")
     lines.append("")
-    body = "\n".join(lines)
+    return "\n".join(lines)
+
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=5)
+def reload_caddy_task(self) -> dict:
+    """Regenerate /etc/caddy/Caddyfile and reload Caddy.
+
+    Calls :func:`_build_caddyfile_body` to render the config from
+    the current PreviewSession + PreviewService state, writes it
+    atomically, then invokes ``systemctl reload caddy``.
+
+    Returns:
+        ``{"status": ..., "reloaded": bool}``
+    """
+    import os
+    import subprocess
+
+    caddyfile_path = os.environ.get(
+        "PREVIEW_CADDYFILE_PATH", "/etc/caddy/Caddyfile",
+    )
+
+    try:
+        body = _build_caddyfile_body()
+    except Exception as exc:
+        logger.exception("[ReloadCaddy] Failed to build Caddyfile body")
+        return {"status": "build_failed", "error": str(exc)}
 
     # Atomic write
     try:
@@ -472,14 +558,14 @@ def reload_caddy_task(self) -> dict:
             f.write(body)
         os.replace(tmp_path, caddyfile_path)
         logger.info(
-            "[ReloadCaddy] Wrote %s with %d session(s)",
-            caddyfile_path, session_count,
+            "[ReloadCaddy] Wrote %s (%d bytes)",
+            caddyfile_path, len(body),
         )
     except Exception as exc:
         logger.exception("[ReloadCaddy] Failed to write Caddyfile")
         return {"status": "write_failed", "error": str(exc)}
 
-    # Reload Caddy — prefer systemctl reload, fall back to SIGUSR1
+    # Reload Caddy
     reloaded = False
     try:
         result = subprocess.run(
@@ -499,6 +585,5 @@ def reload_caddy_task(self) -> dict:
 
     return {
         "status": "ok" if reloaded else "wrote_only",
-        "session_count": session_count,
         "reloaded": reloaded,
     }

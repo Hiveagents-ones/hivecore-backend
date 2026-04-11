@@ -1809,19 +1809,72 @@ allowed-tools: Read, Write, Bash, Grep, Glob
 {{
   "services": [
     {{
-      "name": "服务名",
+      "name": "服务名（唯一标识，如 user-app）",
+      "type": "frontend",
+      "slug": "user",
+      "label": "用户端",
+      "is_primary": true,
       "cwd": ".",
       "install": "安装命令",
       "build": "构建命令（可选）",
       "start": "启动命令",
       "port": 端口号,
-      "health": "健康检查路径"
+      "health": "健康检查路径",
+      "description": "用途说明（可选）",
+      "credentials": [
+        {{
+          "role": "测试账号",
+          "username": "user",
+          "password": "123456",
+          "login_url": "/login"
+        }}
+      ]
     }}
   ]
 }}
 ```
 
-**规则**（违反则验收 0 分）：
+**字段必填（type、slug 不填则验收无法生成公开 URL）**：
+- `type`: `"frontend"` 或 `"backend"`（必须小写）
+- `slug`: URL 子域名片段，如 `user`/`admin`/`merchant`/`api`。
+  小写字母数字和连字符；多前端项目用来区分入口。
+- `label`: 中文显示名，如 `"管理后台"`（给验收人看）
+- `is_primary`: 仅对 frontend 有效；一个项目只能有一个 primary
+  frontend，它会挂在 `p{{round_prefix}}.ones.yisuitec.com/` 根子域名；
+  其他 frontend 挂在 `{{slug}}-p{{round_prefix}}.ones.yisuitec.com/`
+- `credentials`（可选但强烈推荐）: 如果这个 service 需要登录，
+  列出测试账号方便验收人使用。
+
+**多前端示例**（用户端 + 管理后台 + 共享后端 API）：
+```json
+{{
+  "services": [
+    {{
+      "name": "user-app", "type": "frontend", "slug": "user",
+      "label": "用户端", "is_primary": true,
+      "port": 3000, "start": "npx vite preview --host 0.0.0.0 --port 3000",
+      "health": "/"
+    }},
+    {{
+      "name": "admin-dashboard", "type": "frontend", "slug": "admin",
+      "label": "管理后台",
+      "port": 3001, "start": "npx vite preview --host 0.0.0.0 --port 3001",
+      "health": "/",
+      "credentials": [
+        {{"role": "管理员", "username": "admin", "password": "admin123",
+          "login_url": "/admin/login"}}
+      ]
+    }},
+    {{
+      "name": "main-api", "type": "backend", "slug": "api",
+      "port": 8000, "start": "node src/server.js",
+      "health": "/api/health"
+    }}
+  ]
+}}
+```
+
+**启动规则**（违反则验收 0 分）：
 - `start` 必须在干净 shell 下可执行 — 使用 `npx <cmd>`、`node <file>`、\
 `python -m <module>`，禁止裸命令（`vite`、`tsc`、`tsx`）
 - `start` 必须绑定 `0.0.0.0`（不是 localhost/127.0.0.1）

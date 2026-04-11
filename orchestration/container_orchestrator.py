@@ -5916,22 +5916,35 @@ class ContainerOrchestrator:
                 "description": (
                     "所有编码任务完成后，执行以下验证和交付步骤：\n\n"
                     "## Step 1: 写 startup manifest\n\n"
-                    "在你的**仓库根目录**写 `startup_manifest.json`：\n"
+                    "在你的**仓库根目录**写 `startup_manifest.json`，"
+                    "每个 service 必须声明 type / slug / label / port。\n"
                     '```json\n'
                     '{\n'
                     '  "services": [{\n'
-                    '    "name": "服务名",\n'
+                    '    "name": "服务名（唯一）",\n'
+                    '    "type": "frontend 或 backend",\n'
+                    '    "slug": "user / admin / merchant / api",\n'
+                    '    "label": "中文显示名（如 用户端 / 管理后台）",\n'
+                    '    "is_primary": true,   // 仅 frontend；一项目一个\n'
                     '    "cwd": ".",\n'
                     '    "install": "安装命令",\n'
                     '    "build": "构建命令（可选）",\n'
                     '    "start": "启动命令（必须绑定 0.0.0.0）",\n'
                     '    "port": 端口号,\n'
-                    '    "health": "健康检查路径"\n'
+                    '    "health": "健康检查路径",\n'
+                    '    "credentials": [\n'
+                    '      {"role": "管理员", "username": "admin",\n'
+                    '       "password": "admin123",\n'
+                    '       "login_url": "/admin/login"}\n'
+                    '    ]\n'
                     '  }]\n'
                     '}\n'
                     '```\n'
                     "规则：`start` 用 `npx/node/python -m`，禁止裸命令；"
-                    "必须绑定 `0.0.0.0`；`health` 必须返回 2xx。\n\n"
+                    "必须绑定 `0.0.0.0`；`health` 必须返回 2xx。\n"
+                    "多前端项目（用户端+管理后台）请每个前端一个 service，"
+                    "slug 不同，只有一个 `is_primary: true`。\n"
+                    "如果某服务需要登录，在 `credentials` 中列出测试账号。\n\n"
                     "## Step 2: 安装依赖并构建\n\n"
                     "执行 manifest 中的 install 和 build 命令。\n\n"
                     "## Step 3: 启动服务并验证\n\n"
@@ -12924,66 +12937,45 @@ def _read_startup_manifest() -> dict | None:
     return found_manifest
 
 
-def _classify_services_for_preview(
-    services: list[dict],
-) -> tuple[int | None, int | None]:
-    """Classify services into (frontend_port, backend_port).
+def _parse_services_from_manifest(
+    manifest: dict,
+) -> list[dict]:
+    """Parse and liveness-probe services declared in the manifest.
 
-    Uses service name hints first, then falls back to port-based
-    heuristics.  All listed ports are then probed for liveness;
-    dead ports are nullified so the caller can decide how to
-    handle the missing service.
+    Returns a list of service dicts shaped for the backend
+    ``/preview/container-ready/`` payload.  Each item has at least:
+
+    - ``name``: agent-declared name
+    - ``type``: ``"frontend"`` | ``"backend"``
+    - ``slug``: URL slug (derived or declared)
+    - ``label``: human-readable label
+    - ``port``: liveness-verified port
+    - ``is_primary``: whether this is the primary frontend
+    - ``metadata``: dict with ``credentials``, ``description`` etc.
+
+    The orchestrator does **no** name-based or port-based
+    classification — agents are expected to declare ``type`` and
+    ``slug`` in the manifest.  Services without ``type`` are
+    dropped with a warning.
+
+    Liveness check: the declared port is TCP-probed.  Dead services
+    are skipped.
 
     Args:
-        services: List of service dicts with at least ``name`` and
-            ``port`` keys.
+        manifest: The startup manifest dict.
 
     Returns:
-        ``(frontend_port, backend_port)`` tuple.  Either may be
-        ``None`` if no matching live service was found.
+        List of service dicts ready for the backend payload.
     """
     import socket
 
-    _backend_hints = (
-        "backend", "api", "server", "express", "django",
-        "fastapi", "flask",
-    )
-    frontend_port: int | None = None
-    backend_port: int | None = None
+    services_in: list[dict] = manifest.get("services", []) or []
+    if not services_in:
+        logger.warning(
+            "[ParseServices] No services in manifest",
+        )
+        return []
 
-    # First pass: classify by name hints
-    unclassified: list[dict] = []
-    for svc in services:
-        name = (svc.get("name") or "").lower()
-        port = svc.get("port", 0)
-        if not port:
-            continue
-        if any(h in name for h in _backend_hints):
-            if backend_port is None:
-                backend_port = int(port)
-        elif name in ("frontend", "ui", "web", "next", "nextjs", "vite"):
-            if frontend_port is None:
-                frontend_port = int(port)
-        else:
-            unclassified.append(svc)
-
-    # Second pass: by port heuristics (common frontend/backend ports)
-    for svc in unclassified:
-        port = int(svc.get("port", 0))
-        if port in (8000, 8001, 8080, 5000):
-            if backend_port is None:
-                backend_port = port
-        elif port in (3000, 3001, 5173, 4200, 8081):
-            if frontend_port is None:
-                frontend_port = port
-        else:
-            # Unknown → first unassigned slot
-            if frontend_port is None:
-                frontend_port = port
-            elif backend_port is None:
-                backend_port = port
-
-    # Liveness probe — drop dead ports so the caller knows
     def _is_alive(port: int) -> bool:
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1):
@@ -12991,36 +12983,88 @@ def _classify_services_for_preview(
         except OSError:
             return False
 
-    if frontend_port and not _is_alive(frontend_port):
-        logger.warning(
-            "[PreviewClassify] frontend port %d not alive, "
-            "dropping", frontend_port,
-        )
-        frontend_port = None
-    if backend_port and not _is_alive(backend_port):
-        logger.warning(
-            "[PreviewClassify] backend port %d not alive, "
-            "dropping", backend_port,
-        )
-        backend_port = None
+    def _slugify(s: str) -> str:
+        """Convert arbitrary string to URL-safe slug (lowercase hex/alnum)."""
+        import re as _re
 
-    # If backend classified port died but some other port in the
-    # common backend range is alive, use that (workaround for
-    # manifest/reality drift seen in 335 test — backend on 8080
-    # not 8000 as manifest claimed).
-    if not backend_port:
-        for candidate in (8000, 8080, 8001, 5000, 3001):
-            if candidate == frontend_port:
-                continue
-            if _is_alive(candidate):
-                logger.info(
-                    "[PreviewClassify] discovered backend on %d "
-                    "via liveness probe", candidate,
-                )
-                backend_port = candidate
+        out = _re.sub(r"[^a-z0-9]+", "-", (s or "").lower()).strip("-")
+        return out or "svc"
+
+    out: list[dict] = []
+    seen_slugs: set[str] = set()
+    primary_set = False
+    for svc in services_in:
+        port = int(svc.get("port", 0) or 0)
+        if not port:
+            continue
+        name = (svc.get("name") or "").strip()
+        svc_type = (svc.get("type") or "").strip().lower()
+        if svc_type not in ("frontend", "backend"):
+            logger.warning(
+                "[ParseServices] service '%s' has no valid 'type' "
+                "(got %r); skipping",
+                name or port, svc.get("type"),
+            )
+            continue
+
+        if not _is_alive(port):
+            logger.warning(
+                "[ParseServices] %s '%s' port %d not alive, dropping",
+                svc_type, name, port,
+            )
+            continue
+
+        # Slug: declared or derived from name
+        slug = (svc.get("slug") or "").strip().lower()
+        if not slug:
+            slug = _slugify(name)
+        # Ensure uniqueness within this manifest
+        base_slug = slug
+        i = 2
+        while slug in seen_slugs:
+            slug = f"{base_slug}-{i}"
+            i += 1
+        seen_slugs.add(slug)
+
+        is_primary = bool(svc.get("is_primary", False))
+        if svc_type == "frontend" and is_primary:
+            if primary_set:
+                # Only one primary allowed
+                is_primary = False
+            else:
+                primary_set = True
+
+        metadata = {
+            "description": svc.get("description", ""),
+            "credentials": svc.get("credentials", []),
+            "entry_paths": svc.get("entry_paths", []),
+        }
+        # Drop empty metadata keys
+        metadata = {k: v for k, v in metadata.items() if v}
+
+        out.append({
+            "name": name or slug,
+            "type": svc_type,
+            "slug": slug,
+            "label": svc.get("label", "") or name or slug,
+            "port": port,
+            "is_primary": is_primary,
+            "metadata": metadata,
+        })
+
+    # If no frontend was marked primary, promote the first one
+    if not primary_set:
+        for svc in out:
+            if svc["type"] == "frontend":
+                svc["is_primary"] = True
                 break
 
-    return frontend_port, backend_port
+    logger.info(
+        "[ParseServices] %d service(s) parsed: %s",
+        len(out),
+        [f"{s['slug']}/{s['type']}:{s['port']}" for s in out],
+    )
+    return out
 
 
 async def _notify_preview_ready(
@@ -13057,21 +13101,15 @@ async def _notify_preview_ready(
     port_match = re.search(r":(\d+)", service_url)
     service_port = int(port_match.group(1)) if port_match else 8081
 
-    # Classify services into frontend / backend ports for dual-port
-    # reverse proxy routing on the ECS-side Caddy.
-    services = manifest.get("services", [])
-    frontend_port, backend_port = _classify_services_for_preview(services)
-    logger.info(
-        "[PreviewKeepAlive] Classified services: "
-        "frontend=%s, backend=%s (from %d services)",
-        frontend_port, backend_port, len(services),
-    )
+    # Parse + liveness-probe all services declared in the manifest.
+    # The list is forwarded as-is to the backend which creates
+    # PreviewService rows — N frontends and N backends are supported.
+    parsed_services = _parse_services_from_manifest(manifest)
 
     payload = json.dumps({
         "execution_round_id": orchestrator.execution_round_id,
         "service_port": service_port,
-        "frontend_port": frontend_port,
-        "backend_port": backend_port,
+        "services": parsed_services,
         "project_type": manifest.get("project_type", "frontend"),
         "service_url": service_url,
     }).encode("utf-8")
