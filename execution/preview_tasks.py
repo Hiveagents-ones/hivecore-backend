@@ -423,7 +423,9 @@ def reload_caddy_task(self) -> dict:
     lines: list[str] = [
         "{",
         "    auto_https off",
-        "    admin off",
+        # Admin API must stay enabled (localhost only) so that
+        # `caddy reload` can push new config via HTTP.
+        "    admin localhost:2019",
         "}",
         "",
         ":9090 {",

@@ -686,7 +686,14 @@ class PreviewCaddyConfigView(APIView):
             expires_at__gt=timezone.now(),
         ).exclude(container_ip__isnull=True).exclude(round_prefix="")
 
-        lines: list[str] = [":9090 {"]
+        lines: list[str] = [
+            "{",
+            "    auto_https off",
+            "    admin localhost:2019",
+            "}",
+            "",
+            ":9090 {",
+        ]
         for session in active:
             ip = session.container_ip
             fp = session.frontend_port
