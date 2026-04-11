@@ -12924,6 +12924,105 @@ def _read_startup_manifest() -> dict | None:
     return found_manifest
 
 
+def _classify_services_for_preview(
+    services: list[dict],
+) -> tuple[int | None, int | None]:
+    """Classify services into (frontend_port, backend_port).
+
+    Uses service name hints first, then falls back to port-based
+    heuristics.  All listed ports are then probed for liveness;
+    dead ports are nullified so the caller can decide how to
+    handle the missing service.
+
+    Args:
+        services: List of service dicts with at least ``name`` and
+            ``port`` keys.
+
+    Returns:
+        ``(frontend_port, backend_port)`` tuple.  Either may be
+        ``None`` if no matching live service was found.
+    """
+    import socket
+
+    _backend_hints = (
+        "backend", "api", "server", "express", "django",
+        "fastapi", "flask",
+    )
+    frontend_port: int | None = None
+    backend_port: int | None = None
+
+    # First pass: classify by name hints
+    unclassified: list[dict] = []
+    for svc in services:
+        name = (svc.get("name") or "").lower()
+        port = svc.get("port", 0)
+        if not port:
+            continue
+        if any(h in name for h in _backend_hints):
+            if backend_port is None:
+                backend_port = int(port)
+        elif name in ("frontend", "ui", "web", "next", "nextjs", "vite"):
+            if frontend_port is None:
+                frontend_port = int(port)
+        else:
+            unclassified.append(svc)
+
+    # Second pass: by port heuristics (common frontend/backend ports)
+    for svc in unclassified:
+        port = int(svc.get("port", 0))
+        if port in (8000, 8001, 8080, 5000):
+            if backend_port is None:
+                backend_port = port
+        elif port in (3000, 3001, 5173, 4200, 8081):
+            if frontend_port is None:
+                frontend_port = port
+        else:
+            # Unknown → first unassigned slot
+            if frontend_port is None:
+                frontend_port = port
+            elif backend_port is None:
+                backend_port = port
+
+    # Liveness probe — drop dead ports so the caller knows
+    def _is_alive(port: int) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                return True
+        except OSError:
+            return False
+
+    if frontend_port and not _is_alive(frontend_port):
+        logger.warning(
+            "[PreviewClassify] frontend port %d not alive, "
+            "dropping", frontend_port,
+        )
+        frontend_port = None
+    if backend_port and not _is_alive(backend_port):
+        logger.warning(
+            "[PreviewClassify] backend port %d not alive, "
+            "dropping", backend_port,
+        )
+        backend_port = None
+
+    # If backend classified port died but some other port in the
+    # common backend range is alive, use that (workaround for
+    # manifest/reality drift seen in 335 test — backend on 8080
+    # not 8000 as manifest claimed).
+    if not backend_port:
+        for candidate in (8000, 8080, 8001, 5000, 3001):
+            if candidate == frontend_port:
+                continue
+            if _is_alive(candidate):
+                logger.info(
+                    "[PreviewClassify] discovered backend on %d "
+                    "via liveness probe", candidate,
+                )
+                backend_port = candidate
+                break
+
+    return frontend_port, backend_port
+
+
 async def _notify_preview_ready(
     orchestrator: ContainerOrchestrator,
     manifest: dict,
@@ -12958,9 +13057,21 @@ async def _notify_preview_ready(
     port_match = re.search(r":(\d+)", service_url)
     service_port = int(port_match.group(1)) if port_match else 8081
 
+    # Classify services into frontend / backend ports for dual-port
+    # reverse proxy routing on the ECS-side Caddy.
+    services = manifest.get("services", [])
+    frontend_port, backend_port = _classify_services_for_preview(services)
+    logger.info(
+        "[PreviewKeepAlive] Classified services: "
+        "frontend=%s, backend=%s (from %d services)",
+        frontend_port, backend_port, len(services),
+    )
+
     payload = json.dumps({
         "execution_round_id": orchestrator.execution_round_id,
         "service_port": service_port,
+        "frontend_port": frontend_port,
+        "backend_port": backend_port,
         "project_type": manifest.get("project_type", "frontend"),
         "service_url": service_url,
     }).encode("utf-8")
