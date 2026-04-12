@@ -628,6 +628,9 @@ async def _execute_a2a_async(
                     "CONSENSUS_MODEL",
                     os.environ.get("SANDBOX_CLAUDE_CODE_MODEL", ""),
                 ),
+                "consensus_mode": os.environ.get(
+                    "CONSENSUS_MODE", "roundtable",
+                ),
                 # team_members needed by multi-container builder
                 # to determine agent sidecar count and roles.
                 "team_members": _collect_team_members(project),
@@ -667,6 +670,9 @@ async def _execute_a2a_async(
                 "consensus_model": os.environ.get(
                     "CONSENSUS_MODEL",
                     os.environ.get("SANDBOX_CLAUDE_CODE_MODEL", ""),
+                ),
+                "consensus_mode": os.environ.get(
+                    "CONSENSUS_MODE", "roundtable",
                 ),
                 "execution_round_id": execution_round_id,
                 "tenant_id": tenant_id,

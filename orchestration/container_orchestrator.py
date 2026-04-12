@@ -7535,14 +7535,17 @@ class ContainerOrchestrator:
             return None, None
 
         # --- 三省 path (replaces Round 1-3) ---
-        use_sansheng = (
-            self.config.get("use_sansheng")
-            or os.environ.get("USE_SANSHENG", "").lower() == "true"
+        # consensus_mode: "roundtable" (default) | "sansheng"
+        # Set via container config or env var.
+        consensus_mode = (
+            self.config.get("consensus_mode")
+            or os.environ.get("CONSENSUS_MODE", "roundtable")
         )
+        use_sansheng = consensus_mode == "sansheng"
         if use_sansheng:
             logger.info(
-                "[Consensus] Using 三省 path (%s mode, %d nodes)",
-                "fix" if is_fix_round else "first",
+                "[Consensus] consensus_mode=sansheng (%s, %d nodes)",
+                "fix" if is_fix_round else "first-round",
                 len(work_nodes),
             )
             return await self._run_sansheng_consensus(
