@@ -13,8 +13,9 @@ from typing import Any
 
 from django.conf import settings
 
-# Module-level: requires process restart to take effect
-SANSHENG_ENABLED = os.environ.get("SANSHENG_ENABLED", "false").lower() == "true"
+# 三省 has moved inside the container (container_orchestrator._run_sansheng_consensus).
+# This outer flag is kept disabled — the outer path uses the original AA flow.
+SANSHENG_ENABLED = False
 
 from api.models import Project
 from execution.adapters import (

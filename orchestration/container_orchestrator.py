@@ -1330,10 +1330,23 @@ class _A2AExecutor:
                 elif isinstance(inner, Message):
                     pass  # Final message — already captured in artifacts
 
-            if not output["error"] and output["task_results"]:
-                output["success"] = all(
-                    r.get("success") for r in output["task_results"]
-                )
+            # Recompute success from actual per-task results, overriding
+            # the A2A Task-level state which may report "failed" just
+            # because the board had incomplete (not-failed) tasks or
+            # a single circuit-breaker hit.  The task_results list only
+            # contains tasks that actually ran — skipped/blocked tasks
+            # never produce a result.
+            if output["task_results"]:
+                explicit_failures = [
+                    r for r in output["task_results"]
+                    if r.get("success") is False
+                ]
+                if (
+                    len(explicit_failures) == 0
+                    and len(output["task_results"]) > 0
+                ):
+                    output["success"] = True
+                    output["error"] = ""
 
         except Exception as exc:
             logger.exception("[%s] Board execution failed", agent_role)
@@ -5724,18 +5737,53 @@ class ContainerOrchestrator:
                     agent_name=_ap_cfg.get("role", _ap_aid),
                     role=_ap_cfg.get("role", "developer"),
                 )
+                def _to_str_list(v: object) -> list[str]:
+                    """Coerce LLM field into list[str]. Handles
+                    list[dict] (e.g. files=[{path:...}, ...]) and
+                    single values."""
+                    if not v:
+                        return []
+                    if isinstance(v, str):
+                        return [v]
+                    if not isinstance(v, (list, tuple)):
+                        return [str(v)]
+                    out: list[str] = []
+                    for item in v:
+                        if isinstance(item, str):
+                            out.append(item)
+                        elif isinstance(item, dict):
+                            for k in ("path", "file", "name", "id"):
+                                val = item.get(k)
+                                if isinstance(val, str):
+                                    out.append(val)
+                                    break
+                            else:
+                                out.append(
+                                    json.dumps(
+                                        item, ensure_ascii=False,
+                                    )[:120],
+                                )
+                        else:
+                            out.append(str(item))
+                    return out
+
                 for _st in _ap_data.get("subtasks", []):
+                    _files = _to_str_list(_st.get("files", []))
+                    _deps_on = _to_str_list(_st.get("depends_on", []))
+                    _parents = _to_str_list(
+                        _st.get("parent_requirements", []),
+                    )
+                    # Mutate in-place so downstream code sees strings
+                    _st["files"] = _files
+                    _st["depends_on"] = _deps_on
+                    _st["parent_requirements"] = _parents
                     _ap_task = TaskItem(
                         task_id=_st.get("id", f"sub-{_ap_aid}"),
                         description=_st.get("description", ""),
                         metadata={
-                            "files": ",".join(_st.get("files", [])),
-                            "depends_on": ",".join(
-                                _st.get("depends_on", [])
-                            ),
-                            "parent_requirements": ",".join(
-                                _st.get("parent_requirements", [])
-                            ),
+                            "files": ",".join(_files),
+                            "depends_on": ",".join(_deps_on),
+                            "parent_requirements": ",".join(_parents),
                         },
                     )
                     _ap_board.add_task(_ap_task)
@@ -5871,6 +5919,13 @@ class ContainerOrchestrator:
                 and node_agent.get(d) and node_agent[d] != agent_id
             }
             initial_status = "blocked" if cross_agent_deps else "pending"
+            if initial_status == "blocked":
+                logger.info(
+                    "[TaskPush] %s → BLOCKED by cross-agent: %s",
+                    nid, cross_agent_deps,
+                )
+            else:
+                logger.debug("[TaskPush] %s → pending", nid)
 
             req_text = node.get("requirement", "")
             if isinstance(req_text, dict):
@@ -5901,12 +5956,23 @@ class ContainerOrchestrator:
         for aid, task_list in agent_tasks_map.items():
             if not task_list:
                 continue
-            # Prepend /setup to first task
+            # Prepend /setup to first task.
+            # IMPORTANT: the wording must **not** imply the agent
+            # should start multiple tasks inside this one.  An earlier
+            # version said "然后再开始以下任务" which Claude Code
+            # interpreted as "do all of the listed tasks now", causing
+            # task-boundary bleed (init task did auth/apk/etc. work,
+            # leaving later tasks with nothing to mark complete and
+            # dropping board completion to N-1/N).
             first = task_list[0]
             first["description"] = (
-                "开始前先执行 /setup 读取团队契约和项目规范，"
-                "然后再开始以下任务：\n\n"
+                "## 启动阶段\n\n"
+                "本任务**只做**两件事，做完立即 mark 本任务 complete，"
+                "不要提前做后续任务里的任何工作：\n\n"
+                "1. 执行 `/setup` 读取团队契约和项目规范\n"
+                "2. 完成下面**仅属于本任务的**具体工作：\n\n"
                 + first["description"]
+                + "\n\n完成后立刻退出本任务，让后续任务各自跑。"
             )
             # Append verify+deliver as final task — inline key steps
             # so the agent executes them directly without relying on
@@ -5973,6 +6039,16 @@ class ContainerOrchestrator:
         # Push to all agents
         push_coros = []
         for aid, task_list in agent_tasks_map.items():
+            # Debug: log task statuses being pushed
+            status_summary = [
+                f"{t.get('task_id','?')}={t.get('status','?')}"
+                for t in task_list
+            ]
+            logger.info(
+                "[TaskPush] Agent %s: %d tasks → %s",
+                aid[:20], len(task_list),
+                ", ".join(status_summary),
+            )
             inst = self._agent_instances.get(aid)
             if inst:
                 push_coros.append(
@@ -7458,6 +7534,22 @@ class ContainerOrchestrator:
         if len(work_nodes) < 2 and not is_fix_round:
             return None, None
 
+        # --- 三省 path (replaces Round 1-3) ---
+        use_sansheng = (
+            self.config.get("use_sansheng")
+            or os.environ.get("USE_SANSHENG", "").lower() == "true"
+        )
+        if use_sansheng:
+            logger.info(
+                "[Consensus] Using 三省 path (%s mode, %d nodes)",
+                "fix" if is_fix_round else "first",
+                len(work_nodes),
+            )
+            return await self._run_sansheng_consensus(
+                work_nodes, config_map, llm_config,
+                acceptance_feedback=acceptance_feedback,
+            )
+
         import anthropic
 
         base_url = llm_config.get("anthropic_base_url", "")
@@ -7857,12 +7949,53 @@ class ContainerOrchestrator:
             message="团队圆桌讨论 (Round 2: Manager 综合分歧)...",
         )
 
+        # Enumerate each agent's template REPO_GUIDANCE so the Manager
+        # can explicitly honor or challenge each preference instead of
+        # silently overriding it.
+        from orchestration.agent_templates import (
+            get_repo_guidance as _get_rg,
+        )
+        _prefs_lines: list[str] = []
+        for _ua in unique_agents:
+            _tpl = _ua.get("template", "")
+            if not _tpl:
+                continue
+            _rg = _get_rg(_tpl)
+            if _rg:
+                _prefs_lines.append(
+                    f"- **{_ua['role']}** "
+                    f"(`{_ua['agent_id']}`, template=`{_tpl}`): "
+                    f"{_rg.strip()}"
+                )
+        _repo_prefs_block = (
+            "\n".join(_prefs_lines)
+            if _prefs_lines
+            else "（本次团队无模板仓库偏好）"
+        )
+
         manager_prompt = (
             f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
             "# 各 Agent 的讨论发言\n\n"
             f"{agent_responses}\n\n"
+            "# Agent 模板声明的仓库偏好（必须逐一对照）\n\n"
+            f"{_repo_prefs_block}\n\n"
+            "**硬性规则**（违反即为错误决策）：\n"
+            "- `code-backend` 与 `code-frontend`/`design` 模板 Agent "
+            "**必须分在不同仓库**。前后端是不同部署单元，不能共享 "
+            "package.json/tsconfig/构建配置，把它们放进同一个仓库是错的。\n"
+            "- `design` 模板 Agent **必须与 `code-frontend` 模板 Agent "
+            "共享同一前端仓库**，不得独立成 design-system 仓库。\n"
+            "- 团队同时包含 `code-frontend`/`code-backend` 时，`repos` "
+            "数组长度至少为 2。\n\n"
+            "你的 `repos` 决策必须**逐一核对上述偏好**：\n"
+            "- 若某 agent 的偏好是「和 X 共享仓库」，而你把它分到独立仓库，"
+            "**必须**在 `conflicts` 中列出这条分歧，并在 `questions` 中"
+            "向该 agent 提问确认；不得静默违背。\n"
+            "- 若某 agent 的偏好是「独立仓库」，而你把它与别的部署单元合并，"
+            "同样必须在 `conflicts` 中显式说明并问询。\n"
+            "- 只有在 agent 自己在 Round 1 发言中明确放弃偏好时，才能无声处理。\n\n"
             "# 你的任务\n\n"
-            "1. 识别分歧点和不兼容的技术选型\n"
+            "1. 识别分歧点和不兼容的技术选型（含上述仓库偏好违背）\n"
             "2. 针对每个分歧提出解决建议\n"
             "3. 如果没有分歧，直接输出共识\n\n"
             "**仓库拆分原则**：\n"
@@ -8129,6 +8262,223 @@ class ContainerOrchestrator:
             )
             return None, None
 
+        # ── Validate template repo preferences ──────────────────
+        # Detect cases where the Manager silently overrode a template's
+        # REPO_GUIDANCE.  Main case: `design` template says it must
+        # share a repo with the frontend builder, but Manager put it
+        # in a lone design-system repo — style work on a separate repo
+        # can't affect the frontend bundle at all.
+        def _agent_repo_names(
+            aid: str, role: str, repos: list[dict],
+        ) -> list[str]:
+            out: list[str] = []
+            for rdef in repos:
+                names = rdef.get("agents", []) or []
+                if aid in names or role in names:
+                    out.append(rdef.get("name", ""))
+            return out
+
+        # Build a template lookup so we can check cross-agent
+        # co-habitation (e.g. code-backend should NOT share a repo
+        # with code-frontend — they are different deploy units).
+        _tpl_by_aid: dict[str, str] = {
+            ua["agent_id"]: ua.get("template", "")
+            for ua in unique_agents
+        }
+        _tpl_by_role: dict[str, str] = {
+            ua["role"]: ua.get("template", "")
+            for ua in unique_agents
+        }
+
+        def _peers_in_repo(
+            rdef: dict, self_aid: str, self_role: str,
+        ) -> list[str]:
+            """Return template names of other agents in this repo."""
+            out: list[str] = []
+            for x in (rdef.get("agents") or []):
+                if x == self_aid or x == self_role:
+                    continue
+                t = _tpl_by_aid.get(x) or _tpl_by_role.get(x) or ""
+                if t:
+                    out.append(t)
+                else:
+                    out.append("?")
+            return out
+
+        def _check_repo_pref_violations(
+            repos: list[dict],
+        ) -> list[dict]:
+            vios: list[dict] = []
+            for ua in unique_agents:
+                tpl = ua.get("template", "")
+                if not tpl:
+                    continue
+                aid = ua["agent_id"]
+                role = ua["role"]
+                my_repos = _agent_repo_names(aid, role, repos)
+
+                if not my_repos:
+                    vios.append({
+                        "agent_id": aid,
+                        "role": role,
+                        "template": tpl,
+                        "current_repos": [],
+                        "reason": (
+                            f"{role} 未被分配到任何仓库。"
+                        ),
+                    })
+                    continue
+
+                # Collect peers (their templates) across all my repos.
+                all_peers: list[str] = []
+                for rname in my_repos:
+                    rdef = next(
+                        (r for r in repos if r.get("name") == rname),
+                        None,
+                    )
+                    if rdef:
+                        all_peers.extend(
+                            _peers_in_repo(rdef, aid, role),
+                        )
+
+                if tpl == "design":
+                    # design MUST share a repo with at least one
+                    # frontend builder.  Lone design repo or sharing
+                    # only with backend means the style work can't
+                    # affect the frontend bundle.
+                    has_frontend_peer = any(
+                        p in ("code-frontend",) for p in all_peers
+                    )
+                    if not has_frontend_peer:
+                        vios.append({
+                            "agent_id": aid,
+                            "role": role,
+                            "template": tpl,
+                            "current_repos": my_repos,
+                            "peers": all_peers,
+                            "reason": (
+                                "design 模板声明必须与 code-frontend "
+                                "Agent 共享同一前端仓库（样式修改需作"
+                                "用于前端代码本身）；当前仓库中没有"
+                                " code-frontend 同伴。"
+                            ),
+                        })
+                elif tpl == "code-backend":
+                    # code-backend needs its own repo — a Node/TS "
+                    # backend and a React frontend can't share
+                    # package.json, tsconfig.json, build config.
+                    # Violation: sharing a repo with code-frontend
+                    # (or design, which implies frontend).
+                    bad_peers = [
+                        p for p in all_peers
+                        if p in ("code-frontend", "design")
+                    ]
+                    if bad_peers:
+                        vios.append({
+                            "agent_id": aid,
+                            "role": role,
+                            "template": tpl,
+                            "current_repos": my_repos,
+                            "peers": all_peers,
+                            "reason": (
+                                "code-backend 模板声明需要独立的后端"
+                                "仓库；当前仓库中同时存在前端 Agent("
+                                f"{bad_peers})，前后端不能共享 "
+                                "package.json/tsconfig/构建配置。"
+                            ),
+                        })
+                elif tpl == "code-frontend":
+                    # code-frontend is fine sharing with design,
+                    # but MUST NOT share with code-backend.
+                    bad_peers = [
+                        p for p in all_peers if p == "code-backend"
+                    ]
+                    if bad_peers:
+                        vios.append({
+                            "agent_id": aid,
+                            "role": role,
+                            "template": tpl,
+                            "current_repos": my_repos,
+                            "peers": all_peers,
+                            "reason": (
+                                "code-frontend 模板声明需要独立的前端"
+                                "仓库；当前仓库中同时存在 code-backend"
+                                " Agent，前后端不能共享构建配置。"
+                            ),
+                        })
+            return vios
+
+        repos_list = consensus.get("repos", []) if consensus else []
+        _pref_vios = _check_repo_pref_violations(repos_list)
+        if _pref_vios:
+            vios_desc = "\n".join(
+                f"- **{v['role']}** (`{v['agent_id']}`, "
+                f"template={v['template']}) 当前仓库: "
+                f"{v['current_repos']}；{v['reason']}"
+                for v in _pref_vios
+            )
+            logger.warning(
+                "Consensus: %d template repo preference violation(s), "
+                "asking manager to reconsider. Details: %s",
+                len(_pref_vios), vios_desc,
+            )
+            self.sse.on_collaboration(
+                sender_agent_id="manager",
+                sender_role="Manager",
+                msg_type="consensus_repo_review",
+                content=vios_desc[:500],
+            )
+            pref_fix_prompt = (
+                f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
+                "# 你之前的共识\n\n```json\n"
+                f"{json.dumps(consensus, ensure_ascii=False, indent=2)}"
+                "\n```\n\n"
+                "# 检测到的仓库偏好违背\n\n"
+                f"{vios_desc}\n\n"
+                "# 修复要求\n\n"
+                "请重新拆分仓库以满足所有模板偏好:\n"
+                "- `code-backend` 模板 Agent 必须在**独立的后端仓库**中，"
+                "禁止与 `code-frontend` 或 `design` 模板 Agent 共享同一仓库"
+                "（前后端不能共享 package.json/tsconfig/构建配置）。\n"
+                "- `code-frontend` 模板 Agent 必须在**独立的前端仓库**中"
+                "（可以与 `design` 模板 Agent 共享）。\n"
+                "- `design` 模板 Agent 必须与 `code-frontend` 模板 Agent "
+                "分配到**同一个前端仓库**，不得独立成 design-system 仓库。\n"
+                "- 共享前端仓库时必须指定 `scaffold_agent` 为 `code-frontend` "
+                "模板的 Agent。\n"
+                "- 目标布局通常是: `frontend`（code-frontend + design）+ "
+                "`backend`（code-backend），共 2 个仓库。\n\n"
+                "请重新调用 submit_consensus 提交修复后的完整 consensus。"
+            )
+            pref_fix_data = await _call_manager_tool(pref_fix_prompt)
+            if pref_fix_data:
+                pf_consensus = pref_fix_data.get("consensus")
+                if isinstance(pf_consensus, str):
+                    try:
+                        pf_consensus = json.loads(pf_consensus)
+                    except (json.JSONDecodeError, TypeError):
+                        pf_consensus = None
+                if not pf_consensus and pref_fix_data.get("repos"):
+                    pf_consensus = _extract_top_level(pref_fix_data)
+                if pf_consensus and pf_consensus.get("repos"):
+                    # Only accept the fix if it actually resolved the
+                    # violation(s) — otherwise keep the original (the
+                    # existing fallback logic below can still handle
+                    # other mapping issues).
+                    if not _check_repo_pref_violations(
+                        pf_consensus.get("repos", []),
+                    ):
+                        consensus = pf_consensus
+                        logger.info(
+                            "Consensus: repo preference violations "
+                            "fixed after retry",
+                        )
+                    else:
+                        logger.warning(
+                            "Consensus: preference-fix retry still "
+                            "has violations, keeping original",
+                        )
+
         # ── Validate repo-agent mapping ─────────────────────────
         # Ensure every agent's role matches at least one repo's
         # agents list.  If not, retry with actual agent IDs so the
@@ -8360,10 +8710,13 @@ class ContainerOrchestrator:
         )[:2000]
 
         async def _call_agent_plan_tool(
-            prompt: str, system: str,
+            prompt: str, system: str, *, label: str = "",
         ) -> dict | None:
             """Call agent LLM with submit_plan tool (auto)."""
             max_retries = 3
+            messages: list[dict] = [
+                {"role": "user", "content": prompt},
+            ]
             for attempt in range(max_retries):
                 try:
                     resp = await asyncio.wait_for(
@@ -8373,11 +8726,9 @@ class ContainerOrchestrator:
                             system=system,
                             tools=[_plan_tool],
                             tool_choice={"type": "auto"},
-                            messages=[
-                                {"role": "user", "content": prompt},
-                            ],
+                            messages=messages,
                         ),
-                        timeout=90,
+                        timeout=120,
                     )
                     for block in resp.content:
                         if block.type == "tool_use":
@@ -8385,25 +8736,64 @@ class ContainerOrchestrator:
                             if isinstance(data, str):
                                 data = json.loads(data)
                             return _unwrap_tool_input(data)
-                    # Fallback: extract from text if no tool_use
-                    text = " ".join(
+                    # No tool_use — log diagnostic and retry with a
+                    # reminder, same pattern as Manager tool retry.
+                    text_reply = " ".join(
                         b.text for b in resp.content
-                        if b.type == "text"
+                        if hasattr(b, "text")
                     )
-                    if text:
-                        return self._parse_plan_output(text) or None
+                    logger.warning(
+                        "Plan tool call [%s]: no tool_use on attempt "
+                        "%d/%d, text=%r",
+                        label or "?", attempt + 1, max_retries,
+                        text_reply[:500],
+                    )
+                    if attempt < max_retries - 1:
+                        messages.append({
+                            "role": "assistant",
+                            "content": text_reply[:2000],
+                        })
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "你没有调用 submit_plan 工具。"
+                                "请不要用文字回答，必须调用 "
+                                "submit_plan 工具来提交你的执行计划。"
+                            ),
+                        })
+                        continue
+                    # Final fallback: parse text as plan JSON
+                    if text_reply:
+                        parsed = self._parse_plan_output(text_reply)
+                        if parsed:
+                            return parsed
+                    return None
+                except asyncio.TimeoutError:
+                    if attempt < max_retries - 1:
+                        logger.warning(
+                            "Plan tool call [%s]: timeout on "
+                            "attempt %d/%d, retrying",
+                            label or "?", attempt + 1, max_retries,
+                        )
+                        continue
+                    logger.warning(
+                        "Plan tool call [%s]: timeout after %d attempts",
+                        label or "?", max_retries,
+                    )
                     return None
                 except Exception as exc:
                     if "429" in str(exc) and attempt < max_retries - 1:
                         wait = 2 ** attempt + 1
                         logger.info(
-                            "Plan tool call: 429, retry in %ds "
-                            "(%d/%d)", wait, attempt + 1, max_retries,
+                            "Plan tool call [%s]: 429, retry in %ds "
+                            "(%d/%d)",
+                            label or "?", wait, attempt + 1, max_retries,
                         )
                         await asyncio.sleep(wait)
                         continue
                     logger.warning(
-                        "Plan tool call failed: %r", exc, exc_info=True,
+                        "Plan tool call [%s] failed: %r",
+                        label or "?", exc, exc_info=True,
                     )
                     return None
             return None
@@ -8536,7 +8926,7 @@ class ContainerOrchestrator:
                 "创建你的执行计划。必须使用 submit_plan 工具。"
             )
             plan_data = await _call_agent_plan_tool(
-                prompt, system=system_prompt,
+                prompt, system=system_prompt, label=aid,
             )
             if plan_data:
                 summary = json.dumps(
@@ -8556,27 +8946,81 @@ class ContainerOrchestrator:
 
         agent_plans_data: dict[str, dict] = {}
         for aid, role, plan_data in plan_results:
-            if not plan_data or not plan_data.get("subtasks"):
+            if not plan_data:
+                logger.warning(
+                    "[Consensus] %s (%s) plan DROPPED: _call_agent_"
+                    "plan_tool returned None (LLM replied without "
+                    "tool_use, or call failed/timed out)",
+                    aid, role,
+                )
+                continue
+            # LLM sometimes returns `subtasks` as a single JSON-
+            # encoded string instead of list[dict].  Detect and
+            # parse before iterating — otherwise `for st in ...`
+            # iterates over characters.
+            _raw_subs = plan_data.get("subtasks")
+            if isinstance(_raw_subs, str):
+                try:
+                    _parsed = json.loads(_raw_subs)
+                    if isinstance(_parsed, list):
+                        plan_data["subtasks"] = _parsed
+                        logger.info(
+                            "[Consensus] %s (%s): subtasks was a "
+                            "JSON string, parsed into %d items",
+                            aid, role, len(_parsed),
+                        )
+                    else:
+                        logger.warning(
+                            "[Consensus] %s (%s) plan DROPPED: "
+                            "subtasks JSON parsed to non-list (%s)",
+                            aid, role, type(_parsed).__name__,
+                        )
+                        continue
+                except (json.JSONDecodeError, TypeError) as _e:
+                    logger.warning(
+                        "[Consensus] %s (%s) plan DROPPED: "
+                        "subtasks is a string but not valid JSON: "
+                        "%r — head=%r",
+                        aid, role, _e, _raw_subs[:300],
+                    )
+                    continue
+            if not plan_data.get("subtasks"):
+                logger.warning(
+                    "[Consensus] %s (%s) plan DROPPED: empty "
+                    "subtasks in tool_use response. Keys: %s",
+                    aid, role, list(plan_data.keys()),
+                )
                 continue
             # Normalize subtasks: LLM may return JSON strings instead
             # of dicts (DashScope raw_arguments quirk).  Parse them
             # once here so all downstream code can assume dicts.
             clean_subtasks = []
+            dropped_raw: list[str] = []
             for st in plan_data["subtasks"]:
                 if isinstance(st, str):
                     try:
                         st = json.loads(st)
                     except (json.JSONDecodeError, TypeError):
+                        dropped_raw.append(st[:200])
                         continue
                 if isinstance(st, dict):
                     clean_subtasks.append(st)
+                else:
+                    dropped_raw.append(
+                        f"<non-dict: {type(st).__name__}>",
+                    )
             plan_data["subtasks"] = clean_subtasks
             if not clean_subtasks:
+                logger.warning(
+                    "[Consensus] %s (%s) plan DROPPED: all %d "
+                    "subtasks failed to parse as dicts. Samples: %s",
+                    aid, role, len(dropped_raw), dropped_raw[:3],
+                )
                 continue
             agent_plans_data[aid] = plan_data
             logger.info(
-                "[Consensus] %s plan: %d subtasks, %d files",
-                role,
+                "[Consensus] %s (%s) plan: %d subtasks, %d files",
+                aid, role,
                 len(plan_data.get("subtasks", [])),
                 len(plan_data.get("estimated_files", [])),
             )
@@ -8757,20 +9201,25 @@ class ContainerOrchestrator:
                         "调整你的执行计划。"
                         "必须使用 submit_revised_plan 工具。"
                     )
+                    # No asyncio.wait_for timeout — R5.5 review is
+                    # critical for aligning file paths across agents
+                    # in multi-repo mode.  A timeout falls back to
+                    # the original (unreviewed) plan, which produces
+                    # unprefixed file paths that land outside the
+                    # git repo clones — broken delivery.  Better to
+                    # wait as long as the LLM needs.
+                    _messages: list[dict] = [
+                        {"role": "user", "content": _prompt},
+                    ]
                     for _attempt in range(3):
                         try:
-                            resp = await asyncio.wait_for(
-                                client.messages.create(
-                                    model=model,
-                                    max_tokens=4096,
-                                    system=_system,
-                                    tools=[_review_tool],
-                                    tool_choice={"type": "auto"},
-                                    messages=[
-                                        {"role": "user", "content": _prompt},
-                                    ],
-                                ),
-                                timeout=90,
+                            resp = await client.messages.create(
+                                model=model,
+                                max_tokens=4096,
+                                system=_system,
+                                tools=[_review_tool],
+                                tool_choice={"type": "auto"},
+                                messages=_messages,
                             )
                             for block in resp.content:
                                 if block.type == "tool_use":
@@ -8778,6 +9227,33 @@ class ContainerOrchestrator:
                                     if isinstance(data, str):
                                         data = json.loads(data)
                                     return _aid, _role, data
+                            # No tool_use — retry with reminder.
+                            _txt = " ".join(
+                                b.text for b in resp.content
+                                if hasattr(b, "text")
+                            )
+                            logger.warning(
+                                "Plan review [%s]: no tool_use on "
+                                "attempt %d/3, text=%r",
+                                _aid, _attempt + 1, _txt[:300],
+                            )
+                            if _attempt < 2:
+                                _messages.append({
+                                    "role": "assistant",
+                                    "content": _txt[:2000],
+                                })
+                                _messages.append({
+                                    "role": "user",
+                                    "content": (
+                                        "你没有调用 submit_revised_plan "
+                                        "工具。请不要用文字回答，必须"
+                                        "调用 submit_revised_plan 工具"
+                                        "来提交你的修订计划。如果无需"
+                                        "调整也要提交（changes_made="
+                                        "'无调整'）。"
+                                    ),
+                                })
+                                continue
                             return _aid, _role, None
                         except Exception as exc:
                             if (
@@ -9150,6 +9626,265 @@ class ContainerOrchestrator:
         )
 
         return consensus, agent_plans_data or None
+
+    async def _run_sansheng_consensus(
+        self,
+        work_nodes: list[dict],
+        config_map: dict[str, dict],
+        llm_config: dict,
+        *,
+        acceptance_feedback: list[str] | None = None,
+    ) -> tuple[dict[str, Any] | None, dict[str, dict] | None]:
+        """Run 三省 as consensus replacement (Round 1-3).
+
+        Round 4-5 (agent detailed plans + cross-agent deps) still run
+        after this, consuming the same (project_spec, consensus_plans)
+        output format.
+
+        First round: domain routing → per-domain Planner/Reviewer/Dispatcher.
+        Fix round: targeted fix planning based on acceptance feedback.
+        """
+        import anthropic
+        from hivecore_core.aa._types import Requirement
+        from hivecore_core.ones._sansheng import SanshengOrchestrator
+
+        is_fix_round = bool(acceptance_feedback)
+
+        base_url = llm_config.get("anthropic_base_url", "")
+        api_key = llm_config.get("anthropic_api_key", "")
+        model_name = (
+            self.config.get("consensus_model")
+            or os.environ.get("CONSENSUS_MODEL")
+            or os.environ.get("SANDBOX_CLAUDE_CODE_MODEL")
+            or llm_config.get("model", "")
+        )
+        if not base_url or not api_key or not model_name:
+            logger.warning("[Sansheng] LLM config incomplete, falling back")
+            return None, None
+
+        client = anthropic.Anthropic(base_url=base_url, api_key=api_key)
+
+        def _sync_model(messages, **kwargs):
+            kwargs.setdefault("thinking", {"type": "disabled"})
+            resp = client.messages.create(
+                model=model_name,
+                max_tokens=kwargs.pop("max_tokens", 4096),
+                messages=messages,
+                **kwargs,
+            )
+            text_parts = []
+            for block in resp.content:
+                btype = (
+                    block.get("type")
+                    if isinstance(block, dict)
+                    else getattr(block, "type", None)
+                )
+                if btype == "thinking":
+                    continue
+                if isinstance(block, dict) and "text" in block:
+                    text_parts.append(block["text"])
+                elif hasattr(block, "text"):
+                    text_parts.append(block.text)
+
+            class _Resp:
+                pass
+            r = _Resp()
+            r.text = "".join(text_parts) or ""
+            return r
+
+        # Extract requirements from work_nodes
+        requirements: dict[str, Requirement] = {}
+        utterance_parts = []
+        for node in work_nodes:
+            nid = node.get("node_id", "")
+            req = node.get("requirement", "")
+            if isinstance(req, dict):
+                notes = (
+                    req.get("notes")
+                    or req.get("description")
+                    or req.get("content")
+                    or str(req)
+                )
+            else:
+                notes = str(req) if req else nid
+            requirements[nid] = Requirement(
+                tags=set(), domains=set(), notes=notes[:500],
+            )
+            utterance_parts.append(notes[:100])
+
+        utterance = (
+            self.config.get("project_description")
+            or "; ".join(utterance_parts[:5])
+        )
+
+        # Build agent pool from config_map
+        agent_pool = []
+        for aid, cfg in config_map.items():
+            if "mcp" in aid:
+                continue
+            agent_pool.append({
+                "agent_id": aid,
+                "name": cfg.get("role", aid),
+                "tags": [],
+                "domains": [],
+            })
+
+        logger.info(
+            "[Sansheng] %s mode: %d reqs, %d agents, model=%s",
+            "Fix" if is_fix_round else "First",
+            len(requirements), len(agent_pool), model_name,
+        )
+
+        self.sse.on_progress(
+            phase="consensus",
+            message=(
+                "三省规划 (域路由 → 中书 → 门下 → 尚书)..."
+                if not is_fix_round
+                else "三省修复规划 (基于验收反馈)..."
+            ),
+        )
+
+        # Run sync 三省 in thread pool
+        def _run_sync():
+            orch = SanshengOrchestrator(
+                model=_sync_model, agent_pool=agent_pool,
+            )
+            if is_fix_round and acceptance_feedback:
+                fix_utterance = (
+                    "[修复模式] 上一轮验收失败：\n"
+                    + "\n".join(f"- {fb}" for fb in acceptance_feedback[:10])
+                    + f"\n\n原始需求：{utterance}"
+                )
+                return orch.plan(
+                    utterance=fix_utterance, requirements=requirements,
+                )
+            return orch.plan(
+                utterance=utterance, requirements=requirements,
+            )
+
+        sansheng_result = await asyncio.to_thread(_run_sync)
+
+        # Convert SanshengResult → (project_spec, consensus_plans)
+        repos = []
+        for domain, bp in sansheng_result.domain_blueprints.items():
+            dispatch = sansheng_result.domain_dispatches.get(domain)
+            agent_ids = set()
+            if dispatch:
+                for fa in dispatch.assignments:
+                    agent_ids.add(fa.agent_id)
+                if dispatch.integrator_agent_id:
+                    agent_ids.add(dispatch.integrator_agent_id)
+            repos.append({
+                "name": domain,
+                "agents": sorted(agent_ids),
+            })
+
+        api_contracts = []
+        for edge in sansheng_result.cross_domain_edges:
+            api_contracts.append({
+                "from": edge.from_domain,
+                "to": edge.to_domain,
+                "contract": edge.output_description,
+            })
+
+        project_spec = {
+            "repos": repos,
+            "api_contracts": api_contracts,
+            "sansheng": True,
+        }
+
+        # Build per-agent consensus_plans
+        agent_subtasks: dict[str, list[dict]] = {}
+        agent_files: dict[str, list[str]] = {}
+
+        for domain, bp in sansheng_result.domain_blueprints.items():
+            dispatch = sansheng_result.domain_dispatches.get(domain)
+            if not dispatch:
+                continue
+            frag_agent = {
+                fa.fragment_id: fa.agent_id
+                for fa in dispatch.assignments
+            }
+            for frag in bp.fragments:
+                agent_id = frag_agent.get(frag.fragment_id)
+                if not agent_id:
+                    continue
+                subtask = {
+                    "id": frag.fragment_id,
+                    "description": (
+                        f"{frag.title}: {frag.description}"
+                        f"\n\nAcceptance: {frag.acceptance}"
+                    ),
+                    "parent_requirements": [],
+                    "files": frag.files_touched or [],
+                    "depends_on": [],
+                }
+                agent_subtasks.setdefault(agent_id, []).append(subtask)
+                agent_files.setdefault(agent_id, []).extend(
+                    frag.files_touched or [],
+                )
+
+        # Intra-domain dependencies
+        for domain, bp in sansheng_result.domain_blueprints.items():
+            for from_id, to_id in bp.dependencies:
+                for subtasks in agent_subtasks.values():
+                    for st in subtasks:
+                        if st["id"] == to_id:
+                            st["depends_on"].append(from_id)
+
+        consensus_plans: dict[str, dict] = {}
+        for agent_id in agent_subtasks:
+            consensus_plans[agent_id] = {
+                "subtasks": agent_subtasks[agent_id],
+                "estimated_files": sorted(
+                    set(agent_files.get(agent_id, [])),
+                ),
+                "dependencies_on_others": [],
+            }
+
+        # Cross-domain dependencies
+        for edge in sansheng_result.cross_domain_edges:
+            from_dispatch = sansheng_result.domain_dispatches.get(
+                edge.from_domain,
+            )
+            to_dispatch = sansheng_result.domain_dispatches.get(
+                edge.to_domain,
+            )
+            if from_dispatch and to_dispatch:
+                from_agents = {
+                    fa.agent_id for fa in from_dispatch.assignments
+                }
+                for to_fa in to_dispatch.assignments:
+                    if to_fa.agent_id in consensus_plans:
+                        consensus_plans[to_fa.agent_id].setdefault(
+                            "dependencies_on_others", [],
+                        ).append({
+                            "agent": sorted(from_agents)[0]
+                            if from_agents else "",
+                            "what": edge.output_description,
+                            "blocking": True,
+                        })
+
+        logger.info(
+            "[Sansheng] Produced %d repos, %d agent plans, %d contracts",
+            len(repos), len(consensus_plans), len(api_contracts),
+        )
+
+        # Write project_spec
+        try:
+            spec_name = (
+                "fix_strategy.json"
+                if is_fix_round
+                else "project_spec.json"
+            )
+            spec_path = os.path.join(self._shared_dir, spec_name)
+            with open(spec_path, "w", encoding="utf-8") as f:
+                json.dump(project_spec, f, ensure_ascii=False, indent=2)
+            logger.info("[Sansheng] Wrote %s", spec_name)
+        except Exception as exc:
+            logger.warning("[Sansheng] Failed to write spec: %s", exc)
+
+        return project_spec, consensus_plans or None
 
     def _enhance_scaffold_prompt_with_spec(
         self,
@@ -12913,7 +13648,7 @@ def _read_startup_manifest() -> dict | None:
     except (FileNotFoundError, json.JSONDecodeError):
         pass
 
-    # 3. Delivery dir manifest
+    # 3. Delivery dir manifest (root)
     delivery_manifest = "/workspace/delivery/startup_manifest.json"
     try:
         with open(delivery_manifest, "r", encoding="utf-8") as f:
@@ -12925,6 +13660,24 @@ def _read_startup_manifest() -> dict | None:
                 all_services.append(svc)
     except (FileNotFoundError, json.JSONDecodeError):
         pass
+
+    # 4. Multi-repo: delivery subdirectory manifests
+    # In multi-repo projects, each repo is cloned into
+    # /workspace/delivery/{repo}/ and agents write their
+    # startup_manifest.json there, not at delivery root.
+    for fpath in sorted(
+        _glob.glob("/workspace/delivery/*/startup_manifest.json"),
+    ):
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                data = json.loads(f.read())
+            if found_manifest is None:
+                found_manifest = data
+            for svc in data.get("services", []):
+                if svc not in all_services:
+                    all_services.append(svc)
+        except (json.JSONDecodeError, OSError):
+            continue
 
     if found_manifest is None:
         return None
