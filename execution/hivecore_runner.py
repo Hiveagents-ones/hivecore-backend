@@ -477,12 +477,16 @@ def build_task_graph_from_requirement(
                             chat_resp = pool.submit(asyncio.run, _call()).result()
 
                     # Convert ChatResponse.content → simple .text (skip thinking blocks)
+                    # Blocks can be dicts or dataclass objects depending on model adapter
                     text_parts = []
                     if hasattr(chat_resp, 'content'):
                         for block in chat_resp.content:
-                            if getattr(block, 'type', None) == 'thinking':
+                            btype = block.get('type') if isinstance(block, dict) else getattr(block, 'type', None)
+                            if btype == 'thinking':
                                 continue
-                            if hasattr(block, 'text'):
+                            if isinstance(block, dict) and 'text' in block:
+                                text_parts.append(block['text'])
+                            elif hasattr(block, 'text'):
                                 text_parts.append(block.text)
                             elif isinstance(block, str):
                                 text_parts.append(block)
