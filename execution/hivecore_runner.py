@@ -459,7 +459,7 @@ def build_task_graph_from_requirement(
                 import asyncio
 
                 def _sync_model(messages, **kwargs):
-                    """Sync wrapper around async agentscope LLM."""
+                    """Sync wrapper: async agentscope LLM → sync with .text attr."""
                     async def _call():
                         return await llm(messages, **kwargs)
                     try:
@@ -467,11 +467,27 @@ def build_task_graph_from_requirement(
                     except RuntimeError:
                         loop = None
                     if loop is None or not loop.is_running():
-                        return asyncio.run(_call())
+                        chat_resp = asyncio.run(_call())
                     else:
                         import concurrent.futures
                         with concurrent.futures.ThreadPoolExecutor(1) as pool:
-                            return pool.submit(asyncio.run, _call()).result()
+                            chat_resp = pool.submit(asyncio.run, _call()).result()
+
+                    # Convert ChatResponse.content (list of blocks) → simple .text
+                    text_parts = []
+                    if hasattr(chat_resp, 'content'):
+                        for block in chat_resp.content:
+                            if hasattr(block, 'text'):
+                                text_parts.append(block.text)
+                            elif isinstance(block, str):
+                                text_parts.append(block)
+                    text = "".join(text_parts) or str(chat_resp)
+
+                    class _SimpleResp:
+                        pass
+                    resp = _SimpleResp()
+                    resp.text = text
+                    return resp
 
                 model = _sync_model
         except Exception as e:
