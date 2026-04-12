@@ -13,6 +13,7 @@ from typing import Any
 
 from django.conf import settings
 
+# Module-level: requires process restart to take effect
 SANSHENG_ENABLED = os.environ.get("SANSHENG_ENABLED", "false").lower() == "true"
 
 from api.models import Project
@@ -463,7 +464,6 @@ def build_task_graph_from_requirement(
         # Convert SanshengResult fragments into requirements + assignments
         # that task_graph_builder.build() understands
         merged_requirements = {}
-        merged_rankings = {}
         merged_team_selections = {}
         merged_edges = []
 
@@ -568,9 +568,10 @@ def build_task_graph_from_requirement(
         except Exception:
             pass
 
+        # rankings is empty — sansheng path uses team_selections for all assignments
         graph = task_graph_builder.build(
             requirements=merged_requirements,
-            rankings=merged_rankings,
+            rankings={},
             edges=merged_edges,
             team_selections=merged_team_selections,
         )

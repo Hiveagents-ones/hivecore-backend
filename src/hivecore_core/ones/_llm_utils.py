@@ -68,3 +68,43 @@ def extract_json_object(text: str, context: str = "") -> dict[str, Any]:
         if context:
             logger.warning("[%s] JSON parse failed: %s", context, e)
         return {}
+
+
+def extract_json_array(text: str, context: str = "") -> list[dict[str, Any]]:
+    """Extract first JSON array from LLM output.
+
+    Args:
+        text (`str`):
+            Raw LLM output.
+        context (`str`, optional):
+            Label for log messages.
+
+    Returns:
+        `list[dict[str, Any]]`:
+            Parsed list of dicts, or empty list on failure.
+    """
+    if not text:
+        return []
+
+    # Strip markdown fences if present
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text)
+    payload = fence_match.group(1) if fence_match else text
+
+    start = payload.find("[")
+    end = payload.rfind("]")
+    if start < 0 or end <= start:
+        if context:
+            logger.warning("[%s] No JSON array found in response", context)
+        return []
+
+    try:
+        result = json.loads(payload[start : end + 1])
+        if isinstance(result, list):
+            return result
+        if context:
+            logger.warning("[%s] JSON parsed but not a list: %s", context, type(result))
+        return []
+    except json.JSONDecodeError as e:
+        if context:
+            logger.warning("[%s] JSON array parse failed: %s", context, e)
+        return []

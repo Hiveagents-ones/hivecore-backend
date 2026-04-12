@@ -6,11 +6,10 @@ a single batched LLM call. Falls back to heuristic when possible.
 """
 from __future__ import annotations
 
-import json
-import re
 from typing import TYPE_CHECKING, Any
 
 from .._logging import logger
+from ._llm_utils import extract_json_array
 
 if TYPE_CHECKING:
     from ..aa._types import Requirement
@@ -96,15 +95,8 @@ class DomainRouter:
 
     def _parse_response(self, text: str, valid_ids: set[str]) -> dict[str, str]:
         """Extract domain tags from LLM response."""
-        m = re.search(r"```(?:json)?\s*(\[.*?\])\s*```", text, re.DOTALL)
-        payload = m.group(1) if m else text
-        start = payload.find("[")
-        end = payload.rfind("]")
-        if start < 0 or end <= start:
-            return {rid: "code" for rid in valid_ids}
-        try:
-            items = json.loads(payload[start : end + 1])
-        except json.JSONDecodeError:
+        items = extract_json_array(text, "DomainRouter")
+        if not items:
             return {rid: "code" for rid in valid_ids}
         result: dict[str, str] = {}
         for item in items:

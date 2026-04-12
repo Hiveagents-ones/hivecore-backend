@@ -159,6 +159,21 @@ def test_blueprint_from_dict_parses_dependencies() -> None:
     assert bp_dict.dependencies == [("fA", "fB"), ("fB", "fC")]
 
 
+def test_blueprint_from_dict_dependency_with_extra_keys() -> None:
+    """Regression: dependency dict with 'reason' key must use from/to, not positional."""
+    data = {
+        "domain": "code",
+        "fragments": [],
+        "integration": "",
+        "dependencies": [
+            {"reason": "needs database", "from": "c-1", "to": "c-2"},
+            {"from": "c-2", "to": "c-3", "reason": "API before UI", "priority": "high"},
+        ],
+    }
+    bp = Blueprint.from_dict(data)
+    assert bp.dependencies == [("c-1", "c-2"), ("c-2", "c-3")]
+
+
 def test_domain_dispatch_from_dict() -> None:
     """DomainDispatch.from_dict correctly parses assignments and dag_edges."""
     data = {
