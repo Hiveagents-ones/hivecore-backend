@@ -30,6 +30,11 @@ _CODE_PROMPT = """你是一位软件架构师，负责制定编程任务的详�
 
 可用角色：frontend_dev, backend_dev, fullstack_dev, ui_designer, qa_engineer, devops
 
+重要：
+- cross_domain_inputs: 本模块**依赖其他域**提供的内容（如设计稿、品牌色、logo 文件、内容文案等）。如有依赖，必须填写具体描述，例如 "设计域提供的品牌色值和 logo SVG 文件"。
+- cross_domain_outputs: 本模块**向其他域**输出的内容（如部署 URL、API 接口文档等）。
+- 若本项目同时有 design/media 域，code 域通常需要引用设计稿、logo、文案，请在 cross_domain_inputs 中明确填写。
+
 输出严格 JSON 对象：
 {{
   "domain": "code",
@@ -46,7 +51,7 @@ _CODE_PROMPT = """你是一位软件架构师，负责制定编程任务的详�
   ],
   "integration": "如何整合各 fragment",
   "dependencies": [{{"from": "code-1", "to": "code-2", "reason": "原因"}}],
-  "cross_domain_inputs": [],
+  "cross_domain_inputs": ["设计域提供的品牌色值、logo SVG 和设计规范"],
   "cross_domain_outputs": ["部署 URL", "API 文档"]
 }}
 {feedback_section}"""
@@ -61,6 +66,11 @@ _MEDIA_PROMPT = """你是一位内容策划总监，负责制定内容创作任�
 请将上述需求拆分为不重叠的工作单元（fragments），每个 fragment 只分配给一名角色。
 
 可用角色：content_writer, copywriter, researcher, fact_checker, editor
+
+重要：
+- cross_domain_inputs: 本模块**依赖其他域**提供的内容（如品牌定位、设计规范、产品信息等）。如有依赖，必须填写具体描述。
+- cross_domain_outputs: 本模块**向其他域**输出的内容（如最终文案、SEO 摘要等）。
+- 若本项目同时有 design/code 域，media 域通常依赖品牌设计信息，请在 cross_domain_inputs 中填写。
 
 输出严格 JSON 对象：
 {{
@@ -78,8 +88,8 @@ _MEDIA_PROMPT = """你是一位内容策划总监，负责制定内容创作任�
   ],
   "integration": "如何整合各 fragment",
   "dependencies": [{{"from": "media-1", "to": "media-2", "reason": "原因"}}],
-  "cross_domain_inputs": [],
-  "cross_domain_outputs": ["最终文章", "SEO 摘要"]
+  "cross_domain_inputs": ["设计域提供的品牌调性和视觉规范"],
+  "cross_domain_outputs": ["最终文案", "SEO 摘要"]
 }}
 {feedback_section}"""
 
@@ -93,6 +103,11 @@ _DESIGN_PROMPT = """你是一位创意总监，负责制定视觉设计任务的
 请将上述需求拆分为不重叠的工作单元（fragments），每个 fragment 只分配给一名角色。
 
 可用角色：graphic_designer, ui_designer, brand_strategist
+
+重要：
+- cross_domain_inputs: 本模块**依赖其他域**提供的内容（如产品需求文档、内容大纲等）。如有依赖，必须填写具体描述。
+- cross_domain_outputs: 本模块**向其他域**输出的内容（如品牌色值、logo 文件、设计规范、组件库等）。
+- 设计域通常会向 code 域输出设计稿、品牌色、logo 等资产，请在 cross_domain_outputs 中明确填写。
 
 输出严格 JSON 对象：
 {{
@@ -111,7 +126,7 @@ _DESIGN_PROMPT = """你是一位创意总监，负责制定视觉设计任务的
   "integration": "如何整合各 fragment",
   "dependencies": [{{"from": "design-1", "to": "design-2", "reason": "原因"}}],
   "cross_domain_inputs": [],
-  "cross_domain_outputs": ["设计稿文件", "标注文档"]
+  "cross_domain_outputs": ["品牌色值和设计规范文档", "logo SVG/PNG 文件", "设计稿标注文档"]
 }}
 {feedback_section}"""
 
