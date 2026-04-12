@@ -1,8 +1,8 @@
-# backend/src/hivecore_core/ones/_domain_router.py
 """Requirement-level domain routing.
 
 Tags each requirement with a domain (code/media/design/data) using
-a single batched LLM call. Falls back to heuristic when possible.
+a single batched LLM call. No heuristic — all routing decisions are
+made by the LLM based on requirement text.
 """
 from __future__ import annotations
 
@@ -16,21 +16,18 @@ if TYPE_CHECKING:
 
 VALID_DOMAINS = frozenset(("code", "media", "design", "data"))
 
-_CODE_DOMAIN_HINTS = frozenset((
-    "frontend", "backend", "fullstack", "api", "database", "devops",
-    "mobile", "qa", "architecture",
-))
-_MEDIA_DOMAIN_HINTS = frozenset(("content", "copywriting", "editorial"))
-_DESIGN_DOMAIN_HINTS = frozenset(("design", "brand", "visual", "illustration"))
-_DATA_DOMAIN_HINTS = frozenset(("data", "analytics", "ml", "statistics"))
-
 DOMAIN_TAG_PROMPT = """你是需求分拣员。逐条判断每个需求属于哪个领域。
 
 可选领域：
 - code: 需要写代码（网站、API、数据库、CLI 等）
 - media: 需要写内容（文案、报告、脚本、文章等）
-- design: 需要做视觉设计（logo、海报、UI 稿等）
+- design: 需要做视觉设计（logo、海报、UI 稿、设计规范、色板、空状态插画等）
 - data: 需要做数据分析（报表、图表、建模等）
+
+注意：
+- "UI 设计规范"、"配色方案"、"空状态设计"、"视觉风格定义" 属于 design，不是 code
+- "实现页面/组件/功能" 属于 code，即使涉及 UI 交互
+- 一个需求只能属于一个领域
 
 用户总体需求：{utterance}
 
@@ -43,7 +40,7 @@ DOMAIN_TAG_PROMPT = """你是需求分拣员。逐条判断每个需求属于哪
 
 
 class DomainRouter:
-    """Tag each requirement with a domain via heuristic or LLM."""
+    """Tag each requirement with a domain via LLM."""
 
     def __init__(self, model: Any = None) -> None:
         self._model = model
@@ -53,36 +50,22 @@ class DomainRouter:
         utterance: str,
         requirements: dict[str, Requirement],
     ) -> dict[str, str]:
-        """Return {requirement_id: domain} for all requirements."""
-        heuristic = self._heuristic_tag(requirements)
-        if heuristic is not None:
-            logger.debug("[DomainRouter] Heuristic resolved all to '%s'", next(iter(heuristic.values())))
-            return heuristic
-        return self._llm_tag(utterance, requirements)
+        """Return {requirement_id: domain} for all requirements.
 
-    def _heuristic_tag(self, requirements: dict[str, Requirement]) -> dict[str, str] | None:
-        """Try to resolve without LLM. Returns mapping if ALL resolve to same domain."""
-        detected: set[str] = set()
-        for req in requirements.values():
-            req_domains = set(req.domains) if req.domains else set()
-            if req_domains & _CODE_DOMAIN_HINTS:
-                detected.add("code")
-            elif req_domains & _MEDIA_DOMAIN_HINTS:
-                detected.add("media")
-            elif req_domains & _DESIGN_DOMAIN_HINTS:
-                detected.add("design")
-            elif req_domains & _DATA_DOMAIN_HINTS:
-                detected.add("data")
-        if len(detected) == 1:
-            domain = detected.pop()
-            return {rid: domain for rid in requirements}
-        return None
+        Args:
+            utterance (`str`):
+                Original user request.
+            requirements (`dict[str, Requirement]`):
+                Map of requirement IDs to Requirement objects.
 
-    def _llm_tag(self, utterance: str, requirements: dict[str, Requirement]) -> dict[str, str]:
-        """Use LLM to tag domains."""
+        Returns:
+            `dict[str, str]`:
+                Mapping from requirement ID to domain string.
+        """
         if self._model is None:
             logger.warning("[DomainRouter] No model, defaulting all to 'code'")
             return {rid: "code" for rid in requirements}
+
         req_list = "\n".join(
             f"- {rid}: {req.notes or '(no description)'}"
             for rid, req in requirements.items()
@@ -91,7 +74,9 @@ class DomainRouter:
         messages = [{"role": "user", "content": prompt}]
         response = self._model(messages)
         text = response.text if hasattr(response, "text") else str(response)
-        return self._parse_response(text, set(requirements.keys()))
+        result = self._parse_response(text, set(requirements.keys()))
+        logger.info("[DomainRouter] Tagged %d reqs: %s", len(result), result)
+        return result
 
     def _parse_response(self, text: str, valid_ids: set[str]) -> dict[str, str]:
         """Extract domain tags from LLM response."""

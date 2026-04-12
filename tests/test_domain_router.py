@@ -44,15 +44,15 @@ def test_router_falls_back_to_code_on_invalid_domain():
     assert result["req-2"] == "code"
 
 
-def test_router_single_domain_skips_llm():
-    mock_model = MagicMock()
+def test_router_always_calls_llm():
+    """Router always uses LLM, no heuristic bypass."""
+    domain_map = {"req-1": "code", "req-2": "code"}
+    mock_model = _mock_model_response(domain_map)
     router = DomainRouter(model=mock_model)
     reqs = _make_requirements([("req-1", "Build frontend"), ("req-2", "Build API")])
-    reqs["req-1"].domains = {"frontend"}
-    reqs["req-2"].domains = {"backend"}
     result = router.tag(utterance="build a web app", requirements=reqs)
     assert all(v == "code" for v in result.values())
-    mock_model.assert_not_called()
+    mock_model.assert_called_once()  # LLM was called, not skipped
 
 
 def test_router_no_model_defaults_code():

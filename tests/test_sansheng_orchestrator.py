@@ -25,8 +25,10 @@ AGENT_POOL = [
 
 
 def test_single_domain_code_flow():
-    """All-code: router skips LLM (heuristic), one 三省 cycle."""
+    """All-code: router uses LLM, one 三省 cycle."""
     model = _mock_model([
+        # Router
+        [{"id": "r1", "domain": "code"}],
         # Planner
         {"domain": "code", "fragments": [{"fragment_id": "code-1", "title": "API",
             "description": "REST", "required_role": "backend_dev", "acceptance": "200 OK"}],
@@ -91,6 +93,8 @@ def test_mixed_domain_flow():
 def test_rejection_triggers_resubmit():
     """Reviewer rejects v1 → planner resubmits → reviewer v2 approves."""
     model = _mock_model([
+        # Router
+        [{"id": "r1", "domain": "code"}],
         # Planner v1
         {"domain": "code", "fragments": [{"fragment_id": "c-1", "title": "api",
             "description": "build", "required_role": "dev", "acceptance": "ok"}],
