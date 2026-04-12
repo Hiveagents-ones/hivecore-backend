@@ -2,22 +2,11 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 from .._logging import logger
 from ._blueprint_types import Blueprint, DomainDispatch
-
-# ---------------------------------------------------------------------------
-# Domain labels
-# ---------------------------------------------------------------------------
-
-_DOMAIN_LABELS: dict[str, str] = {
-    "code": "代码",
-    "media": "内容/媒体",
-    "design": "视觉设计",
-    "data": "数据分析",
-}
+from ._llm_utils import DOMAIN_LABELS, extract_json_object
 
 # ---------------------------------------------------------------------------
 # Prompt template
@@ -57,34 +46,6 @@ _DISPATCH_PROMPT = """你是一位专业的任务调度官（尚书），负责�
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _extract_json(text: str) -> dict[str, Any]:
-    """Parse JSON from LLM output, handling markdown fences.
-
-    Args:
-        text (`str`):
-            Raw LLM response text, possibly containing markdown code fences.
-
-    Returns:
-        `dict[str, Any]`:
-            Parsed JSON dict, or empty dict on failure.
-    """
-    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-    if m:
-        payload = m.group(1)
-    else:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start < 0 or end <= start:
-            return {}
-        payload = text[start : end + 1]
-
-    try:
-        return json.loads(payload)
-    except json.JSONDecodeError:
-        logger.warning("[DomainDispatcher] JSON parse failed, returning empty dict")
-        return {}
 
 
 def _serialize_fragments(blueprint: Blueprint) -> str:
@@ -188,7 +149,7 @@ class DomainDispatcher:
             logger.warning("[DomainDispatcher] No model configured, returning empty DomainDispatch")
             return DomainDispatch(domain=domain)
 
-        domain_label = _DOMAIN_LABELS.get(domain, domain)
+        domain_label = DOMAIN_LABELS.get(domain, domain)
         fragments_json = _serialize_fragments(blueprint)
         agent_pool_list = _render_agent_pool(agent_pool)
 
@@ -202,7 +163,7 @@ class DomainDispatcher:
         response = self._model(messages)
         text = response.text if hasattr(response, "text") else str(response)
 
-        raw = _extract_json(text)
+        raw = extract_json_object(text, f"Dispatcher/{domain}")
         if not raw:
             logger.warning(
                 "[DomainDispatcher] Empty parse result for domain '%s', returning empty dispatch",

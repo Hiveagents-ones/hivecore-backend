@@ -5,12 +5,11 @@ Blueprint objects via an LLM call.
 """
 from __future__ import annotations
 
-import json
-import re
 from typing import TYPE_CHECKING, Any
 
 from .._logging import logger
 from ._blueprint_types import Blueprint
+from ._llm_utils import extract_json_object
 
 if TYPE_CHECKING:
     from ..aa._types import Requirement
@@ -174,36 +173,6 @@ _DOMAIN_PROMPTS: dict[str, str] = {
 # ---------------------------------------------------------------------------
 
 
-def _extract_json(text: str) -> dict[str, Any]:
-    """Parse JSON from LLM output, handling markdown fences.
-
-    Args:
-        text (`str`):
-            Raw LLM response text, possibly containing markdown code fences.
-
-    Returns:
-        `dict[str, Any]`:
-            Parsed JSON dict, or empty dict on failure.
-    """
-    # Strip markdown fences
-    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-    if m:
-        payload = m.group(1)
-    else:
-        # Find the outermost {...}
-        start = text.find("{")
-        end = text.rfind("}")
-        if start < 0 or end <= start:
-            return {}
-        payload = text[start : end + 1]
-
-    try:
-        return json.loads(payload)
-    except json.JSONDecodeError:
-        logger.warning("[DomainPlanner] JSON parse failed, returning empty dict")
-        return {}
-
-
 # ---------------------------------------------------------------------------
 # DomainPlanner
 # ---------------------------------------------------------------------------
@@ -278,7 +247,7 @@ class DomainPlanner:
         response = self._model(messages)
         text = response.text if hasattr(response, "text") else str(response)
 
-        raw = _extract_json(text)
+        raw = extract_json_object(text, f"Planner/{domain}")
         if not raw:
             logger.warning("[DomainPlanner] Empty parse result for domain '%s'", domain)
             return Blueprint(domain=domain)

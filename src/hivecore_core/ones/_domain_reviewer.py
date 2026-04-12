@@ -7,25 +7,14 @@ Round 2: Strict escalation — only "deliverable completely unusable" level defe
 from __future__ import annotations
 
 import json
-import re
 from typing import TYPE_CHECKING, Any
 
 from .._logging import logger
 from ._blueprint_types import Blueprint, ReviewResult
+from ._llm_utils import DOMAIN_LABELS, extract_json_object
 
 if TYPE_CHECKING:
     from ..aa._types import Requirement
-
-# ---------------------------------------------------------------------------
-# Domain labels
-# ---------------------------------------------------------------------------
-
-_DOMAIN_LABELS: dict[str, str] = {
-    "code": "代码",
-    "media": "内容/媒体",
-    "design": "视觉设计",
-    "data": "数据分析",
-}
 
 # ---------------------------------------------------------------------------
 # Prompt templates
@@ -88,34 +77,6 @@ _V2_EXTRA = """
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _extract_json(text: str) -> dict[str, Any]:
-    """Parse JSON from LLM output, handling markdown fences.
-
-    Args:
-        text (`str`):
-            Raw LLM response text, possibly containing markdown code fences.
-
-    Returns:
-        `dict[str, Any]`:
-            Parsed JSON dict, or empty dict on failure.
-    """
-    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-    if m:
-        payload = m.group(1)
-    else:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start < 0 or end <= start:
-            return {}
-        payload = text[start : end + 1]
-
-    try:
-        return json.loads(payload)
-    except json.JSONDecodeError:
-        logger.warning("[DomainReviewer] JSON parse failed, returning empty dict")
-        return {}
 
 
 def _serialize_blueprint(blueprint: Blueprint) -> str:
@@ -217,7 +178,7 @@ class DomainReviewer:
             logger.warning("[DomainReviewer] No model configured, returning approved ReviewResult")
             return ReviewResult(approved=True)
 
-        domain_label = _DOMAIN_LABELS.get(domain, domain)
+        domain_label = DOMAIN_LABELS.get(domain, domain)
 
         req_list = "\n".join(
             f"- {rid}: {req.notes or '(no description)'}"
@@ -240,7 +201,7 @@ class DomainReviewer:
         response = self._model(messages)
         text = response.text if hasattr(response, "text") else str(response)
 
-        raw = _extract_json(text)
+        raw = extract_json_object(text, f"Reviewer/{domain}")
         if not raw:
             logger.warning(
                 "[DomainReviewer] Empty parse result for domain '%s', defaulting to approved",

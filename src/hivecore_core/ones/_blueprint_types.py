@@ -54,14 +54,15 @@ class Blueprint:
         raw_deps = data.get("dependencies", [])
         dependencies: list[tuple[str, str]] = []
         for dep in raw_deps:
-            if isinstance(dep, (list, tuple)) and len(dep) >= 2:
-                dependencies.append((str(dep[0]), str(dep[1])))
-            elif isinstance(dep, dict):
-                keys = list(dep.keys())
-                if len(keys) >= 2:
-                    dependencies.append((str(dep[keys[0]]), str(dep[keys[1]])))
-                elif "from" in dep and "to" in dep:
+            if isinstance(dep, dict):
+                if "from" in dep and "to" in dep:
                     dependencies.append((str(dep["from"]), str(dep["to"])))
+                else:
+                    keys = list(dep.keys())
+                    if len(keys) >= 2:
+                        dependencies.append((str(dep[keys[0]]), str(dep[keys[1]])))
+            elif isinstance(dep, (list, tuple)) and len(dep) >= 2:
+                dependencies.append((str(dep[0]), str(dep[1])))
 
         return cls(
             domain=data.get("domain", ""),

@@ -530,6 +530,19 @@ def build_task_graph_from_requirement(
                             ranking=dummy_ranking,
                         )
                     )
+                else:
+                    logger.warning(
+                        "[build_task_graph] Agent %s from sansheng dispatch not found in candidates",
+                        fa.agent_id,
+                    )
+
+        unassigned = set(merged_requirements.keys()) - set(merged_team_selections.keys())
+        if unassigned:
+            logger.warning(
+                "[build_task_graph] %d fragments have no matching agent in pool: %s",
+                len(unassigned),
+                unassigned,
+            )
 
         logger.info(
             "[build_task_graph] Sansheng produced %d fragments across %d domains, %d cross-domain edges",
