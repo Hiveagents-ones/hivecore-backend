@@ -460,6 +460,9 @@ def build_task_graph_from_requirement(
 
                 def _sync_model(messages, **kwargs):
                     """Sync wrapper: async agentscope LLM → sync with .text attr."""
+                    # Disable thinking to get clean JSON output
+                    kwargs.setdefault("thinking", {"type": "disabled"})
+
                     async def _call():
                         return await llm(messages, **kwargs)
                     try:
@@ -473,10 +476,12 @@ def build_task_graph_from_requirement(
                         with concurrent.futures.ThreadPoolExecutor(1) as pool:
                             chat_resp = pool.submit(asyncio.run, _call()).result()
 
-                    # Convert ChatResponse.content (list of blocks) → simple .text
+                    # Convert ChatResponse.content → simple .text (skip thinking blocks)
                     text_parts = []
                     if hasattr(chat_resp, 'content'):
                         for block in chat_resp.content:
+                            if getattr(block, 'type', None) == 'thinking':
+                                continue
                             if hasattr(block, 'text'):
                                 text_parts.append(block.text)
                             elif isinstance(block, str):
