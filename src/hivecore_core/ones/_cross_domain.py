@@ -82,7 +82,7 @@ def _matches(input_desc: str, output_desc: str) -> bool:
     overlap = input_chars & output_chars
     # Filter out whitespace and punctuation for a more meaningful overlap count
     meaningful_overlap = {c for c in overlap if c.strip() and c not in "，。、：；！？,.;:!?()（）[]【】{}「」"}
-    return len(meaningful_overlap) > 4
+    return len(meaningful_overlap) >= 4
 
 
 class CrossDomainCoordinator:

@@ -160,6 +160,8 @@ from .project_context import (
     ProjectContext as EnhancedProjectContext,
     create_project_context,
 )
+from ._blueprint_types import Blueprint, Fragment, ReviewResult, DomainDispatch, CrossDomainEdge
+from ._sansheng import SanshengOrchestrator, SanshengResult
 
 
 __all__ = [
@@ -305,4 +307,13 @@ __all__ = [
     "RoundFeedback",
     "EnhancedProjectContext",
     "create_project_context",
+    # Blueprint types
+    "Blueprint",
+    "Fragment",
+    "ReviewResult",
+    "DomainDispatch",
+    "CrossDomainEdge",
+    # Sansheng Orchestrator
+    "SanshengOrchestrator",
+    "SanshengResult",
 ]
