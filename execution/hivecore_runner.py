@@ -615,6 +615,40 @@ def build_task_graph_from_requirement(
         except Exception:
             pass
 
+        # Remove edges that create cycles (LLM-generated deps can have loops)
+        valid_nodes = set(merged_requirements.keys())
+        clean_edges = []
+        from collections import defaultdict, deque
+        _adj: dict[str, set[str]] = defaultdict(set)
+        for from_id, to_id in merged_edges:
+            if from_id not in valid_nodes or to_id not in valid_nodes:
+                continue
+            if from_id == to_id:
+                continue
+            # Check if adding this edge creates a cycle (to_id can already reach from_id)
+            # BFS from to_id in current graph
+            visited = set()
+            queue = deque([to_id])
+            creates_cycle = False
+            while queue:
+                node = queue.popleft()
+                if node == from_id:
+                    creates_cycle = True
+                    break
+                if node in visited:
+                    continue
+                visited.add(node)
+                queue.extend(_adj[node])
+            if not creates_cycle:
+                _adj[from_id].add(to_id)
+                clean_edges.append((from_id, to_id))
+            else:
+                logger.warning(
+                    "[build_task_graph] Dropped cyclic edge: %s → %s",
+                    from_id, to_id,
+                )
+        merged_edges = clean_edges
+
         # rankings is empty — sansheng path uses team_selections for all assignments
         graph = task_graph_builder.build(
             requirements=merged_requirements,
