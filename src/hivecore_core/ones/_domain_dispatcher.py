@@ -23,10 +23,12 @@ _DISPATCH_PROMPT = """你是一位专业的任务调度官（尚书），负责�
 {agent_pool_list}
 
 请根据以下规则进行分配：
-1. 每个 fragment 必须分配且只分配一个 Agent，Agent 的能力（tags/domains）需与 fragment 的 required_role 匹配
+1. 每个 fragment 必须分配且只分配一个 Agent。**根据 Agent 的角色名称**（如"前端开发工程师"→ frontend_dev，"后端开发工程师"→ backend_dev，"UI设计师"→ ui_designer/graphic_designer）与 fragment 的 required_role 进行匹配
 2. 一个 Agent 可以服务多个 fragments
-3. 必须指定一个整合者（integrator），负责协调各 fragment 的交付并完成最终整合
-4. 输出 dag_edges 描述 fragments 之间的执行依赖关系（先完成的 from → 依赖它的 to）
+3. **严禁错配**：设计类 fragment 不能分给开发工程师，后端 fragment 不能分给 UI 设计师。如果没有角色匹配的 Agent，分给最接近的并在 notes 里说明
+4. 必须指定一个整合者（integrator），负责协调各 fragment 的交付并完成最终整合
+5. 输出 dag_edges 描述 fragments 之间的执行依赖关系（先完成的 from → 依赖它的 to）
+6. **设计类 fragment 应先于依赖它的代码 fragment**（设计出规范后再写代码），不要反过来
 
 输出严格 JSON 对象（不含 markdown 围栏）：
 {{
@@ -93,9 +95,12 @@ def _render_agent_pool(agent_pool: list[dict[str, Any]]) -> str:
         name = agent.get("name", "")
         tags = agent.get("tags", [])
         domains = agent.get("domains", [])
-        tags_str = ", ".join(tags) if tags else "-"
-        domains_str = ", ".join(domains) if domains else "-"
-        lines.append(f"- {agent_id}: {name} (tags: {tags_str}, domains: {domains_str})")
+        parts = [f"- {agent_id}: 【{name}】"]
+        if tags:
+            parts.append(f"tags: {', '.join(tags)}")
+        if domains:
+            parts.append(f"domains: {', '.join(domains)}")
+        lines.append(" ".join(parts))
 
     return "\n".join(lines)
 

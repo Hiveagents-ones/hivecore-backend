@@ -229,35 +229,12 @@ class SanshengOrchestrator:
         return blueprint, review, dispatch
 
     def _get_domain_pool(self, domain: str) -> list[dict[str, Any]]:
-        """Return the subset of agent_pool relevant to the given domain.
+        """Return full agent pool — dispatcher LLM decides by role name.
 
-        Filters by matching agent 'domains' or 'tags' values against the
-        domain hint set. Falls back to the full pool when the filtered
-        result would be empty.
-
-        Args:
-            domain (`str`):
-                Target domain: one of ``code``, ``media``, ``design``, ``data``.
-
-        Returns:
-            `list[dict[str, Any]]`:
-                Filtered (or full) agent pool.
+        No domain-based filtering. The dispatcher prompt instructs the LLM
+        to match fragment.required_role against agent role names.
         """
-        hints = _DOMAIN_POOL_HINTS.get(domain, frozenset())
-        if not hints:
-            return self._agent_pool
-
-        filtered = [
-            agent for agent in self._agent_pool
-            if _agent_matches_hints(agent, hints)
-        ]
-
-        if not filtered:
-            logger.debug(
-                "[SanshengOrchestrator] domain=%s no pool match, falling back to full pool",
-                domain,
-            )
-            return self._agent_pool
+        return self._agent_pool
 
         return filtered
 

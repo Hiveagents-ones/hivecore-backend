@@ -9827,9 +9827,40 @@ class ContainerOrchestrator:
                     frag.files_touched or [],
                 )
 
-        # Intra-domain dependencies
+        # Intra-domain dependencies (with cycle detection)
+        from collections import defaultdict, deque
+        _dep_graph: dict[str, set[str]] = defaultdict(set)
+        all_frag_ids = {
+            st["id"]
+            for subtasks in agent_subtasks.values()
+            for st in subtasks
+        }
         for domain, bp in sansheng_result.domain_blueprints.items():
             for from_id, to_id in bp.dependencies:
+                if from_id not in all_frag_ids or to_id not in all_frag_ids:
+                    continue
+                if from_id == to_id:
+                    continue
+                # Check if adding from→to creates a cycle
+                visited = set()
+                queue = deque([to_id])
+                creates_cycle = False
+                while queue:
+                    node = queue.popleft()
+                    if node == from_id:
+                        creates_cycle = True
+                        break
+                    if node in visited:
+                        continue
+                    visited.add(node)
+                    queue.extend(_dep_graph[node])
+                if creates_cycle:
+                    logger.warning(
+                        "[Sansheng] Dropped cyclic dep: %s �� %s",
+                        from_id, to_id,
+                    )
+                    continue
+                _dep_graph[from_id].add(to_id)
                 for subtasks in agent_subtasks.values():
                     for st in subtasks:
                         if st["id"] == to_id:
