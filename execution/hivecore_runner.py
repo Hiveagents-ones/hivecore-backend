@@ -450,10 +450,32 @@ def build_task_graph_from_requirement(
                 "domains": sorted(p.capabilities.domains) if p.capabilities.domains else [],
             })
 
-        # Get model from team_selector (same LLM used by current AA)
+        # Build a sync-callable model wrapper for 三省 components.
+        # The agentscope LLM is async; 三省 uses sync model(messages) -> resp.
         model = None
-        if hasattr(orchestrator, 'team_selector'):
-            model = orchestrator.team_selector._get_model()
+        try:
+            llm = initialize_llm_for_task()
+            if llm is not None:
+                import asyncio
+
+                def _sync_model(messages, **kwargs):
+                    """Sync wrapper around async agentscope LLM."""
+                    async def _call():
+                        return await llm(messages, **kwargs)
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        loop = None
+                    if loop is None or not loop.is_running():
+                        return asyncio.run(_call())
+                    else:
+                        import concurrent.futures
+                        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                            return pool.submit(asyncio.run, _call()).result()
+
+                model = _sync_model
+        except Exception as e:
+            logger.warning("[build_task_graph] Failed to init LLM for sansheng: %s", e)
 
         sansheng = SanshengOrchestrator(model=model, agent_pool=agent_pool)
         sansheng_result = sansheng.plan(
@@ -575,6 +597,14 @@ def build_task_graph_from_requirement(
             edges=merged_edges,
             team_selections=merged_team_selections,
         )
+
+        # Build a plan-compatible object for serialization at the end of this function
+        class _SanshengPlan:
+            requirement_map = merged_requirements
+            rankings = {}
+            team_selections = merged_team_selections
+            edges = merged_edges
+        plan = _SanshengPlan()
 
     else:
         try:
