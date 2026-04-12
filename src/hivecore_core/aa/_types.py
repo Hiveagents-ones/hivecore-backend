@@ -308,6 +308,7 @@ class Requirement:
     )
     weight_overrides: dict[str, float] = field(default_factory=dict)
     notes: str | None = None
+    domain: str | None = None
 
     def to_dict(self) -> dict:
         """Convert to JSON-serializable dictionary.
@@ -327,6 +328,7 @@ class Requirement:
                 list(self.compliance_tags) if self.compliance_tags else []
             ),
             "notes": self.notes,
+            "domain": self.domain,
         }
 
 
