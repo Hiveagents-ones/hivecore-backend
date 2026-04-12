@@ -8,14 +8,9 @@ Per-Tool-Call execution code (HiveCoreRunner class, ~1400 lines) was removed
 in A2A migration Phase 5.
 """
 import logging
-import os
 from typing import Any
 
 from django.conf import settings
-
-# 三省 has moved inside the container (container_orchestrator._run_sansheng_consensus).
-# This outer flag is kept disabled — the outer path uses the original AA flow.
-SANSHENG_ENABLED = False
 
 from api.models import Project
 from execution.adapters import (
@@ -420,319 +415,81 @@ def build_task_graph_from_requirement(
     # 1. 为每个需求选择最匹配的 Agent（基于 RequirementFitScorer 评分）
     # 2. 决定是否需要多 Agent 协作（LLM 分析复杂度）
     # 3. 确定协作模式（SINGLE/PARALLEL/SEQUENTIAL/ITERATIVE）
-    TaskGraphAdapter.register_team_members_as_candidates(
-        project=project,
-        orchestrator=orchestrator,
-    )
-    logger.info(
-        f"[build_task_graph_from_requirement] Registered team members as candidates, "
-        f"total candidates: {len(orchestrator._candidates)}"
-    )
-
-    if SANSHENG_ENABLED:
-        from hivecore_core.ones._sansheng import SanshengOrchestrator
-        from hivecore_core.aa._types import (
-            Requirement as AARequirement,
-            CandidateRanking,
-            RequirementFitBreakdown,
+    try:
+        TaskGraphAdapter.register_team_members_as_candidates(
+            project=project,
+            orchestrator=orchestrator,
         )
-        from hivecore_core.aa._team_selector import (
-            TeamSelection,
-            RoleAssignment,
-        )
-
-        # Build agent pool from registered candidates
-        agent_pool = []
-        for p in orchestrator._candidates:
-            agent_pool.append({
-                "agent_id": p.agent_id,
-                "name": p.name,
-                "tags": sorted(p.capabilities.tags) if p.capabilities.tags else [],
-                "domains": sorted(p.capabilities.domains) if p.capabilities.domains else [],
-            })
-
-        # Build a sync-callable model wrapper for 三省 components.
-        # The agentscope LLM is async; 三省 uses sync model(messages) -> resp.
-        model = None
-        try:
-            llm = initialize_llm_for_task()
-            if llm is not None:
-                import asyncio
-
-                def _sync_model(messages, **kwargs):
-                    """Sync wrapper: async agentscope LLM → sync with .text attr."""
-                    # Disable thinking to get clean JSON output
-                    kwargs.setdefault("thinking", {"type": "disabled"})
-
-                    async def _call():
-                        return await llm(messages, **kwargs)
-                    try:
-                        loop = asyncio.get_running_loop()
-                    except RuntimeError:
-                        loop = None
-                    if loop is None or not loop.is_running():
-                        chat_resp = asyncio.run(_call())
-                    else:
-                        import concurrent.futures
-                        with concurrent.futures.ThreadPoolExecutor(1) as pool:
-                            chat_resp = pool.submit(asyncio.run, _call()).result()
-
-                    # Convert ChatResponse.content → simple .text (skip thinking blocks)
-                    # Blocks can be dicts or dataclass objects depending on model adapter
-                    text_parts = []
-                    if hasattr(chat_resp, 'content'):
-                        for block in chat_resp.content:
-                            btype = block.get('type') if isinstance(block, dict) else getattr(block, 'type', None)
-                            if btype == 'thinking':
-                                continue
-                            if isinstance(block, dict) and 'text' in block:
-                                text_parts.append(block['text'])
-                            elif hasattr(block, 'text'):
-                                text_parts.append(block.text)
-                            elif isinstance(block, str):
-                                text_parts.append(block)
-                    text = "".join(text_parts) or str(chat_resp)
-
-                    class _SimpleResp:
-                        pass
-                    resp = _SimpleResp()
-                    resp.text = text
-                    return resp
-
-                model = _sync_model
-        except Exception as e:
-            logger.warning("[build_task_graph] Failed to init LLM for sansheng: %s", e)
-
-        sansheng = SanshengOrchestrator(model=model, agent_pool=agent_pool)
-        sansheng_result = sansheng.plan(
-            utterance=intent.utterance,
-            requirements=intent.requirements,
-        )
-
-        # Convert SanshengResult fragments into requirements + assignments
-        # that task_graph_builder.build() understands
-        merged_requirements = {}
-        merged_team_selections = {}
-        merged_edges = []
-
-        for domain, bp in sansheng_result.domain_blueprints.items():
-            dispatch = sansheng_result.domain_dispatches.get(domain)
-            for frag in bp.fragments:
-                # Create a Requirement for each fragment
-                merged_requirements[frag.fragment_id] = AARequirement(
-                    tags=set(),
-                    domains={domain},
-                    notes=f"{frag.title}: {frag.description}\n\nAcceptance: {frag.acceptance}",
-                    domain=domain,
-                )
-            # Add intra-domain edges
-            if dispatch:
-                merged_edges.extend(dispatch.dag_edges)
-            merged_edges.extend(bp.dependencies)
-
-        # Add cross-domain edges
-        for edge in sansheng_result.cross_domain_edges:
-            from_bp = sansheng_result.domain_blueprints.get(edge.from_domain)
-            to_bp = sansheng_result.domain_blueprints.get(edge.to_domain)
-            if from_bp and to_bp and from_bp.fragments and to_bp.fragments:
-                merged_edges.append(
-                    (from_bp.fragments[-1].fragment_id,
-                     to_bp.fragments[0].fragment_id)
-                )
-
-        # Build assignment info for task_graph_builder
-        # Construct a dummy CandidateRanking for RoleAssignment (required field)
-        _dummy_fit = RequirementFitBreakdown(
-            score=1.0,
-            matched={},
-            missing={},
-            partial_matches={},
-        )
-
-        for domain, dispatch in sansheng_result.domain_dispatches.items():
-            for fa in dispatch.assignments:
-                # Find matching AgentProfile
-                matching_profile = None
-                for candidate in orchestrator._candidates:
-                    if candidate.agent_id == fa.agent_id:
-                        matching_profile = candidate
-                        break
-
-                if matching_profile:
-                    dummy_ranking = CandidateRanking(
-                        profile=matching_profile,
-                        s_base=1.0,
-                        requirement_fit=_dummy_fit,
-                        combined_score=1.0,
-                        cold_start_slot_reserved=False,
-                    )
-                    if fa.fragment_id not in merged_team_selections:
-                        merged_team_selections[fa.fragment_id] = TeamSelection(
-                            requirement_id=fa.fragment_id,
-                            assignments=[],
-                        )
-                    merged_team_selections[fa.fragment_id].assignments.append(
-                        RoleAssignment(
-                            agent=matching_profile,
-                            role=fa.role,
-                            ranking=dummy_ranking,
-                        )
-                    )
-                else:
-                    logger.warning(
-                        "[build_task_graph] Agent %s from sansheng dispatch not found in candidates",
-                        fa.agent_id,
-                    )
-
-        unassigned = set(merged_requirements.keys()) - set(merged_team_selections.keys())
-        if unassigned:
-            logger.warning(
-                "[build_task_graph] %d fragments have no matching agent in pool: %s",
-                len(unassigned),
-                unassigned,
-            )
-
         logger.info(
-            "[build_task_graph] Sansheng produced %d fragments across %d domains, %d cross-domain edges",
-            len(merged_requirements),
-            len(sansheng_result.domain_blueprints),
-            len(sansheng_result.cross_domain_edges),
+            f"[build_task_graph_from_requirement] Registered team members as candidates, "
+            f"total candidates: {len(orchestrator._candidates)}"
         )
 
+        plan = orchestrator.plan_strategy(
+            intent=intent,
+            acceptance=acceptance,
+        )
+        logger.info(
+            f"[build_task_graph_from_requirement] AA plan: "
+            f"rankings={len(plan.rankings)}, team_selections={len(plan.team_selections)}"
+        )
+    except Exception as e:
+        logger.warning(
+            f"[build_task_graph_from_requirement] AA plan_strategy failed: {e}, "
+            f"falling back to direct assignment"
+        )
         try:
             from observability.pubsub import publish_event
             publish_event(
                 tenant_id=str(project.tenant_id),
-                event_type="sansheng_plan",
-                data={
-                    "message": f"Sansheng plan: {len(merged_requirements)} fragments, "
-                               f"{len(sansheng_result.domain_blueprints)} domains",
-                    "domains": list(sansheng_result.domain_blueprints.keys()),
-                    "fragments": len(merged_requirements),
-                    "cross_domain_edges": len(sansheng_result.cross_domain_edges),
-                },
-                project_id=str(project.id),
-            )
-        except Exception:
-            pass
-
-        # Remove edges that create cycles (LLM-generated deps can have loops)
-        valid_nodes = set(merged_requirements.keys())
-        clean_edges = []
-        from collections import defaultdict, deque
-        _adj: dict[str, set[str]] = defaultdict(set)
-        for from_id, to_id in merged_edges:
-            if from_id not in valid_nodes or to_id not in valid_nodes:
-                continue
-            if from_id == to_id:
-                continue
-            # Check if adding this edge creates a cycle (to_id can already reach from_id)
-            # BFS from to_id in current graph
-            visited = set()
-            queue = deque([to_id])
-            creates_cycle = False
-            while queue:
-                node = queue.popleft()
-                if node == from_id:
-                    creates_cycle = True
-                    break
-                if node in visited:
-                    continue
-                visited.add(node)
-                queue.extend(_adj[node])
-            if not creates_cycle:
-                _adj[from_id].add(to_id)
-                clean_edges.append((from_id, to_id))
-            else:
-                logger.warning(
-                    "[build_task_graph] Dropped cyclic edge: %s → %s",
-                    from_id, to_id,
-                )
-        merged_edges = clean_edges
-
-        # rankings is empty — sansheng path uses team_selections for all assignments
-        graph = task_graph_builder.build(
-            requirements=merged_requirements,
-            rankings={},
-            edges=merged_edges,
-            team_selections=merged_team_selections,
-        )
-
-        # Build a plan-compatible object for serialization at the end of this function
-        class _SanshengPlan:
-            requirement_map = merged_requirements
-            rankings = {}
-            team_selections = merged_team_selections
-            edges = merged_edges
-        plan = _SanshengPlan()
-
-    else:
-        try:
-            plan = orchestrator.plan_strategy(
-                intent=intent,
-                acceptance=acceptance,
-            )
-            logger.info(
-                f"[build_task_graph_from_requirement] AA plan: "
-                f"rankings={len(plan.rankings)}, team_selections={len(plan.team_selections)}"
-            )
-        except Exception as e:
-            logger.warning(
-                f"[build_task_graph_from_requirement] AA plan_strategy failed: {e}, "
-                f"falling back to direct assignment"
-            )
-            try:
-                from observability.pubsub import publish_event
-                publish_event(
-                    tenant_id=str(project.tenant_id),
-                    event_type="aa_fallback",
-                    data={
-                        "message": (
-                            f"AA plan_strategy failed, falling back to direct assignment: {e}"
-                        ),
-                        "level": "warning",
-                        "source": "build_task_graph_from_requirement",
-                        "project_name": project.name,
-                    },
-                    project_id=str(project.id),
-                )
-            except Exception:
-                pass
-            plan = TaskGraphAdapter.assign_requirements_to_team_members(
-                project=project,
-                intent=intent,
-                acceptance=acceptance,
-            )
-
-        # 构建 TaskGraph（优先使用数据库中的依赖关系，否则使用 plan 中 LLM 分析的依赖）
-        db_edges = TaskGraphAdapter.build_dependency_edges(project)
-        edges = db_edges or plan.edges
-        try:
-            from observability.pubsub import publish_event
-            publish_event(
-                tenant_id=str(project.tenant_id),
-                event_type="dependency_analysis",
+                event_type="aa_fallback",
                 data={
                     "message": (
-                        f"Dependency edges resolved: db={len(db_edges)}, "
-                        f"plan={len(plan.edges)}, final={len(edges)}"
+                        f"AA plan_strategy failed, falling back to direct assignment: {e}"
                     ),
+                    "level": "warning",
                     "source": "build_task_graph_from_requirement",
-                    "db_edges": len(db_edges),
-                    "plan_edges": len(plan.edges),
-                    "final_edges": len(edges),
-                    "edges": [{"from": e[0], "to": e[1]} for e in edges],
+                    "project_name": project.name,
                 },
                 project_id=str(project.id),
             )
         except Exception:
             pass
-        graph = task_graph_builder.build(
-            requirements=plan.requirement_map,
-            rankings=plan.rankings,
-            edges=edges,
-            team_selections=plan.team_selections,
+        plan = TaskGraphAdapter.assign_requirements_to_team_members(
+            project=project,
+            intent=intent,
+            acceptance=acceptance,
         )
+
+    # 构建 TaskGraph（优先使用数据库中的依赖关系，否则使用 plan 中 LLM 分析的依赖）
+    db_edges = TaskGraphAdapter.build_dependency_edges(project)
+    edges = db_edges or plan.edges
+    try:
+        from observability.pubsub import publish_event
+        publish_event(
+            tenant_id=str(project.tenant_id),
+            event_type="dependency_analysis",
+            data={
+                "message": (
+                    f"Dependency edges resolved: db={len(db_edges)}, "
+                    f"plan={len(plan.edges)}, final={len(edges)}"
+                ),
+                "source": "build_task_graph_from_requirement",
+                "db_edges": len(db_edges),
+                "plan_edges": len(plan.edges),
+                "final_edges": len(edges),
+                "edges": [{"from": e[0], "to": e[1]} for e in edges],
+            },
+            project_id=str(project.id),
+        )
+    except Exception:
+        pass
+    graph = task_graph_builder.build(
+        requirements=plan.requirement_map,
+        rankings=plan.rankings,
+        edges=edges,
+        team_selections=plan.team_selections,
+    )
 
     # 序列化为可存储的状态
     # 构建 TeamMember agent_no → display_name 映射
