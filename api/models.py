@@ -574,7 +574,11 @@ class Department(models.Model):
 
     class Meta:
         unique_together = [("project", "name")]
+        verbose_name = "Department"
+        verbose_name_plural = "Departments"
+        ordering = ["name"]
 
+    # Use project_id instead of project.name to avoid an extra DB query.
     def __str__(self) -> str:
         return f"{self.project_id}:{self.name}"
 

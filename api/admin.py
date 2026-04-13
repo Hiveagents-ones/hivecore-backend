@@ -11,6 +11,7 @@ from .models import (
     AgentThinking,
     Conversation,
     DeliveryStandard,
+    Department,
     File,
     Folder,
     Message,
@@ -75,11 +76,19 @@ class DeliveryStandardAdmin(admin.ModelAdmin):
     content_preview.short_description = "Content"
 
 
+@admin.register(Department)
+class DepartmentAdmin(admin.ModelAdmin):
+    list_display = ["id", "project", "name", "description", "created_at"]
+    search_fields = ["name", "description"]
+    list_filter = ["project", "created_at"]
+    filter_horizontal = ["requirements"]
+
+
 @admin.register(TeamMember)
 class TeamMemberAdmin(admin.ModelAdmin):
-    list_display = ["id", "project", "agent", "role", "joined_at"]
+    list_display = ["id", "project", "agent", "role", "department", "is_dept_manager", "is_qa", "joined_at"]
     search_fields = ["role"]
-    list_filter = ["project", "joined_at"]
+    list_filter = ["project", "department", "is_dept_manager", "is_qa", "joined_at"]
 
 
 @admin.register(Task)
