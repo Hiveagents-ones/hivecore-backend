@@ -2596,6 +2596,46 @@ def _collect_team_members(project) -> list[dict]:
     return result
 
 
+def _build_dept_config(split_result: dict) -> dict:
+    """Convert domain splitter output to container config format.
+
+    Adds auto-generated dept_manager_id and qa_agent_id for each department.
+    Also adds a total_qa_agent_id.
+
+    Args:
+        split_result (`dict`):
+            Output from domain_splitter.split_into_departments().
+            Contains 'departments' list and 'cross_domain_deps' list.
+
+    Returns:
+        `dict`:
+            Dict with 'departments' (enriched), 'cross_domain_deps', and
+            'total_qa_agent_id'.
+    """
+    import re
+
+    departments = []
+    for dept in split_result.get("departments", []):
+        dept_name = dept["name"]
+        # Create safe slug from name for IDs
+        safe_name = dept_name.replace(" ", "-").lower()
+        # Remove non-ascii / non-word characters for ID safety
+        safe_name = re.sub(r"[^\w-]", "", safe_name) or f"dept-{len(departments)}"
+
+        enriched = {
+            **dept,
+            "dept_manager_id": f"dept-mgr-{safe_name}",
+            "qa_agent_id": f"qa-dept-{safe_name}",
+        }
+        departments.append(enriched)
+
+    return {
+        "departments": departments,
+        "cross_domain_deps": split_result.get("cross_domain_deps", []),
+        "total_qa_agent_id": "qa-total",
+    }
+
+
 def _collect_requirements_data(project) -> list[dict]:
     """Collect structured requirements for topology visualization."""
     result: list[dict] = []
