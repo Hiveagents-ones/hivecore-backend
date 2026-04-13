@@ -288,13 +288,20 @@ async def split_into_departments(
     for attempt in range(1, _MAX_RETRIES + 1):
         try:
             # Anthropic-compatible async client (DashScope endpoint)
+            # thinking=disabled avoids ThinkingBlock from Qwen models
             response = await llm_client.messages.create(
                 model=model,
                 max_tokens=2000,
                 system="你是项目管理专家，根据需求和团队成员进行部门划分。输出纯 JSON。",
                 messages=[{"role": "user", "content": prompt}],
+                thinking={"type": "disabled"},
             )
-            raw = response.content[0].text or ""
+            # Extract text from response (skip ThinkingBlock if present)
+            raw = ""
+            for block in response.content:
+                if getattr(block, "text", None):
+                    raw = block.text
+                    break
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "split_into_departments: LLM call failed on attempt %d/%d: %s",
