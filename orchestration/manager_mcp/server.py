@@ -207,7 +207,7 @@ async def report_to_orchestrator(
     event_type: str,
     payload: str = "{}",
 ) -> str:
-    """POST an event to the orchestrator's event bus.
+    """Write an event JSON file to the shared events directory.
 
     Args:
         event_type (`str`):
@@ -217,13 +217,10 @@ async def report_to_orchestrator(
 
     Returns:
         `str`:
-            JSON-serialised response from the orchestrator.
+            JSON-serialised result indicating success or error.
     """
-    import httpx
-
-    orchestrator_url = os.environ.get("ORCHESTRATOR_URL", "")
-    if not orchestrator_url:
-        return json.dumps({"error": "ORCHESTRATOR_URL not configured"})
+    import time
+    from pathlib import Path
 
     try:
         payload_dict = json.loads(payload)
@@ -231,53 +228,67 @@ async def report_to_orchestrator(
         payload_dict = {}
 
     dept_name = os.environ.get("DEPT_NAME", "")
-    event_body = {
+    events_dir = os.environ.get("EVENTS_DIR", "/workspace/shared/events")
+
+    ts = time.time()
+    fname = f"evt_{int(ts * 1000)}.json"
+    event_data = {
+        "source": dept_name,
         "event_type": event_type,
-        "dept": dept_name,
         "payload": payload_dict,
+        "target": "",
+        "timestamp": ts,
     }
-    url = f"{orchestrator_url.rstrip('/')}/events"
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(url, json=event_body)
-            response.raise_for_status()
-            return json.dumps(response.json())
+        path = Path(events_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / fname).write_text(json.dumps(event_data), encoding="utf-8")
+        return json.dumps({"status": "ok", "file": fname})
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"report_to_orchestrator failed: {exc}"})
 
 
 @mcp.tool()
 async def listen_cross_domain_events() -> str:
-    """Poll the orchestrator for cross-domain events addressed to this dept.
+    """Read cross-domain events from the shared events directory.
+
+    Reads all JSON files in the EVENTS_DIR directory and returns events
+    addressed to this department (target == DEPT_NAME) or broadcast
+    (target == "").
 
     Returns:
         `str`:
-            JSON-serialised list of pending events.
+            JSON-serialised list of matching events.
     """
-    import httpx
-
-    orchestrator_url = os.environ.get("ORCHESTRATOR_URL", "")
-    if not orchestrator_url:
-        return json.dumps({"error": "ORCHESTRATOR_URL not configured"})
+    from pathlib import Path
 
     dept_name = os.environ.get("DEPT_NAME", "")
-    url = f"{orchestrator_url.rstrip('/')}/events/subscribe"
-    params = {}
-    if dept_name:
-        params["dept"] = dept_name
+    events_dir = os.environ.get("EVENTS_DIR", "/workspace/shared/events")
 
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.get(url, params=params)
-            response.raise_for_status()
-            return json.dumps(response.json())
+        path = Path(events_dir)
+        if not path.exists():
+            return json.dumps([])
+
+        results = []
+        for fpath in sorted(path.glob("evt_*.json")):
+            try:
+                data = json.loads(fpath.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                continue
+            target = data.get("target", "")
+            # Include broadcast events or events addressed to this dept
+            if target == "" or target == dept_name:
+                results.append(data)
+
+        return json.dumps(results)
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"listen_cross_domain_events failed: {exc}"})
 
 
 @mcp.tool()
 async def send_peer_message(target_dept: str, message: str) -> str:
-    """Send a message to a peer department via the orchestrator's event bus.
+    """Send a message to a peer department by writing an event file.
 
     Args:
         target_dept (`str`):
@@ -287,28 +298,30 @@ async def send_peer_message(target_dept: str, message: str) -> str:
 
     Returns:
         `str`:
-            JSON-serialised response from the orchestrator.
+            JSON-serialised result indicating success or error.
     """
-    import httpx
-
-    orchestrator_url = os.environ.get("ORCHESTRATOR_URL", "")
-    if not orchestrator_url:
-        return json.dumps({"error": "ORCHESTRATOR_URL not configured"})
+    import time
+    from pathlib import Path
 
     dept_name = os.environ.get("DEPT_NAME", "")
-    event_body = {
+    events_dir = os.environ.get("EVENTS_DIR", "/workspace/shared/events")
+
+    ts = time.time()
+    fname = f"evt_{int(ts * 1000)}.json"
+    event_data = {
+        "source": dept_name,
         "event_type": "peer_message",
-        "dept": dept_name,
         "payload": {
             "target_dept": target_dept,
             "message": message,
         },
+        "target": target_dept,
+        "timestamp": ts,
     }
-    url = f"{orchestrator_url.rstrip('/')}/events"
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(url, json=event_body)
-            response.raise_for_status()
-            return json.dumps(response.json())
+        path = Path(events_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / fname).write_text(json.dumps(event_data), encoding="utf-8")
+        return json.dumps({"status": "ok", "file": fname})
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"send_peer_message failed: {exc}"})
