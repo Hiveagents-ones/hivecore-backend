@@ -254,10 +254,9 @@ async def split_into_departments(
         team_members (`list[dict[str, Any]]`):
             List of ``{"role": str, "name": str, "agent_id": str}`` dicts.
         llm_client:
-            An async-capable LLM client.  Must expose a
-            ``chat.completions.create`` (OpenAI-compatible) or equivalent
-            ``complete`` method.  The caller is responsible for passing the
-            right client.
+            Anthropic-compatible async client.  Must expose a
+            ``messages.create`` method (DashScope / Anthropic SDK style).
+            The caller is responsible for passing the right client.
         model (`str`):
             Model identifier string passed through to the LLM client.
 
@@ -286,13 +285,14 @@ async def split_into_departments(
     last_error: Exception | None = None
     for attempt in range(1, _MAX_RETRIES + 1):
         try:
-            # Support OpenAI-compatible async client
-            response = await llm_client.chat.completions.create(
+            # Anthropic-compatible async client (DashScope endpoint)
+            response = await llm_client.messages.create(
                 model=model,
+                max_tokens=2000,
+                system="你是项目管理专家，根据需求和团队成员进行部门划分。输出纯 JSON。",
                 messages=[{"role": "user", "content": prompt}],
-                temperature=0.2,
             )
-            raw = response.choices[0].message.content or ""
+            raw = response.content[0].text or ""
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "split_into_departments: LLM call failed on attempt %d/%d: %s",
