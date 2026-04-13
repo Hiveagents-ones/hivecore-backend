@@ -692,6 +692,55 @@ async def _execute_a2a_async(
 
             execution_round.task_graph_state = graph_data
 
+        # ── 3b. Auto-split requirements into departments ──────
+        # Runs LLM domain analysis and persists Department records.
+        # On failure, falls back to flat execution (no departments).
+        try:
+            requirements_data = container_config.get(
+                "requirements_data", _collect_requirements_data(project),
+            )
+            team_members_data = container_config.get(
+                "team_members", [],
+            )
+            if requirements_data and team_members_data:
+                from orchestration.domain_splitter import (
+                    split_into_departments,
+                    persist_departments,
+                )
+
+                import anthropic
+
+                llm_cfg = container_config.get("llm_config", {})
+                _split_client = anthropic.AsyncAnthropic(
+                    api_key=llm_cfg.get("anthropic_api_key", ""),
+                    base_url=llm_cfg.get("anthropic_base_url", ""),
+                )
+                _split_model = (
+                    container_config.get("consensus_model")
+                    or llm_cfg.get("model", "")
+                )
+                if _split_client and _split_model:
+                    split_result = await split_into_departments(
+                        requirements_data,
+                        team_members_data,
+                        llm_client=_split_client,
+                        model=_split_model,
+                    )
+                    persist_departments(project, split_result)
+                    container_config["departments"] = _build_dept_config(
+                        split_result,
+                    )
+                    logger.info(
+                        "Auto-split: %d departments for project %s",
+                        len(split_result["departments"]),
+                        project_id,
+                    )
+        except Exception:
+            logger.warning(
+                "Auto-split failed, falling back to flat execution",
+                exc_info=True,
+            )
+
         execution_round.execution_phase = "launching"
         execution_round.save(
             update_fields=["execution_phase"]

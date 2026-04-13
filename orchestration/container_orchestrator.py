@@ -3631,10 +3631,20 @@ class ContainerOrchestrator:
         Runs up to ``max_rounds`` iterations of:
             execute → merge → accept → (retry if score < 90%)
 
+        If the config contains ``departments``, delegates to
+        :meth:`run_hierarchical` for multi-department coordination.
+
         Returns:
             Result dict with keys: success, summary, acceptance,
             files, s3_keys, rounds, total_rounds.
         """
+        # Hierarchical management: delegate if departments configured
+        if self.config.get("departments"):
+            logger.info(
+                "run: departments detected, delegating to run_hierarchical",
+            )
+            return await self.run_hierarchical()
+
         # Phase A-1: Fetch data from API and build TaskGraph (new mode)
         # Or use pre-built graph_data from config (legacy mode)
         if "graph_data" in self.config:
