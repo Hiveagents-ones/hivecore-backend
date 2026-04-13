@@ -2411,3 +2411,96 @@ curl -sf http://localhost:$TARGET_PORT && echo "OK"
 - ❌ kill `$A2A_PORT` 端口的进程
 - ❌ `pkill -f uvicorn`（匹配所有 uvicorn 进程）
 """
+
+
+def create_dept_workspace(
+    base_dir: str,
+    dept_name: str,
+    agent_ids: list[str],
+    qa_agent_id: str,
+    *,
+    dept_config: dict | None = None,
+) -> dict[str, str]:
+    """Create directory structure for one department workspace.
+
+    Creates the following layout under *base_dir*::
+
+        {base_dir}/
+          shared/                    ← global shared (created if not exists)
+            contracts/
+            deliverables/
+            events/
+          dept-{dept_name}/          ← department workspace
+            repos/
+            deliverables/
+            shared/
+              contracts/
+              acceptance/
+            _agent-homes/
+              {agent_id_1}/
+              {agent_id_2}/
+              {qa_agent_id}/
+
+    If *dept_config* is provided, it is written as ``dept-config.json`` in the
+    department directory.
+
+    Args:
+        base_dir (`str`):
+            Root directory under which all workspaces are created.
+        dept_name (`str`):
+            Department name; the department directory will be named
+            ``dept-{dept_name}``.
+        agent_ids (`list[str]`):
+            IDs of work agents; each gets a home directory under
+            ``_agent-homes/``.
+        qa_agent_id (`str`):
+            ID of the QA agent; also gets a home directory under
+            ``_agent-homes/``.
+        dept_config (`dict | None`, optional):
+            Optional configuration dict.  When provided, written as
+            ``dept-config.json`` inside the department directory.
+
+    Returns:
+        `dict[str, str]`:
+            A dict with two keys:
+
+            - ``dept_dir``: absolute path to the department directory.
+            - ``shared_dir``: absolute path to the global shared directory.
+    """
+    import json as _json
+
+    base = Path(base_dir)
+
+    # Global shared directory
+    shared_dir = base / "shared"
+    for sub in ("contracts", "deliverables", "events"):
+        (shared_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    # Department directory
+    dept_dir = base / f"dept-{dept_name}"
+
+    # Department sub-directories
+    for sub in ("repos", "deliverables"):
+        (dept_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    # Department shared
+    for sub in ("contracts", "acceptance"):
+        (dept_dir / "shared" / sub).mkdir(parents=True, exist_ok=True)
+
+    # Agent home directories (work agents + QA agent)
+    agent_homes = dept_dir / "_agent-homes"
+    for agent_id in list(agent_ids) + [qa_agent_id]:
+        (agent_homes / agent_id).mkdir(parents=True, exist_ok=True)
+
+    # Optional department config
+    if dept_config is not None:
+        config_path = dept_dir / "dept-config.json"
+        config_path.write_text(
+            _json.dumps(dept_config, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    return {
+        "dept_dir": str(dept_dir),
+        "shared_dir": str(shared_dir),
+    }
