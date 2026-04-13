@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "split_into_departments",
+    "persist_departments",
     "_build_split_prompt",
     "_parse_split_result",
     "_assign_members_to_departments",
@@ -334,3 +335,59 @@ async def split_into_departments(
         f"split_into_departments: all {_MAX_RETRIES} LLM attempts failed. "
         f"Last error: {last_error}"
     )
+
+
+# ---------------------------------------------------------------------------
+# persist_departments  (DB integration)
+# ---------------------------------------------------------------------------
+
+
+def persist_departments(project: Any, split_result: dict) -> list:
+    """Persist department split result to database.
+
+    Clears existing departments, creates new ones from split_result.
+
+    Args:
+        project:
+            Django Project model instance.
+        split_result (`dict`):
+            Dict from split_into_departments() with ``'departments'`` and
+            ``'cross_domain_deps'`` keys.  Each department has: name,
+            description, requirement_ids, member_roles, agent_ids.
+
+    Returns:
+        `list`:
+            List of created Department model instances.
+    """
+    from api.models import Department, Requirement, TeamMember
+
+    # 1. Clear existing departments for this project
+    Department.objects.filter(project=project).delete()
+
+    created = []
+    for dept_data in split_result.get("departments", []):
+        # 2. Create department
+        dept = Department.objects.create(
+            project=project,
+            name=dept_data["name"],
+            description=dept_data.get("description", ""),
+        )
+
+        # 3. Link requirements (M2M) by ID
+        req_ids = dept_data.get("requirement_ids", [])
+        if req_ids:
+            reqs = Requirement.objects.filter(id__in=req_ids)
+            dept.requirements.set(reqs)
+
+        # 4. Link team members by matching agent_id to agent.agent_no or str(agent.id)
+        agent_ids = dept_data.get("agent_ids", [])
+        if agent_ids:
+            for tm in TeamMember.objects.filter(project=project).select_related("agent"):
+                agent_no = tm.agent.agent_no or str(tm.agent.id)
+                if agent_no in agent_ids or str(tm.agent.id) in agent_ids:
+                    tm.department = dept
+                    tm.save(update_fields=["department"])
+
+        created.append(dept)
+
+    return created
