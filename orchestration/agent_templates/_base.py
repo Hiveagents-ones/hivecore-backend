@@ -58,14 +58,18 @@ SECTION_SERVICE_MGMT = """\
 ## 服务管理（重要）
 
 你的容器中有两类进程：
-- **A2A Server**（端口 `$A2A_PORT`）— 系统进程，**绝对禁止 kill**
+- **A2A Server**（端口 `$A2A_PORT`，48000+ 范围）— 系统进程，**绝对禁止 kill**
 - **业务服务**（你自己启动的）— 可以安全重启
+
+业务服务端口选择：使用 3000-9999 范围（如 3000、5173、8000、8080）。
+**48000-48999 端口段为系统保留，禁止使用。**
 
 需要重启业务服务时，使用 **/restart-service** skill。
 **绝对禁止**：
-- `killall uvicorn`、`killall node` 等全局 kill 命令
+- `killall uvicorn`、`killall python3`、`killall node` 等全局 kill 命令
+- `pkill -f uvicorn` 等模式匹配 kill（会误杀 A2A）
 - 遍历 `/proc` kill 所有匹配进程
-- kill `$A2A_PORT` 端口的进程
+- 在 48000-48999 端口启动任何服务
 """
 
 SECTION_GIT = """\

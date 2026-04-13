@@ -870,7 +870,7 @@ class _A2AExecutor:
 
         Args:
             node_id: TaskGraph node ID.
-            agent_url: Agent A2A URL (e.g. http://127.0.0.1:8001).
+            agent_url: Agent A2A URL (e.g. http://127.0.0.1:48001).
             agent_role: Agent role name.
             context: Full task context string.
             metadata: Optional A2A message metadata (e.g. type=peer_query).
@@ -1039,7 +1039,7 @@ class _A2AExecutor:
         """Push tasks to an agent's task board via POST /taskboard/tasks.
 
         Args:
-            agent_url: Agent's base URL (e.g. http://127.0.0.1:8001).
+            agent_url: Agent's base URL (e.g. http://127.0.0.1:48001).
             tasks: List of task dicts with keys: task_id, description,
                 metadata, parent_task_id, etc.
 
@@ -1214,7 +1214,7 @@ class _A2AExecutor:
         per-task artifact so the orchestrator can update its topology.
 
         Args:
-            agent_url: Agent's A2A URL (e.g. ``http://127.0.0.1:8001``).
+            agent_url: Agent's A2A URL (e.g. ``http://127.0.0.1:48001``).
             agent_role: Agent role name.
             context: Supplementary context included in the A2A message.
             on_task_complete: ``async (task_id, data) -> None`` callback.
@@ -1246,98 +1246,143 @@ class _A2AExecutor:
 
         self.sse.on_agent_status("board", agent_role, "working", "Board execution started")
 
-        try:
-            if agent_url not in self._httpx_clients:
-                import httpx
-                self._httpx_clients[agent_url] = httpx.AsyncClient(
-                    timeout=1800  # board mode can run longer
-                )
-            http_client = self._httpx_clients[agent_url]
+        import httpx
 
-            resolver = A2ACardResolver(
-                httpx_client=http_client, base_url=agent_url
-            )
-            card = await resolver.get_agent_card()
-            client = A2AClient(
-                httpx_client=http_client, agent_card=card, url=agent_url
-            )
+        max_reconnects = 3
+        http_client = None
 
-            request = SendStreamingMessageRequest(
-                id=str(uuid.uuid4()),
-                params=MessageSendParams(
-                    message=Message(
-                        role=Role.user,
-                        parts=[Part(root=TextPart(text=context or "Execute your task board."))],
-                        messageId=str(uuid.uuid4()),
+        for attempt in range(max_reconnects + 1):
+            try:
+                # Board streaming needs its OWN httpx client with NO
+                # read timeout.  Board execution can take hours.
+                http_client = httpx.AsyncClient(
+                    timeout=httpx.Timeout(
+                        timeout=None,   # no overall / read timeout
+                        connect=30.0,   # 30s connect timeout only
                     ),
-                ),
-            )
+                )
 
-            async for event in client.send_message_streaming(request):
-                result = event.root
-                if hasattr(result, "error"):
-                    output["error"] = str(result.error)
-                    break
+                resolver = A2ACardResolver(
+                    httpx_client=http_client, base_url=agent_url
+                )
+                card = await resolver.get_agent_card()
+                client = A2AClient(
+                    httpx_client=http_client, agent_card=card, url=agent_url
+                )
 
-                inner = result.result
+                request = SendStreamingMessageRequest(
+                    id=str(uuid.uuid4()),
+                    params=MessageSendParams(
+                        message=Message(
+                            role=Role.user,
+                            parts=[Part(root=TextPart(text=context or "Execute your task board."))],
+                            messageId=str(uuid.uuid4()),
+                        ),
+                    ),
+                )
 
-                if isinstance(inner, TaskStatusUpdateEvent):
-                    state = inner.status.state.value
-                    msg_text = ""
-                    if inner.status.message and inner.status.message.parts:
-                        for part in inner.status.message.parts:
-                            root = (
-                                part.root if hasattr(part, "root") else part
-                            )
-                            if hasattr(root, "text"):
-                                msg_text += root.text
-                    self.sse.on_agent_status(
-                        "board", agent_role, state, msg_text
-                    )
+                async for event in client.send_message_streaming(request):
+                    result = event.root
+                    if hasattr(result, "error"):
+                        output["error"] = str(result.error)
+                        break
 
-                elif isinstance(inner, TaskArtifactUpdateEvent):
-                    artifact = inner.artifact
-                    art_data = _parse_artifact(artifact)
-                    art_id = art_data.get("artifact_id", "")
+                    inner = result.result
 
-                    if art_id.startswith("board-task-"):
-                        # Per-task completion artifact
-                        data = art_data.get("data", {})
-                        board_tid = data.get("board_task_id", "")
-                        task_success = data.get("success", False)
-                        output["task_results"].append(data)
-
-                        if board_tid:
-                            if task_success and on_task_complete:
-                                await on_task_complete(board_tid, data)
-                            elif not task_success and on_task_failed:
-                                await on_task_failed(board_tid, data)
-
-                    elif art_id == "board-summary":
-                        # Final summary
-                        data = art_data.get("data", {})
-                        output["usage"] = data.get("usage", {})
-                        output["task_results"] = (
-                            data.get("task_results", output["task_results"])
+                    if isinstance(inner, TaskStatusUpdateEvent):
+                        state = inner.status.state.value
+                        msg_text = ""
+                        if inner.status.message and inner.status.message.parts:
+                            for part in inner.status.message.parts:
+                                root = (
+                                    part.root if hasattr(part, "root") else part
+                                )
+                                if hasattr(root, "text"):
+                                    msg_text += root.text
+                        self.sse.on_agent_status(
+                            "board", agent_role, state, msg_text
                         )
 
-                elif isinstance(inner, Task):
-                    state = inner.status.state.value
-                    output["success"] = state == "completed"
-                    if not output["success"]:
-                        output["error"] = f"Board execution ended: {state}"
+                    elif isinstance(inner, TaskArtifactUpdateEvent):
+                        artifact = inner.artifact
+                        art_data = _parse_artifact(artifact)
+                        art_id = art_data.get("artifact_id", "")
 
-                elif isinstance(inner, Message):
-                    pass  # Final message — already captured in artifacts
+                        if art_id.startswith("board-task-"):
+                            data = art_data.get("data", {})
+                            board_tid = data.get("board_task_id", "")
+                            task_success = data.get("success", False)
+                            output["task_results"].append(data)
 
-            if not output["error"] and output["task_results"]:
-                output["success"] = all(
-                    r.get("success") for r in output["task_results"]
+                            if board_tid:
+                                if task_success and on_task_complete:
+                                    await on_task_complete(board_tid, data)
+                                elif not task_success and on_task_failed:
+                                    await on_task_failed(board_tid, data)
+
+                        elif art_id == "board-summary":
+                            data = art_data.get("data", {})
+                            output["usage"] = data.get("usage", {})
+                            output["task_results"] = (
+                                data.get("task_results", output["task_results"])
+                            )
+
+                    elif isinstance(inner, Task):
+                        state = inner.status.state.value
+                        output["success"] = state == "completed"
+                        if not output["success"]:
+                            output["error"] = f"Board execution ended: {state}"
+
+                    elif isinstance(inner, Message):
+                        pass
+
+                # Streaming ended normally — no reconnect needed
+                break
+
+            except Exception as exc:
+                await http_client.aclose()
+                http_client = None
+
+                # Reconnectable errors: TCP disconnect, A2A server
+                # restarting after agent's killall/pkill.
+                reconnectable = (
+                    "RemoteProtocolError" in type(exc).__name__
+                    or "RemoteProtocolError" in str(exc)
+                    or "ConnectionReset" in type(exc).__name__
+                    or "peer closed" in str(exc).lower()
                 )
+                if reconnectable and attempt < max_reconnects:
+                    wait = 5 * (attempt + 1)
+                    logger.warning(
+                        "[%s] Streaming disconnected (%s), "
+                        "reconnecting in %ds (attempt %d/%d, "
+                        "%d results so far)",
+                        agent_role, type(exc).__name__,
+                        wait, attempt + 1, max_reconnects,
+                        len(output["task_results"]),
+                    )
+                    await asyncio.sleep(wait)
+                    continue
 
-        except Exception as exc:
-            logger.exception("[%s] Board execution failed", agent_role)
-            output["error"] = str(exc)
+                logger.exception("[%s] Board execution failed", agent_role)
+                output["error"] = str(exc)
+                break
+
+        # Recompute success from actual per-task results
+        if output["task_results"]:
+            explicit_failures = [
+                r for r in output["task_results"]
+                if r.get("success") is False
+            ]
+            if (
+                len(explicit_failures) == 0
+                and len(output["task_results"]) > 0
+            ):
+                output["success"] = True
+                output["error"] = ""
+
+        if http_client:
+            await http_client.aclose()
 
         status = "completed" if output["success"] else "failed"
         self.sse.on_agent_status("board", agent_role, status, "")
@@ -7497,7 +7542,7 @@ class ContainerOrchestrator:
                         kwargs["system"] = system
                     resp = await asyncio.wait_for(
                         client.messages.create(**kwargs),
-                        timeout=90,
+                        timeout=180,
                     )
                     return " ".join(
                         b.text
@@ -7506,11 +7551,17 @@ class ContainerOrchestrator:
                     )
                 except Exception as exc:
                     err_str = str(exc)
-                    if "429" in err_str and attempt < max_retries - 1:
+                    retryable = (
+                        "429" in err_str
+                        or "timeout" in err_str.lower()
+                        or "TimeoutError" in type(exc).__name__
+                    )
+                    if retryable and attempt < max_retries - 1:
                         wait = 2 ** attempt + 1
                         logger.info(
-                            "Consensus: 429 rate limit, retry "
-                            "in %ds (attempt %d/%d)",
+                            "Consensus: %s, retry in %ds "
+                            "(attempt %d/%d)",
+                            type(exc).__name__,
                             wait, attempt + 1, max_retries,
                         )
                         await asyncio.sleep(wait)
@@ -7866,7 +7917,17 @@ class ContainerOrchestrator:
             "2. 针对每个分歧提出解决建议\n"
             "3. 如果没有分歧，直接输出共识\n\n"
             "**仓库拆分原则**：\n"
-            "- 按**部署单元**拆分：不同语言/运行时必须分仓库\n"
+            "- **每个独立运行的服务 = 一个仓库**。"
+            "能单独启动、有自己的端口和启动命令的就是一个服务\n"
+            "- **库/包不是服务**，不要拆成独立仓库。"
+            "容器内没有 npm registry / pip index，"
+            "跨仓库 import 不可用。共享代码放在使用方仓库内\n"
+            "- **同一技术栈的多个应用**（如 H5 + Admin）"
+            "放同一仓库、用子目录区分（apps/h5/、apps/admin/），"
+            "这样可以共享组件和配置\n"
+            "- 多个 Agent 写同一个仓库的**同一层目录**会导致"
+            "文件覆盖（如 package.json、config 互相覆盖）。"
+            "如果无法避免同目录写入，必须拆成独立仓库\n"
             "- API 定义放在后端仓库中，前端通过 api_contracts "
             "知道接口规范\n"
             "- 不要把 API 拆成独立仓库——API 属于后端\n\n"
@@ -8360,24 +8421,30 @@ class ContainerOrchestrator:
         )[:2000]
 
         async def _call_agent_plan_tool(
-            prompt: str, system: str,
+            prompt: str, system: str, *, label: str = "",
         ) -> dict | None:
-            """Call agent LLM with submit_plan tool (auto)."""
+            """Call agent LLM with submit_plan tool (auto).
+
+            No asyncio.wait_for timeout — complex frontend plans
+            with 20+ subtasks routinely need >120s for the LLM to
+            produce.  Timeout drops the plan silently, leaving the
+            agent with no subtasks → project missing entire frontend.
+            The underlying httpx client has its own default timeout
+            (~10min) as a safety net.
+            """
             max_retries = 3
+            messages: list[dict] = [
+                {"role": "user", "content": prompt},
+            ]
             for attempt in range(max_retries):
                 try:
-                    resp = await asyncio.wait_for(
-                        client.messages.create(
-                            model=model,
-                            max_tokens=4096,
-                            system=system,
-                            tools=[_plan_tool],
-                            tool_choice={"type": "auto"},
-                            messages=[
-                                {"role": "user", "content": prompt},
-                            ],
-                        ),
-                        timeout=90,
+                    resp = await client.messages.create(
+                        model=model,
+                        max_tokens=4096,
+                        system=system,
+                        tools=[_plan_tool],
+                        tool_choice={"type": "auto"},
+                        messages=messages,
                     )
                     for block in resp.content:
                         if block.type == "tool_use":
@@ -8385,25 +8452,59 @@ class ContainerOrchestrator:
                             if isinstance(data, str):
                                 data = json.loads(data)
                             return _unwrap_tool_input(data)
-                    # Fallback: extract from text if no tool_use
-                    text = " ".join(
+                    # No tool_use — retry with reminder
+                    text_reply = " ".join(
                         b.text for b in resp.content
-                        if b.type == "text"
+                        if hasattr(b, "text")
                     )
-                    if text:
-                        return self._parse_plan_output(text) or None
+                    logger.warning(
+                        "Plan tool call [%s]: no tool_use on attempt "
+                        "%d/%d, text=%r",
+                        label or "?", attempt + 1, max_retries,
+                        text_reply[:500],
+                    )
+                    if attempt < max_retries - 1:
+                        messages.append({
+                            "role": "assistant",
+                            "content": text_reply[:2000],
+                        })
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "你没有调用 submit_plan 工具。"
+                                "请不要用文字回答，必须调用 "
+                                "submit_plan 工具来提交你的执行计划。"
+                            ),
+                        })
+                        continue
+                    # Final fallback: parse text as plan
+                    if text_reply:
+                        parsed = self._parse_plan_output(text_reply)
+                        if parsed:
+                            return parsed
                     return None
                 except Exception as exc:
-                    if "429" in str(exc) and attempt < max_retries - 1:
+                    err_str = str(exc)
+                    retryable = (
+                        "429" in err_str
+                        or "timeout" in err_str.lower()
+                        or "TimeoutError" in type(exc).__name__
+                    )
+                    if retryable and attempt < max_retries - 1:
                         wait = 2 ** attempt + 1
-                        logger.info(
-                            "Plan tool call: 429, retry in %ds "
-                            "(%d/%d)", wait, attempt + 1, max_retries,
+                        logger.warning(
+                            "Plan tool call [%s]: %s on attempt "
+                            "%d/%d, retrying in %ds",
+                            label or "?",
+                            type(exc).__name__,
+                            attempt + 1, max_retries, wait,
                         )
                         await asyncio.sleep(wait)
                         continue
                     logger.warning(
-                        "Plan tool call failed: %r", exc, exc_info=True,
+                        "Plan tool call [%s] failed after %d "
+                        "attempts: %r",
+                        label or "?", attempt + 1, exc,
                     )
                     return None
             return None
@@ -8523,6 +8624,14 @@ class ContainerOrchestrator:
                 "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
                 "- 声明对其他 Agent 的依赖（dependencies_on_others）\n"
                 + _scaffold_hint +
+                "- **粒度约束**：\n"
+                "  - 第一个子任务仅限：创建项目骨架"
+                "（构建工具配置、目录结构、空入口文件）\n"
+                "  - 禁止在第一个子任务中实现业务逻辑、"
+                "创建模型、编写路由\n"
+                "  - 每个子任务涉及的文件不超过 8 个。"
+                "超过请拆成多个子任务\n"
+                "  - 每个子任务应有明确的、可独立验证的交付物\n"
                 "- 最后一个子任务必须是自验证：\n"
                 "  (a) **第一步**：写 /workspace/shared/"
                 "startup_{你的agent_id}.json\n"
@@ -8536,7 +8645,7 @@ class ContainerOrchestrator:
                 "创建你的执行计划。必须使用 submit_plan 工具。"
             )
             plan_data = await _call_agent_plan_tool(
-                prompt, system=system_prompt,
+                prompt, system=system_prompt, label=aid,
             )
             if plan_data:
                 summary = json.dumps(
@@ -8556,13 +8665,47 @@ class ContainerOrchestrator:
 
         agent_plans_data: dict[str, dict] = {}
         for aid, role, plan_data in plan_results:
-            if not plan_data or not plan_data.get("subtasks"):
+            if not plan_data:
+                logger.warning(
+                    "[Consensus] %s (%s) plan DROPPED: "
+                    "_call_agent_plan_tool returned None",
+                    aid, role,
+                )
+                continue
+            if not plan_data.get("subtasks"):
+                logger.warning(
+                    "[Consensus] %s (%s) plan DROPPED: "
+                    "empty subtasks. Keys: %s",
+                    aid, role, list(plan_data.keys()),
+                )
                 continue
             # Normalize subtasks: LLM may return JSON strings instead
             # of dicts (DashScope raw_arguments quirk).  Parse them
             # once here so all downstream code can assume dicts.
+            _raw_subtasks = plan_data["subtasks"]
+            if isinstance(_raw_subtasks, str):
+                try:
+                    _raw_subtasks = json.loads(_raw_subtasks)
+                except (json.JSONDecodeError, TypeError):
+                    logger.warning(
+                        "[Consensus] %s (%s) plan DROPPED: "
+                        "subtasks is unparseable string (%d chars)",
+                        aid, role, len(plan_data["subtasks"]),
+                    )
+                    continue
+                logger.info(
+                    "[Consensus] %s: subtasks was JSON string, "
+                    "parsed %d items", aid, len(_raw_subtasks),
+                )
+            if not isinstance(_raw_subtasks, list):
+                logger.warning(
+                    "[Consensus] %s (%s) plan DROPPED: "
+                    "subtasks type=%s (expected list)",
+                    aid, role, type(_raw_subtasks).__name__,
+                )
+                continue
             clean_subtasks = []
-            for st in plan_data["subtasks"]:
+            for st in _raw_subtasks:
                 if isinstance(st, str):
                     try:
                         st = json.loads(st)
@@ -8572,11 +8715,36 @@ class ContainerOrchestrator:
                     clean_subtasks.append(st)
             plan_data["subtasks"] = clean_subtasks
             if not clean_subtasks:
+                logger.warning(
+                    "[Consensus] %s (%s) plan DROPPED: "
+                    "all %d subtasks failed cleaning",
+                    aid, role, len(_raw_subtasks),
+                )
                 continue
             agent_plans_data[aid] = plan_data
+            # Backfill estimated_files from subtask-level files if
+            # the LLM truncated the top-level field (common with
+            # 20+ subtasks — the JSON is so long that estimated_files
+            # at the end gets cut off).
+            if not plan_data.get("estimated_files"):
+                all_files: set[str] = set()
+                for st in plan_data["subtasks"]:
+                    for f in st.get("files", []):
+                        if isinstance(f, str):
+                            all_files.add(f)
+                plan_data["estimated_files"] = sorted(all_files)
+            first_st = plan_data["subtasks"][0] if plan_data["subtasks"] else None
+            if first_st:
+                _first_files = first_st.get("files", [])
+                if len(_first_files) > 10:
+                    logger.warning(
+                        "[Plan] %s first subtask has %d files (>10), "
+                        "likely too coarse — init task may bleed",
+                        aid, len(_first_files),
+                    )
             logger.info(
-                "[Consensus] %s plan: %d subtasks, %d files",
-                role,
+                "[Consensus] %s (%s) plan: %d subtasks, %d files",
+                aid, role,
                 len(plan_data.get("subtasks", [])),
                 len(plan_data.get("estimated_files", [])),
             )
@@ -8757,20 +8925,21 @@ class ContainerOrchestrator:
                         "调整你的执行计划。"
                         "必须使用 submit_revised_plan 工具。"
                     )
+                    # No asyncio.wait_for — R5.5 review is critical
+                    # for file path normalization.  Retry on timeout
+                    # and no-tool_use, same as _call_agent_plan_tool.
+                    _messages: list[dict] = [
+                        {"role": "user", "content": _prompt},
+                    ]
                     for _attempt in range(3):
                         try:
-                            resp = await asyncio.wait_for(
-                                client.messages.create(
-                                    model=model,
-                                    max_tokens=4096,
-                                    system=_system,
-                                    tools=[_review_tool],
-                                    tool_choice={"type": "auto"},
-                                    messages=[
-                                        {"role": "user", "content": _prompt},
-                                    ],
-                                ),
-                                timeout=90,
+                            resp = await client.messages.create(
+                                model=model,
+                                max_tokens=4096,
+                                system=_system,
+                                tools=[_review_tool],
+                                tool_choice={"type": "auto"},
+                                messages=_messages,
                             )
                             for block in resp.content:
                                 if block.type == "tool_use":
@@ -8778,17 +8947,46 @@ class ContainerOrchestrator:
                                     if isinstance(data, str):
                                         data = json.loads(data)
                                     return _aid, _role, data
+                            # No tool_use — retry with reminder
+                            _txt = " ".join(
+                                b.text for b in resp.content
+                                if hasattr(b, "text")
+                            )
+                            if _attempt < 2:
+                                _messages.append({
+                                    "role": "assistant",
+                                    "content": _txt[:2000],
+                                })
+                                _messages.append({
+                                    "role": "user",
+                                    "content": (
+                                        "你没有调用 submit_revised_plan "
+                                        "工具。请必须调用它来提交。"
+                                    ),
+                                })
+                                continue
                             return _aid, _role, None
                         except Exception as exc:
-                            if (
-                                "429" in str(exc)
-                                and _attempt < 2
-                            ):
-                                await asyncio.sleep(2 ** _attempt + 1)
+                            err_str = str(exc)
+                            retryable = (
+                                "429" in err_str
+                                or "timeout" in err_str.lower()
+                                or "TimeoutError" in type(exc).__name__
+                            )
+                            if retryable and _attempt < 2:
+                                wait = 2 ** _attempt + 1
+                                logger.warning(
+                                    "Plan review [%s]: %s on attempt "
+                                    "%d/3, retrying in %ds",
+                                    _aid, type(exc).__name__,
+                                    _attempt + 1, wait,
+                                )
+                                await asyncio.sleep(wait)
                                 continue
                             logger.warning(
-                                "Plan review failed for %s: %r",
-                                _aid, exc,
+                                "Plan review failed for %s after %d "
+                                "attempts: %r",
+                                _aid, _attempt + 1, exc,
                             )
                             return _aid, _role, None
                     return _aid, _role, None
@@ -8889,17 +9087,31 @@ class ContainerOrchestrator:
                 try:
                     import re as _re
 
-                    dist_raw = await _call_llm(
-                        dist_prompt,
-                        system=(
-                            "你是项目经理。根据每个 Agent 的"
-                            "角色和仓库，将孤儿需求分配给最合适"
-                            "的 Agent。一个需求可以分配给多个 "
-                            "Agent（多对多）。"
-                        ),
-                    )
+                    dist_raw = None
+                    for _dist_attempt in range(3):
+                        try:
+                            dist_raw = await _call_llm(
+                                dist_prompt,
+                                system=(
+                                    "你是项目经理。根据每个 Agent 的"
+                                    "角色和仓库，将孤儿需求分配给最合适"
+                                    "的 Agent。一个需求可以分配给多个 "
+                                    "Agent（多对多）。"
+                                ),
+                            )
+                            break
+                        except Exception as _dist_exc:
+                            if _dist_attempt < 2:
+                                logger.warning(
+                                    "Orphan rescue LLM attempt %d failed: "
+                                    "%s, retrying...",
+                                    _dist_attempt + 1, _dist_exc,
+                                )
+                                await asyncio.sleep(2 ** _dist_attempt + 1)
+                            else:
+                                raise
                     _json_match = _re.search(
-                        r"\{[\s\S]*\}", dist_raw,
+                        r"\{[\s\S]*\}", dist_raw or "",
                     )
                     if not _json_match:
                         raise ValueError("No JSON in manager response")
@@ -8917,8 +9129,12 @@ class ContainerOrchestrator:
                                     orphan_req_map[rid] = rtxt
 
                     affected_agents: set[str] = set()
+                    _planless_agents: set[str] = set()
+                    _all_agent_ids = {
+                        ua["agent_id"] for ua in unique_agents
+                    }
                     for aid, req_ids in distribution.items():
-                        if aid not in agent_plans_data:
+                        if aid not in _all_agent_ids:
                             continue
                         for rid in req_ids:
                             if rid in orphan_req_map:
@@ -8926,6 +9142,15 @@ class ContainerOrchestrator:
                                     (rid, orphan_req_map[rid]),
                                 )
                                 affected_agents.add(aid)
+                                if aid not in agent_plans_data:
+                                    _planless_agents.add(aid)
+                    if _planless_agents:
+                        logger.info(
+                            "Orphan rescue: %d agent(s) have no plan, "
+                            "will create fresh plans: %s",
+                            len(_planless_agents),
+                            list(_planless_agents),
+                        )
 
                     if affected_agents:
                         logger.info(
@@ -8944,6 +9169,17 @@ class ContainerOrchestrator:
                         )
                         for aid, role, plan_data in replan_results:
                             if not plan_data:
+                                continue
+                            if aid in _planless_agents:
+                                # Agent had no plan — use the full
+                                # new plan directly.
+                                agent_plans_data[aid] = plan_data
+                                logger.info(
+                                    "Orphan rescue: %s got fresh plan "
+                                    "with %d subtask(s)",
+                                    aid,
+                                    len(plan_data.get("subtasks", [])),
+                                )
                                 continue
                             # Merge new subtasks into existing plan
                             existing = agent_plans_data.get(aid, {})

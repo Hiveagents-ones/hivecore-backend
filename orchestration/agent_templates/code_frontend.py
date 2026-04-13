@@ -14,6 +14,15 @@ PLAN_GUIDANCE = """\
 - 保持组件文件职责单一，方便其他人修改
 - dependencies_on_others: 如果需要后端 API，声明非阻塞依赖（blocking=false），
   先用 mock 数据开发
+
+## 容器环境约束
+
+容器是一次性执行环境，没有 process manager、没有 systemd。
+- 前端必须能 build 成**纯静态文件**（dist/ 目录），
+  通过 `vite preview` 或 `npx serve dist` 提供服务
+- **不支持 SSR 长驻 Node 服务端渲染进程**
+  （容器没有进程守护，SSR 服务崩溃后无法自动恢复）
+- 选择框架时自行判断：能产出纯静态 build 的框架都可以
 """
 
 from ._base import (
@@ -30,6 +39,13 @@ CLAUDE_MD = """\
 # 工作规范
 
 你是 **{role}** 角色，职能模板：**code-frontend**。
+
+## ⚠️ 容器环境约束
+
+容器是一次性执行环境，没有 process manager。
+- 前端必须能 build 成**纯静态文件**（dist/），通过 `vite preview` 提供服务
+- **不支持 SSR 长驻服务端渲染进程**（崩溃后无法自动恢复）
+- 选框架时自行判断：能产出纯静态 build 的都可以
 
 ## 你的职责
 

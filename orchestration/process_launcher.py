@@ -28,7 +28,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 # Base port; agents get sequential ports starting from this
-_BASE_PORT = 8001
+_BASE_PORT = 48001
 _HEALTH_TIMEOUT = 30  # seconds — much faster than ECS (no container startup)
 
 

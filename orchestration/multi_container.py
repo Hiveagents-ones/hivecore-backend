@@ -29,7 +29,7 @@ Agent-{i} mounts
 Note: Agents do **not** mount ``repos``.  They access bare repos via
 ``git://localhost:9418/`` (git daemon running on the orchestrator).
 
-Agent ports: ``8001 + i`` (agent-0 → 8001, agent-1 → 8002, …).
+Agent ports: ``48001 + i`` (agent-0 → 8001, agent-1 → 8002, …).
 """
 from __future__ import annotations
 
@@ -226,7 +226,7 @@ def _build_orchestrator_container(
     for i, cfg in enumerate(agent_configs):
         agent_id = cfg["agent_id"]
         sidecar_map[agent_id] = {
-            "port": 8001 + i,
+            "port": 48001 + i,
             "role": cfg["role"],
             "index": i,
             "ws_mount": f"/workspace/agent-{agent_id}",
@@ -262,7 +262,7 @@ def _build_agent_container(
 
     Args:
         index (`int`):
-            Zero-based index; determines port (``8001 + index``) and
+            Zero-based index; determines port (``48001 + index``) and
             volume names (``ws-{index}``, ``home-{index}``).
         agent_id (`str`):
             Unique agent identifier injected as ``AGENT_ID``.
@@ -288,7 +288,7 @@ def _build_agent_container(
         CreateContainerGroupRequestContainerVolumeMount as VolumeMount,
     )
 
-    port = 8001 + index
+    port = 48001 + index
 
     # ---- Mounts ----
     # Mount shared at /shared (NOT /workspace/shared/) to avoid
