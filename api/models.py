@@ -563,6 +563,22 @@ class DeliveryStandard(models.Model):
         return f"{self.content[:50]}..."
 
 
+class Department(models.Model):
+    """Department within a project for hierarchical management."""
+
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="departments")
+    name = models.CharField(max_length=100, verbose_name="Department name")
+    description = models.TextField(blank=True, default="")
+    requirements = models.ManyToManyField("Requirement", blank=True, related_name="departments")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = [("project", "name")]
+
+    def __str__(self) -> str:
+        return f"{self.project_id}:{self.name}"
+
+
 class TeamMember(models.Model):
     """Project team member (Agent assignment)."""
 
@@ -589,6 +605,12 @@ class TeamMember(models.Model):
     progress = models.IntegerField(default=0, verbose_name="Current progress")
     progress_total = models.IntegerField(default=100, verbose_name="Total progress")
     joined_at = models.DateTimeField(auto_now_add=True)
+    department = models.ForeignKey(
+        "Department", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="members", verbose_name="Assigned department",
+    )
+    is_dept_manager = models.BooleanField(default=False, verbose_name="Is department manager")
+    is_qa = models.BooleanField(default=False, verbose_name="Is QA agent")
 
     class Meta:
         verbose_name = "Team Member"
