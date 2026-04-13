@@ -144,3 +144,24 @@ class TestManagerA2AClient:
             "http://localhost:8101/health"
         )
         assert result is True
+
+
+# ---------------------------------------------------------------------------
+# Server tool registration
+# ---------------------------------------------------------------------------
+
+
+def test_server_tools_are_callable():
+    """All 7 tool functions exist and are callable."""
+    from orchestration.manager_mcp import server
+    tool_funcs = [
+        server.assign_task,
+        server.get_agent_status,
+        server.collect_deliverables,
+        server.trigger_qa,
+        server.report_to_orchestrator,
+        server.listen_cross_domain_events,
+        server.send_peer_message,
+    ]
+    for func in tool_funcs:
+        assert callable(func), f"{func.__name__} is not callable"
