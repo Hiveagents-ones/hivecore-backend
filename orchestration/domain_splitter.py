@@ -161,6 +161,7 @@ def _parse_split_result(raw: str) -> dict | None:
         logger.warning("_parse_split_result: missing 'departments' key in result")
         return None
 
+    data.setdefault("cross_domain_deps", [])
     return data
 
 
