@@ -4171,6 +4171,164 @@ class ContainerOrchestrator:
 
         return final_result
 
+    # ------------------------------------------------------------------
+    # Hierarchical orchestration (multi-department)
+
+    def _prepare_dept_workspaces(self) -> list[str]:
+        """Create workspace directories and write dept-config.json for each department.
+
+        Returns:
+            `list[str]`:
+                List of absolute department directory paths, one per department.
+        """
+        from orchestration.workspace_manager import create_dept_workspace
+
+        dept_config = self.config.get("departments", {})
+        departments = dept_config.get("departments", [])
+        dept_dirs = []
+
+        for dept in departments:
+            result = create_dept_workspace(
+                base_dir=getattr(self, '_workspace_dir', '/workspace'),
+                dept_name=dept["name"],
+                agent_ids=dept.get("agent_ids", []),
+                qa_agent_id=dept.get("qa_agent_id", ""),
+                dept_config={
+                    "name": dept["name"],
+                    "description": dept.get("description", ""),
+                    "requirements": dept.get("requirement_ids", []),
+                    "agents": dept.get("agent_ids", []),
+                    "qa_agent": dept.get("qa_agent_id", ""),
+                    "dept_manager": dept.get("dept_manager_id", ""),
+                    "cross_domain_deps": [
+                        d for d in dept_config.get("cross_domain_deps", [])
+                        if d.get("from_dept") == dept["name"]
+                        or d.get("to_dept") == dept["name"]
+                    ],
+                },
+            )
+            dept_dirs.append(result["dept_dir"])
+
+        return dept_dirs
+
+    async def run_hierarchical(self) -> dict:
+        """Run hierarchical management flow.
+
+        Phases:
+            1. Prepare workspaces and configs for each department
+            2. Start dept manager + agent + QA containers (placeholder)
+            3. Monitor department progress via file-based event bus
+            4. Run total QA when all departments complete (placeholder)
+            5. Handle total fix rounds if needed
+
+        Returns:
+            `dict`:
+                Result dict from total QA with at least ``score`` and
+                ``status`` keys.
+        """
+        import time
+        from orchestration.event_bus import EventBus
+
+        dept_config = self.config.get("departments", {})
+        departments = dept_config.get("departments", [])
+        dept_names = {d["name"] for d in departments}
+
+        logger.info(
+            "run_hierarchical: %d departments: %s",
+            len(departments), dept_names,
+        )
+
+        # Phase 1: Prepare workspaces
+        dept_dirs = self._prepare_dept_workspaces()
+
+        # Init event bus with file persistence
+        workspace = getattr(self, '_workspace_dir', '/workspace')
+        self._event_bus = EventBus(
+            events_dir=os.path.join(workspace, "shared", "events"),
+            claims_dir=os.path.join(workspace, "shared", "claims"),
+        )
+
+        # Phase 2: Start containers (placeholder)
+        await self._start_hierarchical_containers(departments)
+
+        # Phase 3: Monitor department progress
+        max_wait = 3600 * 2  # 2 hours
+        poll_interval = 15
+        start = time.time()
+
+        while time.time() - start < max_wait:
+            new_events = self._event_bus.scan_events()
+            if new_events:
+                logger.info("run_hierarchical: %d new events", new_events)
+
+            if self._event_bus.all_departments_complete(dept_names):
+                logger.info("run_hierarchical: all departments complete")
+                break
+
+            await asyncio.sleep(poll_interval)
+        else:
+            logger.warning("run_hierarchical: timeout after %ds", max_wait)
+
+        # Phase 4: Total QA
+        total_result = await self._run_total_qa()
+
+        # Phase 5: Fix rounds
+        max_fix = self.config.get("max_total_rounds", 2)
+        for fix_num in range(max_fix):
+            if total_result.get("score", 0) >= 0.9:
+                break
+            logger.info("run_hierarchical: total fix round %d", fix_num + 1)
+            await self._run_total_fix_round(total_result)
+            self._event_bus.reset_completion()
+
+            fix_start = time.time()
+            while time.time() - fix_start < max_wait:
+                self._event_bus.scan_events()
+                if self._event_bus.all_departments_complete(dept_names):
+                    break
+                await asyncio.sleep(poll_interval)
+
+            total_result = await self._run_total_qa()
+
+        logger.info(
+            "run_hierarchical: done, score=%.2f",
+            total_result.get("score", 0),
+        )
+        return total_result
+
+    async def _start_hierarchical_containers(
+        self, departments: list[dict]
+    ) -> None:
+        """Start dept manager, agent, and QA containers. Placeholder.
+
+        Args:
+            departments (`list[dict]`):
+                List of department config dicts.
+        """
+        logger.info(
+            "_start_hierarchical_containers: %d depts (placeholder)",
+            len(departments),
+        )
+
+    async def _run_total_qa(self) -> dict:
+        """Run total QA across all departments. Placeholder.
+
+        Returns:
+            `dict`:
+                Result dict with ``score`` and ``status`` keys.
+        """
+        logger.info("_run_total_qa: placeholder — returning passed")
+        return {"score": 1.0, "status": "passed"}
+
+    async def _run_total_fix_round(self, qa_result: dict) -> None:
+        """Publish fix requests to departments. Placeholder.
+
+        Args:
+            qa_result (`dict`):
+                QA result dict from the previous total QA run.
+        """
+        logger.info("_run_total_fix_round: placeholder")
+
     async def _execute_single_round(
         self,
         graph_data: dict,
