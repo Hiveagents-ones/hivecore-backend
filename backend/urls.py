@@ -77,6 +77,8 @@ urlpatterns = [
     path('api/v1/agents/batch-create-metaso/', BatchCreateMetasoAgentView.as_view(), name='agents-batch-create-metaso'),
     # Admin API (cross-tenant, requires is_staff)
     path('api/admin/', include('admin_api.urls')),
+    # Core utilities (error codes, etc.)
+    path('api/v1/', include('core.urls')),
     # API endpoints (includes with routers)
     path('api/v1/', include('api.urls')),
     path('api/v1/tenant/', include('tenants.urls')),

@@ -31,6 +31,7 @@ INSTALLED_APPS = [
     "execution",
     "authentication",
     "admin_api",
+    "core",
 ]
 
 DATABASES = {
@@ -62,7 +63,11 @@ TEMPLATES = [
     },
 ]
 
+ROOT_URLCONF = "backend.urls"
+
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+REST_FRAMEWORK = {}
 
 # Disable logging noise
 LOGGING = {
