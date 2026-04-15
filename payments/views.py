@@ -21,6 +21,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from core._exceptions import BusinessError
 from .models import PaymentOrder
 from .serializers import (
     CreateOrderSerializer,
@@ -65,10 +66,7 @@ class CreateOrderView(APIView):
         # Get tenant from request (set by TenantMiddleware)
         tenant = getattr(request, 'tenant', None)
         if not tenant:
-            return Response(
-                {'error': 'Tenant not found.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990006)
 
         # Calculate USD amount
         exchange_rate = getattr(
@@ -122,18 +120,12 @@ class CreateOrderView(APIView):
                 order.qr_code_url = pay_url
                 order.save(update_fields=['qr_code_url', 'updated_at'])
             elif payment_method == 'wechat':
-                return Response(
-                    {'error': 'WeChat Pay is not yet available.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+                raise BusinessError(4090005)
         except Exception as e:
             logger.error(f"[Payment] SDK call failed for {order_no}: {e}")
             order.status = PaymentOrder.Status.FAILED
             order.save(update_fields=['status', 'updated_at'])
-            return Response(
-                {'error': 'Failed to create payment. Please try again.'},
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
+            raise BusinessError(5090001) from e
 
         return Response(
             PaymentOrderSerializer(order).data,
@@ -368,10 +360,7 @@ class OrderStatusView(APIView):
         """
         tenant = getattr(request, 'tenant', None)
         if not tenant:
-            return Response(
-                {'error': 'Tenant not found.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990006)
 
         try:
             order = PaymentOrder.objects.get(
@@ -379,10 +368,7 @@ class OrderStatusView(APIView):
                 tenant=tenant,
             )
         except PaymentOrder.DoesNotExist:
-            return Response(
-                {'error': 'Order not found.'},
-                status=status.HTTP_404_NOT_FOUND,
-            )
+            raise BusinessError(4090006)
 
         # Auto-expire if past expiration time
         if order.status == PaymentOrder.Status.PENDING and order.is_expired:
