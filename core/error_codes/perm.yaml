@@ -1,0 +1,65 @@
+"4030001":
+  module: PERM
+  type: error
+  http_status: 403
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "无权限访问该项目"
+      resolution: "请联系项目管理员申请权限"
+    en:
+      message: "No permission to view this project"
+      resolution: "Contact the project admin to request access"
+  ui_hint:
+    action: redirect
+    redirect_to: "/projects"
+    retry_after: ~
+
+"4030002":
+  module: PERM
+  type: error
+  http_status: 403
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "无权限使用该 Agent"
+      resolution: "请联系管理员申请权限"
+    en:
+      message: "No permission to use this Agent"
+      resolution: "Contact the admin to request access"
+  ui_hint:
+    action: redirect
+    redirect_to: "/agents"
+    retry_after: ~
+
+"4030003":
+  module: PERM
+  type: error
+  http_status: 403
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "无权限执行该操作"
+      resolution: "请联系管理员申请权限"
+    en:
+      message: "No permission to perform this action"
+      resolution: "Contact the admin to request access"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~

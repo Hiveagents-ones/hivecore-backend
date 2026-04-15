@@ -42,6 +42,50 @@
     redirect_to: "/login"
     retry_after: ~
 
+"4010003":
+  module: AUTH
+  type: error
+  http_status: 401
+  level: INFO
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "登录已过期，请重新登录"
+      resolution: "跳转登录页重新登录"
+    en:
+      message: "Session expired, please log in again"
+      resolution: "Redirect to login page"
+  ui_hint:
+    action: redirect
+    redirect_to: "/login"
+    retry_after: ~
+
+"4010004":
+  module: AUTH
+  type: error
+  http_status: 401
+  level: INFO
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "您的账号已在其他设备登录"
+      resolution: "如非本人操作请及时修改密码"
+    en:
+      message: "Your account is logged in on another device"
+      resolution: "Change your password if this was not you"
+  ui_hint:
+    action: modal
+    redirect_to: ~
+    retry_after: ~
+
 "4010005":
   module: AUTH
   type: error
@@ -61,5 +105,225 @@
       resolution: "Re-enter password or reset it"
   ui_hint:
     action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4010006":
+  module: AUTH
+  type: error
+  http_status: 400
+  level: DEBUG
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "图形验证码错误"
+      resolution: "请点击刷新验证码后重新输入"
+    en:
+      message: "Incorrect captcha"
+      resolution: "Click to refresh captcha and try again"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4010007":
+  module: AUTH
+  type: error
+  http_status: 400
+  level: DEBUG
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "图形验证码已过期"
+      resolution: "请点击刷新验证码后重新输入"
+    en:
+      message: "Captcha expired"
+      resolution: "Click to refresh captcha and try again"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4010008":
+  module: AUTH
+  type: error
+  http_status: 400
+  level: DEBUG
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "验证码错误"
+      resolution: "请重新输入验证码"
+    en:
+      message: "Incorrect verification code"
+      resolution: "Please re-enter the verification code"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4010009":
+  module: AUTH
+  type: error
+  http_status: 400
+  level: DEBUG
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "验证码已过期"
+      resolution: "请重新获取验证码"
+    en:
+      message: "Verification code expired"
+      resolution: "Please request a new verification code"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4010010":
+  module: AUTH
+  type: error
+  http_status: 403
+  level: ERROR
+  retryable: false
+  alert: true
+  alert_threshold: "5min > 3"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "密码错误次数过多，账号已锁定 15 分钟"
+      resolution: "请 15 分钟后再试或找回密码"
+    en:
+      message: "Too many failed attempts, account locked for 15 minutes"
+      resolution: "Wait 15 minutes or reset your password"
+  ui_hint:
+    action: modal
+    redirect_to: ~
+    retry_after: ~
+
+"4010011":
+  module: AUTH
+  type: error
+  http_status: 403
+  level: ERROR
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "账号已被禁用"
+      resolution: "请联系客服了解详情"
+    en:
+      message: "Account has been disabled"
+      resolution: "Contact support for details"
+  ui_hint:
+    action: modal
+    redirect_to: ~
+    retry_after: ~
+
+"4010012":
+  module: AUTH
+  type: error
+  http_status: 403
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "账号未激活"
+      resolution: "请先完成激活流程"
+    en:
+      message: "Account not activated"
+      resolution: "Please complete the activation process"
+  ui_hint:
+    action: redirect
+    redirect_to: "/activate"
+    retry_after: ~
+
+"4010013":
+  module: AUTH
+  type: error
+  http_status: 403
+  level: WARN
+  retryable: false
+  alert: true
+  alert_threshold: "5min > 10"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "当前 IP 访问受限"
+      resolution: "请联系管理员解除限制"
+    en:
+      message: "Access restricted from your IP"
+      resolution: "Contact administrator to lift the restriction"
+  ui_hint:
+    action: modal
+    redirect_to: ~
+    retry_after: ~
+
+"4010014":
+  module: AUTH
+  type: error
+  http_status: 429
+  level: WARN
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "短信发送过于频繁，请稍后再试"
+      resolution: "请等待 60 秒后重新发送"
+    en:
+      message: "SMS rate limit reached, please wait"
+      resolution: "Wait 60 seconds before requesting again"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: 60
+
+"4010015":
+  module: AUTH
+  type: error
+  http_status: 429
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "今日短信发送次数已达上限"
+      resolution: "请明天再试或使用其他验证方式"
+    en:
+      message: "Daily SMS limit reached"
+      resolution: "Try again tomorrow or use another verification method"
+  ui_hint:
+    action: modal
     redirect_to: ~
     retry_after: ~

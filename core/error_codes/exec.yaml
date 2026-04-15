@@ -1,0 +1,241 @@
+"4070001":
+  module: EXEC
+  type: error
+  http_status: 404
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "依赖资源缺失"
+      resolution: "请检查资源是否存在"
+    en:
+      message: "Required resource not found"
+      resolution: "Check that the resource exists"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4070002":
+  module: EXEC
+  type: warning
+  http_status: 422
+  level: INFO
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "任务等待用户补充信息"
+      resolution: "请根据提示补充所需信息"
+    en:
+      message: "Task is waiting for user input"
+      resolution: "Provide the requested information"
+  ui_hint:
+    action: modal
+    redirect_to: ~
+    retry_after: ~
+
+"2070001":
+  module: EXEC
+  type: status
+  http_status: ~
+  level: INFO
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "任务已取消"
+      resolution: "如需继续，请重新提交任务"
+    en:
+      message: "Task cancelled"
+      resolution: "Resubmit the task if needed"
+  ui_hint:
+    action: none
+    redirect_to: ~
+    retry_after: ~
+
+"2070002":
+  module: EXEC
+  type: status
+  http_status: ~
+  level: INFO
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "任务排队中"
+      resolution: "请耐心等待"
+    en:
+      message: "Task queued"
+      resolution: "Please wait"
+  ui_hint:
+    action: none
+    redirect_to: ~
+    retry_after: ~
+
+"5070001":
+  module: EXEC
+  type: error
+  http_status: 503
+  level: ERROR
+  retryable: true
+  alert: true
+  alert_threshold: "5min > 3"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "任务执行超时"
+      resolution: "请稍后重试"
+    en:
+      message: "Task timed out"
+      resolution: "Please try again later"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: ~
+
+"5070002":
+  module: EXEC
+  type: error
+  http_status: 500
+  level: ERROR
+  retryable: true
+  alert: true
+  alert_threshold: "5min > 3"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "任务执行失败"
+      resolution: "请稍后重试"
+    en:
+      message: "Task execution failed"
+      resolution: "Please try again later"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: ~
+
+"5070003":
+  module: EXEC
+  type: error
+  http_status: 502
+  level: ERROR
+  retryable: true
+  alert: true
+  alert_threshold: "5min > 5"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "AI 服务暂时不可用"
+      resolution: "请稍后重试"
+    en:
+      message: "AI service unavailable"
+      resolution: "Please try again later"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: ~
+
+"5070004":
+  module: EXEC
+  type: error
+  http_status: 429
+  level: WARN
+  retryable: true
+  alert: true
+  alert_threshold: "5min > 20"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "AI 服务繁忙，请稍后再试"
+      resolution: "请等待 60 秒后重试"
+    en:
+      message: "AI service busy, please wait"
+      resolution: "Wait 60 seconds before retrying"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: 60
+
+"5070005":
+  module: EXEC
+  type: error
+  http_status: 503
+  level: ERROR
+  retryable: true
+  alert: true
+  alert_threshold: "5min > 3"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "计算资源不足"
+      resolution: "请稍后重试"
+    en:
+      message: "Compute resources unavailable"
+      resolution: "Please try again later"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: ~
+
+"5070006":
+  module: EXEC
+  type: error
+  http_status: 502
+  level: ERROR
+  retryable: true
+  alert: true
+  alert_threshold: "5min > 5"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "工具服务连接异常"
+      resolution: "请稍后重试"
+    en:
+      message: "Tool service connection failed"
+      resolution: "Please try again later"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: ~
+
+"5070007":
+  module: EXEC
+  type: error
+  http_status: 503
+  level: FATAL
+  retryable: false
+  alert: true
+  alert_threshold: "1min > 1"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "任务队列服务不可用"
+      resolution: "请联系管理员"
+    en:
+      message: "Task queue service unavailable"
+      resolution: "Contact the administrator"
+  ui_hint:
+    action: none
+    redirect_to: ~
+    retry_after: ~

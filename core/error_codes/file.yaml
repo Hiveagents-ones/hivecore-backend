@@ -1,0 +1,158 @@
+"4040001":
+  module: FILE
+  type: error
+  http_status: 400
+  level: INFO
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params:
+    - tier
+    - limit
+  i18n:
+    zh:
+      message: "单文件不能超过{limit}，当前套餐：{tier}"
+      resolution: "请压缩文件或升级套餐"
+    en:
+      message: "File exceeds the {limit} limit for {tier} plan"
+      resolution: "Compress the file or upgrade your plan"
+  ui_hint:
+    action: modal
+    redirect_to: ~
+    retry_after: ~
+
+"4040002":
+  module: FILE
+  type: error
+  http_status: 400
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "不支持该文件类型"
+      resolution: "请上传支持的文件格式"
+    en:
+      message: "Unsupported file type"
+      resolution: "Please upload a supported file format"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4040003":
+  module: FILE
+  type: error
+  http_status: 422
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params:
+    - used
+    - total
+  i18n:
+    zh:
+      message: "存储空间已满，已用 {used}/{total}"
+      resolution: "请清理文件或升级套餐"
+    en:
+      message: "Storage full, {used}/{total} used"
+      resolution: "Free up space or upgrade your plan"
+  ui_hint:
+    action: modal
+    redirect_to: ~
+    retry_after: ~
+
+"4040004":
+  module: FILE
+  type: error
+  http_status: 400
+  level: DEBUG
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "文件名包含非法字符"
+      resolution: "请修改文件名后重新上传"
+    en:
+      message: "Filename contains invalid characters"
+      resolution: "Rename the file and try again"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4040005":
+  module: FILE
+  type: error
+  http_status: 409
+  level: DEBUG
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params:
+    - filename
+  i18n:
+    zh:
+      message: "文件 {filename} 已存在"
+      resolution: "请重命名文件或选择覆盖"
+    en:
+      message: "File {filename} already exists"
+      resolution: "Rename the file or choose to overwrite"
+  ui_hint:
+    action: modal
+    redirect_to: ~
+    retry_after: ~
+
+"5040001":
+  module: FILE
+  type: error
+  http_status: 502
+  level: ERROR
+  retryable: true
+  alert: true
+  alert_threshold: "5min > 10"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "文件上传失败"
+      resolution: "请稍后重试"
+    en:
+      message: "File upload failed"
+      resolution: "Please try again later"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: ~
+
+"5040002":
+  module: FILE
+  type: error
+  http_status: 502
+  level: DEBUG
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "上传过程中网络中断"
+      resolution: "请检查网络后重试"
+    en:
+      message: "Network error during upload"
+      resolution: "Check your network and try again"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: ~

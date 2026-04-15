@@ -1,0 +1,153 @@
+"4990001":
+  module: SYS
+  type: error
+  http_status: 429
+  level: WARN
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "请求过于频繁，请稍后再试"
+      resolution: "请等待 60 秒后重试"
+    en:
+      message: "Too many requests, please slow down"
+      resolution: "Wait 60 seconds before retrying"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: 60
+
+"4990002":
+  module: SYS
+  type: error
+  http_status: 413
+  level: INFO
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "请求体过大"
+      resolution: "请减小请求内容后重试"
+    en:
+      message: "Request too large"
+      resolution: "Reduce the request size and try again"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4990003":
+  module: SYS
+  type: error
+  http_status: 404
+  level: INFO
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "资源不存在"
+      resolution: "请检查请求地址"
+    en:
+      message: "Resource not found"
+      resolution: "Check the request URL"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"5990001":
+  module: SYS
+  type: error
+  http_status: 503
+  level: WARN
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "服务维护中，请稍后访问"
+      resolution: "预计很快恢复，请稍后再试"
+    en:
+      message: "Service under maintenance"
+      resolution: "Expected to resume shortly, please try later"
+  ui_hint:
+    action: modal
+    redirect_to: ~
+    retry_after: ~
+
+"5990002":
+  module: SYS
+  type: error
+  http_status: 500
+  level: FATAL
+  retryable: false
+  alert: true
+  alert_threshold: "1min > 1"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "数据库连接异常"
+      resolution: "请联系管理员"
+    en:
+      message: "Database connection error"
+      resolution: "Contact the administrator"
+  ui_hint:
+    action: none
+    redirect_to: ~
+    retry_after: ~
+
+"5990003":
+  module: SYS
+  type: error
+  http_status: 500
+  level: FATAL
+  retryable: false
+  alert: true
+  alert_threshold: "1min > 1"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "Redis 连接异常"
+      resolution: "请联系管理员"
+    en:
+      message: "Redis connection error"
+      resolution: "Contact the administrator"
+  ui_hint:
+    action: none
+    redirect_to: ~
+    retry_after: ~
+
+"5990004":
+  module: SYS
+  type: error
+  http_status: 502
+  level: WARN
+  retryable: true
+  alert: true
+  alert_threshold: "5min > 5"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "短信服务故障"
+      resolution: "请稍后重试或使用其他验证方式"
+    en:
+      message: "SMS service error"
+      resolution: "Try again later or use another verification method"
+  ui_hint:
+    action: none
+    redirect_to: ~
+    retry_after: ~

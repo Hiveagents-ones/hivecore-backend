@@ -1,0 +1,87 @@
+"4060001":
+  module: TEAM
+  type: warning
+  http_status: 422
+  level: INFO
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "未找到匹配的 Agent"
+      resolution: "请调整需求描述后重试"
+    en:
+      message: "No matching Agent found"
+      resolution: "Adjust your requirements and try again"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4060002":
+  module: TEAM
+  type: error
+  http_status: 409
+  level: DEBUG
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "Agent 名称已存在"
+      resolution: "请使用其他名称"
+    en:
+      message: "Agent name already exists"
+      resolution: "Please use a different name"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4060003":
+  module: TEAM
+  type: error
+  http_status: 422
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "Agent 数量已达上限"
+      resolution: "请删除不需要的 Agent 或升级套餐"
+    en:
+      message: "Agent limit reached"
+      resolution: "Delete unused Agents or upgrade your plan"
+  ui_hint:
+    action: modal
+    redirect_to: ~
+    retry_after: ~
+
+"5060001":
+  module: TEAM
+  type: error
+  http_status: 500
+  level: ERROR
+  retryable: true
+  alert: true
+  alert_threshold: "5min > 5"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "团队组建超时"
+      resolution: "请稍后重试"
+    en:
+      message: "Team assembly timed out"
+      resolution: "Please try again later"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: ~

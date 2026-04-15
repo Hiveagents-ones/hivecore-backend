@@ -1,0 +1,131 @@
+"4020001":
+  module: REG
+  type: error
+  http_status: 409
+  level: DEBUG
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "该手机号/邮箱已注册"
+      resolution: "请直接登录或使用其他手机号/邮箱"
+    en:
+      message: "This phone number/email is already registered"
+      resolution: "Log in directly or use a different phone/email"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4020002":
+  module: REG
+  type: error
+  http_status: 400
+  level: DEBUG
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "密码强度不足"
+      resolution: "密码需包含大小写字母、数字，且长度不少于 8 位"
+    en:
+      message: "Password too weak"
+      resolution: "Password must include uppercase, lowercase, digits, and be at least 8 characters"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4020003":
+  module: REG
+  type: error
+  http_status: 400
+  level: DEBUG
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "注册验证码错误"
+      resolution: "请重新输入验证码"
+    en:
+      message: "Incorrect verification code"
+      resolution: "Please re-enter the verification code"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4020004":
+  module: REG
+  type: error
+  http_status: 400
+  level: DEBUG
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "注册验证码已过期"
+      resolution: "请重新获取验证码"
+    en:
+      message: "Verification code expired"
+      resolution: "Please request a new verification code"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4020005":
+  module: REG
+  type: error
+  http_status: 400
+  level: INFO
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "激活链接已过期"
+      resolution: "请重新发送激活邮件"
+    en:
+      message: "Activation link expired"
+      resolution: "Please request a new activation email"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4020006":
+  module: REG
+  type: error
+  http_status: 400
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "激活链接无效"
+      resolution: "请检查链接是否正确或重新发送激活邮件"
+    en:
+      message: "Invalid activation link"
+      resolution: "Check the link or request a new activation email"
+  ui_hint:
+    action: modal
+    redirect_to: ~
+    retry_after: ~

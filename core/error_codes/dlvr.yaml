@@ -1,0 +1,65 @@
+"4080001":
+  module: DLVR
+  type: error
+  http_status: 404
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "交付文件已删除或已过期"
+      resolution: "请联系项目负责人重新生成"
+    en:
+      message: "Delivery file not found or expired"
+      resolution: "Contact the project owner to regenerate"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4080002":
+  module: DLVR
+  type: error
+  http_status: 403
+  level: INFO
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "下载链接已过期"
+      resolution: "请重新获取下载链接"
+    en:
+      message: "Download link expired"
+      resolution: "Request a new download link"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: ~
+
+"2080001":
+  module: DLVR
+  type: status
+  http_status: 202
+  level: INFO
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "文件打包中，请稍候"
+      resolution: "预计 10 秒后完成"
+    en:
+      message: "Packaging files, please wait"
+      resolution: "Expected to complete in 10 seconds"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: 10

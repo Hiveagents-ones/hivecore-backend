@@ -1,0 +1,131 @@
+"4090001":
+  module: PAY
+  type: error
+  http_status: 400
+  level: ERROR
+  retryable: false
+  alert: true
+  alert_threshold: "5min > 1"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "支付金额异常"
+      resolution: "请检查订单金额后重试"
+    en:
+      message: "Payment amount error"
+      resolution: "Check the order amount and try again"
+  ui_hint:
+    action: modal
+    redirect_to: ~
+    retry_after: ~
+
+"4090002":
+  module: PAY
+  type: error
+  http_status: 409
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "该订单已支付，请勿重复支付"
+      resolution: "请查看订单详情"
+    en:
+      message: "This order has already been paid"
+      resolution: "Check your order details"
+  ui_hint:
+    action: modal
+    redirect_to: ~
+    retry_after: ~
+
+"4090003":
+  module: PAY
+  type: error
+  http_status: 500
+  level: ERROR
+  retryable: true
+  alert: true
+  alert_threshold: "5min > 3"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "退款失败"
+      resolution: "请稍后重试或联系客服"
+    en:
+      message: "Refund failed"
+      resolution: "Try again later or contact support"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4090004":
+  module: PAY
+  type: error
+  http_status: 400
+  level: WARN
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "优惠券/积分抵扣异常"
+      resolution: "请重新选择优惠方式"
+    en:
+      message: "Coupon or credits deduction error"
+      resolution: "Reselect the discount option"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"5090001":
+  module: PAY
+  type: error
+  http_status: 502
+  level: ERROR
+  retryable: true
+  alert: true
+  alert_threshold: "5min > 3"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "支付渠道异常"
+      resolution: "请稍后重试或更换支付方式"
+    en:
+      message: "Payment channel error"
+      resolution: "Try again later or use a different payment method"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: ~
+
+"5090002":
+  module: PAY
+  type: error
+  http_status: 502
+  level: WARN
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "支付超时"
+      resolution: "请稍后重试"
+    en:
+      message: "Payment timed out"
+      resolution: "Please try again later"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: ~
