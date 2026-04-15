@@ -62,6 +62,22 @@ class TestCustomExceptionHandler:
         assert response.status_code == 403
         assert "code" in response.data
 
+    def test_business_error_has_error_field(self):
+        """Response should include 'error' field for frontend compatibility."""
+        exc = BusinessError(4010001)
+        context = {"request": _make_request(), "view": MagicMock()}
+        response = custom_exception_handler(exc, context)
+        assert "error" in response.data
+        assert response.data["error"] == response.data["message"]
+
+    def test_drf_exception_has_error_field(self):
+        """DRF exceptions should also include 'error' field."""
+        exc = NotFound("Resource not found")
+        context = {"request": _make_request(), "view": MagicMock()}
+        response = custom_exception_handler(exc, context)
+        assert "error" in response.data
+        assert response.data["error"] == response.data["message"]
+
     def test_non_drf_exception_returns_none(self):
         exc = RuntimeError("unexpected")
         context = {"request": _make_request(), "view": MagicMock()}

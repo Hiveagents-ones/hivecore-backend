@@ -156,3 +156,25 @@
     action: retry
     redirect_to: ~
     retry_after: ~
+
+"5040003":
+  module: FILE
+  type: error
+  http_status: 502
+  level: ERROR
+  retryable: true
+  alert: true
+  alert_threshold: "5min > 10"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "文件服务异常，请重试"
+      resolution: "重试操作"
+    en:
+      message: "File service error, please retry"
+      resolution: "Try again"
+  ui_hint:
+    action: retry
+    redirect_to: ~
+    retry_after: ~

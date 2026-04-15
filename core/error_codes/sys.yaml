@@ -151,3 +151,69 @@
     action: none
     redirect_to: ~
     retry_after: ~
+
+"4990004":
+  module: SYS
+  type: error
+  http_status: 400
+  level: DEBUG
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: ["field"]
+  i18n:
+    zh:
+      message: "缺少必填参数：{field}"
+      resolution: "请补充必填参数"
+    en:
+      message: "Missing required parameter: {field}"
+      resolution: "Please provide the required parameter"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4990005":
+  module: SYS
+  type: error
+  http_status: 400
+  level: DEBUG
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: ["detail"]
+  i18n:
+    zh:
+      message: "参数格式错误：{detail}"
+      resolution: "请检查参数格式"
+    en:
+      message: "Invalid parameter format: {detail}"
+      resolution: "Please check parameter format"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4990006":
+  module: SYS
+  type: error
+  http_status: 400
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "租户上下文无效"
+      resolution: "请重新登录或联系管理员"
+    en:
+      message: "Invalid tenant context"
+      resolution: "Please log in again or contact administrator"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~

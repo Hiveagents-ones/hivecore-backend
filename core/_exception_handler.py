@@ -127,6 +127,7 @@ def custom_exception_handler(
         logger.log(log_level, "BusinessError %s: %s", exc.code, exc)
 
         data = exc.to_response_dict(lang)
+        data["error"] = data["message"]
         return Response(data, status=exc.status_code)
 
     # --- Standard DRF exceptions -----------------------------------------
@@ -147,6 +148,7 @@ def custom_exception_handler(
             "code": fallback_code,
             "params": {},
             "message": message,
+            "error": message,
         }
         return response
 

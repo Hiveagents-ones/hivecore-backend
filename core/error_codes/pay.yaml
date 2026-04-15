@@ -129,3 +129,47 @@
     action: retry
     redirect_to: ~
     retry_after: ~
+
+"4090005":
+  module: PAY
+  type: error
+  http_status: 400
+  level: INFO
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "该支付方式暂不可用"
+      resolution: "请选择其他支付方式"
+    en:
+      message: "Payment method not available"
+      resolution: "Please choose another payment method"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4090006":
+  module: PAY
+  type: error
+  http_status: 404
+  level: INFO
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "订单不存在"
+      resolution: "请检查订单信息"
+    en:
+      message: "Order not found"
+      resolution: "Please check order details"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~

@@ -239,3 +239,69 @@
     action: none
     redirect_to: ~
     retry_after: ~
+
+"4070003":
+  module: EXEC
+  type: error
+  http_status: 400
+  level: INFO
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: ["current_status"]
+  i18n:
+    zh:
+      message: "当前状态（{current_status}）不允许此操作"
+      resolution: "请等待任务完成或取消后重试"
+    en:
+      message: "Operation not allowed in current state ({current_status})"
+      resolution: "Wait for the task to complete or cancel before retrying"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4070004":
+  module: EXEC
+  type: error
+  http_status: 404
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "产物不存在或不可用"
+      resolution: "重新执行任务生成产物"
+    en:
+      message: "Artifact not found or unavailable"
+      resolution: "Re-run the task to regenerate"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4070005":
+  module: EXEC
+  type: error
+  http_status: 413
+  level: INFO
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "产物过大，无法直接下载"
+      resolution: "请使用分片下载"
+    en:
+      message: "Artifact too large for direct download"
+      resolution: "Please use chunked download"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~

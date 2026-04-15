@@ -327,3 +327,47 @@
     action: modal
     redirect_to: ~
     retry_after: ~
+
+"4010016":
+  module: AUTH
+  type: error
+  http_status: 400
+  level: DEBUG
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "密码不符合要求，至少需要6个字符"
+      resolution: "请设置更长的密码"
+    en:
+      message: "Password does not meet requirements, minimum 6 characters"
+      resolution: "Please set a longer password"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4010017":
+  module: AUTH
+  type: error
+  http_status: 400
+  level: WARN
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "原密码错误"
+      resolution: "请重新输入原密码"
+    en:
+      message: "Current password is incorrect"
+      resolution: "Please re-enter your current password"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
