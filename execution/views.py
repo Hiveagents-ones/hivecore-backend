@@ -7,6 +7,8 @@ from django.conf import settings
 from django.shortcuts import get_object_or_404
 from django.db import models
 
+from core._exceptions import BusinessError
+
 logger = logging.getLogger(__name__)
 from django.db.models import Sum, Avg
 from drf_spectacular.utils import extend_schema, extend_schema_view
@@ -124,10 +126,7 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         round_obj = self.get_object()
 
         if round_obj.status not in ['pending', 'running']:
-            return Response(
-                {'error': f'Cannot cancel execution in {round_obj.status} status'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            raise BusinessError(4070003, params={"current_status": round_obj.status})
 
         # Cancel Celery task if running
         if round_obj.celery_task_id:
@@ -174,17 +173,11 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         """
         round_obj = self.get_object()
         if round_obj.status != 'completed':
-            return Response(
-                {'error': 'Only completed executions can be accepted'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4070003, params={"current_status": "non-completed"})
 
         accepted = request.data.get('accepted')
         if accepted is None:
-            return Response(
-                {'error': '"accepted" field is required (true/false)'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "accepted"})
 
         from django.utils import timezone as tz
         round_obj.user_acceptance = 'accepted' if accepted else 'rejected'
@@ -266,16 +259,10 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         round_obj = self.get_object()
 
         if round_obj.status != 'completed':
-            return Response(
-                {'error': 'Can only analyze completed execution rounds'},
-                status=400,
-            )
+            raise BusinessError(4070003, params={"current_status": "non-completed"})
 
         if not round_obj.artifacts.exists():
-            return Response(
-                {'error': 'No artifacts to analyze'},
-                status=400,
-            )
+            raise BusinessError(4070004)
 
         # Mark as analyzing and dispatch
         round_obj.delivery_manifest = {"version": 1, "status": "analyzing"}
@@ -343,10 +330,7 @@ class AgentSelectionDecisionViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelV
         """
         project_id = request.query_params.get('project')
         if not project_id:
-            return Response(
-                {'error': 'project parameter is required'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            raise BusinessError(4990004, params={"field": "project"})
 
         rounds = ExecutionRound.objects.filter(project_id=project_id).order_by('-created_at')[:10]
         result = []
@@ -373,10 +357,7 @@ class AgentSelectionDecisionViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelV
         """
         agent_id = request.query_params.get('agent')
         if not agent_id:
-            return Response(
-                {'error': 'agent parameter is required'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            raise BusinessError(4990004, params={"field": "agent"})
 
         selections = self.get_queryset().filter(agent_id=agent_id).order_by('-created_at')[:50]
         serializer = AgentSelectionDecisionSerializer(selections, many=True)
@@ -439,22 +420,12 @@ class ExecutionArtifactViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSe
 
         # Check size limit for direct download
         if artifact.size_bytes > MAX_DIRECT_DOWNLOAD_BYTES:
-            return Response(
-                {
-                    'error': 'Artifact too large for direct download',
-                    'size_bytes': artifact.size_bytes,
-                    'use_download_url': True,
-                },
-                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
-            )
+            raise BusinessError(4070005)
 
         content = get_artifact_content(artifact)
 
         if content is None:
-            return Response(
-                {'error': 'Artifact content not available'},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            raise BusinessError(4070004)
 
         return Response({
             'id': str(artifact.id),
@@ -494,10 +465,7 @@ class ExecutionArtifactViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSe
                     'storage_type': 's3',
                 })
             else:
-                return Response(
-                    {'error': 'Failed to generate download URL'},
-                    status=status.HTTP_500_INTERNAL_SERVER_ERROR
-                )
+                raise BusinessError(5070002)
         else:
             # Content stored in DB, no URL needed
             return Response({
@@ -538,11 +506,11 @@ class ProjectExecuteView(APIView):
 
             can, msg = check_credits_balance(tenant)
             if not can:
-                return Response({'error': msg}, status=402)
+                raise BusinessError(4050003, params={"balance": "0"})
 
             can, msg = check_concurrent_tasks(tenant)
             if not can:
-                return Response({'error': msg}, status=429)
+                raise BusinessError(4050002, params={"tier": "current", "current": "N/A", "max": "N/A"})
 
         # Validate input
         serializer = ExecutionStartSerializer(data=request.data)
@@ -563,14 +531,7 @@ class ProjectExecuteView(APIView):
                 f"[ExecutionStartView] Project {project_id} already has an active "
                 f"execution round: {existing_active_round.id} (status: {existing_active_round.status})"
             )
-            return Response(
-                {
-                    'error': 'Project already has an active execution',
-                    'execution_round_id': str(existing_active_round.id),
-                    'status': existing_active_round.status,
-                },
-                status=status.HTTP_409_CONFLICT
-            )
+            raise BusinessError(4070003, params={"current_status": existing_active_round.status})
 
         # Get next round number
         last_round = ExecutionRound.objects.filter(project=project).order_by('-round_number').first()
@@ -808,32 +769,20 @@ class SuggestAgentsView(APIView):
             requirements = serializer.validated_data['requirements']
 
         if not requirements:
-            return Response(
-                {'error': 'No requirements found for this project'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "requirements"})
 
         # Call LLM to suggest agents
         try:
             result = suggest_agents_for_requirements(requirements)
         except ValueError as e:
-            return Response(
-                {'error': str(e)},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            raise BusinessError(4990004, params={"field": "requirements"}) from e
         except RuntimeError as e:
-            return Response(
-                {'error': f'LLM service error: {str(e)}'},
-                status=status.HTTP_503_SERVICE_UNAVAILABLE
-            )
+            raise BusinessError(5070002) from e
 
         # Serialize response
         response_serializer = SuggestAgentsResponseSerializer(data=result)
         if not response_serializer.is_valid():
-            return Response(
-                {'error': 'Invalid response from LLM', 'details': response_serializer.errors},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+            raise BusinessError(5070002)
 
         return Response(response_serializer.validated_data, status=status.HTTP_200_OK)
 
@@ -878,10 +827,7 @@ class SuggestAgentsStreamView(APIView):
             requirements = serializer.validated_data['requirements']
 
         if not requirements:
-            return Response(
-                {'error': 'No requirements found for this project'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "requirements"})
 
         stream_id = request.data.get('stream_id', '')
 
@@ -938,10 +884,7 @@ class GenerateAvatarsView(APIView):
         try:
             results = generate_avatars_batch(agents, style=style)
         except Exception as e:
-            return Response(
-                {'error': f'Avatar generation failed: {str(e)}'},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+            raise BusinessError(5070002) from e
 
         # Update Agent model avatar field for successful generations
         from api.models import Agent
@@ -969,10 +912,7 @@ class GenerateAvatarsView(APIView):
         # Serialize response
         response_serializer = AvatarGenerationResponseSerializer(data=response_data)
         if not response_serializer.is_valid():
-            return Response(
-                {'error': 'Invalid response format', 'details': response_serializer.errors},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+            raise BusinessError(5070002)
 
         return Response(response_serializer.validated_data, status=status.HTTP_200_OK)
 
@@ -1076,10 +1016,7 @@ class RankAgentsView(APIView):
 
         response_serializer = RankAgentsResponseSerializer(data=response_data)
         if not response_serializer.is_valid():
-            return Response(
-                {'error': 'Invalid response format', 'details': response_serializer.errors},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+            raise BusinessError(5070002)
 
         return Response(response_serializer.validated_data, status=status.HTTP_200_OK)
 
@@ -2031,10 +1968,7 @@ class FinalizeCallbackView(APIView):
             )
         except Exception as e:
             logger.error(f"[FinalizeCallback] DB operations failed: {e}")
-            return Response(
-                {'error': f'DB operations failed: {e}'},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
+            raise BusinessError(5070002) from e
 
         return Response({'status': 'ok', 'result': db_result})
 
