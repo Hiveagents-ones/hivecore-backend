@@ -10,6 +10,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from core._exceptions import BusinessError
 from tenants.mixins import TenantQuerySetMixin, ProjectTenantQuerySetMixin
 
 from .models import (
@@ -821,10 +822,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         except Exception as e:
             # Rollback user message on error
             user_message.delete()
-            return Response(
-                {'error': f'Chat service error: {str(e)}'},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
+            raise BusinessError(5070003) from e
 
         # Create assistant message
         assistant_message = Message.objects.create(
@@ -1088,10 +1086,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         try:
             extracted_list = extractor.extract_sync(messages)
         except Exception as e:
-            return Response(
-                {'error': f'Extraction error: {str(e)}'},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
+            raise BusinessError(5070002) from e
 
         # Clear existing requirements and create new ones
         conversation.requirements.all().delete()
@@ -1133,15 +1128,11 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         conversation = self.get_object()
         content = request.data.get("content", "").strip()
         if not content:
-            return Response(
-                {"error": "content is required"}, status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "content"})
 
         project = Project.objects.filter(main_conversation=conversation).first()
         if not project:
-            return Response(
-                {"error": "No project linked"}, status=status.HTTP_404_NOT_FOUND,
-            )
+            raise BusinessError(4990003)
 
         from execution.models import ExecutionRound
 
@@ -1152,9 +1143,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             .first()
         )
         if not active_round:
-            return Response(
-                {"error": "No active execution"}, status=status.HTTP_404_NOT_FOUND,
-            )
+            raise BusinessError(4990003)
 
         # Save user message to DB
         Message.objects.create(
@@ -1196,24 +1185,15 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         conversation = self.get_object()
         proposal_id = request.data.get("proposal_id", "")
         if not proposal_id:
-            return Response(
-                {"error": "proposal_id is required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "proposal_id"})
 
         redis_client = _get_redis_client()
         if not redis_client:
-            return Response(
-                {"error": "Redis unavailable"},
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
+            raise BusinessError(5990003)
 
         proposal_json = redis_client.get(f"aa_proposal:{proposal_id}")
         if not proposal_json:
-            return Response(
-                {"error": "Proposal expired or not found"},
-                status=status.HTTP_404_NOT_FOUND,
-            )
+            raise BusinessError(4990003)
         proposal = json.loads(proposal_json)
 
         # Resolve project + active round for event publishing
@@ -1518,32 +1498,20 @@ class TeamMemberViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         members_data = request.data.get("members", [])
 
         if not project_id:
-            return Response(
-                {"error": "project_id is required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "project_id"})
 
         if not members_data:
-            return Response(
-                {"error": "members list is required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "members"})
 
         try:
             project = Project.objects.get(pk=project_id)
         except Project.DoesNotExist:
-            return Response(
-                {"error": "Project not found"},
-                status=status.HTTP_404_NOT_FOUND,
-            )
+            raise BusinessError(4990003)
 
         # Verify tenant access
         tenant = getattr(request, "tenant", None)
         if tenant and project.tenant and project.tenant != tenant:
-            return Response(
-                {"error": "Access denied"},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+            raise BusinessError(4030003)
 
         created_members = []
         errors = []
@@ -1912,16 +1880,10 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         folder_id = request.data.get("folder")  # optional
 
         if not filename:
-            return Response(
-                {"error": "filename is required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "filename"})
 
         if size > MAX_FILE_SIZE:
-            return Response(
-                {"error": f"File too large. Max size is {MAX_FILE_SIZE // (1024*1024)}MB"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4040001, params={"tier": "当前", "limit": f"{MAX_FILE_SIZE // (1024*1024)}MB"})
 
         # Quota guards
         tenant = getattr(request, "tenant", None)
@@ -1930,14 +1892,10 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
             allowed, msg = check_file_size(tenant, size)
             if not allowed:
-                return Response(
-                    {"error": msg}, status=status.HTTP_403_FORBIDDEN,
-                )
+                raise BusinessError(4040001, params={"tier": "当前", "limit": msg})
             allowed, msg = check_storage_limit(tenant, size)
             if not allowed:
-                return Response(
-                    {"error": msg}, status=status.HTTP_403_FORBIDDEN,
-                )
+                raise BusinessError(4040003, params={"used": "N/A", "total": "N/A"})
 
         # Resolve project from conversation (if provided)
         project = None
@@ -1946,10 +1904,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 conversation = Conversation.objects.get(id=conversation_id)
                 project = conversation.project
             except Conversation.DoesNotExist:
-                return Response(
-                    {"error": "Conversation not found"},
-                    status=status.HTTP_404_NOT_FOUND,
-                )
+                raise BusinessError(4990003)
 
         # Resolve folder (if provided)
         folder = None
@@ -1957,10 +1912,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             try:
                 folder = Folder.objects.get(id=folder_id)
             except Folder.DoesNotExist:
-                return Response(
-                    {"error": "Folder not found"},
-                    status=status.HTTP_404_NOT_FOUND,
-                )
+                raise BusinessError(4990003)
 
         # Generate S3 key
         user_id = request.user.id if request.user.is_authenticated else None
@@ -1973,10 +1925,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         # Generate presigned URL
         upload_url = generate_presigned_upload_url(s3_key, content_type)
         if not upload_url:
-            return Response(
-                {"error": "Failed to generate upload URL. S3 may not be configured."},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
+            raise BusinessError(5040003)
 
         # Determine file type from extension/mime
         file_type = self._detect_file_type(filename, content_type)
@@ -2019,26 +1968,17 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         try:
             file_obj = File.objects.get(pk=pk)
         except File.DoesNotExist:
-            return Response(
-                {"error": "File not found"},
-                status=status.HTTP_404_NOT_FOUND,
-            )
+            raise BusinessError(4990003)
 
         # Read s3_key from dedicated field, fallback to description for legacy
         s3_key = file_obj.s3_key or file_obj.description
 
         if not s3_key or not s3_key.startswith("uploads/"):
-            return Response(
-                {"error": "Invalid file state"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990005, params={"detail": "Invalid file state"})
 
         # Verify file exists in S3
         if not check_file_exists(s3_key):
-            return Response(
-                {"error": "File not found in S3. Upload may have failed."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(5040003)
 
         # Update file with final URL and persist s3_key
         file_url = get_file_url(s3_key)
@@ -2118,16 +2058,10 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         folder_id = request.data.get("folder")  # optional
 
         if not filename:
-            return Response(
-                {"error": "filename is required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "filename"})
 
         if size > MAX_FILE_SIZE:
-            return Response(
-                {"error": f"File too large. Max size is {MAX_FILE_SIZE // (1024*1024)}MB"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4040001, params={"tier": "当前", "limit": f"{MAX_FILE_SIZE // (1024*1024)}MB"})
 
         # Quota guards
         tenant = getattr(request, "tenant", None)
@@ -2136,14 +2070,10 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
             allowed, msg = check_file_size(tenant, size)
             if not allowed:
-                return Response(
-                    {"error": msg}, status=status.HTTP_403_FORBIDDEN,
-                )
+                raise BusinessError(4040001, params={"tier": "当前", "limit": msg})
             allowed, msg = check_storage_limit(tenant, size)
             if not allowed:
-                return Response(
-                    {"error": msg}, status=status.HTTP_403_FORBIDDEN,
-                )
+                raise BusinessError(4040003, params={"used": "N/A", "total": "N/A"})
 
         # Resolve project from conversation (if provided)
         project = None
@@ -2152,10 +2082,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 conversation = Conversation.objects.get(id=conversation_id)
                 project = conversation.project
             except Conversation.DoesNotExist:
-                return Response(
-                    {"error": "Conversation not found"},
-                    status=status.HTTP_404_NOT_FOUND,
-                )
+                raise BusinessError(4990003)
 
         # Resolve folder (if provided)
         folder = None
@@ -2163,10 +2090,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             try:
                 folder = Folder.objects.get(id=folder_id)
             except Folder.DoesNotExist:
-                return Response(
-                    {"error": "Folder not found"},
-                    status=status.HTTP_404_NOT_FOUND,
-                )
+                raise BusinessError(4990003)
 
         # Generate S3 key
         user_id = request.user.id if request.user.is_authenticated else None
@@ -2179,10 +2103,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         # Create multipart upload
         upload_id = create_multipart_upload(s3_key, content_type)
         if not upload_id:
-            return Response(
-                {"error": "Failed to create multipart upload. S3 may not be configured."},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
+            raise BusinessError(5040003)
 
         # Calculate part count
         part_count = math.ceil(size / MULTIPART_PART_SIZE)
@@ -2252,24 +2173,15 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         part_numbers = request.data.get("part_numbers")
 
         if not s3_key or not upload_id or not part_numbers:
-            return Response(
-                {"error": "s3_key, upload_id, and part_numbers are required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "s3_key, upload_id"})
 
         if not isinstance(part_numbers, list) or not part_numbers:
-            return Response(
-                {"error": "part_numbers must be a non-empty list of integers"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "parts"})
 
         part_count = max(part_numbers)
         urls = generate_presigned_part_urls(s3_key, upload_id, part_count)
         if urls is None:
-            return Response(
-                {"error": "Failed to generate presigned URLs. S3 may not be configured."},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
+            raise BusinessError(5040003)
 
         # Build mapping: part_number -> url (only for requested parts)
         urls_map = {
@@ -2324,26 +2236,17 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         parts_data = request.data.get("parts")
 
         if not file_id or not s3_key or not upload_id or not parts_data:
-            return Response(
-                {"error": "file_id, s3_key, upload_id, and parts are required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "file_id, s3_key"})
 
         # Look up the pending File record
         try:
             file_obj = File.objects.get(pk=file_id)
         except File.DoesNotExist:
-            return Response(
-                {"error": "File not found"},
-                status=status.HTTP_404_NOT_FOUND,
-            )
+            raise BusinessError(4990003)
 
         # Verify file is still in pending state
         if file_obj.description != s3_key:
-            return Response(
-                {"error": "Invalid file state or s3_key mismatch"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990005, params={"detail": "Invalid file state"})
 
         # Convert parts to S3 format
         s3_parts = [
@@ -2356,17 +2259,11 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
         # Complete the multipart upload in S3
         if not complete_multipart_upload(s3_key, upload_id, s3_parts):
-            return Response(
-                {"error": "Failed to complete multipart upload in S3"},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
+            raise BusinessError(5040003)
 
         # Verify file exists in S3
         if not check_file_exists(s3_key):
-            return Response(
-                {"error": "File not found in S3 after completing upload"},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
+            raise BusinessError(5040003)
 
         # Update file with final URL
         file_url = get_file_url(s3_key)
@@ -2428,15 +2325,9 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         """批量删除文件并清理云存储。"""
         file_ids = request.data.get("file_ids", [])
         if not file_ids:
-            return Response(
-                {"error": "file_ids is required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "file_ids"})
         if len(file_ids) > 100:
-            return Response(
-                {"error": "Maximum 100 files per batch delete"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990005, params={"detail": "Maximum 100 files per batch delete"})
 
         files = self.get_queryset().filter(id__in=file_ids)
         s3_keys = [f.s3_key for f in files if f.s3_key]
@@ -2466,19 +2357,13 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
         s3_key = file_obj.s3_key
         if not s3_key:
-            return Response(
-                {"error": "File has no cloud storage key"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990005, params={"detail": "File has no cloud storage key"})
 
         from .services.s3_upload import generate_presigned_download_url
 
         url = generate_presigned_download_url(s3_key, expires_in=3600)
         if not url:
-            return Response(
-                {"error": "Failed to generate download URL"},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
+            raise BusinessError(5040003)
 
         return Response({
             "download_url": url,
@@ -2506,10 +2391,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         file_obj = self.get_object()
         new_name = request.data.get("name")
         if not new_name or not new_name.strip():
-            return Response(
-                {"error": "name is required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "name"})
         file_obj.name = new_name.strip()
         file_obj.save(update_fields=["name", "updated_at"])
         serializer = self.get_serializer(file_obj)
@@ -2554,17 +2436,11 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
             try:
                 target_project = Project.objects.get(id=target_project_id)
             except Project.DoesNotExist:
-                return Response(
-                    {"error": "Target project not found"},
-                    status=status.HTTP_404_NOT_FOUND,
-                )
+                raise BusinessError(4990003)
             # Verify same tenant
             tenant = getattr(request, "tenant", None)
             if tenant and target_project.tenant_id != tenant.id:
-                return Response(
-                    {"error": "Cannot move file to a project in another tenant"},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
+                raise BusinessError(4030003)
             file_obj.project = target_project
             file_obj.folder = None  # Reset folder on cross-project move
             update_fields += ["project", "folder"]
@@ -2580,10 +2456,7 @@ class FileViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                         id=folder_id, project=file_obj.project,
                     )
                 except Folder.DoesNotExist:
-                    return Response(
-                        {"error": "Target folder not found in this project"},
-                        status=status.HTTP_404_NOT_FOUND,
-                    )
+                    raise BusinessError(4990003)
                 file_obj.folder = folder
             if "folder" not in update_fields:
                 update_fields.append("folder")
@@ -2694,17 +2567,12 @@ class AgentViewSetExtended(AgentViewSet):
         project_id = request.query_params.get("project")
 
         if not project_id:
-            return Response(
-                {"error": "project query parameter is required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "project"})
 
         try:
             project = Project.objects.get(id=project_id)
         except Project.DoesNotExist:
-            return Response(
-                {"error": "Project not found"}, status=status.HTTP_404_NOT_FOUND
-            )
+            raise BusinessError(4990003)
 
         thinking = AgentThinking.objects.filter(
             agent=agent, project=project
@@ -3149,10 +3017,7 @@ class UserAssistantMemoryView(APIView):
         entry_type = request.query_params.get('entry_type')
 
         if not clear_all and not session_id and not entry_type:
-            return Response(
-                {'error': 'Must specify session_id, entry_type, or all=true'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "session_id, entry_type"})
 
         if session_id:
             queryset = queryset.filter(session_id=session_id)
@@ -3475,10 +3340,7 @@ class TicketViewSet(viewsets.GenericViewSet):
 
         if not upload_url:
             ticket.delete()
-            return Response(
-                {"error": "Failed to generate upload URL. S3 may not be configured."},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
+            raise BusinessError(5040003)
 
         # Save s3_key to ticket
         ticket.s3_key = s3_key
@@ -3516,23 +3378,14 @@ class TicketViewSet(viewsets.GenericViewSet):
         try:
             ticket = Ticket.objects.get(pk=pk, user=request.user)
         except Ticket.DoesNotExist:
-            return Response(
-                {"error": "Ticket not found"},
-                status=status.HTTP_404_NOT_FOUND,
-            )
+            raise BusinessError(4990003)
 
         if not ticket.s3_key:
-            return Response(
-                {"error": "No upload pending for this ticket"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990005, params={"detail": "No upload in progress"})
 
         # Verify file exists in S3
         if not check_file_exists(ticket.s3_key):
-            return Response(
-                {"error": "File not found in S3. Upload may have failed."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(5040003)
 
         # Update ticket with file URL and status
         file_url = get_file_url(ticket.s3_key) or ''
