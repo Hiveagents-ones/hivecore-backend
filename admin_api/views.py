@@ -29,6 +29,7 @@ from observability.models import UsageRecord, ExecutionRecord, TimelineEvent
 from authentication.models import SocialAccount, InvitationCode
 from payments.models import PaymentOrder
 
+from core._exceptions import BusinessError
 from .permissions import IsAdminUser
 from .serializers import (
     DashboardStatsSerializer,
@@ -113,17 +114,11 @@ class ChangePasswordView(APIView):
         new_password = request.data.get('new_password', '')
 
         if not new_password or len(new_password) < 6:
-            return Response(
-                {'error': '新密码至少需要6位'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4010016)
 
         user = request.user
         if not user.check_password(old_password):
-            return Response(
-                {'error': '原密码不正确'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4010017)
 
         user.set_password(new_password)
         user.save(update_fields=['password'])
@@ -347,10 +342,7 @@ class TenantViewSet(viewsets.ModelViewSet):
         description = request.data.get('description', '')
 
         if amount == 0:
-            return Response(
-                {'error': 'Amount must not be zero'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990005, params={"detail": "Amount must not be zero"})
 
         tenant.wallet_balance += amount
         tenant.save(update_fields=['wallet_balance', 'updated_at'])
@@ -637,10 +629,7 @@ class NotificationViewSet(viewsets.ModelViewSet):
 
         user_ids = data.get('user_ids', [])
         if not user_ids:
-            return Response(
-                {'error': 'user_ids is required for send action'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "user_ids"})
 
         created = []
         for uid in user_ids:
