@@ -8,6 +8,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 
+from core._exceptions import BusinessError
 from .models import Tenant, TenantUser
 from .serializers import TenantSerializer, TenantDetailSerializer
 
@@ -21,10 +22,7 @@ class TenantDetailView(APIView):
     def get(self, request):
         tenant = getattr(request, 'tenant', None)
         if not tenant:
-            return Response(
-                {'error': 'No tenant associated with this user'},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            raise BusinessError(4990006)
 
         # Check if user is admin
         try:
@@ -54,23 +52,14 @@ class APIKeyView(APIView):
         """Get current API key (admin only)."""
         tenant = getattr(request, 'tenant', None)
         if not tenant:
-            return Response(
-                {'error': 'No tenant found'},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            raise BusinessError(4990006)
 
         try:
             tenant_user = request.user.tenant_profile
             if not tenant_user.is_admin:
-                return Response(
-                    {'error': 'Admin access required'},
-                    status=status.HTTP_403_FORBIDDEN
-                )
+                raise BusinessError(4030003)
         except TenantUser.DoesNotExist:
-            return Response(
-                {'error': 'User not associated with tenant'},
-                status=status.HTTP_403_FORBIDDEN
-            )
+            raise BusinessError(4030003)
 
         return Response({'api_key': tenant.api_key})
 
@@ -78,23 +67,14 @@ class APIKeyView(APIView):
         """Regenerate API key (admin only)."""
         tenant = getattr(request, 'tenant', None)
         if not tenant:
-            return Response(
-                {'error': 'No tenant found'},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            raise BusinessError(4990006)
 
         try:
             tenant_user = request.user.tenant_profile
             if not tenant_user.is_admin:
-                return Response(
-                    {'error': 'Admin access required'},
-                    status=status.HTTP_403_FORBIDDEN
-                )
+                raise BusinessError(4030003)
         except TenantUser.DoesNotExist:
-            return Response(
-                {'error': 'User not associated with tenant'},
-                status=status.HTTP_403_FORBIDDEN
-            )
+            raise BusinessError(4030003)
 
         new_key = tenant.regenerate_api_key()
         return Response({'api_key': new_key})
@@ -112,10 +92,7 @@ class QuotaView(APIView):
     def get(self, request):
         tenant = getattr(request, 'tenant', None)
         if not tenant:
-            return Response(
-                {'error': 'No tenant found'},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            raise BusinessError(4990006)
 
         from django.db.models import Sum, Count
         from .tier_config import get_tier_limits
@@ -558,10 +535,7 @@ class TenantStorageView(APIView):
     def get(self, request):
         tenant = getattr(request, 'tenant', None)
         if not tenant:
-            return Response(
-                {'error': 'No tenant found'},
-                status=status.HTTP_404_NOT_FOUND,
-            )
+            raise BusinessError(4990006)
 
         from django.db.models import Sum, Count, Q
         from api.models import File, DesignSession
