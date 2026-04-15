@@ -30,6 +30,8 @@ from rest_framework.response import Response
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated, AllowAny, BasePermission
 
+from core._exceptions import BusinessError
+
 
 class IsAuthenticatedOrAPIKey(BasePermission):
     """Allow access if user is authenticated OR has valid API key."""
@@ -1164,7 +1166,7 @@ class ProjectStatsView(APIView):
     def get(self, request, project_id):
         tenant = getattr(request, 'tenant', None)
         if not tenant:
-            return Response({'error': 'No tenant'}, status=status.HTTP_401_UNAUTHORIZED)
+            raise BusinessError(4990006)
 
         # Usage stats
         usage_stats = UsageRecord.objects.filter(
