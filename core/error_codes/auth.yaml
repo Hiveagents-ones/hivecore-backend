@@ -1,0 +1,65 @@
+"4010001":
+  module: AUTH
+  type: error
+  http_status: 401
+  level: INFO
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "登录已过期，请重新登录"
+      resolution: "跳转登录页重新登录"
+    en:
+      message: "Session expired, please log in again"
+      resolution: "Redirect to login page"
+  ui_hint:
+    action: redirect
+    redirect_to: "/login"
+    retry_after: ~
+
+"4010002":
+  module: AUTH
+  type: error
+  http_status: 401
+  level: ERROR
+  retryable: false
+  alert: true
+  alert_threshold: "5min > 5"
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "登录信息异常，请重新登录"
+      resolution: "清除本地 Token 跳转登录"
+    en:
+      message: "Invalid session, please log in again"
+      resolution: "Clear local token and redirect to login"
+  ui_hint:
+    action: redirect
+    redirect_to: "/login"
+    retry_after: ~
+
+"4010005":
+  module: AUTH
+  type: error
+  http_status: 400
+  level: WARN
+  retryable: true
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "账号或密码错误"
+      resolution: "重新输入密码或找回密码"
+    en:
+      message: "Incorrect account or password"
+      resolution: "Re-enter password or reset it"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~

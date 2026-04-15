@@ -174,6 +174,7 @@ INSTALLED_APPS = [
     'storages',  # django-storages for S3
     'django_filters',
     # Local apps
+    'core',
     'api',
     'tenants',
     'observability',

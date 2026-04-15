@@ -1,0 +1,65 @@
+type: object
+patternProperties:
+  "^[245]\\d{6}$":
+    type: object
+    required:
+      - module
+      - type
+      - http_status
+      - level
+      - retryable
+      - alert
+      - deprecated
+      - params
+      - i18n
+      - ui_hint
+    properties:
+      module:
+        type: string
+        enum: [AUTH, REG, PERM, FILE, PROJ, TEAM, EXEC, DLVR, PAY, SYS]
+      type:
+        type: string
+        enum: [error, status, warning]
+      http_status:
+        type: [integer, "null"]
+        minimum: 100
+        maximum: 599
+      level:
+        type: string
+        enum: [DEBUG, INFO, WARN, ERROR, FATAL]
+      retryable:
+        type: boolean
+      alert:
+        type: boolean
+      alert_threshold:
+        type: [string, "null"]
+      deprecated:
+        type: boolean
+      params:
+        type: array
+        items:
+          type: string
+      i18n:
+        type: object
+        required: [zh, en]
+        patternProperties:
+          "^[a-z]{2}$":
+            type: object
+            required: [message, resolution]
+            properties:
+              message:
+                type: string
+              resolution:
+                type: string
+      ui_hint:
+        type: object
+        required: [action]
+        properties:
+          action:
+            type: string
+            enum: [redirect, retry, toast, modal, none]
+          redirect_to:
+            type: [string, "null"]
+          retry_after:
+            type: [integer, "null"]
+additionalProperties: false
