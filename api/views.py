@@ -377,10 +377,8 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         conversation_id = request.data.get("conversation_id")
 
         if not selections:
-            return Response(
-                {"error": "No selections provided"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            from core._exceptions import BusinessError
+            raise BusinessError(4990003)  # SYS: resource not found
 
         # Get tenant from request (for Metaso agents)
         tenant = getattr(request, 'tenant', None)
@@ -623,10 +621,8 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         """Get the first conversation with the specified source type."""
         conversation = self.queryset.filter(source_type=source_type).first()
         if not conversation:
-            return Response(
-                {"error": f"No conversation found with source_type: {source_type}"},
-                status=status.HTTP_404_NOT_FOUND,
-            )
+            from core._exceptions import BusinessError
+            raise BusinessError(4990003)  # SYS: resource not found
         serializer = ConversationSerializer(conversation)
         return Response(serializer.data)
 
