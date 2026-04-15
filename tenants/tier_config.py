@@ -100,11 +100,11 @@ _TIER_MAP: dict[str, TierLimits] = {
     "pro": TierLimits(
         max_concurrent_tasks=3,
         max_projects=20,
-        max_storage_bytes=50 * _GB,
-        max_file_size_bytes=100 * _MB,
+        max_storage_bytes=10 * _GB,
+        max_file_size_bytes=50 * _MB,
         max_agents_per_project=10,
         registration_credits=100,
-        monthly_credits=50,
+        monthly_credits=500,
         has_video_generation=True,
         has_music_generation=True,
         has_private_projects=True,
@@ -119,13 +119,13 @@ _TIER_MAP: dict[str, TierLimits] = {
         support_response_hours=48,
     ),
     "supporter": TierLimits(
-        max_concurrent_tasks=5,
-        max_projects=50,
-        max_storage_bytes=100 * _GB,
+        max_concurrent_tasks=10,
+        max_projects=0,
+        max_storage_bytes=50 * _GB,
         max_file_size_bytes=200 * _MB,
-        max_agents_per_project=10,
-        registration_credits=100,
-        monthly_credits=100,
+        max_agents_per_project=20,
+        registration_credits=1680,
+        monthly_credits=0,
         has_video_generation=True,
         has_music_generation=True,
         has_private_projects=True,
@@ -142,11 +142,11 @@ _TIER_MAP: dict[str, TierLimits] = {
     "max": TierLimits(
         max_concurrent_tasks=10,
         max_projects=0,
-        max_storage_bytes=500 * _GB,
-        max_file_size_bytes=500 * _MB,
+        max_storage_bytes=50 * _GB,
+        max_file_size_bytes=200 * _MB,
         max_agents_per_project=20,
         registration_credits=100,
-        monthly_credits=200,
+        monthly_credits=2000,
         has_video_generation=True,
         has_music_generation=True,
         has_private_projects=True,
@@ -169,6 +169,7 @@ def get_tier_limits(tier: str) -> TierLimits:
     Args:
         tier (`str`):
             Tier name (free, pro, supporter, max).
+            Supporter tier maps to founding supporter (one-time purchase).
 
     Returns:
         `TierLimits`:
