@@ -286,7 +286,10 @@ def _run_parallel_chat(
             req_result = chat_service.requirement_generate_streaming(
                 system_message, api_messages,
                 conversation_id=conversation_id,
-                on_req_event=lambda evt_type, evt_data: pub(evt_type, evt_data),
+                on_req_event=lambda evt_type, evt_data: (
+                    logger.info("[req_stream] %s idx=%s", evt_type, evt_data.get("index")),
+                    pub(evt_type, evt_data),
+                )[-1],
             )
             logger.info(
                 "[parallel_chat][perf] requirement_generate done: %.2fs, reqs=%d (conv=%d)",
