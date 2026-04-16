@@ -295,9 +295,27 @@ class AlipayNotifyView(APIView):
 
         tenant.tier = order.subscription_tier
         tenant.subscription_expires_at = new_expiry
-        tenant.save(update_fields=[
-            'tier', 'subscription_expires_at', 'updated_at',
-        ])
+
+        # Assign supporter number on first supporter/max activation
+        if (
+            order.subscription_tier in (Tenant.Tier.SUPPORTER, Tenant.Tier.MAX)
+            and not tenant.supporter_number
+        ):
+            from django.db.models import Max
+
+            last = (
+                Tenant.objects
+                .exclude(supporter_number__isnull=True)
+                .exclude(supporter_number='')
+                .aggregate(max_no=Max('supporter_number'))
+            )
+            next_no = int(last['max_no'] or '0') + 1
+            tenant.supporter_number = f"{next_no:03d}"
+
+        save_fields = ['tier', 'subscription_expires_at', 'updated_at']
+        if tenant.supporter_number:
+            save_fields.append('supporter_number')
+        tenant.save(update_fields=save_fields)
 
         # Grant monthly credits for the subscription
         grant_monthly_credits(tenant)

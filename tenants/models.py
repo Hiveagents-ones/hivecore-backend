@@ -84,6 +84,16 @@ class Tenant(models.Model):
         help_text='Prevents duplicate monthly grants. Set by subscription renewal callback.',
     )
 
+    # Supporter member number (3-digit, e.g. "001")
+    supporter_number = models.CharField(
+        max_length=3,
+        unique=True,
+        null=True,
+        blank=True,
+        verbose_name='Supporter number',
+        help_text='Auto-assigned 3-digit number when supporter tier is activated.',
+    )
+
     # Subscription expiry tracking
     subscription_expires_at = models.DateTimeField(
         null=True,

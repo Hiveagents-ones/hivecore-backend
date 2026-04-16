@@ -127,6 +127,7 @@ class QuotaView(APIView):
 
         return Response({
             'tier': tenant.tier,
+            'supporter_number': tenant.supporter_number,
             'credits_balance': tenant.credits_balance,
             'wallet_balance_cny': str(tenant.wallet_balance),
             'subscription_expires_at': subscription_expires_at,
