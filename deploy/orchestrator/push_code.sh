@@ -168,6 +168,12 @@ if [ -n "$CODE_BUNDLE_URL" ]; then
         if [ -f "$_AGENT_CFG/bashrc-extra.sh" ]; then
             cat "$_AGENT_CFG/bashrc-extra.sh" >> /home/node/.bashrc
         fi
+        # Re-install skills from updated bundle
+        if [ -d /opt/skills ]; then
+            mkdir -p /home/node/.claude/skills
+            cp -r /opt/skills/* /home/node/.claude/skills/
+            echo "[Orchestrator] Skills re-applied from bundle: $(ls /home/node/.claude/skills | tr '\n' ' ')"
+        fi
         if [ -d "$_AGENT_CFG/hooks" ]; then
             cp "$_AGENT_CFG/hooks/"* /home/node/.claude/hooks/ 2>/dev/null
             chmod +x /home/node/.claude/hooks/*.sh 2>/dev/null
