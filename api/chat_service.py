@@ -2779,6 +2779,33 @@ implicit_requirements：
                         else:
                             reqs = []
 
+                    # ── Fallback: if parser didn't emit events (e.g.
+                    # DashScope returned requirements as a JSON string
+                    # instead of an array), send them now post-hoc. ──
+                    if on_req_event and reqs and parser._req_idx == 0:
+                        logger.info(
+                            "[requirement_generate_streaming] Parser "
+                            "emitted 0 events; sending %d reqs post-hoc",
+                            len(reqs),
+                        )
+                        for idx, req in enumerate(reqs):
+                            is_imp = bool(req.get("is_implicit"))
+                            try:
+                                on_req_event('requirement_start', {
+                                    'index': idx, 'is_implicit': is_imp,
+                                })
+                                on_req_event('requirement_token', {
+                                    'content': json.dumps(
+                                        req, ensure_ascii=False,
+                                    ),
+                                    'index': idx,
+                                })
+                                on_req_event('requirement_end', {
+                                    'index': idx, 'is_implicit': is_imp,
+                                })
+                            except Exception:
+                                pass
+
                     return {
                         "requirement_operations": reqs,
                         "completeness_assessment": tool_input.get(
