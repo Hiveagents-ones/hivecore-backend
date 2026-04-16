@@ -6490,11 +6490,17 @@ class ContainerOrchestrator:
                     self._aa_chat_loop(llm_config)
                 )
 
+            # Start external hint relay
+            hint_task = asyncio.create_task(
+                _agent_hint_relay(self)
+            )
+
             board_results = await asyncio.gather(
                 *board_coros, return_exceptions=True
             )
 
-            # --- Cancel AA chat loop ---
+            # --- Cancel background tasks ---
+            hint_task.cancel()
             if aa_chat_task is not None:
                 aa_chat_task.cancel()
                 try:
@@ -13675,6 +13681,77 @@ def _notify_orchestration_complete(
 
     logger.error("[Callback] All 3 attempts failed for %s", url)
     return False
+
+
+async def _agent_hint_relay(orchestrator: "ContainerOrchestrator") -> None:
+    """Listen for external hints on Redis and relay to agents via A2A.
+
+    External tools (monitoring, debugging) can send hints to agents
+    by pushing to the Redis queue ``agent_hints:{round_id}``.
+
+    Message format::
+
+        {"agent_id": "Agent-335-1-xxx", "hint": "use ss instead of fuser"}
+
+    The hint is sent as a new A2A message to the specified agent.
+    """
+    redis_url = os.environ.get("REDIS_URL", "")
+    round_id = orchestrator.execution_round_id
+    if not redis_url or not round_id:
+        return
+
+    queue_key = f"agent_hints:{round_id}"
+    logger.info("[HintRelay] Listening on %s", queue_key)
+
+    try:
+        import redis as _redis
+        client = _redis.from_url(redis_url)
+        while True:
+            result = await asyncio.to_thread(
+                client.brpop, queue_key, timeout=5,
+            )
+            if not result:
+                continue
+            try:
+                msg = json.loads(result[1])
+                agent_id = msg.get("agent_id", "")
+                hint = msg.get("hint", "")
+                if not agent_id or not hint:
+                    logger.warning("[HintRelay] Invalid message: %s", msg)
+                    continue
+
+                inst = orchestrator._agent_instances.get(agent_id)
+                if not inst:
+                    logger.warning(
+                        "[HintRelay] Agent %s not found", agent_id,
+                    )
+                    continue
+
+                agent_url = inst.get("a2a_url") or inst.get("url", "")
+                if not agent_url:
+                    continue
+
+                logger.info(
+                    "[HintRelay] Sending hint to %s: %s",
+                    agent_id, hint[:100],
+                )
+                await orchestrator._execute_board_streaming(
+                    agent_url=agent_url,
+                    agent_role=inst.get("role", "developer"),
+                    context=f"[External Hint] {hint}",
+                )
+                logger.info("[HintRelay] Hint delivered to %s", agent_id)
+            except Exception as exc:
+                logger.warning("[HintRelay] Failed: %s", exc)
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        logger.exception("[HintRelay] Fatal error")
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
 
 
 def _upload_log_to_oss(log_file: str, round_id: str) -> None:
