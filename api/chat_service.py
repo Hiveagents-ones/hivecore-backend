@@ -2679,11 +2679,29 @@ implicit_requirements：
                                 chunk = delta.partial_json
                                 accumulated_json += chunk
                                 delta_count += 1
+                                if delta_count <= 10:
+                                    logger.info(
+                                        "[requirement_generate_streaming] "
+                                        "delta#%d chunk=%r full_so_far=%d "
+                                        "found_array=%s in_string=%s",
+                                        delta_count, chunk[:80],
+                                        len(accumulated_json),
+                                        parser._found_array,
+                                        parser._in_string,
+                                    )
                                 if (
                                     tool_name == "feature_decisions"
                                     and on_req_event
                                 ):
-                                    for evt_type, evt_data in parser.feed(chunk):
+                                    parser_events = parser.feed(chunk)
+                                    if parser_events and delta_count <= 50:
+                                        logger.info(
+                                            "[requirement_generate_streaming] "
+                                            "parser returned %d events at "
+                                            "delta#%d",
+                                            len(parser_events), delta_count,
+                                        )
+                                    for evt_type, evt_data in parser_events:
                                         logger.info(
                                             "[requirement_generate_streaming] "
                                             "EMIT %s idx=%s",
