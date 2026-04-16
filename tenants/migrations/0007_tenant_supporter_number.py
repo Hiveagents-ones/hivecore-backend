@@ -7,6 +7,7 @@ class Migration(migrations.Migration):
 
     dependencies = [
         ('tenants', '0005_merge_20260326_0431'),
+        ('tenants', '0006_merge_20260326_0514'),
     ]
 
     operations = [
