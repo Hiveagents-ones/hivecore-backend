@@ -8829,8 +8829,17 @@ class ContainerOrchestrator:
                 )
             if acceptance_feedback:
                 fb = "\n".join(f"- {f}" for f in acceptance_feedback)
+                # Distinguish R4.5a reject from acceptance feedback
+                _has_reject = any(
+                    "计划审查驳回" in f for f in acceptance_feedback
+                )
+                _fb_title = (
+                    "## 🚨 计划被驳回 — 必须修正以下问题\n\n"
+                    if _has_reject
+                    else "## 上一轮验收反馈\n\n"
+                )
                 prompt += (
-                    "## 上一轮验收反馈\n\n"
+                    f"{_fb_title}"
                     f"{fb}\n\n"
                     "**专注修复失败项。**\n\n"
                 )
@@ -9112,11 +9121,28 @@ class ContainerOrchestrator:
                     )
                     break
 
-                # Re-plan with all fatal issues as feedback
+                # Re-plan: extract readable text from LLM JSON
+                _parsed_fatals = []
+                for _fi in _all_fatal:
+                    if '"fatal"' in str(_fi):
+                        try:
+                            _fj = json.loads(_fi) if isinstance(
+                                _fi, str
+                            ) else _fi
+                            for _fm in _fj.get("fatal", []):
+                                _parsed_fatals.append(_fm)
+                        except (json.JSONDecodeError, TypeError):
+                            _parsed_fatals.append(str(_fi)[:300])
+                    else:
+                        _parsed_fatals.append(str(_fi)[:300])
+
                 _reject_feedback = (
-                    "⚠️ 计划审查发现致命问题:\n"
-                    + "\n".join(f"- {i}" for i in _all_fatal)
-                    + "\n请修订计划，避免上述问题。"
+                    "🚨 **计划审查驳回（第 "
+                    f"{_reject_attempt + 1} 轮）**：\n"
+                    + "\n".join(
+                        f"- {f}" for f in _parsed_fatals
+                    )
+                    + "\n请根据以上问题修订你的 plan。"
                 )
                 _replan_infos = [
                     ua for ua in unique_agents
