@@ -8988,12 +8988,25 @@ class ContainerOrchestrator:
                 try:
                     _raw_subtasks = json.loads(_raw_subtasks)
                 except (json.JSONDecodeError, TypeError):
-                    logger.warning(
-                        "[Consensus] %s (%s) plan DROPPED: "
-                        "subtasks is unparseable string (%d chars)",
-                        aid, role, len(plan_data["subtasks"]),
-                    )
-                    continue
+                    # Fallback: json_repair for truncated/malformed JSON
+                    try:
+                        from json_repair import repair_json
+                        _raw_subtasks = repair_json(
+                            _raw_subtasks, return_objects=True,
+                        )
+                        logger.info(
+                            "[Consensus] %s: subtasks recovered "
+                            "via json_repair", aid,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "[Consensus] %s (%s) plan DROPPED: "
+                            "subtasks is unparseable string "
+                            "(%d chars)",
+                            aid, role,
+                            len(plan_data["subtasks"]),
+                        )
+                        continue
                 logger.info(
                     "[Consensus] %s: subtasks was JSON string, "
                     "parsed %d items", aid, len(_raw_subtasks),
