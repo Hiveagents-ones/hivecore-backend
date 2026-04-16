@@ -94,11 +94,23 @@ class _ReqStreamParser:
 
             # ── outside string ──
             if not self._found_array:
-                if ch == '[' and (
-                    '"requirement_operations"' in self._full
-                    or '"requirements"' in self._full
-                ):
-                    self._found_array = True
+                # Detect the start of the requirement_operations array.
+                # The key may NOT be the first field in the JSON — LLMs
+                # can output fields in any order.  We look for ``[``
+                # immediately after the key (with only ``:`` and
+                # whitespace in between).  To avoid false-positives on
+                # other arrays (e.g. inside completeness_assessment),
+                # we check that the text just before ``[`` matches
+                # ``"requirement_operations" :`` or ``"requirements" :``.
+                if ch == '[':
+                    tail = self._full[max(0, len(self._full) - 60):]
+                    import re
+                    if re.search(
+                        r'"requirement_operations"\s*:\s*\[$'
+                        r'|"requirements"\s*:\s*\[$',
+                        tail,
+                    ):
+                        self._found_array = True
                 continue
 
             # ── inside requirements array ──
@@ -2715,7 +2727,15 @@ implicit_requirements：
                                                 "callback error", exc_info=True,
                                             )
 
-                    final_msg = stream.get_final_message()
+                    try:
+                        final_msg = stream.get_final_message()
+                    except Exception:
+                        final_msg = None
+                        logger.warning(
+                            "[requirement_generate_streaming] "
+                            "get_final_message failed (will use "
+                            "accumulated_json)", exc_info=True,
+                        )
                     logger.info(
                         "[requirement_generate_streaming] Stream done: "
                         "tool=%s deltas=%d json_len=%d",
@@ -2790,7 +2810,11 @@ implicit_requirements：
                     )
                     loop_messages.append({
                         "role": "assistant",
-                        "content": final_msg.content,
+                        "content": (
+                            final_msg.content if final_msg
+                            else [{"type": "tool_use", "id": tool_id,
+                                   "name": tool_name, "input": tool_input}]
+                        ),
                     })
                     loop_messages.append({
                         "role": "user",
