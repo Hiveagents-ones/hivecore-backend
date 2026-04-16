@@ -25,22 +25,21 @@ You have a `peer-comm` MCP tool set. You are NOT alone — you work in a team.
 
 ### Service Management (CRITICAL)
 Background processes started with `&` will die when the shell exits.
-**Always use `nohup` to start services:**
+**Use the built-in helpers to start/stop services:**
 ```bash
-# CORRECT: service survives shell exit
-nohup node dist/server.js > /tmp/svc-backend.log 2>&1 &
-sleep 3
-curl -sf http://localhost:8000/health && echo "OK"
+# Start a service (auto nohup + PID tracking + log)
+start-bg node dist/server.js
+# → "Started PID 1234, log: /tmp/svc-node.log"
 
-# WRONG: service dies immediately
-node dist/server.js &
-```
-**Kill + restart pattern:**
-```bash
-fuser -k 8000/tcp 2>/dev/null || true; sleep 1
-nohup node dist/server.js > /tmp/svc-backend.log 2>&1 &
+# Kill whatever is on a port (works without fuser/lsof)
+stop-port 8000
+
+# Restart pattern
+stop-port 8000
+start-bg node dist/server.js
 sleep 3 && curl -sf http://localhost:8000/health
 ```
+**Do NOT use raw `&` to start services** — the process dies when the shell exits.
 **If curl returns 404 on a new route:**
 1. Do NOT assume "old server still running" — your kill worked
 2. Print registered routes: `node -e "import app from './dist/server.js'; console.log(app._router.stack.map(r=>r.route?.path).filter(Boolean))"`
