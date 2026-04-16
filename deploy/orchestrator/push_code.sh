@@ -25,17 +25,18 @@ echo "=== Packaging code bundle: $BUNDLE ==="
 mkdir -p "$TMP_DIR/orchestrator/orchestration"
 # Use empty __init__.py (the repo version imports Django which isn't in the container)
 echo "" > "$TMP_DIR/orchestrator/orchestration/__init__.py"
-cp orchestration/container_orchestrator.py "$TMP_DIR/orchestrator/orchestration/"
-cp orchestration/workspace_manager.py      "$TMP_DIR/orchestrator/orchestration/"
-cp orchestration/process_launcher.py       "$TMP_DIR/orchestrator/orchestration/"
-cp orchestration/_acceptance.py            "$TMP_DIR/orchestrator/orchestration/"
-cp orchestration/api_client.py             "$TMP_DIR/orchestrator/orchestration/"
-cp orchestration/multi_container.py        "$TMP_DIR/orchestrator/orchestration/"
-cp orchestration/eci_launcher.py           "$TMP_DIR/orchestrator/orchestration/"
-# search_providers sub-package
-if [ -d orchestration/search_providers ]; then
-    cp -r orchestration/search_providers "$TMP_DIR/orchestrator/orchestration/"
-fi
+# Copy ALL .py files (not a fixed list — avoids missing new modules)
+for pyfile in orchestration/*.py; do
+    [ "$(basename "$pyfile")" = "__init__.py" ] && continue
+    [ "$(basename "$pyfile")" = "apps.py" ] && continue
+    cp "$pyfile" "$TMP_DIR/orchestrator/orchestration/"
+done
+# Sub-packages
+for subpkg in search_providers agent_templates; do
+    if [ -d "orchestration/$subpkg" ]; then
+        cp -r "orchestration/$subpkg" "$TMP_DIR/orchestrator/orchestration/"
+    fi
+done
 
 # ── packages/ → /opt/packages/
 mkdir -p "$TMP_DIR/packages"

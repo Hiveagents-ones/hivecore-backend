@@ -35,6 +35,7 @@ import os
 import sys
 import time
 import uuid
+from collections import defaultdict
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1248,10 +1249,11 @@ class _A2AExecutor:
 
         import httpx
 
-        max_reconnects = 3
+        max_reconnects = 10
         http_client = None
+        _consecutive_fails = 0
 
-        for attempt in range(max_reconnects + 1):
+        while _consecutive_fails <= max_reconnects:
             try:
                 # Board streaming needs its OWN httpx client with NO
                 # read timeout.  Board execution can take hours.
@@ -1280,6 +1282,11 @@ class _A2AExecutor:
                         ),
                     ),
                 )
+                _seen_task_ids = {
+                    r.get("board_task_id", "")
+                    for r in output["task_results"]
+                    if r.get("board_task_id")
+                }
 
                 async for event in client.send_message_streaming(request):
                     result = event.root
@@ -1312,7 +1319,12 @@ class _A2AExecutor:
                             data = art_data.get("data", {})
                             board_tid = data.get("board_task_id", "")
                             task_success = data.get("success", False)
+                            # Deduplicate: skip replayed results on reconnect
+                            if board_tid and board_tid in _seen_task_ids:
+                                continue
                             output["task_results"].append(data)
+                            if board_tid:
+                                _seen_task_ids.add(board_tid)
 
                             if board_tid:
                                 if task_success and on_task_complete:
@@ -1340,25 +1352,49 @@ class _A2AExecutor:
                 break
 
             except Exception as exc:
-                await http_client.aclose()
-                http_client = None
+                if http_client:
+                    await http_client.aclose()
+                    http_client = None
 
                 # Reconnectable errors: TCP disconnect, A2A server
-                # restarting after agent's killall/pkill.
+                # restarting after agent's killall/pkill, 503 errors.
+                _exc_str = str(exc).lower()
                 reconnectable = (
                     "RemoteProtocolError" in type(exc).__name__
                     or "RemoteProtocolError" in str(exc)
                     or "ConnectionReset" in type(exc).__name__
-                    or "peer closed" in str(exc).lower()
+                    or "A2AClientHTTPError" in type(exc).__name__
+                    or "peer closed" in _exc_str
+                    or "503" in str(exc)
+                    or "connection" in _exc_str
                 )
-                if reconnectable and attempt < max_reconnects:
-                    wait = 5 * (attempt + 1)
+                if reconnectable and _consecutive_fails < max_reconnects:
+                    # Reset counter if streaming made genuine progress
+                    _current_ids = {
+                        r.get("board_task_id", "")
+                        for r in output["task_results"]
+                        if r.get("board_task_id")
+                    }
+                    _genuinely_new = _current_ids - _seen_task_ids
+                    if _genuinely_new:
+                        logger.info(
+                            "[%s] Streaming progressed (%d new "
+                            "task(s): %s), resetting reconnect "
+                            "counter",
+                            agent_role, len(_genuinely_new),
+                            ", ".join(list(_genuinely_new)[:3]),
+                        )
+                        _seen_task_ids = _current_ids
+                        _consecutive_fails = 0
+                    else:
+                        _consecutive_fails += 1
+                    wait = 5 * min(_consecutive_fails + 1, 5)
                     logger.warning(
                         "[%s] Streaming disconnected (%s), "
-                        "reconnecting in %ds (attempt %d/%d, "
-                        "%d results so far)",
+                        "reconnecting in %ds (%d/%d consecutive "
+                        "fails, %d results so far)",
                         agent_role, type(exc).__name__,
-                        wait, attempt + 1, max_reconnects,
+                        wait, _consecutive_fails, max_reconnects,
                         len(output["task_results"]),
                     )
                     await asyncio.sleep(wait)
@@ -3638,8 +3674,9 @@ class ContainerOrchestrator:
             Result dict with keys: success, summary, acceptance,
             files, s3_keys, rounds, total_rounds.
         """
-        # Hierarchical management: delegate if departments configured
-        if self.config.get("departments"):
+        # Hierarchical management: disabled (placeholder not ready)
+        # TODO: re-enable when run_hierarchical is fully implemented
+        if False and self.config.get("departments"):
             logger.info(
                 "run: departments detected, delegating to run_hierarchical",
             )
@@ -3893,42 +3930,6 @@ class ContainerOrchestrator:
                                 **deliver,
                             })
                         break
-
-                # ── Per-requirement regression detection ─────────
-                # Even when overall score improves, individual
-                # requirements may regress (fix 2, break 1).
-                # Flag these so the next round explicitly addresses
-                # the regressions.
-                _regressed_reqs: list[str] = []
-                if round_num > 1:
-                    prev_per_req = self.config.get(
-                        "_prev_acceptance_per_req", {},
-                    )
-                    cur_per_req = acceptance.get(
-                        "per_requirement", {},
-                    )
-                    for rid, prev in prev_per_req.items():
-                        if not isinstance(prev, dict):
-                            continue
-                        cur = cur_per_req.get(rid, {})
-                        if not isinstance(cur, dict):
-                            continue
-                        if prev.get("passed") and not cur.get("passed"):
-                            _regressed_reqs.append(rid)
-                    if _regressed_reqs:
-                        logger.warning(
-                            "Per-requirement regression in round %d: "
-                            "%s (were passing, now failing)",
-                            round_num, _regressed_reqs,
-                        )
-                        self.sse.on_progress(
-                            phase="regression_detected",
-                            message=(
-                                f"⚠️ 回归检测: {len(_regressed_reqs)} 个"
-                                "之前通过的需求现在失败了: "
-                                + ", ".join(_regressed_reqs)
-                            ),
-                        )
 
                 # ── Per-requirement regression detection ─────────
                 # Even when overall score improves, individual
@@ -4451,6 +4452,21 @@ class ContainerOrchestrator:
                 phase="acceptance",
                 message=f"[Round {round_num}] Running acceptance...",
             )
+            # ── Pre-acceptance integration check ─────────────
+            _consensus = self.config.get("_original_consensus") or {}
+            _pre_issues = await self._pre_acceptance_check(
+                _consensus, service_url,
+            )
+            if _pre_issues and self._agent_instances:
+                logger.warning(
+                    "[PreCheck] %d issue(s), attempting micro-fix",
+                    len(_pre_issues),
+                )
+                await self._send_precheck_fixes(
+                    _pre_issues, llm_config,
+                )
+                service_url, _ = await self._start_services()
+
             acceptance_config = self.config.get("acceptance_llm_config")
             if acceptance_config and acceptance_config.get("anthropic_api_key"):
                 acceptance_llm = dict(llm_config)
@@ -4993,6 +5009,21 @@ class ContainerOrchestrator:
                 phase="acceptance",
                 message=f"[Round {round_num}] Re-running acceptance...",
             )
+            # ── Pre-acceptance integration check (re-run) ────
+            _consensus2 = self.config.get("_original_consensus") or {}
+            _pre_issues2 = await self._pre_acceptance_check(
+                _consensus2, service_url,
+            )
+            if _pre_issues2 and self._agent_instances:
+                logger.warning(
+                    "[PreCheck] re-run: %d issue(s), micro-fix",
+                    len(_pre_issues2),
+                )
+                await self._send_precheck_fixes(
+                    _pre_issues2, llm_config,
+                )
+                service_url, _ = await self._start_services()
+
             acceptance_config = self.config.get("acceptance_llm_config")
             if acceptance_config and acceptance_config.get("anthropic_api_key"):
                 acceptance_llm = dict(llm_config)
@@ -5938,9 +5969,26 @@ class ContainerOrchestrator:
                     role=_ap_cfg.get("role", "developer"),
                 )
                 for _st in _ap_data.get("subtasks", []):
+                    _st_desc = _st.get("description", "")
+                    # Inject contract warnings from R4.5b
+                    _cw = _st.get("_contract_warnings", [])
+                    if _cw:
+                        _st_desc += (
+                            "\n\n## 接口约束\n"
+                            + "\n".join(f"- {w}" for w in _cw)
+                        )
+                    # Inject shared area guidance
+                    _st_desc += (
+                        "\n\n## 开始前必读\n"
+                        "- 端口和地址配置: "
+                        "`/workspace/shared/services.json`"
+                        "（**不要自行选择端口**）\n"
+                        "- API 契约: "
+                        "`/workspace/shared/contracts/`"
+                    )
                     _ap_task = TaskItem(
                         task_id=_st.get("id", f"sub-{_ap_aid}"),
-                        description=_st.get("description", ""),
+                        description=_st_desc,
                         metadata={
                             "files": ",".join(_st.get("files", [])),
                             "depends_on": ",".join(
@@ -8022,7 +8070,7 @@ class ContainerOrchestrator:
                     # Append its response + a reminder, then retry.
                     text_reply = "".join(
                         b.text for b in resp.content
-                        if hasattr(b, "text")
+                        if b.type == "text"
                     )
                     logger.warning(
                         "Consensus manager: no tool call on "
@@ -8099,6 +8147,14 @@ class ContainerOrchestrator:
             "- API 定义放在后端仓库中，前端通过 api_contracts "
             "知道接口规范\n"
             "- 不要把 API 拆成独立仓库——API 属于后端\n\n"
+            "**技术栈约束**：\n"
+            "- 容器是纯静态托管环境，**不支持 SSR**。"
+            "前端必须是纯客户端 SPA（如 React+Vite、Vue+Vite）\n"
+            "- **禁止 Next.js、Nuxt、Remix、Astro SSR 等服务端渲染框架**"
+            "——它们需要 Node.js 服务端运行，与容器环境不兼容\n"
+            "- 后端用 Node.js (Express/Koa/Fastify) 或 Python "
+            "(Flask/FastAPI)。不要用 Java/Spring、Go 等需要编译的语言"
+            "——容器没有对应的编译工具链\n\n"
             "**Agent 分配原则**：\n"
             "- 每个 Agent 分配到与自己职责匹配的仓库\n"
             "- 不同部署单元的 Agent 分到不同仓库\n"
@@ -8511,6 +8567,36 @@ class ContainerOrchestrator:
                         contracts, f, ensure_ascii=False, indent=2,
                     )
 
+            # ── services.json: authoritative port/URL config ──
+            # Agents read this instead of inventing their own ports.
+            repos = consensus.get("repos", [])
+            if repos:
+                svc_map = {}
+                for repo in repos:
+                    name = repo.get("name", "")
+                    if not name:
+                        continue
+                    svc_map[name] = {
+                        "port": repo.get("port", 0),
+                        "framework": repo.get("framework", ""),
+                        "agents": repo.get("agents", []),
+                    }
+                services_data = {
+                    "services": svc_map,
+                    "api_contracts": contracts,
+                }
+                svc_path = os.path.join(
+                    self._shared_dir, "services.json",
+                )
+                with open(svc_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        services_data, f, ensure_ascii=False, indent=2,
+                    )
+                logger.info(
+                    "Consensus: wrote services.json (%d services)",
+                    len(svc_map),
+                )
+
             logger.info(
                 "Consensus: wrote %s (%d repos, %d contracts)",
                 spec_name,
@@ -8584,9 +8670,16 @@ class ContainerOrchestrator:
             },
         }
 
+        # Keep full api_contracts — they are the cross-agent
+        # collaboration contract.  Only trim verbose fields.
+        _consensus_for_prompt = {
+            "repos": consensus.get("repos", []),
+            "api_contracts": consensus.get("api_contracts", []),
+            "shared_env": consensus.get("shared_env", {}),
+        }
         consensus_json = json.dumps(
-            consensus, ensure_ascii=False, indent=2,
-        )[:2000]
+            _consensus_for_prompt, ensure_ascii=False, indent=2,
+        )
 
         async def _call_agent_plan_tool(
             prompt: str, system: str, *, label: str = "",
@@ -8604,15 +8697,28 @@ class ContainerOrchestrator:
             messages: list[dict] = [
                 {"role": "user", "content": prompt},
             ]
+            logger.info(
+                "[PlanCall] %s: prompt=%d chars, starting",
+                label, len(prompt),
+            )
             for attempt in range(max_retries):
                 try:
+                    _t0 = asyncio.get_event_loop().time()
                     resp = await client.messages.create(
                         model=model,
-                        max_tokens=4096,
+                        max_tokens=8192,
                         system=system,
                         tools=[_plan_tool],
                         tool_choice={"type": "auto"},
                         messages=messages,
+                    )
+                    _elapsed = asyncio.get_event_loop().time() - _t0
+                    _usage = getattr(resp, "usage", None)
+                    logger.info(
+                        "[PlanCall] %s: %.1fs, in=%s out=%s",
+                        label, _elapsed,
+                        getattr(_usage, "input_tokens", "?"),
+                        getattr(_usage, "output_tokens", "?"),
                     )
                     for block in resp.content:
                         if block.type == "tool_use":
@@ -8623,7 +8729,7 @@ class ContainerOrchestrator:
                     # No tool_use — retry with reminder
                     text_reply = " ".join(
                         b.text for b in resp.content
-                        if hasattr(b, "text")
+                        if b.type == "text"
                     )
                     logger.warning(
                         "Plan tool call [%s]: no tool_use on attempt "
@@ -8829,10 +8935,22 @@ class ContainerOrchestrator:
 
         plan_results = await asyncio.gather(
             *[_agent_plan(info) for info in unique_agents],
+            return_exceptions=True,
         )
 
         agent_plans_data: dict[str, dict] = {}
-        for aid, role, plan_data in plan_results:
+        for i, result in enumerate(plan_results):
+            if isinstance(result, BaseException):
+                _fail_aid = unique_agents[i]["agent_id"]
+                _fail_role = unique_agents[i]["role"]
+                logger.warning(
+                    "[Consensus] %s (%s) plan DROPPED: "
+                    "exception in _agent_plan: %s: %s",
+                    _fail_aid, _fail_role,
+                    type(result).__name__, str(result)[:300],
+                )
+                continue
+            aid, role, plan_data = result
             if not plan_data:
                 logger.warning(
                     "[Consensus] %s (%s) plan DROPPED: "
@@ -8916,6 +9034,132 @@ class ContainerOrchestrator:
                 len(plan_data.get("subtasks", [])),
                 len(plan_data.get("estimated_files", [])),
             )
+
+        # ── Round 4.5a: Fast reject ────────────────────────────
+        # Quick sanity check: boundary violations, interface breaks,
+        # tech stack swaps.  Runs on all rounds.
+        if agent_plans_data:
+            # Step 1: Code-level boundary check (authoritative)
+            _code_issues = _fast_reject_check(
+                agent_plans_data, consensus, config_map,
+            )
+
+            # Step 2: LLM check for interface breaks + tech stack swaps
+            _contracts_text = json.dumps(
+                consensus.get("api_contracts", []),
+                ensure_ascii=False,
+            )
+            _plans_summary = []
+            for _aid, _plan in agent_plans_data.items():
+                _role = config_map.get(_aid, {}).get("role", _aid)
+                _lines = [f"### {_role}"]
+                for _st in _plan.get("subtasks", []):
+                    _f = ", ".join(_st.get("files", []))
+                    _lines.append(
+                        f"- {_st.get('id','?')}: "
+                        f"{_st.get('description','')} [{_f}]"
+                    )
+                _plans_summary.append("\n".join(_lines))
+
+            _passed = self.config.get("_passed_reqs", [])
+            _reject_prompt = (
+                f"## API 契约\n{_contracts_text}\n\n"
+                f"## 已通过需求\n"
+                f"{', '.join(_passed) if _passed else '(首轮)'}\n\n"
+                f"## 各 Agent 修复计划\n\n"
+                + "\n\n".join(_plans_summary) + "\n\n"
+                "## 检查 2 类致命问题\n"
+                "1. 接口破坏: 计划是否改变了 API 契约中的路径?\n"
+                "2. 技术栈变更: 是否引入 consensus 中没有的框架?\n\n"
+                '无致命问题输出 {"pass": true}\n'
+                '有致命问题输出 {"pass": false, "fatal": ["问题"]}\n'
+            )
+
+            for _reject_attempt in range(3):
+                _all_fatal = list(_code_issues)  # always include
+                _reject_resp = await _call_llm(
+                    _reject_prompt,
+                    system=(
+                        "你是代码审查员。只检查致命问题。"
+                        "输出纯 JSON。"
+                    ),
+                )
+                if '"pass": false' in _reject_resp.lower():
+                    _all_fatal.append(_reject_resp[:500])
+
+                if not _all_fatal:
+                    logger.info("[Consensus R4.5a] Fast reject: PASS")
+                    break
+
+                logger.warning(
+                    "[Consensus R4.5a] Reject round %d: "
+                    "%d issue(s)",
+                    _reject_attempt + 1, len(_all_fatal),
+                )
+                for _fi in _all_fatal:
+                    logger.warning("  - %s", _fi[:200])
+
+                if _reject_attempt >= 2:
+                    logger.warning(
+                        "[Consensus R4.5a] 3 rounds failed, "
+                        "proceeding with warning"
+                    )
+                    break
+
+                # Re-plan with all fatal issues as feedback
+                _reject_feedback = (
+                    "⚠️ 计划审查发现致命问题:\n"
+                    + "\n".join(f"- {i}" for i in _all_fatal)
+                    + "\n请修订计划，避免上述问题。"
+                )
+                _replan_infos = [
+                    ua for ua in unique_agents
+                    if ua["agent_id"] in agent_plans_data
+                ]
+                _saved_fb = acceptance_feedback
+                if acceptance_feedback:
+                    acceptance_feedback = list(acceptance_feedback) + [
+                        _reject_feedback,
+                    ]
+                else:
+                    acceptance_feedback = [_reject_feedback]
+
+                _replan_results = await asyncio.gather(
+                    *[_agent_plan(info) for info in _replan_infos],
+                    return_exceptions=True,
+                )
+                acceptance_feedback = _saved_fb  # restore
+
+                for _ri2, _rr2 in enumerate(_replan_results):
+                    if isinstance(_rr2, BaseException):
+                        continue
+                    _aid2, _role2, _pd2 = _rr2
+                    if _pd2 and _pd2.get("subtasks"):
+                        agent_plans_data[_aid2] = _pd2
+                        logger.info(
+                            "[Consensus R4.5a] %s re-planned: "
+                            "%d subtasks",
+                            _aid2,
+                            len(_pd2.get("subtasks", [])),
+                        )
+                _code_issues = _fast_reject_check(
+                    agent_plans_data, consensus, config_map,
+                )
+
+        # ── Round 4.5b: Contracts auto-validation (code) ───────
+        if agent_plans_data and consensus.get("api_contracts"):
+            _contracts_validate(agent_plans_data, consensus)
+            _warned = sum(
+                1 for p in agent_plans_data.values()
+                for st in p.get("subtasks", [])
+                if st.get("_contract_warnings")
+            )
+            if _warned:
+                logger.info(
+                    "[Consensus R4.5b] %d subtask(s) annotated "
+                    "with contract warnings",
+                    _warned,
+                )
 
         # ── Local plan validation (no LLM) ──────────────────────
         if agent_plans_data:
@@ -9103,7 +9347,7 @@ class ContainerOrchestrator:
                         try:
                             resp = await client.messages.create(
                                 model=model,
-                                max_tokens=4096,
+                                max_tokens=8192,
                                 system=_system,
                                 tools=[_review_tool],
                                 tool_choice={"type": "auto"},
@@ -9118,7 +9362,7 @@ class ContainerOrchestrator:
                             # No tool_use — retry with reminder
                             _txt = " ".join(
                                 b.text for b in resp.content
-                                if hasattr(b, "text")
+                                if b.type == "text"
                             )
                             if _attempt < 2:
                                 _messages.append({
@@ -9165,11 +9409,19 @@ class ContainerOrchestrator:
                         for info in unique_agents
                         if info["agent_id"] in agent_plans_data
                     ],
+                    return_exceptions=True,
                 )
 
                 # Apply revised plans
                 revised_count = 0
-                for _aid, _role, _revised in review_results:
+                for _rv in review_results:
+                    if isinstance(_rv, BaseException):
+                        logger.warning(
+                            "[Consensus R5.5] review exception: %s",
+                            _rv,
+                        )
+                        continue
+                    _aid, _role, _revised = _rv
                     if not _revised:
                         continue
                     changes = _revised.get("changes_made", "")
@@ -9334,8 +9586,15 @@ class ContainerOrchestrator:
                         ]
                         replan_results = await asyncio.gather(
                             *[_agent_plan(info) for info in replan_infos],
+                            return_exceptions=True,
                         )
-                        for aid, role, plan_data in replan_results:
+                        for _rp in replan_results:
+                            if isinstance(_rp, BaseException):
+                                logger.warning(
+                                    "Orphan rescue exception: %s", _rp,
+                                )
+                                continue
+                            aid, role, plan_data = _rp
                             if not plan_data:
                                 continue
                             if aid in _planless_agents:
@@ -9522,10 +9781,15 @@ class ContainerOrchestrator:
 
             dep_results = await asyncio.gather(
                 *[_agent_declare_deps(info) for info in unique_agents],
+                return_exceptions=True,
             )
 
             # Merge fine-grained deps into agent plans
-            for aid, dep_data in dep_results:
+            for _dr in dep_results:
+                if isinstance(_dr, BaseException):
+                    logger.warning("[Consensus R5] dep exception: %s", _dr)
+                    continue
+                aid, dep_data = _dr
                 if not dep_data:
                     continue
                 deps = dep_data.get("dependencies", [])
@@ -9546,6 +9810,84 @@ class ContainerOrchestrator:
                             d.get("depends_on", "?"),
                             d.get("reason", "")[:60],
                         )
+
+            # ── Cycle detection (DFS) ─────────────────────────────
+            _all_edges: list[tuple[str, str, str]] = []
+            for aid, plan in agent_plans_data.items():
+                for d in plan.get("_fine_deps", []):
+                    my_task = d.get("my_task", "")
+                    dep_on = d.get("depends_on", "")
+                    src = (
+                        f"{aid}/{my_task}"
+                        if "/" not in my_task
+                        else my_task
+                    )
+                    _all_edges.append((src, dep_on, aid))
+
+            if _all_edges:
+                _adj: dict[str, list[str]] = defaultdict(list)
+                _edge_owners: dict[tuple[str, str], str] = {}
+                for src, dst, owner in _all_edges:
+                    _adj[src].append(dst)
+                    _edge_owners[(src, dst)] = owner
+
+                # DFS cycle detection
+                WHITE, GRAY, BLACK = 0, 1, 2
+                _color: dict[str, int] = defaultdict(int)
+                _back_edges: list[tuple[str, str]] = []
+
+                def _dfs(u: str) -> None:
+                    _color[u] = GRAY
+                    for v in _adj.get(u, []):
+                        if _color[v] == GRAY:
+                            _back_edges.append((u, v))
+                        elif _color[v] == WHITE:
+                            _dfs(v)
+                    _color[u] = BLACK
+
+                all_nodes = set()
+                for src, dst, _ in _all_edges:
+                    all_nodes.add(src)
+                    all_nodes.add(dst)
+                for node in all_nodes:
+                    if _color[node] == WHITE:
+                        _dfs(node)
+
+                if _back_edges:
+                    logger.warning(
+                        "[Consensus R5] Detected %d circular "
+                        "dep(s), breaking cycles:",
+                        len(_back_edges),
+                    )
+                    for src, dst in _back_edges:
+                        logger.warning(
+                            "  CYCLE: %s → %s (removed)", src, dst,
+                        )
+                    # Remove back-edges from agent plans
+                    _back_set = set(_back_edges)
+                    for aid, plan in agent_plans_data.items():
+                        orig = plan.get("_fine_deps", [])
+                        if not orig:
+                            continue
+                        cleaned = []
+                        for d in orig:
+                            my_task = d.get("my_task", "")
+                            dep_on = d.get("depends_on", "")
+                            src = (
+                                f"{aid}/{my_task}"
+                                if "/" not in my_task
+                                else my_task
+                            )
+                            if (src, dep_on) in _back_set:
+                                continue
+                            cleaned.append(d)
+                        if len(cleaned) < len(orig):
+                            logger.info(
+                                "[Consensus R5] %s: %d→%d deps "
+                                "after cycle removal",
+                                aid, len(orig), len(cleaned),
+                            )
+                            plan["_fine_deps"] = cleaned
 
         logger.info(
             "Consensus+Planning complete: spec=%s, plans=%d",
@@ -9870,9 +10212,24 @@ class ContainerOrchestrator:
                 )
 
                 for st in plan_data.get("subtasks", []):
+                    _st_d = st.get("description", "")
+                    _cw2 = st.get("_contract_warnings", [])
+                    if _cw2:
+                        _st_d += (
+                            "\n\n## 接口约束\n"
+                            + "\n".join(f"- {w}" for w in _cw2)
+                        )
+                    _st_d += (
+                        "\n\n## 开始前必读\n"
+                        "- 端口和地址配置: "
+                        "`/workspace/shared/services.json`"
+                        "（**不要自行选择端口**）\n"
+                        "- API 契约: "
+                        "`/workspace/shared/contracts/`"
+                    )
                     task = TaskItem(
                         task_id=st.get("id", f"sub-{agent_id}"),
-                        description=st.get("description", ""),
+                        description=_st_d,
                         metadata={
                             "files": ",".join(st.get("files", [])),
                             "depends_on": ",".join(
@@ -12280,6 +12637,177 @@ class ContainerOrchestrator:
 
     _ENV_FIX_MAX_RETRIES = 2
 
+    async def _pre_acceptance_check(
+        self,
+        consensus: dict,
+        service_url: str | None = None,
+    ) -> list[dict]:
+        """Lightweight integration check before full acceptance.
+
+        Curls each service's health endpoint and api_contracts paths.
+        Returns list of issues, empty if all checks pass.
+        """
+        issues: list[dict] = []
+        repos = consensus.get("repos", [])
+        contracts = consensus.get("api_contracts", [])
+
+        if not repos:
+            return issues
+
+        for repo in repos:
+            name = repo.get("name", "")
+            port = repo.get("port", 0)
+            if not port:
+                continue
+            agents = repo.get("agents", [])
+            url = f"http://localhost:{port}/"
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "curl", "-sf", "--max-time", "5", url,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, _ = await asyncio.wait_for(
+                    proc.communicate(), timeout=10,
+                )
+                if proc.returncode != 0:
+                    issues.append({
+                        "type": "port_unreachable",
+                        "service": name,
+                        "port": port,
+                        "agents": agents,
+                        "message": (
+                            f"服务 {name} 在端口 {port} 不可达。"
+                            f"请检查服务是否启动在正确的端口。"
+                            f"共识要求端口: {port}"
+                        ),
+                    })
+                else:
+                    logger.info(
+                        "[PreCheck] %s :%d OK", name, port,
+                    )
+            except Exception as exc:
+                issues.append({
+                    "type": "port_unreachable",
+                    "service": name,
+                    "port": port,
+                    "agents": agents,
+                    "message": (
+                        f"服务 {name} 在端口 {port} 连接失败: "
+                        f"{type(exc).__name__}"
+                    ),
+                })
+
+        # Check api_contracts paths
+        for contract in contracts[:10]:
+            path = contract.get("path", "")
+            method = contract.get("method", "GET").upper()
+            provider = contract.get("provider", "")
+            # Find provider port
+            provider_port = 0
+            for repo in repos:
+                if repo.get("name") == provider:
+                    provider_port = repo.get("port", 0)
+                    break
+            if not provider_port or not path:
+                continue
+            url = f"http://localhost:{provider_port}{path}"
+            try:
+                curl_args = ["curl", "-sf", "--max-time", "5"]
+                if method != "GET":
+                    curl_args.extend(["-X", method])
+                curl_args.append(url)
+                proc = await asyncio.create_subprocess_exec(
+                    *curl_args,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, _ = await asyncio.wait_for(
+                    proc.communicate(), timeout=10,
+                )
+                if proc.returncode != 0:
+                    issues.append({
+                        "type": "api_unreachable",
+                        "service": provider,
+                        "path": path,
+                        "method": method,
+                        "port": provider_port,
+                        "agents": [
+                            a for r in repos
+                            if r.get("name") == provider
+                            for a in r.get("agents", [])
+                        ],
+                        "message": (
+                            f"API {method} {path} 在 {provider}"
+                            f":{provider_port} 返回错误。"
+                            "请确认路由已注册且端口正确。"
+                        ),
+                    })
+            except Exception:
+                pass
+
+        if issues:
+            logger.warning(
+                "[PreCheck] %d issue(s):", len(issues),
+            )
+            for iss in issues:
+                logger.warning("  - %s", iss["message"])
+        else:
+            logger.info("[PreCheck] All services OK")
+        return issues
+
+    async def _send_precheck_fixes(
+        self,
+        issues: list[dict],
+        llm_config: dict,
+    ) -> None:
+        """Send targeted fix instructions to agents for pre-check issues."""
+        # Group issues by agent
+        agent_issues: dict[str, list[str]] = {}
+        for iss in issues:
+            for aid in iss.get("agents", []):
+                agent_issues.setdefault(aid, []).append(
+                    iss["message"]
+                )
+
+        for aid, msgs in agent_issues.items():
+            inst = self._agent_instances.get(aid)
+            if not inst:
+                continue
+            fix_text = (
+                "## 紧急修复：集成检查失败\n\n"
+                "以下问题必须立即修复：\n"
+                + "\n".join(f"- {m}" for m in msgs)
+                + "\n\n请检查以下内容：\n"
+                "1. 读取 `/workspace/shared/services.json` "
+                "确认端口配置\n"
+                "2. 检查你的启动脚本/配置中的端口\n"
+                "3. 修改为正确端口后重启服务\n"
+                "4. 用 curl 验证修复"
+            )
+            agent_url = inst.get("a2a_url") or inst.get("url", "")
+            if not agent_url:
+                continue
+            logger.info(
+                "[PreCheck] Sending fix to %s: %s",
+                aid, msgs[0][:100],
+            )
+            try:
+                output = await self._execute_board_streaming(
+                    agent_url=agent_url,
+                    agent_role=inst.get("role", "developer"),
+                    context=fix_text,
+                )
+                logger.info(
+                    "[PreCheck] Fix response from %s: success=%s",
+                    aid, output.get("success"),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[PreCheck] Fix request to %s failed: %s",
+                    aid, exc,
+                )
+
     async def _run_acceptance(
         self,
         llm_config: dict,
@@ -12710,6 +13238,125 @@ class ContainerOrchestrator:
                 await self.launcher.stop_all(instances)
         self.workspace.cleanup()
         await self.executor.close()
+
+
+# -----------------------------------------------------------------------
+# Plan review helpers
+# -----------------------------------------------------------------------
+
+
+def _fast_reject_check(
+    agent_plans: dict[str, dict],
+    consensus: dict,
+    config_map: dict[str, dict],
+) -> list[str]:
+    """Check agent plans for fatal boundary violations.
+
+    Returns list of issue descriptions. Empty = pass.
+    """
+    issues: list[str] = []
+    repos = consensus.get("repos", [])
+
+    # Build agent_id -> repo_names
+    agent_repos: dict[str, set[str]] = {}
+    for repo in repos:
+        for aid in repo.get("agents", []):
+            agent_repos.setdefault(aid, set()).add(repo.get("name", ""))
+
+    all_repo_names = {r.get("name", "") for r in repos if r.get("name")}
+
+    def _file_belongs_to(filepath: str, repo_names: set[str]) -> bool:
+        """Check if filepath belongs to any of the given repos."""
+        parts = filepath.strip("/").split("/")
+        for part in parts:
+            if part in repo_names:
+                return True
+        return False
+
+    for aid, plan in agent_plans.items():
+        my_repos = agent_repos.get(aid, set())
+        if not my_repos:
+            continue
+        other_repos = all_repo_names - my_repos
+        for st in plan.get("subtasks", []):
+            for f in st.get("files", []):
+                if _file_belongs_to(f, other_repos) and not _file_belongs_to(f, my_repos):
+                    role = config_map.get(aid, {}).get("role", aid)
+                    issues.append(
+                        f"{role} ({aid}) 越界修改 {f} "
+                        f"(该 agent 只负责 "
+                        f"{', '.join(my_repos)})"
+                    )
+
+    return issues
+
+
+def _contracts_validate(
+    agent_plans: dict[str, dict],
+    consensus: dict,
+) -> None:
+    """Annotate subtasks with contract warnings. Mutates in-place.
+
+    - Adds _contract_warnings to subtasks touching contract-related files
+    - Removes files outside agent's repos from subtask file lists
+    """
+    repos = consensus.get("repos", [])
+    contracts = consensus.get("api_contracts", [])
+    if not contracts:
+        return
+
+    agent_repos: dict[str, set[str]] = {}
+    for repo in repos:
+        for aid in repo.get("agents", []):
+            agent_repos.setdefault(aid, set()).add(repo.get("name", ""))
+
+    _route_patterns = ("routes/", "controllers/", "router/", "api/")
+    _client_patterns = ("api/client", "api/admin", "services/api", "utils/api", "lib/api")
+
+    all_repo_names = {r.get("name", "") for r in repos if r.get("name")}
+
+    def _belongs(filepath: str, repo_names: set[str]) -> bool:
+        parts = filepath.strip("/").split("/")
+        return any(p in repo_names for p in parts)
+
+    for aid, plan in agent_plans.items():
+        my_repos = agent_repos.get(aid, set())
+        other_repos = all_repo_names - my_repos
+        for st in plan.get("subtasks", []):
+            warnings: list[str] = []
+            clean_files: list[str] = []
+
+            for f in st.get("files", []):
+                if my_repos and _belongs(f, other_repos) and not _belongs(f, my_repos):
+                    continue
+                clean_files.append(f)
+
+                f_lower = f.lower()
+                is_route = any(p in f_lower for p in _route_patterns)
+                is_client = any(p in f_lower for p in _client_patterns)
+
+                if is_route or is_client:
+                    for c in contracts:
+                        path = c.get("path", "")
+                        method = c.get("method", "")
+                        provider = c.get("provider", "")
+                        consumer = c.get("consumer", "")
+                        if is_route:
+                            warnings.append(
+                                f"{f} 提供接口 {method} {path} "
+                                f"(被 {consumer} 消费)，"
+                                "修改时保持路径和响应结构不变"
+                            )
+                        elif is_client:
+                            warnings.append(
+                                f"{f} 消费接口 {method} {path} "
+                                f"(由 {provider} 提供)，"
+                                "修改时保持请求路径和参数格式不变"
+                            )
+
+            st["files"] = clean_files
+            if warnings:
+                st["_contract_warnings"] = warnings
 
 
 # -----------------------------------------------------------------------

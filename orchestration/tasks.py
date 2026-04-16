@@ -917,6 +917,7 @@ async def _launch_orchestrator_eci(
         ("CENTRIFUGO_API_KEY", centrifugo_key),
         ("METASO_API_KEY", os.environ.get("METASO_API_KEY", "")),
         ("SMITHERY_API_KEY", os.environ.get("SMITHERY_API_KEY", "")),
+        ("KEEP_ALIVE", os.environ.get("KEEP_ALIVE", "")),
     ]
 
     # Hot-code bundle: overlay code at container start (skip image rebuild)

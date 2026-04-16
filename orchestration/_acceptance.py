@@ -1431,9 +1431,34 @@ const {{ chromium }} = require('playwright');
             requirements_block, prep_summary,
         )
 
+        # ── Cross-diagnosis: if UX/API found issues, ─────────
+        # ── ask code agent to trace root cause in source code ──
+        diagnosis_report = ""
+        _ux_has_issues = any(
+            kw in (ux_report or "")
+            for kw in ("空白", "未实现", "无法", "缺失", "不可用", "blank",
+                       "empty", "not found", "占位")
+        )
+        _api_has_issues = any(
+            kw in (api_report or "")
+            for kw in ("404", "500", "502", "503", "ECONNREFUSED",
+                       "timeout", "connection refused", "端口",
+                       "unreachable", "不可达")
+        )
+        if (_ux_has_issues or _api_has_issues) and code_report:
+            try:
+                diagnosis_report = await self._run_cross_diagnosis(
+                    cli_config, ux_report, api_report, file_list,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Cross-diagnosis failed: %s", exc,
+                )
+
         # ── Merge reports ────────────────────────────────────────
         return self._merge_validation_reports(
             code_report, api_report, ux_report,
+            diagnosis_report,
         )
 
     # ------------------------------------------------------------------
@@ -1839,6 +1864,81 @@ const {{ chromium }} = require('playwright');
         return result.text
 
     # ------------------------------------------------------------------
+    # Cross-diagnosis
+    # ------------------------------------------------------------------
+
+    async def _run_cross_diagnosis(
+        self,
+        cli_config: dict,
+        ux_report: str,
+        api_report: str,
+        file_list: str,
+    ) -> str:
+        """Cross-diagnose UX/API issues by reading source code.
+
+        When UX validation finds blank pages or missing components,
+        this agent reads the entry files (App.tsx, router config,
+        index.ts) to trace the root cause — e.g. components exist
+        but aren't imported, routes aren't registered, etc.
+
+        Returns:
+            Diagnosis report with file:line root causes.
+        """
+        self.sse.on_agent_status(
+            self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
+            message="交叉诊断：分析 UX 问题的代码根因...",
+        )
+
+        ux_summary = ux_report[:3000] if ux_report else ""
+        api_summary = api_report[:2000] if api_report else ""
+
+        prompt = (
+            "你是一名诊断工程师。UX 验证和 API 测试发现了问题，"
+            "你需要**读代码**找到根因。\n\n"
+            "## UX 验证发现的问题\n\n"
+            f"{ux_summary}\n\n"
+            "## API 测试发现的问题\n\n"
+            f"{api_summary}\n\n"
+            f"## 项目文件列表\n\n{file_list}\n\n"
+            "## 诊断任务\n\n"
+            "对每个 UX/API 问题，执行以下步骤：\n\n"
+            "1. **找入口文件**：Read main.tsx / App.tsx / index.ts\n"
+            "2. **追踪 import 链路**：入口文件 → 路由配置 → 页面组件 → "
+            "子组件。在哪一环断了？\n"
+            "3. **检查路由注册**：React Router 的 routes 配置是否包含"
+            "了所有页面？后端的 router/app 是否注册了所有路由文件？\n"
+            "4. **检查 API 调用链**：前端的 httpClient/fetch 配置的 "
+            "baseURL 是什么？是否能正确到达后端？\n\n"
+            "## 输出格式（严格遵守）\n\n"
+            "对每个问题输出：\n"
+            "```\n"
+            "问题：{UX/API 现象}\n"
+            "根因：{文件路径}:{行号} — {具体问题描述}\n"
+            "修复：{一句话修复指令}\n"
+            "```\n\n"
+            "只报告**代码层根因**，不要重复 UX 报告的现象描述。"
+            "如果组件文件存在但未被导入，明确指出是哪个文件"
+            "缺少哪行 import。\n"
+        )
+
+        from claude_runner import ClaudeRunner
+        runner = ClaudeRunner(sse=self.sse)
+        mcp_json = self._build_cli_mcp_config(phase="code-validation")
+        result = await runner.run(
+            prompt,
+            cwd=self.workspace.repo_dir,
+            model=cli_config.get("model", ""),
+            api_key=cli_config.get("api_key", ""),
+            base_url=cli_config.get("base_url", ""),
+            max_turns=20,
+            idle_timeout=180,
+            phase="cross-diagnosis",
+            mcp_config=mcp_json,
+            disallowed_tools=["Bash", "Write", "Edit"],
+        )
+        return result.text if result else ""
+
+    # ------------------------------------------------------------------
     # Merge validation reports
     # ------------------------------------------------------------------
 
@@ -1847,6 +1947,7 @@ const {{ chromium }} = require('playwright');
         code_report: str,
         api_report: str,
         ux_report: str,
+        diagnosis_report: str = "",
     ) -> str:
         """Merge three sub-validation reports into a single text.
 
@@ -1865,6 +1966,9 @@ const {{ chromium }} = require('playwright');
         parts.append(api_report.strip() if api_report else "(API 测试未产出报告)")
         parts.append("\n\n# 用户体验验证报告\n")
         parts.append(ux_report.strip() if ux_report else "(UX 验证未产出报告)")
+        if diagnosis_report:
+            parts.append("\n\n# 交叉诊断报告（代码级根因）\n")
+            parts.append(diagnosis_report.strip())
         return "\n".join(parts)
 
     # ------------------------------------------------------------------
