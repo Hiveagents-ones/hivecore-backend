@@ -24,31 +24,15 @@ You have a `peer-comm` MCP tool set. You are NOT alone — you work in a team.
 - Cross-workspace reads are OK (for reference), but writes are NOT.
 
 ### Service Management (CRITICAL)
-Background processes started with `&` will die when the shell exits.
-**Use the built-in helpers to start/stop services:**
+**Do NOT use raw `&` or `nohup` to start services.** Use the `service-manager` skill:
 ```bash
-# Start a service (auto nohup + PID tracking + log)
-start-bg node dist/server.js
-# → "Started PID 1234, log: /tmp/svc-node.log"
-
-# Kill whatever is on a port (works without fuser/lsof)
-stop-port 8000
-
-# Restart pattern
-stop-port 8000
-start-bg node dist/server.js
-sleep 3 && curl -sf http://localhost:8000/health
+/service-manager   # 查看使用方法
 ```
-**Do NOT use raw `&` to start services** — the process dies when the shell exits.
-**If curl returns 404 on a new route:**
-1. Do NOT assume "old server still running" — your kill worked
-2. Print registered routes: `node -e "import app from './dist/server.js'; console.log(app._router.stack.map(r=>r.route?.path).filter(Boolean))"`
-3. Check route mount order: your route must be BEFORE the 404 catch-all handler
-4. Check the error log: `cat /tmp/svc-backend.log`
+If curl returns 404 after restart,问题在代码不在进程——查路由注册。
 
 ### Anti-Debug-Loop Rules
-- If `curl` fails 3 times after restart, **read the log file** (`/tmp/svc-*.log`) before trying again
-- If same 404 persists after kill+restart, the problem is CODE not the process — check route registration
+- If same operation fails **3 times**, call `reflect()` and read the log file before retrying
+- If same 404 persists after restart, the problem is CODE not the process
 - Call `reflect()` before the 4th retry of any operation
 
 ### Network Environment
