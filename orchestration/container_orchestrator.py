@@ -9007,9 +9007,16 @@ class ContainerOrchestrator:
                             len(plan_data["subtasks"]),
                         )
                         continue
+                _item_types = [type(x).__name__ for x in (
+                    _raw_subtasks[:3] if isinstance(_raw_subtasks, list)
+                    else [_raw_subtasks]
+                )]
                 logger.info(
                     "[Consensus] %s: subtasks was JSON string, "
-                    "parsed %d items", aid, len(_raw_subtasks),
+                    "parsed %d items (types: %s)",
+                    aid, len(_raw_subtasks) if isinstance(
+                        _raw_subtasks, list) else 1,
+                    _item_types,
                 )
             if not isinstance(_raw_subtasks, list):
                 logger.warning(
@@ -9024,7 +9031,11 @@ class ContainerOrchestrator:
                     try:
                         st = json.loads(st)
                     except (json.JSONDecodeError, TypeError):
-                        continue
+                        try:
+                            from json_repair import repair_json
+                            st = repair_json(st, return_objects=True)
+                        except Exception:
+                            continue
                 if isinstance(st, dict):
                     clean_subtasks.append(st)
             plan_data["subtasks"] = clean_subtasks
