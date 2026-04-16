@@ -96,45 +96,28 @@ fi
 git config --global user.email "agent@hivecore.local"
 git config --global user.name "HiveCore Agent"
 git config --global init.defaultBranch main
-# ── Prevent background process death (SIGPIPE/SIGHUP) ──────────
-# Claude Code Bash tool runs each command in a new shell. When the
-# shell exits, stdout pipes close → background processes get SIGPIPE
-# and die. This makes `node server.js &` unreliable.
-# Fix: add a wrapper that auto-redirects background commands.
-cat >> /home/node/.bashrc << 'BASHRC_EOF'
-# Auto-protect background processes from pipe death
-start-bg() {
-    nohup "$@" > "/tmp/svc-$(basename $1)-$$.log" 2>&1 &
-    local pid=$!
-    sleep 2
-    if kill -0 $pid 2>/dev/null; then
-        echo "Started PID $pid, log: /tmp/svc-$(basename $1)-$$.log"
-    else
-        echo "FAILED to start, check: /tmp/svc-$(basename $1)-$$.log"
-        cat "/tmp/svc-$(basename $1)-$$.log" | tail -20
-    fi
-}
-BASHRC_EOF
+# ── Install agent config from bundle files ──────────────────
+# All hot-updatable config lives in /opt/orchestrator/agent-config/
+# so code bundles can ship CLAUDE.md, hooks, .bashrc changes.
+_AGENT_CFG="/opt/orchestrator/agent-config"
+if [ -f "$_AGENT_CFG/CLAUDE.md" ]; then
+    mkdir -p /home/node/.claude
+    cp "$_AGENT_CFG/CLAUDE.md" /home/node/.claude/CLAUDE.md
+    echo "[Orchestrator] CLAUDE.md installed from bundle"
+else
+    echo "[Orchestrator] WARNING: $_AGENT_CFG/CLAUDE.md not found"
+fi
+if [ -f "$_AGENT_CFG/bashrc-extra.sh" ]; then
+    cat "$_AGENT_CFG/bashrc-extra.sh" >> /home/node/.bashrc
+    echo "[Orchestrator] .bashrc extras installed from bundle"
+fi
+if [ -d "$_AGENT_CFG/hooks" ]; then
+    mkdir -p /home/node/.claude/hooks
+    cp "$_AGENT_CFG/hooks/"* /home/node/.claude/hooks/
+    chmod +x /home/node/.claude/hooks/*.sh 2>/dev/null
+    echo "[Orchestrator] Hooks installed from bundle"
+fi
 # Build settings.json with language + MCP config + hooks
-mkdir -p /home/node/.claude/hooks
-cat > /home/node/.claude/hooks/log-mcp-result.sh << 'HOOKEOF'
-#!/bin/bash
-INPUT=$(cat)
-TOOL=$(echo "$INPUT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('tool_name',''))" 2>/dev/null)
-case "$TOOL" in mcp__*)
-    RESULT=$(echo "$INPUT" | python3 -c "
-import sys,json
-d=json.load(sys.stdin)
-r=d.get('tool_response','')
-if isinstance(r, dict): r=json.dumps(r,ensure_ascii=False)
-print(str(r)[:500])
-" 2>/dev/null)
-    echo "[MCP-Hook] $TOOL → $RESULT" >&2
-    ;;
-esac
-exit 0
-HOOKEOF
-chmod +x /home/node/.claude/hooks/log-mcp-result.sh
 python3 -c "
 import json, os
 settings = {'language': '中文'}
@@ -144,80 +127,23 @@ if mcp_raw:
         mcp = json.loads(mcp_raw)
         settings.update(mcp)
     except: pass
-settings['hooks'] = {
-    'PostToolUse': [{
-        'matcher': 'mcp__.*',
-        'hooks': [{
-            'type': 'command',
-            'command': '/home/node/.claude/hooks/log-mcp-result.sh',
-            'timeout': 5
+hooks_dir = '/home/node/.claude/hooks'
+hook_files = [f for f in os.listdir(hooks_dir) if f.endswith('.sh')] if os.path.isdir(hooks_dir) else []
+if hook_files:
+    settings['hooks'] = {
+        'PostToolUse': [{
+            'matcher': 'mcp__.*',
+            'hooks': [{
+                'type': 'command',
+                'command': os.path.join(hooks_dir, hook_files[0]),
+                'timeout': 5
+            }]
         }]
-    }]
-}
+    }
 with open('/home/node/.claude/settings.json', 'w') as f:
     json.dump(settings, f, ensure_ascii=False, indent=2)
 "
-echo "[Orchestrator] Settings with language=中文 and MCP hooks installed"
-cat > /home/node/.claude/CLAUDE.md << 'CLAUDE_EOF'
-## Self-Awareness Protocol (MANDATORY)
-You have a `reflection` MCP tool set. You MUST use it:
-- **On start**: Call `get_learnings()` to check team experience.
-- **Every 5–10 tool calls**: Call `check_status()` to track elapsed time and detect loops.
-- **When stuck > 3 minutes**: Call `reflect()` before retrying.
-- **When you discover something useful**: Call `record_learning()`.
-### Anti-Loop Rules
-- If same operation fails **3 times**, call `reflect()` and try a **different approach**.
-- If background install > 5 minutes, kill and run foreground.
-- NEVER poll background tasks > 3 times.
-
-## Team Collaboration Protocol (MANDATORY)
-You have a `peer-comm` MCP tool set. You are NOT alone — you work in a team.
-- **On start**: Call `list_peers()` to see your teammates.
-- **When you need info about another repo**: Call `ask_peer(agent_id, "你的 API 接口格式是什么？")`
-- **When you find a bug in teammate's code**: Call `ask_peer(agent_id, "验收发现 XXX 问题，请修复并 git push")`
-  - The teammate will receive your message and can edit/build/push in their workspace.
-  - Wait for their response before proceeding.
-- **When you change an API interface**: Call `ask_peer(agent_id, "我修改了 /api/xxx 的请求格式，从 camelCase 改为 snake_case")` to notify them.
-### Workspace Rules
-- **Only modify files in YOUR workspace** (`/workspace/agent-{your_id}/`).
-- **NEVER use `cat >` or `echo >` to write files in another agent's workspace.**
-- If another agent's code needs changes, use `ask_peer` to request they fix it.
-- Cross-workspace reads are OK (for reference), but writes are NOT.
-
-### Service Management (CRITICAL)
-Background processes started with \`&\` will die when the shell exits.
-**Always use \`nohup\` to start services:**
-\`\`\`bash
-# CORRECT: service survives shell exit
-nohup node dist/server.js > /tmp/svc-backend.log 2>&1 &
-sleep 3
-curl -sf http://localhost:8000/health && echo "OK"
-
-# WRONG: service dies immediately
-node dist/server.js &
-\`\`\`
-**Kill + restart pattern:**
-\`\`\`bash
-fuser -k 8000/tcp 2>/dev/null || true; sleep 1
-nohup node dist/server.js > /tmp/svc-backend.log 2>&1 &
-sleep 3 && curl -sf http://localhost:8000/health
-\`\`\`
-**If curl returns 404 on a new route:**
-1. Do NOT assume "old server still running" — your kill worked
-2. Print registered routes: \`node -e "import app from './dist/server.js'; console.log(app._router.stack.map(r=>r.route?.path).filter(Boolean))"\`
-3. Check route mount order: your route must be BEFORE the 404 catch-all handler
-4. Check the error log: \`cat /tmp/svc-backend.log\`
-
-### Anti-Debug-Loop Rules
-- If \`curl\` fails 3 times after restart, **read the log file** (\`/tmp/svc-*.log\`) before trying again
-- If same 404 persists after kill+restart, the problem is CODE not the process — check route registration
-- Call \`reflect()\` before the 4th retry of any operation
-
-### Network Environment
-You are in a **China VPC**. All downloads MUST use China mirrors.
-Mirror env vars are pre-configured (npm, pip, Playwright, etc.).
-CLAUDE_EOF
-echo "[Orchestrator] Global CLAUDE.md installed"
+echo "[Orchestrator] Settings installed"
 # Install Claude Code skills (docx, pdf, pptx, xlsx, web-access)
 if [ -d /opt/skills ]; then
     mkdir -p /home/node/.claude/skills
@@ -232,13 +158,18 @@ if [ -n "$CODE_BUNDLE_URL" ]; then
         sudo chmod -R a+rX /opt/orchestrator /opt/packages 2>/dev/null || true
         rm -f "$BUNDLE_TMP"
         echo "[Orchestrator] Code bundle applied"
-        ls -la /opt/orchestrator/orchestration/__init__.py 2>/dev/null
         python3 -c "import orchestration; print('Module OK:', orchestration.__file__)" 2>&1 || true
-        # Re-apply CLAUDE.md and .bashrc from bundle if the
-        # setup script exists (ships config changes via hot-code).
-        if [ -f /opt/orchestrator/setup-agent-env.sh ]; then
-            bash /opt/orchestrator/setup-agent-env.sh
-            echo "[Orchestrator] Agent env re-applied from bundle"
+        # Re-install agent config from updated bundle
+        if [ -f "$_AGENT_CFG/CLAUDE.md" ]; then
+            cp "$_AGENT_CFG/CLAUDE.md" /home/node/.claude/CLAUDE.md
+            echo "[Orchestrator] CLAUDE.md re-applied from bundle"
+        fi
+        if [ -f "$_AGENT_CFG/bashrc-extra.sh" ]; then
+            cat "$_AGENT_CFG/bashrc-extra.sh" >> /home/node/.bashrc
+        fi
+        if [ -d "$_AGENT_CFG/hooks" ]; then
+            cp "$_AGENT_CFG/hooks/"* /home/node/.claude/hooks/ 2>/dev/null
+            chmod +x /home/node/.claude/hooks/*.sh 2>/dev/null
         fi
     else
         echo "[Orchestrator] WARNING: code bundle download failed"
@@ -249,89 +180,19 @@ exec python3 -m orchestration.container_orchestrator
 STARTEOF
 chmod +x "$TMP_DIR/orchestrator/start.sh"
 
-# ── setup-agent-env.sh: re-apply CLAUDE.md and .bashrc ──────────
-# This script is called by start.sh after hot-code bundle extraction,
-# allowing CLAUDE.md changes to be delivered via code bundles without
+# ── agent-config/: hot-updatable agent environment files ─────
+# These files are installed by start.sh into the agent home dir.
+# Shipping them as standalone files (not heredocs in start.sh)
+# means code bundles can update CLAUDE.md, hooks, bashrc without
 # rebuilding the container image.
-cat > "$TMP_DIR/orchestrator/setup-agent-env.sh" << 'SETUPEOF'
-#!/bin/bash
-mkdir -p /home/node/.claude
-cat > /home/node/.claude/CLAUDE.md << 'CLAUDE_EOF'
-## Self-Awareness Protocol (MANDATORY)
-You have a `reflection` MCP tool set. You MUST use it:
-- **On start**: Call `get_learnings()` to check team experience.
-- **Every 5–10 tool calls**: Call `check_status()` to track elapsed time and detect loops.
-- **When stuck > 3 minutes**: Call `reflect()` before retrying.
-- **When you discover something useful**: Call `record_learning()`.
-### Anti-Loop Rules
-- If same operation fails **3 times**, call `reflect()` and try a **different approach**.
-- If background install > 5 minutes, kill and run foreground.
-- NEVER poll background tasks > 3 times.
+mkdir -p "$TMP_DIR/orchestrator/agent-config/hooks"
 
-## Team Collaboration Protocol (MANDATORY)
-You have a `peer-comm` MCP tool set. You are NOT alone — you work in a team.
-- **On start**: Call `list_peers()` to see your teammates.
-- **When you need info about another repo**: Call `ask_peer(agent_id, "你的 API 接口格式是什么？")`
-- **When you find a bug in teammate's code**: Call `ask_peer(agent_id, "验收发现 XXX 问题，请修复并 git push")`
-  - The teammate will receive your message and can edit/build/push in their workspace.
-  - Wait for their response before proceeding.
-- **When you change an API interface**: Call `ask_peer(agent_id, "我修改了 /api/xxx 的请求格式，从 camelCase 改为 snake_case")` to notify them.
-### Workspace Rules
-- **Only modify files in YOUR workspace** (`/workspace/agent-{your_id}/`).
-- **NEVER use `cat >` or `echo >` to write files in another agent's workspace.**
-- If another agent's code needs changes, use `ask_peer` to request they fix it.
-- Cross-workspace reads are OK (for reference), but writes are NOT.
-
-### Service Management (CRITICAL)
-Background processes started with `&` will die when the shell exits.
-**Always use `nohup` to start services:**
-```bash
-# CORRECT: service survives shell exit
-nohup node dist/server.js > /tmp/svc-backend.log 2>&1 &
-sleep 3
-curl -sf http://localhost:8000/health && echo "OK"
-
-# WRONG: service dies immediately
-node dist/server.js &
-```
-**Kill + restart pattern:**
-```bash
-fuser -k 8000/tcp 2>/dev/null || true; sleep 1
-nohup node dist/server.js > /tmp/svc-backend.log 2>&1 &
-sleep 3 && curl -sf http://localhost:8000/health
-```
-**If curl returns 404 on a new route:**
-1. Do NOT assume "old server still running" — your kill worked
-2. Print registered routes: `node -e "import app from './dist/server.js'; console.log(app._router.stack.map(r=>r.route?.path).filter(Boolean))"`
-3. Check route mount order: your route must be BEFORE the 404 catch-all handler
-4. Check the error log: `cat /tmp/svc-backend.log`
-
-### Anti-Debug-Loop Rules
-- If `curl` fails 3 times after restart, **read the log file** (`/tmp/svc-*.log`) before trying again
-- If same 404 persists after kill+restart, the problem is CODE not the process — check route registration
-- Call `reflect()` before the 4th retry of any operation
-
-### Network Environment
-You are in a **China VPC**. All downloads MUST use China mirrors.
-Mirror env vars are pre-configured (npm, pip, Playwright, etc.).
-CLAUDE_EOF
-
-cat >> /home/node/.bashrc << 'BASHRC_EOF'
-# Auto-protect background processes from pipe death
-start-bg() {
-    nohup "$@" > "/tmp/svc-$(basename $1)-$$.log" 2>&1 &
-    local pid=$!
-    sleep 2
-    if kill -0 $pid 2>/dev/null; then
-        echo "Started PID $pid, log: /tmp/svc-$(basename $1)-$$.log"
-    else
-        echo "FAILED to start, check: /tmp/svc-$(basename $1)-$$.log"
-        cat "/tmp/svc-$(basename $1)-$$.log" | tail -20
-    fi
-}
-BASHRC_EOF
-SETUPEOF
-chmod +x "$TMP_DIR/orchestrator/setup-agent-env.sh"
+cp deploy/orchestrator/agent-config/CLAUDE.md \
+   "$TMP_DIR/orchestrator/agent-config/CLAUDE.md"
+cp deploy/orchestrator/agent-config/bashrc-extra.sh \
+   "$TMP_DIR/orchestrator/agent-config/bashrc-extra.sh"
+cp deploy/orchestrator/agent-config/hooks/log-mcp-result.sh \
+   "$TMP_DIR/orchestrator/agent-config/hooks/log-mcp-result.sh"
 
 # ── Fix permissions before archiving (macOS mktemp is 700 by default)
 chmod -R a+rX "$TMP_DIR"
