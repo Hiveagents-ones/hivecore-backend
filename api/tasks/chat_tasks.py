@@ -279,17 +279,19 @@ def _run_parallel_chat(
             reply_error = e
 
     def _requirement_worker():
-        """Generate requirements via Plus model."""
+        """Generate requirements via Plus model (streaming)."""
         nonlocal req_result, req_error
         try:
             pub('status', {'phase': 'extracting', 'message': '正在提取需求...'})
-            req_result = chat_service.requirement_generate(
-                system_message, api_messages, conversation_id=conversation_id,
+            req_result = chat_service.requirement_generate_streaming(
+                system_message, api_messages,
+                conversation_id=conversation_id,
+                on_req_event=lambda evt_type, evt_data: pub(evt_type, evt_data),
             )
             logger.info(
                 "[parallel_chat][perf] requirement_generate done: %.2fs, reqs=%d (conv=%d)",
                 time.monotonic() - t_stream_start,
-                len(req_result.get("requirements", [])),
+                len(req_result.get("requirement_operations", req_result.get("requirements", []))),
                 conversation_id,
             )
         except Exception as e:

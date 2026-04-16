@@ -25,6 +25,133 @@ class _MalformedToolInput(Exception):
     pass
 
 
+class _ReqStreamParser:
+    """Incremental parser for streaming tool-use JSON to detect requirement boundaries.
+
+    Feeds partial JSON chunks from ``input_json_delta`` events and emits:
+
+    - ``('requirement_start', {'index': int, 'is_implicit': bool})``
+    - ``('requirement_token', {'content': str, 'index': int})``
+    - ``('requirement_end', {'index': int, 'is_implicit': bool})``
+    """
+
+    def __init__(self) -> None:
+        self._full = ""
+        self._found_array = False
+        self._in_string = False
+        self._escape = False
+        self._brace_depth = 0
+        self._req_idx = 0
+        self._req_json = ""       # full JSON of current requirement (for is_implicit)
+        self._done = False
+
+    def feed(self, chunk: str) -> list[tuple[str, dict]]:
+        """Process a partial JSON chunk.
+
+        Args:
+            chunk (`str`):
+                Partial JSON string from ``input_json_delta``.
+
+        Returns:
+            `list[tuple[str, dict]]`:
+                List of ``(event_type, data)`` tuples.
+        """
+        if self._done:
+            return []
+
+        events: list[tuple[str, dict]] = []
+        buf: list[str] = []  # chars for current requirement in this chunk
+
+        for ch in chunk:
+            self._full += ch
+
+            # ── escape handling ──
+            if self._escape:
+                self._escape = False
+                if self._found_array and self._brace_depth > 0:
+                    buf.append(ch)
+                    self._req_json += ch
+                continue
+            if ch == '\\' and self._in_string:
+                self._escape = True
+                if self._found_array and self._brace_depth > 0:
+                    buf.append(ch)
+                    self._req_json += ch
+                continue
+
+            # ── string tracking ──
+            if ch == '"':
+                self._in_string = not self._in_string
+                if self._found_array and self._brace_depth > 0:
+                    buf.append(ch)
+                    self._req_json += ch
+                continue
+            if self._in_string:
+                if self._found_array and self._brace_depth > 0:
+                    buf.append(ch)
+                    self._req_json += ch
+                continue
+
+            # ── outside string ──
+            if not self._found_array:
+                if ch == '[' and (
+                    '"requirement_operations"' in self._full
+                    or '"requirements"' in self._full
+                ):
+                    self._found_array = True
+                continue
+
+            # ── inside requirements array ──
+            if ch == '{':
+                self._brace_depth += 1
+                if self._brace_depth == 1:
+                    # new requirement object
+                    self._req_json = '{'
+                    buf = ['{']
+                    events.append(('requirement_start', {
+                        'index': self._req_idx, 'is_implicit': False,
+                    }))
+                else:
+                    buf.append(ch)
+                    self._req_json += ch
+            elif ch == '}':
+                self._brace_depth -= 1
+                buf.append(ch)
+                self._req_json += ch
+                if self._brace_depth == 0:
+                    # requirement complete → flush token, then emit end
+                    token = ''.join(buf)
+                    if token:
+                        events.append(('requirement_token', {
+                            'content': token, 'index': self._req_idx,
+                        }))
+                    buf = []
+                    is_implicit = (
+                        '"is_implicit": true' in self._req_json
+                        or '"is_implicit":true' in self._req_json
+                    )
+                    events.append(('requirement_end', {
+                        'index': self._req_idx, 'is_implicit': is_implicit,
+                    }))
+                    self._req_idx += 1
+                    self._req_json = ''
+            elif ch == ']' and self._brace_depth == 0:
+                self._done = True
+                break
+            else:
+                if self._brace_depth > 0:
+                    buf.append(ch)
+                    self._req_json += ch
+
+        # flush mid-requirement buffer
+        if buf and self._brace_depth > 0:
+            events.append(('requirement_token', {
+                'content': ''.join(buf), 'index': self._req_idx,
+            }))
+
+        return events
+
+
 # =============================================================================
 # Tool Definition for Structured Requirement Extraction
 # =============================================================================
@@ -2455,6 +2582,197 @@ implicit_requirements：
                 break
 
         logger.error("[requirement_generate] Failed after %d loops", _MAX_LOOPS)
+        return {"requirements": [], "error": "Failed to generate requirements"}
+
+    def requirement_generate_streaming(
+        self,
+        system_message: str,
+        api_messages: list[dict],
+        conversation_id: int | None = None,
+        on_req_event: Any | None = None,
+    ) -> dict:
+        """Generate structured requirements with streaming token events.
+
+        Same as :meth:`requirement_generate` but uses streaming API so that
+        individual requirement tokens can be pushed to the frontend in
+        real time via the *on_req_event* callback.
+
+        Args:
+            system_message (`str`):
+                The full system prompt with requirement rules.
+            api_messages (`list[dict]`):
+                Conversation messages.
+            conversation_id (`int | None`, optional):
+                Conversation PK for design state queries.
+            on_req_event:
+                ``callback(event_type: str, data: dict)`` invoked for each
+                ``requirement_start``, ``requirement_token``, and
+                ``requirement_end`` event.
+
+        Returns:
+            `dict`: Same shape as :meth:`requirement_generate`.
+        """
+        client, provider = self._get_llm()
+        if client is None:
+            return {"requirements": [], "error": "LLM not configured"}
+
+        # Fall back to non-streaming for providers that don't support it
+        if provider not in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+            return self.requirement_generate(
+                system_message, api_messages, conversation_id,
+            )
+
+        req_system = system_message + (
+            "\n\n## 重要：直接调用工具\n"
+            "不需要输出任何文字，直接调用 feature_decisions 工具即可。"
+            "专注于精准的需求拆解和结构化输出。"
+        )
+
+        all_tools = [FEATURE_DECISIONS_TOOL] + list(_DESIGN_QUERY_TOOLS)
+        _MAX_LOOPS = 6
+        loop_messages = list(api_messages)
+
+        for loop_idx in range(_MAX_LOOPS):
+            tool_name = None
+            tool_id = None
+            accumulated_json = ""
+            parser = _ReqStreamParser()
+
+            try:
+                with client.messages.stream(
+                    model=self._model,
+                    system=req_system,
+                    messages=loop_messages,
+                    max_tokens=4096,
+                    tools=all_tools,
+                    tool_choice=self._get_tool_choice({"type": "any"}),
+                ) as stream:
+                    for event in stream:
+                        if event.type == "content_block_start":
+                            block = event.content_block
+                            if block.type == "tool_use":
+                                tool_name = block.name
+                                tool_id = block.id
+                                accumulated_json = ""
+                        elif event.type == "content_block_delta":
+                            delta = event.delta
+                            if (
+                                hasattr(delta, 'partial_json')
+                                and delta.partial_json is not None
+                            ):
+                                chunk = delta.partial_json
+                                accumulated_json += chunk
+                                if (
+                                    tool_name == "feature_decisions"
+                                    and on_req_event
+                                ):
+                                    for evt_type, evt_data in parser.feed(chunk):
+                                        try:
+                                            on_req_event(evt_type, evt_data)
+                                        except Exception:
+                                            pass
+
+                    final_msg = stream.get_final_message()
+
+                # ── Handle feature_decisions tool call ──
+                if tool_name == "feature_decisions":
+                    if accumulated_json:
+                        try:
+                            tool_input = json.loads(accumulated_json)
+                        except (json.JSONDecodeError, ValueError):
+                            tool_input = _repair_json(accumulated_json)
+                    else:
+                        tool_input = {}
+
+                    if (
+                        isinstance(tool_input, dict)
+                        and 'raw_arguments' in tool_input
+                        and 'requirement_operations' not in tool_input
+                        and 'requirements' not in tool_input
+                    ):
+                        logger.info(
+                            "[requirement_generate_streaming] Repairing "
+                            "raw_arguments (len=%d)",
+                            len(tool_input['raw_arguments']),
+                        )
+                        tool_input = _repair_json(tool_input['raw_arguments'])
+
+                    reqs = (
+                        tool_input.get("requirement_operations")
+                        or tool_input.get("requirements", [])
+                    )
+                    if not isinstance(reqs, list):
+                        if isinstance(reqs, str):
+                            try:
+                                parsed = json.loads(reqs)
+                                reqs = parsed if isinstance(parsed, list) else []
+                            except (json.JSONDecodeError, ValueError):
+                                reqs = []
+                        else:
+                            reqs = []
+
+                    return {
+                        "requirement_operations": reqs,
+                        "completeness_assessment": tool_input.get(
+                            "completeness_assessment"
+                        ),
+                        "project_name": tool_input.get("project_name"),
+                        "artifact_type": tool_input.get("artifact_type"),
+                        "deployment_topology": tool_input.get(
+                            "deployment_topology"
+                        ),
+                        "deliverables": tool_input.get("deliverables"),
+                        "decisions": tool_input.get("decisions", {}),
+                        "tool_use_id": tool_id,
+                        "tool_use_input": tool_input,
+                    }
+
+                # ── Handle design query tool call (loop) ──
+                elif tool_name in _DESIGN_QUERY_TOOL_NAMES:
+                    try:
+                        tool_input = (
+                            json.loads(accumulated_json)
+                            if accumulated_json else {}
+                        )
+                    except (json.JSONDecodeError, ValueError):
+                        tool_input = {}
+
+                    result_text = self._execute_design_query_tool(
+                        tool_name, tool_input, conversation_id,
+                    )
+                    loop_messages.append({
+                        "role": "assistant",
+                        "content": final_msg.content,
+                    })
+                    loop_messages.append({
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": tool_id,
+                            "content": result_text,
+                        }],
+                    })
+                    continue  # next loop iteration
+
+                else:
+                    logger.warning(
+                        "[requirement_generate_streaming] No tool call in "
+                        "round %d",
+                        loop_idx + 1,
+                    )
+                    continue
+
+            except Exception as e:
+                logger.error(
+                    "[requirement_generate_streaming] Error in loop %d: %s",
+                    loop_idx + 1, e,
+                )
+                break
+
+        logger.error(
+            "[requirement_generate_streaming] Failed after %d loops",
+            _MAX_LOOPS,
+        )
         return {"requirements": [], "error": "Failed to generate requirements"}
 
     def _mock_response(
