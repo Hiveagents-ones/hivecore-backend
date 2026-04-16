@@ -8911,7 +8911,13 @@ class ContainerOrchestrator:
                 "startup_{你的agent_id}.json\n"
                 "  (b) 安装依赖 + 运行 build — "
                 "**build 必须通过**，失败则修复代码重试\n"
-                "  (c) 启动服务，curl 健康端点确认可用\n"
+                "  (c) 用 nohup 启动服务并 curl 健康端点：\n"
+                "      `nohup node dist/server.js "
+                "> /tmp/svc.log 2>&1 &`\n"
+                "      `sleep 3 && curl -sf "
+                "http://localhost:{port}/health`\n"
+                "  (d) curl 失败先查日志 "
+                "`cat /tmp/svc.log`，不要盲目重启\n"
                 "  build 未通过不得标记完成。禁止写测试文件\n"
             )
             system_prompt = (

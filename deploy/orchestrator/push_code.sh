@@ -96,6 +96,25 @@ fi
 git config --global user.email "agent@hivecore.local"
 git config --global user.name "HiveCore Agent"
 git config --global init.defaultBranch main
+# ── Prevent background process death (SIGPIPE/SIGHUP) ──────────
+# Claude Code Bash tool runs each command in a new shell. When the
+# shell exits, stdout pipes close → background processes get SIGPIPE
+# and die. This makes `node server.js &` unreliable.
+# Fix: add a wrapper that auto-redirects background commands.
+cat >> /home/node/.bashrc << 'BASHRC_EOF'
+# Auto-protect background processes from pipe death
+start-bg() {
+    nohup "$@" > "/tmp/svc-$(basename $1)-$$.log" 2>&1 &
+    local pid=$!
+    sleep 2
+    if kill -0 $pid 2>/dev/null; then
+        echo "Started PID $pid, log: /tmp/svc-$(basename $1)-$$.log"
+    else
+        echo "FAILED to start, check: /tmp/svc-$(basename $1)-$$.log"
+        cat "/tmp/svc-$(basename $1)-$$.log" | tail -20
+    fi
+}
+BASHRC_EOF
 # Build settings.json with language + MCP config + hooks
 mkdir -p /home/node/.claude/hooks
 cat > /home/node/.claude/hooks/log-mcp-result.sh << 'HOOKEOF'
@@ -164,6 +183,35 @@ You have a `peer-comm` MCP tool set. You are NOT alone — you work in a team.
 - **NEVER use `cat >` or `echo >` to write files in another agent's workspace.**
 - If another agent's code needs changes, use `ask_peer` to request they fix it.
 - Cross-workspace reads are OK (for reference), but writes are NOT.
+
+### Service Management (CRITICAL)
+Background processes started with \`&\` will die when the shell exits.
+**Always use \`nohup\` to start services:**
+\`\`\`bash
+# CORRECT: service survives shell exit
+nohup node dist/server.js > /tmp/svc-backend.log 2>&1 &
+sleep 3
+curl -sf http://localhost:8000/health && echo "OK"
+
+# WRONG: service dies immediately
+node dist/server.js &
+\`\`\`
+**Kill + restart pattern:**
+\`\`\`bash
+fuser -k 8000/tcp 2>/dev/null || true; sleep 1
+nohup node dist/server.js > /tmp/svc-backend.log 2>&1 &
+sleep 3 && curl -sf http://localhost:8000/health
+\`\`\`
+**If curl returns 404 on a new route:**
+1. Do NOT assume "old server still running" — your kill worked
+2. Print registered routes: \`node -e "import app from './dist/server.js'; console.log(app._router.stack.map(r=>r.route?.path).filter(Boolean))"\`
+3. Check route mount order: your route must be BEFORE the 404 catch-all handler
+4. Check the error log: \`cat /tmp/svc-backend.log\`
+
+### Anti-Debug-Loop Rules
+- If \`curl\` fails 3 times after restart, **read the log file** (\`/tmp/svc-*.log\`) before trying again
+- If same 404 persists after kill+restart, the problem is CODE not the process — check route registration
+- Call \`reflect()\` before the 4th retry of any operation
 
 ### Network Environment
 You are in a **China VPC**. All downloads MUST use China mirrors.
