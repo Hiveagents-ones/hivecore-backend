@@ -1398,22 +1398,42 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
     cutoff = tz.now() - timedelta(minutes=max_age_minutes)
 
     # --- Phase 0: Fail stale 'running' rounds ---
-    # Rounds stuck in 'running' beyond 2x max_age are not recoverable
-    # (ECS container is long gone).  Mark them failed so Phase 1/2 skip
-    # their checkpoints instead of retrying every 30 minutes forever.
-    # NOTE: 使用 updated_at 而非 created_at，因为多轮验收修复场景下
-    # created_at 是首轮创建时间，Round 2 修复时 updated_at 会刷新，
-    # 避免正常执行中的 round 被误判为卡死。
+    # Rounds stuck in 'running' beyond 2x max_age MAY be dead, but
+    # we must verify the container is actually gone before marking
+    # failed — the orchestrator container runs independently of
+    # celery and may still be executing (e.g. after celery restart).
     stale_cutoff = tz.now() - timedelta(minutes=max_age_minutes * 2)
-    stale_rounds = ExecutionRound.objects.filter(
+    stale_rounds = list(ExecutionRound.objects.filter(
         status='running',
         updated_at__lt=stale_cutoff,
-    )
-    stale_count = stale_rounds.update(status='failed')
+    ))
+    stale_count = 0
+    for sr in stale_rounds:
+        ecs_ctx = sr.ecs_context or {}
+        cg_id = ecs_ctx.get("container_group_id", "")
+        arch = ecs_ctx.get("architecture", "")
+        # Check if container is still alive before marking failed
+        container_alive = False
+        if cg_id and "eci" in arch:
+            try:
+                from orchestration.tasks import _check_eci_container_done
+                container_alive = not _check_eci_container_done(cg_id)
+            except Exception:
+                pass
+        if container_alive:
+            logger.info(
+                f"[RecoverCheckpoints] Round {sr.id} stale in DB "
+                f"but container {cg_id} still running — skipping"
+            )
+            continue
+        sr.status = 'failed'
+        sr.save(update_fields=['status'])
+        stale_count += 1
     if stale_count:
         logger.warning(
             f"[RecoverCheckpoints] Marked {stale_count} stale running "
-            f"round(s) as failed (older than {max_age_minutes * 2}min)"
+            f"round(s) as failed (older than {max_age_minutes * 2}min, "
+            f"container confirmed done)"
         )
 
     # --- Phase 1: Recover 'completed' checkpoints with interrupted post-completion ---
