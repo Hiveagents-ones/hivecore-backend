@@ -12847,7 +12847,7 @@ class ContainerOrchestrator:
                 "3. 修改为正确端口后重启服务\n"
                 "4. 用 curl 验证修复"
             )
-            agent_url = inst.get("a2a_url") or inst.get("url", "")
+            agent_url = getattr(inst, "a2a_url", "") or getattr(inst, "url", "")
             if not agent_url:
                 continue
             logger.info(
@@ -12857,7 +12857,7 @@ class ContainerOrchestrator:
             try:
                 output = await self._execute_board_streaming(
                     agent_url=agent_url,
-                    agent_role=inst.get("role", "developer"),
+                    agent_role=getattr(inst, "role", "developer"),
                     context=fix_text,
                 )
                 logger.info(
@@ -13727,7 +13727,7 @@ async def _agent_hint_relay(orchestrator: "ContainerOrchestrator") -> None:
                     )
                     continue
 
-                agent_url = inst.get("a2a_url") or inst.get("url", "")
+                agent_url = getattr(inst, "a2a_url", "") or getattr(inst, "url", "")
                 if not agent_url:
                     continue
 
@@ -13737,7 +13737,7 @@ async def _agent_hint_relay(orchestrator: "ContainerOrchestrator") -> None:
                 )
                 await orchestrator._execute_board_streaming(
                     agent_url=agent_url,
-                    agent_role=inst.get("role", "developer"),
+                    agent_role=getattr(inst, "role", "developer"),
                     context=f"[External Hint] {hint}",
                 )
                 logger.info("[HintRelay] Hint delivered to %s", agent_id)
