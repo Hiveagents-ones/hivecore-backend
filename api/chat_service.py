@@ -2616,8 +2616,15 @@ implicit_requirements：
         if client is None:
             return {"requirements": [], "error": "LLM not configured"}
 
+        logger.info(
+            "[requirement_generate_streaming] ENTER provider=%s model=%s "
+            "has_callback=%s",
+            provider, self._model, on_req_event is not None,
+        )
+
         # Fall back to non-streaming for providers that don't support it
         if provider not in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+            logger.info("[requirement_generate_streaming] FALLBACK to non-streaming")
             return self.requirement_generate(
                 system_message, api_messages, conversation_id,
             )
@@ -2639,6 +2646,10 @@ implicit_requirements：
             parser = _ReqStreamParser()
 
             try:
+                logger.info(
+                    "[requirement_generate_streaming] Starting stream "
+                    "loop=%d", loop_idx,
+                )
                 with client.messages.stream(
                     model=self._model,
                     system=req_system,
@@ -2647,6 +2658,7 @@ implicit_requirements：
                     tools=all_tools,
                     tool_choice=self._get_tool_choice({"type": "any"}),
                 ) as stream:
+                    delta_count = 0
                     for event in stream:
                         if event.type == "content_block_start":
                             block = event.content_block
@@ -2654,6 +2666,10 @@ implicit_requirements：
                                 tool_name = block.name
                                 tool_id = block.id
                                 accumulated_json = ""
+                                logger.info(
+                                    "[requirement_generate_streaming] "
+                                    "tool_use block: %s", tool_name,
+                                )
                         elif event.type == "content_block_delta":
                             delta = event.delta
                             if (
@@ -2662,17 +2678,31 @@ implicit_requirements：
                             ):
                                 chunk = delta.partial_json
                                 accumulated_json += chunk
+                                delta_count += 1
                                 if (
                                     tool_name == "feature_decisions"
                                     and on_req_event
                                 ):
                                     for evt_type, evt_data in parser.feed(chunk):
+                                        logger.info(
+                                            "[requirement_generate_streaming] "
+                                            "EMIT %s idx=%s",
+                                            evt_type, evt_data.get("index"),
+                                        )
                                         try:
                                             on_req_event(evt_type, evt_data)
                                         except Exception:
-                                            pass
+                                            logger.warning(
+                                                "[requirement_generate_streaming] "
+                                                "callback error", exc_info=True,
+                                            )
 
                     final_msg = stream.get_final_message()
+                    logger.info(
+                        "[requirement_generate_streaming] Stream done: "
+                        "tool=%s deltas=%d json_len=%d",
+                        tool_name, delta_count, len(accumulated_json),
+                    )
 
                 # ── Handle feature_decisions tool call ──
                 if tool_name == "feature_decisions":
