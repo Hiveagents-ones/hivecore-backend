@@ -60,6 +60,7 @@ if [ -n "$AGENT_SRC" ]; then
     cp -r "$AGENT_SRC/mcp_manager"   "$TMP_DIR/agent/"
     cp -r "$AGENT_SRC/reflection"    "$TMP_DIR/agent/"
     cp    "$AGENT_SRC/claude_runner.py" "$TMP_DIR/agent/"
+    [ -f "$AGENT_SRC/a2a_serve.py" ] && cp "$AGENT_SRC/a2a_serve.py" "$TMP_DIR/agent/"
     # Agent start.sh (contains CODE_BUNDLE_URL hot update + sidecar support)
     [ -f "$AGENT_SRC/start.sh" ] && cp "$AGENT_SRC/start.sh" "$TMP_DIR/agent/"
 fi
