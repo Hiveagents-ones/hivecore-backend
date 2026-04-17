@@ -59,6 +59,47 @@ _DEPLOYABLE_TEMPLATES = frozenset({
 })
 
 
+# Keyword sets used to infer a repo's deployable category from its
+# ``name`` + ``framework`` fields, so we can validate that Manager
+# consensus assigned each agent to the correct repo category.
+# Extend these sets when new frameworks are observed in the wild.
+_REPO_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "code-frontend": (
+        "frontend", "front-end", "web", "client", "ui",
+        "react", "vue", "vite", "svelte", "angular",
+        "next", "nuxt", "remix", "astro", "tailwind",
+    ),
+    "code-backend": (
+        "backend", "back-end", "api", "server",
+        "express", "fastapi", "spring", "django", "flask",
+        "gin", "echo", "fiber", "rails", "laravel",
+        "koa", "hapi", "nestjs",
+    ),
+    "code-mobile": (
+        "mobile", "android", "ios", "flutter",
+        "react-native", "expo", "kotlin", "swift",
+    ),
+    "code-cli": ("cli", "command-line", "cobra", "click"),
+    "code-data": ("etl", "pipeline", "airflow", "dagster", "spark"),
+    "code-infra": ("infra", "terraform", "ansible", "helm", "k8s"),
+}
+
+
+def _infer_repo_category(repo: dict) -> str:
+    """Infer a repo's deployable category from its name/framework.
+
+    Returns the matching template id (e.g. ``code-frontend``) if a
+    keyword match is found, else empty string.
+    """
+    haystack = " ".join(
+        str(repo.get(k, "")) for k in ("name", "framework", "type")
+    ).lower()
+    for category, keywords in _REPO_CATEGORY_KEYWORDS.items():
+        if any(kw in haystack for kw in keywords):
+            return category
+    return ""
+
+
 # -----------------------------------------------------------------------
 # Channel helper (no Django dependency — works inside containers)
 # -----------------------------------------------------------------------
@@ -8874,6 +8915,73 @@ class ContainerOrchestrator:
                         "plans: %s",
                         {r.get("name"): r.get("agents") for r in repos_list},
                     )
+
+        # ── Template-repo category validation ────────────────────
+        # Catch the case where Manager assigns agents to the WRONG
+        # repo (backend agent → frontend repo, etc).  We infer each
+        # repo's category from its name/framework, then ensure every
+        # deployable-template agent sits in a repo of matching
+        # category.  Mismatches are corrected by reassignment;
+        # non-deployable agents (design/research) retain their repo
+        # assignment (they share a deployable agent's repo).
+        if repos_list and len(repos_list) > 1:
+            # Build: template → set of agent_ids that should use repos
+            # of that category.
+            aid_to_template: dict[str, str] = {}
+            for ua in unique_agents:
+                aid_to_template[ua["agent_id"]] = ua.get("template", "")
+
+            # Build: category → list of repos of that category
+            cat_to_repos: dict[str, list[dict]] = {}
+            for rdef in repos_list:
+                cat = _infer_repo_category(rdef)
+                if cat:
+                    cat_to_repos.setdefault(cat, []).append(rdef)
+
+            mismatches: list[tuple[str, str, str]] = []
+            # Iterate existing repo assignments, flag mismatches.
+            for rdef in repos_list:
+                rname = rdef.get("name", "")
+                rcat = _infer_repo_category(rdef)
+                if not rcat:
+                    continue  # shared / unknown repo, skip
+                for aid in list(rdef.get("agents", [])):
+                    a_tmpl = aid_to_template.get(aid, "")
+                    if (
+                        a_tmpl in _DEPLOYABLE_TEMPLATES
+                        and a_tmpl != rcat
+                    ):
+                        mismatches.append((aid, rname, a_tmpl))
+
+            if mismatches:
+                logger.warning(
+                    "Consensus: %d agent-repo category mismatch(es): %s",
+                    len(mismatches),
+                    [f"{a}({t})→{r}" for a, r, t in mismatches],
+                )
+                # Reassign: remove each mismatched agent from its
+                # current repo, and add it to a repo of matching
+                # category.  Skip if no repo of that category exists.
+                for aid, wrong_repo, a_tmpl in mismatches:
+                    target_repos = cat_to_repos.get(a_tmpl, [])
+                    if not target_repos:
+                        continue
+                    # Remove from wrong repo
+                    for rdef in repos_list:
+                        if rdef.get("name") == wrong_repo:
+                            rdef["agents"] = [
+                                x for x in rdef.get("agents", [])
+                                if x != aid
+                            ]
+                    # Add to first matching repo if not already there
+                    target = target_repos[0]
+                    if aid not in target.get("agents", []):
+                        target.setdefault("agents", []).append(aid)
+                logger.info(
+                    "Consensus: agent-repo mapping corrected: %s",
+                    {r.get("name"): r.get("agents")
+                     for r in repos_list},
+                )
 
         # ── Write outputs ─────────────────────────────────────────
         try:
