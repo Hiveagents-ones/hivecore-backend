@@ -3967,6 +3967,14 @@ class ContainerOrchestrator:
                                 + ", ".join(_regressed_reqs)
                             ),
                         )
+                        # 方案 B: auto-revert files implementing regressed
+                        # reqs.  Extract URL/file hints from prev reason
+                        # text and git checkout best -- <file> those files
+                        # in every agent clone.  This prevents losing
+                        # R_{n-1}'s working code when agent rewrites.
+                        self._revert_regressed_req_files(
+                            _regressed_reqs, prev_per_req,
+                        )
 
                 # Not passed — prepare feedback for next round
                 if round_num < self.max_rounds:
@@ -4004,11 +4012,59 @@ class ContainerOrchestrator:
                         if isinstance(rdata, dict) and rdata.get("passed")
                     ]
                     if passed_reqs:
+                        # Extract endpoint/file hints from passed reqs'
+                        # descriptions for PASSED_HINTS env injection.
+                        import re as _re_hints
+                        _hints: set[str] = set()
+                        for _rid in passed_reqs:
+                            _prev = per_req.get(_rid, {})
+                            if not isinstance(_prev, dict):
+                                continue
+                            _t = (
+                                str(_prev.get("reason", ""))
+                                + " " + str(_prev.get("description", ""))
+                            )
+                            for _m in _re_hints.finditer(
+                                r"/[\w\-]+(?:/[\w\-]+)+", _t,
+                            ):
+                                _hints.add(_m.group(0))
+                        self.config["_passed_hints"] = sorted(_hints)[:30]
+                        # Write hints to shared file so
+                        # anti-regression skill scripts can read them.
+                        try:
+                            _hint_path = os.path.join(
+                                self._shared_dir, "passed_hints.txt",
+                            )
+                            with open(_hint_path, "w", encoding="utf-8") as _f:
+                                _f.write("\n".join(sorted(_hints)[:30]))
+                        except Exception as _e:
+                            logger.warning(
+                                "Failed to write passed_hints.txt: %s",
+                                _e,
+                            )
+
                         acceptance_feedback.insert(
                             0,
-                            f"⚠️ PASSED requirements (DO NOT BREAK): "
+                            "⚠️ PASSED requirements (DO NOT BREAK): "
                             f"{', '.join(passed_reqs)}. "
-                            f"Only fix the FAILED ones."
+                            "Only fix the FAILED ones.\n\n"
+                            "**防回归工作流（强制，使用 anti-regression "
+                            "skill）**：\n"
+                            "1. 修改前必须运行：\n"
+                            "   `bash /opt/skills/anti-regression/"
+                            "scripts/check-diff.sh`\n"
+                            "2. 若报 [WARN] protected files changed，"
+                            "立即运行：\n"
+                            "   `bash /opt/skills/anti-regression/"
+                            "scripts/auto-revert.sh`\n"
+                            "3. 查看保护文件清单：\n"
+                            "   `bash /opt/skills/anti-regression/"
+                            "scripts/list-protected.sh`\n"
+                            "4. 仅对 FAILED req 相关文件做最小 patch"
+                            "（Edit tool 而非 Write）\n"
+                            "5. 完成后再次运行 check-diff.sh --final，"
+                            "退出码非 0 必须重新 revert\n"
+                            "6. 禁止 `rm`、整文件重写、重命名已有路由"
                         )
 
                     # Highlight regressions from this round so agents
@@ -4018,9 +4074,11 @@ class ContainerOrchestrator:
                             0,
                             f"🚨 REGRESSION: {', '.join(_regressed_reqs)} "
                             "were PASSING in the previous round but "
-                            "are now FAILING.  Restoring these is the "
-                            "highest priority — revert your changes "
-                            "to these areas if needed."
+                            "are now FAILING.  Orchestrator has already "
+                            "auto-reverted matching files from `best` "
+                            "tag — **do not overwrite them again**. "
+                            "Your job: verify the reverted code works, "
+                            "only add what FAILED reqs need."
                         )
 
                     # Persist per-requirement acceptance for next round
@@ -5205,6 +5263,118 @@ class ContainerOrchestrator:
         self.task_board.agent_boards.clear()
         self._subtask_to_reqs.clear()
         self._req_to_subtasks.clear()
+
+    # ------------------------------------------------------------------
+    # Regression recovery: per-req file revert
+    # ------------------------------------------------------------------
+
+    def _revert_regressed_req_files(
+        self,
+        regressed_reqs: list[str],
+        prev_per_req: dict,
+    ) -> None:
+        """Revert files implementing regressed reqs to ``best`` tag.
+
+        When a requirement was passing in R_{n-1} but failed in R_n,
+        the agent likely rewrote or deleted code that previously worked.
+        Parse the prev reason/endpoint hints, match them to files under
+        each agent's clone, then ``git checkout best -- <file>`` to
+        restore the working implementation.  Safe fallback: if no match,
+        does nothing — existing whole-checkpoint revert still applies.
+        """
+        import re as _re
+        import subprocess
+
+        # Gather endpoint/file hints from prev per-req reasons.
+        hints: set[str] = set()
+        for rid in regressed_reqs:
+            prev = prev_per_req.get(rid)
+            if not isinstance(prev, dict):
+                continue
+            text = (
+                str(prev.get("reason", ""))
+                + " " + str(prev.get("description", ""))
+            )
+            # URL paths like /api/v1/points/balance
+            for m in _re.finditer(r"/[\w\-]+(?:/[\w\-]+)+", text):
+                hints.add(m.group(0))
+            # File-like tokens: *.py, *.ts, *.tsx, *.js, *.vue
+            for m in _re.finditer(
+                r"[\w\-/.]+\.(?:py|ts|tsx|js|jsx|vue|mjs|cjs)", text,
+            ):
+                hints.add(m.group(0))
+
+        if not hints:
+            logger.info(
+                "[Regression] No endpoint/file hints extractable from "
+                "%d regressed reqs — skipping per-file revert",
+                len(regressed_reqs),
+            )
+            return
+
+        reverted_files: set[str] = set()
+        for aid, _inst in self._agent_instances.items():
+            if "mcp" in aid:
+                continue
+            clone_dir = os.path.join(
+                self.workspace.worktree_base, f"agent-{aid}",
+            )
+            if not os.path.isdir(os.path.join(clone_dir, ".git")):
+                continue
+            # Check if `best` tag exists
+            try:
+                _check = subprocess.run(
+                    ["git", "rev-parse", "best"],
+                    cwd=clone_dir, capture_output=True, timeout=5,
+                )
+                if _check.returncode != 0:
+                    continue
+            except Exception:
+                continue
+
+            # For each hint, find matching tracked files in `best`,
+            # then revert them.
+            candidate_files: set[str] = set()
+            for hint in hints:
+                try:
+                    # Search tracked files in `best` ref for hint text.
+                    res = subprocess.run(
+                        ["git", "grep", "-l", hint, "best"],
+                        cwd=clone_dir, capture_output=True,
+                        text=True, timeout=15,
+                    )
+                    for line in res.stdout.splitlines():
+                        # Format: "best:path/to/file"
+                        if ":" in line:
+                            fpath = line.split(":", 1)[1]
+                            if fpath:
+                                candidate_files.add(fpath)
+                except Exception:
+                    continue
+
+            for fpath in candidate_files:
+                try:
+                    subprocess.run(
+                        ["git", "checkout", "best", "--", fpath],
+                        cwd=clone_dir, capture_output=True, timeout=10,
+                    )
+                    reverted_files.add(f"{aid}:{fpath}")
+                except Exception:
+                    pass
+
+        if reverted_files:
+            logger.info(
+                "[Regression] Reverted %d file(s) from best checkpoint "
+                "for %d regressed req(s): %s",
+                len(reverted_files), len(regressed_reqs),
+                ", ".join(sorted(reverted_files))[:300],
+            )
+        else:
+            logger.info(
+                "[Regression] Hints extracted but no matching tracked "
+                "files in best for %d regressed reqs",
+                len(regressed_reqs),
+            )
 
     # ------------------------------------------------------------------
     # Fix graph construction for incremental retry
