@@ -48,6 +48,17 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+# Agent templates that imply an independent deployment unit — each
+# distinct category of these templates in a team must map to its own
+# repo in consensus.repos.  Non-deployable templates (design, research,
+# qa) share repos with the deployable team members.
+# Update this set when adding new deployable agent categories.
+_DEPLOYABLE_TEMPLATES = frozenset({
+    "code-frontend", "code-backend", "code-mobile",
+    "code-cli", "code-data", "code-infra",
+})
+
+
 # -----------------------------------------------------------------------
 # Channel helper (no Django dependency — works inside containers)
 # -----------------------------------------------------------------------
@@ -8369,16 +8380,21 @@ class ContainerOrchestrator:
 
         # Derive repo constraints from agent templates
         _templates = {a["template"] for a in unique_agents if a.get("template")}
+        _deployable_cats = sorted(_templates & _DEPLOYABLE_TEMPLATES)
         _team_constraint = ""
-        if "code-frontend" in _templates and "code-backend" in _templates:
+        if len(_deployable_cats) >= 2:
+            _cats_list = "、".join(_deployable_cats)
             _team_constraint = (
-                "**团队结构约束**：\n"
-                "- 团队中同时存在 code-frontend 和 code-backend 模板的 Agent，"
-                "说明前后端是**独立部署单元**\n"
-                "- 必须分配到**不同仓库**（前端仓库 + 后端仓库），"
-                "并定义 api_contracts\n"
-                "- 禁止合并为单仓库或使用 fullstack 框架"
-                "（前后端 Agent 各自有独立的启动命令和端口）\n\n"
+                "**团队结构约束（MUST）**：\n"
+                f"- 团队中存在 {len(_deployable_cats)} 种独立部署模板"
+                f"（{_cats_list}），每类是一个**独立部署单元**\n"
+                f"- 必须分配到 **≥{len(_deployable_cats)} 个不同仓库**，"
+                "每类一个，独立 framework/port/agents，"
+                "并在 api_contracts 中定义仓库间调用约定\n"
+                "- 禁止合并为单仓库或 fullstack 框架"
+                "（不同类别 Agent 各自有独立的启动命令和端口）\n"
+                "- 你的输出若 repos 数量 < "
+                f"{len(_deployable_cats)}，将被自动拒绝并要求重新规划\n\n"
             )
 
         manager_prompt = (
@@ -8740,6 +8756,60 @@ class ContainerOrchestrator:
                             "Consensus: repo-agent mapping fixed "
                             "after retry",
                         )
+
+        # ── Structural validation: repos ≥ deployable categories ──
+        # Re-invoke Manager if Manager's output packs multiple deploy
+        # units into a single repo.  Up to 3 retries, then proceed
+        # with whatever Manager returned last.
+        for _structural_attempt in range(3):
+            repos_cur = (consensus or {}).get("repos", [])
+            if len(repos_cur) >= len(_deployable_cats):
+                break
+            if len(_deployable_cats) < 2:
+                break  # no structural requirement
+            logger.warning(
+                "Consensus: %d repo(s) < %d deployable category(ies) "
+                "%s, re-running Manager (attempt %d/3)",
+                len(repos_cur), len(_deployable_cats),
+                _deployable_cats, _structural_attempt + 1,
+            )
+            structural_prompt = (
+                f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
+                "# 你之前的 consensus（被拒绝）\n\n"
+                f"```json\n"
+                f"{json.dumps(consensus, ensure_ascii=False, indent=2)[:2000]}\n"
+                "```\n\n"
+                "# 拒绝原因\n\n"
+                f"团队包含 {len(_deployable_cats)} 种独立部署类别"
+                f"（{', '.join(_deployable_cats)}），"
+                f"但你只规划了 {len(repos_cur)} 个仓库。\n"
+                f"**必须拆成 ≥{len(_deployable_cats)} 个仓库**，"
+                "每类一个：\n"
+                + "\n".join(
+                    f"- {_cat}: 对应一个仓库（独立 framework/port）"
+                    for _cat in _deployable_cats
+                )
+                + "\n\n# 修复要求\n\n"
+                "重新调用 submit_consensus，按上述要求拆分 repos，"
+                "并在 api_contracts 中列出仓库间的 API 调用契约。"
+            )
+            structural_data = await _call_manager_tool(structural_prompt)
+            if not structural_data:
+                break
+            new_consensus = structural_data.get("consensus")
+            if isinstance(new_consensus, str):
+                try:
+                    new_consensus = json.loads(new_consensus)
+                except (json.JSONDecodeError, TypeError):
+                    new_consensus = None
+            if not new_consensus and structural_data.get("repos"):
+                new_consensus = _extract_top_level(structural_data)
+            if new_consensus and new_consensus.get("repos"):
+                consensus = new_consensus
+                logger.info(
+                    "Consensus: structural retry produced %d repos",
+                    len(consensus["repos"]),
+                )
 
         # ── Post-fix: ensure repos[].agents uses real agent IDs ────
         # The consensus LLM sometimes fills repos[].agents with role
@@ -13688,22 +13758,21 @@ def _fast_reject_check(
     issues: list[str] = []
     repos = consensus.get("repos", [])
 
-    # Structural check: code-frontend + code-backend MUST be in separate repos
+    # Structural check: each deployable template category must have
+    # its own repo.  Generalised — not hardcoded to frontend+backend.
     _templates = {
         (config_map.get(aid) or {}).get("template", "")
         for aid in agent_plans.keys()
     }
-    if (
-        "code-frontend" in _templates
-        and "code-backend" in _templates
-        and len(repos) < 2
-    ):
+    _deployable_cats = sorted(_templates & _DEPLOYABLE_TEMPLATES)
+    if len(_deployable_cats) >= 2 and len(repos) < len(_deployable_cats):
         issues.append(
-            "团队同时包含 code-frontend 与 code-backend 模板，"
+            f"团队包含 {len(_deployable_cats)} 种独立部署类别"
+            f"（{', '.join(_deployable_cats)}），"
             f"但 consensus 只规划了 {len(repos)} 个仓库。"
-            "必须拆成 ≥2 个仓库（前端仓 + 后端仓），"
-            "各自独立 framework/port/agents，并在 api_contracts 中"
-            "定义调用约定。禁止合并为单仓或 fullstack 框架。"
+            f"必须拆成 ≥{len(_deployable_cats)} 个仓库，每类一个，"
+            "各自独立 framework/port/agents，"
+            "并在 api_contracts 中定义调用约定。"
         )
 
     # Build agent_id -> repo_names
