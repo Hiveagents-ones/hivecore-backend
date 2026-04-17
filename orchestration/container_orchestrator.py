@@ -1443,6 +1443,49 @@ class _A2AExecutor:
                     if r.get("board_task_id")
                 }
 
+                # Recover from artifacts lost during streaming
+                # disconnects: on reconnect, query the agent's
+                # taskboard and fire callbacks for any tasks the
+                # agent has marked completed but whose per-task
+                # artifact never reached us.  Without this, a
+                # transient disconnect permanently desyncs
+                # orchestrator progress and cross-agent deps.
+                if _consecutive_fails > 0:
+                    board_state = await self.get_agent_taskboard(
+                        agent_url,
+                    )
+                    if board_state:
+                        for t in board_state.get("tasks", []):
+                            tid = t.get("task_id", "")
+                            if (
+                                tid
+                                and tid != "_meta"
+                                and t.get("status") == "completed"
+                                and tid not in _seen_task_ids
+                            ):
+                                recovered = {
+                                    "board_task_id": tid,
+                                    "success": True,
+                                    "delivered": False,
+                                    "elapsed_seconds": 0.0,
+                                    "usage": {},
+                                    "error": "",
+                                    "recovered_on_reconnect": True,
+                                }
+                                output["task_results"].append(
+                                    recovered,
+                                )
+                                _seen_task_ids.add(tid)
+                                logger.info(
+                                    "[%s] Recovered lost artifact "
+                                    "for completed task %s",
+                                    agent_role, tid,
+                                )
+                                if on_task_complete:
+                                    await on_task_complete(
+                                        tid, recovered,
+                                    )
+
                 async for event in client.send_message_streaming(request):
                     result = event.root
                     if hasattr(result, "error"):
