@@ -1517,8 +1517,16 @@ class _A2AExecutor:
                             data = art_data.get("data", {})
                             board_tid = data.get("board_task_id", "")
                             task_success = data.get("success", False)
+                            logger.info(
+                                "[%s] RECV %s success=%s",
+                                agent_role, art_id, task_success,
+                            )
                             # Deduplicate: skip replayed results on reconnect
                             if board_tid and board_tid in _seen_task_ids:
+                                logger.info(
+                                    "[%s] SKIP %s (dedupe)",
+                                    agent_role, art_id,
+                                )
                                 continue
                             output["task_results"].append(data)
                             if board_tid:
