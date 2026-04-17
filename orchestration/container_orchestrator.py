@@ -11408,26 +11408,34 @@ class ContainerOrchestrator:
                     depends_on = dep.get("depends_on", "")
                     if not my_task or not depends_on:
                         continue
-                    # Resolve to global IDs
+                    # Resolve to global IDs.  Strict: if we can't map
+                    # the LLM-provided id to a real subtask, skip the
+                    # dep rather than inject a phantom — a phantom dep
+                    # never completes and blocks the waiter forever.
                     my_global = global_subtask_map.get(
                         my_task,
                         global_subtask_map.get(
                             f"{agent_id}/{my_task}", ""
                         ),
                     )
-                    dep_global = global_subtask_map.get(
-                        depends_on, depends_on,
-                    )
-                    if my_global and dep_global:
-                        existing = expanded_deps.setdefault(
-                            my_global, [],
+                    dep_global = global_subtask_map.get(depends_on, "")
+                    if not dep_global and "/" in depends_on:
+                        _, _, task_part = depends_on.partition("/")
+                        dep_global = global_subtask_map.get(task_part, "")
+                    if not my_global or not dep_global:
+                        logger.warning(
+                            "Fine dep dropped (unresolved id): "
+                            "%s → %s",
+                            my_task, depends_on,
                         )
-                        if dep_global not in existing:
-                            existing.append(dep_global)
-                            logger.info(
-                                "Fine dep: %s → %s",
-                                my_global, dep_global,
-                            )
+                        continue
+                    existing = expanded_deps.setdefault(my_global, [])
+                    if dep_global not in existing:
+                        existing.append(dep_global)
+                        logger.info(
+                            "Fine dep: %s → %s",
+                            my_global, dep_global,
+                        )
         else:
             # ── Fallback: coarse-grained from heuristic + Round 4 ─
             node_to_agent: dict[str, str] = {}
