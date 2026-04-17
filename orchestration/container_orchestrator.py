@@ -6260,16 +6260,36 @@ class ContainerOrchestrator:
                         "- API 契约: "
                         "`/workspace/shared/contracts/`"
                     )
+                    def _str_join(lst: object) -> str:
+                        if not isinstance(lst, list):
+                            return ""
+                        parts: list[str] = []
+                        for item in lst:
+                            if isinstance(item, str):
+                                parts.append(item)
+                            elif isinstance(item, dict):
+                                # Agent may emit {"id": "X"} or {"task_id": "X"}
+                                v = (
+                                    item.get("id")
+                                    or item.get("task_id")
+                                    or item.get("name")
+                                    or ""
+                                )
+                                if v:
+                                    parts.append(str(v))
+                            else:
+                                parts.append(str(item))
+                        return ",".join(parts)
                     _ap_task = TaskItem(
                         task_id=_st.get("id", f"sub-{_ap_aid}"),
                         description=_st_desc,
                         metadata={
-                            "files": ",".join(_st.get("files", [])),
-                            "depends_on": ",".join(
-                                _st.get("depends_on", [])
+                            "files": _str_join(_st.get("files", [])),
+                            "depends_on": _str_join(
+                                _st.get("depends_on", []),
                             ),
-                            "parent_requirements": ",".join(
-                                _st.get("parent_requirements", [])
+                            "parent_requirements": _str_join(
+                                _st.get("parent_requirements", []),
                             ),
                         },
                     )
