@@ -13774,6 +13774,8 @@ def _contracts_validate(
         my_repos = agent_repos.get(aid, set())
         other_repos = all_repo_names - my_repos
         for st in plan.get("subtasks", []):
+            if not isinstance(st, dict):
+                continue
             warnings: list[str] = []
             clean_files: list[str] = []
 
