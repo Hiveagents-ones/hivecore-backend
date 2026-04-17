@@ -45,18 +45,60 @@ def _normalize_bash_desc(desc: str) -> str:
     Strips ``export VAR=...`` prefixes and inline token/JWT values
     so that commands testing *different* API endpoints are not
     mistakenly flagged as identical.
+
+    Also preserves URL paths for curl commands so different endpoints
+    don't collapse to the same signature.
     """
     import re
     # Remove leading "export VAR=VALUE && " or "export VAR=VALUE; "
     desc = re.sub(
         r'^(export\s+\w+=\S+\s*[;&]+\s*)+', '', desc,
     ).strip()
+    # Remove inline VAR=VALUE prefixes (e.g. "TOKEN=xxx && curl ...")
+    desc = re.sub(
+        r'^(\w+="[^"]*"\s*[;&]+\s*)+', '', desc,
+    ).strip()
+    desc = re.sub(
+        r'^(\w+=\S+\s*[;&]+\s*)+', '', desc,
+    ).strip()
     # Collapse inline JWT tokens (long base64 strings)
     desc = re.sub(
         r'eyJ[A-Za-z0-9_-]{20,}[.][A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?',
         '<TOKEN>', desc,
     )
+    # For curl commands, emphasize the URL path (so different endpoints
+    # produce different signatures).  Extract first URL and prefix it.
+    if 'curl' in desc[:20]:
+        m = re.search(r'https?://[^\s\'"]+', desc)
+        if m:
+            url_path = m.group(0)
+            # Strip query string so /api/x?y=1 and /api/x?y=2 same
+            url_path = url_path.split('?')[0]
+            desc = f"curl {url_path}"
     return desc
+
+
+# Commands that are safe to repeat — never trigger circuit breaker
+_CIRCUIT_BREAKER_WHITELIST = (
+    "git push",       # multiple pushes across subtasks are legitimate
+    "git pull",
+    "git fetch",
+    "git commit",
+    "git status",
+    "git log",
+    "git diff",
+    "npm install",    # may retry with different packages
+    "pip install",
+    "apt install",
+    "apt-get install",
+    "mvn ",           # Maven compile/package varies by flags
+)
+
+
+def _is_whitelisted(desc: str) -> bool:
+    """Return True if command is safe to repeat (never flag as loop)."""
+    low = desc.lower().strip()
+    return any(low.startswith(w) for w in _CIRCUIT_BREAKER_WHITELIST)
 
 
 def _detect_loop(recent: list[dict]) -> tuple[bool, str]:
@@ -80,6 +122,9 @@ def _detect_loop(recent: list[dict]) -> tuple[bool, str]:
     counts = Counter(descs)
     for desc, count in counts.most_common(3):
         if count >= _LOOP_THRESHOLD:
+            # Skip whitelisted commands (git push, npm install, etc.)
+            if _is_whitelisted(desc):
+                continue
             return True, f"repeated {count}x: {desc}"
 
     # Pattern 2: TaskOutput polling same task 3+ times
@@ -418,7 +463,7 @@ class AcceptanceValidator:
         logger.info("Running lightweight prep%s", svc_msg)
         prep_result = await self._run_prep_phase(
             cli_config, file_list, artifact_desc,
-            max_turns=10,
+            max_turns=20,
         )
         if self._service_url:
             prep_summary = (

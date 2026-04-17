@@ -1252,6 +1252,7 @@ class _A2AExecutor:
         max_reconnects = 10
         http_client = None
         _consecutive_fails = 0
+        _seen_task_ids: set[str] = set()
 
         while _consecutive_fails <= max_reconnects:
             try:
@@ -4453,19 +4454,25 @@ class ContainerOrchestrator:
                 message=f"[Round {round_num}] Running acceptance...",
             )
             # ── Pre-acceptance integration check ─────────────
-            _consensus = self.config.get("_original_consensus") or {}
-            _pre_issues = await self._pre_acceptance_check(
-                _consensus, service_url,
-            )
-            if _pre_issues and self._agent_instances:
+            # Non-fatal: pre-check crash must not block acceptance.
+            try:
+                _consensus = self.config.get("_original_consensus") or {}
+                _pre_issues = await self._pre_acceptance_check(
+                    _consensus, service_url,
+                )
+                if _pre_issues and self._agent_instances:
+                    logger.warning(
+                        "[PreCheck] %d issue(s), attempting micro-fix",
+                        len(_pre_issues),
+                    )
+                    await self._send_precheck_fixes(
+                        _pre_issues, llm_config,
+                    )
+                    service_url, _ = await self._start_services()
+            except Exception as _pre_exc:
                 logger.warning(
-                    "[PreCheck] %d issue(s), attempting micro-fix",
-                    len(_pre_issues),
+                    "[PreCheck] Failed (non-fatal): %s", _pre_exc,
                 )
-                await self._send_precheck_fixes(
-                    _pre_issues, llm_config,
-                )
-                service_url, _ = await self._start_services()
 
             acceptance_config = self.config.get("acceptance_llm_config")
             if acceptance_config and acceptance_config.get("anthropic_api_key"):
@@ -4619,14 +4626,47 @@ class ContainerOrchestrator:
                     ensure_ascii=False,
                 )[:1000]
                 fix_feedback.insert(0, (
-                    "**仓库分配已锁定（不可修改）**：" + repos_desc
-                    + "\nFix round 禁止修改仓库拆分。"
+                    "**仓库分配和技术栈已锁定（不可修改）**：" + repos_desc
+                    + "\nFix round 禁止修改仓库拆分和技术栈。"
+                    "每个仓库的 framework 字段即为必须使用的技术栈，"
+                    "禁止更换（如 Vue 不能换 React，Express 不能换 Koa）。"
                     "每个 Agent 只修复属于自己仓库的代码。"
                 ))
                 logger.info(
                     "[FixRound] Injected locked repo layout: %d repos",
                     len(original_consensus["repos"]),
                 )
+
+            # ── Lock contracts: inject existing contracts into feedback
+            # so fix round consensus preserves API paths instead of
+            # re-inventing them.
+            contracts_dir = os.path.join(self._shared_dir, "contracts")
+            if os.path.isdir(contracts_dir):
+                _contract_files = []
+                for _cf in sorted(os.listdir(contracts_dir)):
+                    _cfp = os.path.join(contracts_dir, _cf)
+                    if os.path.isfile(_cfp) and _cf.endswith(
+                        (".json", ".md"),
+                    ):
+                        try:
+                            with open(_cfp, encoding="utf-8") as _f:
+                                _contract_files.append(
+                                    f"### {_cf}\n{_f.read()[:2000]}"
+                                )
+                        except Exception:
+                            pass
+                if _contract_files:
+                    _contracts_text = "\n\n".join(_contract_files)[:6000]
+                    fix_feedback.insert(1, (
+                        "**API 契约已锁定（不可修改）**：以下是当前有效的"
+                        "API 契约，fix round 必须严格按这些路径和格式实现，"
+                        "**禁止更改 API 路径、字段名或请求/响应格式**。\n\n"
+                        + _contracts_text
+                    ))
+                    logger.info(
+                        "[FixRound] Injected locked contracts: %d file(s)",
+                        len(_contract_files),
+                    )
             _, consensus_plans = await self._run_consensus(
                 work_nodes, config_map, llm_config,
                 acceptance_feedback=fix_feedback,
@@ -4777,6 +4817,13 @@ class ContainerOrchestrator:
                         "curl -sf http://localhost:{port}{health}\n"
                         "```\n"
                         "**验证通过后保持服务运行。**\n\n"
+                        "## Step 2.5: 端点完整性检查\n\n"
+                        "读取 `/workspace/shared/contracts/api_spec.json` "
+                        "（如存在），对你实现的每个端点跑 curl。"
+                        "返回 200/400/401 都算 OK，**404 或 connection "
+                        "refused 必须修复再提交**。前端则 "
+                        "`curl http://localhost:{port}/` 验证 HTML 返回"
+                        "含预期关键词。\n\n"
                         "## Step 3: 提交并推送代码\n\n"
                         "```bash\n"
                         "git add -A && git commit -m 'fix: 修复验收问题'\n"
@@ -5010,19 +5057,24 @@ class ContainerOrchestrator:
                 message=f"[Round {round_num}] Re-running acceptance...",
             )
             # ── Pre-acceptance integration check (re-run) ────
-            _consensus2 = self.config.get("_original_consensus") or {}
-            _pre_issues2 = await self._pre_acceptance_check(
-                _consensus2, service_url,
-            )
-            if _pre_issues2 and self._agent_instances:
+            try:
+                _consensus2 = self.config.get("_original_consensus") or {}
+                _pre_issues2 = await self._pre_acceptance_check(
+                    _consensus2, service_url,
+                )
+                if _pre_issues2 and self._agent_instances:
+                    logger.warning(
+                        "[PreCheck] re-run: %d issue(s), micro-fix",
+                        len(_pre_issues2),
+                    )
+                    await self._send_precheck_fixes(
+                        _pre_issues2, llm_config,
+                    )
+                    service_url, _ = await self._start_services()
+            except Exception as _pre_exc2:
                 logger.warning(
-                    "[PreCheck] re-run: %d issue(s), micro-fix",
-                    len(_pre_issues2),
+                    "[PreCheck] re-run failed (non-fatal): %s", _pre_exc2,
                 )
-                await self._send_precheck_fixes(
-                    _pre_issues2, llm_config,
-                )
-                service_url, _ = await self._start_services()
 
             acceptance_config = self.config.get("acceptance_llm_config")
             if acceptance_config and acceptance_config.get("anthropic_api_key"):
@@ -6218,6 +6270,12 @@ class ContainerOrchestrator:
                     "```\n"
                     "健康检查失败则查看 `/tmp/svc-test.log`，修复后重试（最多 3 次）。\n"
                     "**验证通过后保持服务运行，不要杀掉进程。**\n\n"
+                    "## Step 3.5: 端点完整性检查\n\n"
+                    "读取 `/workspace/shared/contracts/api_spec.json`（如存在），"
+                    "对你实现的每个端点跑 curl。**2xx/4xx 都算 OK，"
+                    "404/connection refused 必须修复再交付**。"
+                    "前端则 `curl http://localhost:{port}/` 验证 HTML 返回"
+                    "含预期关键词（如项目标题、主组件 class）。\n\n"
                     "## Step 4: 提交并推送代码\n\n"
                     "```bash\n"
                     "git add -A && git commit -m 'feat: 完成开发'\n"
@@ -6490,9 +6548,13 @@ class ContainerOrchestrator:
                     self._aa_chat_loop(llm_config)
                 )
 
-            # Start external hint relay
+            # Start external hint relay (Redis-based)
             hint_task = asyncio.create_task(
                 _agent_hint_relay(self)
+            )
+            # Start supervisor (internal drift detection + auto-hint)
+            supervisor_task = asyncio.create_task(
+                _supervisor_loop(self)
             )
 
             board_results = await asyncio.gather(
@@ -6766,6 +6828,11 @@ class ContainerOrchestrator:
                 "sleep 3\n"
                 "curl -sf http://localhost:{port}{health}\n"
                 "```\n\n"
+                "## Step 2.5: 端点完整性检查\n\n"
+                "读 `/workspace/shared/contracts/api_spec.json`（如有），"
+                "对每个端点跑 curl。**2xx/4xx 都算 OK，404/connection "
+                "refused 必须修复**。前端则 `curl http://localhost:{port}/` "
+                "验证 HTML 含预期关键词。\n\n"
                 "## Step 3: 提交并推送\n\n"
                 "```bash\n"
                 "git add -A && git commit -m 'feat: add startup manifest'\n"
@@ -8130,6 +8197,20 @@ class ContainerOrchestrator:
             message="团队圆桌讨论 (Round 2: Manager 综合分歧)...",
         )
 
+        # Derive repo constraints from agent templates
+        _templates = {a["template"] for a in unique_agents if a.get("template")}
+        _team_constraint = ""
+        if "code-frontend" in _templates and "code-backend" in _templates:
+            _team_constraint = (
+                "**团队结构约束**：\n"
+                "- 团队中同时存在 code-frontend 和 code-backend 模板的 Agent，"
+                "说明前后端是**独立部署单元**\n"
+                "- 必须分配到**不同仓库**（前端仓库 + 后端仓库），"
+                "并定义 api_contracts\n"
+                "- 禁止合并为单仓库或使用 fullstack 框架"
+                "（前后端 Agent 各自有独立的启动命令和端口）\n\n"
+            )
+
         manager_prompt = (
             f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
             "# 各 Agent 的讨论发言\n\n"
@@ -8138,6 +8219,7 @@ class ContainerOrchestrator:
             "1. 识别分歧点和不兼容的技术选型\n"
             "2. 针对每个分歧提出解决建议\n"
             "3. 如果没有分歧，直接输出共识\n\n"
+            + _team_constraint +
             "**仓库拆分原则**：\n"
             "- **每个独立运行的服务 = 一个仓库**。"
             "能单独启动、有自己的端口和启动命令的就是一个服务\n"
@@ -8158,9 +8240,10 @@ class ContainerOrchestrator:
             "前端必须是纯客户端 SPA（如 React+Vite、Vue+Vite）\n"
             "- **禁止 Next.js、Nuxt、Remix、Astro SSR 等服务端渲染框架**"
             "——它们需要 Node.js 服务端运行，与容器环境不兼容\n"
-            "- 后端用 Node.js (Express/Koa/Fastify) 或 Python "
-            "(Flask/FastAPI)。不要用 Java/Spring、Go 等需要编译的语言"
-            "——容器没有对应的编译工具链\n\n"
+            "- 后端可用 Node.js、Python、Java、Go 等任意语言。"
+            "容器预装 Node.js 和 Python；Java/Go/Rust 等需要 Agent "
+            "在启动时自行安装工具链（apt install default-jdk maven 等），"
+            "**必须确保 self-verify 阶段服务能成功启动并响应 curl**\n\n"
             "**Agent 分配原则**：\n"
             "- 每个 Agent 分配到与自己职责匹配的仓库\n"
             "- 不同部署单元的 Agent 分到不同仓库\n"
@@ -8563,45 +8646,81 @@ class ContainerOrchestrator:
             with open(spec_path, "w", encoding="utf-8") as f:
                 json.dump(consensus, f, ensure_ascii=False, indent=2)
 
-            contracts = consensus.get("api_contracts", [])
-            if contracts:
-                contract_path = os.path.join(
-                    self._shared_dir, "contracts", "api_spec.json",
-                )
-                with open(contract_path, "w", encoding="utf-8") as f:
-                    json.dump(
-                        contracts, f, ensure_ascii=False, indent=2,
+            # In fix rounds, lock repos/contracts/services from the
+            # best checkpoint.  Don't let LLM re-negotiate architecture.
+            _is_fix = self.config.get("_incremental_round", False)
+            if _is_fix:
+                _orig = self.config.get("_original_consensus") or {}
+                if _orig.get("repos"):
+                    consensus["repos"] = _orig["repos"]
+                    logger.info(
+                        "Fix round: locked repos from original consensus "
+                        "(%d repos)",
+                        len(_orig["repos"]),
                     )
+            contract_path = os.path.join(
+                self._shared_dir, "contracts", "api_spec.json",
+            )
+            contracts = consensus.get("api_contracts", [])
+            if _is_fix and os.path.exists(contract_path):
+                try:
+                    with open(contract_path, encoding="utf-8") as _f:
+                        _locked = json.load(_f)
+                    consensus["api_contracts"] = _locked
+                    contracts = _locked if isinstance(_locked, list) else [_locked]
+                    logger.info(
+                        "Fix round: loaded locked contracts from disk "
+                        "(%d entries), skipping write",
+                        len(_locked) if isinstance(_locked, list) else 1,
+                    )
+                except Exception as _exc:
+                    logger.warning(
+                        "Fix round: failed to load locked contracts: %s",
+                        _exc,
+                    )
+            else:
+                if contracts:
+                    with open(contract_path, "w", encoding="utf-8") as f:
+                        json.dump(
+                            contracts, f, ensure_ascii=False, indent=2,
+                        )
 
             # ── services.json: authoritative port/URL config ──
             # Agents read this instead of inventing their own ports.
-            repos = consensus.get("repos", [])
-            if repos:
-                svc_map = {}
-                for repo in repos:
-                    name = repo.get("name", "")
-                    if not name:
-                        continue
-                    svc_map[name] = {
-                        "port": repo.get("port", 0),
-                        "framework": repo.get("framework", ""),
-                        "agents": repo.get("agents", []),
-                    }
-                services_data = {
-                    "services": svc_map,
-                    "api_contracts": contracts,
-                }
-                svc_path = os.path.join(
-                    self._shared_dir, "services.json",
-                )
-                with open(svc_path, "w", encoding="utf-8") as f:
-                    json.dump(
-                        services_data, f, ensure_ascii=False, indent=2,
-                    )
+            svc_path = os.path.join(
+                self._shared_dir, "services.json",
+            )
+            if _is_fix and os.path.exists(svc_path):
                 logger.info(
-                    "Consensus: wrote services.json (%d services)",
-                    len(svc_map),
+                    "Fix round: preserving existing services.json",
                 )
+            else:
+                repos = consensus.get("repos", [])
+                if repos:
+                    svc_map = {}
+                    for repo in repos:
+                        name = repo.get("name", "")
+                        if not name:
+                            continue
+                        svc_map[name] = {
+                            "port": repo.get("port", 0),
+                            "framework": repo.get("framework", ""),
+                            "agents": repo.get("agents", []),
+                        }
+                    services_data = {
+                        "services": svc_map,
+                        "api_contracts": consensus.get(
+                            "api_contracts", [],
+                        ),
+                    }
+                    with open(svc_path, "w", encoding="utf-8") as f:
+                        json.dump(
+                            services_data, f, ensure_ascii=False, indent=2,
+                        )
+                    logger.info(
+                        "Consensus: wrote services.json (%d services)",
+                        len(svc_map),
+                    )
 
             logger.info(
                 "Consensus: wrote %s (%d repos, %d contracts)",
@@ -8931,9 +9050,15 @@ class ContainerOrchestrator:
                 "> /tmp/svc.log 2>&1 &`\n"
                 "      `sleep 3 && curl -sf "
                 "http://localhost:{port}/health`\n"
-                "  (d) curl 失败先查日志 "
+                "  (d) **端点完整性检查**：读取 "
+                "`/workspace/shared/contracts/api_spec.json`（如存在），"
+                "对你负责实现的每个端点跑 curl，返回 200/400/401 都算 OK，"
+                "**返回 404 或 connection refused 必须修复**。"
+                "前端则用 curl 访问 `/` 验证 HTML 返回含预期内容。\n"
+                "  (e) curl 失败先查日志 "
                 "`cat /tmp/svc.log`，不要盲目重启\n"
-                "  build 未通过不得标记完成。禁止写测试文件\n"
+                "  build 未通过或端点 404 未修复不得标记完成。"
+                "禁止写测试文件\n"
             )
             system_prompt = (
                 f"你是 {role}。基于团队圆桌共识，"
@@ -8960,77 +9085,31 @@ class ContainerOrchestrator:
         )
 
         agent_plans_data: dict[str, dict] = {}
-        for i, result in enumerate(plan_results):
-            if isinstance(result, BaseException):
-                _fail_aid = unique_agents[i]["agent_id"]
-                _fail_role = unique_agents[i]["role"]
-                logger.warning(
-                    "[Consensus] %s (%s) plan DROPPED: "
-                    "exception in _agent_plan: %s: %s",
-                    _fail_aid, _fail_role,
-                    type(result).__name__, str(result)[:300],
-                )
-                continue
-            aid, role, plan_data = result
+        def _parse_plan_result(aid: str, role: str, plan_data: dict | None) -> bool:
+            """Parse and clean plan_data into agent_plans_data. Returns True on success."""
             if not plan_data:
-                logger.warning(
-                    "[Consensus] %s (%s) plan DROPPED: "
-                    "_call_agent_plan_tool returned None",
-                    aid, role,
-                )
-                continue
+                logger.warning("[Consensus] %s (%s) plan DROPPED: returned None", aid, role)
+                return False
             if not plan_data.get("subtasks"):
-                logger.warning(
-                    "[Consensus] %s (%s) plan DROPPED: "
-                    "empty subtasks. Keys: %s",
-                    aid, role, list(plan_data.keys()),
-                )
-                continue
-            # Normalize subtasks: LLM may return JSON strings instead
-            # of dicts (DashScope raw_arguments quirk).  Parse them
-            # once here so all downstream code can assume dicts.
+                logger.warning("[Consensus] %s (%s) plan DROPPED: empty subtasks. Keys: %s", aid, role, list(plan_data.keys()))
+                return False
             _raw_subtasks = plan_data["subtasks"]
             if isinstance(_raw_subtasks, str):
                 try:
                     _raw_subtasks = json.loads(_raw_subtasks)
                 except (json.JSONDecodeError, TypeError):
-                    # Fallback: json_repair for truncated/malformed JSON
                     try:
                         from json_repair import repair_json
-                        _raw_subtasks = repair_json(
-                            _raw_subtasks, return_objects=True,
-                        )
-                        logger.info(
-                            "[Consensus] %s: subtasks recovered "
-                            "via json_repair", aid,
-                        )
+                        _raw_subtasks = repair_json(_raw_subtasks, return_objects=True)
+                        logger.info("[Consensus] %s: subtasks recovered via json_repair", aid)
                     except Exception:
-                        logger.warning(
-                            "[Consensus] %s (%s) plan DROPPED: "
-                            "subtasks is unparseable string "
-                            "(%d chars)",
-                            aid, role,
-                            len(plan_data["subtasks"]),
-                        )
-                        continue
-                _item_types = [type(x).__name__ for x in (
-                    _raw_subtasks[:3] if isinstance(_raw_subtasks, list)
-                    else [_raw_subtasks]
-                )]
-                logger.info(
-                    "[Consensus] %s: subtasks was JSON string, "
-                    "parsed %d items (types: %s)",
-                    aid, len(_raw_subtasks) if isinstance(
-                        _raw_subtasks, list) else 1,
-                    _item_types,
-                )
+                        logger.warning("[Consensus] %s (%s) plan DROPPED: subtasks is unparseable string (%d chars)", aid, role, len(plan_data["subtasks"]))
+                        return False
+                _item_types = [type(x).__name__ for x in (_raw_subtasks[:3] if isinstance(_raw_subtasks, list) else [_raw_subtasks])]
+                logger.info("[Consensus] %s: subtasks was JSON string, parsed %d items (types: %s)", aid, len(_raw_subtasks) if isinstance(_raw_subtasks, list) else 1, _item_types)
             if not isinstance(_raw_subtasks, list):
-                logger.warning(
-                    "[Consensus] %s (%s) plan DROPPED: "
-                    "subtasks type=%s (expected list)",
-                    aid, role, type(_raw_subtasks).__name__,
-                )
-                continue
+                logger.warning("[Consensus] %s (%s) plan DROPPED: subtasks type=%s (expected list)", aid, role, type(_raw_subtasks).__name__)
+                return False
             clean_subtasks = []
             for st in _raw_subtasks:
                 if isinstance(st, str):
@@ -9046,13 +9125,28 @@ class ContainerOrchestrator:
                     clean_subtasks.append(st)
             plan_data["subtasks"] = clean_subtasks
             if not clean_subtasks:
+                logger.warning("[Consensus] %s (%s) plan DROPPED: all %d subtasks failed cleaning", aid, role, len(_raw_subtasks))
+                return False
+            agent_plans_data[aid] = plan_data
+            return True
+
+        _dropped_agents: list[dict] = []
+        for i, result in enumerate(plan_results):
+            if isinstance(result, BaseException):
+                _fail_aid = unique_agents[i]["agent_id"]
+                _fail_role = unique_agents[i]["role"]
                 logger.warning(
                     "[Consensus] %s (%s) plan DROPPED: "
-                    "all %d subtasks failed cleaning",
-                    aid, role, len(_raw_subtasks),
+                    "exception in _agent_plan: %s: %s",
+                    _fail_aid, _fail_role,
+                    type(result).__name__, str(result)[:300],
                 )
+                _dropped_agents.append(unique_agents[i])
                 continue
-            agent_plans_data[aid] = plan_data
+            aid, role, plan_data = result
+            if not _parse_plan_result(aid, role, plan_data):
+                _dropped_agents.append(unique_agents[i])
+                continue
             # Backfill estimated_files from subtask-level files if
             # the LLM truncated the top-level field (common with
             # 20+ subtasks — the JSON is so long that estimated_files
@@ -9079,6 +9173,46 @@ class ContainerOrchestrator:
                 len(plan_data.get("subtasks", [])),
                 len(plan_data.get("estimated_files", [])),
             )
+
+        # ── Retry dropped plans (up to 1 retry) ────────────────
+        if _dropped_agents:
+            logger.info(
+                "[Consensus] Retrying %d dropped plan(s): %s",
+                len(_dropped_agents),
+                [a["agent_id"] for a in _dropped_agents],
+            )
+            retry_results = await asyncio.gather(
+                *[_agent_plan(info) for info in _dropped_agents],
+                return_exceptions=True,
+            )
+            for j, rresult in enumerate(retry_results):
+                _ra = _dropped_agents[j]
+                if isinstance(rresult, BaseException):
+                    logger.warning(
+                        "[Consensus] %s retry FAILED: %s",
+                        _ra["agent_id"], str(rresult)[:200],
+                    )
+                    continue
+                aid, role, plan_data = rresult
+                if _parse_plan_result(aid, role, plan_data):
+                    # Backfill estimated_files
+                    if not plan_data.get("estimated_files"):
+                        _all_f: set[str] = set()
+                        for _st in plan_data["subtasks"]:
+                            for _f in _st.get("files", []):
+                                if isinstance(_f, str):
+                                    _all_f.add(_f)
+                        plan_data["estimated_files"] = sorted(_all_f)
+                    logger.info(
+                        "[Consensus] %s (%s) plan RECOVERED on retry:"
+                        " %d subtasks",
+                        aid, role,
+                        len(plan_data.get("subtasks", [])),
+                    )
+                else:
+                    logger.warning(
+                        "[Consensus] %s retry still DROPPED", aid,
+                    )
 
         # ── Round 4.5a: Fast reject ────────────────────────────
         # Quick sanity check: boundary violations, interface breaks,
@@ -9872,6 +10006,71 @@ class ContainerOrchestrator:
                             d.get("depends_on", "?"),
                             d.get("reason", "")[:60],
                         )
+
+            # ── Auto-inject file-level deps ───────────────────────
+            # If multiple subtasks modify the same file, force them
+            # to run sequentially (ordered by template priority:
+            # code-backend → code-frontend → design).
+            _template_priority = {
+                "code-backend": 0,
+                "code-frontend": 1,
+                "design": 2,
+                "research": 3,
+            }
+            _file_to_tasks: dict[str, list[tuple[str, str, str]]] = {}
+            for aid, plan in agent_plans_data.items():
+                _tpl = config_map.get(aid, {}).get("template", "")
+                for st in plan.get("subtasks", []):
+                    if not isinstance(st, dict):
+                        continue
+                    _tid = st.get("id", "")
+                    for f in st.get("files", []):
+                        if not isinstance(f, str):
+                            continue
+                        _file_to_tasks.setdefault(f, []).append(
+                            (aid, _tid, _tpl),
+                        )
+
+            _auto_deps_added = 0
+            for f, tasks in _file_to_tasks.items():
+                if len(tasks) < 2:
+                    continue
+                # Sort by template priority (design writes last)
+                _ordered = sorted(
+                    tasks,
+                    key=lambda t: _template_priority.get(t[2], 99),
+                )
+                # Inject dependency: each task depends on the previous
+                for i in range(1, len(_ordered)):
+                    _curr_aid, _curr_tid, _ = _ordered[i]
+                    _prev_aid, _prev_tid, _ = _ordered[i - 1]
+                    if _curr_aid == _prev_aid:
+                        continue  # same agent, handled by subtask order
+                    _plan = agent_plans_data.get(_curr_aid)
+                    if not _plan:
+                        continue
+                    _dep_entry = {
+                        "my_task": _curr_tid,
+                        "depends_on": f"{_prev_aid}/{_prev_tid}",
+                        "reason": f"file conflict: {f}",
+                    }
+                    _existing = _plan.setdefault("_fine_deps", [])
+                    # Dedup
+                    _key = (_curr_tid, f"{_prev_aid}/{_prev_tid}")
+                    _already = any(
+                        (e.get("my_task"), e.get("depends_on")) == _key
+                        for e in _existing
+                    )
+                    if not _already:
+                        _existing.append(_dep_entry)
+                        _auto_deps_added += 1
+
+            if _auto_deps_added:
+                logger.info(
+                    "[Consensus R5] Auto-injected %d file-level dep(s) "
+                    "(serialize writes to shared files)",
+                    _auto_deps_added,
+                )
 
             # ── Cycle detection (DFS) ─────────────────────────────
             _all_edges: list[tuple[str, str, str]] = []
@@ -12855,14 +13054,14 @@ class ContainerOrchestrator:
                 aid, msgs[0][:100],
             )
             try:
-                output = await self._execute_board_streaming(
+                output = await self.executor.execute_board(
                     agent_url=agent_url,
                     agent_role=getattr(inst, "role", "developer"),
                     context=fix_text,
                 )
                 logger.info(
                     "[PreCheck] Fix response from %s: success=%s",
-                    aid, output.get("success"),
+                    aid, output.get("success") if isinstance(output, dict) else "ok",
                 )
             except Exception as exc:
                 logger.warning(
@@ -13099,10 +13298,10 @@ class ContainerOrchestrator:
                 with open(manifest_path) as f:
                     data = json.load(f)
                 for svc in data.get("services", []):
-                    svc_type = svc.get("type", "").lower()
-                    svc_name = svc.get("name", "").lower()
-                    build_cmd = svc.get("build", "")
-                    cwd = svc.get("cwd", "")
+                    svc_type = (svc.get("type") or "").lower()
+                    svc_name = (svc.get("name") or "").lower()
+                    build_cmd = svc.get("build") or ""
+                    cwd = svc.get("cwd") or ""
                     # Only care about frontend-like services
                     if not (
                         svc_type == "frontend"
@@ -13341,6 +13540,8 @@ def _fast_reject_check(
             continue
         other_repos = all_repo_names - my_repos
         for st in plan.get("subtasks", []):
+            if not isinstance(st, dict):
+                continue
             for f in st.get("files", []):
                 if _file_belongs_to(f, other_repos) and not _file_belongs_to(f, my_repos):
                     role = config_map.get(aid, {}).get("role", aid)
@@ -13686,23 +13887,69 @@ def _notify_orchestration_complete(
 async def _agent_hint_relay(orchestrator: "ContainerOrchestrator") -> None:
     """Listen for external hints on Redis and relay to agents via A2A.
 
-    External tools (monitoring, debugging) can send hints to agents
-    by pushing to the Redis queue ``agent_hints:{round_id}``.
+    Per-agent workers keep streaming sessions isolated: hints to the
+    same agent serialize, hints to different agents run in parallel.
+    Main loop only dispatches, never blocks on A2A streaming.
 
     Message format::
 
         {"agent_id": "Agent-335-1-xxx", "hint": "use ss instead of fuser"}
-
-    The hint is sent as a new A2A message to the specified agent.
     """
+    logger.info("[HintRelay] Starting hint relay task")
     redis_url = os.environ.get("REDIS_URL", "")
     round_id = orchestrator.execution_round_id
     if not redis_url or not round_id:
+        logger.warning(
+            "[HintRelay] Disabled: redis_url=%r round_id=%r",
+            redis_url, round_id,
+        )
         return
 
     queue_key = f"agent_hints:{round_id}"
     logger.info("[HintRelay] Listening on %s", queue_key)
 
+    # Per-agent queues + worker tasks
+    agent_queues: dict[str, asyncio.Queue] = {}
+    agent_workers: dict[str, asyncio.Task] = {}
+
+    async def _agent_worker(agent_id: str) -> None:
+        """Process hints for one agent sequentially."""
+        q = agent_queues[agent_id]
+        while True:
+            hint = await q.get()
+            if hint is None:  # shutdown signal
+                break
+            try:
+                inst = orchestrator._agent_instances.get(agent_id)
+                if not inst:
+                    logger.warning(
+                        "[HintRelay] Agent %s not found (skip hint)",
+                        agent_id,
+                    )
+                    continue
+                agent_url = (
+                    getattr(inst, "a2a_url", "")
+                    or getattr(inst, "url", "")
+                )
+                if not agent_url:
+                    continue
+                logger.info(
+                    "[HintRelay] → %s: %s", agent_id, hint[:100],
+                )
+                await orchestrator.executor.execute_board(
+                    agent_url=agent_url,
+                    agent_role=getattr(inst, "role", "developer"),
+                    context=f"[External Hint] {hint}",
+                )
+                logger.info(
+                    "[HintRelay] ✓ %s hint delivered", agent_id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[HintRelay] %s hint failed: %s", agent_id, exc,
+                )
+
+    client = None
     try:
         import redis as _redis
         client = _redis.from_url(redis_url)
@@ -13717,41 +13964,289 @@ async def _agent_hint_relay(orchestrator: "ContainerOrchestrator") -> None:
                 agent_id = msg.get("agent_id", "")
                 hint = msg.get("hint", "")
                 if not agent_id or not hint:
-                    logger.warning("[HintRelay] Invalid message: %s", msg)
-                    continue
-
-                inst = orchestrator._agent_instances.get(agent_id)
-                if not inst:
                     logger.warning(
-                        "[HintRelay] Agent %s not found", agent_id,
+                        "[HintRelay] Invalid message: %s", msg,
                     )
                     continue
-
-                agent_url = getattr(inst, "a2a_url", "") or getattr(inst, "url", "")
-                if not agent_url:
-                    continue
-
-                logger.info(
-                    "[HintRelay] Sending hint to %s: %s",
-                    agent_id, hint[:100],
-                )
-                await orchestrator._execute_board_streaming(
-                    agent_url=agent_url,
-                    agent_role=getattr(inst, "role", "developer"),
-                    context=f"[External Hint] {hint}",
-                )
-                logger.info("[HintRelay] Hint delivered to %s", agent_id)
+                # Lazy-create per-agent queue + worker
+                if agent_id not in agent_queues:
+                    agent_queues[agent_id] = asyncio.Queue()
+                    agent_workers[agent_id] = asyncio.create_task(
+                        _agent_worker(agent_id),
+                    )
+                    logger.info(
+                        "[HintRelay] Spawned worker for %s", agent_id,
+                    )
+                await agent_queues[agent_id].put(hint)
             except Exception as exc:
-                logger.warning("[HintRelay] Failed: %s", exc)
+                logger.warning("[HintRelay] Dispatch failed: %s", exc)
     except asyncio.CancelledError:
         pass
     except Exception:
         logger.exception("[HintRelay] Fatal error")
     finally:
+        # Signal workers to exit
+        for q in agent_queues.values():
+            try:
+                q.put_nowait(None)
+            except Exception:
+                pass
         try:
-            client.close()
+            if client is not None:
+                client.close()
         except Exception:
             pass
+
+
+async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
+    """Periodic drift detection + auto-hint.
+
+    Scans agent state every 30s, detects deviations from consensus,
+    and pushes corrective hints via direct A2A (bypasses Redis).
+
+    Rules implemented (MVP):
+    - port_drift: actual listening port != consensus-agreed port
+    - boundary_violation: agent modified files outside its repo scope
+
+    Toggle via env: SUPERVISOR_ENABLED=0 to disable.
+    """
+    if os.environ.get("SUPERVISOR_ENABLED", "1") == "0":
+        logger.info("[Supervisor] Disabled via env")
+        return
+
+    logger.info("[Supervisor] Starting drift detection loop")
+    poll_interval = int(os.environ.get("SUPERVISOR_POLL_SEC", "30"))
+    cooldown_sec = int(os.environ.get("SUPERVISOR_COOLDOWN_SEC", "120"))
+
+    sent_hints: dict[tuple[str, str], float] = {}
+    hint_queues: dict[str, asyncio.Queue] = {}
+    workers: dict[str, asyncio.Task] = {}
+
+    async def _agent_worker(agent_id: str) -> None:
+        q = hint_queues[agent_id]
+        while True:
+            item = await q.get()
+            if item is None:
+                break
+            hint = item
+            inst = orchestrator._agent_instances.get(agent_id)
+            if not inst:
+                continue
+            try:
+                agent_url = (
+                    getattr(inst, "a2a_url", "")
+                    or getattr(inst, "url", "")
+                )
+                if not agent_url:
+                    continue
+                logger.info(
+                    "[Supervisor] → %s: %s", agent_id, hint[:100],
+                )
+                await orchestrator.executor.execute_board(
+                    agent_url=agent_url,
+                    agent_role=getattr(inst, "role", "developer"),
+                    context=f"[Supervisor] {hint}",
+                )
+                logger.info("[Supervisor] ✓ %s", agent_id)
+            except Exception as exc:
+                logger.warning(
+                    "[Supervisor] %s failed: %s", agent_id, exc,
+                )
+
+    async def _push(agent_id: str, drift_key: str, hint: str):
+        loop = asyncio.get_event_loop()
+        now = loop.time()
+        last = sent_hints.get((agent_id, drift_key), 0)
+        if now - last < cooldown_sec:
+            return
+        sent_hints[(agent_id, drift_key)] = now
+        if agent_id not in hint_queues:
+            hint_queues[agent_id] = asyncio.Queue()
+            workers[agent_id] = asyncio.create_task(
+                _agent_worker(agent_id)
+            )
+            logger.info(
+                "[Supervisor] Spawned worker for %s", agent_id,
+            )
+        await hint_queues[agent_id].put(hint)
+
+    def _listening_ports() -> dict[int, list[int]]:
+        """Return {port: [pid, ...]} of actual TCP listeners."""
+        import subprocess
+        try:
+            out = subprocess.run(
+                ["ss", "-tlnp"],
+                capture_output=True, text=True, timeout=5,
+            ).stdout
+        except Exception:
+            return {}
+        ports: dict[int, list[int]] = {}
+        for line in out.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            addr = parts[3]
+            if ":" not in addr:
+                continue
+            try:
+                port = int(addr.rsplit(":", 1)[1])
+            except ValueError:
+                continue
+            pids = []
+            m = line.find("pid=")
+            while m != -1:
+                end = line.find(",", m)
+                end = end if end != -1 else line.find(")", m)
+                try:
+                    pids.append(int(line[m + 4:end]))
+                except ValueError:
+                    pass
+                m = line.find("pid=", m + 1)
+            ports.setdefault(port, []).extend(pids)
+        return ports
+
+    def _detect_drifts() -> list[tuple[str, str, str]]:
+        """Return [(agent_id, drift_key, hint), ...]."""
+        drifts: list[tuple[str, str, str]] = []
+
+        # Rule 1: port drift
+        svc_path = os.path.join(
+            orchestrator._shared_dir, "services.json",
+        )
+        try:
+            with open(svc_path, encoding="utf-8") as f:
+                svc_data = json.load(f)
+        except Exception:
+            svc_data = {}
+        services = svc_data.get("services", {}) if isinstance(
+            svc_data, dict,
+        ) else {}
+        actual_ports = _listening_ports()
+        for svc_name, svc in services.items():
+            if not isinstance(svc, dict):
+                continue
+            expected = svc.get("port")
+            agents = svc.get("agents", [])
+            if not expected or not agents:
+                continue
+            if expected in actual_ports:
+                continue
+            # Expected port not listening → find what IS listening
+            # in the agent's expected range (3000-9999, skip 48xxx)
+            candidates = [
+                p for p in actual_ports
+                if 3000 <= p <= 9999 and not (48000 <= p <= 48999)
+            ]
+            wrong_port = candidates[0] if candidates else None
+            for aid in agents:
+                if wrong_port:
+                    hint = (
+                        f"⚠️ 端口漂移：你的服务跑在 {wrong_port}，"
+                        f"但 /workspace/shared/services.json 约定 "
+                        f"{svc_name} 在端口 {expected}。"
+                        f"请 `fuser -k {wrong_port}/tcp` 杀掉，"
+                        f"修改配置使服务在 {expected} 启动。"
+                        f"前端会调 http://localhost:{expected}，"
+                        f"端口不对 = 前后端无法对接。"
+                    )
+                else:
+                    hint = (
+                        f"⚠️ 服务未启动：你负责的 {svc_name} "
+                        f"应在端口 {expected} 监听，但当前无监听。"
+                        f"请启动服务并 curl 验证。"
+                    )
+                drifts.append((
+                    aid, f"port_{expected}", hint,
+                ))
+
+        # Rule 2: boundary violation — agent modified files outside
+        # its assigned repos.
+        import subprocess
+        repos_list = []
+        orig = orchestrator.config.get("_original_consensus") or {}
+        repos_list = orig.get("repos", []) or []
+        # Build: agent_id → set of assigned repo names
+        agent_to_repos: dict[str, set[str]] = {}
+        all_repo_names: set[str] = set()
+        for repo in repos_list:
+            if not isinstance(repo, dict):
+                continue
+            name = repo.get("name", "")
+            if not name:
+                continue
+            all_repo_names.add(name)
+            for aid in repo.get("agents", []):
+                agent_to_repos.setdefault(aid, set()).add(name)
+
+        for aid, my_repos in agent_to_repos.items():
+            if not my_repos:
+                continue
+            agent_dir = f"/workspace/agent-{aid}"
+            if not os.path.isdir(agent_dir):
+                continue
+            for repo_name in my_repos:
+                repo_path = os.path.join(agent_dir, repo_name)
+                if not os.path.isdir(
+                    os.path.join(repo_path, ".git"),
+                ):
+                    continue
+                try:
+                    # Files modified since last commit + staged + untracked
+                    out = subprocess.run(
+                        ["git", "status", "--porcelain"],
+                        cwd=repo_path, capture_output=True,
+                        text=True, timeout=5,
+                    ).stdout
+                except Exception:
+                    continue
+                # Files touched by this agent in this repo workspace
+                changed = []
+                for line in out.splitlines():
+                    parts = line.strip().split(None, 1)
+                    if len(parts) == 2:
+                        changed.append(parts[1])
+                # An agent working in repo_path shouldn't modify
+                # files that belong to OTHER repos.  But since they're
+                # in their own clone of repo_name, all files are OK
+                # unless they traverse up.  Real boundary violations
+                # come from writing to shared paths or wrong sub-
+                # directories.  Check: any changed path contains
+                # another repo name as a path component.
+                other_repos = all_repo_names - my_repos
+                violations = []
+                for f in changed:
+                    parts = f.strip("/").split("/")
+                    if any(p in other_repos for p in parts):
+                        violations.append(f)
+                if violations:
+                    drifts.append((
+                        aid, f"boundary_{repo_name}",
+                        f"⚠️ 越界修改：你在 {repo_name} 中修改了 "
+                        f"{violations[:3]}（这些路径属于其他仓库 "
+                        f"{other_repos}）。"
+                        f"请撤销这些修改，只改属于 {my_repos} 的文件。"
+                    ))
+        return drifts
+
+    try:
+        while True:
+            await asyncio.sleep(poll_interval)
+            try:
+                drifts = _detect_drifts()
+                for aid, key, hint in drifts:
+                    await _push(aid, key, hint)
+            except Exception:
+                logger.exception("[Supervisor] detect error")
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        logger.exception("[Supervisor] Fatal error")
+    finally:
+        for q in hint_queues.values():
+            try:
+                q.put_nowait(None)
+            except Exception:
+                pass
 
 
 def _upload_log_to_oss(log_file: str, round_id: str) -> None:

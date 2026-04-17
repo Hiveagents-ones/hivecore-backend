@@ -1,3 +1,22 @@
+# ── fuser shim (container has no psmisc) ──────────────────────
+# Agents default to `fuser -k PORT/tcp` from training data.
+# Without this shim the kill silently fails → port drift loops.
+if ! command -v fuser &>/dev/null; then
+    sudo tee /usr/local/bin/fuser > /dev/null << 'FUSEREOF'
+#!/bin/bash
+KILL=false
+while [[ "$1" == -* ]]; do [[ "$1" == *k* ]] && KILL=true; shift; done
+PORT="${1%%/*}"
+[ -z "$PORT" ] && { echo "Usage: fuser [-k] PORT/tcp" >&2; exit 1; }
+PIDS=$(ss -tlnp "sport = :$PORT" 2>/dev/null | grep -oP 'pid=\K[0-9]+' | sort -u)
+[ -z "$PIDS" ] && exit 1
+echo "$1: $PIDS"
+$KILL && for p in $PIDS; do kill -9 "$p" 2>/dev/null; done && sleep 1
+exit 0
+FUSEREOF
+    sudo chmod +x /usr/local/bin/fuser
+fi
+
 # Service management helpers for background processes.
 # Works without fuser/lsof (not installed in slim containers).
 

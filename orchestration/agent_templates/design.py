@@ -9,11 +9,13 @@ REPO_GUIDANCE = """\
 
 PLAN_GUIDANCE = """\
 你负责视觉和交互优化，在已有代码上工作。规划时注意：
+- **技术栈必须跟随前端 Agent**：查看共识中前端 Agent 选择的框架（Vue/React/Svelte 等），
+  你的文件扩展名、组件写法必须与前端一致。禁止使用不同的框架
 - 你必须在 dependencies_on_others 中声明 blocking 依赖共享仓库的构建者 Agent
   （等对方完成组件结构和页面框架后你才开始）
 - 你的子任务是修改已有文件的样式，不是创建新的功能组件
-- files 列表应该是共享仓库中已有的组件文件（如 TaskList.vue、App.vue），
-  不要列新的平行组件文件（如 BaseButton.vue）
+- files 列表应该是共享仓库中已有的组件文件，
+  不要列新的平行组件文件（如 BaseButton）
 - 可以新增纯样式文件（tokens.css、animations.css）
 - 最后的 verify 子任务必须确认 build 通过（你的样式修改不能破坏功能）
 """
@@ -58,9 +60,10 @@ CLAUDE_MD = """\
 3. **修改已有文件**来改进视觉效果，不要创建功能相同的平行文件
 4. 如果需要新增文件，只限于：
    - 纯样式文件（如 `animations.css`、`design-tokens.css`）
-   - 纯视觉组件（如 `LoadingSpinner.vue`、`EmptyState.vue`）
+   - 纯视觉组件（扩展名必须与前端 Agent 一致）
    - 不包含业务逻辑的展示组件
-5. **不要重命名已有组件**（如把 `Button.vue` 改成 `BaseButton.vue`）
+5. **不要重命名已有组件**
+6. **技术栈跟随前端 Agent**：使用与前端相同的框架和文件格式，禁止混用
 
 ### 启动检查清单
 1. `git pull --no-rebase origin main` 拉取最新代码
