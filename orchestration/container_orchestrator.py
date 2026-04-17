@@ -100,6 +100,108 @@ def _infer_repo_category(repo: dict) -> str:
     return ""
 
 
+# Non-deployable templates — which deployable repo do they attach to?
+# Value "__all__" = cross-cutting concern (attach to every deployable
+# repo).  Value None = does not attach to any repo (writes to
+# /workspace/shared/ or has no code output).  Missing key = attach to
+# first deployable repo as fallback.
+_NON_DEPLOYABLE_ATTACH: dict[str, str | None] = {
+    "design": "code-frontend",
+    "ux": "code-frontend",
+    "research": None,
+    "product": None,
+    "qa": "__all__",
+}
+
+# Default ports per deployable template for initial services.json.
+# Manager/agents may override via contracts, but this gives a stable
+# starting value so Supervisor/acceptance can probe known addresses.
+_DEFAULT_PORT_BY_TEMPLATE: dict[str, int] = {
+    "code-frontend": 5173,
+    "code-backend": 8000,
+    "code-mobile": 8081,
+    "code-cli": 0,
+    "code-data": 8100,
+    "code-infra": 0,
+}
+
+# Human-readable repo names per template.
+_REPO_NAME_BY_TEMPLATE: dict[str, str] = {
+    "code-frontend": "frontend",
+    "code-backend": "backend",
+    "code-mobile": "mobile",
+    "code-cli": "cli",
+    "code-data": "data",
+    "code-infra": "infra",
+}
+
+
+def _auto_partition_repos(unique_agents: list[dict]) -> list[dict]:
+    """Deterministically partition agents into repos by template.
+
+    One repo per distinct deployable template category; non-deployable
+    agents attach to their natural home per ``_NON_DEPLOYABLE_ATTACH``.
+    Returns list of dicts with ``name/framework/port/agents/
+    scaffold_agent`` — framework is left empty for Manager to fill.
+
+    Args:
+        unique_agents: list of {"agent_id", "template", ...}
+
+    Returns:
+        list of repo dicts; empty when team has no deployable agents.
+    """
+    by_template: dict[str, list[str]] = {}
+    for a in unique_agents:
+        t = a.get("template", "")
+        if t:
+            by_template.setdefault(t, []).append(a["agent_id"])
+
+    deployable = {
+        t: aids for t, aids in by_template.items()
+        if t in _DEPLOYABLE_TEMPLATES
+    }
+    non_deployable = {
+        t: aids for t, aids in by_template.items()
+        if t not in _DEPLOYABLE_TEMPLATES
+    }
+
+    if not deployable:
+        return []
+
+    # Collect cross-cutting agents (qa, etc.)
+    cross_cutting: list[str] = []
+    for nd_tmpl, nd_aids in non_deployable.items():
+        if _NON_DEPLOYABLE_ATTACH.get(nd_tmpl) == "__all__":
+            cross_cutting.extend(nd_aids)
+
+    # Default-home fallback: if a non-deployable template has no
+    # configured home, attach to the first deployable category.
+    first_deployable_tmpl = sorted(deployable.keys())[0]
+
+    repos: list[dict] = []
+    for dep_tmpl in sorted(deployable.keys()):
+        dep_aids = deployable[dep_tmpl]
+        agents = list(dep_aids)
+        for nd_tmpl, nd_aids in non_deployable.items():
+            home = _NON_DEPLOYABLE_ATTACH.get(
+                nd_tmpl, first_deployable_tmpl,
+            )
+            if home is None or home == "__all__":
+                continue
+            if home == dep_tmpl:
+                agents.extend(nd_aids)
+        agents.extend(cross_cutting)
+
+        repos.append({
+            "name": _REPO_NAME_BY_TEMPLATE.get(dep_tmpl, dep_tmpl),
+            "framework": "",
+            "port": _DEFAULT_PORT_BY_TEMPLATE.get(dep_tmpl, 0),
+            "agents": agents,
+            "scaffold_agent": dep_aids[0],
+        })
+    return repos
+
+
 # -----------------------------------------------------------------------
 # Channel helper (no Django dependency — works inside containers)
 # -----------------------------------------------------------------------
@@ -8818,58 +8920,37 @@ class ContainerOrchestrator:
                             "after retry",
                         )
 
-        # ── Structural validation: repos ≥ deployable categories ──
-        # Re-invoke Manager if Manager's output packs multiple deploy
-        # units into a single repo.  Up to 3 retries, then proceed
-        # with whatever Manager returned last.
-        for _structural_attempt in range(3):
-            repos_cur = (consensus or {}).get("repos", [])
-            if len(repos_cur) >= len(_deployable_cats):
-                break
-            if len(_deployable_cats) < 2:
-                break  # no structural requirement
-            logger.warning(
-                "Consensus: %d repo(s) < %d deployable category(ies) "
-                "%s, re-running Manager (attempt %d/3)",
-                len(repos_cur), len(_deployable_cats),
-                _deployable_cats, _structural_attempt + 1,
-            )
-            structural_prompt = (
-                f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
-                "# 你之前的 consensus（被拒绝）\n\n"
-                f"```json\n"
-                f"{json.dumps(consensus, ensure_ascii=False, indent=2)[:2000]}\n"
-                "```\n\n"
-                "# 拒绝原因\n\n"
-                f"团队包含 {len(_deployable_cats)} 种独立部署类别"
-                f"（{', '.join(_deployable_cats)}），"
-                f"但你只规划了 {len(repos_cur)} 个仓库。\n"
-                f"**必须拆成 ≥{len(_deployable_cats)} 个仓库**，"
-                "每类一个：\n"
-                + "\n".join(
-                    f"- {_cat}: 对应一个仓库（独立 framework/port）"
-                    for _cat in _deployable_cats
-                )
-                + "\n\n# 修复要求\n\n"
-                "重新调用 submit_consensus，按上述要求拆分 repos，"
-                "并在 api_contracts 中列出仓库间的 API 调用契约。"
-            )
-            structural_data = await _call_manager_tool(structural_prompt)
-            if not structural_data:
-                break
-            new_consensus = structural_data.get("consensus")
-            if isinstance(new_consensus, str):
-                try:
-                    new_consensus = json.loads(new_consensus)
-                except (json.JSONDecodeError, TypeError):
-                    new_consensus = None
-            if not new_consensus and structural_data.get("repos"):
-                new_consensus = _extract_top_level(structural_data)
-            if new_consensus and new_consensus.get("repos"):
-                consensus = new_consensus
+        # ── Programmatic repo partition (authoritative) ──────────
+        # Code decides repo structure & agent assignment from templates.
+        # Manager's framework choices are preserved via category match.
+        # This replaces the previous structural-retry + mismatch-
+        # correction logic — those were trying to fix LLM randomness
+        # after the fact.  Now structure is deterministic.
+        if consensus and isinstance(consensus, dict):
+            auto_repos = _auto_partition_repos(unique_agents)
+            if auto_repos:
+                manager_repos = consensus.get("repos", []) or []
+                # Carry over framework/port from Manager's repo of
+                # matching category (Manager chose React vs Vue etc)
+                for auto_r in auto_repos:
+                    auto_cat = _infer_repo_category(auto_r)
+                    for m_r in manager_repos:
+                        if not isinstance(m_r, dict):
+                            continue
+                        if _infer_repo_category(m_r) == auto_cat:
+                            if m_r.get("framework"):
+                                auto_r["framework"] = m_r["framework"]
+                            if m_r.get("port"):
+                                auto_r["port"] = m_r["port"]
+                            break
+                consensus["repos"] = auto_repos
                 logger.info(
-                    "Consensus: structural retry produced %d repos",
-                    len(consensus["repos"]),
+                    "Consensus: repos auto-partitioned: %s",
+                    [
+                        f"{r['name']}({r.get('framework','?')},"
+                        f"port={r['port']},agents={len(r['agents'])})"
+                        for r in auto_repos
+                    ],
                 )
 
         # ── Post-fix: ensure repos[].agents uses real agent IDs ────
@@ -8935,73 +9016,6 @@ class ContainerOrchestrator:
                         "plans: %s",
                         {r.get("name"): r.get("agents") for r in repos_list},
                     )
-
-        # ── Template-repo category validation ────────────────────
-        # Catch the case where Manager assigns agents to the WRONG
-        # repo (backend agent → frontend repo, etc).  We infer each
-        # repo's category from its name/framework, then ensure every
-        # deployable-template agent sits in a repo of matching
-        # category.  Mismatches are corrected by reassignment;
-        # non-deployable agents (design/research) retain their repo
-        # assignment (they share a deployable agent's repo).
-        if repos_list and len(repos_list) > 1:
-            # Build: template → set of agent_ids that should use repos
-            # of that category.
-            aid_to_template: dict[str, str] = {}
-            for ua in unique_agents:
-                aid_to_template[ua["agent_id"]] = ua.get("template", "")
-
-            # Build: category → list of repos of that category
-            cat_to_repos: dict[str, list[dict]] = {}
-            for rdef in repos_list:
-                cat = _infer_repo_category(rdef)
-                if cat:
-                    cat_to_repos.setdefault(cat, []).append(rdef)
-
-            mismatches: list[tuple[str, str, str]] = []
-            # Iterate existing repo assignments, flag mismatches.
-            for rdef in repos_list:
-                rname = rdef.get("name", "")
-                rcat = _infer_repo_category(rdef)
-                if not rcat:
-                    continue  # shared / unknown repo, skip
-                for aid in list(rdef.get("agents", [])):
-                    a_tmpl = aid_to_template.get(aid, "")
-                    if (
-                        a_tmpl in _DEPLOYABLE_TEMPLATES
-                        and a_tmpl != rcat
-                    ):
-                        mismatches.append((aid, rname, a_tmpl))
-
-            if mismatches:
-                logger.warning(
-                    "Consensus: %d agent-repo category mismatch(es): %s",
-                    len(mismatches),
-                    [f"{a}({t})→{r}" for a, r, t in mismatches],
-                )
-                # Reassign: remove each mismatched agent from its
-                # current repo, and add it to a repo of matching
-                # category.  Skip if no repo of that category exists.
-                for aid, wrong_repo, a_tmpl in mismatches:
-                    target_repos = cat_to_repos.get(a_tmpl, [])
-                    if not target_repos:
-                        continue
-                    # Remove from wrong repo
-                    for rdef in repos_list:
-                        if rdef.get("name") == wrong_repo:
-                            rdef["agents"] = [
-                                x for x in rdef.get("agents", [])
-                                if x != aid
-                            ]
-                    # Add to first matching repo if not already there
-                    target = target_repos[0]
-                    if aid not in target.get("agents", []):
-                        target.setdefault("agents", []).append(aid)
-                logger.info(
-                    "Consensus: agent-repo mapping corrected: %s",
-                    {r.get("name"): r.get("agents")
-                     for r in repos_list},
-                )
 
         # ── Write outputs ─────────────────────────────────────────
         try:
