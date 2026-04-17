@@ -2280,13 +2280,70 @@ class OrchestratorCallbackView(APIView):
         if container_group_id and not preview_ready and not result.get("success"):
             # Only delete on failure; on success, preview_decision_task
             # handles container lifecycle (keep for preview or stop).
-            self._delete_eci_container(container_group_id)
+            # Skip delete if container is in standby (KEEP_ALIVE=1) — lets
+            # POST /re-accept work on failed rounds.
+            if not self._container_in_standby(ecs_context):
+                self._delete_eci_container(container_group_id)
+            else:
+                logger.info(
+                    "[OrchestratorCallback] Container %s in standby, "
+                    "skipping delete (POST /shutdown to exit)",
+                    container_group_id,
+                )
 
         logger.info(
             "[OrchestratorCallback] Completed: %s success=%s",
             execution_round_id, result.get("success"),
         )
         return Response({"status": "ok"})
+
+    @staticmethod
+    def _container_in_standby(ecs_context: dict) -> bool:
+        """Probe container's standby /status endpoint on port 9999.
+
+        Returns True if the container responds with ``status=standby``,
+        meaning KEEP_ALIVE=1 kept the orchestrator process alive and it
+        is ready to accept POST /re-accept requests.
+        """
+        ip = (
+            ecs_context.get("container_ip")
+            or ecs_context.get("ip")
+            or ecs_context.get("intranet_ip")
+            or ""
+        )
+        if not ip:
+            cg_id = ecs_context.get("container_group_id", "")
+            if cg_id:
+                try:
+                    from orchestration.eci_launcher import ECIAgentLauncher
+                    from alibabacloud_eci20180808.models import (
+                        DescribeContainerGroupsRequest,
+                    )
+                    launcher = ECIAgentLauncher()
+                    req = DescribeContainerGroupsRequest(
+                        region_id=launcher.region,
+                        container_group_ids=f'["{cg_id}"]',
+                    )
+                    resp = launcher.eci.describe_container_groups(req)
+                    body = resp.body
+                    if body and body.container_groups:
+                        grp = body.container_groups[0]
+                        ip = (
+                            getattr(grp, "intranet_ip", "")
+                            or getattr(grp, "internet_ip", "")
+                        )
+                except Exception:
+                    return False
+        if not ip:
+            return False
+        import requests
+        try:
+            resp = requests.get(f"http://{ip}:9999/status", timeout=3)
+            if resp.ok and resp.json().get("status") == "standby":
+                return True
+        except Exception:
+            pass
+        return False
 
     @staticmethod
     def _delete_eci_container(container_group_id: str) -> None:
