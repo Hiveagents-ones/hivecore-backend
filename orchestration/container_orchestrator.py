@@ -13688,6 +13688,24 @@ def _fast_reject_check(
     issues: list[str] = []
     repos = consensus.get("repos", [])
 
+    # Structural check: code-frontend + code-backend MUST be in separate repos
+    _templates = {
+        (config_map.get(aid) or {}).get("template", "")
+        for aid in agent_plans.keys()
+    }
+    if (
+        "code-frontend" in _templates
+        and "code-backend" in _templates
+        and len(repos) < 2
+    ):
+        issues.append(
+            "团队同时包含 code-frontend 与 code-backend 模板，"
+            f"但 consensus 只规划了 {len(repos)} 个仓库。"
+            "必须拆成 ≥2 个仓库（前端仓 + 后端仓），"
+            "各自独立 framework/port/agents，并在 api_contracts 中"
+            "定义调用约定。禁止合并为单仓或 fullstack 框架。"
+        )
+
     # Build agent_id -> repo_names
     agent_repos: dict[str, set[str]] = {}
     for repo in repos:
