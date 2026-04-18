@@ -562,7 +562,17 @@ class AcceptanceValidator:
         self._post_process_per_requirement(acceptance)
 
         # ── Deterministic score: override LLM's subjective number ──
-        self._recalculate_score(acceptance)
+        self._recalculate_score(
+            acceptance,
+            ux_report=getattr(self, "_ux_report_raw", ""),
+        )
+
+        # ── Build owner-partitioned action items for the fix round ──
+        self._build_action_items(
+            acceptance,
+            ux_report=getattr(self, "_ux_report_raw", ""),
+            api_report=getattr(self, "_api_report_raw", ""),
+        )
 
         # ── Acceptance Roundtable: git blame + ask_peer ──────────
         # When agents are still alive, ask responsible agents about
@@ -1499,6 +1509,11 @@ const {{ chromium }} = require('playwright');
                 logger.warning(
                     "Cross-diagnosis failed: %s", exc,
                 )
+
+        # Store sub-reports on self so _recalculate_score and
+        # action-item extraction can inspect the raw evidence.
+        self._ux_report_raw = ux_report or ""
+        self._api_report_raw = api_report or ""
 
         # ── Merge reports ────────────────────────────────────────
         return self._merge_validation_reports(
@@ -3141,7 +3156,36 @@ const {{ chromium }} = require('playwright');
         return artifact_desc
 
     @staticmethod
-    def _recalculate_score(acceptance: dict[str, Any]) -> None:
+    def _ux_has_blocking_issues(ux_report: str) -> list[str]:
+        """Return a list of user-visible blocking issues found in a
+        ux-validation report.  If non-empty, the delivery cannot be
+        considered ``passed`` regardless of numeric scores.
+
+        Keywords are matched case-insensitively, both Chinese and
+        English variants covered.
+        """
+        if not ux_report:
+            return []
+        text = ux_report.lower()
+        hits: list[str] = []
+        flags = {
+            "空白页": ("空白", "blank page"),
+            "编译错误": ("编译错误", "compile error", "compilation error"),
+            "页面崩溃": ("页面崩溃", "page crash", "runtime error"),
+            "无法访问": ("无法访问", "无法打开", "cannot open"),
+            "功能缺失": ("未实现", "缺失", "not implemented"),
+            "Console 错误": ("console error", "console 错误"),
+        }
+        for label, tokens in flags.items():
+            if any(t.lower() in text for t in tokens):
+                hits.append(label)
+        return hits
+
+    @staticmethod
+    def _recalculate_score(
+        acceptance: dict[str, Any],
+        ux_report: str = "",
+    ) -> None:
         """Deterministic score calculation from per-requirement data.
 
         Formula (with api_score):
@@ -3232,10 +3276,35 @@ const {{ chromium }} = require('playwright');
             else:
                 overall = 0.6 * ux_score + 0.4 * req_avg
 
+        # D: If the UX report surfaced blocking issues (blank page,
+        # compile error, runtime crash, console errors, missing
+        # functionality), cap ux_score and force the status down.
+        # A user-visible failure is not something that can be averaged
+        # away by a glowing code review.
+        ux_blockers = (
+            AcceptanceValidator._ux_has_blocking_issues(ux_report)
+        )
+        if ux_blockers:
+            ux_score = min(ux_score, 0.40)
+            # Recompute overall with the clamped ux_score
+            if has_api_score and have_ux:
+                overall = (
+                    0.5 * ux_score
+                    + 0.3 * api_score
+                    + 0.2 * req_avg
+                )
+            elif have_ux:
+                overall = 0.6 * ux_score + 0.4 * req_avg
+            acceptance["ux_blocking_issues"] = ux_blockers
+
         # Determine status.  UX acts as a gate: even a high weighted
         # score cannot reach "passed" if the user-visible experience
-        # is below 0.80.
-        if overall >= 0.90 and (not have_ux or ux_score >= 0.80):
+        # is below 0.80 or has blocking issues.
+        if (
+            overall >= 0.90
+            and (not have_ux or ux_score >= 0.80)
+            and not ux_blockers
+        ):
             status = "passed"
         elif overall >= 0.50:
             status = "partial"
@@ -3252,6 +3321,116 @@ const {{ chromium }} = require('playwright');
                 "(req_avg=%.0f%%, api=%.0f%%, ux=%.0f%%)",
                 old_score * 100, overall * 100,
                 req_avg * 100, api_score * 100, ux_score * 100,
+            )
+
+    @staticmethod
+    def _build_action_items(
+        acceptance: dict[str, Any],
+        ux_report: str = "",
+        api_report: str = "",
+    ) -> None:
+        """Partition fixes into owner-specific TODO lists.
+
+        The fix round runs multiple agents in parallel.  If they all
+        read the same "things are broken" summary they may race on the
+        same issue from opposite sides (backend relaxes schema while
+        frontend rewrites body — result: still broken).  This method
+        scans the raw validation reports for concrete issues and
+        assigns each to exactly one owner: ``backend``, ``frontend``,
+        or ``shared_contract`` (a canonical contract decision that
+        both sides must honour).
+
+        Writes ``acceptance['action_items']``.  Each entry:
+            {"owner": "...", "type": "...", "detail": "...", "req": "..."}
+        """
+        import re
+        items: list[dict[str, str]] = []
+        text = f"{api_report}\n{ux_report}"
+
+        # Missing routes → backend must add them.  404 responses in
+        # the api-validation report are the strongest signal.
+        for m in re.finditer(
+            r"(4[0-9]{2})\s+(GET|POST|PUT|DELETE|PATCH)\s+"
+            r"(/api/[^\s\"']+)",
+            text,
+        ):
+            code, method, path = m.group(1), m.group(2), m.group(3)
+            if code == "404":
+                items.append({
+                    "owner": "backend",
+                    "type": "add_route",
+                    "detail": f"{method} {path} missing — add route",
+                    "req": "",
+                })
+
+        # INVALID_PARAMS / missing fields → contract decision
+        for m in re.finditer(
+            r"INVALID_PARAMS[^\n]*?(缺少必填字段|missing.*?field)[:：]?\s*"
+            r"([^\n]+)",
+            text, flags=re.IGNORECASE,
+        ):
+            items.append({
+                "owner": "shared_contract",
+                "type": "align_payload",
+                "detail": (
+                    f"Payload field mismatch: {m.group(2).strip()[:120]}"
+                ),
+                "req": "",
+            })
+
+        # UX blocking issues → frontend unless explicitly server-side
+        for blocker in acceptance.get("ux_blocking_issues", []) or []:
+            items.append({
+                "owner": "frontend",
+                "type": "ux_blocker",
+                "detail": f"UX validator reported: {blocker}",
+                "req": "",
+            })
+
+        # Per-requirement failures → assign by requirement metadata
+        for rid, rdata in (
+            acceptance.get("per_requirement", {}) or {}
+        ).items():
+            if not isinstance(rdata, dict):
+                continue
+            score = rdata.get("score", 1)
+            if isinstance(score, (int, float)) and score < 0.5:
+                reason = str(rdata.get("reason", ""))[:160]
+                items.append({
+                    "owner": "fullstack",
+                    "type": "requirement_fail",
+                    "detail": f"{rid}: {reason}",
+                    "req": rid,
+                })
+
+        # Group by owner for the fix round
+        by_owner: dict[str, list[dict[str, str]]] = {
+            "backend": [],
+            "frontend": [],
+            "shared_contract": [],
+            "fullstack": [],
+        }
+        # Dedupe identical (owner, detail) pairs — easy to accumulate
+        # duplicates across UX + API + per_req scans.
+        seen: set[tuple[str, str]] = set()
+        for it in items:
+            key = (it["owner"], it["detail"])
+            if key in seen:
+                continue
+            seen.add(key)
+            by_owner.setdefault(it["owner"], []).append(it)
+
+        acceptance["action_items"] = by_owner
+        total = sum(len(v) for v in by_owner.values())
+        if total:
+            logger.info(
+                "Action items generated: %d total "
+                "(backend=%d frontend=%d contract=%d fullstack=%d)",
+                total,
+                len(by_owner["backend"]),
+                len(by_owner["frontend"]),
+                len(by_owner["shared_contract"]),
+                len(by_owner["fullstack"]),
             )
 
     @staticmethod
