@@ -6702,29 +6702,40 @@ class ContainerOrchestrator:
         # For each node, which nodes in OTHER agents are blocking it?
         # When a node completes, look up who to unblock.
         #   dependents_map[completed_nid] = [(blocked_nid, blocked_agent_id)]
+        #
+        # All keys and dep entries are stored lowercase.  LLMs often
+        # emit fine-dep target ids in a different casing from the
+        # spawn-time agent id (Agent-335-3-dd324a vs agent-335-3-dd324a);
+        # without normalisation, dependents_map.get(board_task_id)
+        # silently misses and the waiter is never unblocked.  We also
+        # register each completion (board_task_id) in lowercase on the
+        # callback side.
+        def _ckey(s: str) -> str:
+            return (s or "").lower()
+
         dependents_map: dict[str, list[tuple[str, str]]] = {}
         remaining_nodes = {n["node_id"]: n for n in work_nodes}
         for nid, agent_id in node_agent.items():
             for dep_nid in dep_map.get(nid, set()):
                 dep_agent = node_agent.get(dep_nid, "")
                 if dep_agent and dep_agent != agent_id:
-                    dependents_map.setdefault(dep_nid, []).append(
+                    dependents_map.setdefault(_ckey(dep_nid), []).append(
                         (nid, agent_id)
                     )
 
         # Track which tasks are still blocked by cross-agent deps.
-        # Key: blocked_nid, Value: set of dep nids from other agents
-        # not yet completed.
+        # Key: blocked_nid (lowercase), Value: set of dep nids
+        # (lowercase) from other agents not yet completed.
         cross_blocks: dict[str, set[str]] = {}
         for nid, agent_id in node_agent.items():
             deps = dep_map.get(nid, set())
             x_deps = {
-                d for d in deps
+                _ckey(d) for d in deps
                 if d not in completed
                 and node_agent.get(d, agent_id) != agent_id
             }
             if x_deps:
-                cross_blocks[nid] = x_deps
+                cross_blocks[_ckey(nid)] = x_deps
 
         # --- Callbacks for board-mode per-task completion ---
 
@@ -6810,13 +6821,17 @@ class ContainerOrchestrator:
                                         _tid, _aid, _exc,
                                     )
 
-            # Unblock dependent tasks on OTHER agents
+            # Unblock dependent tasks on OTHER agents.  Both map and
+            # set are canonicalised to lowercase — see the build site
+            # for rationale.
+            _completed_lower = _ckey(board_task_id)
             for blocked_nid, blocked_aid in dependents_map.get(
-                board_task_id, []
+                _completed_lower, []
             ):
-                if blocked_nid in cross_blocks:
-                    cross_blocks[blocked_nid].discard(board_task_id)
-                    if not cross_blocks[blocked_nid]:
+                _blocked_key = _ckey(blocked_nid)
+                if _blocked_key in cross_blocks:
+                    cross_blocks[_blocked_key].discard(_completed_lower)
+                    if not cross_blocks[_blocked_key]:
                         # All cross-agent deps met — unblock
                         inst = self._agent_instances.get(blocked_aid)
                         if inst:
@@ -6837,7 +6852,7 @@ class ContainerOrchestrator:
                                     break
                                 await asyncio.sleep(1)
                             if ok:
-                                del cross_blocks[blocked_nid]
+                                cross_blocks.pop(_blocked_key, None)
                             else:
                                 logger.error(
                                     "Failed to unblock %s on %s "
@@ -6847,11 +6862,11 @@ class ContainerOrchestrator:
                                 )
                                 # Re-add the dep so next completion
                                 # triggers another unblock attempt
-                                cross_blocks[blocked_nid].add(
+                                cross_blocks[_blocked_key].add(
                                     "__retry__"
                                 )
                         else:
-                            del cross_blocks[blocked_nid]
+                            cross_blocks.pop(_blocked_key, None)
 
             # Check for pending rollbacks (requirement deleted/modified
             # while this task was in_progress)

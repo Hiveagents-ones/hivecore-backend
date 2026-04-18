@@ -609,6 +609,13 @@ class AcceptanceValidator:
             len(acceptance.get("per_requirement", {})),
         )
 
+        # Score floor gate: compare to the previous round's score to
+        # detect regression (fix round broke something that was
+        # passing before).  We don't roll back automatically yet —
+        # that needs more plumbing — but we flag it loudly so humans
+        # and the next fix round see it.
+        self._check_regression(acceptance)
+
         # Generate and upload Markdown acceptance report
         report_s3_key = self._upload_report(
             full_text, acceptance, requirements_block,
@@ -744,6 +751,79 @@ class AcceptanceValidator:
                 break
 
         return issues
+
+    def _check_regression(self, acceptance: dict[str, Any]) -> None:
+        """Compare this round's score to the previous round's.
+
+        If a fix round lost more than 5 percentage points — or made
+        a previously passing requirement fail — the delta is flagged
+        in ``acceptance['regression']`` so humans can see it and the
+        next fix round's prompt can include an explicit "do not
+        break these" guard.
+        """
+        round_number = getattr(self, "_round_number", None)
+        project_id = getattr(self, "_project_id", None)
+        if not round_number or round_number <= 1 or not project_id:
+            return
+        prev_round = round_number - 1
+        try:
+            from execution.models import ExecutionRound
+            prev = ExecutionRound.objects.filter(
+                project_id=project_id,
+                round_number=prev_round,
+            ).order_by("-created_at").first()
+        except Exception:
+            return
+        if not prev or not prev.acceptance_map:
+            return
+        prev_am = prev.acceptance_map or {}
+        prev_score = prev_am.get("score")
+        if not isinstance(prev_score, (int, float)):
+            return
+        score = acceptance.get("score", 0)
+        if prev_score > 1:
+            prev_score = prev_score / 100.0
+        if score > 1:
+            score = score / 100.0
+        delta = score - prev_score
+        regressed_reqs: list[str] = []
+        prev_per_req = prev_am.get("per_requirement", {}) or {}
+        cur_per_req = acceptance.get("per_requirement", {}) or {}
+        for rid, prev_data in prev_per_req.items():
+            if not isinstance(prev_data, dict):
+                continue
+            prev_passed = prev_data.get("passed") or (
+                isinstance(prev_data.get("score"), (int, float))
+                and prev_data["score"] >= 0.5
+            )
+            if not prev_passed:
+                continue
+            cur_data = cur_per_req.get(rid, {})
+            if not isinstance(cur_data, dict):
+                continue
+            cur_passed = cur_data.get("passed") or (
+                isinstance(cur_data.get("score"), (int, float))
+                and cur_data["score"] >= 0.5
+            )
+            if not cur_passed:
+                regressed_reqs.append(rid)
+        if delta < -0.05 or regressed_reqs:
+            acceptance["regression"] = {
+                "prev_round": prev_round,
+                "prev_score": round(prev_score, 2),
+                "cur_score": round(score, 2),
+                "delta": round(delta, 2),
+                "regressed_reqs": regressed_reqs,
+            }
+            logger.warning(
+                "Regression detected: R%d=%.0f%% → R%d=%.0f%% "
+                "(Δ=%+.0f%%), %d previously-passing req(s) "
+                "now failing: %s",
+                prev_round, prev_score * 100,
+                round_number, score * 100,
+                delta * 100, len(regressed_reqs),
+                ", ".join(regressed_reqs[:5]),
+            )
 
     @staticmethod
     def _extract_agent_from_blame(blame_text: str) -> str | None:
