@@ -4290,6 +4290,9 @@ class ContainerOrchestrator:
                     self.config["_prev_acceptance_per_req"] = (
                         acceptance.get("per_requirement", {})
                     )
+                    # Full acceptance map — fix-round prompt uses this
+                    # to surface PASS requirements + regressions.
+                    self.config["_prev_acceptance_map"] = dict(acceptance)
                     # Save original requirement descriptions for
                     # re-validation in fix rounds
                     if "_original_req_descriptions" not in self.config:
@@ -4921,14 +4924,63 @@ class ContainerOrchestrator:
                 if _contract_files:
                     _contracts_text = "\n\n".join(_contract_files)[:6000]
                     fix_feedback.insert(1, (
-                        "**API 契约已锁定（不可修改）**：以下是当前有效的"
-                        "API 契约，fix round 必须严格按这些路径和格式实现，"
+                        "**API 契约已锁定（不可修改)**：以下是当前有效的"
+                        "API 契约，fix round 必须严格按这些路径和格式实现,"
                         "**禁止更改 API 路径、字段名或请求/响应格式**。\n\n"
                         + _contracts_text
                     ))
                     logger.info(
                         "[FixRound] Injected locked contracts: %d file(s)",
                         len(_contract_files),
+                    )
+
+            # ── Lock PASS requirements + surface regressions ─────
+            # Agents need to know which requirements already pass so
+            # they don't touch the code supporting them, and which
+            # ones regressed so they can prioritise rolling back the
+            # breaking change rather than adding more fixes on top.
+            prev_am = self.config.get("_prev_acceptance_map") or {}
+            if prev_am:
+                prev_per_req = prev_am.get("per_requirement", {}) or {}
+                pass_req_ids = [
+                    rid for rid, data in prev_per_req.items()
+                    if isinstance(data, dict) and (
+                        data.get("passed")
+                        or (
+                            isinstance(data.get("score"), (int, float))
+                            and data["score"] >= 0.9
+                        )
+                    )
+                ]
+                if pass_req_ids:
+                    fix_feedback.insert(2, (
+                        "**上轮已通过的需求（禁止破坏其对应代码/行为）**: "
+                        + ", ".join(sorted(pass_req_ids))
+                        + "\n本轮修复时，如果改动会影响到这些需求相关的"
+                        "文件/接口，请先评估是否真的需要动——优先**只动**"
+                        "本轮失败的需求相关代码。若必须改动已通过需求相关"
+                        "的代码，结束前必须 curl/Playwright 回归验证该需求"
+                        "仍能工作。"
+                    ))
+                    logger.info(
+                        "[FixRound] Locked PASS requirements: %d",
+                        len(pass_req_ids),
+                    )
+                regression = prev_am.get("regression") or {}
+                regressed = regression.get("regressed_reqs") or []
+                if regressed:
+                    fix_feedback.insert(3, (
+                        "**⚠️ 上一轮引入了回归（本轮必须优先修复）**: "
+                        + ", ".join(regressed)
+                        + "\n这些需求在更早的轮次曾经通过，本轮回归失败。"
+                        "先用 git log 找到破坏它们的那次提交，考虑 revert"
+                        "或精确复原相关逻辑，而不是在错误的基础上继续改。"
+                        f"分数变化: {regression.get('prev_score')} → "
+                        f"{regression.get('cur_score')}."
+                    ))
+                    logger.info(
+                        "[FixRound] Highlighted %d regressed req(s)",
+                        len(regressed),
                     )
             _, consensus_plans = await self._run_consensus(
                 work_nodes, config_map, llm_config,
