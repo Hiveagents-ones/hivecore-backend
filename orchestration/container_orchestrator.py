@@ -5008,6 +5008,26 @@ class ContainerOrchestrator:
                         "[FixRound] Highlighted %d regressed req(s)",
                         len(regressed),
                     )
+                # B2: inject pending_for_next_round from previous
+                # acceptance (fullstack / cross-service issues that
+                # Roundtable couldn't route to a single agent).
+                pending = prev_am.get("pending_for_next_round") or []
+                if pending:
+                    pend_block = "\n".join(
+                        f"- [{p.get('rid', '?')}] "
+                        f"{(p.get('reason') or '')[:200]}"
+                        for p in pending[:20]
+                    )
+                    fix_feedback.insert(4, (
+                        "**上一轮 Roundtable 跳过的跨角色问题（本轮"
+                        "consensus 必须重新分配并处理）**：\n"
+                        + pend_block
+                    ))
+                    logger.info(
+                        "[FixRound] Surfaced %d deferred issue(s) "
+                        "to consensus",
+                        len(pending),
+                    )
             _, consensus_plans = await self._run_consensus(
                 work_nodes, config_map, llm_config,
                 acceptance_feedback=fix_feedback,

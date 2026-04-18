@@ -695,6 +695,11 @@ class AcceptanceValidator:
         """
         per_req = acceptance.get("per_requirement", {})
         issues: list[dict[str, Any]] = []
+        # B1+B2: group issues by responsible agent; fullstack /
+        # cross-service issues with no single owner are deferred to
+        # next round's consensus via pending_for_next_round.
+        per_agent: dict[str, list[dict[str, Any]]] = {}
+        deferred: list[dict[str, Any]] = []
 
         for rid, rdata in per_req.items():
             if not isinstance(rdata, dict):
@@ -748,36 +753,79 @@ class AcceptanceValidator:
 
             issue["agent_id"] = agent_id
 
-            # Send A2A peer query to the responsible agent
+            # B2: route by owner class —
+            # - Known agent in our instance pool → Roundtable
+            # - Unknown / no owner → defer to next round's consensus
             if agent_id and agent_id in self._agent_instances:
-                inst = self._agent_instances[agent_id]
-                question = (
-                    f"验收发现问题（需求 [{rid}]）：{reason}\n"
-                )
-                if file_hint:
-                    question += f"相关文件：{file_hint}"
-                    if line_hint:
-                        question += f":{line_hint}"
-                    question += "\n"
-                question += (
-                    "请分析问题原因并修复。修复后 git push。"
-                )
+                per_agent.setdefault(agent_id, []).append(issue)
+            else:
+                deferred.append(issue)
+
+        # Cap each agent at K issues, severity-ordered (highest
+        # severity first; severity is missing here, so keep input
+        # order but cap count).
+        K_PER_AGENT = 5
+        for aid, lst in per_agent.items():
+            if len(lst) > K_PER_AGENT:
+                deferred.extend(lst[K_PER_AGENT:])
+                per_agent[aid] = lst[:K_PER_AGENT]
+
+        # B4: run agent groups concurrently; within one agent keep
+        # serial (prevents queueing conflicts on the agent's board).
+        async def _process_group(
+            agent_id: str, ai_list: list[dict[str, Any]],
+        ) -> list[dict[str, Any]]:
+            inst = self._agent_instances[agent_id]
+            processed: list[dict[str, Any]] = []
+            for ai in ai_list:
+                rid = ai["requirement_id"]
+                q = f"验收发现问题（需求 [{rid}]）：{ai['reason']}\n"
+                if ai.get("file"):
+                    q += f"相关文件：{ai['file']}\n"
+                q += "请分析问题原因并修复。修复后 git push。"
                 try:
-                    response = await self._ask_agent(inst, question)
-                    issue["agent_response"] = response
+                    resp = await self._ask_agent(inst, q)
+                    ai["agent_response"] = resp
                     logger.info(
-                        "Roundtable: agent %s responded to [%s] (%d chars)",
-                        agent_id, rid, len(response or ""),
+                        "Roundtable: agent %s responded to [%s] "
+                        "(%d chars)",
+                        agent_id, rid, len(resp or ""),
                     )
                 except Exception:
                     logger.warning(
-                        "Roundtable: failed to query agent %s for [%s]",
-                        agent_id, rid, exc_info=True,
+                        "Roundtable: failed to query agent %s for "
+                        "[%s]", agent_id, rid, exc_info=True,
                     )
+                processed.append(ai)
+            return processed
 
-            issues.append(issue)
-            if len(issues) >= 5:
-                break
+        if per_agent:
+            group_results = await asyncio.gather(
+                *[
+                    _process_group(aid, al)
+                    for aid, al in per_agent.items()
+                ],
+                return_exceptions=True,
+            )
+            for gr in group_results:
+                if isinstance(gr, list):
+                    issues.extend(gr)
+
+        # B2: expose deferred issues to next round's fix consensus
+        if deferred:
+            acceptance["pending_for_next_round"] = [
+                {
+                    "rid": d["requirement_id"],
+                    "reason": (d.get("reason") or "")[:300],
+                    "file": d.get("file") or "",
+                }
+                for d in deferred
+            ]
+            logger.info(
+                "Roundtable: %d issue(s) deferred to next round "
+                "(fullstack / no single owner / over-cap)",
+                len(deferred),
+            )
 
         return issues
 
