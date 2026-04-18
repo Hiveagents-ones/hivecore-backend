@@ -85,6 +85,19 @@ _REPO_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _canonicalize_agent_id(aid: str) -> str:
+    """Normalize agent id for fuzzy matching.
+
+    LLMs frequently return a short form like ``agent-335-1-e0e4f``
+    (lowercase, trailing digits stripped) while the system stores
+    long form like ``Agent-335-1-e0e4f9``. Canonicalize both to the
+    same form so a lookup can recover the intended target instead of
+    silently dropping the fine-dep.
+    """
+    import re
+    return re.sub(r"\d+$", "", (aid or "").strip()).lower()
+
+
 def _infer_repo_category(repo: dict) -> str:
     """Infer a repo's deployable category from its name/framework.
 
@@ -11721,6 +11734,16 @@ class ContainerOrchestrator:
             # ── Round 5 fine-grained: subtask → subtask ──────────
             # Agent declared exactly which subtask depends on which.
             # No heuristic or coarse-grained fallback needed.
+            #
+            # C1: LLM often returns short agent id (agent-335-1-e0e4f)
+            # while the system uses long form (Agent-335-1-e0e4f9).
+            # Build a canonical-id lookup to auto-correct drift rather
+            # than silently dropping the dep (root cause of v93 losing
+            # 11/19 deps → 63 min watchdog stall).
+            _agent_canon_map = {
+                _canonicalize_agent_id(a): a
+                for a in agent_plans.keys()
+            }
             for agent_id in agent_work_nodes:
                 fine_deps = all_fine_deps.get(agent_id, [])
                 for dep in fine_deps:
@@ -11742,13 +11765,34 @@ class ContainerOrchestrator:
                     )
                     dep_global = global_subtask_map.get(depends_on, "")
                     if not dep_global and "/" in depends_on:
-                        _, _, task_part = depends_on.partition("/")
-                        dep_global = global_subtask_map.get(task_part, "")
+                        aid_part, _, task_part = depends_on.partition(
+                            "/"
+                        )
+                        dep_global = global_subtask_map.get(
+                            task_part, "",
+                        )
+                        if not dep_global:
+                            # C1: try canonicalized agent id
+                            real_aid = _agent_canon_map.get(
+                                _canonicalize_agent_id(aid_part), "",
+                            )
+                            if real_aid:
+                                canon_key = f"{real_aid}/{task_part}"
+                                dep_global = global_subtask_map.get(
+                                    canon_key, "",
+                                )
+                                if dep_global:
+                                    logger.warning(
+                                        "Fine dep canonicalized: "
+                                        "'%s' → '%s'",
+                                        depends_on, canon_key,
+                                    )
                     if not my_global or not dep_global:
                         logger.warning(
                             "Fine dep dropped (unresolved id): "
-                            "%s → %s",
+                            "%s → %s (legal targets: %s)",
                             my_task, depends_on,
+                            sorted(_agent_canon_map.values())[:5],
                         )
                         continue
                     existing = expanded_deps.setdefault(my_global, [])
