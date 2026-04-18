@@ -10141,10 +10141,10 @@ class ContainerOrchestrator:
             file_conflicts: dict[str, list[str]] = {}
             self_overlap_files: list[str] = []
             for f, agents in all_plan_files.items():
-                unique_agents = sorted(set(agents))
-                if len(unique_agents) > 1:
-                    file_conflicts[f] = unique_agents
-                elif len(agents) > len(unique_agents):
+                unique_owners = sorted(set(agents))
+                if len(unique_owners) > 1:
+                    file_conflicts[f] = unique_owners
+                elif len(agents) > len(unique_owners):
                     self_overlap_files.append(f)
             if self_overlap_files:
                 logger.info(
