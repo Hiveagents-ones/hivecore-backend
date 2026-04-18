@@ -13385,6 +13385,28 @@ class ContainerOrchestrator:
                 )
                 continue
 
+            # D1: prefer production build over dev server for
+            # acceptance. Vite 504 Outdated Optimize Dep crashed R2
+            # validation because dev server state (node_modules/.vite)
+            # drifted after fix rounds. If the command looks like a
+            # dev launcher and a production variant is plausible, warn
+            # so the agent owner can switch to build+serve.
+            _dev_hints = (
+                "npm run dev", "yarn dev", "pnpm dev",
+                "vite", "next dev", "nest start --watch",
+            )
+            if any(
+                _h in (start_cmd or "").lower() for _h in _dev_hints
+            ):
+                logger.warning(
+                    "[StartService] %s: start command '%s' looks like "
+                    "a dev server; acceptance works best against "
+                    "production build artifacts (npm run build + "
+                    "serve dist, etc.) to avoid dev-only cache "
+                    "drift bugs (Vite 504 etc.).",
+                    name, start_cmd[:80],
+                )
+
             # ── Kill stale processes on port before starting ────
             try:
                 await asyncio.create_subprocess_shell(
