@@ -6141,6 +6141,36 @@ class ContainerOrchestrator:
             # Save original consensus for fix rounds (preserve repo layout)
             if project_spec:
                 self.config["_original_consensus"] = project_spec
+                # C4: derive file ownership from consensus plans.
+                # If a file appears in exactly one agent's plan, that
+                # agent is the sole owner and fix rounds must not
+                # allow other agents to rewrite it (applies equally
+                # to package.json / pyproject.toml / go.mod / any
+                # other language's build manifest — rule is
+                # language-agnostic).
+                _fo_map: dict[str, str] = {}
+                _fo_multi: dict[str, list[str]] = {}
+                for _aid, _plan in (consensus_plans or {}).items():
+                    for _st in _plan.get("subtasks", []):
+                        for _f in _st.get("files", []):
+                            if _f in _fo_map and _fo_map[_f] != _aid:
+                                _fo_multi.setdefault(
+                                    _f, [_fo_map[_f]],
+                                ).append(_aid)
+                                _fo_map.pop(_f, None)
+                            elif _f not in _fo_multi:
+                                _fo_map[_f] = _aid
+                self.config["_file_owners"] = _fo_map
+                if _fo_multi:
+                    self.config["_file_multi_owners"] = {
+                        f: sorted(set(a))
+                        for f, a in _fo_multi.items()
+                    }
+                logger.info(
+                    "File ownership locked: %d single-owner, "
+                    "%d multi-owner",
+                    len(_fo_map), len(_fo_multi),
+                )
             if project_spec and scaffold_node:
                 _s_aids = (
                     scaffold_node.get("assigned_agent_ids")
