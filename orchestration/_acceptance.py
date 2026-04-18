@@ -3317,7 +3317,27 @@ const {{ chromium }} = require('playwright');
         """
         per_req = acceptance.get("per_requirement", {})
         if not per_req:
-            return  # no data to recalculate from
+            # per_requirement empty usually means the LLM tool_use call
+            # failed (DashScope rate-limit, schema mismatch, empty
+            # result).  In v93 (8ee5f094) this let the LLM's subjective
+            # overall score pass through untouched — a round scored 92%
+            # with zero per-req evidence and shipped as "passed".  Cap
+            # at 0.70 and force status=partial so the next round has to
+            # retry.
+            overall = acceptance.get("score", 0)
+            if isinstance(overall, (int, float)) and overall > 0.70:
+                acceptance["score"] = 0.70
+            acceptance["status"] = "partial"
+            acceptance["recalc_note"] = (
+                "per_requirement empty (LLM toolcall failed or returned "
+                "no results) — overall capped at 0.70 to avoid "
+                "false-positive passed"
+            )
+            logger.warning(
+                "Score recalculated: per_req empty → capped at 0.70 "
+                "(was %s, status=partial)", overall,
+            )
+            return
 
         # Requirement scores (average)
         req_scores = []

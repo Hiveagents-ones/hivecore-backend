@@ -75,3 +75,20 @@ def test_empty_original_ids_keeps_legacy_behavior():
                if not (tid.startswith("_") or tid == "scaffold")
                and (not original_req_ids or tid in original_req_ids)]
     assert set(req_ids) == {"req-1553", "task-001"}
+
+
+def test_per_req_empty_caps_overall():
+    """per_req 空时，deterministic overall 被封顶到 0.70，status=partial。"""
+    from orchestration._acceptance import AcceptanceValidator as AV
+    v = AV.__new__(AV)
+    v.config = {}
+    v.task_board = MagicMock(global_tasks={})
+    acceptance = {
+        "score": 0.92,
+        "status": "passed",
+        "per_requirement": {},
+    }
+    v._recalculate_score(acceptance, ux_report="", api_report="")
+    assert acceptance["score"] <= 0.70, (
+        f"空 per_req 应封顶，实际 {acceptance['score']}")
+    assert acceptance["status"] == "partial"
