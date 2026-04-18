@@ -10391,6 +10391,36 @@ class ContainerOrchestrator:
                         revised_count,
                     )
 
+                # C3: post-R5.5 check — recompute conflicts; if any
+                # file still has multiple agents *without* subtask-level
+                # depends_on chain (checked downstream in fine-dep
+                # resolution), flag as hard unresolved. Don't fail the
+                # whole round yet (that'd waste R1 work), but record
+                # the violation so acceptance can penalize and the
+                # next fix round can prioritize.
+                _post_r55_files: dict[str, list[str]] = {}
+                for _aid, _plan in agent_plans_data.items():
+                    for _st in _plan.get("subtasks", []):
+                        for _f in _st.get("files", []):
+                            _post_r55_files.setdefault(
+                                _f, [],
+                            ).append(_aid)
+                _post_conflicts = {
+                    f: sorted(set(agents))
+                    for f, agents in _post_r55_files.items()
+                    if len(set(agents)) > 1
+                }
+                if _post_conflicts:
+                    logger.warning(
+                        "[Consensus R5.5] %d conflict(s) remain after "
+                        "review: %s",
+                        len(_post_conflicts),
+                        list(_post_conflicts.items())[:3],
+                    )
+                    self.config["_post_r55_conflicts"] = _post_conflicts
+                else:
+                    self.config.pop("_post_r55_conflicts", None)
+
             # ── Orphan requirement rescue ─────────────────────────
             # If some requirements are not covered by any subtask,
             # distribute orphans to agents and re-run Round 4 planning
