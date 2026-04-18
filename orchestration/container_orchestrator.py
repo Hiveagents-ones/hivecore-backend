@@ -10603,6 +10603,17 @@ class ContainerOrchestrator:
                             }
                             added = 0
                             for st in new_sts:
+                                # E1: LLM sometimes returns bare strings
+                                # in the subtasks array; skip non-dicts
+                                # so .get() doesn't raise
+                                # "'str' object has no attribute 'get'".
+                                if not isinstance(st, dict):
+                                    logger.warning(
+                                        "Orphan rescue skip non-dict "
+                                        "subtask entry: %r",
+                                        str(st)[:120],
+                                    )
+                                    continue
                                 # Only add subtasks covering orphan reqs
                                 prs = set(
                                     st.get("parent_requirements", []),
