@@ -7011,9 +7011,124 @@ class ContainerOrchestrator:
                 _supervisor_loop(self)
             )
 
+            # Deadlock watchdog: if every agent is parked in
+            # "waiting for blocked tasks" and no new board-task
+            # artifacts have arrived for STALL_WINDOW seconds, the
+            # remaining blocked entries are phantoms (dep source
+            # was skipped / deleted / never emitted).  Cancel them
+            # so the board loops exit and gather() can return.
+            _STALL_WINDOW = int(
+                os.environ.get("WATCHDOG_STALL_SECONDS", "900"),
+            )
+            _last_recv_at = [time.monotonic()]
+
+            _orig_on_board_task_complete = _on_board_task_complete
+
+            async def _on_board_task_complete_wrapped(
+                board_task_id: str, data: dict,
+            ) -> None:
+                _last_recv_at[0] = time.monotonic()
+                await _orig_on_board_task_complete(
+                    board_task_id, data,
+                )
+
+            # Re-bind callback in the coroutines we already built by
+            # patching the _seen_task_ids hook is impractical; instead
+            # run the watchdog purely based on taskboard polling.
+
+            async def _watchdog_loop() -> None:
+                while True:
+                    await asyncio.sleep(60)
+                    try:
+                        idle_for = (
+                            time.monotonic() - _last_recv_at[0]
+                        )
+                        if idle_for < _STALL_WINDOW:
+                            continue
+                        # Poll every agent's taskboard.  If they all
+                        # have zero pending + >0 blocked, this is a
+                        # phantom-dep deadlock.
+                        all_stalled = True
+                        to_cancel: list[tuple[str, list[str]]] = []
+                        for _aid in board_agents:
+                            _inst = (
+                                self._agent_instances.get(_aid)
+                            )
+                            if not _inst:
+                                all_stalled = False
+                                break
+                            _bd = (
+                                await self.executor
+                                .get_agent_taskboard(_inst.url)
+                            )
+                            if not _bd:
+                                all_stalled = False
+                                break
+                            _tasks = _bd.get("tasks", [])
+                            _pending = [
+                                t for t in _tasks
+                                if t.get("status") == "pending"
+                                and t.get("task_id") != "_meta"
+                            ]
+                            _blocked = [
+                                t.get("task_id", "") for t in _tasks
+                                if t.get("status") == "blocked"
+                                and t.get("task_id") != "_meta"
+                            ]
+                            if _pending or not _blocked:
+                                all_stalled = False
+                                break
+                            to_cancel.append((_aid, _blocked))
+                        if not all_stalled or not to_cancel:
+                            continue
+                        logger.warning(
+                            "[Watchdog] stall detected: idle=%.0fs, "
+                            "all agents only have blocked tasks — "
+                            "cancelling phantom deps",
+                            idle_for,
+                        )
+                        for _aid, _tids in to_cancel:
+                            _inst = self._agent_instances.get(_aid)
+                            if not _inst:
+                                continue
+                            for _tid in _tids:
+                                try:
+                                    await (
+                                        self.executor
+                                        .update_agent_task(
+                                            _inst.url, _tid,
+                                            status="cancelled",
+                                        )
+                                    )
+                                    logger.warning(
+                                        "[Watchdog] cancelled %s "
+                                        "on %s", _tid, _aid,
+                                    )
+                                except Exception as _exc:
+                                    logger.warning(
+                                        "[Watchdog] cancel %s failed: "
+                                        "%s", _tid, _exc,
+                                    )
+                        # After a cancel pass, reset the timer and let
+                        # agents exit the loop on their next poll.
+                        _last_recv_at[0] = time.monotonic()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as _exc:
+                        logger.warning(
+                            "[Watchdog] iteration failed: %s", _exc,
+                        )
+
+            watchdog_task = asyncio.create_task(_watchdog_loop())
+
             board_results = await asyncio.gather(
                 *board_coros, return_exceptions=True
             )
+            watchdog_task.cancel()
+            try:
+                await watchdog_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
             # --- Cancel background tasks ---
             hint_task.cancel()
@@ -11616,6 +11731,34 @@ class ContainerOrchestrator:
         ]
 
         all_nodes = scaffold_nodes + expanded_nodes
+
+        # Plan-time dependency validity check: every dep target must
+        # exist in the final node set.  R5.5 plan revisions can remove
+        # subtasks that Round 5 fine-deps still reference; without
+        # this pass those references become phantom deps that no
+        # agent can ever satisfy, and we deadlock in execute_board's
+        # wait-forever loop.
+        _all_node_ids = {n["node_id"] for n in all_nodes}
+        _dropped_count = 0
+        for _src, _deps in list(expanded_deps.items()):
+            _kept = [d for d in _deps if d in _all_node_ids]
+            if len(_kept) != len(_deps):
+                _dropped_count += len(_deps) - len(_kept)
+                logger.warning(
+                    "Plan-time dep validity: dropped %d phantom "
+                    "dep(s) on %s → %s",
+                    len(_deps) - len(_kept), _src,
+                    [d for d in _deps if d not in _all_node_ids],
+                )
+                if _kept:
+                    expanded_deps[_src] = _kept
+                else:
+                    expanded_deps.pop(_src, None)
+        if _dropped_count:
+            logger.info(
+                "Plan-time validity: dropped %d phantom dep(s) total",
+                _dropped_count,
+            )
         # Scaffold deps stay as-is
         for sn in scaffold_nodes:
             sid = sn["node_id"]
