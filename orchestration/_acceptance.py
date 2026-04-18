@@ -3202,32 +3202,40 @@ const {{ chromium }} = require('playwright');
         else:
             ux_score = 0.0  # no UX validation evidence
 
-        # Weighted overall.
-        if has_api_score:
-            # New 3-dimension formula: 40% req + 30% api + 30% ux
-            if ux_raw is not None and ux_raw > 0:
-                overall = (
-                    0.4 * req_avg
-                    + 0.3 * api_score
-                    + 0.3 * ux_score
-                )
-            else:
-                # No UX evidence — cap at 70%
+        # UX-first scoring: the user's actual experience is the only
+        # dimension that reflects whether the delivery is usable.  API
+        # tests and requirement self-reports are easily inflated by
+        # LLM optimism (seeing a router file ≠ a working endpoint), so
+        # they contribute only when UX has already cleared a floor.
+        #
+        # Weights: 50% ux + 30% api + 20% req.  UX is also a gate:
+        # below 0.80 the delivery cannot claim "passed" no matter what
+        # the other dimensions say.
+        have_ux = ux_raw is not None and ux_raw > 0
+        if not have_ux:
+            # No UX evidence = we have no user-visible signal.  Cap
+            # hard at 70% so the pipeline never claims success
+            # without ever having opened the app.
+            if has_api_score:
                 overall = min(
-                    0.4 * req_avg + 0.3 * api_score,
-                    0.70,
+                    0.5 * req_avg + 0.5 * api_score, 0.70,
                 )
-        else:
-            # Fallback: legacy 70/30 formula (no api_score)
-            if ux_raw is not None and ux_raw > 0:
-                overall = 0.7 * req_avg + 0.3 * ux_score
             else:
-                # No UX evidence at all — score purely on requirements
-                # but cap at 70% to signal missing visual validation.
                 overall = min(req_avg, 0.70)
+        else:
+            if has_api_score:
+                overall = (
+                    0.5 * ux_score
+                    + 0.3 * api_score
+                    + 0.2 * req_avg
+                )
+            else:
+                overall = 0.6 * ux_score + 0.4 * req_avg
 
-        # Determine status
-        if overall >= 0.90:
+        # Determine status.  UX acts as a gate: even a high weighted
+        # score cannot reach "passed" if the user-visible experience
+        # is below 0.80.
+        if overall >= 0.90 and (not have_ux or ux_score >= 0.80):
             status = "passed"
         elif overall >= 0.50:
             status = "partial"
