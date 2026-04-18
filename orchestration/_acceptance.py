@@ -561,10 +561,31 @@ class AcceptanceValidator:
         # Post-process per_requirement results
         self._post_process_per_requirement(acceptance)
 
+        # Record completion ratio so the score gate can see it.
+        try:
+            tb = self.task_board
+            non_scaffold = [
+                t for t in tb.global_tasks.values()
+                if not (t.metadata or {}).get("is_scaffold")
+            ]
+            total = len(non_scaffold)
+            done = sum(
+                1 for t in non_scaffold
+                if t.status.value == "completed"
+            )
+            if total > 0:
+                acceptance["completion_ratio"] = done / total
+                acceptance["completion_counts"] = {
+                    "done": done, "total": total,
+                }
+        except Exception:
+            pass
+
         # ── Deterministic score: override LLM's subjective number ──
         self._recalculate_score(
             acceptance,
             ux_report=getattr(self, "_ux_report_raw", ""),
+            api_report=getattr(self, "_api_report_raw", ""),
         )
 
         # ── Build owner-partitioned action items for the fix round ──
@@ -3265,6 +3286,7 @@ const {{ chromium }} = require('playwright');
     def _recalculate_score(
         acceptance: dict[str, Any],
         ux_report: str = "",
+        api_report: str = "",
     ) -> None:
         """Deterministic score calculation from per-requirement data.
 
@@ -3356,6 +3378,19 @@ const {{ chromium }} = require('playwright');
             else:
                 overall = 0.6 * ux_score + 0.4 * req_avg
 
+        # C: If the api-validation report shows many 404/502/500
+        # responses, the backend is broken — cap api_score hard.  A
+        # glowing code review (api-validation reads routes/ files and
+        # assumes they work) cannot rescue an unreachable service.
+        if has_api_score:
+            import re as _re_api
+            _bad = len(_re_api.findall(
+                r"\b(?:404|502|500|503)\b", api_report or "",
+            ))
+            if _bad >= 6:
+                api_score = min(api_score, 0.30)
+                acceptance["api_unreachable_count"] = _bad
+
         # D: If the UX report surfaced blocking issues (blank page,
         # compile error, runtime crash, console errors, missing
         # functionality), cap ux_score and force the status down.
@@ -3377,13 +3412,27 @@ const {{ chromium }} = require('playwright');
                 overall = 0.6 * ux_score + 0.4 * req_avg
             acceptance["ux_blocking_issues"] = ux_blockers
 
+        # Completion-ratio gate.  Without this, a round that ships
+        # only half of its subtasks (e.g. frontend built, backend
+        # untouched) can still claim "passed" because ux_score was
+        # decent — but the backend routes are all 502 and the app is
+        # actually unusable.  Reject "passed" unless at least 95% of
+        # the planned subtasks actually finished.
+        completion = acceptance.get("completion_ratio")
+        if isinstance(completion, (int, float)) and completion < 0.95:
+            if overall > 0.70:
+                overall = min(overall, 0.70)
+            acceptance["completion_gate_hit"] = True
+
         # Determine status.  UX acts as a gate: even a high weighted
         # score cannot reach "passed" if the user-visible experience
-        # is below 0.80 or has blocking issues.
+        # is below 0.80 or has blocking issues.  Completion gate also
+        # blocks "passed" if not enough subtasks actually finished.
         if (
             overall >= 0.90
             and (not have_ux or ux_score >= 0.80)
             and not ux_blockers
+            and (completion is None or completion >= 0.95)
         ):
             status = "passed"
         elif overall >= 0.50:

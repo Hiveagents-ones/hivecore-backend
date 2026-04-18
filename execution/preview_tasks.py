@@ -468,23 +468,38 @@ def _build_caddyfile_body() -> str:
 
         # Primary subdomain: p{prefix}.ones.yisuitec.com
         #
-        # Route to the container's aggregate preview port (stored on
-        # the session by ContainerPreviewReadyView).  That port fronts
-        # an internal Caddy which already routes frontend + /api/*
-        # from a clean delivery clone.  Targeting the agent's dev port
-        # directly races with orphan dev processes on the same port.
+        # /api/* is proxied straight to the backend port (skipping the
+        # frontend's Vite-level dev proxy, which we've seen drift off
+        # the agreed-upon backend port and return 502).  Everything
+        # else goes to the aggregate exposed_port — that either fronts
+        # the frontend directly or the container-internal Caddy which
+        # serves the built app from a clean delivery clone.
         if primary_frontend and session.exposed_port:
             matcher = f"@p{prefix}primary"
             lines.append(
                 f"    {matcher} host p{prefix}.ones.yisuitec.com",
             )
             lines.append(f"    handle {matcher} {{")
+            if primary_backend:
+                lines.append("        handle /api/* {")
+                lines.append(
+                    f"            reverse_proxy "
+                    f"{ip}:{primary_backend.port} {{"
+                )
+                lines.append(
+                    "                header_up Host {upstream_hostport}"
+                )
+                lines.append("            }")
+                lines.append("        }")
+            lines.append("        handle {")
             lines.append(
-                f"        reverse_proxy {ip}:{session.exposed_port} {{"
+                f"            reverse_proxy "
+                f"{ip}:{session.exposed_port} {{"
             )
             lines.append(
-                "            header_up Host {upstream_hostport}"
+                "                header_up Host {upstream_hostport}"
             )
+            lines.append("            }")
             lines.append("        }")
             lines.append("    }")
             lines.append("")
