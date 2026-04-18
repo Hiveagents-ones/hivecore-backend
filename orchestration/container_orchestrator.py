@@ -10085,11 +10085,24 @@ class ContainerOrchestrator:
                     for pr in st.get("parent_requirements", []):
                         covered_reqs.add(pr)
 
-            file_conflicts = {
-                f: agents
-                for f, agents in all_plan_files.items()
-                if len(agents) > 1
-            }
+            # C2: dedupe owners — same agent declaring writes in
+            # multiple subtasks is self-overlap, not a cross-agent
+            # conflict (don't trigger R5.5 renegotiation for it).
+            file_conflicts: dict[str, list[str]] = {}
+            self_overlap_files: list[str] = []
+            for f, agents in all_plan_files.items():
+                unique_agents = sorted(set(agents))
+                if len(unique_agents) > 1:
+                    file_conflicts[f] = unique_agents
+                elif len(agents) > len(unique_agents):
+                    self_overlap_files.append(f)
+            if self_overlap_files:
+                logger.info(
+                    "Plan self-overlap (same agent across subtasks) "
+                    "on %d file(s): %s",
+                    len(self_overlap_files),
+                    self_overlap_files[:5],
+                )
             all_req_ids = {
                 nid
                 for reqs in agent_reqs.values()
