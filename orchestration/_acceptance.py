@@ -827,6 +827,24 @@ class AcceptanceValidator:
                 len(deferred),
             )
 
+        # B3: record which rids were actually touched by Roundtable
+        # (agent ack'd the A2A). Next round can use this to know
+        # "these are being worked on, don't re-dispatch" and to
+        # re-weight regression detection (touched → expect change).
+        touched = [
+            i["requirement_id"] for i in issues
+            if i.get("agent_response")
+        ]
+        if touched:
+            acceptance["roundtable_touched"] = touched
+            logger.info(
+                "Roundtable: %d rid(s) touched — will be re-checked "
+                "next round (re-score by running validation again "
+                "is deferred to the top-level loop to avoid another "
+                "LLM call inside acceptance).",
+                len(touched),
+            )
+
         return issues
 
     def _check_regression(self, acceptance: dict[str, Any]) -> None:
