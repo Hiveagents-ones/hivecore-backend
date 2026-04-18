@@ -4308,11 +4308,24 @@ class ContainerOrchestrator:
                     # from the overall score to avoid marking ALL
                     # requirements as failed (which causes regressions).
                     if not per_req and score > 0:
+                        # When _recalculate_score flagged this as empty-
+                        # per-req (A2 cap), treat every req as FAILED so
+                        # the fix graph covers them all — NOT as passed
+                        # just because overall was capped at 0.70.
+                        _empty_flag = acceptance.get(
+                            "recalc_note", "")
+                        _per_req_empty_cap = "per_requirement empty" in (
+                            _empty_flag or "")
+                        synth_passed = (
+                            False if _per_req_empty_cap
+                            else score >= 0.5
+                        )
                         logger.warning(
                             "Round %d has score %.0f%% but empty "
                             "per_requirement — synthesising from "
-                            "overall score to prevent full rewrite",
+                            "overall score (passed=%s, cap_hit=%s)",
                             round_num, score * 100,
+                            synth_passed, _per_req_empty_cap,
                         )
                         for node in graph_data.get("nodes", []):
                             nid = node.get("node_id", "")
@@ -4321,7 +4334,7 @@ class ContainerOrchestrator:
                                     "per_requirement", {},
                                 )[nid] = {
                                     "score": score,
-                                    "passed": score >= 0.5,
+                                    "passed": synth_passed,
                                     "reason": (
                                         "Per-requirement breakdown "
                                         "unavailable; using overall "
