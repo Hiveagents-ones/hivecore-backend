@@ -13804,6 +13804,37 @@ class ContainerOrchestrator:
                     logger.info(
                         "[PreCheck] %s :%d OK", name, port,
                     )
+                    # D2: verify declared health endpoint returns 2xx.
+                    # v93 had backend port reachable but /health 404
+                    # because the agent never implemented the endpoint.
+                    _health = repo.get("health") or ""
+                    if _health and _health != "/":
+                        _hurl = f"http://localhost:{port}{_health}"
+                        try:
+                            _hp = await asyncio.create_subprocess_exec(
+                                "curl", "-sf", "--max-time", "3", _hurl,
+                                stdout=asyncio.subprocess.PIPE,
+                                stderr=asyncio.subprocess.PIPE,
+                            )
+                            await asyncio.wait_for(
+                                _hp.communicate(), timeout=5,
+                            )
+                            if _hp.returncode != 0:
+                                issues.append({
+                                    "type": "health_unreachable",
+                                    "service": name,
+                                    "port": port,
+                                    "health": _health,
+                                    "agents": agents,
+                                    "message": (
+                                        f"服务 {name} 的 health 端点 "
+                                        f"{_hurl} 返回非 2xx (rc="
+                                        f"{_hp.returncode})。请实现此"
+                                        f"端点并返回 200。"
+                                    ),
+                                })
+                        except Exception:
+                            pass
             except Exception as exc:
                 issues.append({
                     "type": "port_unreachable",
