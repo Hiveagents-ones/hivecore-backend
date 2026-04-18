@@ -14590,38 +14590,62 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
         await hint_queues[agent_id].put(hint)
 
     def _listening_ports() -> dict[int, list[int]]:
-        """Return {port: [pid, ...]} of actual TCP listeners."""
+        """Return {port: [pid, ...]} of actual TCP listeners.
+
+        Tries ``ss -tlnp`` first.  The orchestrator image has
+        historically lacked ``ss``, in which case subprocess returns
+        empty stdout (not an exception) and we fall back to a pure
+        socket probe: try to bind each plausible port; if bind fails
+        with EADDRINUSE, something is listening.
+        """
         import subprocess
+        out = ""
         try:
-            out = subprocess.run(
+            r = subprocess.run(
                 ["ss", "-tlnp"],
                 capture_output=True, text=True, timeout=5,
-            ).stdout
+            )
+            if r.returncode == 0:
+                out = r.stdout
         except Exception:
-            return {}
+            out = ""
         ports: dict[int, list[int]] = {}
-        for line in out.splitlines()[1:]:
-            parts = line.split()
-            if len(parts) < 4:
-                continue
-            addr = parts[3]
-            if ":" not in addr:
-                continue
-            try:
-                port = int(addr.rsplit(":", 1)[1])
-            except ValueError:
-                continue
-            pids = []
-            m = line.find("pid=")
-            while m != -1:
-                end = line.find(",", m)
-                end = end if end != -1 else line.find(")", m)
+        if out:
+            for line in out.splitlines()[1:]:
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                addr = parts[3]
+                if ":" not in addr:
+                    continue
                 try:
-                    pids.append(int(line[m + 4:end]))
+                    port = int(addr.rsplit(":", 1)[1])
                 except ValueError:
-                    pass
-                m = line.find("pid=", m + 1)
-            ports.setdefault(port, []).extend(pids)
+                    continue
+                pids = []
+                m = line.find("pid=")
+                while m != -1:
+                    end = line.find(",", m)
+                    end = end if end != -1 else line.find(")", m)
+                    try:
+                        pids.append(int(line[m + 4:end]))
+                    except ValueError:
+                        pass
+                    m = line.find("pid=", m + 1)
+                ports.setdefault(port, []).extend(pids)
+            return ports
+        # Fallback: bind-probe common app ports
+        import socket
+        for p in list(range(3000, 3010)) + list(range(5170, 5180)) + [
+            8000, 8080, 8081, 8100, 8888, 9000, 9001,
+        ]:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind(("127.0.0.1", p))
+            except OSError:
+                ports.setdefault(p, [])
+            finally:
+                s.close()
         return ports
 
     def _detect_drifts() -> list[tuple[str, str, str]]:
