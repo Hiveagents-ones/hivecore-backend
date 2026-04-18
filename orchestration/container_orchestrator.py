@@ -6755,18 +6755,28 @@ class ContainerOrchestrator:
             if board_task_id.endswith("/task-verify-deliver"):
                 aid_prefix = board_task_id.split("/task-verify-deliver")[0]
                 _verify_delivered.add(aid_prefix)
-                expected = set(board_agents)
+                # Match case-insensitively: LLM sometimes shortens or
+                # lowercases agent ids in fine-deps and in board task
+                # ids, so the aid_prefix can drift from the expected
+                # spawn-time id.
+                _lower_delivered = {
+                    x.lower() for x in _verify_delivered
+                }
+                expected_lower = {
+                    b.lower() for b in board_agents
+                }
                 if (
-                    expected
-                    and expected.issubset(_verify_delivered)
+                    expected_lower
+                    and expected_lower.issubset(_lower_delivered)
                 ):
                     logger.info(
                         "All %d agents emitted verify-deliver; "
                         "cancelling remaining blocked tasks",
-                        len(expected),
+                        len(expected_lower),
                     )
-                    for _aid in expected:
-                        _inst = self._agent_instances.get(_aid)
+                    for _aid, _inst in list(
+                        self._agent_instances.items(),
+                    ):
                         if not _inst:
                             continue
                         try:
@@ -7045,18 +7055,24 @@ class ContainerOrchestrator:
                         )
                         if idle_for < _STALL_WINDOW:
                             continue
-                        # Poll every agent's taskboard.  If they all
-                        # have zero pending + >0 blocked, this is a
-                        # phantom-dep deadlock.
+                        # Poll every live agent's taskboard.  We
+                        # iterate self._agent_instances directly (not
+                        # board_agents) because the two sets can drift
+                        # on aid casing — board_agents captures the
+                        # aid at execute time, while _agent_instances
+                        # may store the canonical spawn-time id.  A
+                        # missed agent (e.g. UI designer never polled)
+                        # kept the deadlock invisible to watchdog.
                         all_stalled = True
                         to_cancel: list[tuple[str, list[str]]] = []
-                        for _aid in board_agents:
-                            _inst = (
-                                self._agent_instances.get(_aid)
-                            )
+                        _live_agents = list(
+                            self._agent_instances.items(),
+                        )
+                        if not _live_agents:
+                            continue
+                        for _aid, _inst in _live_agents:
                             if not _inst:
-                                all_stalled = False
-                                break
+                                continue
                             _bd = (
                                 await self.executor
                                 .get_agent_taskboard(_inst.url)
@@ -7075,10 +7091,11 @@ class ContainerOrchestrator:
                                 if t.get("status") == "blocked"
                                 and t.get("task_id") != "_meta"
                             ]
-                            if _pending or not _blocked:
+                            if _pending:
                                 all_stalled = False
                                 break
-                            to_cancel.append((_aid, _blocked))
+                            if _blocked:
+                                to_cancel.append((_aid, _blocked))
                         if not all_stalled or not to_cancel:
                             continue
                         logger.warning(
