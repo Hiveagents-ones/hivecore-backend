@@ -467,30 +467,24 @@ def _build_caddyfile_body() -> str:
             continue
 
         # Primary subdomain: p{prefix}.ones.yisuitec.com
-        if primary_frontend:
+        #
+        # Route to the container's aggregate preview port (stored on
+        # the session by ContainerPreviewReadyView).  That port fronts
+        # an internal Caddy which already routes frontend + /api/*
+        # from a clean delivery clone.  Targeting the agent's dev port
+        # directly races with orphan dev processes on the same port.
+        if primary_frontend and session.exposed_port:
             matcher = f"@p{prefix}primary"
             lines.append(
                 f"    {matcher} host p{prefix}.ones.yisuitec.com",
             )
             lines.append(f"    handle {matcher} {{")
-            if primary_backend:
-                lines.append("        handle /api/* {")
-                lines.append(
-                    f"            reverse_proxy {ip}:{primary_backend.port} {{",
-                )
-                lines.append(
-                    "                header_up Host {upstream_hostport}",
-                )
-                lines.append("            }")
-                lines.append("        }")
-            lines.append("        handle {")
             lines.append(
-                f"            reverse_proxy {ip}:{primary_frontend.port} {{",
+                f"        reverse_proxy {ip}:{session.exposed_port} {{"
             )
             lines.append(
-                "                header_up Host {upstream_hostport}",
+                "            header_up Host {upstream_hostport}"
             )
-            lines.append("            }")
             lines.append("        }")
             lines.append("    }")
             lines.append("")

@@ -584,25 +584,18 @@ class ContainerPreviewReadyView(APIView):
                     "metadata": {},
                 })
 
-        # Keep exposed_port field: pick primary frontend or first service
-        primary_port = service_port
-        for s in services_payload:
-            if s.get("is_primary") and s.get("type") == "frontend":
-                primary_port = int(s.get("port") or service_port)
-                break
-        else:
-            if services_payload:
-                primary_port = int(
-                    services_payload[0].get("port") or service_port,
-                )
-
+        # exposed_port is the aggregate preview-proxy port reported by
+        # the container — all frontend + /api/* routing is already
+        # handled there, so the host-level Caddy should proxy to this
+        # one port rather than the agent's dev port (which can race
+        # with orphan dev processes on the same number).
         session, _ = PreviewSession.objects.update_or_create(
             execution_round=execution_round,
             defaults={
                 "status": "running",
                 "preview_type": project_type,
                 "container_ip": container_ip,
-                "exposed_port": primary_port,
+                "exposed_port": service_port,
                 "started_at": timezone.now(),
                 "tenant": execution_round.tenant,
             },
