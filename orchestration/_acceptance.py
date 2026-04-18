@@ -2724,6 +2724,10 @@ const {{ chromium }} = require('playwright');
             # ── Call 2: per-requirement details (separate, simpler) ──
             # Uses an array schema (not dynamic keys) which LLMs
             # handle much more reliably.
+            # A3: gap between call 1 and 2 to avoid per-second rate
+            # cap; also dedicated backoff since DashScope throttles
+            # the 2nd call most often.
+            await asyncio.sleep(0.3)
             try:
                 req_list = ", ".join(req_ids)
                 req_prompt = (
@@ -2734,22 +2738,49 @@ const {{ chromium }} = require('playwright');
                     f"## Validation Report (excerpt)\n\n"
                     f"{validation_text[-4000:]}\n"
                 )
-                req_response = await asyncio.wait_for(
-                    client.messages.create(
-                        model=model,
-                        max_tokens=4096,
-                        messages=[
-                            {"role": "user", "content": req_prompt},
-                        ],
-                        tools=[req_tool],
-                        tool_choice={
-                            "type": "tool",
-                            "name": "submit_requirements",
-                        },
-                        thinking={"type": "disabled"},
-                    ),
-                    timeout=60,
-                )
+                _max_retries = 5
+                _base_delay = 5
+                req_response = None
+                for _attempt in range(_max_retries):
+                    try:
+                        req_response = await asyncio.wait_for(
+                            client.messages.create(
+                                model=model,
+                                max_tokens=4096,
+                                messages=[
+                                    {"role": "user",
+                                     "content": req_prompt},
+                                ],
+                                tools=[req_tool],
+                                tool_choice={
+                                    "type": "tool",
+                                    "name": "submit_requirements",
+                                },
+                                thinking={"type": "disabled"},
+                            ),
+                            timeout=60,
+                        )
+                        break
+                    except Exception as _e:
+                        _lower = str(_e).lower()
+                        is_throttle = any(k in _lower for k in (
+                            "429", "rate limit", "throttl", "503",
+                            "502",
+                        ))
+                        if is_throttle and _attempt < _max_retries - 1:
+                            _delay = _base_delay * (2 ** _attempt)
+                            logger.warning(
+                                "Per-requirement retry %d/%d after "
+                                "%ss: %s",
+                                _attempt + 1, _max_retries, _delay,
+                                str(_e)[:120],
+                            )
+                            await asyncio.sleep(_delay)
+                            continue
+                        raise
+                if req_response is None:
+                    raise RuntimeError(
+                        "per_requirement backoff exhausted")
                 for block in req_response.content:
                     if (
                         block.type == "tool_use"
