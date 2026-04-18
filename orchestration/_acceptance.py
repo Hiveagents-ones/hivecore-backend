@@ -415,11 +415,19 @@ class AcceptanceValidator:
 
         file_list = "\n".join(f"- {f['path']}" for f in files[:50])
 
-        # Build per-requirement acceptance criteria
+        # Build per-requirement acceptance criteria.
+        # If the orchestrator provided _original_req_ids, restrict to
+        # those so fix-round subtasks (task-001-*, backend-init-*…) do
+        # not pollute the acceptance requirement list.
+        original_req_ids = set(
+            self.config.get("_original_req_ids") or []
+        )
         req_sections: list[str] = []
         req_ids: list[str] = []
         for tid, task_item in self.task_board.global_tasks.items():
             if tid.startswith("_") or tid == "scaffold":
+                continue
+            if original_req_ids and tid not in original_req_ids:
                 continue
             req_ids.append(tid)
             req_sections.append(

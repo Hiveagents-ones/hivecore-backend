@@ -13851,6 +13851,34 @@ class ContainerOrchestrator:
                     rid,
                 )
 
+        # Anti-drift: fix rounds overwrite task_board with subtask ids
+        # (e.g. `task-001-project-scaffold`, `backend-init-001`), causing
+        # acceptance to score subtasks instead of original requirements
+        # when prev_per_req is empty (e.g. R1 LLM 429 lost per_req).
+        # Inject original requirements from _requirements_data as the
+        # source of truth, and pass the canonical id set to the validator
+        # so it filters out subtask ids in global_tasks.
+        original_req_ids: list[str] = []
+        for req in getattr(self, "_requirements_data", None) or []:
+            if req.get("type") != "requirement":
+                continue
+            rid = f"req-{req['id']}"
+            original_req_ids.append(rid)
+            if rid in self.task_board.global_tasks:
+                continue
+            desc = req.get("content") or rid
+            self.task_board.global_tasks[rid] = TaskItem(
+                task_id=rid,
+                description=desc,
+                status="completed",
+            )
+            logger.info(
+                "Injected original req %s for acceptance "
+                "(anti-drift)", rid,
+            )
+        if original_req_ids:
+            cfg["_original_req_ids"] = original_req_ids
+
         raw_manifests = self._collect_raw_manifests()
         logger.info(
             "[Acceptance] service_url=%s all_services=%s raw_manifests=%d",
