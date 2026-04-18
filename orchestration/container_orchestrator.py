@@ -6728,6 +6728,13 @@ class ContainerOrchestrator:
 
         # --- Callbacks for board-mode per-task completion ---
 
+        # Track which agents have emitted their terminal verify-deliver.
+        # Once all have, we cancel any remaining blocked tasks so agent
+        # board loops can exit cleanly — without this, one stale blocked
+        # task leaves its board loop waiting forever and the
+        # asyncio.gather below never returns.
+        _verify_delivered: set[str] = set()
+
         async def _on_board_task_complete(
             board_task_id: str, data: dict,
         ) -> None:
@@ -6740,6 +6747,58 @@ class ContainerOrchestrator:
                 )
             self._accumulate_usage(data.get("usage", {}))
             self._check_requirement_completion(board_task_id, completed)
+
+            # If this is the terminal verify-deliver for an agent,
+            # remember it.  When every agent has reached that point, we
+            # cancel all remaining blocked tasks to let their board
+            # loops exit.
+            if board_task_id.endswith("/task-verify-deliver"):
+                aid_prefix = board_task_id.split("/task-verify-deliver")[0]
+                _verify_delivered.add(aid_prefix)
+                expected = set(board_agents)
+                if (
+                    expected
+                    and expected.issubset(_verify_delivered)
+                ):
+                    logger.info(
+                        "All %d agents emitted verify-deliver; "
+                        "cancelling remaining blocked tasks",
+                        len(expected),
+                    )
+                    for _aid in expected:
+                        _inst = self._agent_instances.get(_aid)
+                        if not _inst:
+                            continue
+                        try:
+                            _board = (
+                                await self.executor.get_agent_taskboard(
+                                    _inst.url,
+                                )
+                            )
+                        except Exception:
+                            continue
+                        if not _board:
+                            continue
+                        for _t in _board.get("tasks", []):
+                            if _t.get("status") == "blocked":
+                                _tid = _t.get("task_id", "")
+                                if not _tid or _tid == "_meta":
+                                    continue
+                                try:
+                                    await self.executor.update_agent_task(
+                                        _inst.url, _tid,
+                                        status="cancelled",
+                                    )
+                                    logger.info(
+                                        "Cancelled stale blocked task "
+                                        "%s on %s",
+                                        _tid, _aid,
+                                    )
+                                except Exception as _exc:
+                                    logger.warning(
+                                        "Failed to cancel %s on %s: %s",
+                                        _tid, _aid, _exc,
+                                    )
 
             # Unblock dependent tasks on OTHER agents
             for blocked_nid, blocked_aid in dependents_map.get(
