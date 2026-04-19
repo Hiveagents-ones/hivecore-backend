@@ -213,6 +213,95 @@ def _extract_hints_from_action_items(
     return hints
 
 
+# v103 #2: cross-round tech stack lock.  Prevents Consensus from
+# flip-flopping frameworks across rounds (v98 Node→Java; v101
+# react→vue3→react).  Lock file lives at
+# <shared_dir>/tech_stack.lock and persists for execution lifetime.
+
+_TECH_STACK_LOCK_FILE = "tech_stack.lock"
+
+
+def _write_tech_stack_lock(
+    shared_dir: str | None,
+    repos: list[dict],
+    round_num: int,
+) -> None:
+    """Create lock file on first round.  On subsequent rounds, do
+    not overwrite frameworks/round_locked — only refresh timestamp.
+    """
+    import datetime as _dt
+    import json as _json
+    import os as _os
+
+    if not shared_dir:
+        return
+    lock_path = _os.path.join(shared_dir, _TECH_STACK_LOCK_FILE)
+    frameworks = sorted({
+        str(r.get("framework", "")).strip()
+        for r in (repos or [])
+        if r.get("framework")
+    })
+    payload = {
+        "frameworks": frameworks,
+        "round_locked": round_num,
+        "locked_at": _dt.datetime.utcnow().isoformat(),
+    }
+    # First write wins for frameworks + round_locked
+    if _os.path.exists(lock_path):
+        try:
+            with open(lock_path, encoding="utf-8") as f:
+                existing = _json.load(f)
+            if existing.get("frameworks"):
+                payload["frameworks"] = existing["frameworks"]
+            if existing.get("round_locked") is not None:
+                payload["round_locked"] = existing["round_locked"]
+        except (OSError, ValueError):
+            pass
+    try:
+        _os.makedirs(shared_dir, exist_ok=True)
+        with open(lock_path, "w", encoding="utf-8") as f:
+            _json.dump(payload, f, ensure_ascii=False, indent=2)
+    except OSError:
+        logger.warning(
+            "Failed to write tech_stack.lock at %s", lock_path,
+        )
+
+
+def _read_tech_stack_lock(shared_dir: str | None) -> dict | None:
+    """Load tech_stack.lock if present; return None on any error."""
+    import json as _json
+    import os as _os
+
+    if not shared_dir:
+        return None
+    lock_path = _os.path.join(shared_dir, _TECH_STACK_LOCK_FILE)
+    if not _os.path.exists(lock_path):
+        return None
+    try:
+        with open(lock_path, encoding="utf-8") as f:
+            return _json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _compose_stack_lock_prompt(shared_dir: str | None) -> str:
+    """Return a Chinese string to inject into Consensus prompt if
+    a lock exists, empty string otherwise.
+    """
+    lock = _read_tech_stack_lock(shared_dir)
+    if not lock or not lock.get("frameworks"):
+        return ""
+    fws = ", ".join(lock["frameworks"])
+    rnd = lock.get("round_locked", 1)
+    return (
+        f"【技术栈硬约束 (Round {rnd} 已锁定)】\n"
+        f"本项目在 Round {rnd} 的 consensus 已选定技术栈: {fws}\n"
+        f"后续所有 round 不得 change frameworks — 修复须在当前栈内进行。\n"
+        f"若需要切换栈 (extreme 场景), 必须在 plan 顶层显式给出 "
+        f"stack_switch_reason 字段，否则视为违规 plan。\n"
+    )
+
+
 # ─────────────────────────────────────────────────────────────
 # P0.2 tech-stack conflict resolver (v101)
 #
@@ -8936,6 +9025,22 @@ class ContainerOrchestrator:
                 f"{fb_text}\n"
             )
 
+        # v103 #2: inject previously-locked stack (if any) as a hard
+        # constraint.  Empty string on R1 (no lock yet); populated on
+        # R2+ once R1 Consensus wrote tech_stack.lock.  Prepended so
+        # the LLM sees the constraint BEFORE any other instructions.
+        try:
+            _stack_lock_msg = _compose_stack_lock_prompt(
+                self._shared_dir,
+            )
+        except Exception:
+            _stack_lock_msg = ""
+        if _stack_lock_msg:
+            logger.info(
+                "[Consensus] Tech stack lock injected: %s",
+                _stack_lock_msg.split("\n")[0],
+            )
+
         async def _agent_round1(
             info: dict[str, str],
         ) -> tuple[str, str, str]:
@@ -8963,7 +9068,11 @@ class ContainerOrchestrator:
                     )
 
             prompt = (
-                f"# 项目需求\n\n{self.requirement[:2000]}\n\n"
+                # v103 #2: stack lock MUST appear before any other
+                # instructions so the LLM honors it when answering
+                # "技术选型" below.
+                _stack_lock_msg
+                + f"# 项目需求\n\n{self.requirement[:2000]}\n\n"
                 f"# 你负责的需求\n\n{reqs}\n\n"
                 "# 运行环境\n\n"
                 "容器内无预装数据库（可通过 apt/pip/npm 安装 SQLite），"
@@ -9231,7 +9340,11 @@ class ContainerOrchestrator:
             )
 
         manager_prompt = (
-            f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
+            # v103 #2: stack lock first — Manager MUST keep Round 1's
+            # framework choice across rounds (no Node→Java / react→vue3
+            # flips).
+            _stack_lock_msg
+            + f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
             "# 各 Agent 的讨论发言\n\n"
             f"{agent_responses}\n\n"
             "# 你的任务\n\n"
@@ -9785,6 +9898,23 @@ class ContainerOrchestrator:
                         "Consensus: wrote services.json (%d services)",
                         len(svc_map),
                     )
+                    # v103 #2: persist the stack choice so R2+
+                    # Consensus cannot flip-flop frameworks.  First
+                    # round wins; later writes refresh timestamp only.
+                    try:
+                        _round_for_lock = (
+                            getattr(self, "_current_round", None)
+                            or self.config.get("_current_round")
+                            or 1
+                        )
+                        _write_tech_stack_lock(
+                            self._shared_dir, repos,
+                            round_num=_round_for_lock,
+                        )
+                    except Exception as _e:
+                        logger.warning(
+                            "tech_stack.lock write failed: %s", _e,
+                        )
 
             logger.info(
                 "Consensus: wrote %s (%d repos, %d contracts)",
