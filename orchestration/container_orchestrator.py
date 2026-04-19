@@ -105,6 +105,9 @@ _TASK_RULES_RECAP = (
     "失败返 400 含 field list。禁 500 + stack。\n"
     "- 服务端口以 `/workspace/shared/services.json` 为硬合同；"
     "Vite 必须 `strictPort: true`。\n"
+    "- 写 `fetch('/api/xxx')` 前先 edit `/workspace/shared/contracts/"
+    "api_spec.json` 声明该 path。"
+    "未声明的 URL 会被 PreCheck flag 进下轮 feedback。\n"
 )
 
 

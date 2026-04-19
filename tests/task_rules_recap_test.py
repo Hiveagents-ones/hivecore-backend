@@ -51,3 +51,9 @@ def test_does_not_mutate_original():
     result = _append_rules_recap(orig)
     assert orig["description"] == "hello"  # unchanged
     assert result is not orig
+
+
+def test_recap_mentions_contract_first():
+    from orchestration.container_orchestrator import _TASK_RULES_RECAP
+    assert "api_spec.json" in _TASK_RULES_RECAP
+    assert ("先 edit" in _TASK_RULES_RECAP) or ("先声明" in _TASK_RULES_RECAP)
