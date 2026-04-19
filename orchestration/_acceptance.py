@@ -327,6 +327,7 @@ class AcceptanceValidator:
         raw_manifests: list[dict] | None = None,
         agent_instances: dict[str, Any] | None = None,
         executor: Any | None = None,
+        consensus: dict | None = None,
     ) -> None:
         self.config = config
         self.workspace = workspace
@@ -339,6 +340,10 @@ class AcceptanceValidator:
         self._raw_manifests = raw_manifests or []
         self._agent_instances = agent_instances or {}
         self._executor = executor
+        # v104 #1-A: consensus carries repos[].agents used by
+        # _acceptance_roundtable's file-ownership fallback.  Defaults
+        # to {} so the fallback is a no-op if caller omits it.
+        self._consensus = consensus or {}
         self._readonly_active = False
 
     # ------------------------------------------------------------------

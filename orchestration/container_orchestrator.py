@@ -14741,6 +14741,10 @@ class ContainerOrchestrator:
             len(raw_manifests),
         )
 
+        # v104 #1-A: thread consensus so AcceptanceValidator's
+        # file-ownership-map fallback (repo-prefix → agent) activates.
+        consensus = self.config.get("_original_consensus") or {}
+
         for attempt in range(1 + self._ENV_FIX_MAX_RETRIES):
             validator = AcceptanceValidator(
                 config=cfg,
@@ -14754,6 +14758,7 @@ class ContainerOrchestrator:
                 raw_manifests=raw_manifests,
                 agent_instances=self._agent_instances,
                 executor=self.executor,
+                consensus=consensus,
             )
             result = await validator.run(llm_config)
 

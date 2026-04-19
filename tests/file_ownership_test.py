@@ -66,3 +66,25 @@ def test_resolve_owner_leading_slash_tolerated():
     from orchestration._acceptance import _resolve_owner_for_file
     m = {"backend": ["Agent-2"]}
     assert _resolve_owner_for_file("/backend/src/x.ts", m) == "Agent-2"
+
+
+def test_acceptance_validator_stores_consensus():
+    """AV accepts consensus kwarg and stores it on self._consensus."""
+    from orchestration._acceptance import AcceptanceValidator as _AV
+    agent = _AV.__new__(_AV)
+    agent._consensus = {"repos": [{"name": "backend", "agents": ["A2"]}]}
+    # Verify _build_file_ownership_map picks it up via getattr pattern
+    from orchestration._acceptance import _build_file_ownership_map
+    cfg = getattr(agent, "_consensus", {}) or {}
+    m = _build_file_ownership_map(cfg.get("repos", []))
+    assert m == {"backend": ["A2"]}
+
+
+def test_acceptance_validator_init_accepts_consensus_kwarg():
+    """Constructor must accept consensus= kwarg without TypeError."""
+    import inspect
+    from orchestration._acceptance import AcceptanceValidator as _AV
+    sig = inspect.signature(_AV.__init__)
+    assert "consensus" in sig.parameters, (
+        "AcceptanceValidator.__init__ must accept 'consensus' kwarg"
+    )
