@@ -85,6 +85,44 @@ _REPO_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
 }
 
 
+# v107.1 C — end-of-task-description recap.  CLAUDE.md has attention
+# dilution problems on long sessions (agent obeys rule 1 but drifts
+# back to naked `npm run dev` after many subtasks).  Appending a
+# one-paragraph BLOCKING recap to every pushed/inserted task puts the
+# strongest rules at the position with the highest attention in the
+# task prompt (end-of-context).
+
+_TASK_RULES_RECAP = (
+    "\n\n---\n"
+    "⛔ **BLOCKING（再次提醒）**：\n"
+    "- 启动长驻服务**只用** `svc-start <name> $MY_SERVICE_PORT "
+    "<cwd> <cmd> --port $MY_SERVICE_PORT`。禁止 `nohup npm run dev` "
+    "/ `vite` / `uvicorn` 裸命令。\n"
+    "- 禁止 `find /proc + kill`、`killall`、`pkill -9 -f <短词>`。"
+    "清服务 `svc-stop <name>`，清端口 `fuser -k <port>/tcp`，"
+    "只杀精确 `pkill -f \"vite --port 5173\"`。\n"
+    "- HTTP handler 入参 **必须** schema 校验（zod/pydantic/@Valid），"
+    "失败返 400 含 field list。禁 500 + stack。\n"
+    "- 服务端口以 `/workspace/shared/services.json` 为硬合同；"
+    "Vite 必须 `strictPort: true`。\n"
+)
+
+
+def _append_rules_recap(task: dict) -> dict:
+    """v107.1 C — append blocking-rules recap to task.description.
+
+    Only appended if not already present (idempotent; safe against
+    board re-push scenarios).  Returns a new dict; caller should
+    replace the original.
+    """
+    if not isinstance(task, dict):
+        return task
+    desc = task.get("description") or ""
+    if "BLOCKING（再次提醒）" in desc:
+        return task
+    return {**task, "description": desc + _TASK_RULES_RECAP}
+
+
 def _canonicalize_agent_id(aid: str) -> str:
     """Normalize agent id for fuzzy matching.
 
@@ -1722,6 +1760,7 @@ class _A2AExecutor:
         Returns:
             Updated board state dict, or None on failure.
         """
+        tasks = [_append_rules_recap(t) for t in tasks]
         client = await self._get_http_client(agent_url)
         try:
             resp = await client.post(
@@ -1833,6 +1872,7 @@ class _A2AExecutor:
         Returns:
             Insert result dict, or None on failure.
         """
+        tasks = [_append_rules_recap(t) for t in tasks]
         client = await self._get_http_client(agent_url)
         try:
             resp = await client.post(
