@@ -263,6 +263,35 @@ def _resolve_owner_for_file(
     return None
 
 
+# v104 #1-B: resolve rdata.owner enum → agent_id using file
+# ownership map.  fullstack/shared_contract/unknown → None so
+# the existing defer path handles them (or T3's dual-owner
+# duplication kicks in for shared_contract).
+
+_OWNER_ROLE_TO_REPO = {
+    "backend": "backend",
+    "frontend": "frontend",
+    "design": "design",
+}
+
+
+def _resolve_owner_for_req_data(
+    rdata: dict,
+    ownership_map: dict[str, list[str]],
+) -> str | None:
+    """Return agent_id from rdata.owner enum via ownership_map."""
+    if not isinstance(rdata, dict):
+        return None
+    owner = rdata.get("owner")
+    if not isinstance(owner, str) or not owner:
+        return None
+    repo_name = _OWNER_ROLE_TO_REPO.get(owner)
+    if not repo_name:
+        return None  # fullstack / shared_contract / unknown
+    owners = ownership_map.get(repo_name) or []
+    return owners[0] if owners else None
+
+
 # v103 #4: extract API paths + file names from action_item detail
 # text so _revert_regressed_req_files can target precisely.  Regex
 # mirrors the one in container_orchestrator._revert_regressed_req_files
@@ -860,9 +889,13 @@ class AcceptanceValidator:
                 "agent_response": None,
             }
 
-            # Attempt git blame to find the responsible agent
-            agent_id = None
-            if file_hint and os.path.isfile(
+            # v104 #1-B: LLM-supplied owner (highest priority)
+            agent_id = _resolve_owner_for_req_data(
+                rdata, _file_owner_map,
+            )
+
+            # Attempt git blame to find the responsible agent (fallback 2)
+            if not agent_id and file_hint and os.path.isfile(
                 os.path.join(self.workspace.repo_dir, file_hint)
             ):
                 blame_line = max(1, int(line_hint or 1))
@@ -2809,6 +2842,25 @@ const {{ chromium }} = require('playwright');
                                 },
                                 "passed": {"type": "boolean"},
                                 "reason": {"type": "string"},
+                                # v104 #1-B: owner enum lets Roundtable
+                                # route to a specific agent without
+                                # relying on git blame.
+                                "owner": {
+                                    "type": "string",
+                                    "enum": [
+                                        "backend", "frontend", "design",
+                                        "shared_contract", "fullstack",
+                                    ],
+                                    "description": (
+                                        "Which role is primarily "
+                                        "responsible for fixing this "
+                                        "requirement.  Use "
+                                        "'shared_contract' for "
+                                        "payload/path mismatches, "
+                                        "'fullstack' only if truly "
+                                        "cross-cutting."
+                                    ),
+                                },
                             },
                             "required": ["id", "passed", "reason"],
                         },
