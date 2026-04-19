@@ -14895,6 +14895,20 @@ class ContainerOrchestrator:
         # v104 #7-A: contract drift detection.  Grep frontend code
         # for fetch/axios URLs and flag any not in consensus
         # api_contracts.
+        #
+        # v108 T3: contract drift is demoted from a blocking PreCheck
+        # issue to acceptance feedback.  Rationale: v107.0 smoke looped
+        # for 2+ hours because micro-fix could not resolve drift
+        # (R1 7->7, R2 6->6), PreCheck then env_failed and every round
+        # scored 0 without the LLM ever judging the real delivery.
+        # Drift has UX/API-cap fallbacks downstream, so the LLM will
+        # score real code + we surface drift as recommendations.
+        # We stash drift on the instance so the acceptance phase (and
+        # tests) can pick it up, but do NOT append to ``issues`` — the
+        # caller's ``_send_precheck_fixes`` / env_failed branch must
+        # only fire for genuinely blocking issues (service unreachable,
+        # health check 4xx/5xx, api route 404).
+        self._pending_precheck_drift = []
         try:
             repos_dir = getattr(
                 self.workspace, "repo_dir", None,
@@ -14904,10 +14918,14 @@ class ContainerOrchestrator:
             )
             if drift:
                 logger.warning(
-                    "PreCheck: contract drift: %d undeclared URL(s)",
+                    "[PreCheck] contract drift: %d undeclared URL(s) "
+                    "- deferred to acceptance feedback "
+                    "(non-blocking, continue to acceptance)",
                     len(drift),
                 )
-            issues.extend(drift)
+                for iss in drift:
+                    logger.warning("  - %s", iss.get("message", iss))
+                self._pending_precheck_drift = list(drift)
         except Exception as _e:
             logger.warning("contract drift scan failed: %s", _e)
 
