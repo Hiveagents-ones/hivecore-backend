@@ -166,6 +166,56 @@ def _format_tool_desc(tool_name: str, tool_input: dict[str, Any]) -> str:
     return tool_name
 
 
+# P0.3b — UX network-request contract matching (v101).
+# Parses lines emitted by the UX validator of the form
+#   NETWORK: <METHOD> <url> → <status>
+# and returns (contract_hits, mock_indicators, total).
+# contract_hits counts URLs whose path matches a declared contract
+# path (prefix match, ignore query string). mock_indicators counts
+# URLs that look hard-coded (hosted on /mock/, data: URIs, localhost
+# non-service port, etc.).
+_NETWORK_LINE = re.compile(
+    r"^NETWORK:\s*(\w+)\s+(\S+)\s*(?:→|->)\s*(\d+)",
+    re.MULTILINE,
+)
+_MOCK_INDICATORS = (
+    "/mock/", "/__mock__/", "data:image",
+    "example.com", "placeholder", "lorem",
+)
+
+
+def _analyze_ux_network(
+    ux_report: str, contracts: list[dict],
+) -> dict:
+    """Return {hit, mock, total, captured_at_all} so acceptance can
+    decide on the UX cap. Pure function, easily unit-tested."""
+    contract_paths = {
+        (c.get("path") or "").split("?")[0]
+        for c in contracts
+        if c.get("path")
+    }
+    hit = 0
+    mock = 0
+    total = 0
+    for m in _NETWORK_LINE.finditer(ux_report or ""):
+        _method, url, _status = m.group(1), m.group(2), m.group(3)
+        total += 1
+        path_only = url.split("?")[0]
+        # strip host portion
+        if "://" in path_only:
+            path_only = "/" + path_only.split("/", 3)[-1]
+        if any(cp and cp in path_only for cp in contract_paths):
+            hit += 1
+        if any(ind in url.lower() for ind in _MOCK_INDICATORS):
+            mock += 1
+    return {
+        "hit": hit,
+        "mock": mock,
+        "total": total,
+        "captured_at_all": total > 0,
+    }
+
+
 # -----------------------------------------------------------------------
 # AcceptanceValidator
 # -----------------------------------------------------------------------
@@ -3406,8 +3456,8 @@ const {{ chromium }} = require('playwright');
                 hits.append(label)
         return hits
 
-    @staticmethod
     def _recalculate_score(
+        self,
         acceptance: dict[str, Any],
         ux_report: str = "",
         api_report: str = "",
@@ -3454,6 +3504,51 @@ const {{ chromium }} = require('playwright');
                 "(was %s, status=partial)", overall,
             )
             return
+
+        # P0.3b: UX network-request contract cap.
+        # If the UX validator didn't report any NETWORK: lines, or
+        # captured requests but none matched declared contract paths,
+        # the frontend is almost certainly Mock-driven and the UX
+        # score cannot be trusted.  Cap hard before the weighted
+        # scoring runs.
+        ux_report = ux_report or ""
+        contracts: list[dict] = []
+        try:
+            contract_path = os.path.join(
+                self._shared_dir or "", "contracts", "api_spec.json",
+            )
+            if self._shared_dir and os.path.exists(contract_path):
+                with open(contract_path, encoding="utf-8") as _cf:
+                    _loaded = json.load(_cf)
+                if isinstance(_loaded, list):
+                    contracts = [
+                        c for c in _loaded if isinstance(c, dict)
+                    ]
+                elif isinstance(_loaded, dict):
+                    contracts = [_loaded]
+        except (AttributeError, OSError, ValueError, TypeError):
+            contracts = []
+        net_info = _analyze_ux_network(ux_report, contracts)
+        if not net_info["captured_at_all"]:
+            capped = min(acceptance.get("score", 0), 0.20)
+            acceptance["score"] = capped
+            acceptance["ux_network_cap_reason"] = (
+                "UX validator did not capture browser_network_requests "
+                "— cannot prove frontend actually talks to backend."
+            )
+        elif (
+            net_info["total"] > 0
+            and net_info["hit"] == 0
+            and contracts
+        ):
+            capped = min(acceptance.get("score", 0), 0.30)
+            acceptance["score"] = capped
+            acceptance["ux_network_cap_reason"] = (
+                f"UX captured {net_info['total']} requests but ZERO "
+                f"matched contract paths — Mock-only frontend "
+                f"suspected (mock indicators: {net_info['mock']})."
+            )
+        acceptance["ux_network"] = net_info
 
         # Requirement scores (average)
         req_scores = []
