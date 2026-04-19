@@ -1101,6 +1101,11 @@ async def _launch_orchestrator_eci(
             "CLAUDE_CODE_TASK_TIMEOUT", "",
         )
         agent_base_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        # Cap Node.js heap to 4 GB so bundler runs (vite/webpack/rollup)
+        # don't swing wildly into OOM; leaves the rest of the 8 GiB for
+        # native fs/io and child processes. Language-agnostic: Python/
+        # Go/etc. ignore this env var.
+        agent_base_env["NODE_OPTIONS"] = "--max-old-space-size=4096"
         # Share CODE_BUNDLE_URL so agent containers can hot-update too
         if env_dict.get("CODE_BUNDLE_URL"):
             agent_base_env["CODE_BUNDLE_URL"] = env_dict["CODE_BUNDLE_URL"]

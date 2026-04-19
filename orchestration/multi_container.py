@@ -52,7 +52,14 @@ def build_multi_container_group(
     orchestrator_cpu: float = 4.0,
     orchestrator_memory: float = 8.0,
     agent_cpu: float = 2.0,
-    agent_memory: float = 4.0,
+    # Bumped from 4 GiB → 8 GiB: v97 round 1a5b64c9 showed npm run build
+    # being OOM-killed ~20 times in a row during R3/R4 frontend fix-
+    # verify-deliver. Vite production build of 150+ files needs ~4-6
+    # GB RSS, and with node_modules + ancillary processes 4 GB caps
+    # too low. 8 GiB leaves headroom without exceeding the 24 GiB ECI
+    # instance budget (orchestrator 8 + 3 agents × 8 = 32 → instance
+    # autoscales).
+    agent_memory: float = 8.0,
 ) -> dict[str, Any]:
     """Build ECI Volume + Container configuration for a multi-container group.
 
