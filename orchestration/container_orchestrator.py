@@ -10807,6 +10807,18 @@ class ContainerOrchestrator:
                             # Merge new subtasks into existing plan
                             existing = agent_plans_data.get(aid, {})
                             new_sts = plan_data.get("subtasks", [])
+                            # v103 #5: LLM sometimes returns the
+                            # subtasks field as a str — iterating it
+                            # would go per-char.  Short-circuit once
+                            # here instead of per-char in the loop
+                            # body below.
+                            if not isinstance(new_sts, list):
+                                logger.warning(
+                                    "Orphan rescue: plan_data."
+                                    "subtasks is %s, skip (agent=%s)",
+                                    type(new_sts).__name__, aid,
+                                )
+                                continue
                             existing_ids = {
                                 st.get("id")
                                 for st in existing.get("subtasks", [])
