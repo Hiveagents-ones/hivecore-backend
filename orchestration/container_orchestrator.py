@@ -5847,9 +5847,13 @@ class ContainerOrchestrator:
                     r"/[\w\-]+(?:/[\w\-]+)+", text,
                 ):
                     hints.add(m.group(0))
-                # File-like tokens: *.py, *.ts, *.tsx, *.js, *.vue
+                # File-like tokens: *.py, *.ts, *.tsx, *.js, *.vue,
+                # plus JVM/native langs (java/kt/go/rs) — must match
+                # _AF_FILE_RE in _acceptance.py so both hint sources
+                # cover the same extensions.
                 for m in _re.finditer(
-                    r"[\w\-/.]+\.(?:py|ts|tsx|js|jsx|vue|mjs|cjs)",
+                    r"[\w\-/.]+\.(?:py|ts|tsx|js|jsx|vue|mjs|cjs"
+                    r"|java|kt|go|rs)",
                     text,
                 ):
                     hints.add(m.group(0))
