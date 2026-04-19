@@ -253,15 +253,26 @@ class TestRunConsensus:
         assert spec is None
         assert plans is None
 
-    def test_skips_incomplete_llm_config(self, orch):
-        spec, plans = asyncio.get_event_loop().run_until_complete(
-            orch._run_consensus(
-                _work_nodes_2agents(),
-                _config_map_2agents(),
-                {"anthropic_base_url": "", "anthropic_api_key": "", "model": ""},
-            ),
-        )
-        assert spec is None
+    def test_raises_on_incomplete_llm_config(self, orch):
+        """v105 P5.14: incomplete LLM config must HARD_STOP the round.
+
+        Previously this was a ``logger.warning`` + silent
+        ``return None, None`` which let the round proceed without any
+        coordinated planning.  It now raises RuntimeError so a missing
+        secret surfaces as a loud deployment failure.
+        """
+        with pytest.raises(RuntimeError, match="Consensus"):
+            asyncio.get_event_loop().run_until_complete(
+                orch._run_consensus(
+                    _work_nodes_2agents(),
+                    _config_map_2agents(),
+                    {
+                        "anthropic_base_url": "",
+                        "anthropic_api_key": "",
+                        "model": "",
+                    },
+                ),
+            )
 
     def test_no_conflict_flow(self, orch):
         """Round 1 + Round 2 (no conflict) + Round 4 (plans) → consensus + plans."""

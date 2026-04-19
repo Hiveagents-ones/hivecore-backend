@@ -8984,8 +8984,28 @@ class ContainerOrchestrator:
             or llm_config.get("model", "")
         )
         if not base_url or not api_key or not model:
-            logger.warning("Consensus: LLM config incomplete, skipping")
-            return None, None
+            # v105 P5.14: HARD_STOP — a missing LLM config for consensus
+            # is a deployment error, not a benign skip.  Silently returning
+            # (None, None) lets the round proceed without file ownership
+            # maps, without API contracts, and without coordinated plans,
+            # which guarantees a degraded (often broken) delivery.  Raise
+            # loudly so ops notices and fixes the secret / env var.
+            missing = [
+                name for name, val in (
+                    ("anthropic_base_url", base_url),
+                    ("anthropic_api_key", api_key),
+                    ("model", model),
+                ) if not val
+            ]
+            logger.error(
+                "Consensus: LLM config incomplete (missing %s); aborting "
+                "round — coordinated planning cannot run without it.",
+                ", ".join(missing),
+            )
+            raise RuntimeError(
+                "Consensus LLM config incomplete: missing "
+                + ", ".join(missing)
+            )
         logger.info("Consensus: using model %s", model)
 
         client = anthropic.AsyncAnthropic(
