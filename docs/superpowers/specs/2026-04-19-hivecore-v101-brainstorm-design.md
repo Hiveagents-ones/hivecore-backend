@@ -70,16 +70,85 @@
 
 #### P1.4 · idle_watchdog 区分观察 vs 变更 tool
 
-**根因**：`claude_runner.py:_idle_watchdog` 对任何 tool call 都 reset `_last_activity`，playwright `browser_snapshot/screenshot/console_messages` 让 watchdog 永远觉得"非 idle"，陷入无意义截屏循环不被杀。
+**根因**：`claude_runner.py:_idle_watchdog` 对任何 tool call 都 reset `_last_activity`，playwright `browser_snapshot/screenshot/console_messages` 让 watchdog 永远觉得"非 idle"，陷入无意义截屏循环不被杀。直接加 wall-clock hard timeout 又会误杀**真实复杂但正在进展**的任务（例如 vite build 5min + playwright 自测 10min + 代码改动 10min = 25min 合理耗时）。
 
-**候选**：
-- A. `_OBSERVATIONAL_TOOLS` 白名单（snapshot/screenshot/console_messages/get_html/evaluate 带 `no_side_effect` 标记），这类不 reset idle
-- B. wall-clock hard timeout（每 phase 15min 就 kill）
-- C. `_tool_diversity`：过去 10 次 tool call 都是同一个 → 判 idle
+**设计：三层 watchdog（复合，而非单一）**
 
-**Trade-off**：A 精确需维护；B 简单可能误杀；C 智能可能误判
+**Layer 1 · idle_watchdog（3 min，工具分类）**
+- `OBSERVATIONAL_TOOLS` 白名单：`browser_snapshot/screenshot/console_messages/get_html/network_requests/evaluate(with no_side_effect=true)` + `Read/Glob/Grep` — 调用时**不** reset `_last_activity`
+- `CHANGING_TOOLS`：`Edit/Write/TodoWrite/browser_click/type/navigate` + `Bash(命令不重复)` — 调用 reset 计时
+- 触发：idle ≥ 3 min 且过去 10 次工具都是 observational → kill
+- 作用：catch "反复截屏不知道怎么改" 的卡死模式
 
-**推荐**：**A + B 两层**。A 精细识别伪忙碌、B 兜底
+**Layer 2 · wall-clock（per-phase 字典，progress-aware）**
+
+不是单一数字，而是按 phase 差异化 + 区分"实质进展"：
+
+```
+PHASE_WALL_CLOCK = {
+  acceptance-prep:       10 min
+  code-validation:       15 min
+  api-validation:        20 min   # curl 多端点
+  ux-validation:         20 min   # playwright 多交互
+  cross-diagnosis:        5 min
+  scoring:                3 min
+  subtask-execution:     30 min   # build + test 完整 subtask
+  consensus:             10 min
+  roundtable-peer-query:  5 min
+}
+```
+
+**"实质进展就不累积"**：wall-clock timer 只在"非进展"期间累积。
+| 工具类型 | 类别 | 计入 wall-clock？ |
+|---------|------|------------------|
+| Edit / Write | 变更 | 否（reset） |
+| Bash（不同命令） | 探索 | 否（reset） |
+| Bash（同命令连续 ≥3 次） | 循环 | **是（累积）** |
+| snapshot / screenshot / console_messages | 纯观察 | **是（累积）** |
+| Read / Glob / Grep | 观察 | **是（累积）** |
+| TodoWrite | 进展 | 否（reset） |
+
+真实复杂任务（Edit 多 + Bash 多元）→ wall-clock 永远不累积到阈值；陷入循环或只截屏 → wall-clock 正常累积到 kill。
+
+**Layer 3 · keepalive（极端场景 opt-out）**
+
+对确实复杂的任务（跑完整集成测试、大型编译 30min+），agent 可主动调：
+```
+keepalive({reason: "running full integration test suite, ETA 45min"})
+```
+将当前 phase 的 wall-clock 上限延长到 `max(current_limit * 2, ETA)`，并记录 reason。**同一 phase 最多 3 次 keepalive**（防 agent 滥用）；超限视为 kill。
+
+---
+
+**Kill 消息明确化**（替代当前模糊的 `rc=-9`）：
+- `KILLED: idle_timeout_180s (last 10 tools: all observational)`
+- `KILLED: wall_clock_phase_ux_validation_20min (47 screenshots, 2 edits — progress stalled)`
+- `KILLED: keepalive_limit_exceeded (3 extensions, still no completion)`
+
+---
+
+**配套：subtask size sanity check（R5.5 新增）**
+
+若一个 subtask **本就该 > 30 min**，说明规划粒度错了——不要靠 wall-clock 兜底这种病态 plan。R5.5 加 pre-check：
+- subtask 声明 files > 10 → WARN "consider split"
+- subtask 声明 commands > 5 → WARN
+- subtask 预估 duration > 20 min → 强制 agent 拆分
+
+让规划阶段先把大粒度 plan 抓住，wall-clock 只负责"意外的"长任务兜底。
+
+---
+
+**候选方案比较**：
+- A1 单一白名单（仅 Layer 1）：简单但对反复循环无力
+- A2 单一 wall-clock（仅 Layer 2）：一刀切误杀复杂任务
+- **A3 复合三层（推荐）**：Layer 1 + 2 + 3 + subtask size check
+
+**Trade-off**：
+- 复杂度：Layer 1/2 都要维护工具分类表（增量可控）
+- 误杀：真实进展 + progress-aware 累积规则 → 几乎不误杀
+- 漏杀：Layer 1 (3min idle) + Layer 2 (per-phase wall-clock) + Layer 3 (keepalive 限额) 三重冗余，漏杀概率极低
+
+**推荐**：**A3 三层复合 + subtask size check**
 
 ---
 
@@ -234,7 +303,7 @@
 | 版本 | 包含 | 核心价值 |
 |------|------|----------|
 | **v101** | P0.1 + P0.2 + P0.3 | **验收分数真实**：fail-early + 技术栈裁决 + network 录制 |
-| v102 | P1.4 + P1.5 + P5.14 | **卡死根治 + 扫雷**：观察工具区分 + stream watchdog + zero-tolerance |
+| v102 | P1.4 (3 层 watchdog) + P1.5 + P5.14 | **卡死根治 + 扫雷**：per-phase wall-clock + progress-aware + keepalive + stream chunk-idle + proceed-with-warning 扫描 |
 | v103 | P2.6 + P2.7 + P2.9 + P3.10 | **闭环完整**：re-score + feedback loop + 合并 scoring + 包装脚本 |
 | v104 | P2.8 + P4.12 + P4.13 + P5.15 | **协作质量**：裁决 R5.5 + 共写引导 + prep 缓存 + 框架 pitfalls |
 | 观察 | P3.11 | 收集 svc-* 数据驱动决定强度 |
@@ -248,6 +317,8 @@
 3. **验证信号必须闭环**：PreCheck 的发现要能 block acceptance（#1），Roundtable 修要能 re-score（#6），fine-dep 漂移要能 feedback loop（#7）
 4. **Mock 数据是伪交付**：前端漂亮 ≠ 功能可用。必须有 network-level 或 contract-level 检测（#3）
 5. **系统层修 > prompt 层修**：prompt 靠 LLM 自觉，系统层（override / fail-early / 包装脚本）让错误无处可逃
+6. **watchdog 不一刀切**：区分"实质进展 vs 纯观察 vs 循环"；wall-clock per-phase 差异化；真实复杂任务不误杀（P1.4 三层设计）
+7. **粒度病态早抓**：subtask > 20min 预估是 plan bug 而非 runtime 问题，应在 R5.5 阶段就要求拆分
 
 ---
 
@@ -257,6 +328,8 @@
 - **框架 pitfall retrieval**（优先走 CLAUDE.md 静态注入，v105+ 考虑 retrieval）
 - **acceptance-prep 缓存的 code hash 实现细节**（基于 git commit SHA 即可，复杂 hash 不做）
 - **非 Node/Python/Java 生态的 svc-start 包装脚本**（Rust/Go/Ruby 先不做，按需扩展）
+- **P1.4 Layer 1 白名单的 evaluate `no_side_effect` 自动识别**（需要静态分析 JS 代码检测副作用，先靠 prompt 让 agent 手标，v105+ 考虑工具级别）
+- **keepalive 滥用检测**（v102 先不做 reason 合理性 LLM 审查，3 次硬限额够用）
 
 ---
 
