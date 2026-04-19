@@ -15700,6 +15700,29 @@ def _install_mcp_hooks() -> None:
             ],
         }
     ]
+
+    # v106 T1a — PreToolUse guard for long-running service starts.
+    # Hook script comes from the deploy bundle (agent-config/hooks);
+    # only register it in settings.json when present so hot-updated
+    # code doesn't crash if the guard is missing.
+    svc_guard = os.path.join(hook_dir, "pretool-service-guard.sh")
+    if os.path.isfile(svc_guard):
+        settings["hooks"]["PreToolUse"] = [
+            {
+                "matcher": "Bash",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": svc_guard,
+                        "timeout": 5,
+                    }
+                ],
+            }
+        ]
+        logger.info(
+            "v106 PreToolUse service-guard registered at %s", svc_guard,
+        )
+
     with open(settings_path, "w") as f:
         json.dump(settings, f, ensure_ascii=False, indent=2)
 
@@ -15912,6 +15935,15 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
     cooldown_sec = int(os.environ.get("SUPERVISOR_COOLDOWN_SEC", "120"))
 
     sent_hints: dict[tuple[str, str], float] = {}
+    # v106 T1c — track repeat count per (agent, drift_key).  After
+    # this many consecutive notifications without resolution, escalate
+    # from fire-and-forget hint to a real task inserted at the front of
+    # the agent's taskboard so it cannot be ignored.
+    drift_counts: dict[tuple[str, str], int] = {}
+    escalation_threshold = int(
+        os.environ.get("SUPERVISOR_ESCALATION_COUNT", "3"),
+    )
+    escalated: set[tuple[str, str]] = set()
     hint_queues: dict[str, asyncio.Queue] = {}
     workers: dict[str, asyncio.Task] = {}
 
@@ -15946,6 +15978,61 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
                     "[Supervisor] %s failed: %s", agent_id, exc,
                 )
 
+    async def _escalate_to_task(
+        agent_id: str, drift_key: str, hint: str,
+    ) -> None:
+        """v106 T1c — inject a real task immediately after the agent's
+        current task so they cannot ignore the Supervisor warning.
+
+        The taskboard API supports only ``after_task_id``; we query the
+        board for ``current_task_id`` and insert there.  If nothing is
+        running the task appends at the end, which is still stronger
+        than a fire-and-forget hint.
+        """
+        inst = orchestrator._agent_instances.get(agent_id)
+        if not inst:
+            return
+        agent_url = (
+            getattr(inst, "a2a_url", "")
+            or getattr(inst, "url", "")
+        )
+        if not agent_url:
+            return
+        try:
+            board = await orchestrator.executor.get_agent_taskboard(
+                agent_url=agent_url,
+            )
+        except Exception:
+            board = None
+        after_id = None
+        if isinstance(board, dict):
+            after_id = board.get("current_task_id") or None
+        task_id = f"supervisor-{drift_key}"
+        task = {
+            "task_id": task_id,
+            "description": (
+                "⛔ Supervisor escalation — 之前的警告已重复多次仍未修复。"
+                "请在做任何其他事情之前处理这个问题：\n\n"
+                f"{hint}\n\n"
+                "修复完成后继续你原本的 task 队列。"
+            ),
+            "status": "pending",
+        }
+        try:
+            await orchestrator.executor.insert_tasks_to_agent(
+                agent_url=agent_url, tasks=[task],
+                after_task_id=after_id,
+            )
+            logger.warning(
+                "[Supervisor] ESCALATED %s for %s (after=%s)",
+                drift_key, agent_id, after_id or "<end>",
+            )
+        except Exception as exc:
+            logger.warning(
+                "[Supervisor] escalation insert failed for %s: %s",
+                agent_id, exc,
+            )
+
     async def _push(agent_id: str, drift_key: str, hint: str):
         loop = asyncio.get_event_loop()
         now = loop.time()
@@ -15953,6 +16040,17 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
         if now - last < cooldown_sec:
             return
         sent_hints[(agent_id, drift_key)] = now
+        key = (agent_id, drift_key)
+        drift_counts[key] = drift_counts.get(key, 0) + 1
+        # v106 T1c — escalate once per (agent, drift_key) after N repeats
+        if (
+            drift_counts[key] >= escalation_threshold
+            and drift_key.startswith("port_")
+            and key not in escalated
+        ):
+            escalated.add(key)
+            await _escalate_to_task(agent_id, drift_key, hint)
+            return
         if agent_id not in hint_queues:
             hint_queues[agent_id] = asyncio.Queue()
             workers[agent_id] = asyncio.create_task(
