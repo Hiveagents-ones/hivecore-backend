@@ -108,6 +108,39 @@ _TASK_RULES_RECAP = (
 )
 
 
+# v108 T7 — Manager R2 synthesis prompt addendum for collaborative
+# action items.  When acceptance produces per-requirement failures
+# whose affected_files span multiple agents, the fix-round
+# acceptance_feedback carries ``collaborative=true`` entries.  This
+# instruction tells Manager to decompose each such entry into a
+# leader + follower plan with ``fine_dep`` ordering, so only the
+# leader touches the contract first and followers wait for their
+# hand-off via ``ask_peer``.  Exposed at module level so tests can
+# assert it's wired into the consensus prompt.
+_MANAGER_R2_COLLABORATIVE_INSTRUCTION = (
+    "\n"
+    "### Collaborative action items（v108 T7）\n"
+    "\n"
+    "acceptance_feedback / action_items 里如有带 `collaborative: true` "
+    "标记的条目，说明该 item 涉及多个 agent 协作（affected_files 跨 "
+    "多个 agent 的仓库）。**绝不能拆成 N 个独立子任务各自修**——容易 "
+    "陷入 half-done：一边改完一边没动，整条链路仍然不通。\n"
+    "\n"
+    "对每一条这类 item，你必须在 per-agent plan 里：\n"
+    "1. 选一个 **leader agent**（通常是 contract owner / change 源头），"
+    "由它先改 shared_contract / api_spec.json / 接口定义\n"
+    "2. 为其他 involved_agents 产出 **follower 子任务**，描述基于 "
+    "leader 的改动做什么（更新调用方、对齐 payload、加/删字段等）\n"
+    "3. 在 R5 fine_dep 阶段声明 follower → leader 的依赖，"
+    "确保 follower 等 leader done 才启动\n"
+    "4. leader 完成修改后使用 `ask_peer` 通知各个 follower，"
+    "follower 收到后开始自己的子任务\n"
+    "\n"
+    "输出的 per-agent plan 必须体现 leader/follower 结构——reviewer "
+    "会检查 collaborative item 是否被真正拆解，未拆解直接驳回。\n"
+)
+
+
 def _append_rules_recap(task: dict) -> dict:
     """v107.1 C — append blocking-rules recap to task.description.
 
@@ -9615,6 +9648,39 @@ class ContainerOrchestrator:
             message="团队圆桌讨论 (Round 2: Manager 综合分歧)...",
         )
 
+        # v108 T7: serialize collaborative action items from previous
+        # round into the Manager prompt so it can plan leader/follower
+        # decomposition.  Fresh R1 (no acceptance_feedback) has no
+        # collaborative items — this block is a no-op there.
+        _collab_section = ""
+        try:
+            _prev_accept = (
+                self.config.get("_prev_acceptance_map") or {}
+            )
+            _prev_action_items = _prev_accept.get("action_items") or {}
+            _collab_items = []
+            if isinstance(_prev_action_items, dict):
+                _collab_items = (
+                    _prev_action_items.get("collaborative") or []
+                )
+            if _collab_items:
+                _collab_json = json.dumps(
+                    _collab_items[:20],  # cap to keep prompt lean
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                _collab_section = (
+                    "\n\n# 上一轮 collaborative action items "
+                    "(跨 agent，需 leader/follower 分解)\n\n"
+                    f"```json\n{_collab_json}\n```\n"
+                    + _MANAGER_R2_COLLABORATIVE_INSTRUCTION
+                )
+        except Exception:
+            logger.debug(
+                "Failed to serialize collaborative items for R2 prompt",
+                exc_info=True,
+            )
+
         # Derive repo constraints from agent templates
         _templates = {a["template"] for a in unique_agents if a.get("template")}
         _deployable_cats = sorted(_templates & _DEPLOYABLE_TEMPLATES)
@@ -9721,6 +9787,10 @@ class ContainerOrchestrator:
             "示例2中 agent-C 共享 frontend 仓库，"
             "scaffold_agent 为 agent-A，"
             "agent-C 在执行计划中声明 blocking 依赖 agent-A。\n"
+            # v108 T7: append collaborative-item instruction at end
+            # (strongest attention in LLM prompt).  Empty string on
+            # fresh R1 / when there are no collaborative items.
+            + _collab_section
         )
         manager_data = await _call_manager_tool(manager_prompt)
 

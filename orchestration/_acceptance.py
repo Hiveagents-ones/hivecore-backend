@@ -243,6 +243,55 @@ def _build_file_ownership_map(
     return out
 
 
+def _build_file_prefix_ownership_map(
+    repos: list[dict] | None,
+) -> dict[str, str]:
+    """Return ``{repo_prefix: agent_id}`` for use with :func:`_resolve_owners`.
+
+    Each consensus repo yields one entry whose key is ``<name>/``
+    (directory prefix, matched by ``_file_matches_pattern``) and whose
+    value is the preferred single owner — the ``scaffold_agent`` if
+    present, else the first agent listed.
+
+    Multi-agent repos thus still map to one canonical owner at the
+    prefix level; ``_route_action_item`` will only flag an item as
+    ``collaborative`` when the files genuinely span two *different*
+    repos (and hence different agents).
+
+    Args:
+        repos (`list[dict] | None`):
+            Consensus ``repos`` list (each entry has ``name``,
+            ``agents``, optionally ``scaffold_agent``).
+
+    Returns:
+        `dict[str, str]`:
+            Prefix → agent_id map.  Empty when repos is empty / all
+            entries malformed.
+    """
+    out: dict[str, str] = {}
+    for r in repos or []:
+        if not isinstance(r, dict):
+            continue
+        name = r.get("name")
+        agents = r.get("agents")
+        if not isinstance(name, str) or not name:
+            continue
+        if not isinstance(agents, list):
+            continue
+        valid = [a for a in agents if isinstance(a, str) and a]
+        if not valid:
+            continue
+        preferred = r.get("scaffold_agent")
+        owner = (
+            preferred
+            if isinstance(preferred, str) and preferred in valid
+            else valid[0]
+        )
+        # Directory-prefix key — matches any file under the repo dir.
+        out[f"{name}/"] = owner
+    return out
+
+
 def _resolve_owner_for_file(
     file_path: str | None,
     ownership_map: dict[str, list[str]],
@@ -607,6 +656,59 @@ def _missing_required_req_fields(
 # to this many extra calls — then we log and accept whatever we got
 # so acceptance doesn't block on a single stubborn LLM.
 _MAX_REQ_FIELD_RETRIES = 3
+
+
+def _route_action_item(
+    rdata: dict,
+    ownership_map: dict[str, str],
+    active_agents: list,
+) -> dict:
+    """Route a single action item to exactly one agent *or* mark it
+    collaborative for Manager R2 decomposition.
+
+    This is the v108 T7 replacement for the legacy "dump multi-owner
+    items into a fullstack bucket" behaviour.  The prior approach meant
+    nobody actually picked up shared issues (fix-round dispatcher
+    ignored the ``fullstack`` key) and splitting multi-owner items into
+    N independent sub-items risked a half-done state (one side fixes,
+    the other doesn't, delivery still broken).
+
+    Routing:
+
+    - Exactly 1 owner resolved → add ``owner_agent`` field, single-
+      owner handling downstream (fix-round dispatcher routes to that
+      agent's action-items list).
+    - 2+ owners resolved → keep as a single item but mark
+      ``collaborative: True`` + ``involved_agents: [...]``.  The R2
+      Manager synthesis prompt (in container_orchestrator) tells
+      Manager to pick a leader + emit follower sub-tasks with
+      ``fine_dep`` ordering so followers wait for leader.
+
+    Args:
+        rdata (`dict`):
+            The raw action-item row (or per-requirement failure)
+            carrying optional ``affected_files`` + ``owner`` fields.
+        ownership_map (`dict[str, str]`):
+            File-path / prefix → agent_id map (as used by
+            ``_resolve_owners``).
+        active_agents (`list`):
+            Either ``list[str]`` of agent ids or ``list[dict]`` with
+            ``agent_id`` + ``role`` keys.
+
+    Returns:
+        `dict`:
+            A **single** dict (never a list).  Either carries
+            ``owner_agent`` (single-owner case) or ``collaborative`` +
+            ``involved_agents`` (multi-owner case).
+    """
+    owners = _resolve_owners(rdata, ownership_map, active_agents)
+    if len(owners) == 1:
+        return {**rdata, "owner_agent": owners[0]}
+    return {
+        **rdata,
+        "collaborative": True,
+        "involved_agents": sorted(owners),
+    }
 
 
 def _resolve_owner_for_req_data(
@@ -1128,10 +1230,26 @@ class AcceptanceValidator:
         )
 
         # ── Build owner-partitioned action items for the fix round ──
+        # v108 T7: pass file-prefix ownership map + active agents so
+        # per-requirement failures route through _route_action_item
+        # and multi-owner items land in the collaborative bucket.
+        _consensus_source = getattr(self, "_consensus", {}) or {}
+        _prefix_map = _build_file_prefix_ownership_map(
+            _consensus_source.get("repos", []),
+        )
+        _active_agents = [
+            {
+                "agent_id": aid,
+                "role": getattr(inst, "role", "") or "",
+            }
+            for aid, inst in (self._agent_instances or {}).items()
+        ]
         self._build_action_items(
             acceptance,
             ux_report=getattr(self, "_ux_report_raw", ""),
             api_report=getattr(self, "_api_report_raw", ""),
+            ownership_map=_prefix_map,
+            active_agents=_active_agents,
         )
 
         # ── Acceptance Roundtable: git blame + ask_peer ──────────
@@ -1232,13 +1350,24 @@ class AcceptanceValidator:
         per_agent: dict[str, list[dict[str, Any]]] = {}
         deferred: list[dict[str, Any]] = []
 
-        # v104 #1-A: build file-ownership map from consensus repos so
-        # when per_req lacks file hint or blame fails, we still route
-        # by repo-name prefix.  Falls back empty if no repos.
+        # v104 #1-A / v108 T7: build both file-prefix ownership map
+        # (for the new list-returning resolver) and the legacy
+        # repo-name map (kept for the secondary file_hint fallback at
+        # the bottom of this loop).  Falls back empty if no repos.
         _consensus_source = getattr(self, "_consensus", {}) or {}
         _file_owner_map = _build_file_ownership_map(
             _consensus_source.get("repos", []),
         )
+        _prefix_map = _build_file_prefix_ownership_map(
+            _consensus_source.get("repos", []),
+        )
+        _active_agents = [
+            {
+                "agent_id": aid,
+                "role": getattr(inst, "role", "") or "",
+            }
+            for aid, inst in (self._agent_instances or {}).items()
+        ]
 
         for rid, rdata in per_req.items():
             if not isinstance(rdata, dict):
@@ -1258,10 +1387,25 @@ class AcceptanceValidator:
                 "agent_response": None,
             }
 
-            # v104 #1-B: LLM-supplied owner (highest priority)
-            agent_id = _resolve_owner_for_req_data(
-                rdata, _file_owner_map,
+            # v108 T7: route via _resolve_owners (list[str]).  When
+            # multiple agents own the affected files, mark the issue
+            # collaborative and defer to next round's Manager consensus
+            # for leader/follower decomposition.
+            _resolved = _resolve_owners(
+                rdata, _prefix_map, _active_agents,
             )
+            if len(_resolved) > 1:
+                issue["collaborative"] = True
+                issue["involved_agents"] = _resolved
+                # Skip per-agent roundtable; defer to Manager R2.
+                deferred.append(issue)
+                continue
+            agent_id = _resolved[0] if _resolved else None
+            # Guard against round-robin returning "unassigned" — treat
+            # as no match so the git-blame fallback below can still
+            # run.
+            if agent_id == "unassigned":
+                agent_id = None
 
             # Attempt git blame to find the responsible agent (fallback 2)
             if not agent_id and file_hint and os.path.isfile(
@@ -1360,20 +1504,34 @@ class AcceptanceValidator:
                 if isinstance(gr, list):
                     issues.extend(gr)
 
-        # B2: expose deferred issues to next round's fix consensus
+        # B2: expose deferred issues to next round's fix consensus.
+        # v108 T7: preserve collaborative flag + involved_agents so
+        # next round's Manager R2 knows it must decompose.
         if deferred:
-            acceptance["pending_for_next_round"] = [
-                {
+            def _serialize(d: dict[str, Any]) -> dict[str, Any]:
+                payload: dict[str, Any] = {
                     "rid": d["requirement_id"],
                     "reason": (d.get("reason") or "")[:300],
                     "file": d.get("file") or "",
                 }
-                for d in deferred
+                if d.get("collaborative"):
+                    payload["collaborative"] = True
+                    payload["involved_agents"] = d.get(
+                        "involved_agents"
+                    ) or []
+                return payload
+
+            acceptance["pending_for_next_round"] = [
+                _serialize(d) for d in deferred
             ]
+            collab_count = sum(
+                1 for d in deferred if d.get("collaborative")
+            )
             logger.info(
                 "Roundtable: %d issue(s) deferred to next round "
-                "(fullstack / no single owner / over-cap)",
-                len(deferred),
+                "(collaborative=%d, fullstack/no-owner/over-cap=%d)",
+                len(deferred), collab_count,
+                len(deferred) - collab_count,
             )
 
         # B3: record which rids were actually touched by Roundtable
@@ -4445,6 +4603,9 @@ const {{ chromium }} = require('playwright');
         acceptance: dict[str, Any],
         ux_report: str = "",
         api_report: str = "",
+        *,
+        ownership_map: dict[str, str] | None = None,
+        active_agents: list | None = None,
     ) -> None:
         """Partition fixes into owner-specific TODO lists.
 
@@ -4456,6 +4617,30 @@ const {{ chromium }} = require('playwright');
         assigns each to exactly one owner: ``backend``, ``frontend``,
         or ``shared_contract`` (a canonical contract decision that
         both sides must honour).
+
+        **v108 T7:** Per-requirement failures are now routed through
+        :func:`_route_action_item`.  If the requirement's affected
+        files map to multiple agents, the item is marked
+        ``collaborative: True`` + ``involved_agents: [...]`` and
+        placed in a dedicated ``collaborative`` bucket rather than
+        the legacy ``fullstack`` black hole.  Manager R2 synthesis
+        then decomposes collaborative items into leader/follower
+        sub-tasks with ``fine_dep`` ordering (see
+        ``_MANAGER_R2_COLLABORATIVE_INSTRUCTION`` in
+        ``container_orchestrator``).
+
+        Args:
+            acceptance: Acceptance result dict (mutated in place).
+            ux_report: Raw UX validator text for regex scanning.
+            api_report: Raw API validator text for regex scanning.
+            ownership_map: Optional ``{file_path_or_prefix: agent_id}``
+                map used to route per-requirement failures to
+                specific agents.  When omitted, per-requirement items
+                fall back to the legacy ``fullstack`` bucket so older
+                call sites keep working (but without collaborative
+                routing).
+            active_agents: Optional list of agent ids / dicts used by
+                the resolver's round-robin fallback.
 
         Writes ``acceptance['action_items']``.  Each entry:
             {"owner": "...", "type": "...", "detail": "...", "req": "..."}
@@ -4533,7 +4718,8 @@ const {{ chromium }} = require('playwright');
                 "req": "",
             })
 
-        # Per-requirement failures → assign by requirement metadata
+        # Per-requirement failures → route to specific agent or mark
+        # collaborative via _route_action_item (v108 T7).
         for rid, rdata in (
             acceptance.get("per_requirement", {}) or {}
         ).items():
@@ -4542,18 +4728,60 @@ const {{ chromium }} = require('playwright');
             score = rdata.get("score", 1)
             if isinstance(score, (int, float)) and score < 0.5:
                 reason = str(rdata.get("reason", ""))[:160]
-                items.append({
-                    "owner": "fullstack",
+                base = {
+                    "owner": "fullstack",  # overridden below
                     "type": "requirement_fail",
                     "detail": f"{rid}: {reason}",
                     "req": rid,
-                })
+                    "affected_files": list(
+                        rdata.get("affected_files") or []
+                    ),
+                }
+                # Include LLM-supplied owner enum (if any) so
+                # _route_action_item can use tier-3 role fallback
+                # when affected_files doesn't map cleanly.
+                if isinstance(rdata.get("owner"), str):
+                    base["owner_enum"] = rdata["owner"]
 
-        # Group by owner for the fix round
+                if ownership_map is not None and active_agents:
+                    # New path: route per-req via collaborative flag
+                    route_input = {
+                        "affected_files": base["affected_files"],
+                        "owner": base.get("owner_enum"),
+                    }
+                    routed = _route_action_item(
+                        route_input, ownership_map, active_agents,
+                    )
+                    merged = {**base, **{
+                        k: v for k, v in routed.items()
+                        if k in (
+                            "owner_agent",
+                            "collaborative",
+                            "involved_agents",
+                        )
+                    }}
+                    # Re-bucket: collaborative items go to their
+                    # own bucket so fix-round dispatcher can surface
+                    # them to Manager; single-owner items route into
+                    # the agent's owner bucket when possible.
+                    if merged.get("collaborative"):
+                        merged["owner"] = "collaborative"
+                    elif merged.get("owner_agent"):
+                        merged["owner"] = merged["owner_agent"]
+                    items.append(merged)
+                else:
+                    # Backward-compat: legacy fullstack bucket when
+                    # caller didn't provide routing inputs.
+                    items.append(base)
+
+        # Group by owner for the fix round.  v108 T7 adds the
+        # ``collaborative`` bucket for multi-owner items that Manager
+        # must decompose into leader/follower sub-tasks.
         by_owner: dict[str, list[dict[str, str]]] = {
             "backend": [],
             "frontend": [],
             "shared_contract": [],
+            "collaborative": [],
             "fullstack": [],
         }
         # Dedupe identical (owner, detail) pairs — easy to accumulate
@@ -4564,10 +4792,14 @@ const {{ chromium }} = require('playwright');
             if key in seen:
                 continue
             seen.add(key)
-            # v103 #4: attach affected_files for precise revert
-            it["affected_files"] = _extract_affected_files(
-                it.get("detail", ""),
-            )
+            # v103 #4: attach affected_files for precise revert.
+            # Only overwrite when not already populated by T7 routing
+            # (requirement_fail items already carry structured files
+            # from per_requirement.affected_files).
+            if not it.get("affected_files"):
+                it["affected_files"] = _extract_affected_files(
+                    it.get("detail", ""),
+                )
             by_owner.setdefault(it["owner"], []).append(it)
 
         acceptance["action_items"] = by_owner
@@ -4575,11 +4807,13 @@ const {{ chromium }} = require('playwright');
         if total:
             logger.info(
                 "Action items generated: %d total "
-                "(backend=%d frontend=%d contract=%d fullstack=%d)",
+                "(backend=%d frontend=%d contract=%d "
+                "collaborative=%d fullstack=%d)",
                 total,
                 len(by_owner["backend"]),
                 len(by_owner["frontend"]),
                 len(by_owner["shared_contract"]),
+                len(by_owner["collaborative"]),
                 len(by_owner["fullstack"]),
             )
 
