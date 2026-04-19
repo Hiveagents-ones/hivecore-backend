@@ -318,6 +318,33 @@ def _read_prep_cache(shared_dir: str | None) -> dict | None:
         return None
 
 
+# v105 P2.9: merge multiple tool_use blocks from a single LLM
+# response.  Anthropic API occasionally emits two submit_score
+# tool_use blocks (e.g. a "first pass" then "correction"); the
+# legacy code took only the first.  Merging later-wins semantics
+# matches LLM intent — the final block is the corrected output.
+
+def _merge_tool_use_blocks(
+    blocks: list | None,
+    tool_name: str,
+) -> dict | None:
+    """Merge all tool_use blocks matching tool_name.  Later block
+    keys override earlier ones.  Returns None if no matching block.
+    """
+    merged: dict = {}
+    found = False
+    for b in blocks or []:
+        if getattr(b, "type", None) != "tool_use":
+            continue
+        if getattr(b, "name", None) != tool_name:
+            continue
+        inp = getattr(b, "input", None)
+        if isinstance(inp, dict):
+            merged.update(inp)
+            found = True
+    return merged if found else None
+
+
 # v104 #1-B: resolve rdata.owner enum → agent_id using file
 # ownership map.  fullstack/shared_contract/unknown → None so
 # the existing defer path handles them (or T3's dual-owner
@@ -3028,12 +3055,11 @@ const {{ chromium }} = require('playwright');
                 timeout=60,
             )
 
-            # Extract tool_use block from response content
-            tool_input = None
-            for block in response.content:
-                if block.type == "tool_use" and block.name == "submit_score":
-                    tool_input = block.input
-                    break
+            # v105 P2.9: merge all submit_score tool_use blocks
+            # (LLM sometimes emits multiple; later-wins).
+            tool_input = _merge_tool_use_blocks(
+                response.content, "submit_score",
+            )
 
             if not tool_input:
                 text_content = " ".join(
@@ -3141,36 +3167,36 @@ const {{ chromium }} = require('playwright');
                 if req_response is None:
                     raise RuntimeError(
                         "per_requirement backoff exhausted")
-                for block in req_response.content:
-                    if (
-                        block.type == "tool_use"
-                        and block.name == "submit_requirements"
-                    ):
-                        req_data = _unwrap_tool_input(block.input)
-                        if isinstance(req_data, dict):
-                            results = req_data.get("results", [])
-                            if results:
-                                # Convert array to dict for downstream
-                                per_req = {}
-                                for item in results:
-                                    rid = item.get("id", "")
-                                    if rid:
-                                        per_req[rid] = {
-                                            "score": (
-                                                100 if item.get("passed")
-                                                else 0
-                                            ),
-                                            "passed": item.get("passed"),
-                                            "reason": item.get(
-                                                "reason", "",
-                                            ),
-                                        }
-                                data["per_requirement"] = per_req
-                                logger.info(
-                                    "Per-requirement scored: %d/%d reqs",
-                                    len(per_req), len(req_ids),
-                                )
-                        break
+                # v105 P2.9: merge all submit_requirements tool_use
+                # blocks (LLM sometimes emits multiple; later-wins).
+                req_data = _merge_tool_use_blocks(
+                    req_response.content, "submit_requirements",
+                )
+                if req_data:
+                    req_data = _unwrap_tool_input(req_data)
+                    if isinstance(req_data, dict):
+                        results = req_data.get("results", [])
+                        if results:
+                            # Convert array to dict for downstream
+                            per_req = {}
+                            for item in results:
+                                rid = item.get("id", "")
+                                if rid:
+                                    per_req[rid] = {
+                                        "score": (
+                                            100 if item.get("passed")
+                                            else 0
+                                        ),
+                                        "passed": item.get("passed"),
+                                        "reason": item.get(
+                                            "reason", "",
+                                        ),
+                                    }
+                            data["per_requirement"] = per_req
+                            logger.info(
+                                "Per-requirement scored: %d/%d reqs",
+                                len(per_req), len(req_ids),
+                            )
             except Exception as req_exc:
                 logger.warning(
                     "Per-requirement scoring failed (%s), "
