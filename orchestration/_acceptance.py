@@ -216,6 +216,37 @@ def _analyze_ux_network(
     }
 
 
+# v103 #4: extract API paths + file names from action_item detail
+# text so _revert_regressed_req_files can target precisely.  Regex
+# mirrors the one in container_orchestrator._revert_regressed_req_files
+# but operates on cleaner action_item detail strings.
+_AF_PATH_RE = re.compile(r"/[\w\-]+(?:/[\w\-]+)+")
+_AF_FILE_RE = re.compile(
+    r"[\w\-/.]+\.(?:py|ts|tsx|js|jsx|vue|mjs|cjs|java|kt|go|rs)",
+)
+
+
+def _extract_affected_files(detail: str) -> list[str]:
+    """Return unique URL paths + file names mentioned in detail.
+
+    Used to stamp action_items so the regression-revert logic can
+    find target files without needing generic per_req.reason text.
+    """
+    if not detail:
+        return []
+    seen: list[str] = []
+    added: set[str] = set()
+    for hit in _AF_PATH_RE.findall(detail):
+        if hit not in added:
+            added.add(hit)
+            seen.append(hit)
+    for hit in _AF_FILE_RE.findall(detail):
+        if hit not in added:
+            added.add(hit)
+            seen.append(hit)
+    return seen
+
+
 # -----------------------------------------------------------------------
 # AcceptanceValidator
 # -----------------------------------------------------------------------
@@ -3806,6 +3837,10 @@ const {{ chromium }} = require('playwright');
             if key in seen:
                 continue
             seen.add(key)
+            # v103 #4: attach affected_files for precise revert
+            it["affected_files"] = _extract_affected_files(
+                it.get("detail", ""),
+            )
             by_owner.setdefault(it["owner"], []).append(it)
 
         acceptance["action_items"] = by_owner

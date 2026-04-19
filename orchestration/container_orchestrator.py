@@ -152,6 +152,33 @@ def _sanitize_repos_for_java(repos: list[dict]) -> list[dict]:
     return out
 
 
+def _extract_hints_from_action_items(
+    regressed_reqs: list[str],
+    action_items: dict,
+) -> set[str]:
+    """Collect affected_files across all action_items whose req is
+    in the regressed set.  Returns URL paths + file names.
+
+    v103 #4: replaces regex-over-generic-reason as the primary hint
+    source.  Regex fallback over per_req.reason still runs inside
+    _revert_regressed_req_files when this returns empty.
+    """
+    hints: set[str] = set()
+    regressed_set = set(regressed_reqs)
+    for owner_items in action_items.values():
+        if not isinstance(owner_items, list):
+            continue
+        for item in owner_items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("req") not in regressed_set:
+                continue
+            for af in item.get("affected_files", []):
+                if isinstance(af, str) and af.strip():
+                    hints.add(af.strip())
+    return hints
+
+
 # ─────────────────────────────────────────────────────────────
 # P0.2 tech-stack conflict resolver (v101)
 #
@@ -4384,6 +4411,9 @@ class ContainerOrchestrator:
                         # R_{n-1}'s working code when agent rewrites.
                         self._revert_regressed_req_files(
                             _regressed_reqs, prev_per_req,
+                            action_items=acceptance.get(
+                                "action_items", {},
+                            ),
                         )
 
                 # Not passed — prepare feedback for next round
@@ -5781,6 +5811,7 @@ class ContainerOrchestrator:
         self,
         regressed_reqs: list[str],
         prev_per_req: dict,
+        action_items: dict | None = None,
     ) -> None:
         """Revert files implementing regressed reqs to ``best`` tag.
 
@@ -5794,24 +5825,34 @@ class ContainerOrchestrator:
         import re as _re
         import subprocess
 
-        # Gather endpoint/file hints from prev per-req reasons.
-        hints: set[str] = set()
-        for rid in regressed_reqs:
-            prev = prev_per_req.get(rid)
-            if not isinstance(prev, dict):
-                continue
-            text = (
-                str(prev.get("reason", ""))
-                + " " + str(prev.get("description", ""))
-            )
-            # URL paths like /api/v1/points/balance
-            for m in _re.finditer(r"/[\w\-]+(?:/[\w\-]+)+", text):
-                hints.add(m.group(0))
-            # File-like tokens: *.py, *.ts, *.tsx, *.js, *.vue
-            for m in _re.finditer(
-                r"[\w\-/.]+\.(?:py|ts|tsx|js|jsx|vue|mjs|cjs)", text,
-            ):
-                hints.add(m.group(0))
+        # v103 #4: prefer action_items.affected_files (structured)
+        # over per_req.reason regex (lossy on generic text).
+        hints: set[str] = _extract_hints_from_action_items(
+            regressed_reqs, action_items or {},
+        )
+
+        # Fallback: regex over prev_per_req.reason when action_items
+        # produced nothing for these reqs.
+        if not hints:
+            for rid in regressed_reqs:
+                prev = prev_per_req.get(rid)
+                if not isinstance(prev, dict):
+                    continue
+                text = (
+                    str(prev.get("reason", ""))
+                    + " " + str(prev.get("description", ""))
+                )
+                # URL paths like /api/v1/points/balance
+                for m in _re.finditer(
+                    r"/[\w\-]+(?:/[\w\-]+)+", text,
+                ):
+                    hints.add(m.group(0))
+                # File-like tokens: *.py, *.ts, *.tsx, *.js, *.vue
+                for m in _re.finditer(
+                    r"[\w\-/.]+\.(?:py|ts|tsx|js|jsx|vue|mjs|cjs)",
+                    text,
+                ):
+                    hints.add(m.group(0))
 
         if not hints:
             logger.info(
