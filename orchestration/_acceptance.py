@@ -361,6 +361,195 @@ _OWNER_ROLE_TO_REPO = {
 }
 
 
+# v108 T6: owner role alias table used by the new _resolve_owners
+# resolver.  Each enum value maps to one or more role substrings we
+# accept as matching an active agent's role string.  'ui' and
+# 'design' are synonyms (frontend agents sometimes label themselves
+# either way); 'contract' falls back to backend because API spec
+# contracts are typically owned by backend in current consensus.
+_OWNER_ROLE_ALIASES: dict[str, list[str]] = {
+    "frontend": ["frontend", "fe"],
+    "backend": ["backend", "be"],
+    "ui": ["ui", "design"],
+    "design": ["design", "ui"],
+    "contract": ["contract", "backend"],
+    "shared_contract": ["contract", "backend"],
+}
+
+
+def _file_matches_pattern(file_path: str, pattern: str) -> bool:
+    """Return True if ``file_path`` matches ``pattern``.
+
+    Pattern semantics:
+    - Pattern ending in ``/`` → directory prefix match.
+    - Pattern containing ``*`` or ``?`` → fnmatch glob.
+    - Otherwise → exact equality.
+
+    Leading slashes on ``file_path`` are stripped for prefix matching.
+    """
+    import fnmatch
+
+    if not file_path or not pattern:
+        return False
+    fp = file_path.lstrip("/")
+    pat = pattern.lstrip("/")
+    if pattern.endswith("/"):
+        return fp.startswith(pat)
+    if "*" in pat or "?" in pat:
+        return fnmatch.fnmatch(fp, pat)
+    return fp == pat
+
+
+def _match_by_pattern(
+    file_path: str,
+    ownership_map: dict[str, str],
+) -> str | None:
+    """Find agent_id in ``ownership_map`` whose key matches ``file_path``.
+
+    Treats ownership_map keys as prefixes / globs.  Longest matching
+    key wins — useful when a general prefix like ``frontend/`` is
+    overridden by a more specific one like ``frontend/src/legacy/``.
+
+    Returns the agent_id, or ``None`` if nothing matches.
+    """
+    best: str | None = None
+    best_len = -1
+    for pattern, aid in (ownership_map or {}).items():
+        if not isinstance(pattern, str) or not isinstance(aid, str):
+            continue
+        if not _file_matches_pattern(file_path, pattern):
+            continue
+        if len(pattern) > best_len:
+            best = aid
+            best_len = len(pattern)
+    return best
+
+
+def _role_to_agent(
+    role: str,
+    active_agents: list,
+) -> str | None:
+    """Return the first agent in ``active_agents`` whose role matches.
+
+    ``active_agents`` may be a list of plain agent-id strings (role
+    info unavailable → no match possible) or a list of dicts with
+    ``agent_id`` + ``role`` keys.  Role matching uses substring on
+    the alias list from ``_OWNER_ROLE_ALIASES``.
+    """
+    if not role or not active_agents:
+        return None
+    targets = _OWNER_ROLE_ALIASES.get(role, [role])
+    for a in active_agents:
+        if isinstance(a, dict):
+            a_role = str(a.get("role") or "").lower()
+            if not a_role:
+                continue
+            if any(t in a_role for t in targets):
+                return a.get("agent_id")
+    return None
+
+
+# Module-level counter for round-robin; stable across calls so
+# repeated resolutions within a single acceptance round spread
+# items across agents instead of piling onto the first one.
+_rr_index = 0
+
+
+def _next_round_robin(active_agents: list) -> str:
+    """Pick an active agent in round-robin fashion.
+
+    Returns ``"unassigned"`` as a safe non-crashing placeholder when
+    no agents are active — callers can still store the item and the
+    defer path will pick it up.
+    """
+    global _rr_index
+    if not active_agents:
+        return "unassigned"
+    ids: list[str] = []
+    for a in active_agents:
+        if isinstance(a, dict):
+            aid = a.get("agent_id")
+            if isinstance(aid, str) and aid:
+                ids.append(aid)
+        elif isinstance(a, str) and a:
+            ids.append(a)
+    if not ids:
+        return "unassigned"
+    aid = ids[_rr_index % len(ids)]
+    _rr_index += 1
+    return aid
+
+
+def _resolve_owners(
+    rdata: dict,
+    ownership_map: dict[str, str],
+    active_agents: list,
+) -> list[str]:
+    """Resolve action-item owners.  Always returns ``≥1`` agent_id.
+
+    Priority chain:
+
+    1. Exact file match in ``ownership_map`` against
+       ``rdata.affected_files``.
+    2. Pattern / prefix match against ownership_map keys
+       (longest prefix wins).
+    3. ``rdata.owner`` role → first active agent whose role matches
+       via ``_OWNER_ROLE_ALIASES``.
+    4. Round-robin over ``active_agents`` (last resort).
+
+    **Invariants:**
+    - Never returns an empty list.
+    - Never returns the literal string ``"fullstack"``.
+
+    Args:
+        rdata (`dict`):
+            A failing requirement dict — expects optional
+            ``affected_files`` list and optional ``owner`` enum
+            string (per submit_requirements schema in T5).
+        ownership_map (`dict[str, str]`):
+            File-path / prefix → agent_id map.  Keys may be exact
+            file paths, directory prefixes (ending in ``/``), or
+            fnmatch globs.
+        active_agents (`list`):
+            Either a list of ``agent_id`` strings or a list of
+            dicts with ``agent_id`` + ``role`` keys.
+
+    Returns:
+        `list[str]`:
+            One or more distinct agent_ids, sorted.  Never contains
+            ``"fullstack"`` and never empty.
+    """
+    owners: set[str] = set()
+
+    # Tier 1 & 2: affected_files → ownership_map (exact then pattern)
+    if isinstance(rdata, dict):
+        for f in rdata.get("affected_files") or []:
+            if not isinstance(f, str) or not f:
+                continue
+            aid = ownership_map.get(f) if ownership_map else None
+            if not aid:
+                aid = _match_by_pattern(f, ownership_map or {})
+            if aid and aid != "fullstack":
+                owners.add(aid)
+    if owners:
+        return sorted(owners)
+
+    # Tier 3: owner role → matching active agent
+    role = None
+    if isinstance(rdata, dict):
+        role = rdata.get("owner")
+    if isinstance(role, str) and role and role != "fullstack":
+        aid = _role_to_agent(role, active_agents)
+        if aid and aid != "fullstack":
+            return [aid]
+
+    # Tier 4: round-robin last resort — never return fullstack / empty
+    fallback = _next_round_robin(active_agents)
+    if fallback == "fullstack":  # defensive
+        fallback = "unassigned"
+    return [fallback]
+
+
 # v108 T5: LLM sometimes still omits owner/affected_files despite
 # the schema's required list (rare but observed).  This helper lets
 # the scoring loop detect missing fields and trigger a retry call.
@@ -424,7 +613,15 @@ def _resolve_owner_for_req_data(
     rdata: dict,
     ownership_map: dict[str, list[str]],
 ) -> str | None:
-    """Return agent_id from rdata.owner enum via ownership_map."""
+    """Return agent_id from rdata.owner enum via ownership_map.
+
+    .. deprecated:: v108 T6
+        Prefer :func:`_resolve_owners` which returns
+        ``list[str]`` and never falls back to ``"fullstack"``.
+        This wrapper is kept for the legacy roundtable call-site
+        (``_acceptance_roundtable``) which expects a single
+        ``str | None`` return type keyed by repo name.
+    """
     if not isinstance(rdata, dict):
         return None
     owner = rdata.get("owner")
