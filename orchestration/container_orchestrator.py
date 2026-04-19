@@ -10056,6 +10056,44 @@ class ContainerOrchestrator:
                 )
             else:
                 repos = consensus.get("repos", [])
+                # v106.1 F2 — when consensus did not produce a repos list
+                # (single-repo / simple project), synthesise one from the
+                # registered agent templates so services.json still gets
+                # written.  Without this, agents have no port contract
+                # and fall back to framework defaults which drift.
+                if not repos and config_map:
+                    synth: list[dict] = []
+                    for aid, cfg in config_map.items():
+                        tmpl = cfg.get("template", "") or cfg.get(
+                            "deployable_template", "",
+                        )
+                        repo_name = _REPO_NAME_BY_TEMPLATE.get(
+                            tmpl, "",
+                        )
+                        port = _DEFAULT_PORT_BY_TEMPLATE.get(tmpl, 0)
+                        if not repo_name or not port:
+                            continue
+                        existing = next(
+                            (r for r in synth if r["name"] == repo_name),
+                            None,
+                        )
+                        if existing:
+                            if aid and aid not in existing["agents"]:
+                                existing["agents"].append(aid)
+                        else:
+                            synth.append({
+                                "name": repo_name,
+                                "framework": tmpl,
+                                "port": port,
+                                "agents": [aid] if aid else [],
+                            })
+                    if synth:
+                        repos = synth
+                        logger.info(
+                            "v106.1 F2: synthesised %d repo(s) from "
+                            "agent templates for services.json",
+                            len(synth),
+                        )
                 if repos:
                     # v103 #6: ASCII-slug Java/Kotlin repo names so
                     # agents derive valid mvn package paths
