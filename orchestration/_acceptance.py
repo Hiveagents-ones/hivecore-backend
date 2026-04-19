@@ -3481,29 +3481,29 @@ const {{ chromium }} = require('playwright');
             >= 0.50 → partial
             <  0.50 → failed
         """
+        # v102 T5: collect all applicable caps first, apply strictest.
+        # Previously, per_req-empty branch returned early at 0.70,
+        # bypassing the UX-network cap (0.20/0.30).  A round with
+        # BOTH signals failing (LLM toolcall empty AND UX captured
+        # no network) stayed at 0.70 despite zero trustworthy
+        # evidence.  Now: proposed_caps = [(value, reason_key, note)]
+        # and final score = min(original, strictest_cap[0]).
+        proposed_caps: list[tuple[float, str, str]] = []
+
         per_req = acceptance.get("per_requirement", {})
         if not per_req:
             # per_requirement empty usually means the LLM tool_use call
             # failed (DashScope rate-limit, schema mismatch, empty
             # result).  In v93 (8ee5f094) this let the LLM's subjective
             # overall score pass through untouched — a round scored 92%
-            # with zero per-req evidence and shipped as "passed".  Cap
-            # at 0.70 and force status=partial so the next round has to
-            # retry.
-            overall = acceptance.get("score", 0)
-            if isinstance(overall, (int, float)) and overall > 0.70:
-                acceptance["score"] = 0.70
-            acceptance["status"] = "partial"
-            acceptance["recalc_note"] = (
-                "per_requirement empty (LLM toolcall failed or returned "
-                "no results) — overall capped at 0.70 to avoid "
-                "false-positive passed"
-            )
-            logger.warning(
-                "Score recalculated: per_req empty → capped at 0.70 "
-                "(was %s, status=partial)", overall,
-            )
-            return
+            # with zero per-req evidence and shipped as "passed".
+            proposed_caps.append((
+                0.70,
+                "per_req_empty_cap",
+                "per_requirement empty (LLM toolcall failed or "
+                "returned no results) — overall capped at 0.70 to "
+                "avoid false-positive passed",
+            ))
 
         # P0.3b: UX network-request contract cap.
         # If the UX validator didn't report any NETWORK: lines, or
@@ -3529,26 +3529,46 @@ const {{ chromium }} = require('playwright');
         except (AttributeError, OSError, ValueError, TypeError):
             contracts = []
         net_info = _analyze_ux_network(ux_report, contracts)
+        acceptance["ux_network"] = net_info
         if not net_info["captured_at_all"]:
-            capped = min(acceptance.get("score", 0), 0.20)
-            acceptance["score"] = capped
-            acceptance["ux_network_cap_reason"] = (
+            proposed_caps.append((
+                0.20,
+                "ux_network_no_capture",
                 "UX validator did not capture browser_network_requests "
-                "— cannot prove frontend actually talks to backend."
-            )
+                "— cannot prove frontend actually talks to backend.",
+            ))
         elif (
             net_info["total"] > 0
             and net_info["hit"] == 0
             and contracts
         ):
-            capped = min(acceptance.get("score", 0), 0.30)
-            acceptance["score"] = capped
-            acceptance["ux_network_cap_reason"] = (
+            proposed_caps.append((
+                0.30,
+                "ux_network_all_mock",
                 f"UX captured {net_info['total']} requests but ZERO "
                 f"matched contract paths — Mock-only frontend "
-                f"suspected (mock indicators: {net_info['mock']})."
-            )
-        acceptance["ux_network"] = net_info
+                f"suspected (mock indicators: {net_info['mock']}).",
+            ))
+
+        # Apply strictest cap (smallest value) across all signals.
+        if proposed_caps:
+            original = acceptance.get("score", 0)
+            if isinstance(original, (int, float)):
+                strictest = min(proposed_caps, key=lambda t: t[0])
+                if original > strictest[0]:
+                    acceptance["score"] = strictest[0]
+                    acceptance["ux_network_cap_reason"] = strictest[2]
+                    acceptance["recalc_note"] = strictest[2]
+                    logger.warning(
+                        "Score capped: %.2f → %.2f (reason: %s)",
+                        original, strictest[0], strictest[1],
+                    )
+
+        # per_req empty → force partial and return; the weighted
+        # scoring below needs req_scores which we don't have.
+        if not per_req:
+            acceptance["status"] = "partial"
+            return
 
         # Requirement scores (average)
         req_scores = []

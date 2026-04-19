@@ -1,4 +1,6 @@
 """P0.3b: UX network-request contract cap."""
+from unittest.mock import MagicMock
+
 from orchestration._acceptance import _analyze_ux_network
 
 
@@ -57,3 +59,40 @@ def test_full_url_with_host_is_normalized():
     report = "NETWORK: GET http://localhost:8000/api/apk/download → 200"
     out = _analyze_ux_network(report, CONTRACTS)
     assert out["hit"] == 1
+
+
+def test_cap_ordering_both_signals_fail_takes_stricter():
+    """per_req empty AND UX captured no network → stricter cap wins.
+
+    Before v102 T5: per_req-empty branch returned early at 0.70,
+    skipping the UX-network cap (0.20).  Round 049a420d shipped as
+    "partial" with 0.70 despite zero trustworthy evidence.
+
+    Now: all applicable caps are collected; strictest (lowest value)
+    wins.  0.20 (ux_network_no_capture) < 0.70 (per_req_empty).
+    """
+    from orchestration._acceptance import AcceptanceValidator as AV
+    v = AV.__new__(AV)
+    v.config = {}
+    v.task_board = MagicMock(global_tasks={})
+    v.requirement = ""
+    v._shared_dir = ""  # no contracts dir → contracts list stays []
+    acceptance = {
+        "score": 0.92,
+        "per_requirement": {},
+        "status": "passed",
+    }
+    v._recalculate_score(
+        acceptance,
+        ux_report="",  # empty → captured_at_all=False
+        api_report="",
+    )
+    assert acceptance["score"] == 0.20, (
+        f"expected 0.20 (stricter UX-network cap), got "
+        f"{acceptance['score']} — per_req early-return skipped UX "
+        f"check."
+    )
+    assert "ux_network_cap_reason" in acceptance, (
+        "UX cap reason must be recorded even when per_req empty"
+    )
+    assert acceptance["status"] == "partial"

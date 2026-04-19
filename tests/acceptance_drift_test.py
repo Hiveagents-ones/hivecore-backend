@@ -69,11 +69,17 @@ def test_empty_original_ids_keeps_legacy_behavior():
 
 
 def test_per_req_empty_caps_overall():
-    """per_req 空时，deterministic overall 被封顶到 0.70，status=partial。"""
+    """per_req 空时，deterministic overall 被封顶到 0.70，status=partial。
+
+    v102 T5: 若 UX 未捕获 network 请求（ux_report=""），更严格的
+    0.20 UX-network cap 会胜出；保留 <= 0.70 断言即可兼容两种情况。
+    """
     from orchestration._acceptance import AcceptanceValidator as AV
     v = AV.__new__(AV)
     v.config = {}
     v.task_board = MagicMock(global_tasks={})
+    v.requirement = ""
+    v._shared_dir = ""  # no contracts dir → contracts = []
     acceptance = {
         "score": 0.92,
         "status": "passed",
