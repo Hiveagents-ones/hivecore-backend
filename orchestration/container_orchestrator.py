@@ -244,7 +244,8 @@ def _write_tech_stack_lock(
     payload = {
         "frameworks": frameworks,
         "round_locked": round_num,
-        "locked_at": _dt.datetime.utcnow().isoformat(),
+        # Python 3.12: utcnow() is deprecated; use tz-aware now().
+        "locked_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
     }
     # First write wins for frameworks + round_locked
     if _os.path.exists(lock_path):
