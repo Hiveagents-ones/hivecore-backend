@@ -192,14 +192,38 @@ chmod +x "$TMP_DIR/orchestrator/start.sh"
 # Shipping them as standalone files (not heredocs in start.sh)
 # means code bundles can update CLAUDE.md, hooks, bashrc without
 # rebuilding the container image.
+#
+# Source-of-truth is the deploy repo (../deploy/orchestrator/agent-config).
+# The backend repo's older copy was a bundling mis-sync hazard — v106
+# onwards we read the live deploy repo directly.
 mkdir -p "$TMP_DIR/orchestrator/agent-config/hooks"
 
-cp deploy/orchestrator/agent-config/CLAUDE.md \
+AGENT_CFG_SRC=""
+for cand in \
+    "../deploy/orchestrator/agent-config" \
+    "deploy/orchestrator/agent-config"
+do
+    if [ -d "$cand" ]; then
+        AGENT_CFG_SRC="$cand"
+        break
+    fi
+done
+if [ -z "$AGENT_CFG_SRC" ]; then
+    echo "ERROR: no agent-config source found" >&2
+    exit 1
+fi
+echo "Using agent-config from: $AGENT_CFG_SRC"
+
+cp "$AGENT_CFG_SRC/CLAUDE.md" \
    "$TMP_DIR/orchestrator/agent-config/CLAUDE.md"
-cp deploy/orchestrator/agent-config/bashrc-extra.sh \
+cp "$AGENT_CFG_SRC/bashrc-extra.sh" \
    "$TMP_DIR/orchestrator/agent-config/bashrc-extra.sh"
-cp deploy/orchestrator/agent-config/hooks/log-mcp-result.sh \
-   "$TMP_DIR/orchestrator/agent-config/hooks/log-mcp-result.sh"
+# Copy every *.sh under hooks/ (v106 added pretool-service-guard.sh;
+# earlier bundles only shipped log-mcp-result.sh).
+for hk in "$AGENT_CFG_SRC"/hooks/*.sh; do
+    [ -f "$hk" ] || continue
+    cp "$hk" "$TMP_DIR/orchestrator/agent-config/hooks/"
+done
 
 # ── Fix permissions before archiving (macOS mktemp is 700 by default)
 chmod -R a+rX "$TMP_DIR"
