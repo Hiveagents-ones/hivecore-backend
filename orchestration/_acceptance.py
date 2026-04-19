@@ -216,6 +216,53 @@ def _analyze_ux_network(
     }
 
 
+# v104 #1-A: file ownership map from consensus repos.
+# Acceptance routes failed requirements to agents.  When per_req
+# has no file hint (common) or git blame fails (common too), fall
+# back to matching file path prefix against repo name from
+# consensus.  Repos already carry `agents` list, so this maps
+# file → owning agent without any new data source.
+
+def _build_file_ownership_map(
+    repos: list[dict] | None,
+) -> dict[str, list[str]]:
+    """Return {repo_name: [agent_id, ...]} from consensus repos."""
+    out: dict[str, list[str]] = {}
+    for r in repos or []:
+        if not isinstance(r, dict):
+            continue
+        name = r.get("name")
+        agents = r.get("agents")
+        if not isinstance(name, str) or not name:
+            continue
+        if not isinstance(agents, list):
+            continue
+        owners = [a for a in agents if isinstance(a, str) and a]
+        if owners:
+            out[name] = owners
+    return out
+
+
+def _resolve_owner_for_file(
+    file_path: str | None,
+    ownership_map: dict[str, list[str]],
+) -> str | None:
+    """Return first agent_id whose repo name matches the leading
+    path segment of file_path.  None if no match.
+    """
+    if not file_path or not ownership_map:
+        return None
+    stripped = file_path.lstrip("/")
+    if "/" in stripped:
+        first = stripped.split("/", 1)[0]
+    else:
+        first = stripped
+    owners = ownership_map.get(first)
+    if owners:
+        return owners[0]
+    return None
+
+
 # v103 #4: extract API paths + file names from action_item detail
 # text so _revert_regressed_req_files can target precisely.  Regex
 # mirrors the one in container_orchestrator._revert_regressed_req_files
@@ -782,6 +829,14 @@ class AcceptanceValidator:
         per_agent: dict[str, list[dict[str, Any]]] = {}
         deferred: list[dict[str, Any]] = []
 
+        # v104 #1-A: build file-ownership map from consensus repos so
+        # when per_req lacks file hint or blame fails, we still route
+        # by repo-name prefix.  Falls back empty if no repos.
+        _consensus_source = getattr(self, "_consensus", {}) or {}
+        _file_owner_map = _build_file_ownership_map(
+            _consensus_source.get("repos", []),
+        )
+
         for rid, rdata in per_req.items():
             if not isinstance(rdata, dict):
                 continue
@@ -831,6 +886,12 @@ class AcceptanceValidator:
             # Fallback: look up the agent assigned to this requirement
             if not agent_id:
                 agent_id = self._find_agent_for_requirement(rid)
+
+            # v104 #1-A: file-ownership-map fallback (repo-prefix match)
+            if not agent_id and file_hint:
+                agent_id = _resolve_owner_for_file(
+                    file_hint, _file_owner_map,
+                )
 
             issue["agent_id"] = agent_id
 
