@@ -261,6 +261,57 @@ def _check_contract_drift(
     return drift
 
 
+# v105 P4.12: R5.5 conflict strategy — cowrite vs split.
+# Some file conflicts are natural (e.g. App.tsx with multiple
+# components added concurrently).  Splitting forces an owner
+# decision that makes no sense.  Use file size + conflict
+# history to decide.
+
+_COWRITE_SIZE_THRESHOLD = 300  # lines; at/above → split
+_COWRITE_FREQ_THRESHOLD = 3    # prev conflicts; at/above → split
+
+
+def _decide_file_conflict_strategy(
+    repo_dir: str,
+    file_path: str,
+    conflict_count_so_far: int,
+) -> str:
+    """Return ``"cowrite"`` or ``"split"`` based on file size + history.
+
+    Args:
+        repo_dir (`str`):
+            Absolute path to the repo root where ``file_path`` lives.
+        file_path (`str`):
+            Path of the conflicting file relative to ``repo_dir``.
+        conflict_count_so_far (`int`):
+            Number of prior R5.5 conflicts already observed for this
+            file in the current execution (excluding the current one).
+
+    Returns:
+        `str`:
+            ``"cowrite"`` when agents can safely add to the file
+            concurrently, ``"split"`` when Manager must pick a single
+            owner.
+    """
+    import os as _os
+
+    full = _os.path.join(repo_dir, file_path)
+    if not _os.path.isfile(full):
+        # File doesn't exist yet — cowrite default (they're both
+        # creating it; one adds part A, one adds part B)
+        return "cowrite"
+    try:
+        with open(full, encoding="utf-8", errors="ignore") as f:
+            line_count = sum(1 for _ in f)
+    except OSError:
+        return "cowrite"
+    if line_count >= _COWRITE_SIZE_THRESHOLD:
+        return "split"
+    if conflict_count_so_far >= _COWRITE_FREQ_THRESHOLD:
+        return "split"
+    return "cowrite"
+
+
 def _extract_hints_from_action_items(
     regressed_reqs: list[str],
     action_items: dict,
@@ -10774,14 +10825,40 @@ class ContainerOrchestrator:
                         )
                     team_plan_text += "\n"
 
+                # v105 P4.12: per-conflict cowrite vs split strategy.
+                # Small files with natural concurrent edits shouldn't
+                # force a single owner — agents can add their parts
+                # side by side.  Large files or repeatedly-conflicted
+                # ones still force split.
+                _conflict_history = getattr(
+                    self, "_r55_conflict_counts", {},
+                )
+                _repo_dir_for_strategy = (
+                    getattr(self.workspace, "repo_dir", None) or "."
+                )
                 conflict_text = "以下文件被多个 Agent 计划修改：\n"
                 for _f, _agents in list(file_conflicts.items())[:15]:
                     _names = [
                         config_map.get(a, {}).get("role", a)
                         for a in _agents
                     ]
+                    _strategy = _decide_file_conflict_strategy(
+                        _repo_dir_for_strategy,
+                        _f,
+                        _conflict_history.get(_f, 0),
+                    )
+                    if _strategy == "cowrite":
+                        _hint = (
+                            "(建议 cowrite: 各 Agent 添加自己的部分，"
+                            "保留已有内容，无需单主人)"
+                        )
+                    else:
+                        _hint = (
+                            "(建议 split: Manager 决定单 owner — "
+                            "文件较大或已重复冲突)"
+                        )
                     conflict_text += (
-                        f"- {_f}: {', '.join(_names)}\n"
+                        f"- {_f}: {', '.join(_names)} {_hint}\n"
                     )
 
                 _review_tool = {
@@ -11031,6 +11108,16 @@ class ContainerOrchestrator:
                     self.config["_post_r55_conflicts"] = _post_conflicts
                 else:
                     self.config.pop("_post_r55_conflicts", None)
+
+                # v105 P4.12: record conflict history so next round's
+                # _decide_file_conflict_strategy knows to force split
+                # after ≥3 prior conflicts on the same file.
+                if not hasattr(self, "_r55_conflict_counts"):
+                    self._r55_conflict_counts = {}
+                for _f in file_conflicts:
+                    self._r55_conflict_counts[_f] = (
+                        self._r55_conflict_counts.get(_f, 0) + 1
+                    )
 
             # ── Orphan requirement rescue ─────────────────────────
             # If some requirements are not covered by any subtask,
