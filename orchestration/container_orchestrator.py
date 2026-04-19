@@ -5173,7 +5173,7 @@ class ContainerOrchestrator:
                         "fuser -k {port}/tcp 2>/dev/null || true\n"
                         "sleep 1\n"
                         "# 执行 install + build（如果有）\n"
-                        "nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
+                        "stdbuf -oL -eL nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
                         "sleep 3\n"
                         "curl -sf http://localhost:{port}{health}\n"
                         "```\n"
@@ -6787,7 +6787,7 @@ class ContainerOrchestrator:
                     "```bash\n"
                     "fuser -k {port}/tcp 2>/dev/null || true\n"
                     "sleep 1\n"
-                    "nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
+                    "stdbuf -oL -eL nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
                     "sleep 3\n"
                     "curl -sf http://localhost:{port}{health}\n"
                     "```\n"
@@ -7553,7 +7553,7 @@ class ContainerOrchestrator:
                 "# 杀掉旧进程，启动服务\n"
                 "fuser -k {port}/tcp 2>/dev/null || true\n"
                 "sleep 1\n"
-                "nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
+                "stdbuf -oL -eL nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
                 "sleep 3\n"
                 "curl -sf http://localhost:{port}{health}\n"
                 "```\n\n"
@@ -13442,8 +13442,16 @@ class ContainerOrchestrator:
             )
             _svc_log = f"/tmp/svc-{name}.log"
             try:
+                # stdbuf -oL -eL forces line-buffering so that services
+                # that crash seconds after startup still flush their
+                # final stderr to the log file (Node.js default is
+                # block-buffered stderr; v97 round 38a0833b backend
+                # agent spent 10+ min debugging "server exits
+                # immediately" because the crash reason never hit the
+                # log file).  Language-agnostic.
                 await asyncio.create_subprocess_shell(
-                    f"nohup {start_cmd} > {_svc_log} 2>&1 &",
+                    f"stdbuf -oL -eL nohup {start_cmd} "
+                    f"> {_svc_log} 2>&1 &",
                     cwd=cwd, env=env,
                 )
                 # Brief wait then check if process actually started
@@ -13901,7 +13909,13 @@ class ContainerOrchestrator:
                 })
 
         # Check api_contracts paths
-        for contract in contracts[:10]:
+        # v97 lift 10-cap: 404 on any contract path is a
+        # "route not registered" signal — agent can't detect this by
+        # reading server logs (Express default 404 is silent),
+        # PreCheck is the only layer that exposes it. Scan ALL
+        # contracts so missing route issues surface explicitly rather
+        # than showing up as "acceptance failed, reason unclear".
+        for contract in contracts:
             path = contract.get("path", "")
             method = contract.get("method", "GET").upper()
             provider = contract.get("provider", "")
@@ -16291,7 +16305,7 @@ async def _service_health_watchdog(
             )
             try:
                 await asyncio.create_subprocess_shell(
-                    f"PORT={port} nohup {start_cmd} "
+                    f"PORT={port} stdbuf -oL -eL nohup {start_cmd} "
                     f"> /tmp/svc-{name}-watchdog.log 2>&1 &",
                     cwd=work_dir,
                     stdout=asyncio.subprocess.PIPE,
