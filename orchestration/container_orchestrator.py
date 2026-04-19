@@ -15302,10 +15302,15 @@ async def main() -> int:
     """Main entry point for container orchestration."""
     logger.info("Container Orchestrator starting...")
 
-    # ── Persist logs to file + periodic OSS upload ──────────
-    # ECI DescribeContainerLog has a rolling buffer limit and
-    # loses old logs.  Write everything to a local file and
-    # upload to OSS periodically so we never lose visibility.
+    # ── Persist logs to file (OSS upload deprecated in v98+) ────
+    # Previously logs were rsynced to OSS every 5min ("upload") for
+    # post-mortem — but this caused stale/false-hang observations
+    # because a 60s upload lag on verbose playwright MCP traces made
+    # external monitors think the orchestrator was stuck.  Since
+    # ECI DescribeContainerLog surfaces stdout/stderr in real time,
+    # OSS upload is no longer the source of truth: monitors must use
+    # `aliyun eci DescribeContainerLog` directly.  Keep the local
+    # file at /tmp/orchestrator.log for in-container inspection.
     _log_file = "/tmp/orchestrator.log"
     _file_handler = logging.FileHandler(_log_file, encoding="utf-8")
     _file_handler.setLevel(logging.DEBUG)
@@ -15313,22 +15318,6 @@ async def main() -> int:
         "%(asctime)s %(levelname)s %(message)s",
     ))
     logging.getLogger().addHandler(_file_handler)
-
-    _upload_stop = asyncio.Event()
-
-    async def _periodic_log_upload() -> None:
-        """Upload log file to OSS every 5 minutes."""
-        round_id = os.environ.get("EXECUTION_ROUND_ID", "unknown")
-        while not _upload_stop.is_set():
-            try:
-                await asyncio.sleep(300)
-                _upload_log_to_oss(_log_file, round_id)
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                pass
-
-    _upload_task = asyncio.create_task(_periodic_log_upload())
 
     # ── Install PostToolUse hook for MCP tool result logging ──
     # Must be done here (not in start.sh) because hot-code update
@@ -15340,13 +15329,8 @@ async def main() -> int:
     orchestrator = ContainerOrchestrator(config)
     result = await orchestrator.run()
 
-    # ── Final log upload ──────────────────────────────────────
-    _upload_stop.set()
-    _upload_task.cancel()
-    _upload_log_to_oss(
-        _log_file,
-        os.environ.get("EXECUTION_ROUND_ID", "unknown"),
-    )
+    # OSS log upload deprecated: ECI DescribeContainerLog + local
+    # /tmp/orchestrator.log are the sources of truth.
 
     # Close observability JSONL before upload
     orchestrator.sse.close_jsonl()
