@@ -263,6 +263,61 @@ def _resolve_owner_for_file(
     return None
 
 
+# v105 P4.13: acceptance-prep cross-round cache.  Prep phase does
+# an LLM call costing ~$0.30 and ~30s per round.  Once the project
+# layout is stable, the prep output is essentially identical across
+# rounds — reuse the first round's summary.
+
+_PREP_CACHE_FILE = "acceptance_tooling.json"
+
+
+def _write_prep_cache(
+    shared_dir: str | None,
+    summary: str,
+    usage: dict | None,
+) -> None:
+    """Persist first round's prep output for later reuse."""
+    import datetime as _dt
+    import json as _json
+    import os as _os
+
+    if not shared_dir:
+        return
+    path = _os.path.join(shared_dir, _PREP_CACHE_FILE)
+    payload = {
+        "summary": summary,
+        "usage": usage or {},
+        "written_at": _dt.datetime.now(
+            _dt.timezone.utc,
+        ).isoformat(),
+    }
+    try:
+        _os.makedirs(shared_dir, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            _json.dump(payload, f, ensure_ascii=False, indent=2)
+    except OSError:
+        logger.warning(
+            "Failed to write acceptance_tooling.json at %s", path,
+        )
+
+
+def _read_prep_cache(shared_dir: str | None) -> dict | None:
+    """Return {summary, usage, written_at} or None."""
+    import json as _json
+    import os as _os
+
+    if not shared_dir:
+        return None
+    path = _os.path.join(shared_dir, _PREP_CACHE_FILE)
+    if not _os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            return _json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
 # v104 #1-B: resolve rdata.owner enum → agent_id using file
 # ownership map.  fullstack/shared_contract/unknown → None so
 # the existing defer path handles them (or T3's dual-owner
@@ -1179,6 +1234,22 @@ class AcceptanceValidator:
             message="验收准备：分析项目并搭建验证环境...",
         )
 
+        # v105 P4.13: reuse prep summary across rounds when present
+        _cached = _read_prep_cache(
+            getattr(self, "_shared_dir", None),
+        )
+        if _cached and _cached.get("summary"):
+            logger.info(
+                "Acceptance prep: reusing cached summary "
+                "(written_at=%s)",
+                _cached.get("written_at", "?"),
+            )
+            return {
+                "success": True,
+                "summary": _cached["summary"],
+                "usage": _cached.get("usage", {}),
+            }
+
         # ── Deterministic pre-steps ────────────────────────────────
         await self._auto_install_deps()
         playwright_status = await self._check_playwright()
@@ -1336,6 +1407,11 @@ class AcceptanceValidator:
             idx = prep_text.index("PREP_COMPLETE")
             summary = prep_text[idx:idx + 500]
             logger.info("Acceptance prep OK: %s", summary[:200])
+            # v105 P4.13: cache first-round prep for reuse
+            _write_prep_cache(
+                getattr(self, "_shared_dir", None),
+                summary, result.usage,
+            )
             return {"success": True, "summary": summary, "usage": result.usage}
 
         # Prep failed or didn't finish
