@@ -6492,6 +6492,65 @@ class ContainerOrchestrator:
     # Phase A helper: create delivery repos from consensus
     # ------------------------------------------------------------------
 
+    def _write_single_agent_services_json(
+        self,
+        unique_agents: list[dict[str, str]],
+    ) -> None:
+        """v106.1 F2 — synthesise services.json for single-agent / no-
+        consensus rounds.  Multi-agent rounds hit the richer write path
+        inside _run_consensus; this branch covers the case where the
+        consensus function returns early (<2 agents) yet agents still
+        need a port contract.
+        """
+        svc_path = os.path.join(self._shared_dir, "services.json")
+        if self.config.get("_incremental_round") and os.path.exists(
+            svc_path,
+        ):
+            logger.info("Fix round: preserving existing services.json")
+            return
+        synth: list[dict] = []
+        for info in unique_agents:
+            tmpl = info.get("template", "") or ""
+            repo_name = _REPO_NAME_BY_TEMPLATE.get(tmpl, "")
+            port = _DEFAULT_PORT_BY_TEMPLATE.get(tmpl, 0)
+            if not repo_name or not port:
+                continue
+            aid = info.get("agent_id", "")
+            existing = next(
+                (r for r in synth if r["name"] == repo_name), None,
+            )
+            if existing:
+                if aid and aid not in existing["agents"]:
+                    existing["agents"].append(aid)
+            else:
+                synth.append({
+                    "name": repo_name,
+                    "framework": tmpl,
+                    "port": port,
+                    "agents": [aid] if aid else [],
+                })
+        if not synth:
+            logger.info(
+                "v106.1 F2: no usable template, skipping services.json",
+            )
+            return
+        svc_map = {
+            r["name"]: {
+                "port": r["port"],
+                "framework": r["framework"],
+                "agents": r["agents"],
+            }
+            for r in synth
+        }
+        data = {"services": svc_map, "api_contracts": []}
+        os.makedirs(os.path.dirname(svc_path) or ".", exist_ok=True)
+        with open(svc_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        logger.info(
+            "v106.1 F2: wrote services.json for single-agent round "
+            "(%d services)", len(svc_map),
+        )
+
     def _init_repos_from_consensus(self) -> None:
         """Create delivery repos based on consensus project_spec.
 
@@ -9195,6 +9254,16 @@ class ContainerOrchestrator:
             agent_reqs.setdefault(aid, [])
 
         if len(unique_agents) < 2:
+            # v106.1 F2 (single-agent branch) — even when consensus is
+            # skipped, still write services.json so the agent has a
+            # port contract.  Without it the agent falls back to
+            # framework defaults which drift (vite 5173 -> 5186).
+            try:
+                self._write_single_agent_services_json(unique_agents)
+            except Exception as exc:
+                logger.warning(
+                    "single-agent services.json write failed: %s", exc,
+                )
             return None, None
 
         # ── Round 1: Open discussion ──────────────────────────────
@@ -15745,9 +15814,13 @@ def _install_mcp_hooks() -> None:
     # code doesn't crash if the guard is missing.
     svc_guard = os.path.join(hook_dir, "pretool-service-guard.sh")
     if os.path.isfile(svc_guard):
+        # v106.1 — matcher ".*" so the hook sees every tool call.  The
+        # script itself checks tool_name == "Bash" and exits 0 for any
+        # other tool, so the wide matcher is safe and sidesteps
+        # Claude-Code tool-name casing variations.
         settings["hooks"]["PreToolUse"] = [
             {
-                "matcher": "Bash",
+                "matcher": ".*",
                 "hooks": [
                     {
                         "type": "command",
