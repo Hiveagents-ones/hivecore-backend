@@ -405,6 +405,33 @@ def _extract_affected_files(detail: str) -> list[str]:
     return seen
 
 
+# v105 P1.5: chunk-idle guard for streaming LLM responses.  Wraps
+# an async iterator; if more than idle_limit seconds pass between
+# successive chunks, raises LLMStreamStalled.  Upstream catches
+# this and retries the call.
+
+class LLMStreamStalled(Exception):
+    """Raised when LLM stream yields no new chunk within idle_limit."""
+
+
+async def _iter_with_chunk_idle_guard(aiter, idle_limit: float = 60.0):
+    """Yield from aiter, raising LLMStreamStalled if inter-chunk gap
+    exceeds idle_limit seconds.  Empty iterators complete normally.
+    """
+    while True:
+        try:
+            chunk = await asyncio.wait_for(
+                aiter.__anext__(), timeout=idle_limit,
+            )
+        except StopAsyncIteration:
+            return
+        except asyncio.TimeoutError as exc:
+            raise LLMStreamStalled(
+                f"no chunk for >{idle_limit}s"
+            ) from exc
+        yield chunk
+
+
 # -----------------------------------------------------------------------
 # AcceptanceValidator
 # -----------------------------------------------------------------------
@@ -3050,6 +3077,9 @@ const {{ chromium }} = require('playwright');
                 thinking={"type": "disabled"},
             )
 
+            # TODO(v105 P1.5): consider wrapping with
+            # _iter_with_chunk_idle_guard if adopting streaming for
+            # incremental score chunks.
             response = await asyncio.wait_for(
                 client.messages.create(**create_kwargs),
                 timeout=60,
@@ -3129,6 +3159,9 @@ const {{ chromium }} = require('playwright');
                 req_response = None
                 for _attempt in range(_max_retries):
                     try:
+                        # TODO(v105 P1.5): consider wrapping with
+                        # _iter_with_chunk_idle_guard if adopting streaming
+                        # for incremental validation chunks.
                         req_response = await asyncio.wait_for(
                             client.messages.create(
                                 model=model,
