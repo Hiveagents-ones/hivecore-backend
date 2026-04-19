@@ -1129,7 +1129,12 @@ async def _launch_orchestrator_eci(
             volume=mc["volumes"],
             security_group_id=launcher.security_group_id,
             v_switch_id=vswitch_id,
-            restart_policy="Never",
+            # v107 A — OnFailure: non-zero exits (e.g. ExitCode 137
+            # when agent's `find /proc + kill` loop kills container
+            # pid 1) get auto-restarted by ECI.  Normal completion
+            # (exit 0) still terminates.  See memory:
+            # hook_preventive_vs_corrective.md for rationale.
+            restart_policy="OnFailure",
             auto_create_eip=False,  # Use VPC NAT Gateway for outbound
             tag=[
                 CreateContainerGroupRequestTag(key="execution_id", value=execution_round_id),
@@ -1154,7 +1159,12 @@ async def _launch_orchestrator_eci(
             container=[container],
             security_group_id=launcher.security_group_id,
             v_switch_id=vswitch_id,
-            restart_policy="Never",
+            # v107 A — OnFailure: non-zero exits (e.g. ExitCode 137
+            # when agent's `find /proc + kill` loop kills container
+            # pid 1) get auto-restarted by ECI.  Normal completion
+            # (exit 0) still terminates.  See memory:
+            # hook_preventive_vs_corrective.md for rationale.
+            restart_policy="OnFailure",
             auto_create_eip=False,  # Use VPC NAT Gateway for outbound
             tag=[
                 CreateContainerGroupRequestTag(key="execution_id", value=execution_round_id),
