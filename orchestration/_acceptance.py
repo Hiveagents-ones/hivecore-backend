@@ -3900,17 +3900,46 @@ const {{ chromium }} = require('playwright');
                     "req": "",
                 })
 
-        # INVALID_PARAMS / missing fields → contract decision
+        # v104 #1-C: contract align payload duplicated into
+        # backend + frontend owners (plus a shared_contract
+        # entry for human context).  Previously only
+        # shared_contract was generated and that bucket was
+        # ignored by the fix-round dispatcher, so these issues
+        # never got addressed.
         for m in re.finditer(
             r"INVALID_PARAMS[^\n]*?(缺少必填字段|missing.*?field)[:：]?\s*"
             r"([^\n]+)",
             text, flags=re.IGNORECASE,
         ):
+            field_desc = m.group(2).strip()[:120]
+            # shared_contract: canonical record for logs/humans
             items.append({
                 "owner": "shared_contract",
                 "type": "align_payload",
+                "detail": f"Payload field mismatch: {field_desc}",
+                "req": "",
+            })
+            # backend side
+            items.append({
+                "owner": "backend",
+                "type": "align_payload",
                 "detail": (
-                    f"Payload field mismatch: {m.group(2).strip()[:120]}"
+                    f"Payload mismatch: {field_desc} — "
+                    f"coordinate with frontend to accept or reject "
+                    f"this field.  Do NOT wait for the other side; "
+                    f"your side must declare which shape is correct."
+                ),
+                "req": "",
+            })
+            # frontend side
+            items.append({
+                "owner": "frontend",
+                "type": "align_payload",
+                "detail": (
+                    f"Payload mismatch: {field_desc} — "
+                    f"coordinate with backend to send the right "
+                    f"shape.  Do NOT wait for the other side; "
+                    f"your side must update the request body."
                 ),
                 "req": "",
             })
