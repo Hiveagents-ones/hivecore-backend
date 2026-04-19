@@ -98,6 +98,60 @@ def _canonicalize_agent_id(aid: str) -> str:
     return re.sub(r"\d+$", "", (aid or "").strip()).lower()
 
 
+# v103 #6: ASCII-safe slug for Java/Kotlin package paths.
+# v98 saw agent generate com.loan 超市.BackendApplication → mvn fails.
+# The Java spec forbids non-ASCII + spaces in package components.
+def _ascii_slug(name: str) -> str:
+    """Reduce a name to [a-z0-9_-] + short hash for non-ASCII parts.
+
+    Examples:
+        'loan-app-backend' -> 'loan-app-backend'   (unchanged)
+        'loan app backend' -> 'loan_app_backend'   (space -> _)
+        'loan 超市'         -> 'loan_<hash>'        (Chinese -> short hash)
+        ''                  -> 'svc'                (empty fallback)
+    """
+    import hashlib
+    import re
+    if not name:
+        return "svc"
+    # Keep ASCII letters, digits, hyphen, underscore.  Convert spaces
+    # to underscore.  Non-ASCII runs collapse to a short deterministic
+    # hash so different Chinese names don't alias to the same slug.
+    ascii_part = re.sub(r"[^\x00-\x7f]+", "__X__", name)
+    ascii_part = ascii_part.replace(" ", "_")
+    ascii_part = re.sub(r"[^a-zA-Z0-9_\-]", "_", ascii_part)
+    if "__X__" in ascii_part:
+        digest = hashlib.md5(
+            name.encode("utf-8"),
+        ).hexdigest()[:6]
+        ascii_part = ascii_part.replace("__X__", digest)
+    ascii_part = ascii_part.strip("_-") or "svc"
+    return ascii_part
+
+
+def _sanitize_repos_for_java(repos: list[dict]) -> list[dict]:
+    """If any repo's framework is Java/Kotlin/SpringBoot, ASCII-slug
+    its name so the agent can derive a valid Java package path.
+
+    Non-Java repos (Vite, Express, Django, etc.) are left unchanged.
+    Returns a new list; does not mutate input.
+    """
+    import copy
+    JAVA_FRAMEWORKS = (
+        "java", "kotlin", "spring", "springboot", "maven", "gradle",
+    )
+    out = []
+    for r in repos:
+        fw = str(r.get("framework", "")).lower()
+        if any(j in fw for j in JAVA_FRAMEWORKS):
+            r2 = copy.deepcopy(r)
+            r2["name"] = _ascii_slug(r.get("name", ""))
+            out.append(r2)
+        else:
+            out.append(r)
+    return out
+
+
 # ─────────────────────────────────────────────────────────────
 # P0.2 tech-stack conflict resolver (v101)
 #
@@ -9129,7 +9183,10 @@ class ContainerOrchestrator:
             "- 后端可用 Node.js、Python、Java、Go 等任意语言。"
             "容器预装 Node.js 和 Python；Java/Go/Rust 等需要 Agent "
             "在启动时自行安装工具链（apt install default-jdk maven 等），"
-            "**必须确保 self-verify 阶段服务能成功启动并响应 curl**\n\n"
+            "**必须确保 self-verify 阶段服务能成功启动并响应 curl**\n"
+            "- Java/Kotlin 仓库的 name 字段必须是 ASCII 安全的 "
+            "(a-z, 0-9, '-', '_'): 不允许中文 / 空格 / emoji, 否则 "
+            "mvn 无法 compile (Java package spec 禁止非 ASCII)。\n\n"
             "**Agent 分配原则**：\n"
             "- 每个 Agent 分配到与自己职责匹配的仓库\n"
             "- 不同部署单元的 Agent 分到不同仓库\n"
@@ -9481,6 +9538,12 @@ class ContainerOrchestrator:
                                 auto_r["port"] = m_r["port"]
                             break
                 consensus["repos"] = auto_repos
+                # v103 #6: sanitize Java repo names before they
+                # leak into spec.json / agent plans / downstream
+                if consensus.get("repos"):
+                    consensus["repos"] = _sanitize_repos_for_java(
+                        consensus["repos"],
+                    )
                 logger.info(
                     "Consensus: repos auto-partitioned: %s",
                     [
@@ -9616,6 +9679,9 @@ class ContainerOrchestrator:
             else:
                 repos = consensus.get("repos", [])
                 if repos:
+                    # v103 #6: ASCII-slug Java/Kotlin repo names so
+                    # agents derive valid mvn package paths
+                    repos = _sanitize_repos_for_java(repos)
                     svc_map = {}
                     for repo in repos:
                         name = repo.get("name", "")
