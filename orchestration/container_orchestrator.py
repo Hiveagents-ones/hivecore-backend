@@ -4757,9 +4757,16 @@ class ContainerOrchestrator:
                         "[PreCheck] %d issue(s), attempting micro-fix",
                         len(_pre_issues),
                     )
-                    await self._send_precheck_fixes(
-                        _pre_issues, llm_config,
+                    _micro_fix_ok = await self._send_precheck_fixes(
+                        _pre_issues,
+                        llm_config,
+                        consensus=_consensus,
+                        service_url=service_url,
                     )
+                    if not _micro_fix_ok:
+                        return self._build_precheck_failed_round_result(
+                            round_result, _pre_issues,
+                        )
                     service_url, _ = await self._start_services()
             except Exception as _pre_exc:
                 logger.warning(
@@ -5428,9 +5435,16 @@ class ContainerOrchestrator:
                         "[PreCheck] re-run: %d issue(s), micro-fix",
                         len(_pre_issues2),
                     )
-                    await self._send_precheck_fixes(
-                        _pre_issues2, llm_config,
+                    _micro_fix_ok2 = await self._send_precheck_fixes(
+                        _pre_issues2,
+                        llm_config,
+                        consensus=_consensus2,
+                        service_url=service_url,
                     )
+                    if not _micro_fix_ok2:
+                        return self._build_precheck_failed_round_result(
+                            round_result, _pre_issues2,
+                        )
                     service_url, _ = await self._start_services()
             except Exception as _pre_exc2:
                 logger.warning(
@@ -13972,12 +13986,68 @@ class ContainerOrchestrator:
             logger.info("[PreCheck] All services OK")
         return issues
 
+    def _build_precheck_failed_round_result(
+        self,
+        round_result: dict,
+        issues: list[dict],
+    ) -> dict:
+        """Populate round_result for a PreCheck fail-early short-circuit.
+
+        Called when micro-fix cannot resolve the PreCheck issues and we
+        refuse to score a broken environment.  Sets status=env_failed,
+        score=0, reason=precheck_fail_early, per_requirement={}, and a
+        truncated recommendations list.  Emits the topology completion
+        event so the frontend doesn't stall on 'running'.
+        """
+        logger.error(
+            "[PreCheck] env_failed early exit: micro-fix could not "
+            "resolve %d issue(s). Skipping acceptance to avoid "
+            "LLM-scored false positives on a broken environment.",
+            len(issues),
+        )
+        round_result["acceptance"] = {
+            "status": "env_failed",
+            "score": 0.0,
+            "recommendations": [
+                f"PreCheck issue: {i.get('message', str(i))[:160]}"
+                for i in issues[:10]
+            ],
+            "reason": "precheck_fail_early",
+            "per_requirement": {},
+        }
+        round_result["success"] = False
+        try:
+            self.sse.on_topology_update("accept-main", "completed")
+        except Exception:
+            pass  # SSE best-effort
+        return round_result
+
     async def _send_precheck_fixes(
         self,
         issues: list[dict],
         llm_config: dict,
-    ) -> None:
-        """Send targeted fix instructions to agents for pre-check issues."""
+        consensus: dict | None = None,
+        service_url: str | None = None,
+    ) -> bool:
+        """Send targeted fix instructions to agents for pre-check issues.
+
+        After dispatching fixes, this re-runs ``_pre_acceptance_check``
+        (when *consensus* is supplied) so the caller can decide whether
+        to continue into acceptance or short-circuit as ``env_failed``.
+
+        Args:
+            issues: Issue dicts from a prior ``_pre_acceptance_check``.
+            llm_config: LLM configuration passed through to agents.
+            consensus: Original consensus used by the initial precheck.
+                When omitted, the re-probe is skipped and the method
+                returns ``False`` conservatively (issues unresolved).
+            service_url: Running service URL forwarded to the re-probe.
+
+        Returns:
+            ``True`` iff every issue's re-check passed after the fix
+            attempt. ``False`` on any remaining failure, timeout, A2A
+            error, or when *consensus* is not provided.
+        """
         # Group issues by agent
         agent_issues: dict[str, list[str]] = {}
         for iss in issues:
@@ -14023,6 +14093,34 @@ class ContainerOrchestrator:
                     "[PreCheck] Fix request to %s failed: %s",
                     aid, exc,
                 )
+
+        # Re-probe to confirm the fix dispatch actually resolved the
+        # issues.  Without this, the caller would blindly continue to
+        # LLM-scored acceptance on a still-broken env (v97–v100 bug:
+        # frontend Mock surface scored ~32% UX and looked like a
+        # "real failed round" instead of "env too broken to score").
+        if consensus is None:
+            logger.warning(
+                "[PreCheck] no consensus provided; treating %d "
+                "issue(s) as unresolved", len(issues),
+            )
+            return False
+        try:
+            new_issues = await self._pre_acceptance_check(
+                consensus, service_url,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[PreCheck] re-probe after fix failed: %s", exc,
+            )
+            return False
+        resolved = len(new_issues) == 0
+        logger.info(
+            "[PreCheck] micro-fix outcome: %d → %d issues "
+            "(resolved=%s)",
+            len(issues), len(new_issues), resolved,
+        )
+        return resolved
 
     async def _run_acceptance(
         self,

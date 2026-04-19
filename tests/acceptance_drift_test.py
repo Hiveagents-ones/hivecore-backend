@@ -7,20 +7,11 @@
 # that change here, or these tests will silently drift out of sync
 # with the shipped code. A follow-up plan may extract the filter into
 # a pure helper; until then, mirror by hand.
-import sys, types
 from unittest.mock import MagicMock
 
-# Stub hivecore_core.ones.task_board.TaskItem（避免依赖）
-_tb = types.ModuleType("hivecore_core.ones.task_board")
-class TaskItem:
-    def __init__(self, task_id, description, status="pending"):
-        self.task_id = task_id
-        self.description = description
-        self.status = status
-_tb.TaskItem = TaskItem
-sys.modules.setdefault("hivecore_core", types.ModuleType("hivecore_core"))
-sys.modules.setdefault("hivecore_core.ones", types.ModuleType("hivecore_core.ones"))
-sys.modules["hivecore_core.ones.task_board"] = _tb
+# `TaskItem` stub is injected from tests/conftest.py so
+# `orchestration._acceptance` imports cleanly in bare pytest.
+from hivecore_core.ones.task_board import TaskItem  # noqa: E402
 
 
 def test_original_req_ids_filters_subtask_ids():
