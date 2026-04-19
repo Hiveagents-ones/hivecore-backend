@@ -186,6 +186,81 @@ def _alive_ports_from_healthy_services(
     return out
 
 
+# v104 #7-A: contract drift scanner.  Grep frontend source for
+# fetch / axios URL literals and compare against the consensus
+# api_contracts list.  Unmatched URLs become 'contract_drift'
+# issues surfaced by PreCheck — actionable ("frontend calls X
+# but backend doesn't declare it"), not fatal.
+_FRONTEND_API_CALL_PATTERN = (
+    r"""(?:
+        fetch\(\s*['"`](/api/[^'"`?]+)
+      | axios\.(?:get|post|put|delete|patch)
+        \(\s*['"`](/api/[^'"`?]+)
+    )"""
+)
+
+
+def _check_contract_drift(
+    repos_dir: str,
+    api_contracts: list[dict] | None,
+) -> list[dict]:
+    """Scan frontend source files under repos_dir for HTTP URL
+    literals; return a list of issues for URLs not declared in
+    api_contracts.
+
+    Returns [] on missing dirs / empty source / successful match.
+    """
+    import re
+    frontend_dir = os.path.join(repos_dir, "frontend")
+    if not os.path.isdir(frontend_dir):
+        return []
+    pattern = re.compile(_FRONTEND_API_CALL_PATTERN, re.VERBOSE)
+    declared: set[str] = {
+        c.get("path", "").split("?", 1)[0]
+        for c in (api_contracts or [])
+        if isinstance(c, dict) and c.get("path")
+    }
+    seen_urls: set[str] = set()
+    for root, _dirs, files in os.walk(frontend_dir):
+        if any(p in root for p in ("/node_modules", "/dist", "/build")):
+            continue
+        for fn in files:
+            if not fn.endswith((
+                ".ts", ".tsx", ".js", ".jsx", ".vue",
+                ".mjs", ".cjs",
+            )):
+                continue
+            fpath = os.path.join(root, fn)
+            try:
+                with open(fpath, encoding="utf-8", errors="ignore") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            for m in pattern.finditer(text):
+                url = m.group(1) or m.group(2)
+                if url:
+                    seen_urls.add(url)
+    drift: list[dict] = []
+    for url in sorted(seen_urls):
+        base = url.split("?", 1)[0]
+        if base not in declared:
+            _msg = (
+                f"frontend calls {url} but not in declared "
+                f"api_contracts — add to contract or fix the "
+                f"frontend URL"
+            )
+            drift.append({
+                "type": "contract_drift",
+                "detail": _msg,
+                # Mirror detail into "message" so the shared
+                # PreCheck logger (which expects iss["message"])
+                # doesn't KeyError on drift entries.
+                "message": _msg,
+                "owner": "shared_contract",
+            })
+    return drift
+
+
 def _extract_hints_from_action_items(
     regressed_reqs: list[str],
     action_items: dict,
@@ -14503,6 +14578,25 @@ class ContainerOrchestrator:
                     })
             except Exception:
                 pass
+
+        # v104 #7-A: contract drift detection.  Grep frontend code
+        # for fetch/axios URLs and flag any not in consensus
+        # api_contracts.
+        try:
+            repos_dir = getattr(
+                self.workspace, "repo_dir", None,
+            ) or getattr(self, "_shared_dir", "/workspace/delivery")
+            drift = _check_contract_drift(
+                repos_dir, consensus.get("api_contracts", []),
+            )
+            if drift:
+                logger.warning(
+                    "PreCheck: contract drift: %d undeclared URL(s)",
+                    len(drift),
+                )
+            issues.extend(drift)
+        except Exception as _e:
+            logger.warning("contract drift scan failed: %s", _e)
 
         if issues:
             logger.warning(
