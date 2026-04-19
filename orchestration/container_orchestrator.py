@@ -10199,9 +10199,32 @@ class ContainerOrchestrator:
 
                 if _reject_attempt >= 2:
                     logger.warning(
-                        "[Consensus R4.5a] 3 rounds failed, "
-                        "proceeding with warning"
+                        "[Consensus R4.5a] %d rounds failed — "
+                        "invoking priority-based stack override "
+                        "before proceeding",
+                        _reject_attempt + 1,
                     )
+                    # P0.3: Task 2 resolver — rewrite lower-priority
+                    # agents' plans against the highest-priority
+                    # agent's stack.
+                    rewritten_plans, override_logs = (
+                        _resolve_stack_conflict(
+                            agent_plans_data,
+                            list(config_map.values()),
+                        )
+                    )
+                    for _lg in override_logs:
+                        logger.warning(
+                            "[Consensus R4.5a] %s", _lg,
+                        )
+                    agent_plans_data = rewritten_plans
+                    if not override_logs:
+                        logger.warning(
+                            "[Consensus R4.5a] conflict not "
+                            "resolvable by known STACK_MAPPING "
+                            "entries; proceeding with ORIGINAL "
+                            "plans (may need new mapping entry).",
+                        )
                     break
 
                 # Re-plan: extract readable text from LLM JSON
@@ -10227,6 +10250,21 @@ class ContainerOrchestrator:
                     )
                     + "\n请根据以上问题修订你的 plan。"
                 )
+                # P0.2: before the 3rd (and final) re-plan attempt,
+                # make the stack constraint impossible to miss.
+                # _reject_attempt is 0-indexed, so >=1 means the
+                # 2nd and 3rd re-plan prompts get the hard note.
+                if _reject_attempt >= 1:
+                    _stack_constraint_note = (
+                        "\n\n⚠️ 技术栈强制约束（最后一次调整机会）：\n"
+                        "你之前的 plan 使用了非 consensus 约定的技术栈。"
+                        "请严格按照 consensus 的仓库技术栈重写，"
+                        "**不要解释、不要反驳、不要部分采用**。"
+                        "下一轮将由系统直接重写你的 plan。"
+                    )
+                    _reject_feedback = (
+                        _reject_feedback + _stack_constraint_note
+                    )
                 _replan_infos = [
                     ua for ua in unique_agents
                     if ua["agent_id"] in agent_plans_data
