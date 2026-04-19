@@ -1,13 +1,22 @@
 # -*- coding: utf-8 -*-
-"""v103 #3: PreCheck drift-aware reporting."""
+"""v103 #3: PreCheck drift-aware reporting.
+
+Production source of truth is ``self._healthy_services``, a
+structured ``list[dict]`` populated by CollectURLs with entries like
+``{"name": "backend", "port": 3014, "url": "http://localhost:3014"}``.
+``_collect_agent_service_urls()`` itself returns a primary URL
+string (or None), not a text summary — we only call it to refresh
+the attribute, then read the attribute.
+"""
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 
 def test_precheck_reports_drift_when_actual_alive_on_other_port():
     """
-    consensus says backend on 8000; curl :8000 fails; but CollectURLs
-    reports the service alive at 3014.  Expect port_drifted issue.
+    consensus says backend on 8000; curl :8000 fails; but
+    _healthy_services reports the service alive at 3014.
+    Expect port_drifted issue.
     """
     from orchestration.container_orchestrator import (
         ContainerOrchestrator,
@@ -17,6 +26,13 @@ def test_precheck_reports_drift_when_actual_alive_on_other_port():
     orch._agent_instances = {}
     orch.workspace = MagicMock()
     orch.sse = MagicMock()
+    orch._healthy_services = [
+        {
+            "name": "backend",
+            "port": 3014,
+            "url": "http://localhost:3014",
+        },
+    ]
 
     consensus = {
         "repos": [{
@@ -35,17 +51,12 @@ def test_precheck_reports_drift_when_actual_alive_on_other_port():
         proc.communicate = AsyncMock(return_value=(b"", b""))
         return proc
 
-    async def fake_collect():
-        return (
-            "all-services:\n"
-            "  backend alive at port 3014 "
-            "(http://localhost:3014/)\n"
-        )
-
     with patch(
         "asyncio.create_subprocess_exec", side_effect=fake_curl_fail,
     ), patch.object(
-        orch, "_collect_agent_service_urls", side_effect=fake_collect,
+        orch,
+        "_collect_agent_service_urls",
+        new=AsyncMock(return_value=None),
     ):
         issues = asyncio.run(
             orch._pre_acceptance_check(
@@ -70,6 +81,7 @@ def test_precheck_reports_plain_unreachable_when_nothing_alive():
     orch._agent_instances = {}
     orch.workspace = MagicMock()
     orch.sse = MagicMock()
+    orch._healthy_services = []  # nothing alive anywhere
 
     consensus = {
         "repos": [{
@@ -88,13 +100,12 @@ def test_precheck_reports_plain_unreachable_when_nothing_alive():
         proc.communicate = AsyncMock(return_value=(b"", b""))
         return proc
 
-    async def fake_collect_empty():
-        return "all-services:\n  (none detected)\n"
-
     with patch(
         "asyncio.create_subprocess_exec", side_effect=fake_curl_fail,
     ), patch.object(
-        orch, "_collect_agent_service_urls", side_effect=fake_collect_empty,
+        orch,
+        "_collect_agent_service_urls",
+        new=AsyncMock(return_value=None),
     ):
         issues = asyncio.run(
             orch._pre_acceptance_check(
@@ -116,6 +127,13 @@ def test_precheck_no_issues_when_service_on_declared_port():
     orch._agent_instances = {}
     orch.workspace = MagicMock()
     orch.sse = MagicMock()
+    orch._healthy_services = [
+        {
+            "name": "backend",
+            "port": 8000,
+            "url": "http://localhost:8000",
+        },
+    ]
 
     consensus = {
         "repos": [{
@@ -150,23 +168,56 @@ def test_precheck_no_issues_when_service_on_declared_port():
         )
 
 
-def test_parse_alive_ports_from_collect_output():
+def test_alive_ports_from_healthy_services_structured():
+    """Direct helper: list of dicts with explicit 'port' key."""
     from orchestration.container_orchestrator import (
-        _parse_alive_ports_from_collect_output,
+        _alive_ports_from_healthy_services,
     )
-    text = (
-        "all-services:\n"
-        "  backend alive at port 3014 (http://localhost:3014/)\n"
-        "  frontend alive at port 5173 (http://localhost:5173/)\n"
-        "  qa (inactive)\n"
-    )
-    out = _parse_alive_ports_from_collect_output(text)
-    assert out == {"backend": 3014, "frontend": 5173}
+    healthy = [
+        {"name": "backend", "port": 3014,
+         "url": "http://localhost:3014"},
+        {"name": "frontend", "port": 5173,
+         "url": "http://localhost:5173"},
+    ]
+    assert _alive_ports_from_healthy_services(healthy) == {
+        "backend": 3014,
+        "frontend": 5173,
+    }
 
 
-def test_parse_alive_ports_empty_text_returns_empty_dict():
+def test_alive_ports_from_healthy_services_empty_or_none():
     from orchestration.container_orchestrator import (
-        _parse_alive_ports_from_collect_output,
+        _alive_ports_from_healthy_services,
     )
-    assert _parse_alive_ports_from_collect_output("") == {}
-    assert _parse_alive_ports_from_collect_output(None) == {}
+    assert _alive_ports_from_healthy_services([]) == {}
+    assert _alive_ports_from_healthy_services(None) == {}
+
+
+def test_alive_ports_from_healthy_services_legacy_url_only():
+    """Legacy entries without explicit 'port' key: fall back to
+    parsing the 'url' field so older recorded services still work."""
+    from orchestration.container_orchestrator import (
+        _alive_ports_from_healthy_services,
+    )
+    healthy = [
+        {"name": "backend", "url": "http://localhost:3014"},
+        {"name": "frontend", "url": "http://localhost:5173/"},
+    ]
+    assert _alive_ports_from_healthy_services(healthy) == {
+        "backend": 3014,
+        "frontend": 5173,
+    }
+
+
+def test_alive_ports_from_healthy_services_skips_garbage():
+    from orchestration.container_orchestrator import (
+        _alive_ports_from_healthy_services,
+    )
+    healthy = [
+        "not a dict",
+        {"name": "", "port": 1234},           # empty name
+        {"port": 1234},                        # missing name
+        {"name": "ok", "port": 9090},          # valid
+        {"name": "nou", "url": "not-a-url"},   # no port in url
+    ]
+    assert _alive_ports_from_healthy_services(healthy) == {"ok": 9090}

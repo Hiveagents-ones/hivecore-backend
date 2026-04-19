@@ -152,27 +152,37 @@ def _sanitize_repos_for_java(repos: list[dict]) -> list[dict]:
     return out
 
 
-# v103 #3: parse CollectURLs summary for service_name → actual_port.
-# Matches lines like "  backend alive at port 3014 (http://...)".
-# Used by PreCheck to distinguish "service drifted port" from
-# "service genuinely unreachable" so error messages are actionable.
-def _parse_alive_ports_from_collect_output(
-    collect_text: str | None,
+# v103 #3: extract {service_name: actual_port} from the structured
+# ``self._healthy_services`` list that CollectURLs populates.  Used
+# by PreCheck to distinguish "service drifted port" from "service
+# genuinely unreachable" so error messages are actionable.  Prefer
+# the explicit "port" key; fall back to parsing the URL for legacy
+# entries that only carry "url".
+def _alive_ports_from_healthy_services(
+    healthy: list[dict] | None,
 ) -> dict[str, int]:
-    """Return {service_name: actual_port} from CollectURLs summary."""
-    if not collect_text:
-        return {}
-    import re
-    pattern = re.compile(
-        r"^\s*(\S+)\s+alive at port\s+(\d+)\b",
-        re.MULTILINE,
-    )
+    """Return {service_name: port} from ``self._healthy_services``."""
     out: dict[str, int] = {}
-    for m in pattern.finditer(collect_text):
-        try:
-            out[m.group(1)] = int(m.group(2))
-        except ValueError:
+    for svc in healthy or []:
+        if not isinstance(svc, dict):
             continue
+        name = svc.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        port = svc.get("port")
+        if isinstance(port, int) and port > 0:
+            out[name] = port
+            continue
+        # Legacy fallback: parse port from url "http://host:NNNN[/...]"
+        url = svc.get("url")
+        if isinstance(url, str):
+            import re
+            m = re.search(r":(\d+)(?:/|$)", url)
+            if m:
+                try:
+                    out[name] = int(m.group(1))
+                except ValueError:
+                    pass
     return out
 
 
@@ -13442,7 +13452,11 @@ class ContainerOrchestrator:
                     "[CollectURLs] %s alive at port %d", name, port,
                 )
                 svc_url = f"http://localhost:{port}"
-                healthy.append({"name": name, "url": svc_url})
+                # v103 #3: include port so PreCheck can detect drift
+                # (declared port in consensus vs actual alive port).
+                healthy.append({
+                    "name": name, "port": port, "url": svc_url,
+                })
                 if primary_url is None:
                     primary_url = svc_url
             else:
@@ -13836,7 +13850,11 @@ class ContainerOrchestrator:
                     "[StartService] %s: healthy at %s", name, url,
                 )
                 svc_url = f"http://localhost:{port}"
-                healthy_services.append({"name": name, "url": svc_url})
+                # v103 #3: include port so PreCheck can detect drift
+                # (declared port in consensus vs actual alive port).
+                healthy_services.append({
+                    "name": name, "port": port, "url": svc_url,
+                })
                 if primary_url is None:
                     primary_url = svc_url
             else:
@@ -14188,21 +14206,17 @@ class ContainerOrchestrator:
                 )
                 if proc.returncode != 0:
                     # v103 #3: distinguish drift from unreachable.
-                    # Ask CollectURLs whether the service is alive on
-                    # a different port.  If so, emit port_drifted
-                    # (actionable: agent must migrate) instead of
-                    # a plain unreachable.
+                    # Ask CollectURLs to refresh self._healthy_services,
+                    # then consult that structured list to see whether
+                    # the same service is alive on a different port.
+                    # If so, emit port_drifted (actionable: agent must
+                    # migrate) instead of a plain unreachable.
                     try:
-                        collect_text = (
-                            await self._collect_agent_service_urls()
-                            or ""
-                        )
+                        await self._collect_agent_service_urls()
                     except Exception:
-                        collect_text = ""
-                    alive_ports = (
-                        _parse_alive_ports_from_collect_output(
-                            collect_text,
-                        )
+                        pass
+                    alive_ports = _alive_ports_from_healthy_services(
+                        getattr(self, "_healthy_services", []),
                     )
                     actual = alive_ports.get(name)
                     if actual and actual != port:
@@ -14272,16 +14286,11 @@ class ContainerOrchestrator:
                 # port may coexist with the service alive on a drifted
                 # port — prefer the actionable message.
                 try:
-                    collect_text = (
-                        await self._collect_agent_service_urls()
-                        or ""
-                    )
+                    await self._collect_agent_service_urls()
                 except Exception:
-                    collect_text = ""
-                alive_ports = (
-                    _parse_alive_ports_from_collect_output(
-                        collect_text,
-                    )
+                    pass
+                alive_ports = _alive_ports_from_healthy_services(
+                    getattr(self, "_healthy_services", []),
                 )
                 actual = alive_ports.get(name)
                 if actual and actual != port:
