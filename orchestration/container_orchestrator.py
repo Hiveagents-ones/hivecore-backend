@@ -208,6 +208,94 @@ def _should_skip_fine_dep(
     return False
 
 
+# v108 T1 — integration-verify subtask injection.
+# Contract drift used to surface only at the R1-end PreCheck, i.e. after
+# every code agent had already "finished".  That's too late: by then the
+# work is claimed done while the cross-service call chain still 404s.
+# Injecting a final subtask per code agent that (a) starts the service
+# via svc-start and (b) curls every endpoint in api_spec.json exposes
+# the drift inside the agent's own subtask loop, so it shows up as a
+# regular subtask failure with a concrete reflection message instead of
+# a late-round orchestrator flag.
+_INTEGRATION_VERIFY_TEMPLATES: dict[str, str] = {
+    "code-frontend": (
+        "集成验证（必做，最后一步）:\n"
+        "1. svc-start frontend $MY_SERVICE_PORT /workspace/frontend "
+        "npm run dev -- --port $MY_SERVICE_PORT --host 0.0.0.0\n"
+        "2. 按 api_contracts.json 扫自己要 fetch 的 endpoint:\n"
+        "   for p in $(jq -r '.paths[].path' "
+        "/workspace/shared/contracts/api_spec.json 2>/dev/null); do\n"
+        "     rc=$(curl -s -o /dev/null -w '%{http_code}' "
+        "http://localhost:$MY_SERVICE_PORT$p)\n"
+        "     [ \"$rc\" = \"404\" ] && echo "
+        "\"ROUTE 404 (add to api_spec.json or fix URL): $p\"\n"
+        "   done\n"
+        "3. 读 /workspace/shared/services.json 其他 service 的 port, "
+        "curl 对方关键 endpoint\n"
+        "4. 任何 404 / 连不上 → subtask fail 并在 reflection 写原因\n"
+    ),
+    "code-backend": (
+        "集成验证（必做，最后一步）:\n"
+        "1. svc-start backend $MY_SERVICE_PORT /workspace/backend "
+        "<start_cmd> --port $MY_SERVICE_PORT\n"
+        "2. 按 api_contracts.json 扫自己的 route 是否都实现:\n"
+        "   for p in $(jq -r '.paths[].path' "
+        "/workspace/shared/contracts/api_spec.json 2>/dev/null); do\n"
+        "     rc=$(curl -s -o /dev/null -w '%{http_code}' "
+        "http://localhost:$MY_SERVICE_PORT$p)\n"
+        "     [ \"$rc\" = \"404\" ] && echo "
+        "\"ROUTE NOT REGISTERED: $p\"\n"
+        "   done\n"
+        "3. 任何 404 → grep app.use / router.get 查路由注册\n"
+    ),
+}
+
+
+def _inject_integration_verify_subtask(
+    plan: dict,
+    agent_id: str,
+) -> dict:
+    """Append an integration-verify subtask to a code agent's plan.
+
+    Args:
+        plan (``dict``):
+            The per-agent plan dict produced in Round 4 of
+            ``_run_consensus``.  Must carry a ``template`` key
+            (e.g. ``code-frontend``) and a ``subtasks`` list.
+        agent_id (``str``):
+            The owning agent id — reserved for future per-agent
+            customization; currently unused beyond logging.
+
+    Returns:
+        ``dict``:
+            A shallow-copied plan dict whose ``subtasks`` ends with
+            the integration-verify step, or the original ``plan``
+            untouched when the template is not a code template or
+            the verify step is already present (idempotent).
+    """
+    if not isinstance(plan, dict):
+        return plan
+    template = plan.get("template", "")
+    if template not in _INTEGRATION_VERIFY_TEMPLATES:
+        return plan
+    existing = plan.get("subtasks") or []
+    if not isinstance(existing, list):
+        existing = []
+    verify_id = f"integration-verify-{template.replace('code-', '')}"
+    if any(
+        (s.get("id") if isinstance(s, dict) else "") == verify_id
+        for s in existing
+    ):
+        return plan  # idempotent: already injected
+    new_subtasks = list(existing) + [
+        {
+            "id": verify_id,
+            "description": _INTEGRATION_VERIFY_TEMPLATES[template],
+        },
+    ]
+    return {**plan, "subtasks": new_subtasks}
+
+
 # v103 #6: ASCII-safe slug for Java/Kotlin package paths.
 # v98 saw agent generate com.loan 超市.BackendApplication → mvn fails.
 # The Java spec forbids non-ASCII + spaces in package components.
@@ -11570,6 +11658,17 @@ class ContainerOrchestrator:
                     logger.warning(
                         "Orphan rescue failed: %s", exc,
                     )
+
+        # v108 T1 — inject integration-verify subtask as the last
+        # step of every code agent plan.  Does so before R5 fine-dep
+        # so the new subtask participates in the rest of the
+        # orchestration lifecycle (dep declarations, board push, etc.)
+        # and drift surfaces inside the agent's own subtask loop,
+        # not at R1-end PreCheck.
+        for _iv_aid, _iv_plan in list(agent_plans_data.items()):
+            agent_plans_data[_iv_aid] = (
+                _inject_integration_verify_subtask(_iv_plan, _iv_aid)
+            )
 
         # ── Round 5: Fine-grained cross-agent dependencies ─────
         # Each agent sees ALL subtask plans and declares which
