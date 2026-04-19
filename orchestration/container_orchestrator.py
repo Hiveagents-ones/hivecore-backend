@@ -98,6 +98,45 @@ def _canonicalize_agent_id(aid: str) -> str:
     return re.sub(r"\d+$", "", (aid or "").strip()).lower()
 
 
+# v106 · Fine-dep observability + tiny-agent skip.
+# R5 declare_dependencies occasionally logs ``Round 5 dep call
+# failed for X: `` with an empty message, losing the root cause.
+# Classify the exception and emit a labelled summary instead.
+
+def _fine_dep_exception_summary(exc: BaseException) -> str:
+    """Return ``<ClassName: msg-or-empty>`` for logging.
+
+    Anthropic SDK ValidationErrors, asyncio.TimeoutError, and httpx
+    close-related exceptions often stringify as empty.  Class name
+    is the first diagnostic handle.
+    """
+    cls = type(exc).__name__
+    msg = str(exc)
+    if not msg:
+        msg = "<empty>"
+    return f"<{cls}: {msg[:200]}>"
+
+
+def _should_skip_fine_dep(
+    my_subtasks: list,
+    other_agent_ids: list,
+) -> bool:
+    """True when the R5 fine-dep LLM call is not worth making.
+
+    An agent with fewer than 3 subtasks or no cross-agent peers has
+    negligible chance of declaring useful fine deps; skipping spares
+    an LLM roundtrip and sidesteps malformed-response paths that
+    have historically produced empty-string exceptions.
+    """
+    if not my_subtasks:
+        return True
+    if len(my_subtasks) < 3:
+        return True
+    if not other_agent_ids:
+        return True
+    return False
+
+
 # v103 #6: ASCII-safe slug for Java/Kotlin package paths.
 # v98 saw agent generate com.loan 超市.BackendApplication → mvn fails.
 # The Java spec forbids non-ASCII + spaces in package components.
@@ -11391,8 +11430,16 @@ class ContainerOrchestrator:
                 role = info["role"]
                 my_plan = agent_plans_data.get(aid, {})
                 my_subtasks = my_plan.get("subtasks", [])
-                if not my_subtasks:
-                    return aid, None
+                other_agents = [
+                    oid for oid in agent_plans_data.keys() if oid != aid
+                ]
+                if _should_skip_fine_dep(my_subtasks, other_agents):
+                    logger.info(
+                        "Round 5: skipping fine-dep LLM for %s "
+                        "(subtasks=%d, peers=%d)",
+                        aid, len(my_subtasks), len(other_agents),
+                    )
+                    return aid, {"dependencies": []}
 
                 my_lines = "\n".join(
                     f"- {st.get('id', '?')}: "
@@ -11422,6 +11469,8 @@ class ContainerOrchestrator:
                     "使用 declare_dependencies 工具。"
                 )
 
+                from ._acceptance import _merge_tool_use_blocks
+
                 max_retries = 3
                 for attempt in range(max_retries):
                     try:
@@ -11438,20 +11487,30 @@ class ContainerOrchestrator:
                             ),
                             timeout=60,
                         )
+                        merged = _merge_tool_use_blocks(
+                            list(resp.content),
+                            "declare_dependencies",
+                        )
+                        if merged is not None:
+                            return aid, _unwrap_tool_input(merged)
                         for block in resp.content:
                             if block.type == "tool_use":
                                 data = block.input
                                 if isinstance(data, str):
                                     data = json.loads(data)
                                 return aid, _unwrap_tool_input(data)
-                        return aid, None
+                        logger.info(
+                            "Round 5: %s returned no tool_use block "
+                            "(treating as empty deps)", aid,
+                        )
+                        return aid, {"dependencies": []}
                     except Exception as exc:
                         if "429" in str(exc) and attempt < max_retries - 1:
                             await asyncio.sleep(2 ** attempt + 1)
                             continue
                         logger.warning(
                             "Round 5 dep call failed for %s: %s",
-                            aid, exc,
+                            aid, _fine_dep_exception_summary(exc),
                         )
                         return aid, None
                 return aid, None
