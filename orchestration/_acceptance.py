@@ -353,8 +353,71 @@ def _merge_tool_use_blocks(
 _OWNER_ROLE_TO_REPO = {
     "backend": "backend",
     "frontend": "frontend",
-    "design": "design",
+    # v108 T5: enum migrated design→ui; the map still points at the
+    # 'design' repo (if any) because the repo name is determined by
+    # consensus, not the enum.  T6 rewrites this helper entirely.
+    "ui": "design",
+    "design": "design",  # legacy value — tolerated for stored rdata
 }
+
+
+# v108 T5: LLM sometimes still omits owner/affected_files despite
+# the schema's required list (rare but observed).  This helper lets
+# the scoring loop detect missing fields and trigger a retry call.
+#
+# Only failing requirements are checked — passing items legitimately
+# don't need owner/affected_files (there's nothing to route).
+
+def _missing_required_req_fields(
+    results: list[dict] | None,
+) -> list[str]:
+    """Return ids of failing requirements that are missing
+    ``owner`` or a non-empty ``affected_files`` list.
+
+    Used by ``_score_via_tool_call`` to decide whether to retry the
+    submit_requirements LLM call up to ``_MAX_REQ_FIELD_RETRIES``
+    times.  Passing items are not checked.
+
+    Args:
+        results (`list[dict] | None`):
+            The ``results`` array from the LLM's submit_requirements
+            tool call.
+
+    Returns:
+        `list[str]`:
+            Requirement IDs of entries that are missing required
+            fields.  Empty list means the call was valid.
+    """
+    missing: list[str] = []
+    for item in results or []:
+        if not isinstance(item, dict):
+            continue
+        # Passing requirements don't need owner/affected_files —
+        # there's no fix-work to route.
+        if item.get("passed"):
+            continue
+        rid = item.get("id") or ""
+        owner = item.get("owner")
+        af = item.get("affected_files")
+        bad_owner = (
+            not isinstance(owner, str)
+            or owner not in {"backend", "frontend", "ui", "contract"}
+        )
+        bad_af = not (
+            isinstance(af, list)
+            and len(af) >= 1
+            and all(isinstance(f, str) and f for f in af)
+        )
+        if bad_owner or bad_af:
+            missing.append(rid)
+    return missing
+
+
+# v108 T5: retry the submit_requirements LLM call when the response
+# has per_requirement entries missing owner or affected_files.  Up
+# to this many extra calls — then we log and accept whatever we got
+# so acceptance doesn't block on a single stubborn LLM.
+_MAX_REQ_FIELD_RETRIES = 3
 
 
 def _resolve_owner_for_req_data(
@@ -2955,6 +3018,11 @@ const {{ chromium }} = require('playwright');
         }
 
         # ── Tool 2: Per-requirement details (array, not dynamic keys) ─
+        # v108 T5: owner enum = {backend, frontend, ui, contract}
+        # (fullstack removed — it was a catch-all bucket that
+        # absorbed 92.9% of action items in v107.1 and routed them
+        # nowhere).  affected_files now required (minItems=1) so
+        # downstream owner resolution has file-level data.
         req_tool = {
             "name": "submit_requirements",
             "description": "Submit per-requirement pass/fail details.",
@@ -2972,27 +3040,51 @@ const {{ chromium }} = require('playwright');
                                 },
                                 "passed": {"type": "boolean"},
                                 "reason": {"type": "string"},
-                                # v104 #1-B: owner enum lets Roundtable
-                                # route to a specific agent without
-                                # relying on git blame.
+                                # v108 T5: owner enum has NO
+                                # 'fullstack' escape-hatch.  If the
+                                # LLM thinks an item is cross-role,
+                                # it must split into multiple
+                                # per_requirement entries (one per
+                                # role) or use affected_files to
+                                # span repos.
                                 "owner": {
                                     "type": "string",
                                     "enum": [
-                                        "backend", "frontend", "design",
-                                        "shared_contract", "fullstack",
+                                        "backend", "frontend",
+                                        "ui", "contract",
                                     ],
                                     "description": (
                                         "Which role is primarily "
-                                        "responsible for fixing this "
-                                        "requirement.  Use "
-                                        "'shared_contract' for "
-                                        "payload/path mismatches, "
-                                        "'fullstack' only if truly "
-                                        "cross-cutting."
+                                        "responsible for fixing "
+                                        "this requirement.  Must be "
+                                        "a concrete role — "
+                                        "cross-role work should be "
+                                        "expressed via "
+                                        "affected_files spanning "
+                                        "multiple repos or by "
+                                        "splitting into multiple "
+                                        "per_requirement entries."
+                                    ),
+                                },
+                                # v108 T5: required file list so
+                                # Roundtable/owner resolution can
+                                # route by ownership map instead of
+                                # role name alone.
+                                "affected_files": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "minItems": 1,
+                                    "description": (
+                                        "Workspace-relative paths "
+                                        "of files affected by this "
+                                        "requirement (at least one)."
                                     ),
                                 },
                             },
-                            "required": ["id", "passed", "reason"],
+                            "required": [
+                                "id", "passed", "reason",
+                                "owner", "affected_files",
+                            ],
                         },
                     },
                 },
@@ -3146,90 +3238,176 @@ const {{ chromium }} = require('playwright');
             await asyncio.sleep(0.3)
             try:
                 req_list = ", ".join(req_ids)
-                req_prompt = (
+                base_req_prompt = (
                     f"Based on the same validation report, call "
                     f"`submit_requirements` with pass/fail for EACH "
                     f"requirement: {req_list}\n\n"
                     f"## Requirements\n\n{requirements_block}\n\n"
                     f"## Validation Report (excerpt)\n\n"
-                    f"{validation_text[-4000:]}\n"
+                    f"{validation_text[-4000:]}\n\n"
+                    "## Required fields (v108)\n"
+                    "For EACH failing requirement you must supply:\n"
+                    "- `owner`: one of {backend, frontend, ui, "
+                    "contract}.  NOT 'fullstack'.  Pick the role "
+                    "that owns the fix; if the fix spans roles, "
+                    "split the requirement or list files from "
+                    "multiple repos in affected_files.\n"
+                    "- `affected_files`: at least one "
+                    "workspace-relative file path that the fix will "
+                    "touch.  No empty arrays.\n"
                 )
                 _max_retries = 5
                 _base_delay = 5
-                req_response = None
-                for _attempt in range(_max_retries):
-                    try:
-                        # TODO(v105 P1.5): consider wrapping with
-                        # _iter_with_chunk_idle_guard if adopting streaming
-                        # for incremental validation chunks.
-                        req_response = await asyncio.wait_for(
-                            client.messages.create(
-                                model=model,
-                                max_tokens=4096,
-                                messages=[
-                                    {"role": "user",
-                                     "content": req_prompt},
-                                ],
-                                tools=[req_tool],
-                                tool_choice={
-                                    "type": "tool",
-                                    "name": "submit_requirements",
-                                },
-                                thinking={"type": "disabled"},
-                            ),
-                            timeout=60,
+                # v108 T5: retry loop that re-asks the LLM when the
+                # response is missing owner/affected_files for any
+                # failing requirement.  Throttle retries remain
+                # inside the inner loop (network) and are separate
+                # from field-completeness retries (outer loop).
+                req_data: dict | None = None
+                results: list = []
+                missing_ids: list[str] = []
+                for _field_attempt in range(
+                    _MAX_REQ_FIELD_RETRIES + 1,
+                ):
+                    if _field_attempt == 0:
+                        req_prompt = base_req_prompt
+                    else:
+                        req_prompt = (
+                            base_req_prompt
+                            + "\n## FIX: previous call was missing "
+                            "owner or affected_files for these "
+                            "requirement ids: "
+                            + ", ".join(missing_ids)
+                            + ".\nRe-emit the ENTIRE `results` "
+                            "array with owner (enum) AND "
+                            "affected_files (≥1 path) for every "
+                            "failing item.\n"
+                        )
+
+                    req_response = None
+                    for _attempt in range(_max_retries):
+                        try:
+                            # TODO(v105 P1.5): consider wrapping
+                            # with _iter_with_chunk_idle_guard if
+                            # adopting streaming for incremental
+                            # validation chunks.
+                            req_response = await asyncio.wait_for(
+                                client.messages.create(
+                                    model=model,
+                                    max_tokens=4096,
+                                    messages=[
+                                        {"role": "user",
+                                         "content": req_prompt},
+                                    ],
+                                    tools=[req_tool],
+                                    tool_choice={
+                                        "type": "tool",
+                                        "name":
+                                            "submit_requirements",
+                                    },
+                                    thinking={"type": "disabled"},
+                                ),
+                                timeout=60,
+                            )
+                            break
+                        except Exception as _e:
+                            _lower = str(_e).lower()
+                            is_throttle = any(
+                                k in _lower for k in (
+                                    "429", "rate limit", "throttl",
+                                    "503", "502",
+                                )
+                            )
+                            if (
+                                is_throttle
+                                and _attempt < _max_retries - 1
+                            ):
+                                _delay = _base_delay * (2 ** _attempt)
+                                logger.warning(
+                                    "Per-requirement retry "
+                                    "%d/%d after %ss: %s",
+                                    _attempt + 1, _max_retries,
+                                    _delay, str(_e)[:120],
+                                )
+                                await asyncio.sleep(_delay)
+                                continue
+                            raise
+                    if req_response is None:
+                        raise RuntimeError(
+                            "per_requirement backoff exhausted")
+
+                    # v105 P2.9: merge all submit_requirements
+                    # tool_use blocks (LLM sometimes emits multiple;
+                    # later-wins).
+                    req_data = _merge_tool_use_blocks(
+                        req_response.content, "submit_requirements",
+                    )
+                    if req_data:
+                        req_data = _unwrap_tool_input(req_data)
+                    if isinstance(req_data, dict):
+                        results = req_data.get("results", []) or []
+                    else:
+                        results = []
+
+                    missing_ids = _missing_required_req_fields(
+                        results,
+                    )
+                    if not missing_ids:
+                        break
+                    if _field_attempt >= _MAX_REQ_FIELD_RETRIES:
+                        logger.warning(
+                            "v108 T5: submit_requirements still "
+                            "missing owner/affected_files for "
+                            "%d requirement(s) after %d retries: "
+                            "%s — accepting partial data",
+                            len(missing_ids),
+                            _MAX_REQ_FIELD_RETRIES,
+                            missing_ids[:10],
                         )
                         break
-                    except Exception as _e:
-                        _lower = str(_e).lower()
-                        is_throttle = any(k in _lower for k in (
-                            "429", "rate limit", "throttl", "503",
-                            "502",
-                        ))
-                        if is_throttle and _attempt < _max_retries - 1:
-                            _delay = _base_delay * (2 ** _attempt)
-                            logger.warning(
-                                "Per-requirement retry %d/%d after "
-                                "%ss: %s",
-                                _attempt + 1, _max_retries, _delay,
-                                str(_e)[:120],
-                            )
-                            await asyncio.sleep(_delay)
+                    logger.warning(
+                        "v108 T5: submit_requirements missing "
+                        "owner/affected_files for %d req(s); "
+                        "retry %d/%d",
+                        len(missing_ids),
+                        _field_attempt + 1,
+                        _MAX_REQ_FIELD_RETRIES,
+                    )
+                    await asyncio.sleep(0.3)
+
+                if results:
+                    # Convert array to dict for downstream.
+                    # v108 T5: preserve owner + affected_files so
+                    # Roundtable can route with them (T6).
+                    per_req = {}
+                    for item in results:
+                        rid = item.get("id", "")
+                        if not rid:
                             continue
-                        raise
-                if req_response is None:
-                    raise RuntimeError(
-                        "per_requirement backoff exhausted")
-                # v105 P2.9: merge all submit_requirements tool_use
-                # blocks (LLM sometimes emits multiple; later-wins).
-                req_data = _merge_tool_use_blocks(
-                    req_response.content, "submit_requirements",
-                )
-                if req_data:
-                    req_data = _unwrap_tool_input(req_data)
-                    if isinstance(req_data, dict):
-                        results = req_data.get("results", [])
-                        if results:
-                            # Convert array to dict for downstream
-                            per_req = {}
-                            for item in results:
-                                rid = item.get("id", "")
-                                if rid:
-                                    per_req[rid] = {
-                                        "score": (
-                                            100 if item.get("passed")
-                                            else 0
-                                        ),
-                                        "passed": item.get("passed"),
-                                        "reason": item.get(
-                                            "reason", "",
-                                        ),
-                                    }
-                            data["per_requirement"] = per_req
-                            logger.info(
-                                "Per-requirement scored: %d/%d reqs",
-                                len(per_req), len(req_ids),
-                            )
+                        entry = {
+                            "score": (
+                                100 if item.get("passed") else 0
+                            ),
+                            "passed": item.get("passed"),
+                            "reason": item.get("reason", ""),
+                        }
+                        owner_val = item.get("owner")
+                        if isinstance(owner_val, str) and owner_val:
+                            entry["owner"] = owner_val
+                        af_val = item.get("affected_files")
+                        if isinstance(af_val, list) and af_val:
+                            entry["affected_files"] = [
+                                f for f in af_val
+                                if isinstance(f, str) and f
+                            ]
+                        per_req[rid] = entry
+                    data["per_requirement"] = per_req
+                    logger.info(
+                        "Per-requirement scored: %d/%d reqs "
+                        "(missing_fields=%d)",
+                        len(per_req), len(req_ids),
+                        len(missing_ids),
+                    )
             except Exception as req_exc:
                 logger.warning(
                     "Per-requirement scoring failed (%s), "
