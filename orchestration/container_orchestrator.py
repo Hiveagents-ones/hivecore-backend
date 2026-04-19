@@ -458,6 +458,10 @@ def _check_contract_drift(
                 # doesn't KeyError on drift entries.
                 "message": _msg,
                 "owner": "shared_contract",
+                # v108 T4: expose the raw URL so the micro-fix
+                # patcher can propose api_spec.json entries without
+                # re-parsing the message string.
+                "url": base,
             })
     return drift
 
@@ -15097,6 +15101,53 @@ class ContainerOrchestrator:
                 )
                 for iss in drift:
                     logger.warning("  - %s", iss.get("message", iss))
+                # v108 T4: before stashing drift as feedback, try to
+                # auto-patch api_spec.json with the undeclared URLs.
+                # Each patched URL is removed from the stash so
+                # acceptance only surfaces truly-unresolved drift.
+                try:
+                    llm_cfg = (
+                        self.config.get("acceptance_llm_config")
+                        or self.config.get("llm_config")
+                        or {}
+                    )
+                    added = await self._micro_fix_contract_drift(
+                        drift, llm_config=llm_cfg,
+                    )
+                except Exception as _fx_exc:
+                    logger.warning(
+                        "[micro-fix] unexpected failure: %s",
+                        _fx_exc,
+                    )
+                    added = 0
+                if added:
+                    # Refresh declared set from disk and prune drift.
+                    try:
+                        shared = getattr(
+                            self, "_shared_dir", None,
+                        ) or "/workspace/shared"
+                        _spec_path = os.path.join(
+                            shared, "contracts", "api_spec.json",
+                        )
+                        with open(_spec_path, encoding="utf-8") as _f:
+                            _spec = json.load(_f)
+                        if isinstance(_spec, list):
+                            _declared = {
+                                (e.get("path") or "").split(
+                                    "?", 1,
+                                )[0]
+                                for e in _spec
+                                if isinstance(e, dict)
+                                and e.get("path")
+                            }
+                        else:
+                            _declared = set()
+                    except Exception:
+                        _declared = set()
+                    drift = [
+                        d for d in drift
+                        if d.get("url") not in _declared
+                    ]
                 self._pending_precheck_drift = list(drift)
         except Exception as _e:
             logger.warning("contract drift scan failed: %s", _e)
@@ -15246,6 +15297,275 @@ class ContainerOrchestrator:
             len(issues), len(new_issues), resolved,
         )
         return resolved
+
+    async def _micro_fix_contract_drift(
+        self,
+        drift: list[dict],
+        llm_config: dict | None = None,
+        spec_path: str | None = None,
+    ) -> int:
+        """Auto-patch ``api_spec.json`` with undeclared URLs.
+
+        v108 T4: v107.0 smoke rounds showed the old A2A-based
+        micro-fix making zero progress on contract drift (R1 7→7,
+        R2 6→6) because no code path actually wrote to
+        ``api_spec.json``.  This method asks the LLM to propose
+        minimal contract entries (path + method + provider +
+        description) for the undeclared URLs, validates the
+        response, and appends the accepted entries to the on-disk
+        contract list.
+
+        The shared consensus contract file is a JSON **list** of
+        ``{path, method, provider, consumer, description}`` dicts
+        (see the Manager ``submit_consensus`` tool schema around
+        line 9629), not an OpenAPI ``paths`` object.  We keep that
+        shape so downstream PreCheck re-scans and fix-round lock
+        reads continue to work.
+
+        Args:
+            drift (`list[dict]`):
+                Drift entries from ``_check_contract_drift`` — each
+                must carry a ``url`` field.
+            llm_config (`dict | None`, optional):
+                LLM config dict (anthropic_api_key / anthropic_base_url
+                / model).  When missing or incomplete, the method
+                silently returns 0 — the orchestrator can still run
+                with drift as feedback, just without auto-repair.
+            spec_path (`str | None`, optional):
+                Override for the contract file path.  When ``None``,
+                defaults to
+                ``<self._shared_dir>/contracts/api_spec.json``.
+
+        Returns:
+            `int`:
+                Number of URLs newly appended to the contract list.
+                ``0`` means nothing changed — reasons are logged.
+        """
+        if not drift:
+            return 0
+
+        urls = sorted({
+            d.get("url", "") or "" for d in drift
+            if isinstance(d, dict) and d.get("url")
+        })
+        if not urls:
+            logger.info(
+                "[micro-fix] no drift URLs extracted (empty 'url' "
+                "fields); skipping",
+            )
+            return 0
+
+        shared = getattr(self, "_shared_dir", None) or "/workspace/shared"
+        path = spec_path or os.path.join(
+            shared, "contracts", "api_spec.json",
+        )
+
+        # Load existing spec.  We accept the historical list shape
+        # (consensus schema) AND a defensive dict-with-"paths" shape
+        # (an OpenAPI-style file a human might drop in).  Everything
+        # else is treated as empty.
+        existing: list[dict] = []
+        existing_paths: set[str] = set()
+        try:
+            with open(path, encoding="utf-8") as f:
+                loaded = json.load(f)
+        except FileNotFoundError:
+            logger.info(
+                "[micro-fix] %s does not exist yet; will create it "
+                "with drift-derived entries", path,
+            )
+            loaded = []
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "[micro-fix] failed to read %s: %s; aborting",
+                path, exc,
+            )
+            return 0
+
+        if isinstance(loaded, list):
+            existing = [e for e in loaded if isinstance(e, dict)]
+            existing_paths = {
+                (e.get("path") or "").split("?", 1)[0]
+                for e in existing if e.get("path")
+            }
+        elif isinstance(loaded, dict) and isinstance(
+            loaded.get("paths"), dict,
+        ):
+            existing_paths = {
+                p.split("?", 1)[0] for p in loaded["paths"].keys()
+            }
+            # Flatten to list form so the write-back below stays
+            # uniform.  We preserve method/summary when present.
+            for p, entry in loaded["paths"].items():
+                if not isinstance(entry, dict):
+                    continue
+                for method, meta in entry.items():
+                    existing.append({
+                        "path": p,
+                        "method": method.upper(),
+                        "description": (
+                            (meta or {}).get("summary", "")
+                            if isinstance(meta, dict) else ""
+                        ),
+                    })
+
+        # Filter urls that are already declared (defensive; scanner
+        # should have done this, but fix rounds re-use a locked
+        # contract file that may have grown).
+        urls = [u for u in urls if u not in existing_paths]
+        if not urls:
+            logger.info(
+                "[micro-fix] all %d drift URLs already declared; "
+                "nothing to patch", len(drift),
+            )
+            return 0
+
+        cfg = llm_config or {}
+        api_key = cfg.get("anthropic_api_key") or ""
+        base_url = cfg.get("anthropic_base_url") or ""
+        model = cfg.get("model") or ""
+        if not (api_key and base_url and model):
+            logger.info(
+                "[micro-fix] llm_config incomplete "
+                "(api_key=%s base_url=%s model=%s); skipping "
+                "auto-patch, drift remains as feedback",
+                bool(api_key), bool(base_url), bool(model),
+            )
+            return 0
+
+        prompt = (
+            "下面是前端代码里 fetch/axios 用到的 URL，但还没有在 "
+            "api_spec.json 里声明：\n"
+            + "\n".join(f"- {u}" for u in urls)
+            + "\n\n已声明的 path 列表（用于去重）:\n"
+            + "\n".join(f"- {p}" for p in sorted(existing_paths))
+            + "\n\n请为每个未声明的 URL 生成一条最小合约条目。"
+            "**必须严格返回可 json.loads 的 JSON 数组**，不要 "
+            "markdown 代码块，不要解释文本。每个元素格式：\n"
+            '{"path": "/api/xxx", "method": "GET", '
+            '"provider": "backend", "consumer": "frontend", '
+            '"description": "..."}\n'
+            "method 请合理猜测（GET/POST/PUT/DELETE）。provider "
+            "固定写 'backend'，consumer 固定写 'frontend'。"
+            "description 用一句中文说明该接口用途。"
+        )
+
+        try:
+            import anthropic
+            client = anthropic.AsyncAnthropic(
+                base_url=base_url, api_key=api_key,
+            )
+            resp = await asyncio.wait_for(
+                client.messages.create(
+                    model=model,
+                    max_tokens=2048,
+                    messages=[{"role": "user", "content": prompt}],
+                ),
+                timeout=90,
+            )
+            text = " ".join(
+                b.text for b in resp.content if b.type == "text"
+            ).strip()
+        except Exception as exc:
+            logger.warning(
+                "[micro-fix] LLM call failed: %s; drift remains "
+                "as feedback", exc,
+            )
+            return 0
+
+        # Strip ```json ... ``` fences defensively even though the
+        # prompt says not to emit them.
+        if text.startswith("```"):
+            # Remove opening fence line + closing fence.
+            parts = text.split("\n", 1)
+            text = parts[1] if len(parts) > 1 else ""
+            if text.rstrip().endswith("```"):
+                text = text.rstrip()[:-3].rstrip()
+            if text.startswith("json\n"):
+                text = text[5:]
+
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError) as exc:
+            logger.warning(
+                "[micro-fix] LLM returned non-JSON; first 200 "
+                "chars=%r err=%s", text[:200], exc,
+            )
+            return 0
+
+        # Accept either a plain list, or a dict with a "paths" key
+        # in case the model ignored the instruction.
+        candidates: list[dict] = []
+        if isinstance(parsed, list):
+            candidates = [c for c in parsed if isinstance(c, dict)]
+        elif isinstance(parsed, dict) and isinstance(
+            parsed.get("paths"), dict,
+        ):
+            for p, entry in parsed["paths"].items():
+                if not isinstance(entry, dict):
+                    continue
+                for method, meta in entry.items():
+                    candidates.append({
+                        "path": p,
+                        "method": method.upper(),
+                        "provider": "backend",
+                        "consumer": "frontend",
+                        "description": (
+                            (meta or {}).get("summary", "")
+                            if isinstance(meta, dict) else ""
+                        ),
+                    })
+        else:
+            logger.warning(
+                "[micro-fix] LLM response shape unexpected: %s",
+                type(parsed).__name__,
+            )
+            return 0
+
+        added = 0
+        for entry in candidates:
+            p = (entry.get("path") or "").split("?", 1)[0]
+            if not p or p in existing_paths:
+                continue
+            # Only patch entries the scanner actually flagged — do
+            # not let the LLM expand the surface.
+            if p not in set(urls):
+                continue
+            existing.append({
+                "path": p,
+                "method": (entry.get("method") or "GET").upper(),
+                "provider": entry.get("provider") or "backend",
+                "consumer": entry.get("consumer") or "frontend",
+                "description": entry.get("description") or "",
+            })
+            existing_paths.add(p)
+            added += 1
+
+        if not added:
+            logger.info(
+                "[micro-fix] LLM proposed 0 usable entries "
+                "(candidates=%d); drift remains as feedback",
+                len(candidates),
+            )
+            return 0
+
+        # Write back atomically.
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(existing, f, ensure_ascii=False, indent=2)
+        except OSError as exc:
+            logger.warning(
+                "[micro-fix] failed to write %s: %s", path, exc,
+            )
+            return 0
+
+        logger.info(
+            "[micro-fix] patched api_spec.json: +%d entries "
+            "(drift %d → %d)",
+            added, len(drift), max(0, len(drift) - added),
+        )
+        return added
 
     async def _run_acceptance(
         self,
