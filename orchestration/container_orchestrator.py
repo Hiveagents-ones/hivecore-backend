@@ -98,6 +98,144 @@ def _canonicalize_agent_id(aid: str) -> str:
     return re.sub(r"\d+$", "", (aid or "").strip()).lower()
 
 
+# ─────────────────────────────────────────────────────────────
+# P0.2 tech-stack conflict resolver (v101)
+#
+# When R4.5a rejects a plan 3 times because an agent insists on a
+# non-consensus framework (Vue vs React, etc.), we used to
+# "proceed with warning" — letting a wrong-stack plan enter
+# execution.  Now we rewrite the low-priority agent's plan JSON
+# against the high-priority agent's authoritative stack.
+#
+# Priority source: agent config "role" (code-backend > code-frontend
+# > design > qa).  Functionality outranks presentation.
+# ─────────────────────────────────────────────────────────────
+
+AGENT_ROLE_PRIORITY: dict[str, int] = {
+    "code-backend": 0,
+    "code-frontend": 1,
+    "design": 2,
+    "qa": 3,
+    "test": 3,
+}
+
+# Language-level stack renames.  Keys are source-token substrings in
+# plan JSON (file paths, command args, etc.); values are targets.
+# Add sparingly — every entry is a special case that costs review.
+STACK_MAPPING: dict[tuple[str, str], dict[str, str]] = {
+    ("vue", "react"): {
+        ".vue": ".jsx",
+        "vue-router": "react-router-dom",
+        "vuex": "redux",
+        "pinia": "zustand",
+        "vue-cli-service": "vite",
+        "@vue/cli": "@vitejs/plugin-react",
+        "createApp": "createRoot",
+    },
+    ("react", "vue"): {
+        ".jsx": ".vue",
+        ".tsx": ".vue",
+        "react-router-dom": "vue-router",
+        "redux": "vuex",
+        "zustand": "pinia",
+        "createRoot": "createApp",
+    },
+}
+
+
+def _agent_priority(role: str) -> int:
+    """Lower number = higher priority.  Unknown roles default to
+    the lowest priority (9) so well-known roles always win."""
+    return AGENT_ROLE_PRIORITY.get((role or "").lower(), 9)
+
+
+def _detect_plan_stack(plan: dict) -> str:
+    """Infer the framework a plan is written against by looking at
+    file extensions and dependency names in its subtasks.  Returns
+    a short token like 'vue' / 'react' / '' (unknown)."""
+    blob = ""
+    for st in (plan.get("subtasks") or []):
+        blob += " ".join(st.get("files") or []) + " "
+        blob += (st.get("description") or "") + " "
+    blob = blob.lower()
+    if ".vue" in blob or "vue-router" in blob or "pinia" in blob:
+        return "vue"
+    if ".jsx" in blob or ".tsx" in blob or "react-router" in blob:
+        return "react"
+    return ""
+
+
+def _rewrite_plan_stack(
+    plan: dict, from_stack: str, to_stack: str,
+) -> dict:
+    """Return a new plan with all stack tokens swapped from_stack →
+    to_stack.  Only swaps tokens in STACK_MAPPING; untouched tokens
+    stay.  Non-destructive: returns a new dict, doesn't mutate
+    input."""
+    mapping = STACK_MAPPING.get((from_stack, to_stack))
+    if not mapping:
+        return plan  # no rewrite table available
+    import copy
+    new_plan = copy.deepcopy(plan)
+    for st in (new_plan.get("subtasks") or []):
+        # rewrite file list
+        new_files = []
+        for f in st.get("files", []):
+            for src, dst in mapping.items():
+                if src in f:
+                    f = f.replace(src, dst)
+            new_files.append(f)
+        st["files"] = new_files
+        # rewrite description (best-effort; agent will see the diff
+        # in next prompt and can fill real implementation details)
+        desc = st.get("description", "")
+        for src, dst in mapping.items():
+            desc = desc.replace(src, dst)
+        st["description"] = desc
+    return new_plan
+
+
+def _resolve_stack_conflict(
+    plans: dict[str, dict],
+    agent_configs: list[dict],
+) -> tuple[dict[str, dict], list[str]]:
+    """Detect and resolve tech-stack conflict across a set of plans.
+
+    Returns (possibly-rewritten plans dict, list of override logs).
+    Empty log list = no conflict / no rewrite needed.
+    """
+    # 1. Build agent_id → role → priority map
+    role_map = {c["agent_id"]: c.get("role", "") for c in agent_configs}
+    pri_map = {aid: _agent_priority(r) for aid, r in role_map.items()}
+
+    # 2. Infer each plan's stack
+    stacks = {aid: _detect_plan_stack(p) for aid, p in plans.items()}
+    non_empty = {aid: s for aid, s in stacks.items() if s}
+    if len(set(non_empty.values())) <= 1:
+        return plans, []  # zero or one stack in use — no conflict
+
+    # 3. Pick authoritative stack: highest-priority agent wins
+    authoritative_aid = min(non_empty, key=lambda a: pri_map.get(a, 9))
+    authoritative_stack = non_empty[authoritative_aid]
+
+    # 4. Rewrite lower-priority agents' plans
+    logs: list[str] = []
+    out = dict(plans)
+    for aid, stack in non_empty.items():
+        if stack == authoritative_stack:
+            continue
+        out[aid] = _rewrite_plan_stack(
+            plans[aid], stack, authoritative_stack,
+        )
+        logs.append(
+            f"Tech stack override: {aid} plan rewritten "
+            f"{stack} → {authoritative_stack} "
+            f"(authority: {authoritative_aid} role="
+            f"{role_map.get(authoritative_aid, '?')})"
+        )
+    return out, logs
+
+
 def _infer_repo_category(repo: dict) -> str:
     """Infer a repo's deployable category from its name/framework.
 
