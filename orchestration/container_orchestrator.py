@@ -152,6 +152,30 @@ def _sanitize_repos_for_java(repos: list[dict]) -> list[dict]:
     return out
 
 
+# v103 #3: parse CollectURLs summary for service_name → actual_port.
+# Matches lines like "  backend alive at port 3014 (http://...)".
+# Used by PreCheck to distinguish "service drifted port" from
+# "service genuinely unreachable" so error messages are actionable.
+def _parse_alive_ports_from_collect_output(
+    collect_text: str | None,
+) -> dict[str, int]:
+    """Return {service_name: actual_port} from CollectURLs summary."""
+    if not collect_text:
+        return {}
+    import re
+    pattern = re.compile(
+        r"^\s*(\S+)\s+alive at port\s+(\d+)\b",
+        re.MULTILINE,
+    )
+    out: dict[str, int] = {}
+    for m in pattern.finditer(collect_text):
+        try:
+            out[m.group(1)] = int(m.group(2))
+        except ValueError:
+            continue
+    return out
+
+
 def _extract_hints_from_action_items(
     regressed_reqs: list[str],
     action_items: dict,
@@ -14163,17 +14187,50 @@ class ContainerOrchestrator:
                     proc.communicate(), timeout=10,
                 )
                 if proc.returncode != 0:
-                    issues.append({
-                        "type": "port_unreachable",
-                        "service": name,
-                        "port": port,
-                        "agents": agents,
-                        "message": (
-                            f"服务 {name} 在端口 {port} 不可达。"
-                            f"请检查服务是否启动在正确的端口。"
-                            f"共识要求端口: {port}"
-                        ),
-                    })
+                    # v103 #3: distinguish drift from unreachable.
+                    # Ask CollectURLs whether the service is alive on
+                    # a different port.  If so, emit port_drifted
+                    # (actionable: agent must migrate) instead of
+                    # a plain unreachable.
+                    try:
+                        collect_text = (
+                            await self._collect_agent_service_urls()
+                            or ""
+                        )
+                    except Exception:
+                        collect_text = ""
+                    alive_ports = (
+                        _parse_alive_ports_from_collect_output(
+                            collect_text,
+                        )
+                    )
+                    actual = alive_ports.get(name)
+                    if actual and actual != port:
+                        issues.append({
+                            "type": "port_drifted",
+                            "service": name,
+                            "declared_port": port,
+                            "actual_port": actual,
+                            "agents": agents,
+                            "message": (
+                                f"服务 {name} 漂移：约定 {port}, "
+                                f"实际运行在 {actual}。请 "
+                                f"`fuser -k {actual}/tcp` 并改为 "
+                                f"监听 {port}。"
+                            ),
+                        })
+                    else:
+                        issues.append({
+                            "type": "port_unreachable",
+                            "service": name,
+                            "port": port,
+                            "agents": agents,
+                            "message": (
+                                f"服务 {name} 在端口 {port} 不可达。"
+                                f"请检查服务是否启动在正确的端口。"
+                                f"共识要求端口: {port}"
+                            ),
+                        })
                 else:
                     logger.info(
                         "[PreCheck] %s :%d OK", name, port,
@@ -14210,16 +14267,48 @@ class ContainerOrchestrator:
                         except Exception:
                             pass
             except Exception as exc:
-                issues.append({
-                    "type": "port_unreachable",
-                    "service": name,
-                    "port": port,
-                    "agents": agents,
-                    "message": (
-                        f"服务 {name} 在端口 {port} 连接失败: "
-                        f"{type(exc).__name__}"
-                    ),
-                })
+                # v103 #3: same drift-vs-unreachable distinction as the
+                # rc!=0 branch above.  Connection errors on the declared
+                # port may coexist with the service alive on a drifted
+                # port — prefer the actionable message.
+                try:
+                    collect_text = (
+                        await self._collect_agent_service_urls()
+                        or ""
+                    )
+                except Exception:
+                    collect_text = ""
+                alive_ports = (
+                    _parse_alive_ports_from_collect_output(
+                        collect_text,
+                    )
+                )
+                actual = alive_ports.get(name)
+                if actual and actual != port:
+                    issues.append({
+                        "type": "port_drifted",
+                        "service": name,
+                        "declared_port": port,
+                        "actual_port": actual,
+                        "agents": agents,
+                        "message": (
+                            f"服务 {name} 漂移：约定 {port}, "
+                            f"实际运行在 {actual}。请 "
+                            f"`fuser -k {actual}/tcp` 并改为 "
+                            f"监听 {port}。"
+                        ),
+                    })
+                else:
+                    issues.append({
+                        "type": "port_unreachable",
+                        "service": name,
+                        "port": port,
+                        "agents": agents,
+                        "message": (
+                            f"服务 {name} 在端口 {port} 连接失败: "
+                            f"{type(exc).__name__}"
+                        ),
+                    })
 
         # Check api_contracts paths
         # v97 lift 10-cap: 404 on any contract path is a
