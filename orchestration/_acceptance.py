@@ -3740,6 +3740,61 @@ const {{ chromium }} = require('playwright');
                 hits.append(label)
         return hits
 
+    @staticmethod
+    def _ux_tool_errors(ux_report: str) -> list[str]:
+        """v106 T4a — classify UX validator tool failures.
+
+        Playwright/chromium crashes, browser disconnects, MCP call
+        errors etc. are **validator** failures, not real user-visible
+        blockers.  Historically any of these strings landed in the
+        generic blocker list and clamped ``ux_score`` to 0.40, which
+        understates delivery quality when the validator itself is the
+        thing that broke.
+
+        Returned labels are used by ``_recalculate_score`` to decide
+        whether a blocker is real (clamp) or tool-shaped (annotate,
+        do not clamp).
+        """
+        if not ux_report:
+            return []
+        text = ux_report.lower()
+        flags = {
+            "browser_crashed": (
+                "browser has been closed",
+                "browser has disconnected",
+                "target page, context or browser has been closed",
+                "browser closed unexpectedly",
+                "chromium crashed",
+                "chromium exited",
+            ),
+            "playwright_timeout": (
+                "playwright timeout",
+                "browser_navigate timeout",
+                "navigation timeout of",
+                "timeout 30000ms exceeded",
+            ),
+            "mcp_error": (
+                "mcp tool error",
+                "mcp__playwright__browser_",
+                "mcp call failed",
+            ),
+            "session_closed": (
+                "session closed",
+                "target closed",
+                "context closed",
+            ),
+            "dns_refused": (
+                "err_connection_refused",
+                "connection refused",
+                "err_name_not_resolved",
+            ),
+        }
+        hits: list[str] = []
+        for label, tokens in flags.items():
+            if any(t in text for t in tokens):
+                hits.append(label)
+        return hits
+
     def _recalculate_score(
         self,
         acceptance: dict[str, Any],
@@ -3939,8 +3994,18 @@ const {{ chromium }} = require('playwright');
         # functionality), cap ux_score and force the status down.
         # A user-visible failure is not something that can be averaged
         # away by a glowing code review.
+        #
+        # v106 T4a — exception: when the UX report ONLY contains
+        # validator tool errors (chromium crashed, Playwright timeout,
+        # MCP session closed, DNS refused etc.) and no real blockers,
+        # do NOT clamp.  The delivery may actually be fine and the
+        # validator is the broken thing — annotate so the operator can
+        # re-run the UX pass.
         ux_blockers = (
             AcceptanceValidator._ux_has_blocking_issues(ux_report)
+        )
+        ux_tool_errors = (
+            AcceptanceValidator._ux_tool_errors(ux_report)
         )
         if ux_blockers:
             ux_score = min(ux_score, 0.40)
@@ -3954,6 +4019,11 @@ const {{ chromium }} = require('playwright');
             elif have_ux:
                 overall = 0.6 * ux_score + 0.4 * req_avg
             acceptance["ux_blocking_issues"] = ux_blockers
+        elif ux_tool_errors:
+            # No real blocker but validator hit a tool error — do not
+            # clamp, but mark the report so downstream knows the UX
+            # score is less reliable and a re-run may be warranted.
+            acceptance["ux_validator_tool_errors"] = ux_tool_errors
 
         # Completion-ratio gate.  Without this, a round that ships
         # only half of its subtasks (e.g. frontend built, backend
