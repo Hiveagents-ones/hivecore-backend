@@ -181,10 +181,11 @@ def test_drift_alone_does_not_trigger_precheck_fail_early():
 
 
 def test_real_blocking_issue_still_triggers_env_failed_path():
-    """Regression guard: genuine issues (port_unreachable,
-    health_unreachable, api_unreachable) must STILL populate the
-    returned list so the caller's env_failed short-circuit can fire.
-    Only contract_drift is demoted.
+    """Regression guard: genuine env issues (port_unreachable,
+    health_unreachable) must STILL populate the returned list so
+    the caller's env_failed short-circuit can fire. Code-quality
+    issues (contract_drift, api_unreachable) are demoted to
+    non-blocking stashes after v108 T3 / v108.1.
     """
     from orchestration.container_orchestrator import (
         ContainerOrchestrator,

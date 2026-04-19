@@ -15015,12 +15015,18 @@ class ContainerOrchestrator:
                     })
 
         # Check api_contracts paths
-        # v97 lift 10-cap: 404 on any contract path is a
-        # "route not registered" signal — agent can't detect this by
-        # reading server logs (Express default 404 is silent),
-        # PreCheck is the only layer that exposes it. Scan ALL
-        # contracts so missing route issues surface explicitly rather
-        # than showing up as "acceptance failed, reason unclear".
+        # v108.1: api_unreachable demoted from blocking issue to
+        # non-blocking warning + stash (same pattern as T3 drift).
+        # Rationale: v108.0 smoke looped 3x env_failed because a
+        # backend code bug returned non-2xx on /api/*, micro-fix
+        # could not resolve (real code bug, not env issue), agent
+        # fix response=False, PreCheck env_failed → LLM never ran.
+        # Route registration / handler correctness is a code-quality
+        # concern the LLM Acceptance layer should judge, not an
+        # environment blocker. Real env problems (port unreachable,
+        # health endpoint 4xx) remain in ``issues`` above.
+        self._pending_precheck_api_errors = []
+        api_errors = []
         for contract in contracts:
             path = contract.get("path", "")
             method = contract.get("method", "GET").upper()
@@ -15048,7 +15054,7 @@ class ContainerOrchestrator:
                     proc.communicate(), timeout=10,
                 )
                 if proc.returncode != 0:
-                    issues.append({
+                    api_errors.append({
                         "type": "api_unreachable",
                         "service": provider,
                         "path": path,
@@ -15067,6 +15073,16 @@ class ContainerOrchestrator:
                     })
             except Exception:
                 pass
+        if api_errors:
+            logger.warning(
+                "[PreCheck] api contracts: %d path(s) returned "
+                "non-2xx - deferred to acceptance feedback "
+                "(non-blocking, continue to acceptance)",
+                len(api_errors),
+            )
+            for iss in api_errors:
+                logger.warning("  - %s", iss.get("message", iss))
+            self._pending_precheck_api_errors = api_errors
 
         # v104 #7-A: contract drift detection.  Grep frontend code
         # for fetch/axios URLs and flag any not in consensus
