@@ -15,9 +15,17 @@ def test_claude_md_contains_self_verify_section():
 
 
 def test_claude_md_contains_curl_loop():
-    """Self-verify must be a concrete jq+curl loop the agent can run."""
+    """Self-verify must be a concrete jq+curl loop the agent can run.
+
+    The jq expression must handle BOTH list-shape and OpenAPI-shape
+    api_spec.json. A silent regression to the old broken
+    `.paths[].path` (which matched neither shape) must fail this test.
+    """
     assert "jq" in CLAUDE_MD
-    assert ".paths[]" in CLAUDE_MD or ".paths[].path" in CLAUDE_MD
+    assert "type == \"array\"" in CLAUDE_MD, (
+        "jq expression must branch on type == \"array\" to handle "
+        "both list-shape and OpenAPI-shape api_spec.json"
+    )
     assert "http_code" in CLAUDE_MD
 
 
