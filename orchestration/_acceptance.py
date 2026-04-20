@@ -658,6 +658,56 @@ def _missing_required_req_fields(
 _MAX_REQ_FIELD_RETRIES = 3
 
 
+def _format_precheck_hints(
+    drift: list | None,
+    api_errs: list | None,
+) -> str:
+    """Build a prompt-appendable block from v108 T3 drift stash and
+    v108.1 api_unreachable stash.
+
+    Returns empty string when both inputs are empty or None. Caps each
+    list at 20 entries to avoid blowing the LLM context window when
+    PreCheck surfaces many signals.
+
+    Args:
+        drift (``list | None``):
+            ``self._pending_precheck_drift`` from the orchestrator —
+            each entry is a dict with at least a ``message`` key.
+        api_errs (``list | None``):
+            ``self._pending_precheck_api_errors`` — same shape as drift.
+
+    Returns:
+        ``str``:
+            Appendable Chinese block ready to concatenate to the LLM
+            scoring prompt, or ``""`` if there's nothing to add.
+    """
+    drift = drift or []
+    api_errs = api_errs or []
+    if not drift and not api_errs:
+        return ""
+    lines: list[str] = ["", "## PreCheck 已知信号（评分时请参考）"]
+    if drift:
+        lines.append("### 前端 fetch 未声明（contract drift）:")
+        for d in drift[:20]:
+            msg = (
+                d.get("message") if isinstance(d, dict) else None
+            ) or str(d)
+            lines.append(f"- {msg}")
+    if api_errs:
+        lines.append("### 后端路由返回错误（api_unreachable）:")
+        for e in api_errs[:20]:
+            msg = (
+                e.get("message") if isinstance(e, dict) else None
+            ) or str(e)
+            lines.append(f"- {msg}")
+    lines.append("")
+    lines.append(
+        "这些不是环境问题，是 code 层问题；在 per_requirement "
+        "评分时把相关 requirement 扣分并写入 action_items。",
+    )
+    return "\n".join(lines)
+
+
 def _route_action_item(
     rdata: dict,
     ownership_map: dict[str, str],
@@ -3482,6 +3532,19 @@ const {{ chromium }} = require('playwright');
             "based on pass rate.\n"
         )
 
+        # v109 E: inject PreCheck hints so scoring LLM sees drift /
+        # api_unreachable signals that PreCheck captured but didn't
+        # block on.  Empty stashes leave prompt unchanged.
+        _v109_drift = getattr(
+            self, "_pending_precheck_drift", [],
+        ) or []
+        _v109_api_errs = getattr(
+            self, "_pending_precheck_api_errors", [],
+        ) or []
+        scoring_prompt += _format_precheck_hints(
+            _v109_drift, _v109_api_errs,
+        )
+
         try:
             import anthropic
 
@@ -3610,6 +3673,18 @@ const {{ chromium }} = require('playwright');
                     "- `affected_files`: at least one "
                     "workspace-relative file path that the fix will "
                     "touch.  No empty arrays.\n"
+                )
+                # v109 E: same PreCheck hints injected into
+                # submit_requirements prompt — this is the one that
+                # decides per-requirement pass/fail + action_items.
+                _v109_drift2 = getattr(
+                    self, "_pending_precheck_drift", [],
+                ) or []
+                _v109_api_errs2 = getattr(
+                    self, "_pending_precheck_api_errors", [],
+                ) or []
+                base_req_prompt += _format_precheck_hints(
+                    _v109_drift2, _v109_api_errs2,
                 )
                 _max_retries = 5
                 _base_delay = 5
@@ -3769,6 +3844,13 @@ const {{ chromium }} = require('playwright');
                     "continuing with overall score only",
                     req_exc,
                 )
+
+            # v109 E: clear PreCheck stashes now that acceptance has
+            # consumed them.  Leaving them would cause drift / api
+            # errors to be re-injected into next round's prompt even
+            # after the agents fixed them.
+            self._pending_precheck_drift = []
+            self._pending_precheck_api_errors = []
 
             return data
 
