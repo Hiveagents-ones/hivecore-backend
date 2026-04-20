@@ -1312,6 +1312,21 @@ class AcceptanceValidator:
         # Post-process per_requirement results
         self._post_process_per_requirement(acceptance)
 
+        # v112: Mock 实现分数×0.5（鼓励 agents 改真 API）。只对
+        # passed=True 的 Mock 扣分 —— failed 的 Mock 本就是 0 分，
+        # 不需要重算。LLM 在 submit_requirements 里通过
+        # is_mock_fallback 字段标记；mock_penalty_applied 作为审计
+        # 标志便于事后追溯。
+        _per_req_for_mock = acceptance.get("per_requirement", {}) or {}
+        for _rid, _rdata in _per_req_for_mock.items():
+            if not isinstance(_rdata, dict):
+                continue
+            if _rdata.get("is_mock_fallback") and _rdata.get("passed"):
+                _original = _rdata.get("score", 1.0)
+                if isinstance(_original, (int, float)):
+                    _rdata["score"] = _original * 0.5
+                    _rdata["mock_penalty_applied"] = True
+
         # Record completion ratio so the score gate can see it.
         try:
             tb = self.task_board
@@ -3556,6 +3571,24 @@ const {{ chromium }} = require('playwright');
                                         "requirement (at least one)."
                                     ),
                                 },
+                                # v112: Mock 惩罚 — LLM 标记实现是
+                                # 桩/Mock，_post_process 会把分数 ×0.5
+                                # 打破 best 被 Mock 锁死的天花板。
+                                "is_mock_fallback": {
+                                    "type": "boolean",
+                                    "description": (
+                                        "v112: Set true ONLY when "
+                                        "the implementation is a "
+                                        "stub/mock: returns "
+                                        "hardcoded arrays, reads "
+                                        "from apiMock.ts / "
+                                        "mockData.json, or contains "
+                                        "TODO/FIXME pointing to a "
+                                        "'real API'. Do NOT mark "
+                                        "true just because the data "
+                                        "looks simple."
+                                    ),
+                                },
                             },
                             "required": [
                                 "id", "passed", "reason",
@@ -3607,6 +3640,14 @@ const {{ chromium }} = require('playwright');
             "文件路径到 fatal_files。否则留空 []。\n"
             "不要列\"功能未实现\"类的文件 —— 那是要补的内容，"
             "不是 fatal。\n"
+            "\n## Mock 识别（v112）\n"
+            "以下情况必须将 is_mock_fallback=true：\n"
+            "- 接口返回硬编码数组/对象（`return [{id:1,...}, {id:2,...}]`）\n"
+            "- 数据来自 apiMock.ts / mockData.{ts,js,json} / `__mocks__/`\n"
+            "- 代码含 TODO / FIXME 指向 'real API' / 'backend endpoint'\n"
+            "- 前端 Vite mock middleware（vite.config 的 mockApi 插件）\n"
+            "- 后端 route handler 内写死的 `res.json([...])` 常量\n"
+            "不要仅因数据结构简单就标 true —— 真实业务数据也可能简单。\n"
         )
 
         # v109 E: inject PreCheck hints so scoring LLM sees drift /
