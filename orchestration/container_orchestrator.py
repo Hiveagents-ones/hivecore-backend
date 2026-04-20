@@ -5002,6 +5002,24 @@ class ContainerOrchestrator:
                                 _reinstall_if_package_json_changed(list(self.workspace.iter_repo_dirs(cd)))  # v112
                             _consecutive_regressions += 1
                             _selective_no_progress = 0
+                            # v112: 同 v111 fallback — 升级后 _consec_reg
+                            # 累积到 3 触发 early-stop
+                            if _consecutive_regressions >= 3:
+                                logger.warning(
+                                    "[v112] 3 consecutive regressions after "
+                                    "selective escalation — stopping early. "
+                                    "Delivering best round %d (%.0f%%)",
+                                    _best_round, _best_score * 100,
+                                )
+                                if _best_result:
+                                    deliver = _best_result
+                                    deliver_score = _best_score
+                                    is_deliverable = deliver_score >= 0.5
+                                    final_result.update({
+                                        "success": is_deliverable,
+                                        **deliver,
+                                    })
+                                break
                     else:
                         # Fallback: empty fatal_files OR > 10 → original
                         # global revert behavior unchanged.

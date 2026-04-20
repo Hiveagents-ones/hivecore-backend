@@ -48,3 +48,24 @@ def test_best_update_resets_counter():
     assert "_selective_no_progress = 0" in chunk, (
         "v112: best-update path must reset _selective_no_progress"
     )
+
+
+def test_escalation_block_triggers_early_stop_at_3_regressions():
+    """Escalation 块内必须有 early-stop 触发 (_consecutive_regressions >= 3)。"""
+    src = inspect.getsource(co)
+    pos = src.find("_selective_no_progress >= 3")
+    assert pos > 0
+    # Within 3000 chars after the threshold check, must contain a
+    # _consecutive_regressions >= 3 check that mirrors v111 fallback's
+    # early-stop pattern (Delivering best + break).
+    chunk = src[pos:pos + 3000]
+    assert "_consecutive_regressions >= 3" in chunk, (
+        "v112: escalation must check _consecutive_regressions >= 3 "
+        "for early-stop"
+    )
+    assert "Delivering best" in chunk, (
+        "v112: escalation early-stop must log 'Delivering best ...'"
+    )
+    assert "break" in chunk, (
+        "v112: escalation early-stop must break round loop"
+    )
