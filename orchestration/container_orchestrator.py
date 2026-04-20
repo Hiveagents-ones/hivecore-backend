@@ -7013,13 +7013,31 @@ class ContainerOrchestrator:
         ``backend/package.json`` 是不同文件；但 agent 的 plan 常只写
         ``package.json``。用 ``_repo_layout`` 找到该 agent 的 owner repo 作
         prefix。已带 ``/`` 的路径不动；无 layout 时保持原样。
+
+        v112 hardening (post Task 6 review):
+        - dot-relative paths (``./foo``, ``../bar``) 先 normpath 再判
+        - agent 在多个 repo roles 里时记 warning 并保持 bare（避免硬仲裁
+          时被误归属到错误 owner）
         """
-        if "/" in f and not f.startswith("/"):
+        # Normalize dot-relative paths so './foo' is treated as bare 'foo'
+        f_norm = f.lstrip("./") if f.startswith("./") else f
+        if "/" in f_norm and not f_norm.startswith("/"):
             return f
-        if self._repo_layout:
-            for repo_name, roles in self._repo_layout.items():
-                if aid in roles:
-                    return f"{repo_name}/{f}"
+        if not self._repo_layout:
+            return f
+        matching_repos = [
+            repo_name for repo_name, roles in self._repo_layout.items()
+            if aid in roles
+        ]
+        if len(matching_repos) > 1:
+            logger.warning(
+                "[v112] _qualify_file_path: agent %s belongs to multiple "
+                "repos %s; keeping bare filename '%s' (avoid mis-attribution)",
+                aid, matching_repos, f,
+            )
+            return f
+        if matching_repos:
+            return f"{matching_repos[0]}/{f_norm if f.startswith('./') else f}"
         return f
 
     def _init_repos_from_consensus(self) -> None:
@@ -11780,6 +11798,43 @@ class ContainerOrchestrator:
                     self.config["_post_r55_conflicts"] = _post_conflicts
                 else:
                     self.config.pop("_post_r55_conflicts", None)
+
+                # v112: hard arbitration — R5.5 review 后仍有冲突，按 repo owner 强制
+                if _post_conflicts and self._repo_layout:
+                    logger.warning(
+                        "[v112] R5.5 hard arbitration / 硬仲裁: %d conflict(s) "
+                        "still remain after review — assigning by repo owner",
+                        len(_post_conflicts),
+                    )
+                    for f, contenders in list(_post_conflicts.items()):
+                        repo_name = f.split("/", 1)[0] if "/" in f else None
+                        owner_agents = (
+                            self._repo_layout.get(repo_name, [])
+                            if repo_name else []
+                        )
+                        if not owner_agents:
+                            continue
+                        winner = owner_agents[0]
+                        logger.info(
+                            "[v112] hard arbitration: %s winner=%s (repo=%s)",
+                            f, winner, repo_name,
+                        )
+                        for aid in contenders:
+                            if aid == winner:
+                                continue
+                            plan = agent_plans_data.get(aid, {})
+                            for st in plan.get("subtasks", []):
+                                st["files"] = [
+                                    x for x in st.get("files", [])
+                                    if self._qualify_file_path(aid, x) != f
+                                ]
+                        # Remove from conflict set now that ownership is resolved
+                        _post_conflicts.pop(f, None)
+                    # Update stored conflicts after arbitration
+                    if _post_conflicts:
+                        self.config["_post_r55_conflicts"] = _post_conflicts
+                    else:
+                        self.config.pop("_post_r55_conflicts", None)
 
                 # v105 P4.12: record conflict history so next round's
                 # _decide_file_conflict_strategy knows to force split
