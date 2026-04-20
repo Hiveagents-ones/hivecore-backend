@@ -579,6 +579,56 @@ def _decide_file_conflict_strategy(
     return "cowrite"
 
 
+def _reinstall_if_package_json_changed(
+    repo_dirs: list[str],
+) -> None:
+    """v112: revert 后若 package.json / lock file 变了自动 npm ci.
+
+    Checks ``git diff HEAD@{1} --name-only`` — the pre-revert checkout
+    point — and runs ``npm ci`` or ``pnpm install`` inside each repo
+    where the lockfile diverged.  Failures are logged but do not abort.
+    """
+    import subprocess
+    for repo_dir in repo_dirs:
+        try:
+            diff = subprocess.run(
+                ["git", "diff", "HEAD@{1}", "--name-only"],
+                cwd=repo_dir, capture_output=True, text=True, timeout=10,
+            )
+            changed = set((diff.stdout or "").strip().split("\n"))
+        except Exception as e:
+            logger.warning(
+                "[v112] git diff failed in %s: %s", repo_dir, e,
+            )
+            continue
+        needs_install = any(
+            f in changed for f in (
+                "package.json", "package-lock.json",
+                "pnpm-lock.yaml", "yarn.lock",
+            )
+        )
+        if not needs_install:
+            continue
+        if os.path.isfile(os.path.join(repo_dir, "pnpm-lock.yaml")):
+            cmd = ["pnpm", "install", "--frozen-lockfile"]
+        elif os.path.isfile(os.path.join(repo_dir, "package-lock.json")):
+            cmd = ["npm", "ci", "--ignore-scripts"]
+        else:
+            continue
+        try:
+            subprocess.run(
+                cmd, cwd=repo_dir, capture_output=True,
+                timeout=180,
+            )
+            logger.info(
+                "[v112] Reinstalled deps in %s after revert", repo_dir,
+            )
+        except Exception as e:
+            logger.warning(
+                "[v112] Reinstall failed in %s: %s", repo_dir, e,
+            )
+
+
 def _extract_hints_from_action_items(
     regressed_reqs: list[str],
     action_items: dict,
@@ -4915,6 +4965,7 @@ class ContainerOrchestrator:
                                             )
                                 except Exception:
                                     pass
+                                _reinstall_if_package_json_changed([repo_dir])  # v112
                             if reverted_in_any_repo:
                                 logger.info(
                                     "[v111] %s reverted %d fatal_files, "
@@ -4954,6 +5005,7 @@ class ContainerOrchestrator:
                                     )
                                 except Exception:
                                     pass
+                            _reinstall_if_package_json_changed(list(self.workspace.iter_repo_dirs(clone_dir)))  # v112
                         # Force-push reverted state to delivery bare repos
                         # so clone_for_acceptance gets clean "best" code.
                         if self._use_delivery_repo:
