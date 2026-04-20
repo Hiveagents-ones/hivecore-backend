@@ -685,25 +685,35 @@ def _format_precheck_hints(
     api_errs = api_errs or []
     if not drift and not api_errs:
         return ""
-    lines: list[str] = ["", "## PreCheck 已知信号（评分时请参考）"]
+    lines: list[str] = [
+        "",
+        "## PreCheck 已知信号（评分必须参考，不是可选提示）",
+    ]
     if drift:
         lines.append("### 前端 fetch 未声明（contract drift）:")
         for d in drift[:20]:
             msg = (
                 d.get("message") if isinstance(d, dict) else None
-            ) or str(d)
+            ) or (
+                ", ".join(f"{k}={v}" for k, v in d.items())
+                if isinstance(d, dict) else str(d)
+            )
             lines.append(f"- {msg}")
     if api_errs:
         lines.append("### 后端路由返回错误（api_unreachable）:")
         for e in api_errs[:20]:
             msg = (
                 e.get("message") if isinstance(e, dict) else None
-            ) or str(e)
+            ) or (
+                ", ".join(f"{k}={v}" for k, v in e.items())
+                if isinstance(e, dict) else str(e)
+            )
             lines.append(f"- {msg}")
     lines.append("")
     lines.append(
-        "这些不是环境问题，是 code 层问题；在 per_requirement "
-        "评分时把相关 requirement 扣分并写入 action_items。",
+        "这些是 code 层 bug 不是环境问题。对应的 requirement "
+        "必须在 submit_requirements 里标记为 failed（不是 "
+        "partial），并在 action_items 里生成具体修复任务。",
     )
     return "\n".join(lines)
 
@@ -3845,13 +3855,6 @@ const {{ chromium }} = require('playwright');
                     req_exc,
                 )
 
-            # v109 E: clear PreCheck stashes now that acceptance has
-            # consumed them.  Leaving them would cause drift / api
-            # errors to be re-injected into next round's prompt even
-            # after the agents fixed them.
-            self._pending_precheck_drift = []
-            self._pending_precheck_api_errors = []
-
             return data
 
         except Exception as exc:
@@ -3860,6 +3863,15 @@ const {{ chromium }} = require('playwright');
                 exc,
             )
             return self._parse_acceptance_output(validation_text)
+        finally:
+            # v109 E: clear PreCheck stashes whether acceptance
+            # succeeded or fell back — PreCheck re-populates from
+            # scratch next round (container_orchestrator.py:15028/
+            # 15103 reset to []), but we clear here defensively so
+            # the acceptance method's contract is "after I return,
+            # stashes are empty".
+            self._pending_precheck_drift = []
+            self._pending_precheck_api_errors = []
 
     @staticmethod
     def _parse_acceptance_output(output: str) -> dict[str, Any]:

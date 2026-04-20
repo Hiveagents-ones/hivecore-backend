@@ -46,10 +46,10 @@ def test_both_appended_with_cap_20():
 
 
 def test_hint_block_has_scoring_directive():
-    """Block must tell the LLM to dock points and emit action_items."""
+    """Block must tell the LLM to mark failed and emit action_items."""
     drift = [{"message": "x"}]
     block = _format_precheck_hints(drift, [])
-    assert "扣分" in block
+    assert "failed" in block
     assert "action_items" in block
 
 
@@ -62,3 +62,9 @@ def test_format_helper_accepts_missing_message_key():
     assert block  # non-empty
     # Either the dict is str()'d or something representative is there
     assert "/api/foo" in block or "contract_drift" in block
+
+
+def test_format_helper_accepts_bare_string_entry():
+    """Some earlier code path may stash strings instead of dicts."""
+    block = _format_precheck_hints(["raw drift message"], [])
+    assert "raw drift message" in block
