@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
 """Container Orchestrator — main entry point for single-container execution.
 
+[v112] Consensus R1 prompt injects a hard ASCII package-name constraint
+(Java `[a-z0-9_.]` / Node `[a-z0-9_-]`) so agents avoid unicode / 中文
+package names that break ``mvn compile`` and ``npm install``. See
+``_ascii_pkg_rule`` inside ``_run_consensus``.
+
 Runs inside a single ECS Fargate container and orchestrates the full
 multi-agent execution lifecycle via TaskBoard-driven architecture:
 
@@ -9848,6 +9853,22 @@ class ContainerOrchestrator:
                 _stack_lock_msg.split("\n")[0],
             )
 
+        # v112 #9: 包名 ASCII 硬约束（防 com.loan超市 这类 unicode 致死错）
+        # v98 观察到 Java 包名含中文 → mvn compile 必死；Node
+        # package.json.name 也不接受大写/中文。在 consensus R1 就让
+        # agents 看到这条约束，从技术选型阶段避开。
+        _ascii_pkg_rule = (
+            "\n\n# 【包名字符约束 v112】（ASCII only 硬约束）\n\n"
+            "- Java package 路径：仅允许 `[a-z0-9_.]` "
+            "（全部小写 ASCII，不允许中文/unicode/空格/大写字母/连字符）\n"
+            "- Node `package.json` 的 `name` 字段：仅允许 "
+            "`[a-z0-9_-]`（lowercase ASCII，不允许中文/大写/空格）\n"
+            "- 目录结构必须与包路径一致（例 `com.example.project` → "
+            "`src/main/java/com/example/project/`）\n"
+            "- 违反此规则视为不可构建 —— 你在讨论技术选型、"
+            "目录结构、子任务时必须用合法 ASCII 包名，不要用中文/拼音翻译。\n"
+        )
+
         async def _agent_round1(
             info: dict[str, str],
         ) -> tuple[str, str, str]:
@@ -9879,6 +9900,9 @@ class ContainerOrchestrator:
                 # instructions so the LLM honors it when answering
                 # "技术选型" below.
                 _stack_lock_msg
+                # v112 #9: ASCII 包名硬约束紧跟 stack lock，确保 LLM
+                # 在讨论技术选型/目录结构/子任务时就避开 unicode 包名。
+                + _ascii_pkg_rule
                 + f"# 项目需求\n\n{self.requirement[:2000]}\n\n"
                 f"# 你负责的需求\n\n{reqs}\n\n"
                 "# 运行环境\n\n"
