@@ -72,3 +72,27 @@ def test_qualify_file_path_warns_on_multi_owner():
     ), (
         "v112: _qualify_file_path must detect multi-owner agents"
     )
+
+
+def test_qualify_strips_dot_slash_correctly():
+    """C1 fix: ./.hidden 不应被 lstrip 字符集 mangle。"""
+    from orchestration.container_orchestrator import ContainerOrchestrator
+    orch = ContainerOrchestrator.__new__(ContainerOrchestrator)
+    orch._repo_layout = {"frontend": ["a1"]}
+    # Bare filename: should be qualified
+    assert orch._qualify_file_path("a1", "package.json") == "frontend/package.json"
+    # Already qualified: untouched
+    assert orch._qualify_file_path("a1", "frontend/foo.tsx") == "frontend/foo.tsx"
+    # ./foo: dot-prefix should be stripped, then qualified
+    assert orch._qualify_file_path("a1", "./foo.tsx") == "frontend/foo.tsx"
+    # ./.hidden (the C1 footgun case): leading "./" stripped to ".hidden",
+    # which has no '/', so it's qualified to frontend/.hidden
+    assert orch._qualify_file_path("a1", "./.hidden") == "frontend/.hidden"
+    # No layout: returns bare
+    orch2 = ContainerOrchestrator.__new__(ContainerOrchestrator)
+    orch2._repo_layout = None
+    assert orch2._qualify_file_path("a1", "package.json") == "package.json"
+    # Multi-owner: returns bare with warning
+    orch3 = ContainerOrchestrator.__new__(ContainerOrchestrator)
+    orch3._repo_layout = {"frontend": ["a1"], "backend": ["a1"]}
+    assert orch3._qualify_file_path("a1", "package.json") == "package.json"

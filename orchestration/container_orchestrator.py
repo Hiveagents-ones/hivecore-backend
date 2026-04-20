@@ -7015,12 +7015,12 @@ class ContainerOrchestrator:
         prefix。已带 ``/`` 的路径不动；无 layout 时保持原样。
 
         v112 hardening (post Task 6 review):
-        - dot-relative paths (``./foo``, ``../bar``) 先 normpath 再判
+        - dot-relative paths (``./foo``) 先去掉前缀再判
         - agent 在多个 repo roles 里时记 warning 并保持 bare（避免硬仲裁
           时被误归属到错误 owner）
         """
         # Normalize dot-relative paths so './foo' is treated as bare 'foo'
-        f_norm = f.lstrip("./") if f.startswith("./") else f
+        f_norm = f[2:] if f.startswith("./") else f
         if "/" in f_norm and not f_norm.startswith("/"):
             return f
         if not self._repo_layout:
@@ -11780,8 +11780,11 @@ class ContainerOrchestrator:
                 for _aid, _plan in agent_plans_data.items():
                     for _st in _plan.get("subtasks", []):
                         for _f in _st.get("files", []):
+                            # v112 C3 fix: qualify post-R5.5 keys symmetric
+                            # with pre-R5.5
+                            _qf = self._qualify_file_path(_aid, _f)
                             _post_r55_files.setdefault(
-                                _f, [],
+                                _qf, [],
                             ).append(_aid)
                 _post_conflicts = {
                     f: sorted(set(agents))
