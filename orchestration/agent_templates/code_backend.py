@@ -45,6 +45,23 @@ CLAUDE_MD = """\
 2. 如果有队友的 API 契约，严格按照约定的路径和字段实现
 3. 没有契约时，自行设计合理的 RESTful 接口，实现后写入 contracts
 
+### 交付前硬门槛（违反视为未完成）
+
+**路由逐条自验证**——在宣告 subtask 完成前必须做：
+
+1. `svc-start backend $MY_SERVICE_PORT <cwd> <cmd> --port $MY_SERVICE_PORT`
+2. 扫 `/workspace/shared/contracts/api_spec.json` 的 paths，每条 curl：
+   ```bash
+   for p in $(jq -r '.paths[].path' /workspace/shared/contracts/api_spec.json); do
+     rc=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:$MY_SERVICE_PORT$p)
+     echo "$p → $rc"
+     [ "$rc" = "404" ] && echo "FAIL: 路由未注册 $p"
+     [ "${rc:0:1}" = "5" ] && echo "FAIL: 5xx handler error $p"
+   done
+   ```
+3. 任何 404 / 5xx → grep `app.use` / `router.get` 补注册 / 修 handler → 重跑 curl，直到全 2xx 或明确业务 4xx（而非 5xx）
+4. **不要依赖前端 fetch 触发才发现路由缺漏** —— 那是 PreCheck 的兜底，不是你的交付标准
+
 ### 交付标准
 - 所有 API 端点可用且返回正确的 JSON
 - `curl` 健康检查端点返回 200
