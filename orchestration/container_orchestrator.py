@@ -584,15 +584,16 @@ def _reinstall_if_package_json_changed(
 ) -> None:
     """v112: revert 后若 package.json / lock file 变了自动 npm ci.
 
-    Checks ``git diff HEAD@{1} --name-only`` — the pre-revert checkout
-    point — and runs ``npm ci`` or ``pnpm install`` inside each repo
-    where the lockfile diverged.  Failures are logged but do not abort.
+    Checks ``git diff best --name-only`` — comparing current state to the
+    best checkpoint we just reverted toward — and runs ``npm ci`` or
+    ``pnpm install`` inside each repo where the lockfile diverged.
+    Failures are logged but do not abort.
     """
     import subprocess
     for repo_dir in repo_dirs:
         try:
             diff = subprocess.run(
-                ["git", "diff", "HEAD@{1}", "--name-only"],
+                ["git", "diff", "best", "--name-only"],
                 cwd=repo_dir, capture_output=True, text=True, timeout=10,
             )
             changed = set((diff.stdout or "").strip().split("\n"))
@@ -616,13 +617,20 @@ def _reinstall_if_package_json_changed(
         else:
             continue
         try:
-            subprocess.run(
+            result = subprocess.run(
                 cmd, cwd=repo_dir, capture_output=True,
-                timeout=180,
+                text=True, timeout=180,
             )
-            logger.info(
-                "[v112] Reinstalled deps in %s after revert", repo_dir,
-            )
+            if result.returncode == 0:
+                logger.info(
+                    "[v112] Reinstalled deps in %s after revert", repo_dir,
+                )
+            else:
+                logger.warning(
+                    "[v112] Reinstall non-zero (rc=%d) in %s: %s",
+                    result.returncode, repo_dir,
+                    (result.stderr or "")[:500],
+                )
         except Exception as e:
             logger.warning(
                 "[v112] Reinstall failed in %s: %s", repo_dir, e,
