@@ -661,11 +661,12 @@ _MAX_REQ_FIELD_RETRIES = 3
 def _format_precheck_hints(
     drift: list | None,
     api_errs: list | None,
+    env_issues: list | None = None,
 ) -> str:
-    """Build a prompt-appendable block from v108 T3 drift stash and
-    v108.1 api_unreachable stash.
+    """Build a prompt-appendable block from v108 T3 drift stash,
+    v108.1 api_unreachable stash, and v110 env_issues stash.
 
-    Returns empty string when both inputs are empty or None. Caps each
+    Returns empty string when all inputs are empty or None. Caps each
     list at 20 entries to avoid blowing the LLM context window when
     PreCheck surfaces many signals.
 
@@ -675,6 +676,14 @@ def _format_precheck_hints(
             each entry is a dict with at least a ``message`` key.
         api_errs (``list | None``):
             ``self._pending_precheck_api_errors`` — same shape as drift.
+        env_issues (``list | None``, optional):
+            ``self._pending_precheck_env_issues`` (v110) — residual
+            port_unreachable / port_drifted / health_unreachable
+            issues that micro-fix could not resolve.  Same shape
+            (dict with ``message``).  Previously these triggered an
+            env_failed early exit; v110 surfaces them as LLM hints
+            instead so the Acceptance layer can emit targeted
+            action_items rather than a 0-score dead end.
 
     Returns:
         ``str``:
@@ -683,7 +692,8 @@ def _format_precheck_hints(
     """
     drift = drift or []
     api_errs = api_errs or []
-    if not drift and not api_errs:
+    env_issues = env_issues or []
+    if not drift and not api_errs and not env_issues:
         return ""
     lines: list[str] = [
         "",
@@ -707,6 +717,16 @@ def _format_precheck_hints(
             ) or (
                 ", ".join(f"{k}={v}" for k, v in e.items())
                 if isinstance(e, dict) else str(e)
+            )
+            lines.append(f"- {msg}")
+    if env_issues:
+        lines.append("### 环境问题（PreCheck 拦截）:")
+        for ev in env_issues[:20]:
+            msg = (
+                ev.get("message") if isinstance(ev, dict) else None
+            ) or (
+                ", ".join(f"{k}={v}" for k, v in ev.items())
+                if isinstance(ev, dict) else str(ev)
             )
             lines.append(f"- {msg}")
     lines.append("")
@@ -3545,14 +3565,21 @@ const {{ chromium }} = require('playwright');
         # v109 E: inject PreCheck hints so scoring LLM sees drift /
         # api_unreachable signals that PreCheck captured but didn't
         # block on.  Empty stashes leave prompt unchanged.
+        # v110: also inject env_issues (port_unreachable /
+        # port_drifted / health_unreachable) that previously caused
+        # env_failed early-exit.  Now LLM sees them as hints and can
+        # emit targeted action_items.
         _v109_drift = getattr(
             self, "_pending_precheck_drift", [],
         ) or []
         _v109_api_errs = getattr(
             self, "_pending_precheck_api_errors", [],
         ) or []
+        _v110_env_issues = getattr(
+            self, "_pending_precheck_env_issues", [],
+        ) or []
         scoring_prompt += _format_precheck_hints(
-            _v109_drift, _v109_api_errs,
+            _v109_drift, _v109_api_errs, env_issues=_v110_env_issues,
         )
 
         try:
@@ -3687,14 +3714,19 @@ const {{ chromium }} = require('playwright');
                 # v109 E: same PreCheck hints injected into
                 # submit_requirements prompt — this is the one that
                 # decides per-requirement pass/fail + action_items.
+                # v110: also inject env_issues.
                 _v109_drift2 = getattr(
                     self, "_pending_precheck_drift", [],
                 ) or []
                 _v109_api_errs2 = getattr(
                     self, "_pending_precheck_api_errors", [],
                 ) or []
+                _v110_env_issues2 = getattr(
+                    self, "_pending_precheck_env_issues", [],
+                ) or []
                 base_req_prompt += _format_precheck_hints(
                     _v109_drift2, _v109_api_errs2,
+                    env_issues=_v110_env_issues2,
                 )
                 _max_retries = 5
                 _base_delay = 5
@@ -3870,8 +3902,10 @@ const {{ chromium }} = require('playwright');
             # 15103 reset to []), but we clear here defensively so
             # the acceptance method's contract is "after I return,
             # stashes are empty".
+            # v110: same for env_issues stash.
             self._pending_precheck_drift = []
             self._pending_precheck_api_errors = []
+            self._pending_precheck_env_issues = []
 
     @staticmethod
     def _parse_acceptance_output(output: str) -> dict[str, Any]:

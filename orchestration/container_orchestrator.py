@@ -5505,8 +5505,17 @@ class ContainerOrchestrator:
                         service_url=service_url,
                     )
                     if not _micro_fix_ok:
-                        return self._build_precheck_failed_round_result(
-                            round_result, _pre_issues,
+                        # v110: no longer env_failed early exit — we
+                        # stash residual issues (done inside
+                        # _pre_acceptance_check) and let LLM
+                        # Acceptance evaluate.  best-round +
+                        # ACCEPTANCE_THRESHOLD + score>=0.5
+                        # double-gate prevents shipping broken code.
+                        logger.warning(
+                            "[PreCheck] micro-fix could not resolve "
+                            "%d issue(s); proceeding to LLM "
+                            "Acceptance with issues stashed as hints.",
+                            len(_pre_issues),
                         )
                     service_url, _ = await self._start_services()
             except Exception as _pre_exc:
@@ -6183,8 +6192,16 @@ class ContainerOrchestrator:
                         service_url=service_url,
                     )
                     if not _micro_fix_ok2:
-                        return self._build_precheck_failed_round_result(
-                            round_result, _pre_issues2,
+                        # v110: no longer env_failed early exit —
+                        # issues already stashed in
+                        # self._pending_precheck_env_issues; LLM
+                        # Acceptance sees them as hints and emits
+                        # targeted action_items.
+                        logger.warning(
+                            "[PreCheck] re-run: micro-fix could not "
+                            "resolve %d issue(s); proceeding to LLM "
+                            "Acceptance with issues stashed as hints.",
+                            len(_pre_issues2),
                         )
                     service_url, _ = await self._start_services()
             except Exception as _pre_exc2:
@@ -14946,6 +14963,12 @@ class ContainerOrchestrator:
         Returns list of issues, empty if all checks pass.
         """
         issues: list[dict] = []
+        # v110: stash for residual env issues (port_unreachable /
+        # port_drifted / health_unreachable) so LLM Acceptance can
+        # see them as hints.  We no longer early-exit with env_failed
+        # when micro-fix can't resolve; LLM scores and emits
+        # targeted action_items instead.
+        self._pending_precheck_env_issues = []
         repos = consensus.get("repos", [])
         contracts = consensus.get("api_contracts", [])
 
@@ -15245,8 +15268,21 @@ class ContainerOrchestrator:
                 logger.warning("  - %s", iss["message"])
         else:
             logger.info("[PreCheck] All services OK")
+        # v110: snapshot residual env issues for LLM Acceptance hints.
+        # These are whatever non-demoted issues survived (drift and
+        # api_errors are already demoted above into their own
+        # stashes).  Even if a caller attempts micro-fix and fails,
+        # the LLM sees these via _format_precheck_hints(env_issues=...).
+        self._pending_precheck_env_issues = list(issues)
         return issues
 
+    # v110 DEPRECATED: _build_precheck_failed_round_result is orphaned.
+    # Both call sites (R1 path ~line 5507 and fix-round path ~line 6179)
+    # no longer invoke this — v110 lets LLM Acceptance evaluate even
+    # when micro-fix fails, because env_failed produced no
+    # action_items and caused a death-loop.  Left as dead code (not
+    # deleted) in case external callers/monkey-patches reference it;
+    # scheduled for removal after v110 bakes in.
     def _build_precheck_failed_round_result(
         self,
         round_result: dict,
@@ -15259,6 +15295,9 @@ class ContainerOrchestrator:
         score=0, reason=precheck_fail_early, per_requirement={}, and a
         truncated recommendations list.  Emits the topology completion
         event so the frontend doesn't stall on 'running'.
+
+        .. deprecated:: v110
+            Orphaned.  See module-level comment above the method.
         """
         logger.error(
             "[PreCheck] env_failed early exit: micro-fix could not "
