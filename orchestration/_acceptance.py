@@ -1327,6 +1327,21 @@ class AcceptanceValidator:
                     _rdata["score"] = _original * 0.5
                     _rdata["mock_penalty_applied"] = True
 
+        # v112: blocked reqs 拿 0.5（不是 0），避免放大
+        for _rid, _rdata in acceptance.get("per_requirement", {}).items():
+            if not isinstance(_rdata, dict):
+                continue
+            _blocker = _rdata.get("blocked_by_other_req", "") or ""
+            if (
+                _blocker
+                and _blocker in acceptance.get("per_requirement", {})
+                and not _rdata.get("passed")
+            ):
+                _orig = _rdata.get("score")
+                if isinstance(_orig, (int, float)):
+                    _rdata["score"] = max(_orig, 0.5)
+                    _rdata["blocked_adjustment"] = True
+
         # Record completion ratio so the score gate can see it.
         try:
             tb = self.task_board
@@ -3589,6 +3604,23 @@ const {{ chromium }} = require('playwright');
                                         "looks simple."
                                     ),
                                 },
+                                "blocked_by_other_req": {
+                                    "type": "string",
+                                    "description": (
+                                        "v112: When this req's "
+                                        "failure is caused by "
+                                        "another req's fatal bug "
+                                        "(e.g. white screen from "
+                                        "broken component blocks "
+                                        "all UI verification), set "
+                                        "this to the blocking "
+                                        "req's id. Empty string "
+                                        "when this req's failure "
+                                        "is its own fault (not "
+                                        "implemented / implemented "
+                                        "wrong)."
+                                    ),
+                                },
                             },
                             "required": [
                                 "id", "passed", "reason",
@@ -3648,6 +3680,11 @@ const {{ chromium }} = require('playwright');
             "- 前端 Vite mock middleware（vite.config 的 mockApi 插件）\n"
             "- 后端 route handler 内写死的 `res.json([...])` 常量\n"
             "不要仅因数据结构简单就标 true —— 真实业务数据也可能简单。\n"
+            "\n## 阻塞识别（v112）\n"
+            "若某 req fail 是因为另一个 req 的致命 bug（页面白屏、接口全 500 等）\n"
+            "阻塞验证路径，将 blocked_by_other_req 设为源头 req 的 id。这样分数\n"
+            "会降半而非归零，避免 1 个致命 bug 放大成 N 个 0%。\n"
+            "仅当确实是自身未实现 / 实现错时留空。\n"
         )
 
         # v109 E: inject PreCheck hints so scoring LLM sees drift /
