@@ -1627,33 +1627,53 @@ class ContainerSSEBridge:
             n.get("node_id", ""): n for n in nodes
         }
 
+        # v112 C3: sub-id 拆分后聚合到 parent req 节点
+        # (passed/active/done 用 sub-id，parent node 状态从 sub-ids 聚合)
+        all_node_ids = passed_set | active_nids | set(done)
         req_nodes: list[dict[str, Any]] = []
         if requirements_data:
             for req in requirements_data:
                 if req.get("type") != "requirement":
                     continue
-                rid = f"req-{req['id']}"
+                parent_rid = f"req-{req['id']}"
                 label = req.get("content", "")
 
-                if rid in passed_set:
-                    # Already passed in a previous round
+                # Collect any sub-ids (req-X and req-X.a / req-X.1 / ...)
+                sub_ids = [
+                    nid for nid in all_node_ids
+                    if nid == parent_rid
+                    or nid.startswith(parent_rid + ".")
+                ]
+                if not sub_ids:
+                    sub_ids = [parent_rid]
+
+                # Aggregate status across sub-ids
+                if all(sid in passed_set for sid in sub_ids):
                     status = "completed"
-                elif rid in active_nids:
+                elif any(sid in active_nids for sid in sub_ids):
                     # Active this round — use fix description if available
-                    gn = graph_node_map.get(rid)
-                    if gn:
-                        fix_req = gn.get("requirement", "")
-                        if isinstance(fix_req, str) and "[修复]" in fix_req:
-                            # Show first line of fix instruction
-                            label = fix_req.split("\n")[0]
-                    status = "completed" if rid in done else "waiting"
+                    for sid in sub_ids:
+                        gn = graph_node_map.get(sid)
+                        if gn:
+                            fix_req = gn.get("requirement", "")
+                            if (
+                                isinstance(fix_req, str)
+                                and "[修复]" in fix_req
+                            ):
+                                # Show first line of fix instruction
+                                label = fix_req.split("\n")[0]
+                                break
+                    if all(sid in done for sid in sub_ids):
+                        status = "completed"
+                    else:
+                        status = "waiting"
                 else:
                     status = "waiting"
 
                 if len(label) > 60:
                     label = label[:57] + "..."
                 req_nodes.append({
-                    "id": rid,
+                    "id": parent_rid,
                     "label": label,
                     "status": status,
                 })
@@ -2911,11 +2931,13 @@ class ContainerOrchestrator:
 
             # v112: 按 delivery_standards 拆成 sub-req
             standards = req.get("delivery_standards", [])
+            # v112 I1: tags 从 parent content 算一次，避免每 sub-req 重算
+            parent_tags = self._infer_tags(content, artifact_type)
             split_reqs = _split_req_by_standards(req_id, content, standards)
 
             for sub_id, sub_content, sub_std_text in split_reqs:
                 hc_req = HiveCoreRequirement(
-                    tags=self._infer_tags(sub_content, artifact_type),
+                    tags=parent_tags,
                     domains=[],
                     notes=sub_content + (
                         f"\n\nDelivery standards: {sub_std_text}"
@@ -16086,24 +16108,34 @@ class ContainerOrchestrator:
         # Inject original requirements from _requirements_data as the
         # source of truth, and pass the canonical id set to the validator
         # so it filters out subtask ids in global_tasks.
+        # v112 C2: task_board 注入要对齐 intent.requirements 的 sub-id
+        # （_split_req_by_standards 的拆分结果），否则 acceptance lookup 错位
         original_req_ids: list[str] = []
         for req in getattr(self, "_requirements_data", None) or []:
             if req.get("type") != "requirement":
                 continue
-            rid = f"req-{req['id']}"
-            original_req_ids.append(rid)
-            if rid in self.task_board.global_tasks:
-                continue
-            desc = req.get("content") or rid
-            self.task_board.global_tasks[rid] = TaskItem(
-                task_id=rid,
-                description=desc,
-                status="completed",
+            parent_rid = f"req-{req['id']}"
+            content = req.get("content") or parent_rid
+            standards = req.get("delivery_standards", []) or []
+            split_reqs = _split_req_by_standards(
+                parent_rid, content, standards,
             )
-            logger.info(
-                "Injected original req %s for acceptance "
-                "(anti-drift)", rid,
-            )
+            for sub_id, sub_content, sub_std_text in split_reqs:
+                original_req_ids.append(sub_id)
+                if sub_id in self.task_board.global_tasks:
+                    continue
+                desc = sub_content or sub_id
+                if sub_std_text:
+                    desc = f"{desc}\n\nDelivery standards: {sub_std_text}"
+                self.task_board.global_tasks[sub_id] = TaskItem(
+                    task_id=sub_id,
+                    description=desc,
+                    status="completed",
+                )
+                logger.info(
+                    "Injected original req %s for acceptance "
+                    "(anti-drift)", sub_id,
+                )
         if original_req_ids:
             cfg["_original_req_ids"] = original_req_ids
 
@@ -16690,9 +16722,11 @@ def _unwrap_tool_input(data: Any) -> Any:
         result["status"] = status_m.group(1)
 
     # Extract per_requirement entries
+    # v112 C1: allow optional .{suffix} for sub-ids (req-X.a / req-X.1)
     per_req: dict[str, dict] = {}
     req_pattern = _re2.compile(
-        r'"(req-\d+)"\s*:\s*\{[^}]*?"score"\s*:\s*(\d+(?:\.\d+)?)'
+        r'"(req-\d+(?:\.[a-z0-9]+)?)"\s*:\s*\{[^}]*?"score"'
+        r'\s*:\s*(\d+(?:\.\d+)?)'
         r'[^}]*?"passed"\s*:\s*(true|false)'
         r'[^}]*?"reason"\s*:\s*"([^"]*)"',
         _re2.DOTALL,
