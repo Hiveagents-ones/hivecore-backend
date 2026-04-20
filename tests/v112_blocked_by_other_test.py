@@ -47,3 +47,21 @@ def test_post_process_adjusts_blocked_scores():
     assert "0.5" in chunk, (
         "v112: post_process must lift blocked scores to at least 0.5"
     )
+
+
+def test_post_process_skips_chained_blocker():
+    """Blocker 自身被另一 req 阻塞时，不再向下传染（防 LLM 链式滥用）。"""
+    src = inspect.getsource(_acceptance)
+    pos = src.find("_post_process_per_requirement")
+    chunk = src[pos:pos + 6000]
+    # Must check that blocker itself doesn't carry blocked_by_other_req
+    assert "_blocker_data" in chunk or "blocker" in chunk.lower(), (
+        "v112: blocked floor must guard against chained blockers"
+    )
+    # Must skip when blocker has its own blocked_by_other_req
+    assert (
+        "blocker_data.get(\"blocked_by_other_req\")" in chunk
+        or "blocker_data.get('blocked_by_other_req')" in chunk
+    ), (
+        "v112: blocked floor must skip when blocker is itself blocked"
+    )

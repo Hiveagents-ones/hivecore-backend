@@ -1328,19 +1328,26 @@ class AcceptanceValidator:
                     _rdata["mock_penalty_applied"] = True
 
         # v112: blocked reqs 拿 0.5（不是 0），避免放大
-        for _rid, _rdata in acceptance.get("per_requirement", {}).items():
+        # 注意：Mock 与 blocked 互斥（Mock 要 passed=True；blocked 要 passed=False）
+        # 同 req 不会被双重处理
+        _per_req_for_block = acceptance.get("per_requirement", {}) or {}
+        for _rid, _rdata in _per_req_for_block.items():
             if not isinstance(_rdata, dict):
                 continue
             _blocker = _rdata.get("blocked_by_other_req", "") or ""
-            if (
-                _blocker
-                and _blocker in acceptance.get("per_requirement", {})
-                and not _rdata.get("passed")
-            ):
-                _orig = _rdata.get("score")
-                if isinstance(_orig, (int, float)):
-                    _rdata["score"] = max(_orig, 0.5)
-                    _rdata["blocked_adjustment"] = True
+            if not (_blocker and not _rdata.get("passed")):
+                continue
+            _blocker_data = _per_req_for_block.get(_blocker)
+            if not isinstance(_blocker_data, dict):
+                continue  # ghost blocker id
+            # v112 防递归：blocker 自己不能再被另一 req 阻塞，否则 LLM
+            # 可能把 26 reqs 全标 blocked_by=A 触发"幽灵提升"
+            if _blocker_data.get("blocked_by_other_req"):
+                continue
+            _orig = _rdata.get("score")
+            if isinstance(_orig, (int, float)):
+                _rdata["score"] = max(_orig, 0.5)
+                _rdata["blocked_adjustment"] = True
 
         # Record completion ratio so the score gate can see it.
         try:
@@ -3685,6 +3692,8 @@ const {{ chromium }} = require('playwright');
             "阻塞验证路径，将 blocked_by_other_req 设为源头 req 的 id。这样分数\n"
             "会降半而非归零，避免 1 个致命 bug 放大成 N 个 0%。\n"
             "仅当确实是自身未实现 / 实现错时留空。\n"
+            "注意：blocker 必须是 fatal bug 源头（自身 blocked_by_other_req 留空），\n"
+            "不能链式引用（A→B→C），否则不生效。\n"
         )
 
         # v109 E: inject PreCheck hints so scoring LLM sees drift /
