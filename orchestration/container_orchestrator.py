@@ -7224,8 +7224,17 @@ class ContainerOrchestrator:
 
             # Start scaffold agent
             if self._use_delivery_repo:
+                # v112: scaffold clone 只带 owner repos，避免污染主 agent reuse
+                scaffold_repos = None
+                if self._repo_layout:
+                    _role = cfg.get("role")
+                    scaffold_repos = [
+                        name for name, roles in self._repo_layout.items()
+                        if _role in roles or agent_id in roles or not roles
+                    ] or None
                 scaffold_dir = self.workspace.create_agent_clone(
                     agent_id, cfg.get("role", "scaffold"),
+                    repos=scaffold_repos,
                 )
             else:
                 scaffold_dir = self.workspace.repo_dir
