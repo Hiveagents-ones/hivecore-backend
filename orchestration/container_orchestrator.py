@@ -4835,56 +4835,92 @@ class ContainerOrchestrator:
                                 self.workspace.worktree_base,
                                 f"agent-{aid}",
                             )
-                            if os.path.isdir(os.path.join(clone_dir, ".git")):
+                            # v111 fix: iterate sub-repos so per-file
+                            # checkout runs inside the correct git
+                            # repository (multi-repo mode has
+                            # frontend/ + backend/ subdirs).
+                            reverted_in_any_repo = False
+                            try:
+                                sub_repos = list(
+                                    self.workspace.iter_repo_dirs(clone_dir)
+                                )
+                            except Exception:
+                                sub_repos = []
+                            if not sub_repos:
+                                # single-repo fallback: clone_dir IS
+                                # the repo
+                                if os.path.isdir(
+                                    os.path.join(clone_dir, ".git")
+                                ):
+                                    sub_repos = [clone_dir]
+                            for repo_dir in sub_repos:
                                 for fpath in fatal_files:
+                                    # Strip repo prefix if present
+                                    # (e.g. "frontend/src/x.css" →
+                                    # "src/x.css" when repo_dir is
+                                    # /workspace/agent-X/frontend)
+                                    rel = fpath
+                                    repo_basename = os.path.basename(
+                                        repo_dir,
+                                    )
+                                    prefix = f"{repo_basename}/"
+                                    if fpath.startswith(prefix):
+                                        rel = fpath[len(prefix):]
                                     try:
-                                        subprocess.run(
-                                            ["git", "checkout", "best", "--", fpath],
-                                            cwd=clone_dir,
-                                            capture_output=True, timeout=10,
+                                        r = subprocess.run(
+                                            ["git", "checkout", "best",
+                                             "--", rel],
+                                            cwd=repo_dir,
+                                            capture_output=True,
+                                            timeout=10,
                                         )
+                                        if r.returncode == 0:
+                                            reverted_in_any_repo = True
                                     except Exception:
                                         pass
+                                # Commit + push only when this sub-repo
+                                # actually had staged changes (avoid
+                                # empty commits in untouched sub-repos)
+                                try:
+                                    subprocess.run(
+                                        ["git", "add", "-A"],
+                                        cwd=repo_dir,
+                                        capture_output=True, timeout=10,
+                                    )
+                                    check2 = subprocess.run(
+                                        ["git", "diff", "--cached",
+                                         "--quiet"],
+                                        cwd=repo_dir,
+                                        capture_output=True, timeout=5,
+                                    )
+                                    if check2.returncode != 0:
+                                        # has staged changes
+                                        subprocess.run(
+                                            ["git", "commit", "-m",
+                                             f"v111 selective revert "
+                                             f"{len(fatal_files)} "
+                                             f"fatal_files"],
+                                            cwd=repo_dir,
+                                            capture_output=True,
+                                            timeout=10,
+                                        )
+                                        if self._use_delivery_repo:
+                                            subprocess.run(
+                                                ["git", "push",
+                                                 "--force", "origin",
+                                                 "HEAD:main"],
+                                                cwd=repo_dir,
+                                                capture_output=True,
+                                                timeout=15,
+                                            )
+                                except Exception:
+                                    pass
+                            if reverted_in_any_repo:
                                 logger.info(
                                     "[v111] %s reverted %d fatal_files, "
                                     "preserving other R%d changes",
                                     aid, len(fatal_files), round_num,
                                 )
-                        # Force-commit + push the reverted files so delivery
-                        # bare repos receive the corrected state for next
-                        # round's clone_for_acceptance.
-                        if self._use_delivery_repo:
-                            for aid2, _ in self._agent_instances.items():
-                                if "mcp" in aid2:
-                                    continue
-                                clone2 = os.path.join(
-                                    self.workspace.worktree_base,
-                                    f"agent-{aid2}",
-                                )
-                                for repo_dir in (
-                                    self.workspace.iter_repo_dirs(clone2)
-                                ):
-                                    try:
-                                        subprocess.run(
-                                            ["git", "add", "-A"],
-                                            cwd=repo_dir,
-                                            capture_output=True, timeout=10,
-                                        )
-                                        subprocess.run(
-                                            ["git", "commit", "-m",
-                                             f"v111 selective revert "
-                                             f"{len(fatal_files)} fatal_files"],
-                                            cwd=repo_dir,
-                                            capture_output=True, timeout=10,
-                                        )
-                                        subprocess.run(
-                                            ["git", "push", "--force",
-                                             "origin", "HEAD:main"],
-                                            cwd=repo_dir,
-                                            capture_output=True, timeout=15,
-                                        )
-                                    except Exception:
-                                        pass
                         # Selective revert is partial recovery — do NOT
                         # bump _consecutive_regressions counter.
                     else:

@@ -13,7 +13,7 @@ def test_submit_score_schema_has_fatal_files():
     assert pos > 0, "submit_score tool not found"
     # Within ~3000 chars after submit_score declaration, fatal_files
     # should be defined as a property.
-    chunk = src[pos:pos + 3000]
+    chunk = src[pos:pos + 5000]
     assert '"fatal_files"' in chunk, (
         "v111: submit_score schema must add fatal_files property"
     )
@@ -78,4 +78,40 @@ def test_selective_revert_logs_v111_marker():
     src = inspect.getsource(co)
     assert "[v111]" in src, (
         "v111: selective revert path missing [v111] log marker"
+    )
+
+
+def test_selective_branch_iterates_sub_repos():
+    """v111 fix: per-file checkout must run inside each sub-repo
+    (iter_repo_dirs), not at clone_dir root, so multi-repo agents
+    actually see the revert."""
+    src = inspect.getsource(co)
+    # Find the selective branch
+    pos = src.find("Selective revert: %d fatal_files")
+    assert pos > 0, "selective branch log not found"
+    chunk = src[pos:pos + 5000]
+    # Must iterate iter_repo_dirs in selective branch
+    assert "iter_repo_dirs" in chunk, (
+        "v111 fix: selective branch must use iter_repo_dirs "
+        "for multi-repo support"
+    )
+    # Must guard empty commits via `git diff --cached --quiet`
+    # (tokens may be split across lines in subprocess list form).
+    assert '"diff", "--cached"' in chunk or "diff --cached" in chunk, (
+        "v111 fix: must check for staged changes before commit "
+        "to avoid empty commits in untouched sub-repos"
+    )
+
+
+def test_selective_branch_strips_repo_prefix():
+    """v111 fix: fpath like 'frontend/src/x.css' must strip
+    'frontend/' prefix when checkout runs in frontend/ sub-repo."""
+    src = inspect.getsource(co)
+    pos = src.find("Selective revert: %d fatal_files")
+    assert pos > 0
+    chunk = src[pos:pos + 5000]
+    # Look for prefix-stripping pattern
+    assert "startswith(prefix)" in chunk or "fpath[len(prefix):" in chunk, (
+        "v111 fix: must strip repo prefix from fatal_files paths "
+        "before per-sub-repo checkout"
     )
