@@ -1322,7 +1322,7 @@ class AcceptanceValidator:
             if not isinstance(_rdata, dict):
                 continue
             if _rdata.get("is_mock_fallback") and _rdata.get("passed"):
-                _original = _rdata.get("score", 1.0)
+                _original = _rdata.get("score")
                 if isinstance(_original, (int, float)):
                     _rdata["score"] = _original * 0.5
                     _rdata["mock_penalty_applied"] = True
