@@ -327,14 +327,23 @@ def _grant_repos_for_plan(
         return
     repos: set[str] = set()
     for path in estimated_files:
-        if isinstance(path, str) and "/" in path:
-            repos.add(path.split("/", 1)[0])
+        if not isinstance(path, str):
+            continue
+        normalized = path.strip("/").replace("\\", "/")
+        if "/" in normalized:
+            repos.add(normalized.split("/", 1)[0])
     for repo in sorted(repos):
-        if hasattr(workspace, "grant_repo_access"):
-            workspace.grant_repo_access(repo, agent_id)
+        try:
+            if not workspace.grant_repo_access(repo, agent_id):
+                continue
             logger.info(
                 "[R5.5 access] granted %s push to %s",
                 agent_id, repo,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[R5.5 access] grant failed for %s/%s: %s",
+                agent_id, repo, exc,
             )
 
 

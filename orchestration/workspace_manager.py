@@ -336,16 +336,22 @@ class WorkspaceManager:
 
     def grant_repo_access(
         self, repo_name: str, agent_id: str,
-    ) -> None:
+    ) -> bool:
         """Public wrapper: add ``agent_id`` to the repo's
         ``allowed_agents`` list so its push won't be rejected by the
         pre-receive hook.
 
         Used by v109 R5.5 cowrite sync to grant push permission when
         a revised plan reassigns files across agents post-clone.
-        Silent no-op if the repo is unknown.
+
+        Returns ``True`` when the grant was applied, ``False`` if
+        ``repo_name`` is not in ``self._delivery_repos`` (unknown
+        repo — caller should skip logging a success).
         """
+        if repo_name not in self._delivery_repos:
+            return False
         self._update_repo_access(repo_name, agent_id)
+        return True
 
     def create_agent_clone(
         self,
