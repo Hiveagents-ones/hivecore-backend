@@ -16777,17 +16777,21 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
                         expected_port = int(drift_key.split("_", 1)[1])
                     except ValueError:
                         continue
-                    await asyncio.sleep(5)
+                    # v110.1: 15s gives Node/Django cold-restart enough time to
+                    # rebind before we conclude agent lied (5s was too tight).
+                    await asyncio.sleep(15)
                     actual_ports = _listening_ports()
                     if expected_port not in actual_ports:
                         logger.warning(
                             "[Supervisor post-verify] %s claimed fix "
                             "for %s but port %d still not listening — "
-                            "resetting counters so next detection can "
-                            "re-fire",
+                            "clearing escalated/sent_hints so next "
+                            "detection can re-fire immediately",
                             agent_id, drift_key, expected_port,
                         )
-                        drift_counts[(agent_id, drift_key)] = 0
+                        # v110.1: leave drift_counts as-is (already >=
+                        # threshold) so next detection IMMEDIATELY
+                        # re-escalates instead of re-climbing from 0.
                         escalated.discard((agent_id, drift_key))
                         sent_hints.pop((agent_id, drift_key), None)
                     else:
@@ -16818,10 +16822,15 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
             logger.error(
                 "[Supervisor post-verify ESC] %s lied about %s — "
                 "port %d still not listening 60s after escalation. "
-                "Resetting to allow re-escalation.",
+                "Clearing escalated/sent_hints to allow immediate "
+                "re-escalation on next detection.",
                 agent_id, drift_key, expected_port,
             )
-            drift_counts[(agent_id, drift_key)] = 0
+            # v110.1: leave drift_counts as-is (already >= threshold)
+            # so next detection IMMEDIATELY re-escalates rather than
+            # re-climbing from 0. During this 60s window, any
+            # detection hits were suppressed by the `key in escalated`
+            # gate in _push, so the counter has not changed.
             escalated.discard((agent_id, drift_key))
             sent_hints.pop((agent_id, drift_key), None)
         else:
