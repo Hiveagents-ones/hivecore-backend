@@ -729,12 +729,42 @@ def _format_precheck_hints(
                 if isinstance(ev, dict) else str(ev)
             )
             lines.append(f"- {msg}")
-    lines.append("")
-    lines.append(
-        "这些是 code 层 bug 不是环境问题。对应的 requirement "
-        "必须在 submit_requirements 里标记为 failed（不是 "
-        "partial），并在 action_items 里生成具体修复任务。",
-    )
+
+    # v110 fix-2: branch scoring directive by hint type so we never
+    # emit the self-contradicting "这些是 code 层 bug 不是环境问题"
+    # trailer underneath an "### 环境问题" heading.
+    has_env = bool(env_issues)
+    has_code = bool(drift) or bool(api_errs)
+    if has_env and has_code:
+        lines.append("")
+        lines.append("### 评分要求")
+        lines.append(
+            "- 环境问题（服务不可达 / health 端点 4xx）：相关 "
+            "requirement 必须标记为 failed（不是 partial）。服务跑"
+            "不起来不能靠 code review 给 partial 分。",
+        )
+        lines.append(
+            "- code 层 bug（drift / 路由错误）：对应 requirement "
+            "标记为 failed，在 action_items 里生成具体修复任务。",
+        )
+    elif has_env:
+        lines.append("")
+        lines.append("### 评分要求")
+        lines.append(
+            "服务不可达是环境问题——相关 requirement 必须标记为 "
+            "failed（不是 partial）。不要因为无法实际验证就给 "
+            "partial 分；未能运行的功能视同未完成。在 action_items "
+            "里要求对应 agent 重启服务并 curl 验证。",
+        )
+    elif has_code:
+        lines.append("")
+        lines.append(
+            "这些是 code 层 bug 不是环境问题。对应的 requirement "
+            "必须在 submit_requirements 里标记为 failed（不是 "
+            "partial），并在 action_items 里生成具体修复任务。",
+        )
+    # else: no hints → no trailer at all (unreachable — early return
+    # at top guarded against all-empty already).
     return "\n".join(lines)
 
 

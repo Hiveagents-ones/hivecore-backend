@@ -92,3 +92,27 @@ def test_format_precheck_hints_env_issues_defaults_to_empty():
         [{"message": "drift-x"}], [],
     )
     assert "drift-x" in block
+
+
+def test_run_round_never_calls_build_precheck_failed_round_result():
+    """Regression guard: v110 removed the early-exit. If someone
+    reintroduces `return self._build_precheck_failed_round_result(...)`
+    at either call site (lines ~5507 or ~6195), this test fires."""
+    import inspect
+    from orchestration import container_orchestrator as co
+
+    # Source-level assertion (simpler and less fragile than async
+    # mocking of the full _run_round pipeline). If the early-exit
+    # comes back, one of these line signatures will reappear.
+    src = inspect.getsource(co)
+    # The dead builder itself still exists for backward-compat
+    # compatibility, but no caller inside _run_round or fix-round
+    # paths should CALL it. A future caller would look like:
+    #   return self._build_precheck_failed_round_result(...)
+    # Count "return self._build_precheck_failed_round_result" and
+    # assert zero.
+    bad = src.count("return self._build_precheck_failed_round_result")
+    assert bad == 0, (
+        f"v110: found {bad} call sites reintroducing env_failed "
+        "early-exit. The dead function should have zero callers."
+    )

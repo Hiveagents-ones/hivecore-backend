@@ -15298,7 +15298,15 @@ class ContainerOrchestrator:
 
         .. deprecated:: v110
             Orphaned.  See module-level comment above the method.
+            Retained as dead code.  If this logs an error, a
+            regression has reintroduced the env_failed early-exit.
         """
+        logger.error(
+            "[v110 DEPRECATED] _build_precheck_failed_round_result "
+            "called — this should never happen after v110. "
+            "Caller stack will help identify the regression.",
+            stack_info=True,
+        )
         logger.error(
             "[PreCheck] env_failed early exit: micro-fix could not "
             "resolve %d issue(s). Skipping acceptance to avoid "

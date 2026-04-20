@@ -68,3 +68,27 @@ def test_format_helper_accepts_bare_string_entry():
     """Some earlier code path may stash strings instead of dicts."""
     block = _format_precheck_hints(["raw drift message"], [])
     assert "raw drift message" in block
+
+
+def test_env_issues_directive_mentions_service_unreachable():
+    """When only env_issues are present, trailer must explicitly
+    address service-unreachable scoring, not generic code-bug text."""
+    env = [{"message": "服务 backend 在端口 8000 不可达"}]
+    block = _format_precheck_hints([], [], env_issues=env)
+    assert "服务不可达" in block or "无法实际验证" in block, (
+        f"env-only trailer missing service-unreachable directive: {block}"
+    )
+    assert "failed" in block
+    # must NOT contradict by saying "不是环境问题" when env_issues present
+    assert "不是环境问题" not in block, (
+        "env-only trailer contradicts heading"
+    )
+
+
+def test_both_env_and_code_directives_present():
+    """When env and code both present, both directives must render."""
+    drift = [{"message": "drift-x"}]
+    env = [{"message": "env-x"}]
+    block = _format_precheck_hints(drift, [], env_issues=env)
+    assert "环境问题" in block and "服务不可达" in block
+    assert "code 层 bug" in block or "drift" in block
