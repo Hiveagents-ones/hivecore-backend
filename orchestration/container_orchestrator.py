@@ -4751,6 +4751,8 @@ class ContainerOrchestrator:
             _best_result: dict[str, Any] | None = None
             _best_round = 0
             _consecutive_regressions = 0
+            # v112: selective revert 无进展保护
+            _selective_no_progress = 0
 
             for round_num in range(1, self.max_rounds + 1):
                 self.sse.on_progress(
@@ -4854,6 +4856,8 @@ class ContainerOrchestrator:
                     }
                     _best_round = round_num
                     _consecutive_regressions = 0
+                    # v112: best 更新同时重置 selective 计数
+                    _selective_no_progress = 0
                     # Git tag best state in each agent clone
                     for aid, inst in self._agent_instances.items():
                         if "mcp" in aid:
@@ -4886,6 +4890,8 @@ class ContainerOrchestrator:
                             score * 100, _best_score * 100, _best_round,
                             len(fatal_files),
                         )
+                        # v112: selective 无进展计数（入 selective 分支即记）
+                        _selective_no_progress += 1
                         for aid, inst in self._agent_instances.items():
                             if "mcp" in aid:
                                 continue
@@ -4980,8 +4986,22 @@ class ContainerOrchestrator:
                                     "preserving other R%d changes",
                                     aid, len(fatal_files), round_num,
                                 )
-                        # Selective revert is partial recovery — do NOT
-                        # bump _consecutive_regressions counter.
+                        # v112: selective 无进展 (计数在分支入口 +=1)
+                        if _selective_no_progress >= 3:
+                            logger.warning("[v112] 3 consecutive selective reverts without best — escalating to global revert")
+                            for aid in self._agent_instances:
+                                if "mcp" in aid:
+                                    continue
+                                cd = os.path.join(self.workspace.worktree_base, f"agent-{aid}")
+                                if os.path.isdir(os.path.join(cd, ".git")):
+                                    try:
+                                        subprocess.run(["git", "checkout", "best", "--", "."], cwd=cd, capture_output=True, timeout=10)
+                                        subprocess.run(["git", "checkout", "best"], cwd=cd, capture_output=True, timeout=10)
+                                    except Exception:
+                                        pass
+                                _reinstall_if_package_json_changed(list(self.workspace.iter_repo_dirs(cd)))  # v112
+                            _consecutive_regressions += 1
+                            _selective_no_progress = 0
                     else:
                         # Fallback: empty fatal_files OR > 10 → original
                         # global revert behavior unchanged.
