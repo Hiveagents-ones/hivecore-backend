@@ -299,6 +299,45 @@ def _inject_integration_verify_subtask(
     return {**plan, "subtasks": new_subtasks}
 
 
+def _grant_repos_for_plan(
+    workspace: object,
+    agent_id: str,
+    estimated_files: list,
+) -> None:
+    """After R5.5 revises a plan, ensure the agent can push to every
+    repo whose files it now touches.
+
+    v108.0 smoke log showed ``agent-335-3-dd324a@localhost not
+    authorized for this repo`` — R5.5 reassigned css to the UI
+    designer but ``allowed_agents`` was only populated at clone time
+    via ``_update_repo_access`` inside ``create_agent_clone``.
+
+    Args:
+        workspace (``object``):
+            WorkspaceManager instance.  Must expose
+            ``grant_repo_access(repo_name, agent_id)``.
+        agent_id (``str``):
+            Agent to grant push access for.
+        estimated_files (``list``):
+            Workspace-relative paths from the revised plan.  The first
+            path component is treated as the repo name.  Non-string /
+            no-slash entries are skipped silently.
+    """
+    if not estimated_files:
+        return
+    repos: set[str] = set()
+    for path in estimated_files:
+        if isinstance(path, str) and "/" in path:
+            repos.add(path.split("/", 1)[0])
+    for repo in sorted(repos):
+        if hasattr(workspace, "grant_repo_access"):
+            workspace.grant_repo_access(repo, agent_id)
+            logger.info(
+                "[R5.5 access] granted %s push to %s",
+                agent_id, repo,
+            )
+
+
 # v103 #6: ASCII-safe slug for Java/Kotlin package paths.
 # v98 saw agent generate com.loan 超市.BackendApplication → mvn fails.
 # The Java spec forbids non-ASCII + spaces in package components.
@@ -11413,6 +11452,13 @@ class ContainerOrchestrator:
                                     "estimated_files"
                                 ] = _revised["estimated_files"]
                             revised_count += 1
+                            # v109 B: sync push permission to the
+                            # agent's new file set so pre-receive
+                            # won't REJECT the next push.
+                            _grant_repos_for_plan(
+                                self.workspace, _aid,
+                                _revised.get("estimated_files") or [],
+                            )
                             logger.info(
                                 "[Consensus R5.5] %s revised: %s "
                                 "(%d subtasks)",
