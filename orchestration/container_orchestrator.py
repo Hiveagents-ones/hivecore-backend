@@ -10208,6 +10208,10 @@ class ContainerOrchestrator:
             # framework choice across rounds (no Node→Java / react→vue3
             # flips).
             _stack_lock_msg
+            # v112 #9 (review fix): ASCII 包名硬约束也注入 Manager 合成
+            # prompt。Manager 在冲突解决时可能重写 repo name / Java 包
+            # 路径，必须与 R1 agents 看到同样的约束避免绕过。
+            + _ascii_pkg_rule
             + f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
             "# 各 Agent 的讨论发言\n\n"
             f"{agent_responses}\n\n"
@@ -10239,10 +10243,10 @@ class ContainerOrchestrator:
             "- 后端可用 Node.js、Python、Java、Go 等任意语言。"
             "容器预装 Node.js 和 Python；Java/Go/Rust 等需要 Agent "
             "在启动时自行安装工具链（apt install default-jdk maven 等），"
-            "**必须确保 self-verify 阶段服务能成功启动并响应 curl**\n"
-            "- Java/Kotlin 仓库的 name 字段必须是 ASCII 安全的 "
-            "(a-z, 0-9, '-', '_'): 不允许中文 / 空格 / emoji, 否则 "
-            "mvn 无法 compile (Java package spec 禁止非 ASCII)。\n\n"
+            "**必须确保 self-verify 阶段服务能成功启动并响应 curl**\n\n"
+            # v112 review fix: 删除此处的 partial ASCII 规则（仅覆盖 repo
+            # name），已由 prompt 顶部的 _ascii_pkg_rule 完整覆盖
+            # (Java package + Node name + 目录结构一致性).
             "**Agent 分配原则**：\n"
             "- 每个 Agent 分配到与自己职责匹配的仓库\n"
             "- 不同部署单元的 Agent 分到不同仓库\n"
