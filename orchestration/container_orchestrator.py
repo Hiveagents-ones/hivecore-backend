@@ -7006,6 +7006,22 @@ class ContainerOrchestrator:
             "(%d services)", len(svc_map),
         )
 
+    def _qualify_file_path(self, aid: str, f: str) -> str:
+        """v112: 把 bare filename 按 agent's repo 补 prefix。
+
+        Multi-repo 项目里 ``frontend/package.json`` 和
+        ``backend/package.json`` 是不同文件；但 agent 的 plan 常只写
+        ``package.json``。用 ``_repo_layout`` 找到该 agent 的 owner repo 作
+        prefix。已带 ``/`` 的路径不动；无 layout 时保持原样。
+        """
+        if "/" in f and not f.startswith("/"):
+            return f
+        if self._repo_layout:
+            for repo_name, roles in self._repo_layout.items():
+                if aid in roles:
+                    return f"{repo_name}/{f}"
+        return f
+
     def _init_repos_from_consensus(self) -> None:
         """Create delivery repos based on consensus project_spec.
 
@@ -11390,7 +11406,9 @@ class ContainerOrchestrator:
             for aid, plan in agent_plans_data.items():
                 for st in plan.get("subtasks", []):
                     for f in st.get("files", []):
-                        all_plan_files.setdefault(f, []).append(aid)
+                        # v112: bare filename → full path by owner repo
+                        qf = self._qualify_file_path(aid, f)
+                        all_plan_files.setdefault(qf, []).append(aid)
                     for pr in st.get("parent_requirements", []):
                         covered_reqs.add(pr)
 
