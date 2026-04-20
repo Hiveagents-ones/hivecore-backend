@@ -637,6 +637,43 @@ def _reinstall_if_package_json_changed(
             )
 
 
+def _split_req_by_standards(
+    req_id: str, content: str, standards: list,
+) -> list[tuple[str, str, str]]:
+    """v112: 将一条 req + N 条 delivery_standards 拆成 N 条 sub-req.
+
+    Returns list of (sub_id, sub_content, sub_standard_text) tuples.
+    - 若 standards 少于 2 条 → 返回单条 (req_id, content, joined_text)
+    - 若 standards >= 2 条 → 拆为 req_id.a / req_id.b / ... 每条带一条
+      standard
+    - 超过 26 条时退化为 req_id.1 / req_id.2 / ... 数字后缀
+
+    Sub-ids 保留原 req_id 作前缀（便于 fix graph 溯源到 parent req）.
+    """
+    if not standards:
+        return [(req_id, content, "")]
+    # Flatten dict entries ({content: ...}) to plain text
+    std_texts = [
+        s.get("content", "") if isinstance(s, dict) else str(s)
+        for s in standards
+    ]
+    std_texts = [s for s in std_texts if s.strip()]
+    if len(std_texts) <= 1:
+        joined = "; ".join(std_texts)
+        return [(req_id, content, joined)]
+    # Multi-standard split
+    sep = "."
+    out: list[tuple[str, str, str]] = []
+    for i, std_text in enumerate(std_texts):
+        if i < 26:
+            suffix = chr(ord("a") + i)  # a, b, c, ...
+        else:
+            suffix = str(i - 25)  # 1, 2, ... after z
+        sub_id = f"{req_id}{sep}{suffix}"
+        out.append((sub_id, content, std_text))
+    return out
+
+
 def _extract_hints_from_action_items(
     regressed_reqs: list[str],
     action_items: dict,
@@ -2872,25 +2909,20 @@ class ContainerOrchestrator:
             content = req.get("content", "")
             utterance_parts.append(f"{i + 1}. {content}")
 
-            # Build delivery standards text
+            # v112: 按 delivery_standards 拆成 sub-req
             standards = req.get("delivery_standards", [])
-            standards_text = ""
-            if standards:
-                std_items = [
-                    s.get("content", "") if isinstance(s, dict) else str(s)
-                    for s in standards
-                ]
-                standards_text = "; ".join(std_items)
+            split_reqs = _split_req_by_standards(req_id, content, standards)
 
-            hc_req = HiveCoreRequirement(
-                tags=self._infer_tags(content, artifact_type),
-                domains=[],
-                notes=content + (
-                    f"\n\nDelivery standards: {standards_text}"
-                    if standards_text else ""
-                ),
-            )
-            requirements[req_id] = hc_req
+            for sub_id, sub_content, sub_std_text in split_reqs:
+                hc_req = HiveCoreRequirement(
+                    tags=self._infer_tags(sub_content, artifact_type),
+                    domains=[],
+                    notes=sub_content + (
+                        f"\n\nDelivery standards: {sub_std_text}"
+                        if sub_std_text else ""
+                    ),
+                )
+                requirements[sub_id] = hc_req
 
         # Add constraints to utterance
         if constraints:
