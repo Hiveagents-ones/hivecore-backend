@@ -16746,7 +16746,12 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
             item = await q.get()
             if item is None:
                 break
-            hint = item
+            # v110.1: queue items are (drift_key, hint) tuples;
+            # tolerate bare strings for backward compat.
+            if isinstance(item, tuple) and len(item) == 2:
+                drift_key, hint = item
+            else:
+                drift_key, hint = "", item
             inst = orchestrator._agent_instances.get(agent_id)
             if not inst:
                 continue
@@ -16766,10 +16771,65 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
                     context=f"[Supervisor] {hint}",
                 )
                 logger.info("[Supervisor] ✓ %s", agent_id)
+                # v110.1 post-verify for port_* drift keys
+                if drift_key.startswith("port_"):
+                    try:
+                        expected_port = int(drift_key.split("_", 1)[1])
+                    except ValueError:
+                        continue
+                    await asyncio.sleep(5)
+                    actual_ports = _listening_ports()
+                    if expected_port not in actual_ports:
+                        logger.warning(
+                            "[Supervisor post-verify] %s claimed fix "
+                            "for %s but port %d still not listening — "
+                            "resetting counters so next detection can "
+                            "re-fire",
+                            agent_id, drift_key, expected_port,
+                        )
+                        drift_counts[(agent_id, drift_key)] = 0
+                        escalated.discard((agent_id, drift_key))
+                        sent_hints.pop((agent_id, drift_key), None)
+                    else:
+                        logger.info(
+                            "[Supervisor post-verify] ✓ %s port %d "
+                            "actually listening",
+                            agent_id, expected_port,
+                        )
             except Exception as exc:
                 logger.warning(
                     "[Supervisor] %s failed: %s", agent_id, exc,
                 )
+
+    async def _escalate_post_verify(
+        agent_id: str, drift_key: str,
+    ) -> None:
+        """v110.1 — 60s after an escalation task is inserted, check
+        whether the agent actually fixed the port. If not, reset
+        counters so the detection loop can re-escalate on next drift
+        hit."""
+        try:
+            expected_port = int(drift_key.split("_", 1)[1])
+        except ValueError:
+            return
+        await asyncio.sleep(60)
+        actual_ports = _listening_ports()
+        if expected_port not in actual_ports:
+            logger.error(
+                "[Supervisor post-verify ESC] %s lied about %s — "
+                "port %d still not listening 60s after escalation. "
+                "Resetting to allow re-escalation.",
+                agent_id, drift_key, expected_port,
+            )
+            drift_counts[(agent_id, drift_key)] = 0
+            escalated.discard((agent_id, drift_key))
+            sent_hints.pop((agent_id, drift_key), None)
+        else:
+            logger.info(
+                "[Supervisor post-verify ESC] ✓ %s escalation "
+                "resolved port %d",
+                agent_id, expected_port,
+            )
 
     async def _escalate_to_task(
         agent_id: str, drift_key: str, hint: str,
@@ -16820,6 +16880,11 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
                 "[Supervisor] ESCALATED %s for %s (after=%s)",
                 drift_key, agent_id, after_id or "<end>",
             )
+            # v110.1: follow up 60s later to verify agent actually fixed it
+            if drift_key.startswith("port_"):
+                asyncio.create_task(
+                    _escalate_post_verify(agent_id, drift_key),
+                )
         except Exception as exc:
             logger.warning(
                 "[Supervisor] escalation insert failed for %s: %s",
@@ -16852,7 +16917,7 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
             logger.info(
                 "[Supervisor] Spawned worker for %s", agent_id,
             )
-        await hint_queues[agent_id].put(hint)
+        await hint_queues[agent_id].put((drift_key, hint))
 
     def _listening_ports() -> dict[int, list[int]]:
         """Return {port: [pid, ...]} of actual TCP listeners.
