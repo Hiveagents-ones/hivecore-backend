@@ -4818,75 +4818,149 @@ class ContainerOrchestrator:
                         score * 100, round_num,
                     )
                 elif round_num > 1 and score < _best_score:
-                    # Regressed — revert agent clones to best tag
-                    logger.warning(
-                        "Regression: %.0f%% < best %.0f%% (round %d). "
-                        "Reverting to best checkpoint.",
-                        score * 100, _best_score * 100, _best_round,
-                    )
-                    for aid, inst in self._agent_instances.items():
-                        if "mcp" in aid:
-                            continue
-                        clone_dir = os.path.join(
-                            self.workspace.worktree_base,
-                            f"agent-{aid}",
+                    # v111: prefer selective revert when LLM marks specific
+                    # fatal_files; fall back to global revert otherwise.
+                    fatal_files = acceptance.get("fatal_files", []) or []
+                    if 0 < len(fatal_files) <= 10:
+                        logger.warning(
+                            "Regression: %.0f%% < best %.0f%% (round %d). "
+                            "Selective revert: %d fatal_files",
+                            score * 100, _best_score * 100, _best_round,
+                            len(fatal_files),
                         )
-                        if os.path.isdir(os.path.join(clone_dir, ".git")):
-                            try:
-                                subprocess.run(
-                                    ["git", "checkout", "best", "--", "."],
-                                    cwd=clone_dir,
-                                    capture_output=True, timeout=10,
-                                )
-                                subprocess.run(
-                                    ["git", "checkout", "best"],
-                                    cwd=clone_dir,
-                                    capture_output=True, timeout=10,
-                                )
-                            except Exception:
-                                pass
-                    # Force-push reverted state to delivery bare repos
-                    # so clone_for_acceptance gets clean "best" code.
-                    if self._use_delivery_repo:
-                        for aid2, _ in self._agent_instances.items():
-                            if "mcp" in aid2:
+                        for aid, inst in self._agent_instances.items():
+                            if "mcp" in aid:
                                 continue
-                            clone2 = os.path.join(
+                            clone_dir = os.path.join(
                                 self.workspace.worktree_base,
-                                f"agent-{aid2}",
+                                f"agent-{aid}",
                             )
-                            for repo_dir in (
-                                self.workspace.iter_repo_dirs(clone2)
-                            ):
+                            if os.path.isdir(os.path.join(clone_dir, ".git")):
+                                for fpath in fatal_files:
+                                    try:
+                                        subprocess.run(
+                                            ["git", "checkout", "best", "--", fpath],
+                                            cwd=clone_dir,
+                                            capture_output=True, timeout=10,
+                                        )
+                                    except Exception:
+                                        pass
+                                logger.info(
+                                    "[v111] %s reverted %d fatal_files, "
+                                    "preserving other R%d changes",
+                                    aid, len(fatal_files), round_num,
+                                )
+                        # Force-commit + push the reverted files so delivery
+                        # bare repos receive the corrected state for next
+                        # round's clone_for_acceptance.
+                        if self._use_delivery_repo:
+                            for aid2, _ in self._agent_instances.items():
+                                if "mcp" in aid2:
+                                    continue
+                                clone2 = os.path.join(
+                                    self.workspace.worktree_base,
+                                    f"agent-{aid2}",
+                                )
+                                for repo_dir in (
+                                    self.workspace.iter_repo_dirs(clone2)
+                                ):
+                                    try:
+                                        subprocess.run(
+                                            ["git", "add", "-A"],
+                                            cwd=repo_dir,
+                                            capture_output=True, timeout=10,
+                                        )
+                                        subprocess.run(
+                                            ["git", "commit", "-m",
+                                             f"v111 selective revert "
+                                             f"{len(fatal_files)} fatal_files"],
+                                            cwd=repo_dir,
+                                            capture_output=True, timeout=10,
+                                        )
+                                        subprocess.run(
+                                            ["git", "push", "--force",
+                                             "origin", "HEAD:main"],
+                                            cwd=repo_dir,
+                                            capture_output=True, timeout=15,
+                                        )
+                                    except Exception:
+                                        pass
+                        # Selective revert is partial recovery — do NOT
+                        # bump _consecutive_regressions counter.
+                    else:
+                        # Fallback: empty fatal_files OR > 10 → original
+                        # global revert behavior unchanged.
+                        logger.warning(
+                            "Regression: %.0f%% < best %.0f%% (round %d). "
+                            "Reverting to best checkpoint (fatal_files=%d, "
+                            "fallback to global revert).",
+                            score * 100, _best_score * 100, _best_round,
+                            len(fatal_files),
+                        )
+                        for aid, inst in self._agent_instances.items():
+                            if "mcp" in aid:
+                                continue
+                            clone_dir = os.path.join(
+                                self.workspace.worktree_base,
+                                f"agent-{aid}",
+                            )
+                            if os.path.isdir(os.path.join(clone_dir, ".git")):
                                 try:
                                     subprocess.run(
-                                        ["git", "push", "--force",
-                                         "origin", "HEAD:main"],
-                                        cwd=repo_dir,
-                                        capture_output=True, timeout=15,
+                                        ["git", "checkout", "best", "--", "."],
+                                        cwd=clone_dir,
+                                        capture_output=True, timeout=10,
+                                    )
+                                    subprocess.run(
+                                        ["git", "checkout", "best"],
+                                        cwd=clone_dir,
+                                        capture_output=True, timeout=10,
                                     )
                                 except Exception:
                                     pass
-                        logger.info(
-                            "Delivery bare repos reverted to best"
-                        )
-                    # Early exit on consecutive regressions
-                    _consecutive_regressions += 1
-                    if _consecutive_regressions >= 3:
-                        logger.warning(
-                            "3 consecutive regressions — stopping "
-                            "early. Delivering best round %d (%.0f%%)",
-                            _best_round, _best_score * 100,
-                        )
-                        if _best_result:
-                            deliver = _best_result
-                            deliver_score = _best_score
-                            is_deliverable = deliver_score >= 0.5
-                            final_result.update({
-                                "success": is_deliverable,
-                                **deliver,
-                            })
-                        break
+                        # Force-push reverted state to delivery bare repos
+                        # so clone_for_acceptance gets clean "best" code.
+                        if self._use_delivery_repo:
+                            for aid2, _ in self._agent_instances.items():
+                                if "mcp" in aid2:
+                                    continue
+                                clone2 = os.path.join(
+                                    self.workspace.worktree_base,
+                                    f"agent-{aid2}",
+                                )
+                                for repo_dir in (
+                                    self.workspace.iter_repo_dirs(clone2)
+                                ):
+                                    try:
+                                        subprocess.run(
+                                            ["git", "push", "--force",
+                                             "origin", "HEAD:main"],
+                                            cwd=repo_dir,
+                                            capture_output=True, timeout=15,
+                                        )
+                                    except Exception:
+                                        pass
+                            logger.info(
+                                "Delivery bare repos reverted to best"
+                            )
+                        # Early exit on consecutive regressions (fallback
+                        # path only — selective revert doesn't increment)
+                        _consecutive_regressions += 1
+                        if _consecutive_regressions >= 3:
+                            logger.warning(
+                                "3 consecutive regressions — stopping "
+                                "early. Delivering best round %d (%.0f%%)",
+                                _best_round, _best_score * 100,
+                            )
+                            if _best_result:
+                                deliver = _best_result
+                                deliver_score = _best_score
+                                is_deliverable = deliver_score >= 0.5
+                                final_result.update({
+                                    "success": is_deliverable,
+                                    **deliver,
+                                })
+                            break
 
                 # ── Per-requirement regression detection ─────────
                 # Even when overall score improves, individual

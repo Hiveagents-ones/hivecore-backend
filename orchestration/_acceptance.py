@@ -3477,6 +3477,17 @@ const {{ chromium }} = require('playwright');
                         "type": "array",
                         "items": {"type": "string"},
                     },
+                    "fatal_files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "When score drops sharply due to 1-3 specific "
+                            "files (e.g. import error blocking page render, "
+                            "build error, runtime crash), list those file "
+                            "paths. Leave empty ([]) for normal score drops "
+                            "where many files contribute."
+                        ),
+                    },
                 },
                 "required": ["score", "status", "ux_score"],
             },
@@ -3590,6 +3601,12 @@ const {{ chromium }} = require('playwright');
             "If ONLY code review + curl → ux_score 10-30.\n"
             "If API test report shows endpoint results → set api_score "
             "based on pass rate.\n"
+            "\n## fatal_files 判定（v111）\n"
+            "如果分数因 1-3 个具体文件而显著下降（import 错误 / "
+            "build 失败 / 运行时崩溃 / 阻塞页面渲染），列出这些"
+            "文件路径到 fatal_files。否则留空 []。\n"
+            "不要列\"功能未实现\"类的文件 —— 那是要补的内容，"
+            "不是 fatal。\n"
         )
 
         # v109 E: inject PreCheck hints so scoring LLM sees drift /
