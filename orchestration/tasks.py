@@ -1900,17 +1900,37 @@ def _update_requirement_statuses(execution_round, acceptance: dict) -> None:
         # Build id→content lookup for enrichment
         req_content_map: dict[str, str] = {}
         updated = 0
+        # v112: backend 把一个 requirement 拆为 req-X.a / req-X.b sub-id 后，
+        # per_req 的 key 可能是 sub-id。Requirement DB 仍以 parent id
+        # (req-X) 为准，所以需要把 sub-id 结果聚合回 parent：
+        #   - 所有 sub passed  → parent passed
+        #   - 任一 sub failed → parent failed
+        # 支持同时存在 parent id + sub-id 的兼容形态。
         for req in requirements:
             req_key = f"req-{req.id}"
             req_content_map[req_key] = req.content
-            if req_key in per_req:
-                result = per_req[req_key]
-                if isinstance(result, dict):
-                    new_status = "passed" if result.get("passed") else "failed"
-                    if req.status != new_status:
-                        req.status = new_status
-                        req.save(update_fields=["status"])
-                        updated += 1
+            sub_prefix = req_key + "."
+            sub_results = [
+                per_req[k]
+                for k in per_req.keys()
+                if (k == req_key or k.startswith(sub_prefix))
+                and isinstance(per_req[k], dict)
+            ]
+            if not sub_results:
+                continue
+            any_failed = any(r.get("passed") is False for r in sub_results)
+            all_passed = all(r.get("passed") for r in sub_results)
+            if any_failed:
+                new_status = "failed"
+            elif all_passed:
+                new_status = "passed"
+            else:
+                # Mixed / missing data — treat as failed to surface issue
+                new_status = "failed"
+            if req.status != new_status:
+                req.status = new_status
+                req.save(update_fields=["status"])
+                updated += 1
 
         # Enrich per_requirement with original content
         for rid, rdata in per_req.items():

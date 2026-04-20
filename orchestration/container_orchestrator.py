@@ -5059,6 +5059,33 @@ class ContainerOrchestrator:
                                     except Exception:
                                         pass
                                 _reinstall_if_package_json_changed(list(self.workspace.iter_repo_dirs(cd)))  # v112
+                            # v112 fix: 与 fallback 一致 — 升级到 global revert 后
+                            # 必须 force-push 到 delivery bare repos，否则下一轮
+                            # clone_for_acceptance 仍会拉到 selective revert 残留状态。
+                            if self._use_delivery_repo:
+                                for aid2 in self._agent_instances:
+                                    if "mcp" in aid2:
+                                        continue
+                                    clone2 = os.path.join(
+                                        self.workspace.worktree_base,
+                                        f"agent-{aid2}",
+                                    )
+                                    for repo_dir in (
+                                        self.workspace.iter_repo_dirs(clone2)
+                                    ):
+                                        try:
+                                            subprocess.run(
+                                                ["git", "push", "--force",
+                                                 "origin", "HEAD:main"],
+                                                cwd=repo_dir,
+                                                capture_output=True, timeout=15,
+                                            )
+                                        except Exception:
+                                            pass
+                                logger.info(
+                                    "[v112] Delivery bare repos reverted to "
+                                    "best after selective escalation"
+                                )
                             _consecutive_regressions += 1
                             _selective_no_progress = 0
                             # v112: 同 v111 fallback — 升级后 _consec_reg
