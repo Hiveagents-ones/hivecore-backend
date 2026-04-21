@@ -658,6 +658,123 @@ def _missing_required_req_fields(
 _MAX_REQ_FIELD_RETRIES = 3
 
 
+# ── v113-B/D: diagnostic UX cap helpers ────────────────────────────
+
+def _parse_tool_history(history) -> dict[str, int]:
+    """v113-D: count browser_* tool_uses from ClaudeRunner tool_history list.
+
+    Args:
+        history: ``list[dict]`` of {"name": tool, "desc": ..., ...} entries,
+            or None.
+
+    Returns:
+        dict with keys ``click``, ``network``, ``fill``, ``snapshot``, ``console``.
+    """
+    counts = {"click": 0, "network": 0, "fill": 0, "snapshot": 0, "console": 0}
+    if not history:
+        return counts
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or entry.get("tool") or "")
+        # v113-A Task 1 fix: exact suffix match on MCP tool full name
+        short = name.split("__")[-1] if name else ""
+        if short == "browser_click":
+            counts["click"] += 1
+        elif short == "browser_network_requests":
+            counts["network"] += 1
+        elif short == "browser_fill_form":
+            counts["fill"] += 1
+        elif short in ("browser_take_screenshot", "browser_snapshot"):
+            counts["snapshot"] += 1
+        elif short == "browser_console_messages":
+            counts["console"] += 1
+    return counts
+
+
+# v113-B cap factors by reason
+_UX_CAP_FACTORS = {
+    "verifier_incomplete": 1.0,   # no cap; caller should flag re-run
+    "backend_drift":       0.7,
+    "frontend_mock":       0.5,
+    "frontend_fatal":      0.5,
+    "mixed":               0.6,
+    "none":                1.0,
+}
+_UX_CAP_FLOOR = 0.20
+
+
+def _classify_ux_failure(
+    acceptance: dict,
+    ux_tool_history,
+    api_validation_stats: dict,
+) -> tuple[str, bool]:
+    """v113-B: classify UX low-score root cause with LLM + programmatic verification.
+
+    Programmatic rules (override LLM when they conflict):
+    - transcript shows clicks>=5 AND network>=3 AND fill>=3 → NOT verifier_incomplete
+      (override to backend_drift if api errors high, else frontend_fatal)
+    - transcript shows clicks<5 OR network<3 → verifier_incomplete
+      (regardless of what LLM said)
+    - api_validation 404/500 rate > 30% AND transcript adequate → backend_drift
+
+    Returns:
+        (final_reason, llm_was_accurate)
+    """
+    llm_reason = str(acceptance.get("ux_failure_reason") or "none")
+    counts = _parse_tool_history(ux_tool_history)
+    adequate_interaction = (
+        counts["click"] >= 5
+        and counts["network"] >= 3
+        and counts["fill"] >= 3
+    )
+    insufficient_interaction = (
+        counts["click"] < 5
+        or counts["network"] < 3
+    )
+    api_total = max(1, int(api_validation_stats.get("total", 0)))
+    api_err = int(api_validation_stats.get("errors_404_500", 0))
+    backend_bad = (api_err / api_total) > 0.3 if api_total > 0 else False
+
+    # Programmatic override 1: transcript proves insufficient interaction
+    if insufficient_interaction:
+        programmatic = "verifier_incomplete"
+    # Override 2: interaction ok but backend broken
+    elif adequate_interaction and backend_bad:
+        programmatic = "backend_drift"
+    # Override 3: interaction ok, backend ok → must be frontend issue
+    elif adequate_interaction and not backend_bad:
+        # Can't distinguish mock vs fatal without more data — trust LLM
+        if llm_reason in ("frontend_mock", "frontend_fatal", "mixed"):
+            return llm_reason, True
+        programmatic = "frontend_fatal"  # default when LLM vague
+    else:
+        # No strong programmatic signal → accept LLM
+        return llm_reason, True
+
+    verified = (programmatic == llm_reason)
+    return programmatic, verified
+
+
+def _apply_diagnostic_cap(
+    acceptance: dict,
+    raw_score: float,
+    reason: str,
+) -> tuple[float, str]:
+    """v113-B: apply factor by reason with hard floor 0.20.
+
+    Returns ``(final_score, log_str)``.
+    """
+    factor = _UX_CAP_FACTORS.get(reason, 1.0)
+    capped = raw_score * factor
+    final = max(_UX_CAP_FLOOR, min(capped, raw_score))
+    log = (
+        f"v113 diagnostic cap reason={reason} factor={factor} "
+        f"raw={raw_score:.2f} final={final:.2f}"
+    )
+    return final, log
+
+
 def _format_precheck_hints(
     drift: list | None,
     api_errs: list | None,
