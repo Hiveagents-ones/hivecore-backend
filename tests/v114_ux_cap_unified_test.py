@@ -47,3 +47,19 @@ def test_per_req_empty_cap_preserved():
     """Safety net cap stays."""
     src = inspect.getsource(_acceptance)
     assert "per_req_empty_cap" in src
+
+
+def test_v113b_trigger_checks_ux_network():
+    """v114-3b: v113-B diagnostic cap block must check ux_network signal."""
+    src = inspect.getsource(_acceptance)
+    pos = src.find("v113-B: UX diagnostic cap")
+    assert pos > 0
+    chunk = src[pos:pos + 3000]
+    assert "ux_network" in chunk, (
+        "v114-3b: v113-B trigger must inspect acceptance['ux_network']"
+    )
+    assert ("captured_at_all" in chunk
+            or ('"hit"' in chunk and '== 0' in chunk)
+            or "hit.*== 0" in chunk), (
+        "v114-3b: trigger must check captured_at_all or hit == 0 from ux_network"
+    )

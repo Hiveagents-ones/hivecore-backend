@@ -1638,7 +1638,21 @@ class AcceptanceValidator:
         _api_stats = getattr(self, "_last_api_validation_stats", None) or {}
         _phase_scores = acceptance.get("phase_scores", {}) or {}
         _ux_phase_score = _phase_scores.get("ux", 1.0)
-        if _ux_phase_score < 0.7 or acceptance.get("ux_failure_reason"):
+        # v114-3b: extend trigger to include ux_network signal (replaces legacy
+        # ux_network_no_capture / ux_network_all_mock flat caps in _apply_score_caps)
+        _ux_network = acceptance.get("ux_network", {}) or {}
+        _ux_net_bad = (
+            (not _ux_network.get("captured_at_all", True))
+            or (
+                _ux_network.get("total", 0) > 0
+                and _ux_network.get("hit", 0) == 0
+            )
+        )
+        if (
+            _ux_phase_score < 0.7
+            or acceptance.get("ux_failure_reason")
+            or _ux_net_bad
+        ):
             _reason, _verified = _classify_ux_failure(
                 acceptance, _ux_history, _api_stats,
             )
