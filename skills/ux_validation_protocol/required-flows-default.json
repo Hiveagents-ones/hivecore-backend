@@ -1,0 +1,35 @@
+{
+  "version": "v113-default",
+  "flows": [
+    {
+      "id": "load_homepage",
+      "description": "访问首页并截图",
+      "tool_sequence": ["browser_navigate /", "browser_take_screenshot", "browser_console_messages"],
+      "expected_network_calls": []
+    },
+    {
+      "id": "primary_interaction",
+      "description": "点击主要 CTA 按钮或交互元素",
+      "tool_sequence": ["browser_click button.primary", "browser_take_screenshot"],
+      "expected_network_calls": []
+    },
+    {
+      "id": "detail_view",
+      "description": "点击列表项进入详情/弹层",
+      "tool_sequence": ["browser_click .card", "browser_take_screenshot", "browser_console_messages"],
+      "expected_network_calls": []
+    },
+    {
+      "id": "form_submit",
+      "description": "填写表单并提交",
+      "tool_sequence": ["browser_fill_form", "browser_click submit", "browser_network_requests"],
+      "expected_network_calls": ["POST"]
+    },
+    {
+      "id": "network_check",
+      "description": "检查关键 API 网络调用",
+      "tool_sequence": ["browser_network_requests"],
+      "expected_network_calls": ["GET"]
+    }
+  ]
+}
