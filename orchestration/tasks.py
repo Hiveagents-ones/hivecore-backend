@@ -1202,9 +1202,11 @@ async def _launch_orchestrator_eci(
 
 
 def _v115_check_crash_loop(execution_round_id: str) -> bool:
-    """v115-4c: Check if orchestrator ECI for this round is in
-    crash-loop (RestartCount >= 3). If so, mark round status=aborted
-    and delete the ECI to free resources.
+    """v115-4c + v116-1b: Check orchestrator ECI for crash-loop.
+
+    v116-1b extends trigger: any non-zero exit + RestartCount>=3 now
+    fires fuse (not just token expiration); catches disk full, OOM,
+    port bind failures equally.
 
     Args:
         execution_round_id (`str`):
@@ -1243,15 +1245,22 @@ def _v115_check_crash_loop(execution_round_id: str) -> bool:
             return False
         g = groups[0]
         for c in (getattr(g, "containers", None) or []):
+            if getattr(c, "name", "") != "orchestrator":
+                continue
             restart_count = getattr(c, "restart_count", 0) or 0
-            if (
-                getattr(c, "name", "") == "orchestrator"
-                and restart_count >= 3
-            ):
+            # v116-1b: read prev_exit from previous_state; any non-zero
+            # exit code (disk full, OOM, port bind, token expiry, etc.)
+            # combined with restart_count >= 3 triggers fuse.
+            prev_state = getattr(c, "previous_state", None)
+            prev_exit = None
+            if prev_state is not None:
+                prev_exit = getattr(prev_state, "exit_code", None)
+            is_abnormal = (prev_exit is not None and prev_exit != 0)
+            if restart_count >= 3 and is_abnormal:
                 logger.error(
-                    "[v115-4c] round %s orchestrator crash-loop "
-                    "(restart_count=%d), aborting",
-                    execution_round_id, restart_count,
+                    "[v116-1b] round %s orchestrator crash-loop "
+                    "(restart_count=%d, prev_exit=%s), aborting",
+                    execution_round_id, restart_count, prev_exit,
                 )
                 # Mark round status=aborted in DB
                 try:
@@ -1260,7 +1269,7 @@ def _v115_check_crash_loop(execution_round_id: str) -> bool:
                     r.status = "aborted"
                     r.save(update_fields=["status"])
                 except Exception as _de:
-                    logger.warning("[v115-4c] DB update failed: %s", _de)
+                    logger.warning("[v116-1b] DB update failed: %s", _de)
                 # Delete ECI to free resources
                 try:
                     del_req = DeleteContainerGroupRequest(
@@ -1269,10 +1278,10 @@ def _v115_check_crash_loop(execution_round_id: str) -> bool:
                     )
                     launcher.eci.delete_container_group(del_req)
                     logger.info(
-                        "[v115-4c] deleted ECI %s", g.container_group_id,
+                        "[v116-1b] deleted ECI %s", g.container_group_id,
                     )
                 except Exception as _de2:
-                    logger.warning("[v115-4c] ECI delete failed: %s", _de2)
+                    logger.warning("[v116-1b] ECI delete failed: %s", _de2)
                 return True
         return False
     except Exception as _e:
