@@ -5091,12 +5091,12 @@ const {{ chromium }} = require('playwright');
                 "avoid false-positive passed",
             ))
 
-        # P0.3b: UX network-request contract cap.
-        # If the UX validator didn't report any NETWORK: lines, or
-        # captured requests but none matched declared contract paths,
-        # the frontend is almost certainly Mock-driven and the UX
-        # score cannot be trusted.  Cap hard before the weighted
-        # scoring runs.
+        # v114-3: The ux_network_no_capture (0.20) and ux_network_all_mock
+        # (0.30) flat caps have been REMOVED from this method and
+        # migrated to the v113-B diagnostic cap path in
+        # _post_process_per_requirement. We still compute net_info here
+        # so downstream _classify_ux_failure can consume acceptance["ux_network"]
+        # as a trigger signal.
         ux_report = ux_report or ""
         contracts: list[dict] = []
         try:
@@ -5116,25 +5116,6 @@ const {{ chromium }} = require('playwright');
             contracts = []
         net_info = _analyze_ux_network(ux_report, contracts)
         acceptance["ux_network"] = net_info
-        if not net_info["captured_at_all"]:
-            proposed_caps.append((
-                0.20,
-                "ux_network_no_capture",
-                "UX validator did not capture browser_network_requests "
-                "— cannot prove frontend actually talks to backend.",
-            ))
-        elif (
-            net_info["total"] > 0
-            and net_info["hit"] == 0
-            and contracts
-        ):
-            proposed_caps.append((
-                0.30,
-                "ux_network_all_mock",
-                f"UX captured {net_info['total']} requests but ZERO "
-                f"matched contract paths — Mock-only frontend "
-                f"suspected (mock indicators: {net_info['mock']}).",
-            ))
 
         # Apply strictest cap (smallest value) across all signals.
         if proposed_caps:
