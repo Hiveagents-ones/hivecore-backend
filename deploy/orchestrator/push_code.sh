@@ -182,6 +182,12 @@ if [ -n "$CODE_BUNDLE_URL" ]; then
         echo "[Orchestrator] WARNING: code bundle download failed"
     fi
 fi
+# v116-1a: npm cache cleanup at orchestrator startup
+# v114 post-mortem: /home/node/.npm/_cacache grew to 540MB in 3h
+if command -v npm >/dev/null 2>&1; then
+    npm cache clean --force 2>/dev/null || true
+fi
+rm -rf /home/node/.npm/_cacache 2>/dev/null || true
 echo "[Orchestrator] Launching orchestrator..."
 exec python3 -m orchestration.container_orchestrator
 STARTEOF

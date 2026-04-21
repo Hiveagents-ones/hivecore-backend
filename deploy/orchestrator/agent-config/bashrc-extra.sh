@@ -1,3 +1,11 @@
+# ── v116-1a: npm cache cleanup at agent startup ───────────────
+# v114 post-mortem: /home/node/.npm/_cacache grew to 540MB in 3h
+# Clean on every bash session start to prevent long-running disk bloat.
+if command -v npm >/dev/null 2>&1; then
+    npm cache clean --force 2>/dev/null || true
+fi
+rm -rf /home/node/.npm/_cacache 2>/dev/null || true
+
 # ── fuser shim (container has no psmisc) ──────────────────────
 # Agents default to `fuser -k PORT/tcp` from training data.
 # Without this shim the kill silently fails → port drift loops.
