@@ -2738,6 +2738,9 @@ class ContainerOrchestrator:
         self._task_retry_counts: dict[tuple[str, str], int] = {}
         # v115-2b: failures after retry exhaustion (for next-round plan)
         self._task_failures: list[dict] = []
+        # v115-2b: bridge state — failures from last acceptance to next
+        # consensus R1 plan prompt; consumed once injected
+        self._last_accept_prior_failures: list[dict] = []
         # v115-2a: cache of dispatched task dicts for redispatch on retry
         # Key: (agent_id, task_id), Value: original task dict sent to agent
         self._task_dispatch_cache: dict[tuple[str, str], dict] = {}
@@ -2870,6 +2873,35 @@ class ContainerOrchestrator:
                 "[v115-2a] push_tasks_to_agent raised for %s/%s: %s",
                 agent_id, task_id, _e,
             )
+
+    def _record_task_failure(
+        self, agent_id: str, task_id: str, stderr_tail: str | None,
+    ) -> None:
+        """v115-2b: record task failure after retries exhausted.
+
+        Captured here and consumed by next acceptance round to write
+        acceptance['prior_failures'] for consensus R1 plan prompt.
+
+        Args:
+            agent_id (`str`):
+                The agent role/id that owns the failed task.
+            task_id (`str`):
+                The board task id that failed.
+            stderr_tail (`str | None`):
+                Last error text from the task failure (truncated to 500 chars).
+        """
+        failure = {
+            "agent_id": agent_id,
+            "task_id": task_id,
+            "last_error": (stderr_tail or "")[:500],
+            "attempts": _V115_MAX_RETRIES + 1,
+        }
+        self._task_failures.append(failure)
+        logger.warning(
+            "[v115-2b] task %s/%s exhausted retries, recorded to "
+            "prior_failures (total=%d)",
+            agent_id, task_id, len(self._task_failures),
+        )
 
     # ------------------------------------------------------------------
     # Phase A-1: Fetch project data via API + AA analysis
@@ -5945,6 +5977,16 @@ class ContainerOrchestrator:
             self._accumulate_usage(
                 acceptance.get("usage", {}), model=accept_model,
             )
+            # v115-2b: propagate task failures from retry exhaustion to next
+            # consensus R1 for explicit LLM re-planning
+            if self._task_failures:
+                acceptance["prior_failures"] = list(self._task_failures)
+                logger.info(
+                    "[v115-2b] propagating %d prior_failures to acceptance",
+                    len(self._task_failures),
+                )
+                self._last_accept_prior_failures = list(self._task_failures)
+                self._task_failures = []
 
         self.sse.on_topology_update("accept-main", "completed")
         round_result["acceptance"] = acceptance
@@ -6631,6 +6673,16 @@ class ContainerOrchestrator:
             self._accumulate_usage(
                 acceptance.get("usage", {}), model=accept_model,
             )
+            # v115-2b: propagate task failures from retry exhaustion to next
+            # consensus R1 for explicit LLM re-planning
+            if self._task_failures:
+                acceptance["prior_failures"] = list(self._task_failures)
+                logger.info(
+                    "[v115-2b] propagating %d prior_failures to acceptance",
+                    len(self._task_failures),
+                )
+                self._last_accept_prior_failures = list(self._task_failures)
+                self._task_failures = []
 
         self.sse.on_topology_update("accept-main", "completed")
         round_result["acceptance"] = acceptance
@@ -8563,7 +8615,11 @@ class ContainerOrchestrator:
                 await self._redispatch_task_v115(agent_role, board_task_id)
                 return
             # Retries exhausted → fall through to existing failure handling
-            # (Task 2b will add prior_failures recording here)
+            # v115-2b: record for next-round plan injection
+            self._record_task_failure(
+                agent_role, board_task_id,
+                str(data.get("error", ""))[:500],
+            )
 
             self.sse.on_topology_update(board_task_id, "failed")
             if board_task_id in self.task_board.global_tasks:
@@ -13102,6 +13158,25 @@ class ContainerOrchestrator:
                     "\n\n**Focus on fixing failed items. "
                     "Requirements that passed should be maintained.**\n\n"
                 )
+
+            # v115-2b: surface prior-round task failures to LLM planner
+            prior_failures = self._last_accept_prior_failures or []
+            if prior_failures:
+                _pf_lines = []
+                for pf in prior_failures[:10]:
+                    _pf_lines.append(
+                        f"- {pf.get('agent_id', '?')}/"
+                        f"{pf.get('task_id', '?')}: "
+                        f"{(pf.get('last_error', '') or '')[:200]}"
+                    )
+                prompt += (
+                    "## Prior Round Failures (v115-2b)\n"
+                    "上一轮有以下 task 执行失败（非评分不足，而是 Bash/Edit/"
+                    "Write 报错）。请在本轮 plan 中**优先**包含修复步骤：\n"
+                    + "\n".join(_pf_lines) + "\n\n"
+                )
+                # Consume after injecting into first agent's prompt
+                self._last_accept_prior_failures = []
 
             if review_feedback:
                 prompt += (

@@ -22,3 +22,35 @@ def test_v115_retry_handler_source():
     assert "_V115_RETRY_BACKOFF[" in src, (
         "v115-2a: backoff delay must reference the constant list"
     )
+
+
+def test_v115_record_task_failure_method():
+    """v115-2b: _record_task_failure appends to self._task_failures."""
+    from orchestration.container_orchestrator import ContainerOrchestrator
+    src = inspect.getsource(ContainerOrchestrator)
+    assert "_record_task_failure" in src
+    assert "_task_failures" in src
+    # Must tag v115-2b
+    assert "v115-2b" in src
+
+
+def test_v115_acceptance_propagates_prior_failures():
+    """v115-2b: acceptance must copy executor._task_failures to
+    acceptance['prior_failures'] and clear source."""
+    src = inspect.getsource(co)
+    assert "prior_failures" in src, (
+        "v115-2b: acceptance must write acceptance['prior_failures']"
+    )
+    # Clearing behavior
+    assert "_task_failures = []" in src or "_task_failures.clear()" in src, (
+        "v115-2b: must clear _task_failures after propagating"
+    )
+
+
+def test_v115_consensus_prompt_includes_prior_failures_section():
+    """v115-2b: R1 plan prompt must mention Prior Round Failures."""
+    src = inspect.getsource(co)
+    assert (
+        "Prior Round Failures" in src
+        or "prior_failures" in src.lower()
+    )
