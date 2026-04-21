@@ -2089,11 +2089,19 @@ class AcceptanceValidator:
     def _check_regression(self, acceptance: dict[str, Any]) -> None:
         """Compare this round's score to the previous round's.
 
-        If a fix round lost more than 5 percentage points — or made
+        If a fix round lost more than the allowed threshold — or made
         a previously passing requirement fail — the delta is flagged
         in ``acceptance['regression']`` so humans can see it and the
         next fix round's prompt can include an explicit "do not
         break these" guard.
+
+        v116-5a: cap_reason-aware threshold.  When the current round's
+        cap reason differs from the previous round's cap reason (i.e.
+        the failure scenario shifted, e.g. backend_drift → mixed), the
+        regression check is relaxed to 0.05 (5pp) tolerance to avoid
+        triggering a global revert on a mere context switch.  When
+        reasons are the same (or absent), the strict 0.02 (2pp)
+        threshold is used.
         """
         round_number = getattr(self, "_round_number", None)
         project_id = getattr(self, "_project_id", None)
@@ -2120,6 +2128,31 @@ class AcceptanceValidator:
         if score > 1:
             score = score / 100.0
         delta = score - prev_score
+
+        # v116-5a: compare cap reason between prev and current round to
+        # decide threshold.  If the failure scenario changed (different
+        # cap_reason / recalc_note), allow 5pp tolerance; same reason →
+        # strict 2pp.
+        cur_cap_reason = (
+            acceptance.get("ux_network_cap_reason")
+            or acceptance.get("recalc_note")
+            or ""
+        )
+        prev_cap_reason = (
+            prev_am.get("ux_network_cap_reason")
+            or prev_am.get("recalc_note")
+            or ""
+        )
+        if cur_cap_reason and prev_cap_reason and cur_cap_reason != prev_cap_reason:
+            threshold = 0.05  # 5pp — cap path changed, relaxed tolerance
+            logger.info(
+                "[v116-5a] cap reason changed (%r → %r); relaxed "
+                "regression threshold=%.2f",
+                prev_cap_reason[:40], cur_cap_reason[:40], threshold,
+            )
+        else:
+            threshold = 0.02  # 2pp — same scenario, strict
+
         regressed_reqs: list[str] = []
         prev_per_req = prev_am.get("per_requirement", {}) or {}
         cur_per_req = acceptance.get("per_requirement", {}) or {}
@@ -2141,21 +2174,23 @@ class AcceptanceValidator:
             )
             if not cur_passed:
                 regressed_reqs.append(rid)
-        if delta < -0.05 or regressed_reqs:
+        if delta < -threshold or regressed_reqs:
             acceptance["regression"] = {
                 "prev_round": prev_round,
                 "prev_score": round(prev_score, 2),
                 "cur_score": round(score, 2),
                 "delta": round(delta, 2),
                 "regressed_reqs": regressed_reqs,
+                "threshold": threshold,
+                "cap_reason_changed": cur_cap_reason != prev_cap_reason,
             }
             logger.warning(
                 "Regression detected: R%d=%.0f%% → R%d=%.0f%% "
-                "(Δ=%+.0f%%), %d previously-passing req(s) "
+                "(Δ=%+.0f%%, threshold=%.2f), %d previously-passing req(s) "
                 "now failing: %s",
                 prev_round, prev_score * 100,
                 round_number, score * 100,
-                delta * 100, len(regressed_reqs),
+                delta * 100, threshold, len(regressed_reqs),
                 ", ".join(regressed_reqs[:5]),
             )
 
