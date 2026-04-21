@@ -608,26 +608,36 @@ def _resolve_owners(
 
 def _missing_required_req_fields(
     results: list[dict] | None,
+    req_ids: list[str] | None = None,
 ) -> list[str]:
-    """Return ids of failing requirements that are missing
-    ``owner`` or a non-empty ``affected_files`` list.
+    """Return ids of failing requirements that are missing required
+    fields.
 
-    Used by ``_score_via_tool_call`` to decide whether to retry the
-    submit_requirements LLM call up to ``_MAX_REQ_FIELD_RETRIES``
-    times.  Passing items are not checked.
+    v115-3a: id validation added. An item is flagged if:
+    - id is empty or not a non-empty string, OR
+    - id does not match one of expected ``req_ids`` exactly (rejects
+      sub-id format like ``req-1569.a`` from v112-7 checkpoint
+      feature), OR
+    - owner is not in enum, OR
+    - affected_files is empty.
 
     Args:
         results (`list[dict] | None`):
             The ``results`` array from the LLM's submit_requirements
             tool call.
+        req_ids (`list[str] | None`, optional):
+            Expected requirement IDs. If empty/None, skip id match
+            check (backward-compat for tests / paths not knowing
+            req_ids).
 
     Returns:
         `list[str]`:
-            Requirement IDs of entries that are missing required
-            fields.  Empty list means the call was valid.
+            Requirement IDs of entries that failed validation.
+            Empty list means the call was valid.
     """
     missing: list[str] = []
-    for item in results or []:
+    req_ids_set = set(req_ids or [])
+    for idx, item in enumerate(results or []):
         if not isinstance(item, dict):
             continue
         # Passing requirements don't need owner/affected_files —
@@ -635,6 +645,13 @@ def _missing_required_req_fields(
         if item.get("passed"):
             continue
         rid = item.get("id") or ""
+        # v115-3a: id must be non-empty string AND (if req_ids provided)
+        # must match expected IDs exactly — no sub-ids.
+        bad_id = (
+            not isinstance(rid, str)
+            or not rid
+            or (req_ids_set and rid not in req_ids_set)
+        )
         owner = item.get("owner")
         af = item.get("affected_files")
         bad_owner = (
@@ -646,8 +663,8 @@ def _missing_required_req_fields(
             and len(af) >= 1
             and all(isinstance(f, str) and f for f in af)
         )
-        if bad_owner or bad_af:
-            missing.append(rid)
+        if bad_id or bad_owner or bad_af:
+            missing.append(rid or f"<missing@{idx}>")
     return missing
 
 
@@ -4354,6 +4371,7 @@ const {{ chromium }} = require('playwright');
 
                     missing_ids = _missing_required_req_fields(
                         results,
+                        req_ids=req_ids,  # v115-3a
                     )
                     # v114-1B: treat empty results as retryable (Layer B).
                     # Original v108 logic only retried on missing
