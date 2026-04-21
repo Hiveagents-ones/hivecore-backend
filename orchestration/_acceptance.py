@@ -4219,27 +4219,53 @@ const {{ chromium }} = require('playwright');
                     missing_ids = _missing_required_req_fields(
                         results,
                     )
-                    if not missing_ids:
+                    # v114-1B: treat empty results as retryable (Layer B).
+                    # Original v108 logic only retried on missing
+                    # owner/affected_files; empty dict was silently accepted.
+                    _results_empty = not results
+                    if not missing_ids and not _results_empty:
                         break
                     if _field_attempt >= _MAX_REQ_FIELD_RETRIES:
                         logger.warning(
-                            "v108 T5: submit_requirements still "
-                            "missing owner/affected_files for "
-                            "%d requirement(s) after %d retries: "
-                            "%s — accepting partial data",
-                            len(missing_ids),
+                            "v108 T5 / v114-1B: submit_requirements "
+                            "still %s after %d retries — accepting "
+                            "partial data (missing=%d, empty=%s)",
+                            (
+                                "empty" if _results_empty
+                                else "missing owner/affected_files"
+                            ),
                             _MAX_REQ_FIELD_RETRIES,
-                            missing_ids[:10],
+                            len(missing_ids),
+                            _results_empty,
                         )
                         break
-                    logger.warning(
-                        "v108 T5: submit_requirements missing "
-                        "owner/affected_files for %d req(s); "
-                        "retry %d/%d",
-                        len(missing_ids),
-                        _field_attempt + 1,
-                        _MAX_REQ_FIELD_RETRIES,
-                    )
+                    if _results_empty:
+                        logger.warning(
+                            "[v114-1B] submit_requirements returned "
+                            "empty results; retry %d/%d with stronger "
+                            "directive",
+                            _field_attempt + 1,
+                            _MAX_REQ_FIELD_RETRIES,
+                        )
+                        # Next iteration: augment prompt with strong
+                        # "you must call submit_requirements" directive
+                        base_req_prompt = base_req_prompt + (
+                            "\n## CRITICAL: 你上一次没有调用 "
+                            "submit_requirements 或返回空 results 数组。"
+                            "必须为以下每个 req 填一条 per_requirement 记录："
+                            + ", ".join(req_ids)
+                            + "。每条最简格式 {id, passed, reason, owner, "
+                            "affected_files}。\n"
+                        )
+                    else:
+                        logger.warning(
+                            "v108 T5: submit_requirements missing "
+                            "owner/affected_files for %d req(s); "
+                            "retry %d/%d",
+                            len(missing_ids),
+                            _field_attempt + 1,
+                            _MAX_REQ_FIELD_RETRIES,
+                        )
                     await asyncio.sleep(0.3)
 
                 # v114-1 Layer A: diagnostic log if results still empty after
