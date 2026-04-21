@@ -1072,6 +1072,10 @@ class AcceptanceValidator:
         # to {} so the fallback is a no-op if caller omits it.
         self._consensus = consensus or {}
         self._readonly_active = False
+        # v113-B: stash for diagnostic UX cap
+        self._ux_validation_usage: dict = {}
+        self._ux_tool_history: list[dict] = []
+        self._last_api_validation_stats: dict = {}
 
     # ------------------------------------------------------------------
     # Workspace read-only protection
@@ -1465,6 +1469,31 @@ class AcceptanceValidator:
             if isinstance(_orig, (int, float)):
                 _rdata["score"] = max(_orig, 0.5)
                 _rdata["blocked_adjustment"] = True
+
+        # v113-B: UX diagnostic cap (replaces old ux_network_no_capture flat cap)
+        _ux_history = getattr(self, "_ux_tool_history", None) or []
+        _api_stats = getattr(self, "_last_api_validation_stats", None) or {}
+        _phase_scores = acceptance.get("phase_scores", {}) or {}
+        _ux_phase_score = _phase_scores.get("ux", 1.0)
+        if _ux_phase_score < 0.7 or acceptance.get("ux_failure_reason"):
+            _reason, _verified = _classify_ux_failure(
+                acceptance, _ux_history, _api_stats,
+            )
+            acceptance["ux_failure_reason"] = _reason
+            acceptance["ux_failure_reason_verified"] = _verified
+            _raw_overall = acceptance.get("score", 1.0)
+            if isinstance(_raw_overall, (int, float)):
+                _new_score, _cap_log = _apply_diagnostic_cap(
+                    acceptance, _raw_overall, _reason,
+                )
+                if _new_score < _raw_overall:
+                    logger.warning(
+                        "[v113-B] %s raw=%.2f → final=%.2f",
+                        _cap_log, _raw_overall, _new_score,
+                    )
+                    acceptance["score"] = _new_score
+                if _reason == "verifier_incomplete":
+                    acceptance["ux_rerun_suggested"] = True
 
         # Record completion ratio so the score gate can see it.
         try:
@@ -3125,6 +3154,8 @@ const {{ chromium }} = require('playwright');
             disallowed_tools=["mcp__playwright__browser_install"],
         )
         self._ux_validation_usage = result.usage
+        # v113-B: stash tool_history for diagnostic cap in _post_process
+        self._ux_tool_history = getattr(result, "tool_history", []) or []
         return result.text
 
     # ------------------------------------------------------------------

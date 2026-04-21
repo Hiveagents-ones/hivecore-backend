@@ -103,3 +103,30 @@ def test_apply_diagnostic_cap_frontend_fatal_05_with_floor():
     # floor 0.20
     low, _ = _apply_diagnostic_cap({}, 0.10, "frontend_fatal")
     assert low == 0.20  # hard floor
+
+
+def test_ux_runner_stashes_tool_history():
+    """_run_ux_validation 必须 stash result.tool_history 到 self。"""
+    import inspect
+    from orchestration import _acceptance
+    src = inspect.getsource(_acceptance)
+    pos = src.find('phase="ux-validation"')
+    assert pos > 0
+    chunk = src[pos:pos + 800]
+    assert "_ux_tool_history" in chunk or "tool_history" in chunk, (
+        "v113-B: _run_ux_validation must stash tool_history for downstream cap"
+    )
+
+
+def test_post_process_calls_diagnostic_cap():
+    import inspect
+    from orchestration import _acceptance
+    src = inspect.getsource(_acceptance)
+    pos = src.find("_post_process_per_requirement")
+    chunk = src[pos:pos + 8000]
+    assert "_classify_ux_failure" in chunk, (
+        "v113-B: _post_process vicinity must call _classify_ux_failure"
+    )
+    assert "_apply_diagnostic_cap" in chunk, (
+        "v113-B: _post_process vicinity must call _apply_diagnostic_cap"
+    )
