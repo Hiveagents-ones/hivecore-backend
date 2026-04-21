@@ -21,15 +21,17 @@ def count_tool_calls(transcript_path: str) -> dict:
             except Exception:
                 continue
             name = entry.get("name") or entry.get("tool") or ""
-            if "browser_click" in name:
+            # v113-A: exact suffix match (MCP tools are 'mcp__playwright__<name>')
+            short_name = name.split("__")[-1] if name else ""
+            if short_name == "browser_click":
                 counts["click"] += 1
-            elif "browser_network_requests" in name:
+            elif short_name == "browser_network_requests":
                 counts["network"] += 1
-            elif "browser_fill_form" in name:
+            elif short_name == "browser_fill_form":
                 counts["fill"] += 1
-            elif "browser_take_screenshot" in name or "browser_snapshot" in name:
+            elif short_name in ("browser_take_screenshot", "browser_snapshot"):
                 counts["snapshot"] += 1
-            elif "browser_console_messages" in name:
+            elif short_name == "browser_console_messages":
                 counts["console"] += 1
     return counts
 

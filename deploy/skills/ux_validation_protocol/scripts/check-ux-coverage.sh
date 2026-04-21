@@ -1,7 +1,7 @@
 #!/bin/bash
 # v113-A: UX validation coverage checker.
 # Usage: bash check-ux-coverage.sh [transcript_path]
-set -eo pipefail
+set -euo pipefail
 
 TRANSCRIPT="${1:-${CLAUDE_RUNNER_TRANSCRIPT:-/workspace/_logs/ux-validation.jsonl}}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

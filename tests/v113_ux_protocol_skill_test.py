@@ -3,11 +3,11 @@ import os
 import stat
 from pathlib import Path
 
-_SKILL_DIR = Path(__file__).parent.parent / "skills" / "ux_validation_protocol"
+_SKILL_DIR = Path(__file__).parent.parent / "deploy" / "skills" / "ux_validation_protocol"
 
 
 def test_skill_dir_exists():
-    assert _SKILL_DIR.is_dir(), "skill dir must exist at backend/skills/ux_validation_protocol"
+    assert _SKILL_DIR.is_dir(), "skill dir must exist at deploy/skills/ux_validation_protocol"
 
 
 def test_skill_md_has_frontmatter_and_phases():
