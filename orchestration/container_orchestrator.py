@@ -7126,6 +7126,123 @@ class ContainerOrchestrator:
             return f"{matching_repos[0]}/{f_norm if f.startswith('./') else f}"
         return f
 
+    def _pick_prototype_supplement_agent(
+        self, agent_configs: list[dict],
+    ) -> str | None:
+        """v113-F: pick agent for prototype supplement tasks by priority.
+
+        Priority:
+        1. role containing "ui" / "设计" / "designer" / "design"
+        2. role containing "frontend" / "前端" / "front-end"
+        3. first agent in ``_repo_layout["frontend"]``
+        4. None → caller skips supplement
+        """
+        for cfg in agent_configs:
+            role = (cfg.get("role") or "").lower()
+            if any(k in role for k in ("ui", "设计", "designer", "design")):
+                return cfg.get("agent_id")
+        for cfg in agent_configs:
+            role = (cfg.get("role") or "").lower()
+            if any(k in role for k in ("frontend", "前端", "front-end")):
+                return cfg.get("agent_id")
+        if self._repo_layout:
+            frontend_owners = self._repo_layout.get("frontend", []) or []
+            if frontend_owners:
+                return frontend_owners[0]
+        logger.warning(
+            "[v113-F] No UI/frontend agent found — skipping prototype supplement"
+        )
+        return None
+
+    def _detect_prototype_gap(
+        self, project_spec: dict,
+    ) -> list[dict]:
+        """v113-F: detect req pages mentioned but not in prototypes/.
+
+        Returns list of gap dicts only if prototype coverage < 50% of
+        UI-flavored reqs.
+        """
+        proto_dir = os.path.join(self._shared_dir, "prototypes")
+        proto_pages: set[str] = set()
+        if os.path.isdir(proto_dir):
+            for fname in os.listdir(proto_dir):
+                if not fname.endswith(".md"):
+                    continue
+                try:
+                    with open(
+                        os.path.join(proto_dir, fname), encoding="utf-8",
+                    ) as f:
+                        for line in f:
+                            if line.startswith("Pages:"):
+                                for p in line[len("Pages:"):].split(","):
+                                    p = p.strip()
+                                    if p:
+                                        proto_pages.add(p)
+                except Exception:
+                    continue
+
+        reqs = project_spec.get("requirements") or []
+        ui_reqs: list[dict] = []
+        gaps: list[dict] = []
+        page_keywords = ("页面", "页", "页签", "弹层", "表单", "列表", "后台")
+        for req in reqs:
+            content = req.get("content") or req.get("notes") or ""
+            if any(k in content for k in page_keywords):
+                ui_reqs.append(req)
+                if not any(
+                    page in content or content[:30] in page
+                    for page in proto_pages
+                ):
+                    gaps.append({
+                        "req_id": req.get("id") or "",
+                        "page_name": content[:60],
+                        "source_req_content": content,
+                    })
+
+        if not ui_reqs:
+            return []
+        coverage = 1.0 - (len(gaps) / len(ui_reqs))
+        if coverage >= 0.5:
+            logger.info(
+                "[v113-F] prototype coverage %.0f%% >= 50%% — "
+                "skipping gap filling",
+                coverage * 100,
+            )
+            return []
+        logger.info(
+            "[v113-F] prototype coverage %.0f%% < 50%% — %d gap(s) to fill",
+            coverage * 100, len(gaps),
+        )
+        return gaps
+
+    def _inject_supplement_subtasks(
+        self,
+        agent_plans_data: dict,
+        gaps: list[dict],
+        target_aid: str,
+    ) -> None:
+        """v113-F: inject supplement subtasks into target agent plan."""
+        if not gaps or not target_aid:
+            return
+        plan = agent_plans_data.setdefault(target_aid, {})
+        subtasks = plan.setdefault("subtasks", [])
+        for gap in gaps:
+            rid = gap.get("req_id", "unknown")
+            subtasks.append({
+                "id": f"st-prototype-supplement-{rid}",
+                "content": (
+                    f"为 req {rid} 生成 prototype supplement（按 "
+                    f"supplement-template.md 模板）"
+                ),
+                "files": [f"shared/prototypes/supplement_{rid}.md"],
+                "parent_requirements": [rid] if rid != "unknown" else [],
+                "parent_prototypes": [gap.get("page_name", "")],
+            })
+        logger.info(
+            "[v113-F] Injected %d supplement subtask(s) into agent %s plan",
+            len(gaps), target_aid,
+        )
+
     def _init_repos_from_consensus(self) -> None:
         """Create delivery repos based on consensus project_spec.
 
@@ -12261,6 +12378,25 @@ class ContainerOrchestrator:
                     logger.warning(
                         "Orphan rescue failed: %s", exc,
                     )
+
+        # v113-F: prototype gap filling
+        try:
+            _gaps = self._detect_prototype_gap(
+                consensus if isinstance(consensus, dict) else {}
+            )
+            if _gaps:
+                _target_aid = self._pick_prototype_supplement_agent(
+                    list(config_map.values())
+                    if isinstance(config_map, dict) else []
+                )
+                if _target_aid:
+                    self._inject_supplement_subtasks(
+                        agent_plans_data, _gaps, _target_aid,
+                    )
+        except Exception as _e:
+            logger.warning(
+                "[v113-F] gap filling failed: %s — continuing", _e,
+            )
 
         # v108 T1 — inject integration-verify subtask as the last
         # step of every code agent plan.  Does so before R5 fine-dep
