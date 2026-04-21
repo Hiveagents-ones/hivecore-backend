@@ -17679,6 +17679,22 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
             ]
             wrong_port = candidates[0] if candidates else None
             for aid in agents:
+                # v113 fix: skip UI/design agents — they don't run services.
+                # R5.5 cowrite grants UI push access to frontend repo, which
+                # puts them in services.json.frontend.agents; but they never
+                # start the server, so flagging them for port drift is a
+                # false positive (not a service runner).
+                _inst = orchestrator._agent_instances.get(aid)
+                _role = (getattr(_inst, "role", "") or "").lower()
+                if any(k in _role for k in (
+                    "ui", "设计", "designer", "design",
+                )):
+                    logger.debug(
+                        "[Supervisor] skip port drift for %s "
+                        "(role=%s, not a service runner)",
+                        aid, _role,
+                    )
+                    continue
                 if wrong_port:
                     hint = (
                         f"⚠️ 端口漂移：你的服务跑在 {wrong_port}，"
