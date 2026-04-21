@@ -704,6 +704,71 @@ _UX_CAP_FACTORS = {
 _UX_CAP_FLOOR = 0.20
 
 
+def _synthesize_per_req_fallback_impl(
+    acceptance: dict,
+    requirements: list,
+) -> dict:
+    """v114-1C: synthesize per_requirement dict when LLM tool_use failed.
+
+    Args:
+        acceptance (`dict`):
+            Acceptance dict containing overall ``score`` and optional
+            ``fatal_files`` list of file path strings.
+        requirements (`list`):
+            List of requirement dicts; each must have ``id`` key.
+
+    Returns:
+        `dict`:
+            Dict keyed by req_id → {score, passed, reason, synthesized: True}.
+
+    Rules:
+    - Default each req's ``passed`` = (overall score >= 0.7)
+    - Any req whose id appears as substring in any fatal_files path → failed
+    - score mirrors overall (0-100 scale converted to match existing entries)
+    - All entries flagged ``synthesized: True`` so downstream audit trails
+      can distinguish LLM-provided vs fallback data.
+    """
+    if not isinstance(requirements, list):
+        return {}
+    overall = acceptance.get("score", 0.0)
+    if not isinstance(overall, (int, float)):
+        overall = 0.0
+    default_passed = overall >= 0.7
+    fatal_files = acceptance.get("fatal_files", []) or []
+    if not isinstance(fatal_files, list):
+        fatal_files = []
+    fatal_str = " ".join(
+        str(f) for f in fatal_files if isinstance(f, str)
+    )
+
+    out: dict = {}
+    for req in requirements:
+        if not isinstance(req, dict):
+            continue
+        rid = req.get("id", "")
+        if not rid:
+            continue
+        in_fatal = bool(rid) and rid in fatal_str
+        passed = False if in_fatal else default_passed
+        out[rid] = {
+            "score": 0 if in_fatal else (100 if default_passed else 30),
+            "passed": passed,
+            "reason": (
+                f"[v114-1C synthesized] fatal_files references {rid}"
+                if in_fatal else
+                f"[v114-1C synthesized] inferred from overall score "
+                f"{overall:.2f}"
+            ),
+            "synthesized": True,
+        }
+    return out
+
+
+# v114-1C: public alias — imported by tests and called at per_requirement
+# empty-dump site inside _score_via_tool_call.
+_synthesize_per_req_fallback = _synthesize_per_req_fallback_impl
+
+
 def _classify_ux_failure(
     acceptance: dict,
     ux_tool_history,
@@ -4288,6 +4353,29 @@ const {{ chromium }} = require('playwright');
                     except Exception as _dump_e:
                         logger.warning(
                             "[v114-1A] diagnostic dump failed: %s", _dump_e,
+                        )
+                    # v114-1C: fallback synthesize when retries exhausted
+                    try:
+                        _fallback_per_req = _synthesize_per_req_fallback(
+                            acceptance=data,
+                            requirements=[
+                                {"id": _rid} for _rid in (
+                                    req_ids if 'req_ids' in dir() else []
+                                )
+                            ],
+                        )
+                        if _fallback_per_req:
+                            data["per_requirement"] = _fallback_per_req
+                            data["per_requirement_synthesized"] = True
+                            logger.warning(
+                                "[v114-1C] synthesized per_requirement for "
+                                "%d req(s) from overall score + fatal_files",
+                                len(_fallback_per_req),
+                            )
+                    except Exception as _syn_e:
+                        logger.warning(
+                            "[v114-1C] fallback synthesize failed: %s",
+                            _syn_e,
                         )
 
                 if results:
