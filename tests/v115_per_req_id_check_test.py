@@ -67,3 +67,16 @@ def test_v115_trigger_covers_sub_id_only_case():
     ), (
         "v115-3b: trigger must check id ∈ req_ids, not just `not results`"
     )
+
+
+def test_v115_prompt_bans_sub_id_format():
+    """v115-3c: base_req_prompt must explicitly forbid sub-id format (req-1569.a/b/c)."""
+    src = inspect.getsource(_acceptance)
+    pos = src.find("base_req_prompt = (")
+    assert pos > 0, "base_req_prompt marker not found"
+    chunk = src[pos:pos + 3000]
+    assert "v115-3c" in chunk, "tag with v115-3c"
+    assert ("sub-id" in chunk.lower() or "req-1569.a" in chunk), (
+        "v115-3c: prompt must explicitly forbid sub-id format"
+    )
+    assert "CRITICAL" in chunk, "v115-3c: must use CRITICAL in directive"

@@ -4259,6 +4259,16 @@ const {{ chromium }} = require('playwright');
                     "workspace-relative file path that the fix will "
                     "touch.  No empty arrays.\n"
                 )
+                # v115-3c: inject CRITICAL directive forbidding sub-id format.
+                base_req_prompt += (
+                    "\n## CRITICAL: id 字段规则（v115-3c）\n"
+                    f"每个 results item 的 `id` 字段必须从以下列表精确匹配:\n"
+                    f"{', '.join(req_ids)}\n\n"
+                    "**禁止使用 sub-id 格式** (如 'req-1569.a', 'req-1569.c', "
+                    "'req-1553.p1')。即使原始 req 有 checkpoint 子任务拆分，"
+                    "也要用 MAIN id 汇总。如果某主 req 的 sub 有 pass 有 "
+                    "fail，用 overall passed=false + reason 描述 sub 状态。\n"
+                )
                 # v109 E: same PreCheck hints injected into
                 # submit_requirements prompt — this is the one that
                 # decides per-requirement pass/fail + action_items.
