@@ -80,3 +80,17 @@ def test_v115_prompt_bans_sub_id_format():
         "v115-3c: prompt must explicitly forbid sub-id format"
     )
     assert "CRITICAL" in chunk, "v115-3c: must use CRITICAL in directive"
+
+
+def test_v115_old_fallback_deleted():
+    """v115-3d: 老 fallback 必须删除，不保留 safety net。
+    用户原则: fallback 是补救不是解决方案。"""
+    import inspect
+    from orchestration import container_orchestrator as co
+    src = inspect.getsource(co)
+    # 旧 fallback 有标志性日志 "synthesising from overall score"
+    assert "synthesising from overall score" not in src, (
+        "v115-3d: old fallback block must be deleted"
+    )
+    # 保留 v115-3d migration comment
+    assert "v115-3d" in src, "v115-3d: add migration comment"

@@ -5496,46 +5496,14 @@ class ContainerOrchestrator:
                             if n.get("node_id", "").startswith("req-")
                         }
 
+                    # v115-3d: 老 fallback block REMOVED per 用户原则
+                    # "fallback 是补救不是解决方案". Single synthesize path
+                    # lives in _acceptance.py v114-1C (extended by v115-3b
+                    # to cover sub-id mismatch). If per_requirement is still
+                    # empty here, let it surface downstream instead of
+                    # silently masking the LLM failure mode.
                     # Build fix graph: only failed requirements.
-                    # If per_requirement is empty (scoring parse failure)
-                    # but overall score > 0, synthesise per_requirement
-                    # from the overall score to avoid marking ALL
-                    # requirements as failed (which causes regressions).
-                    if not per_req and score > 0:
-                        # When _recalculate_score flagged this as empty-
-                        # per-req (A2 cap), treat every req as FAILED so
-                        # the fix graph covers them all — NOT as passed
-                        # just because overall was capped at 0.70.
-                        _empty_flag = acceptance.get(
-                            "recalc_note", "")
-                        _per_req_empty_cap = "per_requirement empty" in (
-                            _empty_flag or "")
-                        synth_passed = (
-                            False if _per_req_empty_cap
-                            else score >= 0.5
-                        )
-                        logger.warning(
-                            "Round %d has score %.0f%% but empty "
-                            "per_requirement — synthesising from "
-                            "overall score (passed=%s, cap_hit=%s)",
-                            round_num, score * 100,
-                            synth_passed, _per_req_empty_cap,
-                        )
-                        for node in graph_data.get("nodes", []):
-                            nid = node.get("node_id", "")
-                            if nid.startswith("req-"):
-                                acceptance.setdefault(
-                                    "per_requirement", {},
-                                )[nid] = {
-                                    "score": score,
-                                    "passed": synth_passed,
-                                    "reason": (
-                                        "Per-requirement breakdown "
-                                        "unavailable; using overall "
-                                        f"score {score:.0%}"
-                                    ),
-                                }
-                        per_req = acceptance.get("per_requirement", {})
+                    per_req = acceptance.get("per_requirement", {})
 
                     fix_graph_data, passed_node_ids = (
                         self._build_fix_graph_data(graph_data, acceptance)
