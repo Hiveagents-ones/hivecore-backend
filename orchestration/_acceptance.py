@@ -737,9 +737,14 @@ def _synthesize_per_req_fallback_impl(
     fatal_files = acceptance.get("fatal_files", []) or []
     if not isinstance(fatal_files, list):
         fatal_files = []
-    fatal_str = " ".join(
-        str(f) for f in fatal_files if isinstance(f, str)
-    )
+    # v114-1C fix: Use precise token-based matching to avoid substring false positives
+    # e.g., req-2 should not match fatal paths containing req-22
+    import re
+    fatal_tokens = set()
+    for f in fatal_files:
+        if isinstance(f, str):
+            # Split on non-alphanumeric to get token list (req-N parts)
+            fatal_tokens.update(re.findall(r"[A-Za-z0-9_-]+", f))
 
     out: dict = {}
     for req in requirements:
@@ -748,7 +753,7 @@ def _synthesize_per_req_fallback_impl(
         rid = req.get("id", "")
         if not rid:
             continue
-        in_fatal = bool(rid) and rid in fatal_str
+        in_fatal = bool(rid) and rid in fatal_tokens
         passed = False if in_fatal else default_passed
         out[rid] = {
             "score": 0 if in_fatal else (100 if default_passed else 30),
@@ -4359,9 +4364,7 @@ const {{ chromium }} = require('playwright');
                         _fallback_per_req = _synthesize_per_req_fallback(
                             acceptance=data,
                             requirements=[
-                                {"id": _rid} for _rid in (
-                                    req_ids if 'req_ids' in dir() else []
-                                )
+                                {"id": _rid} for _rid in req_ids
                             ],
                         )
                         if _fallback_per_req:

@@ -84,3 +84,16 @@ def test_run_scoring_calls_fallback_when_results_empty():
     assert abs(pos_helper - pos_dump) < 3000, (
         "v114-1C: fallback synthesize must happen near empty-dump log"
     )
+
+
+def test_synthesize_per_req_no_substring_false_positive():
+    """v114-1C: rid='req-2' should not be marked failed by fatal path containing 'req-22'."""
+    from orchestration._acceptance import _synthesize_per_req_fallback
+    result = _synthesize_per_req_fallback(
+        acceptance={"score": 0.8, "fatal_files": ["frontend/req-22/X.tsx"]},
+        requirements=[{"id": "req-2"}, {"id": "req-22"}],
+    )
+    # req-2 should pass (substring should not match)
+    assert result["req-2"]["passed"] is True
+    # req-22 should fail (exact token match)
+    assert result["req-22"]["passed"] is False
