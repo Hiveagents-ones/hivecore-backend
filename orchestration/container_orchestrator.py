@@ -4257,6 +4257,26 @@ class ContainerOrchestrator:
                 "系统会自动用新的 MCP 重新执行当前任务。"
             )
 
+        # v116-3b: exploratory search as PHASE 1 (mandatory)
+        # Inject before returning so ALL agents receive this regardless of role.
+        lines.insert(
+            0,
+            "## PHASE 1: 信息搜集（必做 - v116-3b）\n\n"
+            "对任何你不是 100% 确定的 spec（UI 风格规范 / API 协议 / "
+            "最佳实践 / 第三方集成），use WebSearch 或 mcp__metaso__* "
+            "工具搜至少 1 次参考。\n\n"
+            "记录搜索结论到 `/workspace/shared/research/<agent_id>.md`，"
+            "形如：\n"
+            "```md\n"
+            "## Google Play 2026 style\n"
+            "[搜索源] https://...\n"
+            "- 圆角 16px\n"
+            "- 主色 #00C853\n"
+            "```\n\n"
+            "然后才进入 PHASE 2（实施）。\n\n"
+            "---\n",
+        )
+
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
