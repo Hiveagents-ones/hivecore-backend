@@ -4422,11 +4422,24 @@ const {{ chromium }} = require('playwright');
                         )
                     await asyncio.sleep(0.3)
 
-                # v114-1 Layer A: diagnostic log if results still empty after
-                # all retries (LLM didn't call submit_requirements or returned
-                # empty dict). Dumps raw response preview for future root-cause
-                # analysis.
-                if not results:
+                # v114-1 Layer A (v115-3b extended): diagnostic log if
+                # results still empty or all ids are sub-ids after all retries
+                # (LLM didn't call submit_requirements, returned empty dict,
+                # or returned sub-id format like req-1569.a). Dumps raw
+                # response preview for future root-cause analysis.
+                # v115-3b: broaden trigger — not results OR all item.id not
+                # in (req_ids or []) (catches sub-id mismatch from v112).
+                _no_valid_results = (
+                    not results
+                    or all(
+                        not (
+                            isinstance(_i.get("id"), str)
+                            and _i.get("id") in (req_ids or [])
+                        )
+                        for _i in (results or [])
+                    )
+                )
+                if _no_valid_results:
                     try:
                         _raw_preview = ""
                         if req_response is not None:

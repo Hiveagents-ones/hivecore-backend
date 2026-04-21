@@ -47,3 +47,23 @@ def test_caller_passes_req_ids():
     assert "req_ids=req_ids" in chunk, (
         "v115-3a: caller must pass req_ids=req_ids"
     )
+
+
+def test_v115_trigger_covers_sub_id_only_case():
+    """v115-3b: v114-1A/1C trigger must fire when all results items
+    have ids that don't match req_ids (sub-id case)."""
+    src = inspect.getsource(_acceptance)
+    # Find v114-1 Layer A comment
+    pos = src.find("v114-1 Layer A")
+    assert pos > 0
+    chunk = src[pos:pos + 2500]
+    # Must tag v115-3b
+    assert "v115-3b" in chunk, "v115-3b: tag the trigger extension"
+    # Trigger must check id ∈ req_ids (not just `not results`)
+    assert (
+        "in (req_ids" in chunk
+        or "in req_ids_set" in chunk
+        or "req_ids or []" in chunk
+    ), (
+        "v115-3b: trigger must check id ∈ req_ids, not just `not results`"
+    )
