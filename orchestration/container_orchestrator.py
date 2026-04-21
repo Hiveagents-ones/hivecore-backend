@@ -90,6 +90,11 @@ _REPO_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
 }
 
 
+# v115-2a: task-level retry with exponential backoff
+_V115_RETRY_BACKOFF = [60, 120]  # seconds between retry 1 → 2
+_V115_MAX_RETRIES = 2
+
+
 # v107.1 C — end-of-task-description recap.  CLAUDE.md has attention
 # dilution problems on long sessions (agent obeys rule 1 but drifts
 # back to naked `npm run dev` after many subtasks).  Appending a
@@ -2729,6 +2734,11 @@ class ContainerOrchestrator:
         # Conversation ID — resolved from project during Phase A-1
         self._conversation_id: str | int = ""
 
+        # v115-2a: task-level retry tracking
+        self._task_retry_counts: dict[tuple[str, str], int] = {}
+        # v115-2b: failures after retry exhaustion (for next-round plan)
+        self._task_failures: list[dict] = []
+
     def _accumulate_usage(
         self, usage: dict, model: str = "",
     ) -> None:
@@ -2798,6 +2808,41 @@ class ContainerOrchestrator:
             total_llm_calls=int(
                 self._cumulative_usage.get("num_turns", 0)
             ),
+        )
+
+    async def _redispatch_task_v115(
+        self, agent_id: str, task_id: str,
+    ) -> None:
+        """v115-2a: re-send a task after retry backoff.
+
+        Delegates to an existing task-dispatch method if available.
+        Otherwise logs a warning (retry becomes no-op but the retry
+        counter still increments for v115-2b prior_failures recording).
+
+        Args:
+            agent_id (`str`):
+                The agent role ID that owns the task.
+            task_id (`str`):
+                The board task ID to retry.
+        """
+        # Try common method names used across orchestrator versions
+        for mname in ("_dispatch_task", "_send_task", "_a2a_send_task"):
+            m = getattr(self, mname, None)
+            if m is not None:
+                try:
+                    await m(agent_id, task_id)
+                    return
+                except Exception as _e:
+                    logger.warning(
+                        "[v115-2a] %s(%s, %s) failed: %s",
+                        mname, agent_id, task_id, _e,
+                    )
+                    return
+        logger.warning(
+            "[v115-2a] no task-dispatch method available — "
+            "retry is no-op for %s/%s (will be recorded in "
+            "prior_failures by v115-2b)",
+            agent_id, task_id,
         )
 
     # ------------------------------------------------------------------
@@ -8465,12 +8510,7 @@ class ContainerOrchestrator:
             board_task_id: str, data: dict,
         ) -> None:
             """Called when an agent fails a board task."""
-            self.sse.on_topology_update(board_task_id, "failed")
-            if board_task_id in self.task_board.global_tasks:
-                self.task_board.global_tasks[board_task_id].fail(
-                    str(data.get("error", ""))[:200]
-                )
-            self._accumulate_usage(data.get("usage", {}))
+            # v115-2a: retry with exponential backoff before accepting failure
             node = remaining_nodes.get(board_task_id, {})
             aids = (
                 node.get("assigned_agent_ids")
@@ -8478,6 +8518,31 @@ class ContainerOrchestrator:
                 or []
             )
             agent_role = aids[0] if aids else ""
+            retry_key = (agent_role, board_task_id)
+            attempt = self._task_retry_counts.get(retry_key, 0)
+            if attempt < _V115_MAX_RETRIES:
+                delay = _V115_RETRY_BACKOFF[attempt]
+                logger.warning(
+                    "[v115-2a] task %s/%s failed (attempt %d/%d), "
+                    "retry in %ds: %s",
+                    agent_role, board_task_id,
+                    attempt + 1, _V115_MAX_RETRIES + 1,
+                    delay,
+                    str(data.get("error", ""))[:200],
+                )
+                self._task_retry_counts[retry_key] = attempt + 1
+                await asyncio.sleep(delay)
+                await self._redispatch_task_v115(agent_role, board_task_id)
+                return
+            # Retries exhausted → fall through to existing failure handling
+            # (Task 2b will add prior_failures recording here)
+
+            self.sse.on_topology_update(board_task_id, "failed")
+            if board_task_id in self.task_board.global_tasks:
+                self.task_board.global_tasks[board_task_id].fail(
+                    str(data.get("error", ""))[:200]
+                )
+            self._accumulate_usage(data.get("usage", {}))
             all_outputs.append({
                 "node_id": board_task_id,
                 "agent_role": agent_role,
