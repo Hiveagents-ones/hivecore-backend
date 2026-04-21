@@ -984,6 +984,49 @@ _REPO_NAME_BY_TEMPLATE: dict[str, str] = {
     "code-infra": "infra",
 }
 
+# v115-1a: B3 port mapping — role-primary + instance-suffix
+# Safety group only needs 3000-3099 range open.
+_V115_ROLE_PORT_BASE: dict[str, int] = {
+    "frontend": 3000,
+    "backend":  3001,
+    "admin":    3002,
+    "ui":       3003,
+    "api":      3004,
+}
+_V115_DEFAULT_ROLE_PORT = 3009  # unknown roles
+
+
+def _v115_normalize_service_ports(services: dict) -> None:
+    """Rewrite services dict port fields to B3 pattern in-place.
+
+    For each service, compute port = base + instance_idx * 10 where
+    base comes from role (from ``service["role"]`` or service key
+    itself), and instance_idx is 0, 1, 2... for Nth service sharing
+    the same role.
+
+    Args:
+        services (`dict`):
+            Dict keyed by service_name → {port, role?, agents}.
+            Mutated in place.
+    """
+    role_counts: dict[str, int] = {}
+    for svc_name, svc in list(services.items()):
+        if not isinstance(svc, dict):
+            continue
+        role = svc.get("role") or svc_name.split("-")[0]
+        role = str(role).lower()
+        base = _V115_ROLE_PORT_BASE.get(role, _V115_DEFAULT_ROLE_PORT)
+        instance_idx = role_counts.get(role, 0)
+        role_counts[role] = instance_idx + 1
+        new_port = base + instance_idx * 10
+        old_port = svc.get("port")
+        if old_port != new_port:
+            logger.warning(
+                "[v115-1a] rewrote %s port %s → %d (role=%s instance=%d)",
+                svc_name, old_port, new_port, role, instance_idx,
+            )
+            svc["port"] = new_port
+
 
 def _auto_partition_repos(unique_agents: list[dict]) -> list[dict]:
     """Deterministically partition agents into repos by template.
@@ -11046,6 +11089,10 @@ class ContainerOrchestrator:
                             "framework": repo.get("framework", ""),
                             "agents": repo.get("agents", []),
                         }
+                    # v115-1a: force B3 port pattern (3000-3099) to avoid
+                    # privileged-port bind failures (agent runs as node
+                    # user, can't bind <1024)
+                    _v115_normalize_service_ports(svc_map)
                     services_data = {
                         "services": svc_map,
                         "api_contracts": consensus.get(
