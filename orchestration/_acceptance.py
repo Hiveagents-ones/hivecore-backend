@@ -3543,6 +3543,27 @@ const {{ chromium }} = require('playwright');
                             "where many files contribute."
                         ),
                     },
+                    "ux_failure_reason": {
+                        "type": "string",
+                        "enum": [
+                            "verifier_incomplete",
+                            "backend_drift",
+                            "frontend_mock",
+                            "frontend_fatal",
+                            "mixed",
+                            "none",
+                        ],
+                        "description": (
+                            "v113: 若 UX phase score < 0.7 的根因分类。"
+                            "verifier_incomplete = 验收 agent 没完整做交互/网络检查 (透明承认)；"
+                            "backend_drift = API 真实漂移 404/500；"
+                            "frontend_mock = 前端用 apiMock 硬编码顶；"
+                            "frontend_fatal = 代码白屏/组件崩/import error；"
+                            "mixed = 多因素叠加；none = UX 无问题或不适用。"
+                            "程序会用 transcript + api_validation 结果交叉验证你的判断，"
+                            "冲突时以程序为准。"
+                        ),
+                    },
                 },
                 "required": ["score", "status", "ux_score"],
             },
@@ -3705,6 +3726,18 @@ const {{ chromium }} = require('playwright');
             "- 前端 Vite mock middleware（vite.config 的 mockApi 插件）\n"
             "- 后端 route handler 内写死的 `res.json([...])` 常量\n"
             "不要仅因数据结构简单就标 true —— 真实业务数据也可能简单。\n"
+            "\n## UX 根因分类（v113）\n"
+            "若 UX phase 分数 < 0.7，必须在 `ux_failure_reason` 字段分类：\n"
+            "- verifier_incomplete: 我（验收 agent）没做完整的 browser_click / "
+            "browser_network_requests / browser_fill_form（≥5/≥3/≥3）。透明承认即可，\n"
+            "  orchestrator 会触发 re-run 而非扣分。\n"
+            "- backend_drift: API 真实漂移（404/500 率 > 30%），前端代码没问题\n"
+            "- frontend_mock: 前端用 apiMock.ts / mockData 硬编码数据顶，没真连 API\n"
+            "- frontend_fatal: 代码白屏 / 组件 throw / import error / build failure\n"
+            "- mixed: 多因素叠加\n"
+            "- none: UX 分数 >= 0.7 或不适用\n"
+            "程序会用 transcript (browser_click/network/fill 计数) 和 "
+            "api_validation 结果交叉验证，冲突时以程序为准。\n"
             "\n## 阻塞识别（v112）\n"
             "若某 req fail 是因为另一个 req 的致命 bug（页面白屏、接口全 500 等）\n"
             "阻塞验证路径，将 blocked_by_other_req 设为源头 req 的 id。这样分数\n"
