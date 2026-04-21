@@ -57,3 +57,22 @@ def test_parse_transcript_script_has_main():
     assert "--min-fill" in text
     assert "browser_click" in text
     assert "browser_network_requests" in text
+
+
+def test_ux_runner_mounts_skill():
+    """_run_ux_validation 必须在 prompt 里引用 skill 路径或名称。"""
+    import inspect
+    from orchestration import _acceptance
+    src = inspect.getsource(_acceptance)
+    # skill reference — either abs path or skill name
+    assert "/opt/skills/ux_validation_protocol" in src or \
+           "ux_validation_protocol" in src, (
+        "v113-A Task 2: ux-validation prompt must reference skill"
+    )
+    # runner prompt location: search back from phase="ux-validation"
+    pos = src.find('phase="ux-validation"')
+    assert pos > 0
+    chunk = src[max(0, pos - 4000):pos + 100]
+    assert "ux_validation_protocol" in chunk, (
+        "v113-A Task 2: skill must be referenced in prompt near ux-validation runner"
+    )

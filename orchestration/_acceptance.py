@@ -2974,6 +2974,24 @@ const {{ chromium }} = require('playwright');
             "技术术语和代码可以保留英文。\n"
         )
 
+        # v113-A: prepend ux_validation_protocol skill directive
+        _v113_skill_prefix = (
+            "【v113 UX 验收协议硬约束】\n"
+            "本次验收必须遵循 `ux_validation_protocol` skill "
+            "(位于 `/opt/skills/ux_validation_protocol/`) 定义的三阶段协议：\n"
+            "1. Phase 1 页面覆盖: 至少 browser_navigate 5 个关键页面 + "
+            "每页 browser_take_screenshot + browser_console_messages\n"
+            "2. Phase 2 交互流程: 按 `/workspace/shared/required-flows.json` "
+            "(无则 `/opt/skills/ux_validation_protocol/required-flows-default.json`) "
+            "逐个跑所有流程 — 每流程至少 1 browser_click/fill + 1 browser_network_requests\n"
+            "3. Phase 3 自校验 MANDATORY: 结束前必须执行\n"
+            "   `bash /opt/skills/ux_validation_protocol/scripts/check-ux-coverage.sh`\n"
+            "   脚本要求 browser_click>=5, browser_network_requests>=3, browser_fill_form>=3\n"
+            "未通过自校验 = verifier_incomplete,会被 v113 诊断式 cap 识别并触发重做。\n"
+            "\n"
+        )
+        prompt = _v113_skill_prefix + prompt
+
         from claude_runner import ClaudeRunner
         runner = ClaudeRunner(sse=self.sse)
         mcp_json = self._build_cli_mcp_config(phase="ux-validation")
