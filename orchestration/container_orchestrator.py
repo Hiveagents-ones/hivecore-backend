@@ -2745,6 +2745,11 @@ class ContainerOrchestrator:
         # Key: (agent_id, task_id), Value: original task dict sent to agent
         self._task_dispatch_cache: dict[tuple[str, str], dict] = {}
 
+        # v116-4a: startup grace period reference timestamp
+        # Used by _supervisor_loop/_escalate_post_verify to skip probes during
+        # the first 5min when agents are still booting (v115 saw 18x false ESC)
+        self._eci_start_ts = time.time()
+
     def _accumulate_usage(
         self, usage: dict, model: str = "",
     ) -> None:
@@ -17719,6 +17724,16 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
         except (ValueError, IndexError):
             _fallback_port = None
         await asyncio.sleep(60)
+        # v116-4a: startup grace period - first 300s skip probe
+        # (agents still booting; probes produce noise like v115 18x false ESC)
+        _GRACE_SEC = 300
+        _start_ts = getattr(orchestrator, "_eci_start_ts", None)
+        if _start_ts is not None and (time.time() - _start_ts) < _GRACE_SEC:
+            logger.debug(
+                "[v116-4a] in startup grace (%.0fs < %ds), skip probe %s %s",
+                time.time() - _start_ts, _GRACE_SEC, agent_id, drift_key,
+            )
+            return
         # v115-1b: re-read services.json each probe so that agent-driven
         # port changes (e.g. agent rewrote services.json with a new port)
         # are recognised instead of using the stale startup-cached value.
