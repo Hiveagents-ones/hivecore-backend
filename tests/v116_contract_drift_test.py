@@ -64,3 +64,14 @@ def test_drift_triggers_fatal_files():
     assert "v116-2c" in src
     # Must append api_spec to fatal_files on drift
     assert "fatal_files" in src and "api_spec" in src
+
+
+def test_consensus_has_spec_first_directive():
+    import inspect
+    from orchestration import container_orchestrator as co
+    src = inspect.getsource(co)
+    assert "v116-2d" in src
+    assert ("spec-first" in src.lower() or "契约先行" in src
+            or "codegen" in src), (
+        "v116-2d: consensus prompt must direct agents to use spec-first"
+    )

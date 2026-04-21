@@ -13163,6 +13163,20 @@ class ContainerOrchestrator:
                         f"{file_list}\n\n"
                     )
 
+            # v116-2d: spec-first / codegen directive
+            prompt += (
+                "\n\n## CRITICAL: 契约先行 (v116-2d)\n\n"
+                "API 契约 `shared/contracts/api_spec.yaml` 是唯一 source "
+                "of truth.\n\n"
+                "- **前端禁止 hardcode URL** — 使用 codegen 工具 "
+                "(见 `/opt/skills/contract-codegen/SKILL.md`) 从 spec "
+                "生成 client, 然后 import generated method 调用.\n"
+                "- **后端禁止添加 spec 外路由** — 新端点先改 spec + "
+                "commit, 再 codegen stub 再实现.\n"
+                "- 违反 → R+ acceptance 检测到 drift → fatal_files → "
+                "selective revert 回退违规文件.\n"
+            )
+
             return prompt
 
         # ── Helper: JSON output format instructions ─────────────
