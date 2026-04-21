@@ -18033,6 +18033,81 @@ def _upload_log_to_oss(log_file: str, round_id: str) -> None:
         pass  # Best-effort, don't fail the orchestrator
 
 
+async def _v115_check_and_refresh_token() -> None:
+    """v115-4b: Preemptively refresh BACKEND_AUTH_TOKEN if age > 1.5h.
+
+    Called at orchestrator startup and hourly in main loop.
+    Writes new token back to os.environ and persists to
+    /etc/hivecore-celery-extra.env for container restarts
+    (best-effort, ignores PermissionError).
+    """
+    import time as _time_mod
+    try:
+        import httpx
+    except ImportError:
+        logger.debug("[v115-4b] httpx not available, skip token refresh")
+        return
+    tok = os.environ.get("BACKEND_AUTH_TOKEN", "")
+    backend_url = os.environ.get("BACKEND_API_URL", "")
+    if not tok or not backend_url:
+        return
+    try:
+        ts_b62 = tok.split(":")[1]
+        # Django base62 alphabet (uppercase before lowercase)
+        alphabet = (
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            "abcdefghijklmnopqrstuvwxyz"
+        )
+        ts = 0
+        for ch in ts_b62:
+            ts = ts * 62 + alphabet.index(ch)
+        age_sec = _time_mod.time() - ts
+        if age_sec < 5400:  # < 1.5h
+            return
+        logger.warning(
+            "[v115-4b] BACKEND_AUTH_TOKEN age %.1fh, "
+            "refreshing preemptively",
+            age_sec / 3600,
+        )
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                f"{backend_url.rstrip('/')}/api/v1/internal/tokens/refresh",
+                headers={"Authorization": f"Bearer {tok}"},
+                timeout=30.0,
+            )
+        if resp.status_code == 200:
+            data = resp.json()
+            new_tok = data.get("token", "")
+            if new_tok:
+                os.environ["BACKEND_AUTH_TOKEN"] = new_tok
+                logger.info(
+                    "[v115-4b] token refreshed successfully, len=%d",
+                    len(new_tok),
+                )
+                # Persist for container restart (best-effort)
+                try:
+                    with open(
+                        "/etc/hivecore-celery-extra.env", "a",
+                    ) as _f:
+                        _f.write(
+                            f"\nBACKEND_AUTH_TOKEN={new_tok}\n"
+                        )
+                except (PermissionError, OSError) as _pe:
+                    logger.debug(
+                        "[v115-4b] persist skipped: %s", _pe,
+                    )
+        else:
+            logger.warning(
+                "[v115-4b] refresh failed: HTTP %d body=%s",
+                resp.status_code,
+                resp.text[:200] if hasattr(resp, "text") else "",
+            )
+    except (ValueError, IndexError) as _de:
+        logger.debug("[v115-4b] token decode failed: %s", _de)
+    except Exception as _e:
+        logger.warning("[v115-4b] refresh exception: %s", _e)
+
+
 async def main() -> int:
     """Main entry point for container orchestration."""
     logger.info("Container Orchestrator starting...")
@@ -18059,6 +18134,9 @@ async def main() -> int:
     # replaces Python files but the running start.sh is from the
     # Docker image and never re-executes.
     _install_mcp_hooks()
+
+    # v115-4b: preemptive token refresh on startup
+    await _v115_check_and_refresh_token()
 
     config = _load_config()
     orchestrator = ContainerOrchestrator(config)
@@ -18613,6 +18691,12 @@ async def _preview_command_consumer(
             # BRPOP with 5s timeout so we can check shutdown regularly
             result = await asyncio.to_thread(r.brpop, queues, timeout=5)
             if result is None:
+                # v115-4b: hourly token refresh check
+                if int(time.time()) % 3600 < 10:
+                    try:
+                        await _v115_check_and_refresh_token()
+                    except Exception as _e:
+                        logger.debug("[v115-4b] periodic refresh err: %s", _e)
                 continue
 
             queue_name, raw_msg = result

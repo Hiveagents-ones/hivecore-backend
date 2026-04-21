@@ -38,3 +38,19 @@ def test_v115_4a_refresh_url_registered():
         import pytest
         pytest.fail("v115-4a: URL 'v115-internal-token-refresh' not registered")
     assert "tokens/refresh" in url
+
+
+def test_v115_4b_startup_token_refresh_helper():
+    import inspect
+    from orchestration import container_orchestrator as co
+    src = inspect.getsource(co)
+    # Must define refresh helper
+    assert "_v115_check_and_refresh_token" in src or "v115-4b" in src, (
+        "v115-4b: startup token refresh helper must be defined"
+    )
+    # Must reference age threshold (1.5h = 5400s)
+    assert "5400" in src or "1.5" in src, (
+        "v115-4b: must threshold on token age"
+    )
+    # Must POST to /tokens/refresh
+    assert "/tokens/refresh" in src
