@@ -13177,6 +13177,32 @@ class ContainerOrchestrator:
                 "selective revert 回退违规文件.\n"
             )
 
+            # v116-3a: inject Backend Live Routes
+            try:
+                import os as _os2, json as _json2
+                _state_path = os.path.join(self._shared_dir, "agent_states.json")
+                if _os2.path.exists(_state_path):
+                    with open(_state_path, encoding="utf-8") as _f2:
+                        _states = _json2.load(_f2)
+                    _live_routes = []
+                    for _aid, _s in _states.items():
+                        if _s.get("running") and (_s.get("routes_declared") or []):
+                            _live_routes.append(
+                                f"- {_aid} (port {_s.get('port')}): "
+                                + ", ".join(
+                                    (_s.get("routes_declared") or [])[:20]
+                                )
+                            )
+                    if _live_routes:
+                        prompt += (
+                            "\n\n## Backend Live Routes (v116-3a)\n\n"
+                            "以下 agent 的后端 API **已经在运行**, 前端可以直调"
+                            "（不要 Mock）:\n"
+                            + "\n".join(_live_routes) + "\n"
+                        )
+            except Exception:
+                pass
+
             return prompt
 
         # ── Helper: JSON output format instructions ─────────────
@@ -18122,6 +18148,101 @@ async def _v115_check_and_refresh_token() -> None:
         logger.warning("[v115-4b] refresh exception: %s", _e)
 
 
+async def _scan_live_routes_v116(
+    agents: dict, shared_dir: str = "/workspace/shared",
+) -> dict:
+    """v116-3a: scan each agent's declared routes + runtime liveness.
+
+    Writes result to {shared_dir}/agent_states.json for frontend prompt
+    injection. Goal: break the 'blind mock' pattern where frontend
+    cannot verify if backend APIs are live.
+    """
+    import os as _os, re as _re, json as _json
+    try:
+        import httpx
+    except ImportError:
+        logger.debug("[v116-3a] httpx not available, skip")
+        return {}
+    state: dict = {}
+    for agent_id, agent_info in (agents or {}).items():
+        port = None
+        workspace = None
+        if isinstance(agent_info, dict):
+            port = agent_info.get("port")
+            workspace = agent_info.get("workspace")
+        if not workspace:
+            workspace = f"/workspace/agent-{agent_id}"
+        # Scan source for declared routes (multi-lang regex)
+        routes_declared: list = []
+        if _os.path.isdir(workspace):
+            route_patterns = [
+                # Express/Koa: app.get("/api/..."), router.get("/api/...")
+                _re.compile(
+                    r"""(?:app|router)\s*\.\s*\w+\s*\(\s*['"](/api/[^'"?\s]+)"""
+                ),
+                # FastAPI: @app.get("/api/..."), @router.get(...)
+                _re.compile(
+                    r"""@\w+\.\w+\s*\(\s*['"](/api/[^'"?\s]+)"""
+                ),
+                # Go: r.GET("/api/...")
+                _re.compile(
+                    r"""r\s*\.\s*(?:GET|POST|PUT|DELETE|PATCH)\s*\(\s*['"](/api/[^'"?\s]+)"""
+                ),
+            ]
+            skip_dirs = ("node_modules", ".git", "dist", "build", "target")
+            for root, _, files in _os.walk(workspace):
+                if any(sd in root.split(_os.sep) for sd in skip_dirs):
+                    continue
+                for fn in files:
+                    if not fn.endswith((".ts", ".tsx", ".py", ".js", ".go", ".rs")):
+                        continue
+                    try:
+                        with open(_os.path.join(root, fn), encoding="utf-8") as f:
+                            txt = f.read()
+                    except Exception:
+                        continue
+                    for rx in route_patterns:
+                        for m in rx.finditer(txt):
+                            routes_declared.append(m.group(1))
+        # Runtime liveness (best-effort, short timeout)
+        live = False
+        if port:
+            try:
+                async with httpx.AsyncClient(timeout=2) as client:
+                    r = await client.get(
+                        f"http://127.0.0.1:{port}/health",
+                    )
+                    live = r.status_code < 500
+            except Exception:
+                try:
+                    async with httpx.AsyncClient(timeout=2) as client:
+                        r = await client.get(f"http://127.0.0.1:{port}/")
+                        live = r.status_code < 500
+                except Exception:
+                    live = False
+        state[agent_id] = {
+            "port": port,
+            "running": live,
+            "routes_declared": sorted(set(routes_declared)),
+        }
+    # Persist
+    try:
+        _os.makedirs(shared_dir, exist_ok=True)
+        out_path = _os.path.join(shared_dir, "agent_states.json")
+        with open(out_path, "w", encoding="utf-8") as f:
+            _json.dump(state, f, indent=2, ensure_ascii=False)
+        logger.info(
+            "[v116-3a] live-state broadcast: %d agents, %d total declared "
+            "routes, %d live",
+            len(state),
+            sum(len(s.get("routes_declared") or []) for s in state.values()),
+            sum(1 for s in state.values() if s.get("running")),
+        )
+    except Exception as e:
+        logger.debug("[v116-3a] write agent_states.json failed: %s", e)
+    return state
+
+
 async def main() -> int:
     """Main entry point for container orchestration."""
     logger.info("Container Orchestrator starting...")
@@ -18711,6 +18832,21 @@ async def _preview_command_consumer(
                         await _v115_check_and_refresh_token()
                     except Exception as _e:
                         logger.debug("[v115-4b] periodic refresh err: %s", _e)
+                # v116-3a: periodic live-state scan (every 30s)
+                if int(time.time()) % 30 < 5:
+                    try:
+                        _agents_snap = {
+                            aid: {
+                                "port": getattr(inst, "port", None),
+                                "workspace": getattr(inst, "workspace", None),
+                            }
+                            for aid, inst in (
+                                orchestrator._agent_instances or {}
+                            ).items()
+                        }
+                        await _scan_live_routes_v116(_agents_snap)
+                    except Exception as _e3:
+                        logger.debug("[v116-3a] scan err: %s", _e3)
                 continue
 
             queue_name, raw_msg = result
