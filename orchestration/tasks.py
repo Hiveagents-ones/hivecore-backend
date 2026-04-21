@@ -1831,6 +1831,109 @@ def _read_container_result(
         }
 
 
+def _v116_archive_orchestrator_log(
+    execution_round_id: str,
+    tenant_id: str,
+    project_id: str,
+    eci_id: str | None = None,
+) -> bool:
+    """v116-5b: archive orchestrator ECI log to OSS on round completion.
+
+    ECI log has ~12h rolling window; archive to OSS for post-mortem.
+    Stores gzip-compressed log at:
+      deliveries/<tenant_id>/<project_id>/<round_id>/logs/orchestrator-<round_id>.log.gz
+
+    Args:
+        execution_round_id (`str`):
+            UUID of the ExecutionRound.
+        tenant_id (`str`):
+            Tenant UUID.
+        project_id (`str`):
+            Project UUID.
+        eci_id (`str | None`, optional):
+            ECI container_group_id. If None, function returns False.
+
+    Returns:
+        `bool`:
+            True if archived successfully.
+    """
+    import gzip as _gzip
+    try:
+        if not eci_id:
+            logger.debug("[v116-5b] no eci_id for round %s, skip archive", execution_round_id)
+            return False
+
+        cloud_provider = os.environ.get("CLOUD_PROVIDER", "aws")
+        if cloud_provider != "aliyun":
+            logger.debug("[v116-5b] not aliyun, skip log archive")
+            return False
+
+        # 1. Fetch orchestrator log from ECI
+        try:
+            from alibabacloud_eci20180808.client import Client as EciClient
+            from alibabacloud_eci20180808.models import DescribeContainerLogRequest
+            from alibabacloud_tea_openapi.models import Config as OpenApiConfig
+        except ImportError:
+            logger.debug("[v116-5b] alibabacloud ECI SDK missing, skip archive")
+            return False
+
+        ak = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
+        sk = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
+        if not ak or not sk:
+            logger.debug("[v116-5b] no aliyun creds, skip archive")
+            return False
+
+        region = os.environ.get("ECI_REGION", "cn-hangzhou")
+        config = OpenApiConfig(
+            access_key_id=ak,
+            access_key_secret=sk,
+            region_id=region,
+            endpoint=f"eci.{region}.aliyuncs.com",
+        )
+        eci_client = EciClient(config)
+        req = DescribeContainerLogRequest(
+            region_id=region,
+            container_group_id=eci_id,
+            container_name="orchestrator",
+            limit_bytes=10_000_000,
+        )
+        resp = eci_client.describe_container_log(req)
+        log_content = getattr(resp.body, "content", "") or ""
+        if not log_content:
+            logger.debug("[v116-5b] empty log for eci %s, skip archive", eci_id)
+            return False
+
+        # 2. Gzip compress
+        gz = _gzip.compress(log_content.encode("utf-8", errors="replace"))
+
+        # 3. Upload to OSS
+        try:
+            import oss2
+        except ImportError:
+            logger.debug("[v116-5b] oss2 SDK missing, skip archive")
+            return False
+
+        bucket_name = os.environ.get("OSS_BUCKET_NAME", "pro-hive")
+        endpoint = os.environ.get("OSS_ENDPOINT", "https://oss-cn-hangzhou.aliyuncs.com")
+        auth = oss2.Auth(ak, sk)
+        bucket = oss2.Bucket(auth, endpoint, bucket_name)
+        key = (
+            f"deliveries/{tenant_id}/{project_id}/"
+            f"{execution_round_id}/logs/"
+            f"orchestrator-{execution_round_id}.log.gz"
+        )
+        bucket.put_object(key, gz)
+        logger.info(
+            "[v116-5b] archived orchestrator log (%d bytes raw, %d bytes gz) to oss://%s/%s",
+            len(log_content), len(gz), bucket_name, key,
+        )
+        return True
+
+    except Exception as exc:
+        logger.warning("[v116-5b] archive failed: %s", exc)
+        return False
+
+
 def _update_execution_round(execution_round, result: dict) -> None:
     """Update ExecutionRound and Project with the container's result.
 
@@ -1874,6 +1977,19 @@ def _update_execution_round(execution_round, result: dict) -> None:
             execution_round.total_llm_calls = llm_calls
 
     execution_round.save()
+
+    # v116-5b: archive orchestrator log to OSS for post-mortem
+    try:
+        ecs_ctx = getattr(execution_round, "ecs_context", None) or {}
+        eci_id = ecs_ctx.get("container_group_id") or ecs_ctx.get("task_arn")
+        _v116_archive_orchestrator_log(
+            execution_round_id=str(execution_round.id),
+            tenant_id=str(execution_round.tenant_id or ""),
+            project_id=str(execution_round.project_id),
+            eci_id=eci_id,
+        )
+    except Exception as _arch_e:
+        logger.warning("[v116-5b] archive hook err: %s", _arch_e)
 
     # ── Deduct ECS container cost from tenant wallet ────
     _deduct_ecs_cost(execution_round)
