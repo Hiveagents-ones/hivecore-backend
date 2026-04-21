@@ -7175,6 +7175,62 @@ class ContainerOrchestrator:
         if self._sidecar_mode:
             self.workspace.start_git_daemon()
 
+    def _write_required_flows(self, consensus: dict) -> None:
+        """v113-C: write required_flows from consensus to shared/required-flows.json.
+
+        Falls back to copying required-flows-default.json from the bundled
+        ux_validation_protocol skill if consensus produced no flows.
+        """
+        import shutil
+        flows_path = os.path.join(self._shared_dir, "required-flows.json")
+        flows = (
+            consensus.get("required_flows", [])
+            if isinstance(consensus, dict) else []
+        )
+        if flows:
+            try:
+                with open(flows_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {"version": "v113", "flows": flows},
+                        f, ensure_ascii=False, indent=2,
+                    )
+                logger.info(
+                    "[v113-C] required-flows.json written: %d flows",
+                    len(flows),
+                )
+                return
+            except Exception as e:
+                logger.warning(
+                    "[v113-C] write required-flows.json failed: %s", e,
+                )
+
+        # Fallback: copy from bundled skill
+        src_candidates = [
+            "/opt/skills/ux_validation_protocol/required-flows-default.json",
+            os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "deploy", "skills", "ux_validation_protocol",
+                "required-flows-default.json",
+            ),
+        ]
+        for src in src_candidates:
+            if os.path.isfile(src):
+                try:
+                    shutil.copy(src, flows_path)
+                    logger.warning(
+                        "[v113-C] consensus no required_flows — "
+                        "using default fallback from %s", src,
+                    )
+                    return
+                except Exception as e:
+                    logger.warning(
+                        "[v113-C] fallback copy failed: %s", e,
+                    )
+        logger.warning(
+            "[v113-C] No required_flows from consensus AND no default "
+            "available — skip required-flows.json"
+        )
+
     # ------------------------------------------------------------------
     # Phase B + C: Agent execution with worktree lifecycle
     # ------------------------------------------------------------------
@@ -7386,6 +7442,31 @@ class ContainerOrchestrator:
         # project_spec.json, before scaffold/agents need the repos) ---
         if self._use_delivery_repo:
             self._init_repos_from_consensus()
+
+        # v113-C: write required-flows.json from consensus project_spec
+        # (or fallback to ux_validation_protocol default). UX acceptance
+        # skill reads this file to drive browser_ flow validation.
+        # project_spec 只在多 work_nodes 分支定义；fallback 读文件。
+        try:
+            _spec_for_flows: dict = {}
+            try:
+                _spec_for_flows = project_spec or {}  # noqa: F821
+            except NameError:
+                _spec_path = os.path.join(
+                    self._shared_dir, "project_spec.json",
+                )
+                if os.path.isfile(_spec_path):
+                    try:
+                        with open(_spec_path, encoding="utf-8") as _sf:
+                            _spec_for_flows = json.load(_sf) or {}
+                    except (json.JSONDecodeError, OSError):
+                        _spec_for_flows = {}
+            self._write_required_flows(_spec_for_flows)
+        except Exception as e:
+            logger.warning(
+                "[v113-C] write_required_flows failed: %s — continuing",
+                e,
+            )
 
         # --- Scaffold phase (on main branch) ---
         # In incremental retry mode, scaffold already ran in a previous
@@ -9896,6 +9977,26 @@ class ContainerOrchestrator:
             "目录结构、子任务时必须用合法 ASCII 包名，不要用中文/拼音翻译。\n"
         )
 
+        # v113-C: required_flows generation directive
+        # R1 consensus 阶段就让 agents 从 requirements 推断 UX 关键交互流程，
+        # 写入 project_spec.required_flows；orchestrator 后续把这批流程
+        # 固化为 /workspace/shared/required-flows.json 供 UX 验收消费。
+        _required_flows_rule = (
+            "\n\n【UX 流程推断 (v113)】\n"
+            "你需要从 requirements 推断该项目的关键 UX 交互流程，输出到 "
+            "project_spec.required_flows 字段（list of dict）：\n"
+            "每个流程 {id, description, tool_sequence, "
+            "expected_network_calls, source_reqs}。\n"
+            "- tool_sequence 用 MCP playwright 工具名（browser_navigate / "
+            "browser_click / browser_fill_form / browser_network_requests "
+            "/ browser_take_screenshot / browser_console_messages）\n"
+            "- 至少涵盖 login / search / detail / form_submit / network_check "
+            "5 类（若 req 无对应就跳过）\n"
+            "- 每个主要 req 推 1-2 个流程\n"
+            "若输出空或格式错误，orchestrator 会 fallback 到 "
+            "required-flows-default.json 通用 5 流程。\n"
+        )
+
         async def _agent_round1(
             info: dict[str, str],
         ) -> tuple[str, str, str]:
@@ -9930,6 +10031,9 @@ class ContainerOrchestrator:
                 # v112 #9: ASCII 包名硬约束紧跟 stack lock，确保 LLM
                 # 在讨论技术选型/目录结构/子任务时就避开 unicode 包名。
                 + _ascii_pkg_rule
+                # v113-C: required_flows 推断指令同步注入 R1 agent，
+                # 让 agents 在表达技术选型意见时同时给出 UX 流程草案。
+                + _required_flows_rule
                 + f"# 项目需求\n\n{self.requirement[:2000]}\n\n"
                 f"# 你负责的需求\n\n{reqs}\n\n"
                 "# 运行环境\n\n"
@@ -10239,6 +10343,10 @@ class ContainerOrchestrator:
             # prompt。Manager 在冲突解决时可能重写 repo name / Java 包
             # 路径，必须与 R1 agents 看到同样的约束避免绕过。
             + _ascii_pkg_rule
+            # v113-C: required_flows 指令也注入 Manager 合成 prompt，
+            # 让 Manager 在汇总 agent 意见时把 required_flows 合并进
+            # project_spec（而不是 agent 各说各话后被丢弃）。
+            + _required_flows_rule
             + f"# 项目需求\n\n{self.requirement[:1500]}\n\n"
             "# 各 Agent 的讨论发言\n\n"
             f"{agent_responses}\n\n"
