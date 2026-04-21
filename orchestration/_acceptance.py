@@ -1076,6 +1076,60 @@ class AcceptanceValidator:
         self._ux_validation_usage: dict = {}
         self._ux_tool_history: list[dict] = []
         self._last_api_validation_stats: dict = {}
+        # v113-D: UX failure streak tracking (keyed by reason)
+        self._ux_failure_streak: dict[str, int] = {}
+        self._last_raw_ux_score: float = 0.0
+
+    # ------------------------------------------------------------------
+    # v113-D: UX failure streak handling
+    # ------------------------------------------------------------------
+    def _update_ux_failure_streak(
+        self,
+        acceptance: dict,
+        reason: str,
+        raw_score: float,
+    ) -> None:
+        """Track UX failure streak and upgrade to frontend_fatal after 2 rounds.
+
+        Reset the streak when raw UX score improves; otherwise accumulate per
+        reason.  Two consecutive rounds of ``verifier_incomplete`` without raw
+        improvement trigger an upgrade to ``frontend_fatal`` and apply the 0.5
+        diagnostic cap.  Prevents the LLM from perpetually hiding behind
+        ``verifier_incomplete`` to dodge the score cap.
+
+        Args:
+            acceptance (`dict`):
+                The acceptance dict to mutate in place (``ux_failure_reason``,
+                ``score``, ``ux_streak_upgraded``).
+            reason (`str`):
+                The currently classified UX failure reason.
+            raw_score (`float`):
+                The raw overall score before any diagnostic cap.
+        """
+        # reset streaks when raw score improves (even marginally)
+        if raw_score <= self._last_raw_ux_score + 0.01:
+            self._ux_failure_streak[reason] = (
+                self._ux_failure_streak.get(reason, 0) + 1
+            )
+        else:
+            self._ux_failure_streak = {}  # raw improved → reset all streaks
+        self._last_raw_ux_score = raw_score
+
+        if (
+            self._ux_failure_streak.get(reason, 0) >= 2
+            and reason == "verifier_incomplete"
+        ):
+            logger.warning(
+                "[v113-D] Streak limit: 2 rounds of verifier_incomplete "
+                "without raw improvement — upgrading to frontend_fatal",
+            )
+            acceptance["ux_failure_reason"] = "frontend_fatal"
+            _upgrade_score, _ = _apply_diagnostic_cap(
+                acceptance, raw_score, "frontend_fatal",
+            )
+            acceptance["score"] = _upgrade_score
+            acceptance["ux_streak_upgraded"] = True
+            self._ux_failure_streak = {}  # reset after upgrade action
 
     # ------------------------------------------------------------------
     # Workspace read-only protection
@@ -1494,6 +1548,14 @@ class AcceptanceValidator:
                     acceptance["score"] = _new_score
                 if _reason == "verifier_incomplete":
                     acceptance["ux_rerun_suggested"] = True
+
+            # v113-D: streak tracking — 2 rounds same reason without raw
+            # improvement triggers upgrade to frontend_fatal (delegated to
+            # helper for locality with the init-state declaration).
+            _raw_this = (
+                _raw_overall if isinstance(_raw_overall, (int, float)) else 0.0
+            )
+            self._update_ux_failure_streak(acceptance, _reason, _raw_this)
 
         # Record completion ratio so the score gate can see it.
         try:
