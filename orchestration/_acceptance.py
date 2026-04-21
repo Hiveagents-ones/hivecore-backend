@@ -1610,6 +1610,43 @@ class AcceptanceValidator:
                 full_text[:1000],
             )
 
+        # v116-2c: contract drift fatal check (before cap pipeline)
+        try:
+            import os as _os
+            _shared = getattr(self, "_shared_dir", None) or "/workspace/shared"
+            _spec_path = _os.path.join(
+                _shared, "contracts", "api_spec.yaml",
+            )
+            if not _os.path.exists(_spec_path):
+                _spec_path = _spec_path.replace(".yaml", ".json")
+            # Frontend dir: try /workspace/frontend, fallback to delivery
+            _frontend_candidates = [
+                "/workspace/frontend",
+                "/workspace/delivery/frontend",
+                _os.path.join(_os.path.dirname(_shared), "frontend"),
+            ]
+            _frontend_dir = next(
+                (p for p in _frontend_candidates if _os.path.isdir(p)),
+                None,
+            )
+            if _os.path.exists(_spec_path) and _frontend_dir:
+                _drift = _validate_contract_drift(_spec_path, _frontend_dir)
+                if _drift:
+                    logger.warning(
+                        "[v116-2c] contract drift: %d paths (sample: %s) "
+                        "→ fatal_files: shared/contracts/api_spec.json",
+                        len(_drift),
+                        sorted(_drift)[:5],
+                    )
+                    _ff = acceptance.setdefault("fatal_files", [])
+                    if "shared/contracts/api_spec.json" not in _ff:
+                        _ff.append("shared/contracts/api_spec.json")
+                    acceptance["contract_drift_paths"] = sorted(_drift)
+                else:
+                    logger.debug("[v116-2c] no contract drift detected")
+        except Exception as _cde:
+            logger.debug("[v116-2c] drift check failed: %s", _cde)
+
         # Post-process per_requirement results
         self._post_process_per_requirement(acceptance)
 
@@ -5624,3 +5661,89 @@ const {{ chromium }} = require('playwright');
                     texts.append(result_text)
 
         return "\n".join(texts)
+
+
+def _validate_contract_drift(
+    spec_path: str,
+    frontend_dir: str,
+) -> set:
+    """v116-2b: Language-agnostic API contract drift detector.
+
+    Extracts declared API paths from OpenAPI spec (yaml/json), scans
+    frontend source for fetch/axios/api URLs, returns the set of URLs
+    called by frontend but NOT declared in spec (= drift).
+
+    Args:
+        spec_path (`str`):
+            Path to shared/contracts/api_spec.yaml or .json
+        frontend_dir (`str`):
+            Root of frontend source to scan
+
+    Returns:
+        `set`:
+            Set of URLs called but not declared (drift set). Empty = no drift.
+    """
+    import os
+    import re
+    if not os.path.exists(spec_path) or not os.path.isdir(frontend_dir):
+        return set()
+    # Parse declared paths (OpenAPI YAML/JSON, simple regex-based)
+    declared: set = set()
+    try:
+        with open(spec_path, encoding="utf-8") as f:
+            text = f.read()
+        # Match indented path keys under "paths:" (2 or 4 space indent)
+        for m in re.finditer(
+            r"^\s{2,6}(/[^:\s]+):\s*(\{|#|$)",
+            text,
+            flags=re.MULTILINE,
+        ):
+            declared.add(m.group(1))
+    except Exception:
+        return set()
+    if not declared:
+        return set()
+    # Scan frontend source for fetch/axios URL references
+    url_regexes = [
+        re.compile(r"""fetch\s*\(\s*['"`](/api/[^'"`?\s]+)"""),
+        re.compile(r"""axios\s*\.\s*\w+\(\s*['"`](/api/[^'"`?\s]+)"""),
+        re.compile(r"""api\s*\.\s*\w+\(\s*['"`](/api/[^'"`?\s]+)"""),
+    ]
+    called: set = set()
+    skip_dirs = ("node_modules", ".git", "dist", "build", "generated", ".next")
+    for root, _, files in os.walk(frontend_dir):
+        if any(sd in root.split(os.sep) for sd in skip_dirs):
+            continue
+        for fn in files:
+            if not fn.endswith(
+                (".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte", ".mjs")
+            ):
+                continue
+            try:
+                with open(os.path.join(root, fn), encoding="utf-8") as f:
+                    content = f.read()
+            except Exception:
+                continue
+            for rx in url_regexes:
+                for m in rx.finditer(content):
+                    url = m.group(1)
+                    # Normalize (strip trailing punctuation)
+                    url = url.split("?")[0].split("#")[0].rstrip("/")
+                    if url.startswith("/api"):
+                        called.add(url)
+    # Diff: called - declared (with path-param wildcard match)
+    drift: set = set()
+    for url in called:
+        matched = False
+        for dec in declared:
+            if url == dec or url == dec.rstrip("/"):
+                matched = True
+                break
+            # OpenAPI-style {param} → regex [^/]+
+            dec_pat = re.sub(r"\{[^}]+\}", r"[^/]+", dec.rstrip("/"))
+            if re.fullmatch(dec_pat, url):
+                matched = True
+                break
+        if not matched:
+            drift.add(url)
+    return drift
