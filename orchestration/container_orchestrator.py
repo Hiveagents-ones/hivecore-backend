@@ -2738,6 +2738,9 @@ class ContainerOrchestrator:
         self._task_retry_counts: dict[tuple[str, str], int] = {}
         # v115-2b: failures after retry exhaustion (for next-round plan)
         self._task_failures: list[dict] = []
+        # v115-2a: cache of dispatched task dicts for redispatch on retry
+        # Key: (agent_id, task_id), Value: original task dict sent to agent
+        self._task_dispatch_cache: dict[tuple[str, str], dict] = {}
 
     def _accumulate_usage(
         self, usage: dict, model: str = "",
@@ -2813,11 +2816,11 @@ class ContainerOrchestrator:
     async def _redispatch_task_v115(
         self, agent_id: str, task_id: str,
     ) -> None:
-        """v115-2a: re-send a task after retry backoff.
+        """v115-2a: re-send a task after retry backoff via push_tasks_to_agent.
 
-        Delegates to an existing task-dispatch method if available.
-        Otherwise logs a warning (retry becomes no-op but the retry
-        counter still increments for v115-2b prior_failures recording).
+        Looks up the agent URL from ``self._agent_instances`` and the original
+        task payload from ``self._task_dispatch_cache``, then re-pushes via
+        the standard taskboard dispatch path.
 
         Args:
             agent_id (`str`):
@@ -2825,25 +2828,48 @@ class ContainerOrchestrator:
             task_id (`str`):
                 The board task ID to retry.
         """
-        # Try common method names used across orchestrator versions
-        for mname in ("_dispatch_task", "_send_task", "_a2a_send_task"):
-            m = getattr(self, mname, None)
-            if m is not None:
-                try:
-                    await m(agent_id, task_id)
-                    return
-                except Exception as _e:
-                    logger.warning(
-                        "[v115-2a] %s(%s, %s) failed: %s",
-                        mname, agent_id, task_id, _e,
-                    )
-                    return
-        logger.warning(
-            "[v115-2a] no task-dispatch method available — "
-            "retry is no-op for %s/%s (will be recorded in "
-            "prior_failures by v115-2b)",
-            agent_id, task_id,
-        )
+        inst = self._agent_instances.get(agent_id)
+        if not inst:
+            logger.warning(
+                "[v115-2a] redispatch %s/%s: no agent instance found, skip",
+                agent_id, task_id,
+            )
+            return
+        agent_url = getattr(inst, "url", None)
+        if not agent_url:
+            logger.warning(
+                "[v115-2a] redispatch %s/%s: agent instance has no URL, skip",
+                agent_id, task_id,
+            )
+            return
+        task_dict = self._task_dispatch_cache.get((agent_id, task_id))
+        if not task_dict:
+            logger.warning(
+                "[v115-2a] redispatch %s/%s: task payload not in cache "
+                "(task built before cache was populated?), skip",
+                agent_id, task_id,
+            )
+            return
+        try:
+            result = await self.executor.push_tasks_to_agent(
+                agent_url, [task_dict],
+            )
+            if result is not None:
+                logger.info(
+                    "[v115-2a] redispatched task %s/%s to %s",
+                    agent_id, task_id, agent_url,
+                )
+            else:
+                logger.warning(
+                    "[v115-2a] push_tasks_to_agent returned None for "
+                    "%s/%s (agent may be unreachable)",
+                    agent_id, task_id,
+                )
+        except Exception as _e:
+            logger.warning(
+                "[v115-2a] push_tasks_to_agent raised for %s/%s: %s",
+                agent_id, task_id, _e,
+            )
 
     # ------------------------------------------------------------------
     # Phase A-1: Fetch project data via API + AA analysis
@@ -8199,6 +8225,8 @@ class ContainerOrchestrator:
                 },
             }
             agent_tasks_map.setdefault(agent_id, []).append(task_dict)
+            # v115-2a: cache for redispatch on retry
+            self._task_dispatch_cache[(agent_id, nid)] = task_dict
 
         # Inject skill invocations into task lists:
         # - First task: prepend /setup skill call
