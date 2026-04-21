@@ -1,8 +1,8 @@
-# v114.0 — Acceptance per_req Rebuild + api_validation Stats Collection
+# v114.0 — Acceptance per_req Rebuild + api_validation Stats + UX Cap Unification
 
-**Status**: 由 v112 smoke 实证 + v113 部分依赖推导
-**Goal**: 根治 per_req=0 持续症状（贯穿 v111-v113 所有 round），修 v113-B 诊断式 cap 缺的 api_validation 数据源
-**Scope**: 2 项改动，约 1 周工期
+**Status**: 由 v112 smoke + v113.0 R1 实证驱动
+**Goal**: (1) 根治 per_req=0 持续症状（贯穿 v111-v113 所有 round）; (2) 补 v113-B 诊断式 cap 缺的 api_validation 数据源; (3) **关键**: v113.0 R1 实测发现 v113-B diagnostic cap 被 `_apply_score_caps` (line 4880+) 旧 flat cap 路径绕过，必须统一 cap 路径否则 v113-B 死代码
+**Scope**: 3 项改动，约 1-1.5 周工期
 
 ---
 
@@ -151,9 +151,79 @@ logger.info(
 
 ---
 
+---
+
+## 改动 3 (114-3): UX cap 统一路径（critical）
+
+### 问题
+
+v113.0 R1 实测：
+```
+Acceptance scored: score=0.35, status=failed
+Score capped: 0.35 → 0.30 (reason: ux_network_all_mock)  ← 旧路径 flat cap
+Acceptance result: score=0.3, per_req=0
+```
+
+查 `_acceptance.py:4880-4960` — `_apply_score_caps` 方法里**三个旧 flat cap** 仍在跑：
+- `per_req_empty_cap`: 0.70 (per_req=0 时触发)
+- `ux_network_no_capture`: 0.20 (UX 没截网络请求)
+- `ux_network_all_mock`: 0.30 (UX 截到请求但全是 Mock)
+
+这些旧 cap 在 `_post_process_per_requirement` 里跑，**先于** v113-B 的诊断 cap（我在 `_run_acceptance` 尾部 inline 加的那段）。加上 v113-B 的 trigger 条件是 `phase_scores.ux < 0.7 OR LLM-filled ux_failure_reason`，在 per_req=0 + LLM 没填字段时**条件永远 False** → v113-B 整块代码死路。
+
+### 设计
+
+重构成**单一 UX cap 路径**：移除 `_apply_score_caps` 里的 3 个旧 UX-related cap（ux_network_no_capture / ux_network_all_mock），保留 `per_req_empty_cap`（由 114-1 根治 per_req=0 后自然失效）。让 v113-B `_classify_ux_failure` 成为唯一 UX cap 决策器。
+
+触发条件扩展（不依赖 LLM 填 `ux_failure_reason`）：
+- 触发 1: transcript 解析发现 clicks<5 或 network<3（program 必定触发）
+- 触发 2: acceptance `ux_network` 字段（from `_analyze_ux_network`）表明 captured_at_all=False OR hit=0
+- 触发 3: LLM 填 `ux_failure_reason`
+
+任一触发 → 走 v113-B `_classify_ux_failure` → `_apply_diagnostic_cap`。
+
+### 修改位置
+
+**`_acceptance.py:4928-4946`** — 移除 ux_network_no_capture + ux_network_all_mock 两个 proposed_caps 追加。
+
+**`_acceptance.py:1527+`** (v113-B 块) — 触发条件改为:
+```python
+_ux_network = acceptance.get("ux_network", {}) or {}
+_ux_fired = (
+    not _ux_network.get("captured_at_all", True)
+    or (_ux_network.get("total", 0) > 0 and _ux_network.get("hit", 0) == 0)
+    or _ux_phase_score < 0.7
+    or acceptance.get("ux_failure_reason")
+)
+if _ux_fired:
+    ...  # v113-B 诊断 cap 逻辑
+```
+
+### 预期效果（v113.0 R1 回测）
+
+```
+raw = 0.35, ux_network.hit = 0, ux_network.total > 0
+→ v113-B triggered by ux_network signal
+→ _classify_ux_failure:
+   - transcript clicks >= 5 + network >= 3 + fill >= 3? 先看真实 transcript
+   - 若不够 → verifier_incomplete → factor 1.0 → no cap → final 0.35 (比旧 0.30 高)
+   - 若够但 hit=0 → frontend_mock → factor 0.5 → final 0.175 → floored 0.20
+   - 若够且 api error rate > 30% → backend_drift → factor 0.7 → final 0.245 → floored 0.245
+```
+
+关键：若 transcript 证明 verifier 充分交互且不是 Mock 问题 → factor 1.0 → **raw 直通**，不再被 0.30 砸。
+
+### 测试 (114-3)
+
+1. `_apply_score_caps` 移除后，只剩 `per_req_empty_cap` 单 cap（测 inspect.getsource）
+2. v113-B 触发条件含 `ux_network` 字段检查
+3. 回测：给 acceptance `{score: 0.35, ux_network: {captured_at_all: True, total: 5, hit: 0}, ux_failure_reason: "", ...}` + mock history → `_classify_ux_failure` 根据 transcript 决定 reason → `_apply_diagnostic_cap` 不过度 cap
+
+---
+
 ## 非目标（v114.0 不做，延后）
 
-- ❌ per_req_empty_cap 软化: 若 114-1 根治 per_req=0，cap 自然不触发；若未根治且仍想软化 → v114.1
+- ❌ per_req_empty_cap 移除: 保留作为 safety net；若 114-1 根治 per_req=0，cap 天然不触发；全移除风险大
 - ❌ A2A push 指数 backoff: v114.1 候选
 - ❌ Subtask 数 cap / token 成本监控: v114.2
 - ❌ per-agent best snapshot: v114.2+
@@ -187,7 +257,8 @@ logger.info(
 ## 实施顺序
 
 Day 1-3: 114-1 (3 layer fix + tests)  
-Day 4-5: 114-2 (parse + integration + tests)  
-Day 6: v114.0 smoke（在 v113 结果出来后决定是否同项目跑）
+Day 4: 114-2 (parse + integration + tests)  
+Day 5-6: 114-3 (UX cap 统一 + 回测)  
+Day 7: v114.0 bundle + smoke
 
-**~1 周**。独立 commit per layer + per task, TDD.
+**~1-1.5 周**。独立 commit per layer + per task, TDD.
