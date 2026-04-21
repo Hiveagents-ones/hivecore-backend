@@ -4242,6 +4242,28 @@ const {{ chromium }} = require('playwright');
                     )
                     await asyncio.sleep(0.3)
 
+                # v114-1 Layer A: diagnostic log if results still empty after
+                # all retries (LLM didn't call submit_requirements or returned
+                # empty dict). Dumps raw response preview for future root-cause
+                # analysis.
+                if not results:
+                    try:
+                        _raw_preview = ""
+                        if req_response is not None:
+                            for _blk in getattr(req_response, "content", []) or []:
+                                _raw_preview += str(_blk)[:800]
+                        logger.warning(
+                            "[v114-1A] per_requirement_empty_dump: "
+                            "retries=%d req_ids=%d raw_response_preview=%s",
+                            _MAX_REQ_FIELD_RETRIES + 1,
+                            len(req_ids) if req_ids is not None else -1,
+                            _raw_preview[:1500],
+                        )
+                    except Exception as _dump_e:
+                        logger.warning(
+                            "[v114-1A] diagnostic dump failed: %s", _dump_e,
+                        )
+
                 if results:
                     # Convert array to dict for downstream.
                     # v108 T5: preserve owner + affected_files so
