@@ -2882,10 +2882,13 @@ class ContainerOrchestrator:
     def _record_task_failure(
         self, agent_id: str, task_id: str, stderr_tail: str | None,
     ) -> None:
-        """v115-2b: record task failure after retries exhausted.
+        """v115-2b + v116-4b: record task failure after retries exhausted.
 
         Captured here and consumed by next acceptance round to write
         acceptance['prior_failures'] for consensus R1 plan prompt.
+
+        v116-4b: reverse-lookup affected_req_ids from task graph / dispatch
+        cache so next-round LLM plan knows which requirements are impacted.
 
         Args:
             agent_id (`str`):
@@ -2895,17 +2898,79 @@ class ContainerOrchestrator:
             stderr_tail (`str | None`):
                 Last error text from the task failure (truncated to 500 chars).
         """
+        # v116-4b: reverse-lookup affected_req_ids
+        affected_req_ids: list[str] = []
+        try:
+            # Strategy 1: requirement_task_map from watcher context
+            # (req_id → [task_id, ...]), invert to find req for this task
+            watcher_ctx = getattr(self, "_watcher_ctx", None)
+            if watcher_ctx is not None:
+                req_task_map: dict = getattr(
+                    watcher_ctx, "requirement_task_map", {}
+                ) or {}
+                for rid, tids in req_task_map.items():
+                    if task_id in tids:
+                        affected_req_ids.append(rid)
+
+            # Strategy 2: dispatch cache — task_dict.metadata.parent_requirement_id
+            if not affected_req_ids:
+                cache = getattr(self, "_task_dispatch_cache", None) or {}
+                task_dict = cache.get((agent_id, task_id)) or {}
+                meta = task_dict.get("metadata", {}) or {}
+                rid = meta.get("parent_requirement_id", "")
+                if rid:
+                    affected_req_ids = [rid]
+
+            # Strategy 3: scan task graph nodes for any other node formats
+            if not affected_req_ids:
+                graph = (
+                    getattr(self, "_task_graph_data", None)
+                    or getattr(self, "_task_graph", None)
+                    or {}
+                )
+                nodes = graph.get("nodes") if isinstance(graph, dict) else []
+                if isinstance(nodes, list):
+                    for node in nodes:
+                        if not isinstance(node, dict):
+                            continue
+                        nid = node.get("node_id", "")
+                        if nid != task_id and not nid.endswith(task_id):
+                            continue
+                        node_aids = (
+                            node.get("assigned_agent_ids")
+                            or node.get("agent_ids")
+                            or []
+                        )
+                        if agent_id not in node_aids:
+                            continue
+                        for key in ("req_ids", "requirement_ids"):
+                            val = node.get(key)
+                            if val:
+                                affected_req_ids = list(val)
+                                break
+                        if not affected_req_ids:
+                            meta2 = node.get("metadata", {}) or {}
+                            rid2 = meta2.get("parent_requirement_id", "")
+                            if rid2:
+                                affected_req_ids = [rid2]
+                        if affected_req_ids:
+                            break
+        except Exception as _e:
+            logger.debug("[v116-4b] req lookup err for %s/%s: %s",
+                         agent_id, task_id, _e)
+
         failure = {
             "agent_id": agent_id,
             "task_id": task_id,
             "last_error": (stderr_tail or "")[:500],
             "attempts": _V115_MAX_RETRIES + 1,
+            "affected_req_ids": affected_req_ids,  # v116-4b
         }
         self._task_failures.append(failure)
         logger.warning(
-            "[v115-2b] task %s/%s exhausted retries, recorded to "
-            "prior_failures (total=%d)",
-            agent_id, task_id, len(self._task_failures),
+            "[v115-2b+v116-4b] task %s/%s exhausted retries, recorded "
+            "(affected_reqs=%d, total=%d)",
+            agent_id, task_id, len(affected_req_ids), len(self._task_failures),
         )
 
     # ------------------------------------------------------------------
