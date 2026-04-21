@@ -224,7 +224,14 @@ base_req_prompt += (
 
 **115-3d 删除 `container_orchestrator.py:5365-5392` 老 fallback**
 
-115-3a/b/c 后，`_acceptance.py` v114-1C 已覆盖全部空 per_req 场景，orchestrator 侧老 fallback 变冗余。删除整个 block。对下游保证：`data["per_requirement"]` 永远是 valid dict（非空或已 synthesize）。
+115-3a/b/c 后，`_acceptance.py` v114-1C 已覆盖全部空 per_req 场景，orchestrator 侧老 fallback 变冗余。**直接删除整个 block，不保留 safety net**。
+
+设计哲学（用户 2026-04-21 原则）：**"fallback 永远是有问题之后的补救，而不是解决问题"**。保留 fallback 会：
+- 掩盖 115-3a/3b/3c 未来可能的遗漏
+- Fallback 合成的 `passed=False` 污染 regression 判定
+- 代码冗余两套逻辑
+
+删除后下游保证：`data["per_requirement"]` 要么非空（正常路径），要么已由 v114-1C synthesize（单一兜底路径）。若 v114-1C 自己也失败 → 让错误 surface 到 acceptance log，下次 v115.x 迭代修根因。
 
 **验证**: 
 - pytest 3 场景：results=[]、all ids empty、all ids are sub-id → 3 场景都触发 v114-1C synthesize
