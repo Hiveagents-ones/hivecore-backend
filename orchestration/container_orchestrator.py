@@ -17517,11 +17517,33 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
         whether the agent actually fixed the port. If not, reset
         counters so the detection loop can re-escalate on next drift
         hit."""
+        # v115-1b: derive initial expected_port from drift_key as fallback
         try:
-            expected_port = int(drift_key.split("_", 1)[1])
-        except ValueError:
-            return
+            _fallback_port = int(drift_key.split("_", 1)[1])
+        except (ValueError, IndexError):
+            _fallback_port = None
         await asyncio.sleep(60)
+        # v115-1b: re-read services.json each probe so that agent-driven
+        # port changes (e.g. agent rewrote services.json with a new port)
+        # are recognised instead of using the stale startup-cached value.
+        expected_port = _fallback_port
+        try:
+            import json as _json
+            sj_path = "/workspace/shared/services.json"
+            with open(sj_path, encoding="utf-8") as _sf:
+                _services = _json.load(_sf)
+            if isinstance(_services, dict):
+                for _svc in _services.values():
+                    if (
+                        isinstance(_svc, dict)
+                        and agent_id in (_svc.get("agents") or [])
+                    ):
+                        expected_port = _svc.get("port", expected_port)
+                        break
+        except Exception as _re:
+            logger.debug("[v115-1b] services.json re-read failed: %s", _re)
+        if expected_port is None:
+            return
         actual_ports = _listening_ports()
         if expected_port not in actual_ports:
             logger.error(

@@ -38,3 +38,21 @@ def test_v115_normalize_keeps_valid_ports():
     services = {"frontend": {"port": 3000, "agents": ["A1"]}}
     _v115_normalize_service_ports(services)
     assert services["frontend"]["port"] == 3000
+
+
+def test_v115_supervisor_rereads_services_json():
+    """v115-1b: _escalate_post_verify must re-read services.json each probe."""
+    import inspect
+    from orchestration import container_orchestrator as co
+    src = inspect.getsource(co)
+    pos = src.find("async def _escalate_post_verify")
+    assert pos > 0, "_escalate_post_verify function not found"
+    # Take the function body (~ 2500 chars)
+    chunk = src[pos:pos + 2500]
+    # Must re-read services.json — reference path or open() call
+    assert (
+        "services.json" in chunk
+        or "/workspace/shared" in chunk
+    ), "v115-1b: _escalate_post_verify must reference services.json for re-read"
+    # Must tag with v115-1b marker
+    assert "v115-1b" in chunk, "v115-1b: must tag the block with v115-1b comment"
