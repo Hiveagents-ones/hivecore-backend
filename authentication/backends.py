@@ -162,6 +162,9 @@ class InternalServiceTokenAuthentication(BaseAuthentication):
 
     SALT = "hivecore-internal-api"
     MAX_AGE = 7200  # 2 hours, matching _generate_internal_token()
+    # v115-4a: 24h grace window — tokens expired within this window may be
+    # refreshed via POST /api/v1/internal/tokens/refresh.
+    REFRESH_GRACE = 86400
 
     def authenticate(self, request):
         """Authenticate using internal service token."""
@@ -177,10 +180,29 @@ class InternalServiceTokenAuthentication(BaseAuthentication):
             payload = signing.loads(
                 token, salt=self.SALT, max_age=self.MAX_AGE,
             )
+            request._token_expired = False
+        # v115-4a: SignatureExpired MUST come before BadSignature because
+        # SignatureExpired is a subclass of BadSignature. The original order
+        # caused SignatureExpired to be silently swallowed → DRF continued to
+        # try JWT auth and returned InvalidToken 401 instead of a clear error.
+        except signing.SignatureExpired:
+            is_refresh_path = request.path.rstrip("/").endswith("/tokens/refresh")
+            if is_refresh_path:
+                # Allow expired tokens to reach the refresh view within the
+                # grace window (REFRESH_GRACE = 24h).
+                try:
+                    payload = signing.loads(
+                        token, salt=self.SALT, max_age=self.REFRESH_GRACE,
+                    )
+                    request._token_expired = True
+                except signing.SignatureExpired:
+                    raise AuthenticationFailed(
+                        f"Token outside refresh grace window ({self.REFRESH_GRACE}s)"
+                    )
+            else:
+                raise AuthenticationFailed("Internal service token expired")
         except signing.BadSignature:
             return None
-        except signing.SignatureExpired:
-            raise AuthenticationFailed("Internal service token expired")
 
         if payload.get("type") != "internal_service":
             return None

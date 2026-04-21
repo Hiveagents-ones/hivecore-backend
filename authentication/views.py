@@ -1206,3 +1206,48 @@ class EmailLoginView(APIView):
             },
             'is_new_user': is_new,
         })
+
+
+# ============================================================
+# v115-4a: Internal service token refresh endpoint
+# ============================================================
+
+class InternalTokenRefreshView(APIView):
+    """v115-4a: Refresh an internal_service token that is expired but still
+    within ``REFRESH_GRACE`` window (default 24h).
+
+    Purpose: long-running rounds (e.g. v112 ran 24h+) whose token expires at
+    the 2h MAX_AGE can re-authenticate within the 24h grace window to receive
+    a fresh 2h token.
+
+    The request must carry the expired (but grace-valid) Bearer token.
+    ``InternalServiceTokenAuthentication`` detects the ``/tokens/refresh``
+    path and sets ``request._token_expired = True`` instead of raising 401.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        """Issue a new internal service token."""
+        auth = getattr(request, "_internal_service_auth", None)
+        if not auth:
+            return Response(
+                {"error": "Not an internal service request"},
+                status=403,
+            )
+
+        # Lazy import to avoid circular dependency
+        from orchestration.tasks import _generate_internal_token
+
+        tenant = auth.get("tenant")
+        tenant_id = str(tenant.id) if tenant else str(auth.get("tenant_id", ""))
+        execution_round_id = auth.get("execution_round_id", "")
+
+        new_token = _generate_internal_token(
+            execution_round_id=execution_round_id,
+            tenant_id=tenant_id,
+        )
+        return Response({
+            "token": new_token,
+            "max_age": 7200,
+        })

@@ -23,6 +23,7 @@ from execution.views import (
     CreateMetasoAgentView,
     BatchCreateMetasoAgentView,
 )
+from authentication.views import InternalTokenRefreshView
 
 
 def health_check(request):
@@ -103,6 +104,12 @@ urlpatterns = [
             description="使用 refresh token 换取新的 access token。",
         )(TokenRefreshView).as_view(),
         name='token_refresh',
+    ),
+    # v115-4a: Internal service token refresh (long-running round re-auth)
+    path(
+        'api/v1/internal/tokens/refresh',
+        InternalTokenRefreshView.as_view(),
+        name='v115-internal-token-refresh',
     ),
     # OAuth authentication endpoints
     path('api/v1/auth/oauth/', include('authentication.urls')),
