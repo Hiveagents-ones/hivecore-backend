@@ -998,6 +998,9 @@ async def _launch_orchestrator_eci(
     if backend_auth_token:
         env_pairs.append(("BACKEND_AUTH_TOKEN", backend_auth_token))
 
+    # Keep container alive after execution for debugging
+    env_pairs.append(("KEEP_ALIVE", "1"))
+
     env_dict = dict(env_pairs)
 
     # If config too large for env var (>6KB), upload to OSS
@@ -1198,6 +1201,85 @@ async def _launch_orchestrator_eci(
         return None
 
 
+def _v115_check_crash_loop(execution_round_id: str) -> bool:
+    """v115-4c: Check if orchestrator ECI for this round is in
+    crash-loop (RestartCount >= 3). If so, mark round status=aborted
+    and delete the ECI to free resources.
+
+    Args:
+        execution_round_id (`str`):
+            The UUID of the ExecutionRound whose ECI container to check.
+
+    Returns:
+        `bool`:
+            True if crash-loop was detected and action taken.
+            False otherwise (healthy, or unable to check).
+    """
+    try:
+        from alibabacloud_eci20180808.models import (
+            DescribeContainerGroupsRequest,
+            DescribeContainerGroupsRequestTag,
+            DeleteContainerGroupRequest,
+        )
+    except ImportError:
+        logger.debug("[v115-4c] alibabacloud_eci SDK not installed, skip")
+        return False
+
+    try:
+        from .eci_launcher import ECIAgentLauncher
+        launcher = ECIAgentLauncher()
+        req = DescribeContainerGroupsRequest(
+            region_id=launcher.region,
+            tag=[
+                DescribeContainerGroupsRequestTag(
+                    key="execution_id",
+                    value=execution_round_id,
+                ),
+            ],
+        )
+        resp = launcher.eci.describe_container_groups(req)
+        groups = getattr(resp.body, "container_groups", None) or []
+        if not groups:
+            return False
+        g = groups[0]
+        for c in (getattr(g, "containers", None) or []):
+            restart_count = getattr(c, "restart_count", 0) or 0
+            if (
+                getattr(c, "name", "") == "orchestrator"
+                and restart_count >= 3
+            ):
+                logger.error(
+                    "[v115-4c] round %s orchestrator crash-loop "
+                    "(restart_count=%d), aborting",
+                    execution_round_id, restart_count,
+                )
+                # Mark round status=aborted in DB
+                try:
+                    from execution.models import ExecutionRound
+                    r = ExecutionRound.objects.get(id=execution_round_id)
+                    r.status = "aborted"
+                    r.save(update_fields=["status"])
+                except Exception as _de:
+                    logger.warning("[v115-4c] DB update failed: %s", _de)
+                # Delete ECI to free resources
+                try:
+                    del_req = DeleteContainerGroupRequest(
+                        region_id=launcher.region,
+                        container_group_id=g.container_group_id,
+                    )
+                    launcher.eci.delete_container_group(del_req)
+                    logger.info(
+                        "[v115-4c] deleted ECI %s", g.container_group_id,
+                    )
+                except Exception as _de2:
+                    logger.warning("[v115-4c] ECI delete failed: %s", _de2)
+                return True
+        return False
+    except Exception as _e:
+        logger.warning("[v115-4c] fuse check failed: %s", _e)
+        return False
+
+
 async def _wait_for_eci_container(
     container, tenant_id: str, project_id: str, execution_round_id: str,
 ) -> dict:
@@ -1294,6 +1376,19 @@ async def _wait_for_eci_container(
                                 break
                         except Exception:
                             pass
+
+                    # v115-4c: detect crash-loop and fuse
+                    if poll_count % 5 == 0:
+                        fused = await asyncio.to_thread(
+                            _v115_check_crash_loop, execution_round_id
+                        )
+                        if fused:
+                            logger.error(
+                                "[v115-4c] fuse tripped for round %s, "
+                                "exiting poll loop",
+                                execution_round_id,
+                            )
+                            return {"success": False, "summary": "v115-4c: orchestrator crash-loop aborted"}
 
                 else:
                     # Container group not found (already deleted?)

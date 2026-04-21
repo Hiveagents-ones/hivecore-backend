@@ -54,3 +54,23 @@ def test_v115_4b_startup_token_refresh_helper():
     )
     # Must POST to /tokens/refresh
     assert "/tokens/refresh" in src
+
+
+def test_v115_4c_crash_loop_fuse_defined():
+    import inspect
+    from orchestration import tasks
+    src = inspect.getsource(tasks)
+    assert ("_v115_check_crash_loop" in src or "v115-4c" in src), (
+        "v115-4c: crash-loop fuse must be defined"
+    )
+    # Must check RestartCount >= 3
+    assert "RestartCount" in src or "restart_count" in src, (
+        "v115-4c: must reference restart count"
+    )
+    assert ">= 3" in src or "restart.*3" in src.lower(), (
+        "v115-4c: threshold must be 3"
+    )
+    # Must set round status=aborted
+    assert "aborted" in src.lower(), (
+        "v115-4c: must mark round as aborted"
+    )
