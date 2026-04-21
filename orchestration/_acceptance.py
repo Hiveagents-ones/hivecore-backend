@@ -774,6 +774,45 @@ def _synthesize_per_req_fallback_impl(
 _synthesize_per_req_fallback = _synthesize_per_req_fallback_impl
 
 
+def _parse_api_validation_stats(api_report: str) -> dict:
+    """v114-2: parse api-validation ClaudeRunner text report into stats.
+
+    Extracts HTTP status codes from patterns like:
+    - ``"GET /api/foo → 200"``
+    - ``"POST /api/bar → 500 Internal Server Error"``
+    - ``"status 503"``
+    - ``" 404 Not Found"``
+
+    Args:
+        api_report (`str`):
+            raw text output from api-validation phase.
+
+    Returns:
+        `dict`:
+            ``{"total": int, "errors_404_500": int, "status_codes": {code: count}}``.
+    """
+    import re
+    from collections import Counter
+
+    if not api_report:
+        return {"total": 0, "errors_404_500": 0, "status_codes": {}}
+    # Match "→ 200", "status 503", "HTTP/1.1 200", " 404 Not Found"
+    pattern = re.compile(
+        r"(?:→|status[:\s]+|HTTP/\d\.\d\s+|\s)(\d{3})(?:\b|\s)",
+    )
+    codes = [int(m) for m in pattern.findall(api_report)]
+    if not codes:
+        return {"total": 0, "errors_404_500": 0, "status_codes": {}}
+    total = len(codes)
+    err_codes = {404, 500, 502, 503}
+    errors = sum(1 for c in codes if c in err_codes)
+    return {
+        "total": total,
+        "errors_404_500": errors,
+        "status_codes": dict(Counter(codes)),
+    }
+
+
 def _classify_ux_failure(
     acceptance: dict,
     ux_tool_history,
@@ -2842,6 +2881,19 @@ const {{ chromium }} = require('playwright');
         # action-item extraction can inspect the raw evidence.
         self._ux_report_raw = ux_report or ""
         self._api_report_raw = api_report or ""
+        # v114-2: parse api_report into stats for v113-B diagnostic cap
+        try:
+            self._last_api_validation_stats = _parse_api_validation_stats(
+                api_report or "",
+            )
+            logger.info(
+                "[v114-2] api_validation stats: total=%d err_404_500=%d",
+                self._last_api_validation_stats.get("total", 0),
+                self._last_api_validation_stats.get("errors_404_500", 0),
+            )
+        except Exception as _e:
+            logger.warning("[v114-2] api stats parse failed: %s", _e)
+            self._last_api_validation_stats = {}
 
         # ── Merge reports ────────────────────────────────────────
         return self._merge_validation_reports(
