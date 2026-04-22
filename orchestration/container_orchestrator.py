@@ -1995,7 +1995,8 @@ class _A2AExecutor:
             msg = Message(
                 role=Role.user,
                 parts=[Part(root=TextPart(text=context))],
-                messageId=str(uuid.uuid4()),
+                # [v117-B3]: stable messageId so server can identify continuing subscription
+                messageId=f"{self.execution_round_id}:{agent_role}:{node_id}",
             )
             if metadata:
                 msg.metadata = metadata
@@ -2353,7 +2354,8 @@ class _A2AExecutor:
                         message=Message(
                             role=Role.user,
                             parts=[Part(root=TextPart(text=context or "Execute your task board."))],
-                            messageId=str(uuid.uuid4()),
+                            # [v117-B3]: stable messageId so server identifies same subscription on reconnect
+                            messageId=f"{self.execution_round_id}:{agent_id or agent_role}",
                         ),
                     ),
                 )
