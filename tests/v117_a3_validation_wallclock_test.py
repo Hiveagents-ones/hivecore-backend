@@ -1,41 +1,57 @@
-"""v117-A3: _run_validation_phase capped by 20min wall-clock."""
+"""v117-A3: downgraded to observation-only — no wait_for, no fallback."""
 import asyncio
 import re
 import pytest
 
 
 ACCEPT_PATH = "/Users/prayer/yiju/backend/orchestration/_acceptance.py"
-TIMEOUT_SEC_EXPECTED = 1200  # 20 minutes
 
 
-def test_a3_call_site_wraps_in_wait_for():
-    """Call site wraps _run_validation_phase in asyncio.wait_for."""
+def test_a3_no_longer_uses_wait_for_cancel():
+    """A3 downgraded: no asyncio.wait_for cancel around _run_validation_phase."""
     with open(ACCEPT_PATH, encoding="utf-8") as f:
         src = f.read()
-    # Look for wait_for wrapping _run_validation_phase with 1200s timeout
-    pattern = (
+    # The old cancel-based pattern must be gone
+    pattern_old = (
         r"asyncio\.wait_for\s*\(\s*\n?\s*self\._run_validation_phase"
-        r"[\s\S]{0,400}?timeout\s*=\s*1200"
     )
-    assert re.search(pattern, src), (
-        "v117-A3: _run_validation_phase not wrapped in asyncio.wait_for(..., timeout=1200)"
+    assert not re.search(pattern_old, src), (
+        "A3 still uses asyncio.wait_for cancel; downgrade not applied"
     )
 
 
-def test_a3_timeout_error_handled_with_partial_flag():
-    """On timeout, code produces a partial_validation marker."""
+def test_a3_observation_timer_present():
+    """A3 observation timer fires a log warning without cancelling validation."""
     with open(ACCEPT_PATH, encoding="utf-8") as f:
         src = f.read()
-    # Must handle TimeoutError + produce partial_validation signal
-    assert "asyncio.TimeoutError" in src
-    assert "[v117-A3]" in src
-    assert "partial_validation" in src
+    assert "[v117-A3-observe]" in src, "A3 observation marker missing"
+    assert "_v117_a3_observation_timer" in src, "observation timer not defined"
+
+
+def test_a3_no_partial_validation_fallback():
+    """A3 downgrade removes the partial_validation fallback full_text."""
+    with open(ACCEPT_PATH, encoding="utf-8") as f:
+        src = f.read()
+    assert "partial_validation: validation phase timed out" not in src, (
+        "A3 downgrade still has the old fallback text"
+    )
 
 
 @pytest.mark.asyncio
-async def test_a3_wait_for_actually_fires():
-    """Reference behavior: asyncio.wait_for correctly fires TimeoutError."""
-    async def slow():
-        await asyncio.sleep(10)
-    with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(slow(), timeout=0.1)
+async def test_a3_observer_cancels_cleanly_on_success():
+    """Reference behavior: create_task + cancel pattern is safe."""
+    async def timer():
+        try:
+            await asyncio.sleep(100)
+        except asyncio.CancelledError:
+            pass
+
+    observer = asyncio.create_task(timer())
+    # simulate validation completing quickly
+    await asyncio.sleep(0.01)
+    observer.cancel()
+    try:
+        await observer
+    except (asyncio.CancelledError, Exception):
+        pass
+    assert observer.cancelled() or observer.done()

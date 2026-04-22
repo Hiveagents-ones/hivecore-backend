@@ -1592,24 +1592,36 @@ class AcceptanceValidator:
         await asyncio.to_thread(self._make_workspace_readonly)
 
         # ── Phase 2: Acceptance Validation ──────────────────────
-        # v117-A3: cap validation phase at 20min wall-clock so any stuck
-        # subprocess (code/api/ux validation) cannot hang the whole round.
+        # v117-A3 (downgraded to observation-only, no cancel):
+        # Root cause of v115 R3 hang was event loop blocking (v117-A1 fix).
+        # With event loop unblocked, ClaudeRunner's idle_timeout=300s +
+        # wall_stall=1800s machinery handles stuck subprocesses naturally.
+        # A3 now only *observes* — logs a warning if validation exceeds 20min
+        # so we know when the idle mechanisms aren't catching something.
+        async def _v117_a3_observation_timer() -> None:
+            try:
+                await asyncio.sleep(1200)
+                logger.warning(
+                    "[v117-A3-observe] Validation phase running > 20min; "
+                    "idle_timeout=%ds / wall_stall=%ds should be handling this. "
+                    "If this fires repeatedly, investigate for v118.",
+                    300, 1800,
+                )
+                # Keep observing every 10min for cumulative visibility
+                while True:
+                    await asyncio.sleep(600)
+                    logger.warning(
+                        "[v117-A3-observe] Validation phase still running "
+                        "(idle/wall_stall not firing)."
+                    )
+            except asyncio.CancelledError:
+                pass
+
+        _v117_a3_observer = asyncio.create_task(_v117_a3_observation_timer())
         try:
-            full_text = await asyncio.wait_for(
-                self._run_validation_phase(
-                    cli_config, file_list, artifact_desc,
-                    requirements_block, prep_summary,
-                ),
-                timeout=1200,  # 20 minutes
-            )
-        except asyncio.TimeoutError:
-            logger.warning(
-                "[v117-A3] Validation phase timeout 20min, "
-                "marking partial_validation"
-            )
-            full_text = (
-                "[v117-A3] partial_validation: validation phase timed out. "
-                "Scoring based on available outputs (code/api/ux may be incomplete)."
+            full_text = await self._run_validation_phase(
+                cli_config, file_list, artifact_desc,
+                requirements_block, prep_summary,
             )
         except Exception as exc:
             logger.exception("Acceptance validation failed")
@@ -1623,6 +1635,12 @@ class AcceptanceValidator:
                 "recommendations": [str(exc)],
             }
         finally:
+            _v117_a3_observer.cancel()
+            # Drain the cancellation to avoid "Task was destroyed but it is pending!"
+            try:
+                await _v117_a3_observer
+            except (asyncio.CancelledError, Exception):  # pylint: disable=broad-except
+                pass
             # ALWAYS restore write permissions — even on error/timeout.
             # Subsequent fix rounds need to modify code.
             self._restore_workspace_writable()
