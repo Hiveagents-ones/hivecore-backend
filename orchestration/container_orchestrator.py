@@ -2405,6 +2405,19 @@ class _A2AExecutor:
                                         tid, recovered,
                                     )
 
+                # v117-B2: re-push in-flight tasks before resuming stream so
+                # the agent's persistent board (v117-B1) is fully synced.
+                if _consecutive_fails > 0:
+                    try:
+                        await self._v117_repush_pending_on_reconnect(
+                            agent_role=agent_role,
+                            agent_url=agent_url,
+                        )
+                    except Exception as exc:  # pylint: disable=broad-except
+                        logger.warning(
+                            "[v117-B2] repush pre-stream error: %r", exc
+                        )
+
                 async for event in client.send_message_streaming(request):
                     result = event.root
                     if hasattr(result, "error"):
@@ -2878,6 +2891,53 @@ class ContainerOrchestrator:
                 "[v115-2a] push_tasks_to_agent raised for %s/%s: %s",
                 agent_id, task_id, _e,
             )
+
+    async def _v117_repush_pending_on_reconnect(
+        self, agent_role: str, agent_url: str
+    ) -> int:
+        """v117-B2: after A2A streaming reconnect, re-push any tasks we
+        dispatched to this agent that haven't returned success yet.
+
+        Relies on v115-2a's _task_dispatch_cache (key = (agent_role, task_id))
+        and push_tasks_to_agent upsert semantics.
+
+        Args:
+            agent_role (`str`):
+                The role ID of the agent we just reconnected to.
+            agent_url (`str`):
+                The A2A endpoint URL for the agent.
+
+        Returns:
+            `int`:
+                Number of tasks re-pushed.
+        """
+        cache = getattr(self, "_task_dispatch_cache", None)
+        if not cache:
+            return 0
+        pending = []
+        for key, task in cache.items():
+            cached_role, _task_id = key if isinstance(key, tuple) else (None, key)
+            if cached_role != agent_role:
+                continue
+            # Skip tasks we've confirmed completed
+            if isinstance(task, dict) and task.get("status") == "completed":
+                continue
+            pending.append(task)
+        if not pending:
+            return 0
+        try:
+            await self.executor.push_tasks_to_agent(agent_url, pending)
+            logger.info(
+                "[v117-B2] reconnect: re-pushed %d pending task(s) to %s",
+                len(pending), agent_role,
+            )
+            return len(pending)
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(
+                "[v117-B2] reconnect re-push failed for %s: %r",
+                agent_role, exc,
+            )
+            return 0
 
     def _record_task_failure(
         self, agent_id: str, task_id: str, stderr_tail: str | None,
