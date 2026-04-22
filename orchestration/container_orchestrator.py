@@ -1925,8 +1925,9 @@ class _A2AExecutor:
     the full Django-dependent orchestrator module.
     """
 
-    def __init__(self, sse: ContainerSSEBridge) -> None:
+    def __init__(self, sse: ContainerSSEBridge, execution_round_id: str | None = None) -> None:
         self.sse = sse
+        self.execution_round_id = execution_round_id
         self._httpx_clients: dict[str, Any] = {}
 
     async def execute_node(
@@ -1996,7 +1997,7 @@ class _A2AExecutor:
                 role=Role.user,
                 parts=[Part(root=TextPart(text=context))],
                 # [v117-B3]: stable messageId so server can identify continuing subscription
-                messageId=f"{self.execution_round_id}:{agent_role}:{node_id}",
+                messageId=f"{self.execution_round_id or ''}:{agent_role}:{node_id}",
             )
             if metadata:
                 msg.metadata = metadata
@@ -2355,7 +2356,7 @@ class _A2AExecutor:
                             role=Role.user,
                             parts=[Part(root=TextPart(text=context or "Execute your task board."))],
                             # [v117-B3]: stable messageId so server identifies same subscription on reconnect
-                            messageId=f"{self.execution_round_id}:{agent_id or agent_role}",
+                            messageId=f"{self.execution_round_id or ''}:{agent_id or agent_role}",
                         ),
                     ),
                 )
@@ -2694,7 +2695,7 @@ class ContainerOrchestrator:
             project_id=self.project_id,
             redis_url=os.environ.get("REDIS_URL", ""),
         )
-        self.executor = _A2AExecutor(sse=self.sse)
+        self.executor = _A2AExecutor(sse=self.sse, execution_round_id=self.execution_round_id)
 
         self._agent_instances: dict[str, Any] = {}
 

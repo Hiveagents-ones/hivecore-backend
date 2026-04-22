@@ -24,8 +24,10 @@ def test_b3_stable_message_id_pattern_present():
     src = ORCH_PATH.read_text(encoding="utf-8")
     assert "[v117-B3]" in src, "No v117-B3 marker comment"
     # Must use execution_round_id in messageId construction (both sites)
+    # Note: pattern uses a broader match to handle f-strings containing inner quotes
+    # (e.g., `or ''` fallback in the f-string expression)
     stable_patterns = re.findall(
-        r'messageId\s*=\s*f?["\'][^"\']*\{[^"\']*execution_round_id[^"\']*\}',
+        r'messageId\s*=\s*f["\'].*?execution_round_id.*?["\']',
         src,
     )
     # Expect at least 2 occurrences (the two original uuid4 sites)
