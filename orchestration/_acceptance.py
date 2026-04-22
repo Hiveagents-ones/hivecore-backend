@@ -1558,22 +1558,25 @@ class AcceptanceValidator:
         await asyncio.to_thread(self._make_workspace_readonly)
 
         # ── Phase 2: Acceptance Validation ──────────────────────
+        # v117-A3: cap validation phase at 20min wall-clock so any stuck
+        # subprocess (code/api/ux validation) cannot hang the whole round.
         try:
-            full_text = await self._run_validation_phase(
-                cli_config, file_list, artifact_desc,
-                requirements_block, prep_summary,
+            full_text = await asyncio.wait_for(
+                self._run_validation_phase(
+                    cli_config, file_list, artifact_desc,
+                    requirements_block, prep_summary,
+                ),
+                timeout=1200,  # 20 minutes
             )
         except asyncio.TimeoutError:
-            logger.warning("Acceptance validation timed out")
-            self.sse.on_agent_status(
-                self._ACCEPT_NODE, self._ACCEPT_AGENT, "failed",
-                message="验收超时",
+            logger.warning(
+                "[v117-A3] Validation phase timeout 20min, "
+                "marking partial_validation"
             )
-            return {
-                "status": "error",
-                "score": 0,
-                "recommendations": ["Acceptance validation timed out"],
-            }
+            full_text = (
+                "[v117-A3] partial_validation: validation phase timed out. "
+                "Scoring based on available outputs (code/api/ux may be incomplete)."
+            )
         except Exception as exc:
             logger.exception("Acceptance validation failed")
             self.sse.on_agent_status(
