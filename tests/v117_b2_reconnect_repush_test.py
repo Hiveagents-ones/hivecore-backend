@@ -35,3 +35,18 @@ def test_b2_helper_is_awaitable_method():
         r"async\s+def\s+_v117_repush_pending_on_reconnect",
         src,
     ), "v117-B2 helper async method not defined"
+
+
+def test_b2_helper_filters_by_agent_id_key():
+    """Helper filters _task_dispatch_cache by agent_id (not agent_role).
+
+    Cache keys are (agent_id, task_id) tuples where agent_id is a unique
+    identifier like 'Agent-335-1-e0e4f9', NOT the human-readable role label.
+    The filter must compare cached_agent_id == agent_id.
+    """
+    src = ORCH_PATH.read_text(encoding="utf-8")
+    # The filter variable must be named cached_agent_id and compared to agent_id
+    assert "cached_agent_id" in src and "cached_agent_id != agent_id" in src, (
+        "v117-B2 filter must key on agent_id (cache key is (agent_id, task_id)), "
+        "not agent_role. Expected: 'cached_agent_id != agent_id' in source."
+    )

@@ -2275,6 +2275,7 @@ class _A2AExecutor:
         context: str,
         on_task_complete: Any = None,
         on_task_failed: Any = None,
+        agent_id: str | None = None,
     ) -> dict[str, Any]:
         """Trigger board-driven execution on an agent.
 
@@ -2410,8 +2411,9 @@ class _A2AExecutor:
                 if _consecutive_fails > 0:
                     try:
                         await self._v117_repush_pending_on_reconnect(
-                            agent_role=agent_role,
+                            agent_id=agent_id or agent_role,
                             agent_url=agent_url,
+                            agent_role=agent_role,
                         )
                     except Exception as exc:  # pylint: disable=broad-except
                         logger.warning(
@@ -2893,19 +2895,30 @@ class ContainerOrchestrator:
             )
 
     async def _v117_repush_pending_on_reconnect(
-        self, agent_role: str, agent_url: str
+        self,
+        *,
+        agent_id: str,
+        agent_url: str,
+        agent_role: str | None = None,
     ) -> int:
         """v117-B2: after A2A streaming reconnect, re-push any tasks we
         dispatched to this agent that haven't returned success yet.
 
-        Relies on v115-2a's _task_dispatch_cache (key = (agent_role, task_id))
+        Relies on v115-2a's _task_dispatch_cache with key = (agent_id, task_id)
         and push_tasks_to_agent upsert semantics.
 
+        agent_role is optional and used only for the log message clarity.
+
         Args:
-            agent_role (`str`):
-                The role ID of the agent we just reconnected to.
+            agent_id (`str`):
+                The unique agent identifier (e.g. ``"Agent-335-1-e0e4f9"``).
+                Must match the key used when the task was dispatched into
+                ``_task_dispatch_cache``.
             agent_url (`str`):
                 The A2A endpoint URL for the agent.
+            agent_role (`str | None`, optional):
+                Human-readable role label (e.g. ``"前端开发"``).  Used only
+                in log messages for clarity; does not affect cache lookup.
 
         Returns:
             `int`:
@@ -2916,8 +2929,10 @@ class ContainerOrchestrator:
             return 0
         pending = []
         for key, task in cache.items():
-            cached_role, _task_id = key if isinstance(key, tuple) else (None, key)
-            if cached_role != agent_role:
+            if not isinstance(key, tuple) or len(key) != 2:
+                continue
+            cached_agent_id, _task_id = key
+            if cached_agent_id != agent_id:
                 continue
             # Skip tasks we've confirmed completed
             if isinstance(task, dict) and task.get("status") == "completed":
@@ -2928,14 +2943,14 @@ class ContainerOrchestrator:
         try:
             await self.executor.push_tasks_to_agent(agent_url, pending)
             logger.info(
-                "[v117-B2] reconnect: re-pushed %d pending task(s) to %s",
-                len(pending), agent_role,
+                "[v117-B2] reconnect: re-pushed %d pending task(s) to %s (role=%s)",
+                len(pending), agent_id, agent_role or "?",
             )
             return len(pending)
         except Exception as exc:  # pylint: disable=broad-except
             logger.warning(
-                "[v117-B2] reconnect re-push failed for %s: %r",
-                agent_role, exc,
+                "[v117-B2] reconnect re-push failed for %s (role=%s): %r",
+                agent_id, agent_role or "?", exc,
             )
             return 0
 
@@ -6625,6 +6640,7 @@ class ContainerOrchestrator:
                     context=context,
                     on_task_complete=_on_fix_task_complete,
                     on_task_failed=_on_fix_task_failed,
+                    agent_id=aid,
                 )
             )
 
@@ -8799,6 +8815,7 @@ class ContainerOrchestrator:
                     context=context,
                     on_task_complete=_on_board_task_complete,
                     on_task_failed=_on_board_task_failed,
+                    agent_id=aid,
                 )
             )
             board_agents.append(aid)
@@ -9078,6 +9095,7 @@ class ContainerOrchestrator:
                                         on_task_failed=(
                                             _on_board_task_failed
                                         ),
+                                        agent_id=aid,
                                     ),
                                     timeout=300,
                                 )
