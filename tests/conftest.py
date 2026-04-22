@@ -15,6 +15,15 @@ def _install_task_board_stub() -> None:
     if "hivecore_core.ones.task_board" in sys.modules:
         return
 
+    # If the real package is importable, skip the stub entirely.
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec("hivecore_core.ones.task_board")
+        if spec is not None and spec.origin is not None:
+            return
+    except (ModuleNotFoundError, ValueError):
+        pass
+
     class TaskItem:
         def __init__(self, task_id, description, status="pending"):
             self.task_id = task_id

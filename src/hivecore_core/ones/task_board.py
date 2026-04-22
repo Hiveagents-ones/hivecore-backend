@@ -2,9 +2,14 @@
 """Task board implementations for project and agent level task tracking."""
 from __future__ import annotations
 
+import json
+import logging
+import os
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -74,6 +79,12 @@ class AgentTaskBoard:
     - Current tasks assigned to this agent
     - Task status and outputs
     - Subtasks created by this agent
+
+    v117-B1: Optional disk persistence via ``persist_path``. When set:
+      - __post_init__ loads prior state from disk (if file exists)
+      - every mutation (add/start/complete/fail) writes JSON atomically
+      - survives sidecar OOM restart (InMemoryTaskStore alone did not)
+    Backward compat: persist_path=None keeps legacy in-memory behavior.
     """
 
     agent_id: str
@@ -82,11 +93,99 @@ class AgentTaskBoard:
     tasks: dict[str, TaskItem] = field(default_factory=dict)
     current_task_id: str | None = None
     status: str = "idle"  # idle, working, blocked, completed
+    persist_path: str | None = None  # v117-B1: if set, JSON-persist each mutation
+
+    def __post_init__(self) -> None:
+        """v117-B1: restore from disk if persist_path exists."""
+        if not self.persist_path:
+            return
+        try:
+            if os.path.exists(self.persist_path):
+                with open(self.persist_path, encoding="utf-8") as f:
+                    data = json.load(f)
+                self._apply_loaded_state(data)
+        except Exception as exc:  # pylint: disable=broad-except
+            logging.getLogger(__name__).warning(
+                "[v117-B1] Failed to load board from %s: %r",
+                self.persist_path, exc,
+            )
+
+    def _apply_loaded_state(self, data: dict) -> None:
+        """Populate self.* from JSON dict."""
+        self.current_task_id = data.get("current_task_id")
+        self.status = data.get("status", "idle")
+        tasks_raw = data.get("tasks", {}) or {}
+        for tid, t in tasks_raw.items():
+            self.tasks[tid] = TaskItem(
+                task_id=t["task_id"],
+                description=t["description"],
+                status=TaskItemStatus(t["status"]),
+                assigned_to=t.get("assigned_to"),
+                parent_task_id=t.get("parent_task_id"),
+                output=t.get("output"),
+                error=t.get("error"),
+                created_at=datetime.fromisoformat(t["created_at"])
+                    if t.get("created_at") else datetime.now(timezone.utc),
+                updated_at=datetime.fromisoformat(t["updated_at"])
+                    if t.get("updated_at") else datetime.now(timezone.utc),
+                metadata=t.get("metadata", {}),
+            )
+
+    def _persist(self) -> None:
+        """v117-B1: atomic JSON write. No-op if persist_path not set."""
+        if not self.persist_path:
+            return
+        try:
+            target = Path(self.persist_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = {
+                "agent_id": self.agent_id,
+                "agent_name": self.agent_name,
+                "role": self.role,
+                "current_task_id": self.current_task_id,
+                "status": self.status,
+                "tasks": {
+                    tid: {
+                        "task_id": t.task_id,
+                        "description": t.description,
+                        "status": t.status.value,
+                        "assigned_to": t.assigned_to,
+                        "parent_task_id": t.parent_task_id,
+                        "output": t.output,
+                        "error": t.error,
+                        "created_at": t.created_at.isoformat(),
+                        "updated_at": t.updated_at.isoformat(),
+                        "metadata": t.metadata,
+                    }
+                    for tid, t in self.tasks.items()
+                },
+            }
+            fd, tmp = tempfile.mkstemp(
+                prefix=target.name + ".", suffix=".tmp", dir=str(target.parent)
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, target)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except Exception as exc:  # pylint: disable=broad-except
+            logging.getLogger(__name__).warning(
+                "[v117-B1] Persist failed for %s: %r",
+                self.persist_path, exc,
+            )
 
     def add_task(self, task: TaskItem) -> None:
         """Add a task to this agent's board."""
         task.assigned_to = self.agent_id
         self.tasks[task.task_id] = task
+        self._persist()
 
     def start_task(self, task_id: str) -> None:
         """Start working on a task."""
@@ -94,6 +193,7 @@ class AgentTaskBoard:
             self.tasks[task_id].start()
             self.current_task_id = task_id
             self.status = "working"
+            self._persist()
 
     def complete_task(self, task_id: str, output: str | None = None) -> None:
         """Mark a task as completed."""
@@ -104,6 +204,7 @@ class AgentTaskBoard:
                 # Check if there are more pending tasks
                 pending = self.get_pending_tasks()
                 self.status = "idle" if not pending else "working"
+            self._persist()
 
     def fail_task(self, task_id: str, error: str | None = None) -> None:
         """Mark a task as failed."""
@@ -112,6 +213,7 @@ class AgentTaskBoard:
             if self.current_task_id == task_id:
                 self.current_task_id = None
                 self.status = "blocked"
+            self._persist()
 
     def get_pending_tasks(self) -> list[TaskItem]:
         """Get all pending tasks."""
