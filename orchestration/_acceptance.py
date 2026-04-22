@@ -1280,6 +1280,9 @@ class AcceptanceValidator:
         so that running services can write data files during testing.
         """
         repo_dir = self.workspace.repo_dir
+        logger.info(
+            "[v117-A1] Workspace readonly start: repo_dir=%s", repo_dir
+        )
         if not repo_dir or not os.path.isdir(repo_dir):
             return
 
@@ -1549,7 +1552,10 @@ class AcceptanceValidator:
         # ── Make workspace read-only (OS-level enforcement) ───
         # disallowed_tools is unreliable — LLM can bypass via Bash.
         # chmod is the only hard guarantee that code won't be modified.
-        self._make_workspace_readonly()
+        # v117-A1: run synchronous os.walk + os.chmod in a thread so the
+        # asyncio event loop stays schedulable (fixes v115 R3 silent hang
+        # when _make_workspace_readonly's walk blocks for minutes).
+        await asyncio.to_thread(self._make_workspace_readonly)
 
         # ── Phase 2: Acceptance Validation ──────────────────────
         try:
