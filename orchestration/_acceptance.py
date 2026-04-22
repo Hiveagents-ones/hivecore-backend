@@ -709,6 +709,22 @@ def _missing_required_req_fields(
 _MAX_REQ_FIELD_RETRIES = 3
 
 
+def _chunk_ids(ids: list[str], chunk_size: int) -> list[list[str]]:
+    """v117-D: split req_ids into chunks for batched per-req scoring calls.
+
+    Args:
+        ids (`list[str]`):
+            The full list of requirement ids to split.
+        chunk_size (`int`):
+            Maximum number of ids per chunk.
+
+    Returns:
+        `list[list[str]]`:
+            A list of chunks, each containing at most chunk_size ids.
+    """
+    return [ids[i:i + chunk_size] for i in range(0, len(ids), chunk_size)]
+
+
 # ── v113-B/D: diagnostic UX cap helpers ────────────────────────────
 
 def _parse_tool_history(history) -> dict[str, int]:
@@ -4381,39 +4397,18 @@ const {{ chromium }} = require('playwright');
             # the 2nd call most often.
             await asyncio.sleep(0.3)
             try:
-                req_list = ", ".join(req_ids)
-                base_req_prompt = (
-                    f"Based on the same validation report, call "
-                    f"`submit_requirements` with pass/fail for EACH "
-                    f"requirement: {req_list}\n\n"
-                    f"## Requirements\n\n{requirements_block}\n\n"
-                    f"## Validation Report (excerpt)\n\n"
-                    f"{validation_text[-4000:]}\n\n"
-                    "## Required fields (v108)\n"
-                    "For EACH failing requirement you must supply:\n"
-                    "- `owner`: one of {backend, frontend, ui, "
-                    "contract}.  NOT 'fullstack'.  Pick the role "
-                    "that owns the fix; if the fix spans roles, "
-                    "split the requirement or list files from "
-                    "multiple repos in affected_files.\n"
-                    "- `affected_files`: at least one "
-                    "workspace-relative file path that the fix will "
-                    "touch.  No empty arrays.\n"
+                # v117-D: batch per-requirement scoring into chunks of 20
+                # to avoid 60s timeout on 79-req JSON emission.
+                # Root cause: DashScope qwen3.5-plus needs >60s for 79-req
+                # submit_requirements JSON; old single call always timed out.
+                CHUNK_SIZE = 20
+                req_chunks = _chunk_ids(req_ids, CHUNK_SIZE)
+                logger.info(
+                    "[v117-D] Per-req scoring: %d reqs → %d chunk(s) of %d",
+                    len(req_ids), len(req_chunks), CHUNK_SIZE,
                 )
-                # v115-3c: inject CRITICAL directive forbidding sub-id format.
-                base_req_prompt += (
-                    "\n## CRITICAL: id 字段规则（v115-3c）\n"
-                    f"每个 results item 的 `id` 字段必须从以下列表精确匹配:\n"
-                    f"{', '.join(req_ids)}\n\n"
-                    "**禁止使用 sub-id 格式** (如 'req-1569.a', 'req-1569.c', "
-                    "'req-1553.p1')。即使原始 req 有 checkpoint 子任务拆分，"
-                    "也要用 MAIN id 汇总。如果某主 req 的 sub 有 pass 有 "
-                    "fail，用 overall passed=false + reason 描述 sub 状态。\n"
-                )
-                # v109 E: same PreCheck hints injected into
-                # submit_requirements prompt — this is the one that
-                # decides per-requirement pass/fail + action_items.
-                # v110: also inject env_issues.
+
+                # Pre-compute shared prompt fragments (same for every chunk)
                 _v109_drift2 = getattr(
                     self, "_pending_precheck_drift", [],
                 ) or []
@@ -4423,65 +4418,102 @@ const {{ chromium }} = require('playwright');
                 _v110_env_issues2 = getattr(
                     self, "_pending_precheck_env_issues", [],
                 ) or []
-                base_req_prompt += _format_precheck_hints(
+                _precheck_hints = _format_precheck_hints(
                     _v109_drift2, _v109_api_errs2,
                     env_issues=_v110_env_issues2,
                 )
+
                 _max_retries = 5
                 _base_delay = 5
-                # v108 T5: retry loop that re-asks the LLM when the
-                # response is missing owner/affected_files for any
-                # failing requirement.  Throttle retries remain
-                # inside the inner loop (network) and are separate
-                # from field-completeness retries (outer loop).
                 req_data: dict | None = None
                 results: list = []
                 missing_ids: list[str] = []
-                for _field_attempt in range(
-                    _MAX_REQ_FIELD_RETRIES + 1,
-                ):
-                    if _field_attempt == 0:
-                        req_prompt = base_req_prompt
-                    else:
-                        req_prompt = (
-                            base_req_prompt
-                            + "\n## FIX: previous call was missing "
-                            "owner or affected_files for these "
-                            "requirement ids: "
-                            + ", ".join(missing_ids)
-                            + ".\nRe-emit the ENTIRE `results` "
-                            "array with owner (enum) AND "
-                            "affected_files (≥1 path) for every "
-                            "failing item.\n"
-                        )
+                # Track last chunk_response for diagnostic dump below
+                req_response = None
 
-                    req_response = None
+                for chunk_idx, chunk in enumerate(req_chunks):
+                    chunk_req_list = ", ".join(chunk)
+                    chunk_prompt = (
+                        f"Based on the same validation report, call "
+                        f"`submit_requirements` with pass/fail for EACH "
+                        f"of these {len(chunk)} requirements "
+                        f"(chunk {chunk_idx + 1}/{len(req_chunks)}): "
+                        f"{chunk_req_list}\n\n"
+                        f"## Requirements\n\n{requirements_block}\n\n"
+                        f"## Validation Report (excerpt)\n\n"
+                        f"{validation_text[-4000:]}\n\n"
+                        "## Required fields (v108)\n"
+                        "For EACH failing requirement you must supply:\n"
+                        "- `owner`: one of {backend, frontend, ui, "
+                        "contract}.  NOT 'fullstack'.  Pick the role "
+                        "that owns the fix; if the fix spans roles, "
+                        "split the requirement or list files from "
+                        "multiple repos in affected_files.\n"
+                        "- `affected_files`: at least one "
+                        "workspace-relative file path that the fix will "
+                        "touch.  No empty arrays.\n"
+                    )
+                    # v115-3c: CRITICAL directive forbidding sub-id format
+                    # (per-chunk: only reference this chunk's ids)
+                    chunk_prompt += (
+                        "\n## CRITICAL: id 字段规则（v115-3c）\n"
+                        f"每个 results item 的 `id` 字段必须从以下列表精确匹配:\n"
+                        f"{', '.join(chunk)}\n\n"
+                        "**禁止使用 sub-id 格式** (如 'req-1569.a', 'req-1569.c', "
+                        "'req-1553.p1')。即使原始 req 有 checkpoint 子任务拆分，"
+                        "也要用 MAIN id 汇总。如果某主 req 的 sub 有 pass 有 "
+                        "fail，用 overall passed=false + reason 描述 sub 状态。\n"
+                    )
+                    # v109/v110: PreCheck hints same for every chunk
+                    chunk_prompt += _precheck_hints
+
+                    chunk_response = None
                     for _attempt in range(_max_retries):
                         try:
-                            # TODO(v105 P1.5): consider wrapping
-                            # with _iter_with_chunk_idle_guard if
-                            # adopting streaming for incremental
-                            # validation chunks.
-                            req_response = await asyncio.wait_for(
+                            chunk_response = await asyncio.wait_for(
                                 client.messages.create(
                                     model=model,
                                     max_tokens=4096,
                                     messages=[
                                         {"role": "user",
-                                         "content": req_prompt},
+                                         "content": chunk_prompt},
                                     ],
                                     tools=[req_tool],
                                     tool_choice={
                                         "type": "tool",
-                                        "name":
-                                            "submit_requirements",
+                                        "name": "submit_requirements",
                                     },
                                     thinking={"type": "disabled"},
                                 ),
-                                timeout=60,
+                                # v117-D-A: raised 60s → 300s for 20-req
+                                # chunk safety margin
+                                timeout=300,
                             )
                             break
                         except Exception as _e:
+                            # v117-D-C: explicit TimeoutError branch —
+                            # str(TimeoutError())=="" so old throttle
+                            # detection silently fell through to raise.
+                            if isinstance(
+                                _e, (asyncio.TimeoutError, TimeoutError),
+                            ):
+                                if _attempt < _max_retries - 1:
+                                    _delay = _base_delay * (2 ** _attempt)
+                                    logger.warning(
+                                        "[v117-D] Per-req chunk %d/%d "
+                                        "timeout (retry %d/%d after %ss)",
+                                        chunk_idx + 1, len(req_chunks),
+                                        _attempt + 1, _max_retries,
+                                        _delay,
+                                    )
+                                    await asyncio.sleep(_delay)
+                                    continue
+                                logger.warning(
+                                    "[v117-D] Per-req chunk %d/%d timeout "
+                                    "exhausted retries — skipping chunk",
+                                    chunk_idx + 1, len(req_chunks),
+                                )
+                                break  # skip this chunk
                             _lower = str(_e).lower()
                             is_throttle = any(
                                 k in _lower for k in (
@@ -4495,83 +4527,67 @@ const {{ chromium }} = require('playwright');
                             ):
                                 _delay = _base_delay * (2 ** _attempt)
                                 logger.warning(
-                                    "Per-requirement retry "
-                                    "%d/%d after %ss: %s",
+                                    "[v117-D] Per-req chunk %d/%d throttle "
+                                    "(retry %d/%d after %ss): %s",
+                                    chunk_idx + 1, len(req_chunks),
                                     _attempt + 1, _max_retries,
                                     _delay, str(_e)[:120],
                                 )
                                 await asyncio.sleep(_delay)
                                 continue
                             raise
-                    if req_response is None:
-                        raise RuntimeError(
-                            "per_requirement backoff exhausted")
 
-                    # v105 P2.9: merge all submit_requirements
-                    # tool_use blocks (LLM sometimes emits multiple;
-                    # later-wins).
-                    req_data = _merge_tool_use_blocks(
-                        req_response.content, "submit_requirements",
-                    )
-                    if req_data:
-                        req_data = _unwrap_tool_input(req_data)
-                    if isinstance(req_data, dict):
-                        results = req_data.get("results", []) or []
-                    else:
-                        results = []
+                    if chunk_response is None:
+                        logger.warning(
+                            "[v117-D] Chunk %d/%d exhausted retries — skipping",
+                            chunk_idx + 1, len(req_chunks),
+                        )
+                        continue
 
-                    missing_ids = _missing_required_req_fields(
-                        results,
-                        req_ids=req_ids,  # v115-3a
+                    # Keep last chunk_response for diagnostic dump
+                    req_response = chunk_response
+
+                    # v105 P2.9: merge all submit_requirements tool_use blocks
+                    chunk_data = _merge_tool_use_blocks(
+                        chunk_response.content, "submit_requirements",
                     )
-                    # v114-1B: treat empty results as retryable (Layer B).
-                    # Original v108 logic only retried on missing
-                    # owner/affected_files; empty dict was silently accepted.
-                    _results_empty = not results
-                    if not missing_ids and not _results_empty:
-                        break
-                    if _field_attempt >= _MAX_REQ_FIELD_RETRIES:
-                        logger.warning(
-                            "v108 T5 / v114-1B: submit_requirements "
-                            "still %s after %d retries — accepting "
-                            "partial data (missing=%d, empty=%s)",
-                            (
-                                "empty" if _results_empty
-                                else "missing owner/affected_files"
-                            ),
-                            _MAX_REQ_FIELD_RETRIES,
-                            len(missing_ids),
-                            _results_empty,
+                    if chunk_data:
+                        chunk_data = _unwrap_tool_input(chunk_data)
+                    if isinstance(chunk_data, dict):
+                        chunk_results = chunk_data.get("results", []) or []
+                        results.extend(chunk_results)
+                        logger.info(
+                            "[v117-D] Chunk %d/%d scored %d req(s)",
+                            chunk_idx + 1, len(req_chunks),
+                            len(chunk_results),
                         )
-                        break
-                    if _results_empty:
-                        logger.warning(
-                            "[v114-1B] submit_requirements returned "
-                            "empty results; retry %d/%d with stronger "
-                            "directive",
-                            _field_attempt + 1,
-                            _MAX_REQ_FIELD_RETRIES,
-                        )
-                        # Next iteration: augment prompt with strong
-                        # "you must call submit_requirements" directive
-                        base_req_prompt = base_req_prompt + (
-                            "\n## CRITICAL: 你上一次没有调用 "
-                            "submit_requirements 或返回空 results 数组。"
-                            "必须为以下每个 req 填一条 per_requirement 记录："
-                            + ", ".join(req_ids)
-                            + "。每条最简格式 {id, passed, reason, owner, "
-                            "affected_files}。\n"
-                        )
-                    else:
-                        logger.warning(
-                            "v108 T5: submit_requirements missing "
-                            "owner/affected_files for %d req(s); "
-                            "retry %d/%d",
-                            len(missing_ids),
-                            _field_attempt + 1,
-                            _MAX_REQ_FIELD_RETRIES,
-                        )
-                    await asyncio.sleep(0.3)
+                    # Small gap between chunks to avoid per-second rate cap
+                    if chunk_idx < len(req_chunks) - 1:
+                        await asyncio.sleep(0.3)
+
+                # Field-completeness check on the MERGED results (once,
+                # after all chunks). No field-retry loop in v117-D —
+                # per_req_empty_cap threshold handles partial data.
+                # TODO(v118): retry only missing-id chunks if missing_ids > 0.
+                req_data = {"results": results}
+                missing_ids = _missing_required_req_fields(
+                    results,
+                    req_ids=req_ids,  # v115-3a
+                )
+                _results_empty = not results
+                if missing_ids or _results_empty:
+                    logger.warning(
+                        "[v117-D] Per-req aggregate after all chunks: "
+                        "missing_ids=%d, empty=%s — accepting partial "
+                        "(v118 will retry missing chunks)",
+                        len(missing_ids), _results_empty,
+                    )
+                else:
+                    logger.info(
+                        "[v117-D] Per-req aggregate: %d results, "
+                        "missing_ids=0, empty=False",
+                        len(results),
+                    )
 
                 # v114-1 Layer A (v115-3b extended): diagnostic log if
                 # results still empty or all ids are sub-ids after all retries
