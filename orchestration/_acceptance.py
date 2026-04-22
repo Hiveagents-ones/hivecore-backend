@@ -606,6 +606,44 @@ def _resolve_owners(
 # Only failing requirements are checked — passing items legitimately
 # don't need owner/affected_files (there's nothing to route).
 
+def _canonicalize_req_id(rid: str, req_ids_set: set[str]) -> str | None:
+    """v117-C1: map a possibly-sub-id requirement id to a main req_id.
+
+    Main req_ids look like ``req-1553.a`` (one dot, letter suffix).
+    Sub-id forms seen in production:
+      - ``req-1553.a-sub1`` (dash-sub suffix)
+      - ``req-1553.a.1`` (extra numeric segment)
+
+    Returns the canonical main req_id if it maps into ``req_ids_set``,
+    otherwise ``None``.
+
+    Args:
+        rid (`str`):
+            The requirement id to canonicalize.
+        req_ids_set (`set[str]`):
+            The set of valid main req_ids.
+
+    Returns:
+        `str | None`:
+            The canonical main req_id or ``None`` if not mappable.
+    """
+    if not rid:
+        return None
+    if rid in req_ids_set:
+        return rid
+    # strip "-sub<N>" suffix (or any "-*" after a legal main id)
+    base = rid.split("-sub", 1)[0]
+    if base in req_ids_set:
+        return base
+    # strip trailing ".<N>" (extra numeric segment after letter)
+    parts = base.split(".")
+    if len(parts) >= 3:
+        trimmed = ".".join(parts[:2])
+        if trimmed in req_ids_set:
+            return trimmed
+    return None
+
+
 def _missing_required_req_fields(
     results: list[dict] | None,
     req_ids: list[str] | None = None,
@@ -639,10 +677,6 @@ def _missing_required_req_fields(
     req_ids_set = set(req_ids or [])
     for idx, item in enumerate(results or []):
         if not isinstance(item, dict):
-            continue
-        # Passing requirements don't need owner/affected_files —
-        # there's no fix-work to route.
-        if item.get("passed"):
             continue
         rid = item.get("id") or ""
         # v115-3a: id must be non-empty string AND (if req_ids provided)
@@ -4569,7 +4603,29 @@ const {{ chromium }} = require('playwright');
                             _syn_e,
                         )
 
-                if results:
+                # v117-C1: synthesize guard + sub-id whitelist filter
+                if results and not data.get("per_requirement_synthesized"):
+                    req_ids_set = set(req_ids)
+                    filtered = []
+                    dropped = []
+                    for item in results:
+                        if not isinstance(item, dict):
+                            dropped.append(repr(item)[:40])
+                            continue
+                        rid = item.get("id", "") or ""
+                        canonical = _canonicalize_req_id(rid, req_ids_set)
+                        if canonical is None:
+                            dropped.append(rid)
+                            continue
+                        if canonical != rid:
+                            item["id"] = canonical
+                        filtered.append(item)
+                    if dropped:
+                        logger.warning(
+                            "[v117-C1] Dropped %d invalid req_ids: %s",
+                            len(dropped), dropped[:5],
+                        )
+                    results = filtered
                     # Convert array to dict for downstream.
                     # v108 T5: preserve owner + affected_files so
                     # Roundtable can route with them (T6).
@@ -4601,6 +4657,11 @@ const {{ chromium }} = require('playwright');
                         "(missing_fields=%d)",
                         len(per_req), len(req_ids),
                         len(missing_ids),
+                    )
+                elif data.get("per_requirement_synthesized"):
+                    logger.info(
+                        "[v117-C1] Skip per_req rebuild: "
+                        "synthesize already filled per_requirement"
                     )
             except Exception as req_exc:
                 logger.warning(
