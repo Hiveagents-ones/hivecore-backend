@@ -16427,6 +16427,7 @@ class ContainerOrchestrator:
                 output = await self.executor.execute_board(
                     agent_url=agent_url,
                     agent_role=getattr(inst, "role", "developer"),
+                    agent_id=aid,
                     context=fix_text,
                 )
                 logger.info(
@@ -17697,6 +17698,7 @@ async def _agent_hint_relay(orchestrator: "ContainerOrchestrator") -> None:
                 await orchestrator.executor.execute_board(
                     agent_url=agent_url,
                     agent_role=getattr(inst, "role", "developer"),
+                    agent_id=agent_id,
                     context=f"[External Hint] {hint}",
                 )
                 logger.info(
@@ -17817,6 +17819,7 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
                 await orchestrator.executor.execute_board(
                     agent_url=agent_url,
                     agent_role=getattr(inst, "role", "developer"),
+                    agent_id=agent_id,
                     context=f"[Supervisor] {hint}",
                 )
                 logger.info("[Supervisor] ✓ %s", agent_id)
