@@ -4065,8 +4065,16 @@ const {{ chromium }} = require('playwright');
                             "type": "object",
                             "properties": {
                                 "id": {
+                                    # [v117-C2] hard-constrain id to declared main req_ids.
+                                    # Sub-ids (e.g. "req-1553.a-sub1" or "req-1553.a.1")
+                                    # are NOT allowed. DashScope enforces enum.
                                     "type": "string",
-                                    "description": "Requirement ID",
+                                    "enum": req_ids,
+                                    "description": (
+                                        "Main requirement ID (e.g. 'req-1553.a'). "
+                                        "Sub-ids (e.g. 'req-1553.a-sub1' or 'req-1553.a.1') "
+                                        "are NOT allowed."
+                                    ),
                                 },
                                 "passed": {"type": "boolean"},
                                 "reason": {"type": "string"},
