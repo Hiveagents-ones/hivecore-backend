@@ -4595,8 +4595,9 @@ const {{ chromium }} = require('playwright');
                     )
             except Exception as req_exc:
                 logger.warning(
-                    "Per-requirement scoring failed (%s), "
+                    "[v117-C3] Per-requirement scoring failed (%s: %r), "
                     "continuing with overall score only",
+                    type(req_exc).__name__,
                     req_exc,
                 )
 
