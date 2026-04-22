@@ -152,6 +152,12 @@
 - `_acceptance.py:4563-4589` 的 `if results:` block 无条件用原始 LLM sub-id results 重建 per_requirement → 覆盖已 synthesize 好的结果
 - v115-3a `_missing_required_req_fields` 只校验未 passed items (`:645 if passed: continue`) → passed 的 sub-id 漏网
 
+**main req_id 格式（实测 OSS report 确认）**:
+- `req-<数字>.<字母>`，如 `req-1553.a` / `req-1554.b`（1 个 dot）
+- Sub-id 可能形态（v112-7 checkpoint feature 引入，需 plan 阶段实测）:
+  - `req-1553.a.1`（2 个 dots）
+  - `req-1553.a-sub1`（dash 分隔）
+
 **修复** (`_acceptance.py:4568-4589`):
 ```python
 # v117-C1: 白名单过滤 + synthesize guard
@@ -163,14 +169,16 @@ if results and not data.get("per_requirement_synthesized"):
         rid = item.get("id", "")
         if rid in req_ids_set:
             filtered_results.append(item)
+            continue
+        # 尝试 canonicalize sub-id 到 main req_id
+        # 具体规则由 plan 实现层根据实测 sub-id 格式定义
+        # (e.g. 去除 "-sub<N>" 后缀；或去除 ".<N>" 第二级数字尾)
+        main_rid = self._canonicalize_req_id(rid, req_ids_set)
+        if main_rid:
+            item["id"] = main_rid
+            filtered_results.append(item)
         else:
-            # 尝试 canonicalize sub-id (req-1569.a → req-1569.a 的 main req)
-            main_rid = rid.split(".")[0] + "." + rid.split(".")[1] if rid.count(".") >= 2 else None
-            if main_rid and main_rid in req_ids_set:
-                item["id"] = main_rid
-                filtered_results.append(item)
-            else:
-                dropped.append(rid)
+            dropped.append(rid)
     if dropped:
         logger.warning("[v117-C1] Dropped %d invalid req_ids: %s", len(dropped), dropped[:5])
     # 用 filtered_results 重建 per_req
@@ -178,6 +186,10 @@ if results and not data.get("per_requirement_synthesized"):
 else:
     logger.info("[v117-C1] Skip rebuild: synthesize already ran")
 ```
+
+**`_canonicalize_req_id` 新增 helper**:
+- plan 阶段先从 log 拿几个实际 sub-id 样本（搜 `[v114-1A] per_requirement_empty_dump` 或直接加诊断 log 一次）
+- 按实测格式写规则；若无法 canonicalize 返回 `None` → item 被 drop
 
 **`_missing_required_req_fields` 改动** (`:648-654`):
 - 去掉 `if passed: continue`
