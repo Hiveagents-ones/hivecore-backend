@@ -3240,7 +3240,14 @@ class ContainerOrchestrator:
         spec_path = _Path(
             self._shared_dir or "/workspace/shared"
         ) / "contracts" / "api_spec.json"
-        spec_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            spec_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "[bootstrap] cannot create contracts dir %s: %s",
+                spec_path.parent, exc,
+            )
+            return  # silent skip
 
         api_endpoints: list[dict] = []
         try:
@@ -3264,8 +3271,8 @@ class ContainerOrchestrator:
                 memory_pool=memory_pool,
                 project_id=self.project_id,
             )
-            await architect.generate_contract(requirements)
-            contract = architect._contract or {}
+            msg = await architect.generate_contract(requirements)
+            contract = ((getattr(msg, "metadata", None) or {}).get("contract")) or {}
             api_endpoints = contract.get("api_endpoints", []) or []
             logger.info(
                 "[bootstrap] architect produced %d endpoints",
@@ -3280,11 +3287,20 @@ class ContainerOrchestrator:
 
         # Pick backend agent_id for 'owner' field
         backend_agent_id = next(
-            (m.get("agent_id") for m in team_members
-             if "backend" in (m.get("role") or "").lower()
-             and m.get("agent_id")),
+            (
+                (tm.get("agent") or {}).get("agent_no")
+                for tm in team_members
+                if "backend" in (tm.get("role") or "").lower()
+                and (tm.get("agent") or {}).get("agent_no")
+            ),
             "backend-agent",  # fallback when team has no backend role
         )
+        if backend_agent_id == "backend-agent":
+            logger.warning(
+                "[bootstrap] no backend role with agent.agent_no found in "
+                "team_members (size=%d) — using literal fallback 'backend-agent'",
+                len(team_members),
+            )
 
         paths: dict = {}
         for ep in api_endpoints:
