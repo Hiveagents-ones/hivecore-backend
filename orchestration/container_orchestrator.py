@@ -3228,9 +3228,10 @@ class ContainerOrchestrator:
         api_endpoints JSON, then renders it to disk with every endpoint marked
         status='claimed' and owner=<first backend agent_id>.
 
-        Owner is matched against the canonical role enum ("code-backend") found
-        in agent_configs — NOT team_members.role (which is a display name like
-        "后端开发"). agent_configs is available after _build_graph_from_api_data,
+        Owner is matched against the canonical template enum ("code-backend")
+        found in agent_configs[*].template — NOT agent_configs[*].role (which
+        is _agent_id_to_role(agent_id), a stripped lowercased id, not a canonical
+        enum). agent_configs is available after _build_graph_from_api_data,
         which is why this bootstrap is called from run() not _fetch_and_plan.
 
         Always writes a file (empty {"paths":{}} fallback) so downstream
@@ -3288,22 +3289,23 @@ class ContainerOrchestrator:
             )
             api_endpoints = []
 
-        # Pick backend agent_id from canonical role enum in agent_configs.
-        # Canonical roles are defined by AGENT_ROLE_PRIORITY (module level):
-        # "code-backend" / "code-frontend" / "design" / "qa" / "test".
-        # These are enum values assigned by _build_graph_from_api_data —
-        # distinct from team_members.role (display name like "后端开发").
+        # Pick backend agent_id from canonical template enum in agent_configs.
+        # `template` holds the canonical role enum ("code-backend" /
+        # "code-frontend" / "design" / "qa" / "test") copied from
+        # team_members.template in _build_graph_from_api_data. It is distinct
+        # from the `role` field, which is _agent_id_to_role(agent_id) — i.e.
+        # the lowercased agent_id stripped of suffixes, not a canonical enum.
         backend_agent_id = next(
             (
                 c.get("agent_id")
                 for c in agent_configs
-                if c.get("role") == "code-backend" and c.get("agent_id")
+                if c.get("template") == "code-backend" and c.get("agent_id")
             ),
-            "backend-agent",  # fallback when plan produced no code-backend role
+            "backend-agent",  # fallback when plan produced no code-backend template
         )
         if backend_agent_id == "backend-agent":
             logger.warning(
-                "[bootstrap] no code-backend role found in agent_configs "
+                "[bootstrap] no code-backend template found in agent_configs "
                 "(size=%d) — using literal fallback 'backend-agent'",
                 len(agent_configs),
             )
