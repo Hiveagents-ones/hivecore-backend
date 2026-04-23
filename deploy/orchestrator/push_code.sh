@@ -46,7 +46,11 @@ cp -r src/agentscope    "$TMP_DIR/packages/"
 # ── agent/ → /opt/agent/  (check repo first, fallback to build context)
 BUILD_CTX="/tmp/hivecore-build-context"
 AGENT_SRC=""
-if [ -d deploy/agent/agent_server ]; then
+# v119: PUSH_AGENT_SRC env override wins — needed when building from a worktree
+# whose ../deploy points at main branch but we want feat-branch agent files.
+if [ -n "${PUSH_AGENT_SRC:-}" ] && [ -d "$PUSH_AGENT_SRC/agent_server" ]; then
+    AGENT_SRC="$PUSH_AGENT_SRC"
+elif [ -d deploy/agent/agent_server ]; then
     AGENT_SRC="deploy/agent"
 elif [ -d "../deploy/agent/agent_server" ]; then
     AGENT_SRC="../deploy/agent"
