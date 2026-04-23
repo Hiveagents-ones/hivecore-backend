@@ -3285,12 +3285,23 @@ class ContainerOrchestrator:
             )
             api_endpoints = []
 
-        # Pick backend agent_id for 'owner' field
+        # Pick backend agent_id for 'owner' field.
+        # Match English "backend" OR common Chinese aliases ("后端", "服务端")
+        # observed in production team_members (e.g. role="后端开发" on project 335).
+        def _is_backend_role(tm: dict) -> bool:
+            role = tm.get("role") or ""
+            lowered = role.lower()
+            return (
+                "backend" in lowered
+                or "后端" in role
+                or "服务端" in role
+            )
+
         backend_agent_id = next(
             (
                 (tm.get("agent") or {}).get("agent_no")
                 for tm in team_members
-                if "backend" in (tm.get("role") or "").lower()
+                if _is_backend_role(tm)
                 and (tm.get("agent") or {}).get("agent_no")
             ),
             "backend-agent",  # fallback when team has no backend role
