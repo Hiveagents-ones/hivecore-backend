@@ -3154,6 +3154,13 @@ class ContainerOrchestrator:
             self.project_id
         )
 
+        # peer-comm push bootstrap: seed api_spec.json from architect contract
+        # (silent fallback to empty skeleton if architect fails)
+        if os.environ.get("HIVECORE_PEER_PUSH", "1") != "0":
+            await self._generate_and_persist_contract(
+                requirements_data, team_members,
+            )
+
         # 5. Fetch files + design sessions (for reference materials)
         project_files = await self.api_client.get_project_files(
             self.project_id
@@ -3211,6 +3218,107 @@ class ContainerOrchestrator:
         )
 
         return graph_data, agent_configs, llm_config
+
+    async def _generate_and_persist_contract(
+        self,
+        requirements: list[dict],
+        team_members: list[dict],
+    ) -> None:
+        """Bootstrap initial /workspace/shared/contracts/api_spec.json.
+
+        Invokes ArchitectAgent on the requirements list to produce a structured
+        api_endpoints JSON, then renders it to disk with every endpoint marked
+        status='claimed' and owner=<first backend-role agent_id>.
+
+        Always writes a file (empty {"paths":{}} fallback) so downstream
+        fatal_files checks treat every project uniformly. Any failure is
+        silent (logger.warning) and does not break the run.
+        """
+        import json as _json
+        from pathlib import Path as _Path
+
+        spec_path = _Path(
+            self._shared_dir or "/workspace/shared"
+        ) / "contracts" / "api_spec.json"
+        spec_path.parent.mkdir(parents=True, exist_ok=True)
+
+        api_endpoints: list[dict] = []
+        try:
+            # Lazy imports — only execute if bootstrap reached
+            from hivecore_core.ones.architect_agent import ArchitectAgent
+            from hivecore_core.ones.memory import MemoryPool
+            from agentscope.model._anthropic_model import AnthropicChatModel
+
+            llm_cfg = self.config.get("llm_config", {}) or {}
+            model = AnthropicChatModel(
+                model_name=llm_cfg.get("model", "qwen3-coder-next"),
+                api_key=llm_cfg.get("anthropic_api_key", ""),
+                stream=False,
+                client_args={
+                    "base_url": llm_cfg.get("anthropic_base_url", ""),
+                } if llm_cfg.get("anthropic_base_url") else None,
+            )
+            memory_pool = MemoryPool()
+            architect = ArchitectAgent(
+                model=model,
+                memory_pool=memory_pool,
+                project_id=self.project_id,
+            )
+            await architect.generate_contract(requirements)
+            contract = architect._contract or {}
+            api_endpoints = contract.get("api_endpoints", []) or []
+            logger.info(
+                "[bootstrap] architect produced %d endpoints",
+                len(api_endpoints),
+            )
+        except Exception as exc:
+            logger.warning(
+                "[bootstrap] architect invocation failed — writing empty "
+                "skeleton: %s", exc,
+            )
+            api_endpoints = []
+
+        # Pick backend agent_id for 'owner' field
+        backend_agent_id = next(
+            (m.get("agent_id") for m in team_members
+             if "backend" in (m.get("role") or "").lower()
+             and m.get("agent_id")),
+            "backend-agent",  # fallback when team has no backend role
+        )
+
+        paths: dict = {}
+        for ep in api_endpoints:
+            if not isinstance(ep, dict):
+                continue
+            path = ep.get("path", "")
+            if not path:
+                continue
+            methods = ep.get("methods") or ["GET"]
+            method = methods[0] if methods else "GET"
+            paths[path] = {
+                "method": method,
+                "description": ep.get("description", ""),
+                "status": "claimed",
+                "owner": backend_agent_id,
+                "request_schema": ep.get("request_schema"),
+                "response_schema": ep.get("response_schema"),
+            }
+
+        # Atomic write (always, even empty skeleton)
+        try:
+            tmp = spec_path.with_suffix(".json.tmp")
+            tmp.write_text(
+                _json.dumps({"paths": paths}, indent=2, ensure_ascii=False)
+            )
+            tmp.replace(spec_path)
+            logger.info(
+                "[bootstrap] seeded %d endpoints at %s (owner=%s)",
+                len(paths), spec_path, backend_agent_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[bootstrap] failed to write api_spec.json: %s", exc,
+            )
 
     def _build_graph_from_api_data(
         self,
