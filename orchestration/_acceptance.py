@@ -1577,19 +1577,28 @@ class AcceptanceValidator:
                 f"- {prep_result.get('summary', '')}\n"
             )
         elif not prep_result["success"]:
-            self.sse.on_agent_status(
-                self._ACCEPT_NODE, self._ACCEPT_AGENT, "failed",
-                message="验收准备失败",
+            # v123: align with v110 design — don't env_failed early-exit
+            # on prep failure. The env-fix skip-retry path in
+            # container_orchestrator.py:17019-17024 hardcodes score=0.1
+            # and bypasses code/api/ux/cross validation, producing zero
+            # per_req data and meaningless feedback (2 items). Prior
+            # design assumed PreCheck blocked env problems upstream, but
+            # v110 removed PreCheck early-exit; prep failure is now the
+            # primary env-exit path and must degrade, not short-circuit.
+            # Let validation proceed best-effort: code-validation is
+            # static-analysis only (doesn't need running service);
+            # LLM scoring sees prep_error as hint and scores low honestly.
+            prep_err = (prep_result.get("error") or "")[:500]
+            logger.warning(
+                "Acceptance prep failed (rc=1); continuing validation "
+                "in best-effort mode. prep_error=%s", prep_err,
             )
-            return {
-                "status": "env_failed",
-                "score": 0,
-                "prep_error": prep_result["error"],
-                "recommendations": [
-                    "Acceptance prep failed. "
-                    "Agents should fix build/startup issues."
-                ],
-            }
+            prep_summary = (
+                "PREP_FAILED (best-effort continue)\n"
+                f"- prep error: {prep_err}\n"
+                "- Agents should fix build/startup issues as part of "
+                "the fix round. LLM scoring will treat this as a hint."
+            )
         else:
             prep_summary = prep_result["summary"]
 
