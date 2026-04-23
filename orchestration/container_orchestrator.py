@@ -11230,12 +11230,39 @@ class ContainerOrchestrator:
         if consensus and isinstance(consensus, dict):
             auto_repos = _auto_partition_repos(unique_agents)
             if auto_repos:
-                manager_repos = consensus.get("repos", []) or []
-                # Carry over framework/port from Manager's repo of
-                # matching category (Manager chose React vs Vue etc)
+                # v125: in fix rounds, the framework/port must come
+                # from R1's original consensus (locked), not from the
+                # fix-round LLM's reply.  Otherwise the LLM proposes
+                # a different stack each round (FastAPI→Express→
+                # FastAPI...) and auto_repos carries it over before
+                # fix_strategy.json gets written — the later in-
+                # memory lock at line ~11344 doesn't reach the file
+                # that agents actually read.
+                _is_fix_early = bool(
+                    self.config.get("_incremental_round", False)
+                )
+                _orig_cfg = (
+                    self.config.get("_original_consensus") or {}
+                )
+                _lock_source = (
+                    _orig_cfg.get("repos")
+                    if _is_fix_early else None
+                )
+                if _lock_source:
+                    carry_repos = _lock_source
+                    logger.info(
+                        "[v125] Fix round: carrying framework/port "
+                        "from R1 original consensus (%d repos)",
+                        len(_lock_source),
+                    )
+                else:
+                    carry_repos = consensus.get("repos", []) or []
+                # Carry over framework/port from the source repo of
+                # matching category (R1 lock on fix rounds; Manager's
+                # own reply on the initial round).
                 for auto_r in auto_repos:
                     auto_cat = _infer_repo_category(auto_r)
-                    for m_r in manager_repos:
+                    for m_r in carry_repos:
                         if not isinstance(m_r, dict):
                             continue
                         if _infer_repo_category(m_r) == auto_cat:
