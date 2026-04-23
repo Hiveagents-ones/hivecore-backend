@@ -53,6 +53,37 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+# [v121-B] Monkey-patch anthropic SDK to disable thinking globally.
+# DashScope qwen models return `thinking` content blocks on reasoning
+# tasks (large prompts, tool_use with complex plan). anthropic SDK
+# 0.95's response parser hangs when the DashScope-formatted thinking
+# block is non-standard. Root cause of v117.3/v118/v120 R2 PlanCall
+# silent hang (43-67min). Repro: curl same prompt returns 40s 200 OK
+# (with thinking), 24s 200 OK (without thinking); anthropic SDK 43min+
+# no return. Fix: force thinking=disabled via extra_body on every
+# AsyncMessages.create call.
+try:
+    from anthropic.resources.messages import AsyncMessages as _AsyncMessages
+    _original_messages_create = _AsyncMessages.create
+
+    async def _v121b_no_thinking_create(self, *args, **kwargs):
+        if "thinking" not in kwargs:
+            extra = dict(kwargs.get("extra_body") or {})
+            extra.setdefault("thinking", {"type": "disabled"})
+            kwargs["extra_body"] = extra
+        return await _original_messages_create(self, *args, **kwargs)
+
+    _AsyncMessages.create = _v121b_no_thinking_create
+    logger.info(
+        "[v121-B] anthropic AsyncMessages.create patched "
+        "(thinking=disabled via extra_body)",
+    )
+except Exception as _v121b_exc:  # noqa: BLE001
+    logger.warning(
+        "[v121-B] anthropic monkey-patch failed: %r", _v121b_exc,
+    )
+
+
 # Agent templates that imply an independent deployment unit — each
 # distinct category of these templates in a team must map to its own
 # repo in consensus.repos.  Non-deployable templates (design, research,
@@ -7184,7 +7215,11 @@ class ContainerOrchestrator:
                 if p_node:
                     p_req = p_node.get("requirement", "")
                     if isinstance(p_req, dict):
-                        p_req = p_req.get("description", str(p_req))
+                        p_req = (
+                            p_req.get("description")
+                            or p_req.get("notes")
+                            or str(p_req)
+                        )
                     passed_summary_parts.append(
                         f"  - [{pid}]: {p_req[:100]}"
                     )
@@ -10245,6 +10280,12 @@ class ContainerOrchestrator:
             or os.environ.get("SANDBOX_CLAUDE_CODE_MODEL")
             or llm_config.get("model", "")
         )
+        # [v120-B] Detect fix round: acceptance_feedback is non-empty on
+        # R2+ re-runs. Used below to switch _agent_plan into delta mode
+        # (skip consensus_json / all_reqs_text / others / 已有代码) —
+        # round 141/142 R2 PlanCall ballooned to 85-128K chars and
+        # triggered DashScope silent hang. Delta brings it to ~10-15K.
+        is_fix_round = bool(acceptance_feedback)
         if not base_url or not api_key or not model:
             # v105 P5.14: HARD_STOP — a missing LLM config for consensus
             # is a deployment error, not a benign skip.  Silently returning
@@ -11517,6 +11558,23 @@ class ContainerOrchestrator:
                 "[PlanCall] %s: prompt=%d chars, starting",
                 label, len(prompt),
             )
+            # [v118-A] dump prompt for hang forensics — safe to keep on
+            try:
+                import os as _os, time as _time
+                _dd = "/tmp/prompts"
+                _os.makedirs(_dd, exist_ok=True)
+                _safe = (label or "unlabeled").replace("/", "_")[:40]
+                with open(
+                    f"{_dd}/{_safe}_{int(_time.time())}.txt",
+                    "w", encoding="utf-8",
+                ) as _pf:
+                    _pf.write(f"=== system ===\n{system}\n\n")
+                    _pf.write(f"=== prompt ({len(prompt)} chars) ===\n")
+                    _pf.write(prompt)
+            except Exception as _dump_exc:  # noqa: BLE001
+                logger.warning(
+                    "[v118-A] prompt dump failed: %r", _dump_exc,
+                )
             for attempt in range(max_retries):
                 try:
                     _t0 = asyncio.get_event_loop().time()
@@ -11617,6 +11675,7 @@ class ContainerOrchestrator:
 
         async def _agent_plan(
             info: dict[str, str],
+            mode: str = "",
         ) -> tuple[str, str, dict | None]:
             aid = info["agent_id"]
             role = info["role"]
@@ -11624,17 +11683,40 @@ class ContainerOrchestrator:
                 f"- [{nid}] {r}"
                 for nid, r in agent_reqs.get(aid, [])
             )
-            others = "\n\n".join(
+            # [v118-B / v120-B] Delta prompt modes skip heavy sections
+            # (consensus_json + others + all_reqs + 已有代码) to keep
+            # prompt size small.  Workaround for DashScope server
+            # silent-hang on specific re-plan payloads:
+            #   - v117.3 #140 R2 orphan-rescue 71K × 3 → 67min hang
+            #   - v119.0 #142 R2 fix-round consensus 85K × 3 → hang
+            # orphan: empty R1 gap reqs.  fix: R2+ acceptance retry.
+            _is_delta = mode in ("orphan", "fix")
+            others = "" if _is_delta else "\n\n".join(
                 f"### {r} ({a})\n{t[:600]}"
                 for a, r, t in round1_results
                 if a != aid and t
             )
 
-            prompt = (
-                f"## 团队架构共识\n\n"
-                f"```json\n{consensus_json}\n```\n\n"
-                f"## 全部需求\n\n{all_reqs_text}\n\n"
-            )
+            if mode == "orphan":
+                prompt = (
+                    "## 补充规划（Orphan Rescue）\n\n"
+                    "上一轮有需求未被任何 agent 覆盖。"
+                    "请基于之前的团队共识，"
+                    "为你分配到的新增需求补充子任务到你的执行计划。\n\n"
+                )
+            elif mode == "fix":
+                prompt = (
+                    "## 修复规划（基于上一轮验收反馈）\n\n"
+                    "上一轮验收存在未通过的需求。"
+                    "请针对反馈内容修复问题，"
+                    "在你的执行计划中补充或调整子任务。\n\n"
+                )
+            else:
+                prompt = (
+                    f"## 团队架构共识\n\n"
+                    f"```json\n{consensus_json}\n```\n\n"
+                    f"## 全部需求\n\n{all_reqs_text}\n\n"
+                )
             if my_reqs:
                 prompt += (
                     f"## 预分配给你的需求\n\n{my_reqs}\n\n"
@@ -11659,7 +11741,12 @@ class ContainerOrchestrator:
                     f"{fb}\n\n"
                     "**专注修复失败项。**\n\n"
                 )
-            if self.config.get("_incremental_round"):
+            # [v120-B] delta mode skips "已有代码" file list (can be
+            # 20-40K chars). Agent can ls inside Claude Code runtime.
+            if (
+                not _is_delta
+                and self.config.get("_incremental_round")
+            ):
                 fl = self._get_workspace_file_list()
                 if fl:
                     prompt += (
@@ -11771,7 +11858,10 @@ class ContainerOrchestrator:
             return aid, role, plan_data
 
         plan_results = await asyncio.gather(
-            *[_agent_plan(info) for info in unique_agents],
+            *[
+                _agent_plan(info, mode="fix" if is_fix_round else "")
+                for info in unique_agents
+            ],
             return_exceptions=True,
         )
 
@@ -11873,7 +11963,10 @@ class ContainerOrchestrator:
                 [a["agent_id"] for a in _dropped_agents],
             )
             retry_results = await asyncio.gather(
-                *[_agent_plan(info) for info in _dropped_agents],
+                *[
+                    _agent_plan(info, mode="fix" if is_fix_round else "")
+                    for info in _dropped_agents
+                ],
                 return_exceptions=True,
             )
             for j, rresult in enumerate(retry_results):
@@ -12050,7 +12143,13 @@ class ContainerOrchestrator:
                     acceptance_feedback = [_reject_feedback]
 
                 _replan_results = await asyncio.gather(
-                    *[_agent_plan(info) for info in _replan_infos],
+                    *[
+                        _agent_plan(
+                            info,
+                            mode="fix" if is_fix_round else "",
+                        )
+                        for info in _replan_infos
+                    ],
                     return_exceptions=True,
                 )
                 acceptance_feedback = _saved_fb  # restore
@@ -12638,7 +12737,10 @@ class ContainerOrchestrator:
                             if ua["agent_id"] in affected_agents
                         ]
                         replan_results = await asyncio.gather(
-                            *[_agent_plan(info) for info in replan_infos],
+                            *[
+                                _agent_plan(info, mode="orphan")
+                                for info in replan_infos
+                            ],
                             return_exceptions=True,
                         )
                         for _rp in replan_results:
@@ -13003,17 +13105,36 @@ class ContainerOrchestrator:
                 )
 
             # ── Cycle detection (DFS) ─────────────────────────────
+            # [v119-A]: normalize node ids via canonical agent map so
+            # that "agent-335-1-e0e4f/task-X" and
+            # "Agent-335-1-e0e4f9/task-X" collapse to the same node;
+            # otherwise DFS sees them as different and misses cycles.
+            # Root cause of round 140/141 phantom cycle → 53min stall.
+            _r5_canon_agent_map = {
+                _canonicalize_agent_id(a): a
+                for a in agent_plans_data.keys()
+            }
+
+            def _r5_canon_node(raw: str, fallback_aid: str = "") -> str:
+                s = (raw or "").strip()
+                if "/" in s:
+                    aid_part, _, task_part = s.partition("/")
+                    real = _r5_canon_agent_map.get(
+                        _canonicalize_agent_id(aid_part),
+                    ) or aid_part
+                    return f"{real}/{task_part}"
+                if fallback_aid:
+                    return f"{fallback_aid}/{s}"
+                return s
+
             _all_edges: list[tuple[str, str, str]] = []
             for aid, plan in agent_plans_data.items():
                 for d in plan.get("_fine_deps", []):
                     my_task = d.get("my_task", "")
                     dep_on = d.get("depends_on", "")
-                    src = (
-                        f"{aid}/{my_task}"
-                        if "/" not in my_task
-                        else my_task
-                    )
-                    _all_edges.append((src, dep_on, aid))
+                    src = _r5_canon_node(my_task, fallback_aid=aid)
+                    dst = _r5_canon_node(dep_on)
+                    _all_edges.append((src, dst, aid))
 
             if _all_edges:
                 _adj: dict[str, list[str]] = defaultdict(list)
@@ -13064,12 +13185,11 @@ class ContainerOrchestrator:
                         for d in orig:
                             my_task = d.get("my_task", "")
                             dep_on = d.get("depends_on", "")
-                            src = (
-                                f"{aid}/{my_task}"
-                                if "/" not in my_task
-                                else my_task
+                            src = _r5_canon_node(
+                                my_task, fallback_aid=aid,
                             )
-                            if (src, dep_on) in _back_set:
+                            dst = _r5_canon_node(dep_on)
+                            if (src, dst) in _back_set:
                                 continue
                             cleaned.append(d)
                         if len(cleaned) < len(orig):

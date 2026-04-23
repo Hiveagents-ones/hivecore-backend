@@ -3587,8 +3587,11 @@ const {{ chromium }} = require('playwright');
             prompt,
             cwd=self.workspace.repo_dir,
             model=cli_config.get("model", ""),
-            api_key=cli_config.get("api_key", ""),
-            base_url=cli_config.get("base_url", ""),
+            # [v120-A] key mismatch — cli_config uses "anthropic_api_key"
+            # (same as all other validation phases). Prior typo made
+            # cross-diagnosis get empty api_key → "Not logged in" rc=1.
+            api_key=cli_config.get("anthropic_api_key", ""),
+            base_url=cli_config.get("anthropic_base_url", ""),
             max_turns=20,
             idle_timeout=180,
             phase="cross-diagnosis",
