@@ -183,6 +183,7 @@ class ECIAgentLauncher:
             env_pairs.append(("ANTHROPIC_BASE_URL", anthropic_base_url))
         if anthropic_auth_token:
             env_pairs.append(("ANTHROPIC_AUTH_TOKEN", anthropic_auth_token))
+        env_pairs.append(("HIVECORE_PEER_PUSH", os.environ.get("HIVECORE_PEER_PUSH", "1")))
         if model:
             env_pairs.append(("CLAUDE_CODE_MODEL", model))
         if mcp_config:

@@ -138,6 +138,7 @@ class ECSAgentLauncher:
             env_overrides.append(
                 {"name": "ANTHROPIC_AUTH_TOKEN", "value": anthropic_auth_token}
             )
+        env_overrides.append({"name": "HIVECORE_PEER_PUSH", "value": os.environ.get("HIVECORE_PEER_PUSH", "1")})
         if model:
             env_overrides.append({"name": "CLAUDE_CODE_MODEL", "value": model})
         if mcp_config:
