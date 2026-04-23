@@ -1021,6 +1021,40 @@ class RankAgentsView(APIView):
         return Response(response_serializer.validated_data, status=status.HTTP_200_OK)
 
 
+def _infer_template_from_name(name: str) -> str:
+    """Infer an Agent.template from the agent's display name.
+
+    Keeps consistency with migration 0045_populate_agent_template.py
+    so newly created agents get the same template assignment the
+    migration applied to legacy agents. Without this, Agent.objects
+    .create(...) relies on the model field default (code-frontend),
+    which silently mislabels backend/design/content agents and breaks
+    _auto_partition_repos downstream (all agents → single frontend repo).
+
+    Args:
+        name: Agent display name (e.g. "后端开发工程师").
+
+    Returns:
+        Template id: code-backend | code-frontend | design | research.
+    """
+    name_lower = (name or "").lower()
+    rules = [
+        (["后端", "backend", "全栈"], "code-backend"),
+        (["前端", "frontend", "fullstack"], "code-frontend"),
+        (["ui", "设计", "design", "ux"], "design"),
+        (
+            ["分析", "策划", "调研", "research", "内容", "创作",
+             "客服", "运营", "物流", "市场", "编辑", "文案",
+             "产品", "法务"],
+            "research",
+        ),
+    ]
+    for keywords, template in rules:
+        if any(kw.lower() in name_lower for kw in keywords):
+            return template
+    return "code-frontend"
+
+
 def _build_manifest_json_from_spec(spec: dict) -> dict:
     """Build a manifest_json dict from an agent spec.
 
@@ -1117,6 +1151,7 @@ class CreateMetasoAgentView(APIView):
             manifest_json=manifest_json,
             source_type=Agent.SourceType.METASO,
             tenant=tenant,
+            template=_infer_template_from_name(spec['name']),
         )
 
         # Trigger async embedding generation
@@ -1198,6 +1233,7 @@ class BatchCreateMetasoAgentView(APIView):
                     manifest_json=manifest_json,
                     source_type=Agent.SourceType.METASO,
                     tenant=tenant,
+                    template=_infer_template_from_name(spec['name']),
                 )
 
                 # Trigger async embedding generation

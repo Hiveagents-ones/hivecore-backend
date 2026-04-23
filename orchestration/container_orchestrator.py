@@ -3304,6 +3304,13 @@ class ContainerOrchestrator:
 
         # Role-based default tags: when agent duty/tags are poor,
         # infer capabilities from the agent's display name.
+        # v124: extended to non-technical roles (content/product/ops/...).
+        # Previously only 6 technical roles were covered — content
+        # creator / product / operations agents fell back to
+        # {"general", "developer"} and spawn_factory couldn't match
+        # them to any requirement tag, causing consensus to dump all
+        # real requirements onto frontend and fabricate fake
+        # "code-support" tasks for the non-technical agent.
         _ROLE_TAG_MAP = {
             "前端": {"前端", "frontend", "React", "Vue", "CSS", "HTML",
                      "JavaScript", "TypeScript", "UI", "页面", "组件"},
@@ -3313,6 +3320,18 @@ class ContainerOrchestrator:
             "设计": {"设计", "UI", "UX", "界面", "交互", "原型"},
             "测试": {"测试", "QA", "自动化", "testing"},
             "运维": {"运维", "DevOps", "部署", "CI", "Docker"},
+            "内容": {"内容", "content", "文案", "copywriting",
+                     "editorial", "编辑", "创作"},
+            "创作": {"内容", "content", "文案", "创作",
+                     "copywriting", "editorial"},
+            "产品": {"产品", "product", "PM", "需求", "规格"},
+            "运营": {"运营", "operations", "ops", "增长", "growth"},
+            "市场": {"市场", "营销", "marketing", "推广"},
+            "法务": {"法务", "legal", "合规", "compliance"},
+            "客服": {"客服", "support", "服务", "customer"},
+            "分析": {"分析", "analytics", "数据", "data"},
+            "策划": {"策划", "planning", "规划"},
+            "调研": {"调研", "research", "用户研究"},
         }
 
         candidate_profiles: list[AgentProfile] = []

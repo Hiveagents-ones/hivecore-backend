@@ -4608,11 +4608,15 @@ const {{ chromium }} = require('playwright');
                 # response preview for future root-cause analysis.
                 # v115-3b: broaden trigger — not results OR all item.id not
                 # in (req_ids or []) (catches sub-id mismatch from v112).
+                # v124: guard against non-dict items in results (LLM
+                # occasionally returns malformed entries mixed with dicts).
+                # Previously _i.get() crashed with AttributeError on str.
                 _no_valid_results = (
                     not results
                     or all(
                         not (
-                            isinstance(_i.get("id"), str)
+                            isinstance(_i, dict)
+                            and isinstance(_i.get("id"), str)
                             and _i.get("id") in (req_ids or [])
                         )
                         for _i in (results or [])
