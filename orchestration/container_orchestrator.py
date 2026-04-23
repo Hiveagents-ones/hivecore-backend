@@ -3154,12 +3154,10 @@ class ContainerOrchestrator:
             self.project_id
         )
 
-        # peer-comm push bootstrap: seed api_spec.json from architect contract
-        # (silent fallback to empty skeleton if architect fails)
-        if os.environ.get("HIVECORE_PEER_PUSH", "1") != "0":
-            await self._generate_and_persist_contract(
-                requirements_data, team_members,
-            )
+        # peer-comm push bootstrap moved to run() — waits for agent_configs
+        # which holds canonical role enum ("code-backend") from
+        # _build_graph_from_api_data. team_members.role is display-name only
+        # (e.g. "后端开发" / "前端开发") and cannot be used for owner matching.
 
         # 5. Fetch files + design sessions (for reference materials)
         project_files = await self.api_client.get_project_files(
@@ -3222,13 +3220,18 @@ class ContainerOrchestrator:
     async def _generate_and_persist_contract(
         self,
         requirements: list[dict],
-        team_members: list[dict],
+        agent_configs: list[dict],
     ) -> None:
         """Bootstrap initial /workspace/shared/contracts/api_spec.json.
 
         Invokes ArchitectAgent on the requirements list to produce a structured
         api_endpoints JSON, then renders it to disk with every endpoint marked
-        status='claimed' and owner=<first backend-role agent_id>.
+        status='claimed' and owner=<first backend agent_id>.
+
+        Owner is matched against the canonical role enum ("code-backend") found
+        in agent_configs — NOT team_members.role (which is a display name like
+        "后端开发"). agent_configs is available after _build_graph_from_api_data,
+        which is why this bootstrap is called from run() not _fetch_and_plan.
 
         Always writes a file (empty {"paths":{}} fallback) so downstream
         fatal_files checks treat every project uniformly. Any failure is
@@ -3285,32 +3288,24 @@ class ContainerOrchestrator:
             )
             api_endpoints = []
 
-        # Pick backend agent_id for 'owner' field.
-        # Match English "backend" OR common Chinese aliases ("后端", "服务端")
-        # observed in production team_members (e.g. role="后端开发" on project 335).
-        def _is_backend_role(tm: dict) -> bool:
-            role = tm.get("role") or ""
-            lowered = role.lower()
-            return (
-                "backend" in lowered
-                or "后端" in role
-                or "服务端" in role
-            )
-
+        # Pick backend agent_id from canonical role enum in agent_configs.
+        # Canonical roles are defined by AGENT_ROLE_PRIORITY (module level):
+        # "code-backend" / "code-frontend" / "design" / "qa" / "test".
+        # These are enum values assigned by _build_graph_from_api_data —
+        # distinct from team_members.role (display name like "后端开发").
         backend_agent_id = next(
             (
-                (tm.get("agent") or {}).get("agent_no")
-                for tm in team_members
-                if _is_backend_role(tm)
-                and (tm.get("agent") or {}).get("agent_no")
+                c.get("agent_id")
+                for c in agent_configs
+                if c.get("role") == "code-backend" and c.get("agent_id")
             ),
-            "backend-agent",  # fallback when team has no backend role
+            "backend-agent",  # fallback when plan produced no code-backend role
         )
         if backend_agent_id == "backend-agent":
             logger.warning(
-                "[bootstrap] no backend role with agent.agent_no found in "
-                "team_members (size=%d) — using literal fallback 'backend-agent'",
-                len(team_members),
+                "[bootstrap] no code-backend role found in agent_configs "
+                "(size=%d) — using literal fallback 'backend-agent'",
+                len(agent_configs),
             )
 
         paths: dict = {}
@@ -5268,6 +5263,13 @@ class ContainerOrchestrator:
         else:
             # New mode: fetch from API and build graph in-container
             graph_data, agent_configs, llm_config = await self._fetch_and_plan()
+
+        # peer-comm push bootstrap: seed shared/contracts/api_spec.json.
+        # Placed after both mode branches so agent_configs is guaranteed set
+        # (it holds the canonical role enum needed for backend-owner matching).
+        if os.environ.get("HIVECORE_PEER_PUSH", "1") != "0":
+            _reqs = getattr(self, "_requirements_data", None) or []
+            await self._generate_and_persist_contract(_reqs, agent_configs)
 
         # Phase A-0: Download user-uploaded files and design prototypes
         self._prepare_reference_materials()
