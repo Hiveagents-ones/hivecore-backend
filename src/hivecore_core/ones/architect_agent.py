@@ -110,15 +110,33 @@ class ArchitectAgent(OnesAgentBase):
             return self._create_contract_message({})
 
         try:
-            response = self.model(prompt)
-            contract_text = response.text if hasattr(response, "text") else str(response)
+            # FIX (peer-comm push v119): model.__call__ is async in agentscope
+            # and expects messages list (not prompt string). Response is a
+            # ChatResponse whose text lives in content[] blocks (no .text attr).
+            response = await self.model(
+                messages=[{"role": "user", "content": prompt}],
+            )
+
+            # Extract concatenated text from ChatResponse.content blocks
+            contract_text = ""
+            content = getattr(response, "content", []) or []
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    contract_text += block.get("text", "")
+                elif hasattr(block, "type") and getattr(block, "type") == "text":
+                    contract_text += getattr(block, "text", "")
+                elif hasattr(block, "text"):
+                    contract_text += block.text
 
             # Parse JSON from response
             self._contract = self._parse_contract(contract_text)
 
             if verbose:
                 from agentscope.scripts._observability import get_logger
-                get_logger().debug(f"[ARCH] Generated contract with {len(self._contract.get('api_endpoints', []))} endpoints")
+                get_logger().debug(
+                    f"[ARCH] Generated contract with "
+                    f"{len(self._contract.get('api_endpoints', []))} endpoints"
+                )
 
         except Exception as e:
             if verbose:
