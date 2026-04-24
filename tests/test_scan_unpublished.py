@@ -118,3 +118,92 @@ def test_broken_json():
     with tempfile.TemporaryDirectory() as td:
         p = _write(td, "{this is not json")
         assert scan_unpublished_endpoints(p) == []
+
+
+# ---------------------------------------------------------------------------
+# fake-published detection (P1-6): status=published but response_examples empty
+# ---------------------------------------------------------------------------
+
+def scan_fake_published(spec_path: str) -> list[str]:
+    """Return endpoint paths where status='published' but response_examples
+    is missing/empty. These are hand-edited (bypassed /verify) and give
+    consumers no schema — the acceptance gate flags them as fatal.
+    """
+    if not os.path.exists(spec_path):
+        return []
+    try:
+        with open(spec_path) as f:
+            spec = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return []
+    paths = spec.get("paths")
+    if not isinstance(paths, dict):
+        return []
+    fake = []
+    for path, meta in paths.items():
+        if not isinstance(meta, dict):
+            continue
+        if meta.get("status") != "published":
+            continue
+        resp = meta.get("response_examples")
+        if not resp or (isinstance(resp, dict) and len(resp) == 0):
+            fake.append(path)
+    return fake
+
+
+def test_fake_published_missing_key():
+    with tempfile.TemporaryDirectory() as td:
+        p = _write(td, {"paths": {
+            "/a": {"status": "published"},
+        }})
+        assert scan_fake_published(p) == ["/a"]
+
+
+def test_fake_published_empty_dict():
+    with tempfile.TemporaryDirectory() as td:
+        p = _write(td, {"paths": {
+            "/a": {"status": "published", "response_examples": {}},
+        }})
+        assert scan_fake_published(p) == ["/a"]
+
+
+def test_fake_published_null_value():
+    with tempfile.TemporaryDirectory() as td:
+        p = _write(td, {"paths": {
+            "/a": {"status": "published", "response_examples": None},
+        }})
+        assert scan_fake_published(p) == ["/a"]
+
+
+def test_genuine_published_not_flagged():
+    with tempfile.TemporaryDirectory() as td:
+        p = _write(td, {"paths": {
+            "/a": {
+                "status": "published",
+                "response_examples": {"200": {"id": 1, "name": "ok"}},
+            },
+        }})
+        assert scan_fake_published(p) == []
+
+
+def test_claimed_not_flagged_as_fake():
+    """claimed rows are the claimed-gate's job, not fake-published's."""
+    with tempfile.TemporaryDirectory() as td:
+        p = _write(td, {"paths": {
+            "/a": {"status": "claimed"},
+        }})
+        assert scan_fake_published(p) == []
+
+
+def test_mixed_fake_and_genuine():
+    with tempfile.TemporaryDirectory() as td:
+        p = _write(td, {"paths": {
+            "/good": {
+                "status": "published",
+                "response_examples": {"200": {"x": 1}},
+            },
+            "/bad1": {"status": "published"},
+            "/bad2": {"status": "published", "response_examples": {}},
+            "/claim": {"status": "claimed"},
+        }})
+        assert sorted(scan_fake_published(p)) == ["/bad1", "/bad2"]

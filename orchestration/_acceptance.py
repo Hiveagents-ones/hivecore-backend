@@ -1749,10 +1749,27 @@ class AcceptanceValidator:
                     _paths = _spec.get("paths") if isinstance(
                         _spec.get("paths"), dict
                     ) else {}
-                    _claimed = [
-                        p for p, meta in (_paths or {}).items()
-                        if isinstance(meta, dict) and meta.get("status") == "claimed"
-                    ]
+                    _claimed = []
+                    _fake_published = []
+                    for p, meta in (_paths or {}).items():
+                        if not isinstance(meta, dict):
+                            continue
+                        _status = meta.get("status")
+                        if _status == "claimed":
+                            _claimed.append(p)
+                            continue
+                        if _status == "published":
+                            # published without response_examples means
+                            # backend hand-edited the status instead of
+                            # running /verify (which always writes real
+                            # response bodies). Treat as fake — it gives
+                            # consumers no schema to code against.
+                            _resp = meta.get("response_examples")
+                            if not _resp or (
+                                isinstance(_resp, dict) and len(_resp) == 0
+                            ):
+                                _fake_published.append(p)
+                    _ff = acceptance.setdefault("fatal_files", [])
                     if _claimed:
                         logger.warning(
                             "[peer-comm] %d endpoint(s) still status=claimed "
@@ -1760,10 +1777,19 @@ class AcceptanceValidator:
                             "→ fail backend round: %s",
                             len(_claimed), _claimed[:5],
                         )
-                        _ff = acceptance.setdefault("fatal_files", [])
                         if "shared/contracts/api_spec.json" not in _ff:
                             _ff.append("shared/contracts/api_spec.json")
                         acceptance["unpublished_endpoints"] = _claimed
+                    if _fake_published:
+                        logger.warning(
+                            "[peer-comm] %d endpoint(s) status=published "
+                            "without response_examples (hand-edited, "
+                            "skipped /verify) → fail backend round: %s",
+                            len(_fake_published), _fake_published[:5],
+                        )
+                        if "shared/contracts/api_spec.json" not in _ff:
+                            _ff.append("shared/contracts/api_spec.json")
+                        acceptance["fake_published_endpoints"] = _fake_published
             except Exception as _cae:
                 logger.debug(
                     "[peer-comm] claimed gate check failed: %s", _cae,
