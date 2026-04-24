@@ -11,7 +11,6 @@ and loop orchestration.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 
 _AXES = ("completeness", "break_risk", "complexity", "test_coverage")

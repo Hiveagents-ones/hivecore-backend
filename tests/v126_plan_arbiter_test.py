@@ -1,6 +1,4 @@
 """v126 T1: Arbiter decision matrix tests."""
-import pytest
-
 from orchestration._plan_arbiter import (
     ArbiterDecision,
     arbitrate,
@@ -79,3 +77,17 @@ def test_score_diff_helper():
     assert diff["completeness"] == 2
     assert diff["break_risk"] == 3
     assert diff["complexity"] == 0
+
+
+def test_force_pass_on_cap_even_without_counterexamples():
+    """Rule 1 (cap_exhausted) must fire regardless of CE count — lock
+    the fact that cap check precedes CE check in rule ordering."""
+    d = arbitrate(
+        iter_idx=5,
+        planner_score=_score(),
+        critic_score=_score(),  # identical scores, zero diff
+        counterexamples=[],     # NO counterexamples
+        cap=5,
+    )
+    assert d.verdict == "force_pass"
+    assert "cap_exhausted" in d.reason
