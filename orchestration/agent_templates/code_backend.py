@@ -77,6 +77,23 @@ CLAUDE_MD = """\
 - 数据持久化（SQLite/文件）正常工作
 - 错误请求返回合适的 HTTP 状态码（400/404/500）
 
+### 契约发布流程（必做）
+
+**不要手写 `api_spec.json` 的 `status="published"` 或 `response_examples`** —— 验收 gate 会把 `status=published && response_examples=空` 识别为伪发布并 fail。
+
+**正确流程**:
+
+1. 实现 handler（或修 handler）
+2. `svc-start backend ...` 启动服务
+3. **打 `/verify` slash command**(也可 `python3 /opt/agent/skills/verify/publish-verify.py`)
+4. 脚本自动:
+   - curl 你 owner 的每个 `status=claimed` 端点
+   - 2xx → 把 status 翻成 `published` + 写入真实 `response_examples`
+   - 非 2xx → 保持 claimed（触发验收 fatal 提醒你修）
+5. `/verify` 跑完后再 `/deliver`
+
+`/verify` 是幂等的,被多次调用无副作用。
+
 {network}
 {service_mgmt}
 {reflection}

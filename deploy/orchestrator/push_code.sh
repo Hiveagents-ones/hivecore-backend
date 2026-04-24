@@ -102,9 +102,11 @@ if [ -n "$AGENT_SRC" ]; then
     [ -f "$AGENT_SRC/a2a_serve.py" ] && cp "$AGENT_SRC/a2a_serve.py" "$TMP_DIR/agent/"
     # Agent start.sh (contains CODE_BUNDLE_URL hot update + sidecar support)
     [ -f "$AGENT_SRC/start.sh" ] && cp "$AGENT_SRC/start.sh" "$TMP_DIR/agent/"
-    # peer-comm push (v119): hooks + /verify skill (silent skip if absent)
-    [ -d "$AGENT_SRC/hooks" ] && cp -r "$AGENT_SRC/hooks"   "$TMP_DIR/agent/"
-    [ -d "$AGENT_SRC/skills" ] && cp -r "$AGENT_SRC/skills" "$TMP_DIR/agent/"
+    # peer-comm push (v119): hooks + /verify skill + slash commands
+    # (silent skip if absent so older deploy repos still build).
+    [ -d "$AGENT_SRC/hooks" ]    && cp -r "$AGENT_SRC/hooks"    "$TMP_DIR/agent/"
+    [ -d "$AGENT_SRC/skills" ]   && cp -r "$AGENT_SRC/skills"   "$TMP_DIR/agent/"
+    [ -d "$AGENT_SRC/commands" ] && cp -r "$AGENT_SRC/commands" "$TMP_DIR/agent/"
 fi
 
 # ── skills/ → /opt/skills/  (Claude Code skills for container agents)
