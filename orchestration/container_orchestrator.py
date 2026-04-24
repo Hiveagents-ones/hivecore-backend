@@ -194,10 +194,212 @@ def _append_rules_recap(task: dict) -> dict:
     """
     if not isinstance(task, dict):
         return task
+    # v126 T7 fix: plan-critique synthetic tasks must receive the bare
+    # planner_prompt; appending leader/follower rules conflicts with the
+    # "output only JSON" contract in SECTION_PLAN_CRITIQUE.
+    meta = task.get("metadata") or {}
+    if str(meta.get("plan_critique_plan_only", "")).lower() == "true":
+        return task
     desc = task.get("description") or ""
     if "BLOCKING（再次提醒）" in desc:
         return task
     return {**task, "description": desc + _TASK_RULES_RECAP}
+
+
+# ── v126 T7: plan-critique integration helpers ──────────────────────
+
+def _should_run_plan_critique(config: dict, subtask: dict) -> bool:
+    """Trigger plan-critique only on fix rounds (R2+) with explicit opt-in.
+
+    Opt-out: task metadata.skip_plan_critique = "true" disables for
+    specific subtasks (used by verify-deliver synthetic task).
+
+    Rollback kill-switch (v126 T11): ``config["disable_plan_critique"]
+    = True`` soft-disables plan-critique globally without requiring a
+    code change; used by the documented rollback procedure.
+    """
+    # v126 T11: rollback kill switch — no code change needed to disable
+    if config.get("disable_plan_critique", False):
+        return False
+    if not config.get("_incremental_round", False):
+        return False
+    meta = subtask.get("metadata") or {}
+    if str(meta.get("skip_plan_critique", "")).lower() == "true":
+        return False
+    return True
+
+
+def _inject_plan_critique_result(original_description: str, adversarial_result) -> str:
+    """Prepend plan-critique outcome to subtask description for the agent.
+
+    For pass: tag [PLAN_CRITIQUE_PASSED] + include mitigations the agent
+    must follow during edit.
+
+    For force_pass: tag [PLAN_CRITIQUE_FORCE_PASS] + include unresolved
+    counterexamples as a strong warning (agent should still try to avoid
+    them even though loop exhausted).
+    """
+    plan = adversarial_result.final_plan or {}
+    mitigations = plan.get("mitigations") or {}
+    mitig_lines = "\n".join(f"- {rid}: {txt}" for rid, txt in mitigations.items())
+
+    if adversarial_result.verdict == "force_pass":
+        rc = adversarial_result.root_cause or {}
+        ces = rc.get("unresolved_counterexamples", [])
+        ce_lines = "\n".join(
+            f"- [{c.get('target_req', '?')}] {c.get('evidence', '?')}"
+            for c in ces[:10]
+        )
+        banner = (
+            f"[PLAN_CRITIQUE_FORCE_PASS] (iter={adversarial_result.iterations})\n"
+            f"以下是 critic 未消解的攻击点 — 尽量避免触发,但 orchestrator 已放行:\n"
+            f"{ce_lines or '(none)'}\n\n"
+            f"你之前声明的 mitigations:\n{mitig_lines or '(none)'}\n\n"
+            "---\n"
+        )
+    else:
+        banner = (
+            f"[PLAN_CRITIQUE_PASSED] (iter={adversarial_result.iterations})\n"
+            f"critic 已审查通过。请严格按以下 mitigations 执行 edit:\n"
+            f"{mitig_lines or '(none)'}\n\n"
+            "---\n"
+        )
+    return banner + original_description
+
+
+async def _run_plan_critique_for_subtask(
+    orchestrator_self,
+    agent_id: str,
+    subtask: dict,
+    passed_reqs_snapshot: list[dict],
+    regression_playbook: list[str],
+    agent_repo_path: str,
+):
+    """Wrapper: invoke run_adversarial_loop with orchestrator's resources.
+
+    Returns AdversarialResult or None on setup failure (treat as skip).
+    """
+    from orchestration._plan_critique import run_adversarial_loop
+    try:
+        from claude_runner import ClaudeRunner  # sidecar-style import
+    except ImportError:
+        # Import path differs in backend deployment; fall back
+        return None
+
+    cli_config = orchestrator_self.config.get("cli_config", {}) or {}
+    sse = getattr(orchestrator_self, "sse", None)
+    critic_runner = ClaudeRunner(sse=sse)
+
+    async def planner_invoker(prompt: str) -> str:
+        """Call planner agent via existing A2A push_tasks_to_agent + wait."""
+        return await orchestrator_self._invoke_agent_for_plan(
+            agent_id=agent_id,
+            planner_prompt=prompt,
+        )
+
+    # Build observability sinks — v126 T11 wires to real orchestrator
+    # resources: ContainerSSEBridge._publish (sync) + module-level
+    # _upload_bytes (sync). Both are wrapped in asyncio.to_thread so
+    # they don't block the orchestrator event loop.
+    round_id = orchestrator_self.config.get("execution_round_id", "")
+    tenant = orchestrator_self.config.get("tenant_id", "default")
+    project = orchestrator_self.config.get("project_id", "default")
+    subtask_id = subtask.get("task_id", "unknown")
+
+    async def event_sink(event):
+        """Publish plan-critique event via the ContainerSSEBridge.
+
+        Uses ``sse._publish`` (sync) which routes to Redis pub/sub +
+        history list + optional Centrifugo — same channels used by
+        every other orchestrator event.
+        """
+        if sse is None or not hasattr(sse, "_publish"):
+            return
+        try:
+            await asyncio.to_thread(sse._publish, "plan_critique_progress", event)
+        except Exception as exc:
+            logger.warning("[v126 T11] event_sink failed: %s", exc)
+
+    async def artifact_sink(artifact, iter_idx, data):
+        """Upload plan-critique artifact to S3/OSS via _upload_bytes.
+
+        ``_upload_bytes`` is a module-level sync function (defined
+        around line 1341 of this file); wrapped with asyncio.to_thread
+        to avoid blocking the event loop during network I/O.
+        """
+        from orchestration._plan_critique import build_oss_key
+        key = build_oss_key(tenant, project, round_id, subtask_id,
+                            iter_idx, artifact)
+        payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        try:
+            await asyncio.to_thread(
+                _upload_bytes, key, payload, "application/json",
+            )
+        except Exception as exc:
+            logger.warning("[v126 T11] oss upload failed for %s: %s", key, exc)
+
+    try:
+        return await run_adversarial_loop(
+            planner_invoker=planner_invoker,
+            critic_runner=critic_runner,
+            cwd=agent_repo_path,
+            subtask_description=subtask.get("description", ""),
+            passed_reqs_snapshot=passed_reqs_snapshot,
+            regression_playbook=regression_playbook,
+            cli_config=cli_config,
+            cap=5,
+            event_sink=event_sink,
+            artifact_sink=artifact_sink,
+            round_id=round_id,
+            subtask_id=subtask_id,
+        )
+    except Exception as exc:
+        logger.error("[v126 T7] run_adversarial_loop failed for %s/%s: %s",
+                     agent_id, subtask.get("task_id"), exc)
+        return None
+
+
+def _agent_workspace_path(orchestrator_self, agent_id: str) -> str:
+    """Return the agent's workspace repo path.
+
+    Falls back to /workspace when agent_id has no recorded repo — critic
+    then reads the whole workspace which is still safer than crashing.
+    """
+    mapping = getattr(orchestrator_self, "_agent_repo_map", {}) or {}
+    return mapping.get(agent_id) or "/workspace"
+
+
+class _PlanCritiqueDegradationTracker:
+    """Per-round counter; flips to degraded once fail rate > threshold.
+
+    Rationale: if half the plan-critique invocations return None (setup
+    failure, import error, missing ClaudeRunner, etc.) there is a
+    systemic problem and the round should skip plan-critique entirely
+    rather than block forever.
+
+    Thread-safety: orchestrator is single-event-loop; no lock needed.
+    """
+
+    def __init__(self, threshold: float = 0.5, min_samples: int = 4):
+        self.threshold = threshold
+        self.min_samples = min_samples
+        self._success = 0
+        self._failure = 0
+
+    def record(self, success: bool) -> None:
+        if success:
+            self._success += 1
+        else:
+            self._failure += 1
+
+    def is_degraded(self) -> bool:
+        total = self._success + self._failure
+        if total < self.min_samples:
+            return False
+        return (self._failure / total) > self.threshold
+
+    def stats(self) -> dict:
+        return {"success": self._success, "failure": self._failure}
 
 
 def _canonicalize_agent_id(aid: str) -> str:
@@ -2730,6 +2932,13 @@ class ContainerOrchestrator:
 
         self._agent_instances: dict[str, Any] = {}
 
+        # v126 T7: agent_id → workspace repo path for plan-critique cwd.
+        # Initialized empty; population deferred to follow-up (inst has
+        # no direct repo_name attr — derivation needs template lookup
+        # via _repo_layout). Until populated, _agent_workspace_path()
+        # falls back to "/workspace" which is safe for critic reads.
+        self._agent_repo_map: dict[str, str] = {}
+
         # Cumulative token usage across all agents
         self._cumulative_usage: dict[str, float] = {
             "input_tokens": 0,
@@ -2927,6 +3136,79 @@ class ContainerOrchestrator:
                 "[v115-2a] push_tasks_to_agent raised for %s/%s: %s",
                 agent_id, task_id, _e,
             )
+
+    async def _invoke_agent_for_plan(
+        self,
+        agent_id: str,
+        planner_prompt: str,
+        timeout: float = 300.0,
+    ) -> str:
+        """v126 T7: request a plan JSON from an agent without real edit.
+
+        Pushes a synthetic task tagged `plan-critique-plan-only` to the
+        agent's taskboard. Agent is expected (per SECTION_PLAN_CRITIQUE)
+        to return only a JSON block and not invoke edit/write/bash.
+
+        Returns the agent's text response, or empty string on timeout /
+        failure. Caller parses via parse_planner_output.
+        """
+        import time
+        inst = self._agent_instances.get(agent_id)
+        if not inst:
+            return ""
+        synthetic_task = {
+            "task_id": f"plan-critique/{agent_id}/{int(time.monotonic()*1000)}",
+            "description": planner_prompt,
+            "status": "pending",
+            "metadata": {
+                "plan_critique_plan_only": "true",
+                "skip_plan_critique": "true",  # don't recursively gate
+            },
+        }
+        # Push + poll a dedicated "plan reply" channel; for MVP we reuse
+        # the existing executor.push_tasks_to_agent and poll the task
+        # board for the completed synthetic task's output.
+        board = await self.executor.push_tasks_to_agent(
+            inst.url, [synthetic_task],
+        )
+        if board is None:
+            return ""
+        return await self._await_plan_reply(
+            agent_id=agent_id,
+            task_id=synthetic_task["task_id"],
+            timeout=timeout,
+        )
+
+    async def _await_plan_reply(
+        self,
+        agent_id: str,
+        task_id: str,
+        timeout: float = 300.0,
+    ) -> str:
+        """MVP: poll the agent's taskboard until the synthetic plan task
+        transitions to success; return its `output` text.
+        """
+        import time as _time
+        import asyncio
+        deadline = _time.monotonic() + timeout
+        inst = self._agent_instances.get(agent_id)
+        if not inst:
+            return ""
+        while _time.monotonic() < deadline:
+            try:
+                client = await self.executor._get_http_client(inst.url)
+                resp = await client.get(f"{inst.url}/taskboard/tasks/{task_id}")
+                if resp.status_code == 200:
+                    body = resp.json()
+                    if body.get("status") in ("success", "completed"):
+                        return body.get("output", "") or ""
+                    if body.get("status") == "failed":
+                        return ""
+            except Exception:
+                pass
+            await asyncio.sleep(2.0)
+        logger.warning("[v126 T7] plan reply timeout for %s/%s", agent_id, task_id)
+        return ""
 
     async def _v117_repush_pending_on_reconnect(
         self,
@@ -6427,6 +6709,23 @@ class ContainerOrchestrator:
         # Inject feedback into config
         self.config["acceptance_feedback"] = acceptance_feedback
         self.config["_incremental_round"] = True
+        # v126 T11: populate passed_reqs_snapshot from prior acceptance
+        # so plan-critique critic has real attack targets (otherwise
+        # the critic prompt ends up with "(no passed reqs yet)" and
+        # the adversarial premise collapses to a no-op).
+        from orchestration._passed_reqs_snapshot import (
+            build_passed_reqs_snapshot,
+        )
+        prev_am = self.config.get("_prev_acceptance_map") or {}
+        self.config["_passed_reqs_snapshot"] = build_passed_reqs_snapshot(
+            prev_am,
+        )
+        # v126 T9: fresh tracker per fix round
+        self._plan_critique_tracker = _PlanCritiqueDegradationTracker()
+        # v126 T10: load regression playbook for plan-critique
+        from orchestration._regression_playbook import load_playbook
+        override = self.config.get("regression_playbook_path")
+        self.config["_regression_playbook"] = load_playbook(override)
 
         self.sse.on_progress(
             phase="fix_round",
@@ -7111,6 +7410,20 @@ class ContainerOrchestrator:
             if preserve_code:
                 # Delivery repos retain all pushed commits — no action needed
                 self.config["_incremental_round"] = True
+                # v126 T11: populate passed_reqs_snapshot from prior acceptance
+                from orchestration._passed_reqs_snapshot import (
+                    build_passed_reqs_snapshot,
+                )
+                prev_am = self.config.get("_prev_acceptance_map") or {}
+                self.config["_passed_reqs_snapshot"] = (
+                    build_passed_reqs_snapshot(prev_am)
+                )
+                # v126 T9: fresh tracker per fix round
+                self._plan_critique_tracker = _PlanCritiqueDegradationTracker()
+                # v126 T10: load regression playbook for plan-critique
+                from orchestration._regression_playbook import load_playbook
+                override = self.config.get("regression_playbook_path")
+                self.config["_regression_playbook"] = load_playbook(override)
                 logger.info("Incremental retry: delivery repos preserved")
             else:
                 self.config.pop("_incremental_round", None)
@@ -7122,6 +7435,20 @@ class ContainerOrchestrator:
                 self.workspace.cleanup()
             if preserve_code:
                 self.config["_incremental_round"] = True
+                # v126 T11: populate passed_reqs_snapshot from prior acceptance
+                from orchestration._passed_reqs_snapshot import (
+                    build_passed_reqs_snapshot,
+                )
+                prev_am = self.config.get("_prev_acceptance_map") or {}
+                self.config["_passed_reqs_snapshot"] = (
+                    build_passed_reqs_snapshot(prev_am)
+                )
+                # v126 T9: fresh tracker per fix round
+                self._plan_critique_tracker = _PlanCritiqueDegradationTracker()
+                # v126 T10: load regression playbook for plan-critique
+                from orchestration._regression_playbook import load_playbook
+                override = self.config.get("regression_playbook_path")
+                self.config["_regression_playbook"] = load_playbook(override)
                 logger.info("Incremental retry: preserving code on main branch")
             else:
                 self.config.pop("_incremental_round", None)
@@ -8632,6 +8959,46 @@ class ContainerOrchestrator:
                     )
                 },
             }
+            # v126 T7+T9: plan-critique adversarial gate with degradation check
+            tracker = getattr(self, "_plan_critique_tracker", None)
+            should_attempt = (
+                _should_run_plan_critique(self.config, task_dict)
+                and (tracker is None or not tracker.is_degraded())
+            )
+            if should_attempt:
+                passed_snap = self.config.get("_passed_reqs_snapshot", []) or []
+                playbook = self.config.get("_regression_playbook", []) or []
+                agent_repo = _agent_workspace_path(self, agent_id)
+                adversarial = await _run_plan_critique_for_subtask(
+                    orchestrator_self=self,
+                    agent_id=agent_id,
+                    subtask=task_dict,
+                    passed_reqs_snapshot=passed_snap,
+                    regression_playbook=playbook,
+                    agent_repo_path=agent_repo,
+                )
+                if tracker is not None:
+                    tracker.record(success=(adversarial is not None))
+                    if tracker.is_degraded():
+                        logger.warning(
+                            "[v126 T9] plan-critique DEGRADED "
+                            "(success=%d fail=%d); subsequent subtasks skip",
+                            tracker.stats()["success"],
+                            tracker.stats()["failure"],
+                        )
+                if adversarial is not None:
+                    task_dict["description"] = _inject_plan_critique_result(
+                        task_dict["description"], adversarial,
+                    )
+                    task_dict.setdefault("metadata", {})["plan_critique_verdict"] = \
+                        adversarial.verdict
+                    task_dict["metadata"]["plan_critique_iterations"] = \
+                        str(adversarial.iterations)
+            elif _should_run_plan_critique(self.config, task_dict):
+                # Degraded: tag task so post-mortem can tell it's unreviewed
+                task_dict.setdefault("metadata", {})["plan_critique_verdict"] = \
+                    "degraded_skipped"
+
             agent_tasks_map.setdefault(agent_id, []).append(task_dict)
             # v115-2a: cache for redispatch on retry
             self._task_dispatch_cache[(agent_id, nid)] = task_dict

@@ -159,3 +159,52 @@ SECTION_PEER_COMM = """\
 
 `shared/` 不是 git 仓库，**不要 git add 它**，**不要 mv 到自己仓库里**。orchestrator 会在 round 结束时自动收集。
 """
+
+SECTION_PLAN_CRITIQUE = """\
+## 修复轮计划对抗 (仅 R2+ 修复轮)
+
+**触发条件**: 每次 orchestrator 给你派发 subtask 时,如果当前 round 是修复轮(R2 及之后),
+你收到的 task description 里会标明 `[PLAN_CRITIQUE_REQUIRED]`。
+在开始 edit/write/bash 之前,你必须先输出一段 JSON 计划,让 critic 独立审查。
+
+**你需要输出的 plan JSON 格式**:
+
+```json
+{
+  "brainstorm": "当前 subtask 的业务理解 + 你知道哪些已 passed req 依赖相关代码",
+  "spec": "当前 subtask 的边界描述(必须做什么 + 明确不做什么)",
+  "plan": [
+    {"file": "src/xx.jsx", "action": "edit", "lines": "10-20",
+     "intent": "这一步具体做什么"}
+  ],
+  "mitigations": {
+    "req-xxx": "我会用 [具体方法] 保护 req-xxx, 不让它破坏",
+    "req-yyy": "..."
+  },
+  "self_score": {
+    "completeness": 0-10,
+    "break_risk": 0-10,
+    "complexity": 0-10,
+    "test_coverage": 0-10
+  }
+}
+```
+
+**重点**:
+- `mitigations` 必须针对 orchestrator 在 task 里附带的 `passed_reqs` 列表, 每个你计划接触的文件相关的 passed req 都要声明保护方法
+- 空的 `mitigations` 只有在你 100% 确定当前改动不可能影响任何 passed req 时才允许
+- `self_score`:
+  - `completeness`: plan 是否覆盖当前 subtask 目标 (10 = 完整, 0 = 缺失关键步骤)
+  - `break_risk`: plan 破坏已 passed req 的风险 (10 = 极高风险, 0 = 零风险)
+  - `complexity`: plan 改动幅度 (10 = 大重构, 0 = 一处小修)
+  - `test_coverage`: plan 里给的验证方式是否充分 (10 = 有明确 test/curl, 0 = 无)
+
+**对抗流程**:
+1. 你先输出上述 JSON → orchestrator 把你的 plan 交给 critic session 审查
+2. critic 会读 workspace 代码 + passed_reqs 列表, 主动找 counterexample 证明你的 plan 会破坏某个 passed req
+3. 如果 critic 找到 counterexamples, orchestrator 会把它们塞回给你, 你必须:
+   - 针对每条 counterexample 在新 plan 的 mitigations 里明确如何规避
+   - 或者修改 plan 本身 (换方式)
+4. 最多 5 轮迭代, 用尽后 orchestrator 会 force-pass 并归档 root_cause
+5. **plan 被 pass 之后, 你才可以开始真正的 edit/write/bash 操作**
+"""
