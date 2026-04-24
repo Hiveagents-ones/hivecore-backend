@@ -290,6 +290,35 @@ async def _run_plan_critique_for_subtask(
             planner_prompt=prompt,
         )
 
+    # Build observability sinks
+    round_id = orchestrator_self.config.get("execution_round_id", "")
+    tenant = orchestrator_self.config.get("tenant_id", "default")
+    project = orchestrator_self.config.get("project_id", "default")
+    subtask_id = subtask.get("task_id", "unknown")
+    redis_pub = getattr(orchestrator_self, "redis_publish", None)
+    oss_upload = getattr(orchestrator_self, "oss_upload_bytes", None)
+
+    async def event_sink(event):
+        if redis_pub is None:
+            return
+        try:
+            await redis_pub(f"execution:{round_id}", event)
+        except Exception as exc:
+            logger.warning("[v126 T8] redis publish failed: %s", exc)
+
+    async def artifact_sink(artifact, iter_idx, data):
+        if oss_upload is None:
+            return
+        from orchestration._plan_critique import build_oss_key
+        import json as _json
+        key = build_oss_key(tenant, project, round_id, subtask_id,
+                            iter_idx, artifact)
+        payload = _json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        try:
+            await oss_upload(key, payload, "application/json")
+        except Exception as exc:
+            logger.warning("[v126 T8] oss upload failed for %s: %s", key, exc)
+
     try:
         return await run_adversarial_loop(
             planner_invoker=planner_invoker,
@@ -300,6 +329,10 @@ async def _run_plan_critique_for_subtask(
             regression_playbook=regression_playbook,
             cli_config=cli_config,
             cap=5,
+            event_sink=event_sink,
+            artifact_sink=artifact_sink,
+            round_id=round_id,
+            subtask_id=subtask_id,
         )
     except Exception as exc:
         logger.error("[v126 T7] run_adversarial_loop failed for %s/%s: %s",

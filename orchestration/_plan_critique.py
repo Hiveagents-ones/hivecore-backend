@@ -335,6 +335,10 @@ async def run_adversarial_loop(
     regression_playbook: list[str],
     cli_config: dict,
     cap: int = 5,
+    event_sink=None,       # async callable(event_dict) for Redis
+    artifact_sink=None,    # async callable(artifact: str, iter_idx: int, data: dict)
+    round_id: str = "",
+    subtask_id: str = "",
 ) -> AdversarialResult:
     """Run planner↔critic↔arbiter loop until pass or force_pass.
 
@@ -356,6 +360,14 @@ async def run_adversarial_loop(
             disable_thinking.
         cap (`int`, optional):
             Maximum iterations before force_pass. Default 5.
+        event_sink (optional):
+            Async callable(event_dict) for Redis pub/sub emission.
+        artifact_sink (optional):
+            Async callable(artifact, iter_idx, data) for OSS persistence.
+        round_id (`str`, optional):
+            Execution round ID for observability keys.
+        subtask_id (`str`, optional):
+            Subtask ID for observability keys.
 
     Returns:
         `AdversarialResult`:
@@ -384,6 +396,11 @@ async def run_adversarial_loop(
                 iterations=iter_idx,
                 failure_mode="planner_malformed",
             )
+            if artifact_sink is not None:
+                try:
+                    await artifact_sink("root_cause", iter_idx, rc)
+                except Exception as exc:
+                    logger.warning("[v126 T8] artifact_sink (root_cause) failed: %s", exc)
             return AdversarialResult(
                 verdict="force_pass",
                 iterations=iter_idx,
@@ -433,6 +450,25 @@ async def run_adversarial_loop(
         )
         decision_log.append(decision)
 
+        # T8: emit per-iter event + persist artifacts
+        if event_sink is not None:
+            try:
+                await event_sink(build_iter_event(
+                    round_id=round_id,
+                    subtask_id=subtask_id,
+                    iter_idx=iter_idx,
+                    verdict=decision.verdict,
+                    ce_count=decision.ce_count,
+                ))
+            except Exception as exc:
+                logger.warning("[v126 T8] event_sink failed: %s", exc)
+        if artifact_sink is not None:
+            try:
+                await artifact_sink("planner", iter_idx, planner_last)
+                await artifact_sink("critic", iter_idx, critic_last or {})
+            except Exception as exc:
+                logger.warning("[v126 T8] artifact_sink failed: %s", exc)
+
         if decision.verdict == "pass":
             return AdversarialResult(
                 verdict="pass",
@@ -448,6 +484,11 @@ async def run_adversarial_loop(
                 iterations=iter_idx,
                 failure_mode="cap_exhausted",
             )
+            if artifact_sink is not None:
+                try:
+                    await artifact_sink("root_cause", iter_idx, rc)
+                except Exception as exc:
+                    logger.warning("[v126 T8] artifact_sink (root_cause) failed: %s", exc)
             return AdversarialResult(
                 verdict="force_pass",
                 iterations=iter_idx,
@@ -467,6 +508,11 @@ async def run_adversarial_loop(
         iterations=cap,
         failure_mode="cap_exhausted",
     )
+    if artifact_sink is not None:
+        try:
+            await artifact_sink("root_cause", iter_idx, rc)
+        except Exception as exc:
+            logger.warning("[v126 T8] artifact_sink (root_cause) failed: %s", exc)
     return AdversarialResult(
         verdict="force_pass",
         iterations=cap,
@@ -474,4 +520,57 @@ async def run_adversarial_loop(
         final_critic=critic_last,
         decision_log=decision_log,
         root_cause=rc,
+    )
+
+
+# ── v126 T8: observability helpers ──────────────────────────────────
+
+_OSS_ARTIFACT_SLUGS = {
+    "planner": "r{iter}_planner.json",
+    "critic": "r{iter}_critic.json",
+    "arbiter": "arbiter.jsonl",
+    "root_cause": "root_cause.json",
+}
+
+
+def build_iter_event(
+    round_id: str,
+    subtask_id: str,
+    iter_idx: int,
+    verdict: str,
+    ce_count: int,
+) -> dict:
+    """Shape a Redis pub/sub event for plan-critique progress.
+
+    Matches the envelope shape used by other orchestrator events
+    (`phase`, `round_id`, plus phase-specific fields).
+    """
+    return {
+        "phase": "plan-critique",
+        "round_id": round_id,
+        "subtask_id": subtask_id,
+        "iter": iter_idx,
+        "verdict": verdict,
+        "ce_count": ce_count,
+    }
+
+
+def build_oss_key(
+    tenant: str,
+    project: str,
+    round_id: str,
+    subtask_id: str,
+    iter_idx: int,
+    artifact: str,
+) -> str:
+    """OSS object key for plan-critique artifacts.
+
+    artifact ∈ {"planner", "critic", "arbiter", "root_cause"}.
+    arbiter & root_cause keys are iteration-independent (one per subtask).
+    """
+    slug_tmpl = _OSS_ARTIFACT_SLUGS[artifact]
+    slug = slug_tmpl.format(iter=iter_idx)
+    return (
+        f"deliveries/{tenant}/{project}/{round_id}"
+        f"/plan-critique/{subtask_id}/{slug}"
     )
