@@ -3156,8 +3156,14 @@ class ContainerOrchestrator:
         inst = self._agent_instances.get(agent_id)
         if not inst:
             return ""
+        # v126 T7 fix: task_id uses `-` not `/` — the A2A sidecar routes
+        # `/taskboard/tasks/{task_id}` with a single path segment; embedding
+        # slashes makes the URL `/taskboard/tasks/plan-critique/<agent>/<ts>`
+        # which has 3 extra segments → FastAPI returns 405, the poll loop
+        # times out 300s, and every critique degrades to force_pass.
+        # Round 157 logged 245 × 405 before being killed.
         synthetic_task = {
-            "task_id": f"plan-critique/{agent_id}/{int(time.monotonic()*1000)}",
+            "task_id": f"plan-critique-{agent_id}-{int(time.monotonic()*1000)}",
             "description": planner_prompt,
             "status": "pending",
             "metadata": {
