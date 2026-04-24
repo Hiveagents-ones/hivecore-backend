@@ -42,9 +42,24 @@ _MODEL_PRICING: Dict[str, Dict[str, float]] = {
     "qwen3.5-plus": {"input_per_1k": 0.0008 * _MARKUP, "output_per_1k": 0.0048 * _MARKUP},
     # Kimi K2.5 via DashScope (× 2)
     "kimi-k2.5": {"input_per_1k": 0.004 * _MARKUP, "output_per_1k": 0.021 * _MARKUP},
-    # DeepSeek (× 2)
+    # DeepSeek (legacy,× 1.5,deepseek-chat/coder/reasoner 官方 2026/7/24 停用)
     "deepseek-chat": {"input_per_1k": 0.001 * _MARKUP, "output_per_1k": 0.002 * _MARKUP},
     "deepseek-coder": {"input_per_1k": 0.001 * _MARKUP, "output_per_1k": 0.002 * _MARKUP},
+    # DeepSeek V4 (2026-04-24 发布,官方 CNY 定价 × 1.5 markup)
+    # Pro:   input miss=12 元/M, cache hit=1 元/M, output=24 元/M
+    "deepseek-v4-pro": {
+        "input_per_1k": 0.012 * _MARKUP,
+        "output_per_1k": 0.024 * _MARKUP,
+        "cache_read_per_1k": 0.001 * _MARKUP,
+        "cache_write_per_1k": 0.012 * _MARKUP,
+    },
+    # Flash: input miss=1 元/M, cache hit=0.2 元/M, output=2 元/M
+    "deepseek-v4-flash": {
+        "input_per_1k": 0.001 * _MARKUP,
+        "output_per_1k": 0.002 * _MARKUP,
+        "cache_read_per_1k": 0.0002 * _MARKUP,
+        "cache_write_per_1k": 0.001 * _MARKUP,
+    },
     # Zhipu GLM (× 2)
     "glm-4": {"input_per_1k": 0.0015 * _MARKUP, "output_per_1k": 0.0015 * _MARKUP},
     "glm-4.7": {"input_per_1k": 0.0015 * _MARKUP, "output_per_1k": 0.0015 * _MARKUP},
