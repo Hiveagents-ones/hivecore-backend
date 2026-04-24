@@ -6660,6 +6660,66 @@ class ContainerOrchestrator:
         return round_result
 
     # ------------------------------------------------------------------
+    # v126 T7+T9: plan-critique helper (shared by _execute_task_graph and
+    # _execute_fix_round so both fix-round dispatch paths go through the
+    # adversarial gate — not only the full-restart path).
+    # ------------------------------------------------------------------
+
+    async def _apply_plan_critique_to_task(
+        self,
+        agent_id: str,
+        task_dict: dict,
+    ) -> None:
+        """Apply v126 plan-critique adversarial gate to a subtask in-place.
+
+        Checks ``_should_run_plan_critique`` + degradation tracker.  On
+        pass, runs the planner/critic loop and prepends the verdict
+        banner to ``task_dict['description']``; stores verdict +
+        iterations in ``task_dict['metadata']``.  On degraded, tags
+        metadata with ``plan_critique_verdict='degraded_skipped'`` so
+        post-mortem can identify unreviewed tasks.  On R1 / opt-out /
+        kill-switch, no-op.
+        """
+        tracker = getattr(self, "_plan_critique_tracker", None)
+        should_attempt = (
+            _should_run_plan_critique(self.config, task_dict)
+            and (tracker is None or not tracker.is_degraded())
+        )
+        if should_attempt:
+            passed_snap = self.config.get("_passed_reqs_snapshot", []) or []
+            playbook = self.config.get("_regression_playbook", []) or []
+            agent_repo = _agent_workspace_path(self, agent_id)
+            adversarial = await _run_plan_critique_for_subtask(
+                orchestrator_self=self,
+                agent_id=agent_id,
+                subtask=task_dict,
+                passed_reqs_snapshot=passed_snap,
+                regression_playbook=playbook,
+                agent_repo_path=agent_repo,
+            )
+            if tracker is not None:
+                tracker.record(success=(adversarial is not None))
+                if tracker.is_degraded():
+                    logger.warning(
+                        "[v126 T9] plan-critique DEGRADED "
+                        "(success=%d fail=%d); subsequent subtasks skip",
+                        tracker.stats()["success"],
+                        tracker.stats()["failure"],
+                    )
+            if adversarial is not None:
+                task_dict["description"] = _inject_plan_critique_result(
+                    task_dict["description"], adversarial,
+                )
+                task_dict.setdefault("metadata", {})["plan_critique_verdict"] = \
+                    adversarial.verdict
+                task_dict["metadata"]["plan_critique_iterations"] = \
+                    str(adversarial.iterations)
+        elif _should_run_plan_critique(self.config, task_dict):
+            # Degraded: tag task so post-mortem can tell it's unreviewed
+            task_dict.setdefault("metadata", {})["plan_critique_verdict"] = \
+                "degraded_skipped"
+
+    # ------------------------------------------------------------------
     # Continuous Roundtable: fix round (agents stay alive)
     # ------------------------------------------------------------------
 
@@ -6927,14 +6987,17 @@ class ContainerOrchestrator:
                     self.task_board.assign_task_to_agent(
                         task_item, aid, role,
                     )
-                    agent_tasks_map.setdefault(aid, []).append({
+                    task_dict = {
                         "task_id": st_id,
                         "description": (
                             "执行 /fix 修复以下失败需求：\n\n"
                             + st_desc
                         ),
                         "status": "pending",
-                    })
+                    }
+                    # v126 T7+T9: plan-critique gate before dispatch
+                    await self._apply_plan_critique_to_task(aid, task_dict)
+                    agent_tasks_map.setdefault(aid, []).append(task_dict)
         else:
             # ── Fallback: use original graph assignments ─────────────
             # No consensus available (single agent or consensus failed).
@@ -6995,6 +7058,10 @@ class ContainerOrchestrator:
                         ),
                         "status": "pending",
                     }
+                    # v126 T7+T9: plan-critique gate before dispatch
+                    await self._apply_plan_critique_to_task(
+                        agent_id, task_dict,
+                    )
                     agent_tasks_map.setdefault(agent_id, []).append(
                         task_dict,
                     )
@@ -8959,45 +9026,8 @@ class ContainerOrchestrator:
                     )
                 },
             }
-            # v126 T7+T9: plan-critique adversarial gate with degradation check
-            tracker = getattr(self, "_plan_critique_tracker", None)
-            should_attempt = (
-                _should_run_plan_critique(self.config, task_dict)
-                and (tracker is None or not tracker.is_degraded())
-            )
-            if should_attempt:
-                passed_snap = self.config.get("_passed_reqs_snapshot", []) or []
-                playbook = self.config.get("_regression_playbook", []) or []
-                agent_repo = _agent_workspace_path(self, agent_id)
-                adversarial = await _run_plan_critique_for_subtask(
-                    orchestrator_self=self,
-                    agent_id=agent_id,
-                    subtask=task_dict,
-                    passed_reqs_snapshot=passed_snap,
-                    regression_playbook=playbook,
-                    agent_repo_path=agent_repo,
-                )
-                if tracker is not None:
-                    tracker.record(success=(adversarial is not None))
-                    if tracker.is_degraded():
-                        logger.warning(
-                            "[v126 T9] plan-critique DEGRADED "
-                            "(success=%d fail=%d); subsequent subtasks skip",
-                            tracker.stats()["success"],
-                            tracker.stats()["failure"],
-                        )
-                if adversarial is not None:
-                    task_dict["description"] = _inject_plan_critique_result(
-                        task_dict["description"], adversarial,
-                    )
-                    task_dict.setdefault("metadata", {})["plan_critique_verdict"] = \
-                        adversarial.verdict
-                    task_dict["metadata"]["plan_critique_iterations"] = \
-                        str(adversarial.iterations)
-            elif _should_run_plan_critique(self.config, task_dict):
-                # Degraded: tag task so post-mortem can tell it's unreviewed
-                task_dict.setdefault("metadata", {})["plan_critique_verdict"] = \
-                    "degraded_skipped"
+            # v126 T7+T9: plan-critique adversarial gate (shared helper)
+            await self._apply_plan_critique_to_task(agent_id, task_dict)
 
             agent_tasks_map.setdefault(agent_id, []).append(task_dict)
             # v115-2a: cache for redispatch on retry
