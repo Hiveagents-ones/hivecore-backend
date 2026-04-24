@@ -213,7 +213,14 @@ def _should_run_plan_critique(config: dict, subtask: dict) -> bool:
 
     Opt-out: task metadata.skip_plan_critique = "true" disables for
     specific subtasks (used by verify-deliver synthetic task).
+
+    Rollback kill-switch (v126 T11): ``config["disable_plan_critique"]
+    = True`` soft-disables plan-critique globally without requiring a
+    code change; used by the documented rollback procedure.
     """
+    # v126 T11: rollback kill switch — no code change needed to disable
+    if config.get("disable_plan_critique", False):
+        return False
     if not config.get("_incremental_round", False):
         return False
     meta = subtask.get("metadata") or {}
@@ -290,34 +297,46 @@ async def _run_plan_critique_for_subtask(
             planner_prompt=prompt,
         )
 
-    # Build observability sinks
+    # Build observability sinks — v126 T11 wires to real orchestrator
+    # resources: ContainerSSEBridge._publish (sync) + module-level
+    # _upload_bytes (sync). Both are wrapped in asyncio.to_thread so
+    # they don't block the orchestrator event loop.
     round_id = orchestrator_self.config.get("execution_round_id", "")
     tenant = orchestrator_self.config.get("tenant_id", "default")
     project = orchestrator_self.config.get("project_id", "default")
     subtask_id = subtask.get("task_id", "unknown")
-    redis_pub = getattr(orchestrator_self, "redis_publish", None)
-    oss_upload = getattr(orchestrator_self, "oss_upload_bytes", None)
 
     async def event_sink(event):
-        if redis_pub is None:
+        """Publish plan-critique event via the ContainerSSEBridge.
+
+        Uses ``sse._publish`` (sync) which routes to Redis pub/sub +
+        history list + optional Centrifugo — same channels used by
+        every other orchestrator event.
+        """
+        if sse is None or not hasattr(sse, "_publish"):
             return
         try:
-            await redis_pub(f"execution:{round_id}", event)
+            await asyncio.to_thread(sse._publish, "plan_critique_progress", event)
         except Exception as exc:
-            logger.warning("[v126 T8] redis publish failed: %s", exc)
+            logger.warning("[v126 T11] event_sink failed: %s", exc)
 
     async def artifact_sink(artifact, iter_idx, data):
-        if oss_upload is None:
-            return
+        """Upload plan-critique artifact to S3/OSS via _upload_bytes.
+
+        ``_upload_bytes`` is a module-level sync function (defined
+        around line 1341 of this file); wrapped with asyncio.to_thread
+        to avoid blocking the event loop during network I/O.
+        """
         from orchestration._plan_critique import build_oss_key
-        import json as _json
         key = build_oss_key(tenant, project, round_id, subtask_id,
                             iter_idx, artifact)
-        payload = _json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         try:
-            await oss_upload(key, payload, "application/json")
+            await asyncio.to_thread(
+                _upload_bytes, key, payload, "application/json",
+            )
         except Exception as exc:
-            logger.warning("[v126 T8] oss upload failed for %s: %s", key, exc)
+            logger.warning("[v126 T11] oss upload failed for %s: %s", key, exc)
 
     try:
         return await run_adversarial_loop(
@@ -6690,6 +6709,17 @@ class ContainerOrchestrator:
         # Inject feedback into config
         self.config["acceptance_feedback"] = acceptance_feedback
         self.config["_incremental_round"] = True
+        # v126 T11: populate passed_reqs_snapshot from prior acceptance
+        # so plan-critique critic has real attack targets (otherwise
+        # the critic prompt ends up with "(no passed reqs yet)" and
+        # the adversarial premise collapses to a no-op).
+        from orchestration._passed_reqs_snapshot import (
+            build_passed_reqs_snapshot,
+        )
+        prev_am = self.config.get("_prev_acceptance_map") or {}
+        self.config["_passed_reqs_snapshot"] = build_passed_reqs_snapshot(
+            prev_am,
+        )
         # v126 T9: fresh tracker per fix round
         self._plan_critique_tracker = _PlanCritiqueDegradationTracker()
         # v126 T10: load regression playbook for plan-critique
@@ -7380,6 +7410,14 @@ class ContainerOrchestrator:
             if preserve_code:
                 # Delivery repos retain all pushed commits — no action needed
                 self.config["_incremental_round"] = True
+                # v126 T11: populate passed_reqs_snapshot from prior acceptance
+                from orchestration._passed_reqs_snapshot import (
+                    build_passed_reqs_snapshot,
+                )
+                prev_am = self.config.get("_prev_acceptance_map") or {}
+                self.config["_passed_reqs_snapshot"] = (
+                    build_passed_reqs_snapshot(prev_am)
+                )
                 # v126 T9: fresh tracker per fix round
                 self._plan_critique_tracker = _PlanCritiqueDegradationTracker()
                 # v126 T10: load regression playbook for plan-critique
@@ -7397,6 +7435,14 @@ class ContainerOrchestrator:
                 self.workspace.cleanup()
             if preserve_code:
                 self.config["_incremental_round"] = True
+                # v126 T11: populate passed_reqs_snapshot from prior acceptance
+                from orchestration._passed_reqs_snapshot import (
+                    build_passed_reqs_snapshot,
+                )
+                prev_am = self.config.get("_prev_acceptance_map") or {}
+                self.config["_passed_reqs_snapshot"] = (
+                    build_passed_reqs_snapshot(prev_am)
+                )
                 # v126 T9: fresh tracker per fix round
                 self._plan_critique_tracker = _PlanCritiqueDegradationTracker()
                 # v126 T10: load regression playbook for plan-critique
