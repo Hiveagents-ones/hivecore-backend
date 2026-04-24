@@ -60,3 +60,30 @@ def test_force_pass_annotates_task_description():
     tagged = _inject_plan_critique_result(original, ar)
     assert "[PLAN_CRITIQUE_FORCE_PASS]" in tagged
     assert "r1" in tagged  # unresolved CEs surfaced as warning
+
+
+def test_append_rules_recap_skips_plan_critique_synthetic_tasks():
+    """Plan-critique synthetic tasks must bypass rules recap to preserve
+    the 'return only JSON' contract."""
+    from orchestration.container_orchestrator import _append_rules_recap
+    synthetic = {
+        "task_id": "plan-critique/agent-1/123",
+        "description": "PLANNER_PROMPT_BODY",
+        "metadata": {"plan_critique_plan_only": "true"},
+    }
+    result = _append_rules_recap(synthetic)
+    # Description must be unchanged — no rules recap appended
+    assert result["description"] == "PLANNER_PROMPT_BODY"
+
+
+def test_append_rules_recap_still_runs_for_normal_tasks():
+    """Non-synthetic tasks must still receive the rules recap."""
+    from orchestration.container_orchestrator import _append_rules_recap
+    normal = {
+        "task_id": "task-1",
+        "description": "Do X",
+        "metadata": {},
+    }
+    result = _append_rules_recap(normal)
+    # Description should be longer than original (recap appended)
+    assert len(result["description"]) > len("Do X")

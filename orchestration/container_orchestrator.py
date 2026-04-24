@@ -194,6 +194,12 @@ def _append_rules_recap(task: dict) -> dict:
     """
     if not isinstance(task, dict):
         return task
+    # v126 T7 fix: plan-critique synthetic tasks must receive the bare
+    # planner_prompt; appending leader/follower rules conflicts with the
+    # "output only JSON" contract in SECTION_PLAN_CRITIQUE.
+    meta = task.get("metadata") or {}
+    if str(meta.get("plan_critique_plan_only", "")).lower() == "true":
+        return task
     desc = task.get("description") or ""
     if "BLOCKING（再次提醒）" in desc:
         return task
@@ -2840,6 +2846,13 @@ class ContainerOrchestrator:
         self.executor = _A2AExecutor(sse=self.sse, execution_round_id=self.execution_round_id)
 
         self._agent_instances: dict[str, Any] = {}
+
+        # v126 T7: agent_id → workspace repo path for plan-critique cwd.
+        # Initialized empty; population deferred to follow-up (inst has
+        # no direct repo_name attr — derivation needs template lookup
+        # via _repo_layout). Until populated, _agent_workspace_path()
+        # falls back to "/workspace" which is safe for critic reads.
+        self._agent_repo_map: dict[str, str] = {}
 
         # Cumulative token usage across all agents
         self._cumulative_usage: dict[str, float] = {
