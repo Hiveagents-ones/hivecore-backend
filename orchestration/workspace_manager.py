@@ -85,6 +85,16 @@ def _build_peer_comm_settings(agent_id: str, agent_role: str) -> dict:
                     ),
                 }],
             }],
+            "PreToolUse": [{
+                "matcher": "Edit|Write",
+                "hooks": [{
+                    "type": "command",
+                    "command": (
+                        f"AGENT_ROLE={agent_role} "
+                        f"/opt/agent/hooks/shared-readonly-guard.sh"
+                    ),
+                }],
+            }],
             "PostToolUse": [{
                 "matcher": "Edit|Write",
                 "hooks": [{

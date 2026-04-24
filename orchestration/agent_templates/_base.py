@@ -126,4 +126,14 @@ SECTION_PEER_COMM = """\
 3. 紧急或非 API 问题 → 用 `ask_peer` MCP tool 跨仓库问对方
 
 **不要绕过 spec 自己捏造 endpoint**——前端如果在 spec 里查不到，应该先 ask_peer 问 backend 或标记 mock。
+
+## ⚠️ /workspace/shared/ 是 **backend 专属写区**
+
+`/workspace/shared/`（包含 `contracts/api_spec.json`、`services.json` 等）由 **code-backend 单独拥有**。非 backend 角色（frontend / design 等）对该目录下任何文件**只能读**，**不能 Edit / Write / mv / rename**。
+
+- 需要新 endpoint / schema 变更 → `ask_peer("<backend agent_id>", "I need POST /api/x with {...}, please add to api_spec.json and publish")`
+- 需要改 port / service 注册 → 同上
+- 你尝试 Edit/Write `/workspace/shared/*` 时系统会在 PreToolUse hook 直接拒绝并返回 exit 2，别试
+
+`shared/` 不是 git 仓库，**不要 git add 它**，**不要 mv 到自己仓库里**。orchestrator 会在 round 结束时自动收集。
 """
