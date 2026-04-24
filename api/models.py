@@ -268,6 +268,51 @@ class Project(models.Model):
         help_text="Private projects are only visible to the owning tenant.",
     )
 
+    # LLM provider override (consumed by orchestration.tasks._get_llm_config).
+    # When set, this config wins over AWS Secret + env var fallbacks for
+    # sandbox-llm (Claude Code + Roundtable). Acceptance still uses
+    # ACCEPTANCE_LLM_* env vars independently so multimodal scoring
+    # continues on a vision-capable model (e.g. qwen3.5-plus) while the
+    # coding side can be swapped to DeepSeek / GLM / etc.
+    #
+    # Supports two shapes:
+    #
+    #  1) Single active profile (simplest):
+    #       {
+    #         "base_url": "https://api.deepseek.com/anthropic",
+    #         "api_key": "sk-...",
+    #         "model": "deepseek-v4-pro"
+    #       }
+    #
+    #  2) Multi-profile with active selector (recommended — no config loss
+    #     when switching):
+    #       {
+    #         "active": "deepseek-v4-pro",
+    #         "profiles": {
+    #           "qwen-dashscope": {"base_url": "...", "api_key": "...",
+    #                              "model": "qwen3.5-plus"},
+    #           "deepseek-v4-pro": {"base_url": "https://api.deepseek.com/anthropic",
+    #                               "api_key": "sk-...",
+    #                               "model": "deepseek-v4-pro"},
+    #         }
+    #       }
+    #
+    # Switch via Django admin (edit JSON) or shell
+    # (`Project.objects.filter(id=335).update(llm_config=...)`). Takes
+    # effect on the next fire — no celery restart required because
+    # `_get_llm_config` reads this field every time a round starts.
+    llm_config = models.JSONField(
+        null=True,
+        blank=True,
+        default=None,
+        verbose_name="LLM provider override",
+        help_text=(
+            "sandbox-llm 切换配置。支持 {base_url, api_key, model} 单 profile "
+            "或 {active: name, profiles: {...}} 多 profile。空值走 AWS Secret / "
+            ".env fallback(保持 qwen3.5-plus)。Acceptance 独立,不受此字段影响。"
+        ),
+    )
+
     name = models.CharField(max_length=200, verbose_name="Project name")
     description = models.TextField(blank=True, verbose_name="Project description")
     status = models.CharField(
