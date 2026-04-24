@@ -1211,14 +1211,19 @@ class WorkspaceManager:
         with open(claude_md, "w", encoding="utf-8") as f:
             f.write(claude_content)
 
-        # peer-comm push: wire hooks via .claude/settings.local.json
+        # peer-comm push: wire hooks via .claude/settings.local.json.
+        # Use `template` (canonical role enum like "code-backend") instead
+        # of `role` (stripped lowercased agent_id like "agent-335-2-6cda2e")
+        # so shared-readonly-guard's `if [ "$ROLE" = "code-backend" ]` check
+        # matches. Fall back to `role` for legacy paths where template is
+        # empty (but read-only guard then defaults to deny-for-all).
         if os.environ.get("HIVECORE_PEER_PUSH", "1") != "0":
             try:
                 settings_dir = os.path.join(clone_path, ".claude")
                 os.makedirs(settings_dir, exist_ok=True)
                 settings = _build_peer_comm_settings(
                     agent_id=agent_id,
-                    agent_role=role,
+                    agent_role=template or role,
                 )
                 settings_path = os.path.join(
                     settings_dir, "settings.local.json",
