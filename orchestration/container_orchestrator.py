@@ -350,6 +350,39 @@ def _agent_workspace_path(orchestrator_self, agent_id: str) -> str:
     return mapping.get(agent_id) or "/workspace"
 
 
+class _PlanCritiqueDegradationTracker:
+    """Per-round counter; flips to degraded once fail rate > threshold.
+
+    Rationale: if half the plan-critique invocations return None (setup
+    failure, import error, missing ClaudeRunner, etc.) there is a
+    systemic problem and the round should skip plan-critique entirely
+    rather than block forever.
+
+    Thread-safety: orchestrator is single-event-loop; no lock needed.
+    """
+
+    def __init__(self, threshold: float = 0.5, min_samples: int = 4):
+        self.threshold = threshold
+        self.min_samples = min_samples
+        self._success = 0
+        self._failure = 0
+
+    def record(self, success: bool) -> None:
+        if success:
+            self._success += 1
+        else:
+            self._failure += 1
+
+    def is_degraded(self) -> bool:
+        total = self._success + self._failure
+        if total < self.min_samples:
+            return False
+        return (self._failure / total) > self.threshold
+
+    def stats(self) -> dict:
+        return {"success": self._success, "failure": self._failure}
+
+
 def _canonicalize_agent_id(aid: str) -> str:
     """Normalize agent id for fuzzy matching.
 
@@ -6657,6 +6690,8 @@ class ContainerOrchestrator:
         # Inject feedback into config
         self.config["acceptance_feedback"] = acceptance_feedback
         self.config["_incremental_round"] = True
+        # v126 T9: fresh tracker per fix round
+        self._plan_critique_tracker = _PlanCritiqueDegradationTracker()
 
         self.sse.on_progress(
             phase="fix_round",
@@ -7341,6 +7376,8 @@ class ContainerOrchestrator:
             if preserve_code:
                 # Delivery repos retain all pushed commits — no action needed
                 self.config["_incremental_round"] = True
+                # v126 T9: fresh tracker per fix round
+                self._plan_critique_tracker = _PlanCritiqueDegradationTracker()
                 logger.info("Incremental retry: delivery repos preserved")
             else:
                 self.config.pop("_incremental_round", None)
@@ -7352,6 +7389,8 @@ class ContainerOrchestrator:
                 self.workspace.cleanup()
             if preserve_code:
                 self.config["_incremental_round"] = True
+                # v126 T9: fresh tracker per fix round
+                self._plan_critique_tracker = _PlanCritiqueDegradationTracker()
                 logger.info("Incremental retry: preserving code on main branch")
             else:
                 self.config.pop("_incremental_round", None)
@@ -8862,8 +8901,13 @@ class ContainerOrchestrator:
                     )
                 },
             }
-            # v126 T7: plan-critique adversarial gate (R2+ only)
-            if _should_run_plan_critique(self.config, task_dict):
+            # v126 T7+T9: plan-critique adversarial gate with degradation check
+            tracker = getattr(self, "_plan_critique_tracker", None)
+            should_attempt = (
+                _should_run_plan_critique(self.config, task_dict)
+                and (tracker is None or not tracker.is_degraded())
+            )
+            if should_attempt:
                 passed_snap = self.config.get("_passed_reqs_snapshot", []) or []
                 playbook = self.config.get("_regression_playbook", []) or []
                 agent_repo = _agent_workspace_path(self, agent_id)
@@ -8875,15 +8919,27 @@ class ContainerOrchestrator:
                     regression_playbook=playbook,
                     agent_repo_path=agent_repo,
                 )
+                if tracker is not None:
+                    tracker.record(success=(adversarial is not None))
+                    if tracker.is_degraded():
+                        logger.warning(
+                            "[v126 T9] plan-critique DEGRADED "
+                            "(success=%d fail=%d); subsequent subtasks skip",
+                            tracker.stats()["success"],
+                            tracker.stats()["failure"],
+                        )
                 if adversarial is not None:
                     task_dict["description"] = _inject_plan_critique_result(
                         task_dict["description"], adversarial,
                     )
-                    # Annotate metadata for acceptance post-mortem
                     task_dict.setdefault("metadata", {})["plan_critique_verdict"] = \
                         adversarial.verdict
                     task_dict["metadata"]["plan_critique_iterations"] = \
                         str(adversarial.iterations)
+            elif _should_run_plan_critique(self.config, task_dict):
+                # Degraded: tag task so post-mortem can tell it's unreviewed
+                task_dict.setdefault("metadata", {})["plan_critique_verdict"] = \
+                    "degraded_skipped"
 
             agent_tasks_map.setdefault(agent_id, []).append(task_dict)
             # v115-2a: cache for redispatch on retry
