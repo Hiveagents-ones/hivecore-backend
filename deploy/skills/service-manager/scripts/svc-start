@@ -1,0 +1,46 @@
+#!/bin/bash
+# svc-start — friendly wrapper around svc.sh.
+#
+# Usage:
+#   svc-start <name> <port> <cwd> <cmd...>
+#
+# <name> is a logical label (shown in stdout / ignored by svc.sh).
+# <port> is the port the service listens on (used for PID tracking).
+# <cwd>  is the working directory for the command.
+# <cmd…> is the command to run, with any of its own flags appended.
+#
+# Examples:
+#   svc-start backend  3001 /workspace/backend  npm run start
+#   svc-start frontend 5173 /workspace/frontend npx vite preview --port 5173
+#
+# Idempotent: svc.sh's 'start' subcommand kills any existing process on
+# the port (via PID file or `ss`), then restarts. Safe to rerun.
+set -euo pipefail
+
+if [ $# -lt 4 ]; then
+    cat >&2 <<EOF
+Usage: svc-start <name> <port> <cwd> <cmd...>
+
+Examples:
+  svc-start backend  3001 /workspace/backend  npm run start
+  svc-start frontend 5173 /workspace/frontend npx vite preview --port 5173
+
+See also: svc status | svc logs <port> | svc stop <port>
+EOF
+    exit 2
+fi
+
+NAME="$1"
+PORT="$2"
+CWD="$3"
+shift 3
+
+SVC_SCRIPT="${SVC_SCRIPT:-/opt/skills/service-manager/scripts/svc.sh}"
+if [ ! -f "$SVC_SCRIPT" ]; then
+    echo "svc-start: $SVC_SCRIPT not found" >&2
+    exit 1
+fi
+
+echo "[svc-start] $NAME on port $PORT (cwd=$CWD)"
+cd "$CWD"
+exec bash "$SVC_SCRIPT" start "$@" --port "$PORT"
