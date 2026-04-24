@@ -430,7 +430,93 @@ def check_stale_executions() -> dict:
     if resolved:
         logger.info("[StaleExecution] Resolved %d stale executions", resolved)
 
-    return {"resolved": resolved, "checked": len(stale_rounds)}
+    # ── Orphan sweep (P3-10) ──────────────────────────────────
+    # A round older than 3h with status=running that the main loop
+    # above did not handle is almost certainly a celery-task orphan:
+    # worker got SIGKILL'd mid-poll, ECI may or may not still be
+    # alive, DB will never be updated by the dead task. Try one
+    # final OSS read; otherwise mark failed so the project isn't
+    # stuck in 'running' forever.
+    orphan_cutoff = timezone.now() - timedelta(hours=3)
+    orphan_rounds = ExecutionRound.objects.filter(
+        status="running",
+        updated_at__lt=orphan_cutoff,
+    ).exclude(
+        id__in=[r.id for r in stale_rounds],
+    ).select_related("project")
+
+    orphaned = 0
+    for execution_round in orphan_rounds:
+        execution_round_id = str(execution_round.id)
+        tenant_id = str(execution_round.tenant_id or "")
+        project_id = str(execution_round.project_id)
+
+        logger.warning(
+            "[OrphanSweep] Round %s running >3h with stale updated_at "
+            "(%s); attempting OSS recovery",
+            execution_round_id, execution_round.updated_at.isoformat(),
+        )
+
+        # Try one last OSS read in case the container finished but
+        # celery task death prevented the DB update.
+        result: dict = {}
+        try:
+            result = _read_container_result_cloud(
+                tenant_id, project_id, execution_round_id,
+            ) or {}
+        except Exception as exc:
+            logger.debug(
+                "[OrphanSweep] OSS read failed for %s: %s",
+                execution_round_id, exc,
+            )
+
+        if result:
+            logger.info(
+                "[OrphanSweep] Recovered round %s from OSS result",
+                execution_round_id,
+            )
+            try:
+                _update_execution_round(execution_round, result)
+            except Exception as exc:
+                logger.error(
+                    "[OrphanSweep] Update failed for %s: %s",
+                    execution_round_id, exc,
+                )
+                execution_round.status = "failed"
+                execution_round.error_message = (
+                    f"Orphan recovery failed: {exc}"
+                )[:500]
+                execution_round.completed_at = timezone.now()
+                execution_round.save()
+        else:
+            logger.warning(
+                "[OrphanSweep] No OSS result for %s — marking failed "
+                "(celery task orphaned)",
+                execution_round_id,
+            )
+            execution_round.status = "failed"
+            execution_round.error_message = (
+                "Celery task orphaned: round ran >3h with no updates "
+                "and no OSS final_result.json. Worker likely killed "
+                "mid-poll (SIGKILL during systemd restart)."
+            )
+            execution_round.completed_at = timezone.now()
+            execution_round.save(update_fields=[
+                "status", "error_message", "completed_at", "updated_at",
+            ])
+
+        orphaned += 1
+
+    if orphaned:
+        logger.info(
+            "[OrphanSweep] Resolved %d orphaned rounds", orphaned,
+        )
+
+    return {
+        "resolved": resolved,
+        "checked": len(stale_rounds),
+        "orphaned": orphaned,
+    }
 
 
 def _check_eci_container_done(container_group_id: str) -> bool:
