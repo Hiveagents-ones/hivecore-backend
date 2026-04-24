@@ -62,6 +62,15 @@ logger = logging.getLogger(__name__)
 # (with thinking), 24s 200 OK (without thinking); anthropic SDK 43min+
 # no return. Fix: force thinking=disabled via extra_body on every
 # AsyncMessages.create call.
+#
+# [v121-B-2] DeepSeek v4 Pro returns the SAME [thinking, text] content
+# shape by default, but _anthropic_model.py uses the SYNC client when
+# stream=False (to avoid httpx AsyncClient GC leaks in Celery prefork
+# workers) — so the async-only patch above misses every non-stream call.
+# Symptom on round 161 (DeepSeek): every Planning LLM call returned
+# empty error → "Planning LLM call failed: " and "phantom dep dropped
+# 14-23" because the parser got the thinking block as its only readable
+# output. Fix: extend the same patch to the sync Messages.create.
 try:
     from anthropic.resources.messages import AsyncMessages as _AsyncMessages
     _original_messages_create = _AsyncMessages.create
@@ -74,9 +83,23 @@ try:
         return await _original_messages_create(self, *args, **kwargs)
 
     _AsyncMessages.create = _v121b_no_thinking_create
+
+    # [v121-B-2] Sync path — used by _anthropic_model.py when stream=False
+    # (the majority of planning / consensus / per-req scoring calls).
+    from anthropic.resources.messages import Messages as _SyncMessages
+    _original_sync_messages_create = _SyncMessages.create
+
+    def _v121b_no_thinking_sync_create(self, *args, **kwargs):
+        if "thinking" not in kwargs:
+            extra = dict(kwargs.get("extra_body") or {})
+            extra.setdefault("thinking", {"type": "disabled"})
+            kwargs["extra_body"] = extra
+        return _original_sync_messages_create(self, *args, **kwargs)
+
+    _SyncMessages.create = _v121b_no_thinking_sync_create
     logger.info(
-        "[v121-B] anthropic AsyncMessages.create patched "
-        "(thinking=disabled via extra_body)",
+        "[v121-B] anthropic Messages.create patched (async+sync, "
+        "thinking=disabled via extra_body)",
     )
 except Exception as _v121b_exc:  # noqa: BLE001
     logger.warning(
