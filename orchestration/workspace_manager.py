@@ -86,7 +86,10 @@ def _build_peer_comm_settings(agent_id: str, agent_role: str) -> dict:
                 }],
             }],
             "PreToolUse": [{
-                "matcher": "Edit|Write",
+                # Bash added: round 152 UI designer used `mv` (a Bash tool
+                # call) to move /workspace/shared into frontend/shared,
+                # which slipped past an Edit|Write-only matcher.
+                "matcher": "Edit|Write|Bash",
                 "hooks": [{
                     "type": "command",
                     "command": (
