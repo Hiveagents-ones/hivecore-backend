@@ -21,9 +21,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from orchestration._plan_arbiter import (
+    ArbiterDecision,
     ParseResult,
+    arbitrate,
     parse_critic_output,
     parse_planner_output,
+    score_diff,
 )
 
 logger = logging.getLogger(__name__)
@@ -198,4 +201,277 @@ async def run_critic(
         ok=False,
         raw_text=(text2 or text),
         error=f"malformed_after_retry: {parsed2.error}",
+    )
+
+
+# ---------------------------------------------------------------------------
+# T6: Adversarial revision loop + root cause reporter
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class AdversarialResult:
+    """Result of a complete planner↔critic↔arbiter revision loop."""
+
+    verdict: str                                   # "pass" | "force_pass"
+    iterations: int                                # how many rounds ran
+    final_plan: dict                               # last planner output
+    final_critic: dict | None                      # last critic output (None on early planner fail)
+    decision_log: list[ArbiterDecision] = field(default_factory=list)
+    root_cause: dict | None = None                 # populated on force_pass
+
+
+def build_root_cause(
+    planner_last: dict,
+    critic_last: dict | None,
+    iterations: int,
+    failure_mode: str,
+) -> dict:
+    """Assemble root_cause JSON for force_pass archival.
+
+    Args:
+        planner_last (`dict`):
+            Planner's final valid output (may be empty if failure_mode is
+            planner_malformed).
+        critic_last (`dict | None`):
+            Critic's final output (may be None if critic never ran).
+        iterations (`int`):
+            Total iterations attempted.
+        failure_mode (`str`):
+            One of cap_exhausted, planner_malformed, critic_failed,
+            planner_hang.
+
+    Returns:
+        `dict`:
+            Root cause mapping with failure_mode, iterations, final_diff,
+            unresolved_counterexamples, planner_final_plan, and
+            critic_final_verdict.
+    """
+    planner_score = (planner_last or {}).get("self_score", {})
+    critic_score = (critic_last or {}).get("critic_score", {})
+    return {
+        "failure_mode": failure_mode,
+        "iterations": iterations,
+        "final_diff": score_diff(planner_score, critic_score),
+        "unresolved_counterexamples": list(
+            (critic_last or {}).get("counterexamples", [])
+        ),
+        "planner_final_plan": planner_last,
+        "critic_final_verdict": (critic_last or {}).get("verdict", "n/a"),
+    }
+
+
+async def _invoke_planner_with_retry(
+    planner_invoker: Any,
+    prompt: str,
+) -> ParseResult:
+    """Call planner; retry once on malformed output.
+
+    Args:
+        planner_invoker: Async callable(prompt_str) -> raw_llm_text.
+        prompt (`str`):
+            The planner prompt to send.
+
+    Returns:
+        `ParseResult`:
+            ParseResult with ok=True on success, ok=False after two failures.
+    """
+    raw = await planner_invoker(prompt)
+    r = parse_planner_output(raw or "")
+    if r.ok:
+        return r
+    logger.warning("[v126 T6] planner malformed (%s), retrying once", r.error)
+    raw2 = await planner_invoker(prompt)
+    r2 = parse_planner_output(raw2 or "")
+    return r2
+
+
+def _planner_prompt(
+    subtask_description: str,
+    passed_reqs_snapshot: list[dict],
+    prior_counterexamples: list[dict],
+) -> str:
+    """Build planner prompt including CEs to address from prior iteration.
+
+    Args:
+        subtask_description (`str`):
+            Full subtask text.
+        passed_reqs_snapshot (`list[dict]`):
+            Previously-passed requirements the planner must not break.
+        prior_counterexamples (`list[dict]`):
+            CEs from the previous critic iteration (empty on iter 1).
+
+    Returns:
+        `str`:
+            Formatted prompt string.
+    """
+    snap_lines = "\n".join(
+        f"- {e['req_id']}: {e.get('reason', '')[:80]}"
+        for e in passed_reqs_snapshot
+    ) or "(none)"
+    prior_block = ""
+    if prior_counterexamples:
+        ce_json = json.dumps(prior_counterexamples, ensure_ascii=False, indent=2)
+        prior_block = (
+            "\n\n## 上一轮 critic 攻击点 (你必须在 mitigations 里逐条消解)\n\n"
+            f"```json\n{ce_json}\n```\n"
+        )
+    return (
+        "[PLAN_CRITIQUE_REQUIRED]\n\n"
+        f"当前 subtask:\n{subtask_description}\n\n"
+        f"已通过的 requirements (攻击目标, 你不能破坏这些):\n{snap_lines}\n"
+        f"{prior_block}"
+        "按 CLAUDE.md `## 修复轮计划对抗` 段描述的 JSON 格式输出你的 plan。\n"
+        "只输出一个 JSON 块,不要 edit/write/bash。\n"
+    )
+
+
+async def run_adversarial_loop(
+    planner_invoker: Any,
+    critic_runner: Any,
+    cwd: str,
+    subtask_description: str,
+    passed_reqs_snapshot: list[dict],
+    regression_playbook: list[str],
+    cli_config: dict,
+    cap: int = 5,
+) -> AdversarialResult:
+    """Run planner↔critic↔arbiter loop until pass or force_pass.
+
+    Args:
+        planner_invoker:
+            Async callable(prompt_str) -> raw_llm_text.
+        critic_runner:
+            ClaudeRunner instance (or mock with .run() async method).
+        cwd (`str`):
+            Agent workspace path.
+        subtask_description (`str`):
+            Full description of the current subtask.
+        passed_reqs_snapshot (`list[dict]`):
+            Requirements already passing that must not be broken.
+        regression_playbook (`list[str]`):
+            Short list of historical break patterns.
+        cli_config (`dict`):
+            Keys: model, anthropic_api_key, anthropic_base_url,
+            disable_thinking.
+        cap (`int`, optional):
+            Maximum iterations before force_pass. Default 5.
+
+    Returns:
+        `AdversarialResult`:
+            Contains verdict ("pass"|"force_pass"), iteration count,
+            final plan/critic data, decision log, and root_cause on
+            force_pass.
+    """
+    planner_last: dict = {}
+    critic_last: dict | None = None
+    prior_ces: list[dict] = []
+    decision_log: list[ArbiterDecision] = []
+
+    for iter_idx in range(1, cap + 1):
+        # 1. Planner
+        planner_prompt = _planner_prompt(
+            subtask_description, passed_reqs_snapshot, prior_ces,
+        )
+        planner_parsed = await _invoke_planner_with_retry(
+            planner_invoker, planner_prompt,
+        )
+        if not planner_parsed.ok:
+            # Planner malformed after retry → force_pass immediately
+            rc = build_root_cause(
+                planner_last=planner_last,
+                critic_last=critic_last,
+                iterations=iter_idx,
+                failure_mode="planner_malformed",
+            )
+            return AdversarialResult(
+                verdict="force_pass",
+                iterations=iter_idx,
+                final_plan=planner_last,
+                final_critic=critic_last,
+                decision_log=decision_log,
+                root_cause=rc,
+            )
+        planner_last = planner_parsed.data
+
+        # 2. Critic
+        critic_prompt = build_critic_prompt(
+            subtask_description=subtask_description,
+            planner_output=planner_last,
+            passed_reqs_snapshot=passed_reqs_snapshot,
+            regression_playbook=regression_playbook,
+            prior_counterexamples=prior_ces,
+        )
+        critic_result = await run_critic(
+            runner=critic_runner,
+            cwd=cwd,
+            prompt=critic_prompt,
+            cli_config=cli_config,
+        )
+        if not critic_result.ok:
+            # Critic failure degrades to empty CEs + planner score so arbiter
+            # can still pass if diff is tight.
+            logger.warning(
+                "[v126 T6] critic failed at iter %d (%s); treating as no CE",
+                iter_idx, critic_result.error,
+            )
+            critic_last = {
+                "counterexamples": [],
+                "critic_score": planner_last.get("self_score", {}),
+                "verdict": "critic_failed",
+            }
+        else:
+            critic_last = critic_result.data
+
+        # 3. Arbiter
+        decision = arbitrate(
+            iter_idx=iter_idx,
+            planner_score=planner_last.get("self_score", {}),
+            critic_score=critic_last.get("critic_score", {}),
+            counterexamples=critic_last.get("counterexamples", []),
+            cap=cap,
+        )
+        decision_log.append(decision)
+
+        if decision.verdict == "pass":
+            return AdversarialResult(
+                verdict="pass",
+                iterations=iter_idx,
+                final_plan=planner_last,
+                final_critic=critic_last,
+                decision_log=decision_log,
+            )
+        if decision.verdict == "force_pass":
+            rc = build_root_cause(
+                planner_last=planner_last,
+                critic_last=critic_last,
+                iterations=iter_idx,
+                failure_mode="cap_exhausted",
+            )
+            return AdversarialResult(
+                verdict="force_pass",
+                iterations=iter_idx,
+                final_plan=planner_last,
+                final_critic=critic_last,
+                decision_log=decision_log,
+                root_cause=rc,
+            )
+
+        # 4. Feed CEs into next iteration for planner to address
+        prior_ces = critic_last.get("counterexamples", [])
+
+    # Unreachable: arbiter always returns a terminal verdict at iter == cap
+    rc = build_root_cause(
+        planner_last=planner_last,
+        critic_last=critic_last,
+        iterations=cap,
+        failure_mode="cap_exhausted",
+    )
+    return AdversarialResult(
+        verdict="force_pass",
+        iterations=cap,
+        final_plan=planner_last,
+        final_critic=critic_last,
+        decision_log=decision_log,
+        root_cause=rc,
     )
