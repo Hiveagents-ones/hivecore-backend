@@ -81,6 +81,34 @@ def test_parse_critic_empty_counterexamples():
     assert r.data["counterexamples"] == []
 
 
+def test_parse_planner_rejects_plan_as_string():
+    """Non-list plan must be rejected so retry fires."""
+    raw = ('{"plan": "just a string", "mitigations": {}, '
+           '"self_score": {"completeness":5,"break_risk":5,"complexity":5,"test_coverage":5}}')
+    r = parse_planner_output(raw)
+    assert not r.ok
+    assert "plan" in r.error.lower()
+
+
+def test_parse_planner_rejects_mitigations_as_null():
+    """Null mitigations must be rejected so retry fires."""
+    raw = ('{"plan": [], "mitigations": null, '
+           '"self_score": {"completeness":5,"break_risk":5,"complexity":5,"test_coverage":5}}')
+    r = parse_planner_output(raw)
+    assert not r.ok
+    assert "mitigations" in r.error.lower()
+
+
+def test_parse_planner_empty_plan_and_mitigations_are_valid():
+    """Empty list / empty dict are legal — those aren't malformed."""
+    raw = ('{"plan": [], "mitigations": {}, '
+           '"self_score": {"completeness":5,"break_risk":5,"complexity":5,"test_coverage":5}}')
+    r = parse_planner_output(raw)
+    assert r.ok
+    assert r.data["plan"] == []
+    assert r.data["mitigations"] == {}
+
+
 def test_parse_critic_drops_malformed_ce_entries():
     raw = (
         '{"counterexamples": ['

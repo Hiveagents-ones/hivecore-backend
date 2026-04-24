@@ -174,11 +174,11 @@ def parse_planner_output(raw: str) -> ParseResult:
     for required in ("plan", "mitigations", "self_score"):
         if required not in parsed:
             return ParseResult(ok=False, error=f"missing_field: {required}")
-    parsed["self_score"] = _normalize_score_dict(parsed.get("self_score"))
     if not isinstance(parsed.get("plan"), list):
-        parsed["plan"] = []
+        return ParseResult(ok=False, error="plan_not_list")
     if not isinstance(parsed.get("mitigations"), dict):
-        parsed["mitigations"] = {}
+        return ParseResult(ok=False, error="mitigations_not_dict")
+    parsed["self_score"] = _normalize_score_dict(parsed.get("self_score"))
     parsed.setdefault("brainstorm", "")
     parsed.setdefault("spec", "")
     return ParseResult(ok=True, data=parsed)
