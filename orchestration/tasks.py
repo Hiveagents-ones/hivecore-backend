@@ -3238,18 +3238,51 @@ def _get_llm_config(project) -> dict:
     """Extract LLM configuration for agent containers.
 
     Priority: project-level config > AWS Secret (sandbox-llm) > env vars.
+
+    The project-level override supports two shapes:
+
+    1. **Single profile** — dict with ``base_url`` / ``api_key`` / ``model``:
+
+        .. code-block:: python
+
+            {"base_url": "...", "api_key": "...", "model": "deepseek-v4-pro"}
+
+    2. **Multi-profile** — ``{"active": "<name>", "profiles": {<name>: {...}}}``.
+       The active profile is resolved and its fields used. Inactive profiles
+       are preserved in DB, so switching is just changing the ``active`` key
+       — no config loss, no need to re-paste API keys.
     """
     config = {}
 
     # 1. Project-level override (if the model has this field)
     project_config = getattr(project, "llm_config", None) or {}
     if isinstance(project_config, dict):
-        if project_config.get("api_key"):
-            config["anthropic_api_key"] = project_config["api_key"]
-        if project_config.get("base_url"):
-            config["anthropic_base_url"] = project_config["base_url"]
-        if project_config.get("model"):
-            config["model"] = project_config["model"]
+        # Multi-profile shape: pick the active one.
+        if (
+            "profiles" in project_config
+            and isinstance(project_config.get("profiles"), dict)
+        ):
+            active_name = project_config.get("active", "")
+            profile = (
+                project_config["profiles"].get(active_name, {})
+                if active_name
+                else {}
+            )
+        else:
+            # Single-profile shape (legacy / simple use)
+            profile = project_config
+
+        if isinstance(profile, dict):
+            if profile.get("api_key"):
+                config["anthropic_api_key"] = profile["api_key"]
+            if profile.get("base_url"):
+                config["anthropic_base_url"] = profile["base_url"]
+            if profile.get("model"):
+                config["model"] = profile["model"]
+            # Optional: separate auth_token for providers that use it
+            # (e.g. DashScope uses both API_KEY and AUTH_TOKEN).
+            if profile.get("auth_token"):
+                config["anthropic_auth_token"] = profile["auth_token"]
 
     if config:
         return config

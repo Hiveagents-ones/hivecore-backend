@@ -31,9 +31,46 @@ class AgentAdmin(admin.ModelAdmin):
 
 @admin.register(Project)
 class ProjectAdmin(admin.ModelAdmin):
-    list_display = ["name", "status", "member_count", "progress", "total_cost", "created_at"]
+    list_display = [
+        "name", "status", "member_count", "progress", "total_cost",
+        "llm_active_profile", "created_at",
+    ]
     search_fields = ["name", "description"]
     list_filter = ["status", "created_at"]
+    fieldsets = (
+        (None, {"fields": ("tenant", "name", "description", "status", "phase")}),
+        ("Team & Progress", {
+            "fields": (
+                "member_count", "run_time", "credits_usage", "total_cost",
+                "progress",
+            ),
+        }),
+        ("LLM Provider Override", {
+            "fields": ("llm_config",),
+            "description": (
+                "sandbox-llm 切换配置。支持单 profile 或多 profile 格式 "
+                "(见字段 help_text)。空值走 AWS Secret / .env fallback。"
+                "Acceptance 独立。改动立即生效,无需重启 celery。"
+            ),
+        }),
+        ("Deliverable", {
+            "fields": ("artifact_type", "deployment_topology", "deliverables"),
+            "classes": ("collapse",),
+        }),
+    )
+    readonly_fields = ()
+
+    def llm_active_profile(self, obj):
+        """Return the name of the active LLM profile (or '(default)' if
+        no override)."""
+        cfg = getattr(obj, "llm_config", None) or {}
+        if not isinstance(cfg, dict) or not cfg:
+            return "(default)"
+        if "profiles" in cfg:
+            return cfg.get("active", "(profiles defined, none active)")
+        # Single-profile shape — show model name as label
+        return cfg.get("model", "(custom)")
+    llm_active_profile.short_description = "LLM"
 
 
 @admin.register(Conversation)
