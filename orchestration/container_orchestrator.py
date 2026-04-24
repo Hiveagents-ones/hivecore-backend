@@ -18203,14 +18203,21 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
             _fallback_port = int(drift_key.split("_", 1)[1])
         except (ValueError, IndexError):
             _fallback_port = None
-        await asyncio.sleep(60)
-        # v116-4a: startup grace period - first 300s skip probe
-        # (agents still booting; probes produce noise like v115 18x false ESC)
-        _GRACE_SEC = 300
+        # v119.6: post-verify sleep raised 60 → 300. Node/Spring Boot cold
+        # starts + npm install + build often exceed 60s; short sleep caused
+        # round 154 style "every 60s ESC storm" (14 repeats in 14min).
+        _post_verify_sleep = int(
+            os.environ.get("SUPERVISOR_POST_VERIFY_SEC", "300"),
+        )
+        await asyncio.sleep(_post_verify_sleep)
+        # v119.6: startup grace 300 → 600 (env-configurable). Spring Boot /
+        # Maven / Vite cold-start routinely exceed 5min; 10min fits >95%
+        # of framework boot envelopes without masking genuinely dead ports.
+        _GRACE_SEC = int(os.environ.get("SUPERVISOR_GRACE_SEC", "600"))
         _start_ts = getattr(orchestrator, "_eci_start_ts", None)
         if _start_ts is not None and (time.time() - _start_ts) < _GRACE_SEC:
             logger.debug(
-                "[v116-4a] in startup grace (%.0fs < %ds), skip probe %s %s",
+                "[Supervisor] in startup grace (%.0fs < %ds), skip probe %s %s",
                 time.time() - _start_ts, _GRACE_SEC, agent_id, drift_key,
             )
             return
@@ -18237,18 +18244,26 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
             return
         actual_ports = _listening_ports()
         if expected_port not in actual_ports:
+            # v119.6: exponential backoff on repeated ESC to avoid log
+            # storm (round 154 saw 14 identical ESC lines in 14min).
+            _esc_count_key = (agent_id, drift_key, "esc_count")
+            _n = drift_counts.get(_esc_count_key, 0) + 1
+            drift_counts[_esc_count_key] = _n
+            # Backoff schedule: 1→0s, 2→120s, 3→300s, 4+→600s extra delay
+            # before clearing escalated (so next detection can re-fire).
+            _extra = [0, 120, 300, 600][min(_n - 1, 3)]
             logger.error(
-                "[Supervisor post-verify ESC] %s lied about %s — "
-                "port %d still not listening 60s after escalation. "
-                "Clearing escalated/sent_hints to allow immediate "
-                "re-escalation on next detection.",
-                agent_id, drift_key, expected_port,
+                "[Supervisor post-verify ESC #%d] %s lied about %s — "
+                "port %d still not listening %ds after escalation. "
+                "Holding escalated for +%ds before re-fire.",
+                _n, agent_id, drift_key, expected_port,
+                _post_verify_sleep, _extra,
             )
-            # v110.1: leave drift_counts as-is (already >= threshold)
+            if _extra > 0:
+                await asyncio.sleep(_extra)
+            # leave drift_counts[(agent_id, drift_key)] as-is (>= threshold)
             # so next detection IMMEDIATELY re-escalates rather than
-            # re-climbing from 0. During this 60s window, any
-            # detection hits were suppressed by the `key in escalated`
-            # gate in _push, so the counter has not changed.
+            # re-climbing from 0.
             escalated.discard((agent_id, drift_key))
             sent_hints.pop((agent_id, drift_key), None)
         else:
@@ -18257,6 +18272,8 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
                 "resolved port %d",
                 agent_id, expected_port,
             )
+            # Success resets ESC counter
+            drift_counts.pop((agent_id, drift_key, "esc_count"), None)
 
     async def _escalate_to_task(
         agent_id: str, drift_key: str, hint: str,

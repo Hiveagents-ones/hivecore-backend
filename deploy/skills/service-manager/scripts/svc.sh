@@ -105,7 +105,8 @@ cmd_status() {
     else
         # Show all tracked services
         echo "Tracked services:"
-        for pidfile in "$PIDDIR"/*.pid 2>/dev/null; do
+        shopt -s nullglob
+        for pidfile in "$PIDDIR"/*.pid; do
             [ -f "$pidfile" ] || continue
             local p=$(basename "$pidfile" .pid)
             local pid=$(cat "$pidfile")
