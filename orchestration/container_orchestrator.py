@@ -6692,6 +6692,10 @@ class ContainerOrchestrator:
         self.config["_incremental_round"] = True
         # v126 T9: fresh tracker per fix round
         self._plan_critique_tracker = _PlanCritiqueDegradationTracker()
+        # v126 T10: load regression playbook for plan-critique
+        from orchestration._regression_playbook import load_playbook
+        override = self.config.get("regression_playbook_path")
+        self.config["_regression_playbook"] = load_playbook(override)
 
         self.sse.on_progress(
             phase="fix_round",
@@ -7378,6 +7382,10 @@ class ContainerOrchestrator:
                 self.config["_incremental_round"] = True
                 # v126 T9: fresh tracker per fix round
                 self._plan_critique_tracker = _PlanCritiqueDegradationTracker()
+                # v126 T10: load regression playbook for plan-critique
+                from orchestration._regression_playbook import load_playbook
+                override = self.config.get("regression_playbook_path")
+                self.config["_regression_playbook"] = load_playbook(override)
                 logger.info("Incremental retry: delivery repos preserved")
             else:
                 self.config.pop("_incremental_round", None)
@@ -7391,6 +7399,10 @@ class ContainerOrchestrator:
                 self.config["_incremental_round"] = True
                 # v126 T9: fresh tracker per fix round
                 self._plan_critique_tracker = _PlanCritiqueDegradationTracker()
+                # v126 T10: load regression playbook for plan-critique
+                from orchestration._regression_playbook import load_playbook
+                override = self.config.get("regression_playbook_path")
+                self.config["_regression_playbook"] = load_playbook(override)
                 logger.info("Incremental retry: preserving code on main branch")
             else:
                 self.config.pop("_incremental_round", None)
