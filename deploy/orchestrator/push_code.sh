@@ -195,6 +195,15 @@ if [ -d /opt/skills ]; then
     cp -r /opt/skills/* /home/node/.claude/skills/
     echo "[Orchestrator] Skills installed: $(ls /home/node/.claude/skills | tr '\n' ' ')"
 fi
+# Wire service-manager onto $PATH so agents can call `svc` and `svc-start`
+# without knowing the full skill script path. Both symlinks no-op if the
+# target already exists (bundle reinstall idempotent).
+if [ -f /opt/skills/service-manager/scripts/svc.sh ]; then
+    sudo chmod +x /opt/skills/service-manager/scripts/svc.sh /opt/skills/service-manager/scripts/svc-start 2>/dev/null || true
+    sudo ln -sf /opt/skills/service-manager/scripts/svc.sh   /usr/local/bin/svc
+    [ -f /opt/skills/service-manager/scripts/svc-start ] && sudo ln -sf /opt/skills/service-manager/scripts/svc-start /usr/local/bin/svc-start
+    echo "[Orchestrator] svc / svc-start installed on \$PATH"
+fi
 if [ -n "$CODE_BUNDLE_URL" ]; then
     echo "[Orchestrator] Hot-code update: $CODE_BUNDLE_URL"
     BUNDLE_TMP="/tmp/_code_bundle.tar.gz"
