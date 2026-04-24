@@ -23,6 +23,7 @@ PLAN_GUIDANCE = """\
 from ._base import (
     SECTION_FRONTEND_API,
     SECTION_GIT,
+    SECTION_MULTIMODAL,
     SECTION_NETWORK,
     SECTION_REFLECTION,
     SECTION_WORKFLOW,
@@ -87,11 +88,14 @@ CLAUDE_MD = """\
 - 没有创建与已有组件功能重复的文件
 
 {network}
+{multimodal}
 {reflection}
 {workflow}
 {git}
 """.replace(
     "{network}", SECTION_NETWORK,
+).replace(
+    "{multimodal}", SECTION_MULTIMODAL,
 ).replace(
     "{reflection}", SECTION_REFLECTION,
 ).replace(

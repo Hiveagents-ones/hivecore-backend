@@ -126,6 +126,16 @@ class ExecutionRound(TenantModelMixin):
         help_text='Last time ECS container cost was billed (for periodic billing)',
     )
 
+    # ============ Bundle pinning ============
+    # Pin this round to a specific BundleRelease.version. Empty = use
+    # current production release (BundleRelease.objects.filter(tier=production,
+    # is_current=True)). Populated by test fire scripts to isolate beta/
+    # experimental bundles without affecting production rounds.
+    bundle_version = models.CharField(
+        max_length=64, blank=True, default='',
+        help_text='BundleRelease.version to pin this round to (empty=current production)',
+    )
+
     # Metadata
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -1101,3 +1111,92 @@ class PreviewService(models.Model):
             "credentials": creds,
             "description": self.metadata.get("description", ""),
         }
+
+
+class BundleRelease(models.Model):
+    """A named orchestrator code bundle registered for deploy.
+
+    Replaces the CODE_BUNDLE_URL env-file approach. Bundles are registered
+    here by ops/CI; Celery tasks read the URL at round-launch time via
+    ``orchestration.bundle_resolver.resolve_bundle_url``. This decouples
+    bundle-version switching from systemd restarts (which previously
+    killed in-flight ``execute_project_a2a`` tasks — see
+    ``bundle_fire_and_forget_deploy.md`` memory).
+
+    Tiers:
+      * ``production`` — the default bundle used by rounds without an
+        explicit pin.  At most one per tier may have ``is_current=True``.
+      * ``beta`` — fire-and-forget test bundles. Multiple betas may
+        coexist; pin a round via ``ExecutionRound.bundle_version``.
+      * ``experimental`` — for one-off / canary bundles, not meant to
+        stay around.
+      * ``retired`` — historical, kept for audit.
+    """
+
+    class Tier(models.TextChoices):
+        PRODUCTION = 'production', 'Production'
+        BETA = 'beta', 'Beta'
+        EXPERIMENTAL = 'experimental', 'Experimental'
+        RETIRED = 'retired', 'Retired'
+
+    version = models.CharField(
+        max_length=64, unique=True,
+        help_text='Bundle version identifier, e.g. "v119.3" or "v119.3-beta"',
+    )
+    url = models.URLField(
+        max_length=512,
+        help_text='OSS (or S3) URL to the bundle tarball',
+    )
+    tier = models.CharField(
+        max_length=16, choices=Tier.choices, default=Tier.BETA,
+    )
+    is_current = models.BooleanField(
+        default=False,
+        help_text='Marks the default bundle within its tier. '
+                  'Only one row per tier may have is_current=True.',
+    )
+    description = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(
+                fields=['tier', 'is_current'],
+                name='execution_b_tier_f_current_idx',
+            ),
+        ]
+        constraints = [
+            # At most one is_current=True per tier. Using UniqueConstraint
+            # with a condition lets multiple is_current=False rows coexist.
+            models.UniqueConstraint(
+                fields=['tier'],
+                condition=models.Q(is_current=True),
+                name='bundle_one_current_per_tier',
+            ),
+        ]
+
+    def __str__(self):
+        marker = ' *' if self.is_current else ''
+        return f'{self.version} [{self.tier}]{marker}'
+
+    def promote(self, to_tier: str = Tier.PRODUCTION) -> None:
+        """Atomically mark this bundle as current within ``to_tier``.
+
+        Any existing is_current row in the target tier is demoted to
+        is_current=False (retains its tier).  This bundle is moved to
+        ``to_tier`` and marked current.
+        """
+        from django.db import transaction
+        with transaction.atomic():
+            (
+                BundleRelease.objects
+                .select_for_update()
+                .filter(tier=to_tier, is_current=True)
+                .exclude(pk=self.pk)
+                .update(is_current=False)
+            )
+            self.tier = to_tier
+            self.is_current = True
+            self.save(update_fields=['tier', 'is_current', 'updated_at'])

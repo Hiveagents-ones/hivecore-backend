@@ -1,20 +1,56 @@
-from django.contrib import admin
+from django.contrib import admin, messages
 from .models import (
-    ExecutionRound,
     AgentSelectionDecision,
+    BundleRelease,
     ExecutionArtifact,
     ExecutionLog,
     ExecutionProgress,
+    ExecutionRound,
 )
 
 
 @admin.register(ExecutionRound)
 class ExecutionRoundAdmin(admin.ModelAdmin):
-    list_display = ['id', 'project', 'round_number', 'status', 'started_at', 'completed_at', 'total_tokens']
-    list_filter = ['status', 'created_at']
-    search_fields = ['project__name', 'celery_task_id']
+    list_display = ['id', 'project', 'round_number', 'status', 'bundle_version', 'started_at', 'completed_at', 'total_tokens']
+    list_filter = ['status', 'bundle_version', 'created_at']
+    search_fields = ['project__name', 'celery_task_id', 'bundle_version']
     readonly_fields = ['id', 'created_at', 'updated_at']
     ordering = ['-created_at']
+
+
+@admin.register(BundleRelease)
+class BundleReleaseAdmin(admin.ModelAdmin):
+    list_display = ['version', 'tier', 'is_current', 'url', 'updated_at']
+    list_filter = ['tier', 'is_current']
+    search_fields = ['version', 'url']
+    readonly_fields = ['created_at', 'updated_at']
+    actions = ['promote_to_production', 'retire']
+
+    @admin.action(description='Promote selected to production (is_current=True)')
+    def promote_to_production(self, request, queryset):
+        if queryset.count() != 1:
+            self.message_user(
+                request,
+                'Select exactly one bundle to promote.',
+                level=messages.ERROR,
+            )
+            return
+        release = queryset.first()
+        release.promote(BundleRelease.Tier.PRODUCTION)
+        self.message_user(
+            request,
+            f'{release.version} is now the current production bundle.',
+            level=messages.SUCCESS,
+        )
+
+    @admin.action(description='Retire selected (tier=retired, is_current=False)')
+    def retire(self, request, queryset):
+        queryset.update(tier=BundleRelease.Tier.RETIRED, is_current=False)
+        self.message_user(
+            request,
+            f'Retired {queryset.count()} bundle(s).',
+            level=messages.SUCCESS,
+        )
 
 
 @admin.register(AgentSelectionDecision)

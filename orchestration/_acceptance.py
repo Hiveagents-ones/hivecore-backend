@@ -1935,7 +1935,8 @@ class AcceptanceValidator:
             )
 
         logger.info(
-            "Acceptance result: score=%s, status=%s, per_req=%d",
+            "Acceptance result: round=%s score=%s status=%s per_req=%d",
+            self.config.get("_current_round", 1),
             acceptance.get("score"),
             acceptance.get("status"),
             len(acceptance.get("per_requirement", {})),
@@ -4433,7 +4434,8 @@ const {{ chromium }} = require('playwright');
                 }
 
             logger.info(
-                "Acceptance scored via tool_use: score=%s, status=%s",
+                "Acceptance scored via tool_use: round=%s score=%s status=%s",
+                self.config.get("_current_round", 1),
                 data.get("score"), data.get("status"),
             )
 

@@ -101,6 +101,28 @@ git push origin main
 ```
 """
 
+SECTION_MULTIMODAL = """\
+## 媒体资产生成（图片 / 视频 / 音频）
+
+容器已挂载 `multimodal` MCP，提供以下能力：
+
+- **图片生成** → `mcp__multimodal__text_to_image(prompt, size="1200x630")`
+  适用场景：OG image / 分享卡片 / hero 图 / banner / 头像 / 封面
+- **视频生成** → `mcp__multimodal__generate_video(prompt, duration)`
+  适用场景：落地页背景动画 / 产品演示
+- **音频 / TTS** → `mcp__multimodal__text_to_audio(text, voice)`
+  适用场景：语音引导 / 无障碍播报 / 背景音
+
+**禁止**的做法：
+- ❌ 用 `Write` 工具直接写 `.png` / `.jpg` / `.mp4` 二进制字节（LLM 无法生成合法字节流，DashScope 图像模型会拒尺寸 < 10px）
+- ❌ 生成纯色 / 1x1 占位也不要走模型，直接写 SVG 文本
+
+**选择原则**：
+- 需要**真实图像内容**（如实际产品渲染图、背景图）→ `mcp__multimodal__text_to_image`
+- 需要**占位 / 图标 / 简单几何**（如 favicon、按钮图标、分割线）→ 用 SVG heredoc 直接写
+- 已有设计稿 PNG → 直接 `cp` 到 `public/`，不重新生成
+"""
+
 SECTION_PEER_COMM = """\
 ## 团队协作（API 契约）
 

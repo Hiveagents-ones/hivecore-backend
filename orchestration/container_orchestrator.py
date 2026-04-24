@@ -4335,10 +4335,22 @@ class ContainerOrchestrator:
         os.makedirs(mcp_work_dir, exist_ok=True)
 
         if self._sidecar_mode:
-            # MCP Agent is not available as a sidecar container;
-            # skip silently.  Agents can still install MCP servers
-            # via the dynamic install protocol.
-            logger.info("[MCP Agent] Skipped in sidecar mode")
+            # MCP Agent is not launched when sidecars are used: the ECI
+            # multi-container launcher pre-allocates containers in
+            # create_container_group and does not support appending a
+            # 4th container at runtime. Work agents therefore cannot
+            # use ask_peer('mcp-agent', ...) to request new MCPs — the
+            # "dynamic install protocol" prompt that depends on
+            # peers['mcp-agent'] is also suppressed (see
+            # _build_identity_prompt). Agents are limited to the
+            # MCPs baked into MCP_CONFIG env at container-group
+            # creation time (peer-comm, reflection, playwright,
+            # multimodal, mcp-metaso).
+            logger.warning(
+                "[MCP Agent] Skipped in sidecar mode — agents cannot "
+                "dynamically install new MCPs this round. Fix requires "
+                "adding mcp-agent as a 4th sidecar in ECI launcher.",
+            )
             return None
 
         try:
@@ -8377,12 +8389,26 @@ class ContainerOrchestrator:
         # Start the dedicated MCP Agent AFTER work agents so that the
         # port allocation order matches the pre-computation above.
         # Work agents can reach it via ask_peer("mcp-agent", ...).
+        logger.info(
+            "MCP Agent: dispatching _start_mcp_agent "
+            "(work_agents=%d, port_map=%s)",
+            len(ready_agents), list(agent_port_map.keys()),
+        )
         try:
-            await self._start_mcp_agent(agent_port_map, llm_config)
-        except Exception as exc:
-            logger.warning(
-                "MCP Agent startup failed (non-fatal): %s. "
-                "Continuing without MCP Agent.", exc,
+            mcp_agent_result = await self._start_mcp_agent(
+                agent_port_map, llm_config,
+            )
+            logger.info(
+                "MCP Agent: _start_mcp_agent returned %r "
+                "(None = startup failed silently inside)",
+                mcp_agent_result,
+            )
+        except Exception:
+            # logger.exception emits the full traceback so the root
+            # cause is visible in ECI stdout — previous logger.warning
+            # with %s on exc silently ate container-level errors.
+            logger.exception(
+                "MCP Agent: _start_mcp_agent raised — continuing without"
             )
 
         # --- Phase B.5: Planning (from consensus or standalone) ---

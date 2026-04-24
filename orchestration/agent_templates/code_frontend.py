@@ -28,6 +28,7 @@ PLAN_GUIDANCE = """\
 from ._base import (
     SECTION_FRONTEND_API,
     SECTION_GIT,
+    SECTION_MULTIMODAL,
     SECTION_NETWORK,
     SECTION_PEER_COMM,
     SECTION_REFLECTION,
@@ -78,6 +79,7 @@ CLAUDE_MD = """\
 {network}
 {service_mgmt}
 {frontend_api}
+{multimodal}
 {reflection}
 {workflow}
 {git}
@@ -88,6 +90,8 @@ CLAUDE_MD = """\
     "{frontend_api}", SECTION_FRONTEND_API,
 ).replace(
     "{service_mgmt}", SECTION_SERVICE_MGMT,
+).replace(
+    "{multimodal}", SECTION_MULTIMODAL,
 ).replace(
     "{reflection}", SECTION_REFLECTION,
 ).replace(

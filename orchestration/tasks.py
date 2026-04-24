@@ -920,10 +920,12 @@ async def _launch_orchestrator_eci(
         ("KEEP_ALIVE", os.environ.get("KEEP_ALIVE", "")),
     ]
 
-    # Hot-code bundle: overlay code at container start (skip image rebuild)
-    # Read from .env directly if not in os.environ (celery worker may
-    # not inherit all vars from dotenv).
-    code_bundle_url = os.environ.get("CODE_BUNDLE_URL", "")
+    # Hot-code bundle: overlay code at container start (skip image rebuild).
+    # Resolved via DB-backed BundleRelease registry so fire-and-forget tests
+    # can pin beta bundles per-round without touching systemd env files.
+    # Falls back to legacy CODE_BUNDLE_URL env var / dotenv if DB empty.
+    from .bundle_resolver import resolve_bundle_url
+    code_bundle_url = resolve_bundle_url(execution_round_id)
     if not code_bundle_url:
         try:
             from dotenv import dotenv_values
