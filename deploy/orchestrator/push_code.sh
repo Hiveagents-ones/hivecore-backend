@@ -1,21 +1,56 @@
 #!/bin/bash
-# push_code.sh — Package orchestrator code and upload to OSS.
+# push_code.sh — Package orchestrator code, upload to OSS, register in
+# the BundleRelease table on aliyun-hivecore.
 #
 # Usage:
-#   ./deploy/orchestrator/push_code.sh [version]
+#   ./deploy/orchestrator/push_code.sh [version] [--tier beta|production|experimental] [--promote] [--no-register]
 #
 # The version defaults to the current git short hash.
-# After upload, set CODE_BUNDLE_URL in the backend .env to enable
-# hot-code updates for new ECI containers:
+# Default tier: beta (safe — does not affect production rounds).
+# --promote marks the new release is_current=True within its tier
+#   (atomically demotes any existing current row in that tier).
+# --no-register skips the SSH → Django step (local / offline builds).
 #
-#   CODE_BUNDLE_URL=https://pro-hive.oss-cn-hangzhou-internal.aliyuncs.com/code-bundles/orchestrator-<version>.tar.gz
+# After a successful push, the script prints a ready-to-run fire-round
+# snippet that pins the test round to this bundle via
+# ExecutionRound.bundle_version. No systemd restart required.
 #
-# This replaces the full image rebuild flow for pure-code changes.
+# Env overrides:
+#   PUSH_AGENT_SRC       — path to agent/ source (worktree override)
+#   ALIYUN_SSH_HOST      — ssh host for DB registration (default: aliyun-hivecore)
+#   HIVECORE_BACKEND_DIR — remote path to the backend repo
+#                          (default: /opt/hivecore-backend)
+#   HIVECORE_PYTHON      — remote interpreter
+#                          (default: /opt/miniconda3/envs/venv-uv/bin/python)
 
 set -euo pipefail
 cd "$(dirname "$0")/../.."   # → backend/
 
-VERSION="${1:-$(git rev-parse --short HEAD)}"
+TIER="beta"
+PROMOTE="0"
+REGISTER="1"
+VERSION=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --tier)
+            TIER="$2"; shift 2 ;;
+        --promote)
+            PROMOTE="1"; shift ;;
+        --no-register)
+            REGISTER="0"; shift ;;
+        --*)
+            echo "Unknown option: $1" >&2; exit 2 ;;
+        *)
+            if [ -z "$VERSION" ]; then
+                VERSION="$1"
+            else
+                echo "Unexpected positional arg: $1" >&2; exit 2
+            fi
+            shift ;;
+    esac
+done
+VERSION="${VERSION:-$(git rev-parse --short HEAD)}"
 BUNDLE="orchestrator-${VERSION}.tar.gz"
 TMP_DIR=$(mktemp -d)
 
@@ -262,9 +297,80 @@ INTERNAL_URL="https://pro-hive.oss-cn-hangzhou-internal.aliyuncs.com/code-bundle
 echo ""
 echo "=== Done ==="
 echo "Bundle URL (internal): $INTERNAL_URL"
+
+# ── Register in DB (BundleRelease table on aliyun-hivecore) ───
+SSH_HOST="${ALIYUN_SSH_HOST:-aliyun-hivecore}"
+BACKEND_DIR="${HIVECORE_BACKEND_DIR:-/opt/hivecore-backend}"
+PYTHON_BIN="${HIVECORE_PYTHON:-/opt/miniconda3/envs/venv-uv/bin/python}"
+
+if [ "$REGISTER" = "1" ]; then
+    echo ""
+    echo "=== Registering BundleRelease on $SSH_HOST ==="
+    echo "  version=$VERSION  tier=$TIER  promote=$PROMOTE"
+
+    # Pipe a Python script via stdin to manage.py shell (handles
+    # indentation and multi-line constructs cleanly, unlike -c).
+    REG_OK=0
+    ssh "$SSH_HOST" "cd $BACKEND_DIR && $PYTHON_BIN manage.py shell" <<PYEOF && REG_OK=1
+from execution.models import BundleRelease
+release, created = BundleRelease.objects.update_or_create(
+    version="$VERSION",
+    defaults={
+        "url": "$INTERNAL_URL",
+        "tier": "$TIER",
+        "description": "Auto-registered by push_code.sh",
+    },
+)
+print(("created " if created else "updated ") + repr(release))
+promote = "$PROMOTE" == "1"
+if promote:
+    release.promote("$TIER")
+    print("promoted: now is_current=True within tier=$TIER")
+else:
+    print("not promoted (is_current=" + str(release.is_current) + ")")
+PYEOF
+
+    if [ "$REG_OK" = "0" ]; then
+        echo "WARNING: DB registration failed — bundle is uploaded but not"
+        echo "in the BundleRelease table. Register manually:"
+        echo "  ssh $SSH_HOST 'cd $BACKEND_DIR && $PYTHON_BIN manage.py shell'"
+        echo "  >>> from execution.models import BundleRelease"
+        echo "  >>> BundleRelease.objects.create(version='$VERSION',"
+        echo "  ...                               url='$INTERNAL_URL',"
+        echo "  ...                               tier='$TIER')"
+    fi
+else
+    echo ""
+    echo "(--no-register: skipping DB registration)"
+fi
+
 echo ""
-echo "To activate, set on the backend server:"
-echo "  echo 'CODE_BUNDLE_URL=$INTERNAL_URL' >> /opt/hivecore-backend/.env"
-echo "  sudo systemctl restart hivecore-celery"
+echo "=== Fire-and-forget test round (pin this bundle) ==="
+cat <<EOF
+  ssh $SSH_HOST "cd $BACKEND_DIR && $PYTHON_BIN manage.py shell -c '
+from api.models import Project
+from execution.models import ExecutionRound, ExecutionProgress
+from orchestration.tasks import execute_project_a2a
+p = Project.objects.get(id=<project_id>)  # e.g. 335
+last = ExecutionRound.objects.filter(project=p).order_by(\"-round_number\").first()
+er = ExecutionRound.objects.create(
+    tenant=p.tenant, project=p,
+    round_number=(last.round_number + 1) if last else 1,
+    requirement_text=(p.description or \"\")[:2000],
+    options={\"max_rounds\":2, \"parallel\":True, \"pr_mode\":False, \"skip_validation\":False, \"edit_mode\":False},
+    status=\"pending\",
+    bundle_version=\"$VERSION\",   # ← DB pin, no systemd restart needed
+)
+ExecutionProgress.objects.create(execution_round=er, current_phase=\"queued\", total_requirements=1)
+print(\"ROUND_ID=\" + str(er.id) + \" TASK=\" + execute_project_a2a.apply_async(args=[str(er.id)]).id)
+'"
+EOF
+
+if [ "$PROMOTE" = "1" ] && [ "$TIER" = "production" ]; then
+    echo ""
+    echo "⚠️  This bundle is now the PRODUCTION default (is_current=True)."
+    echo "   All new rounds without an explicit bundle_version pin will"
+    echo "   use it at their next launch. Running rounds are unaffected."
+fi
 
 rm -f "/tmp/$BUNDLE"
