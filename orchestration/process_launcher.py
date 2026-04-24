@@ -156,6 +156,7 @@ class ProcessLauncher:
             env["ANTHROPIC_BASE_URL"] = anthropic_base_url
         if anthropic_auth_token:
             env["ANTHROPIC_AUTH_TOKEN"] = anthropic_auth_token
+        env["HIVECORE_PEER_PUSH"] = os.environ.get("HIVECORE_PEER_PUSH", "1")
         if model:
             env["CLAUDE_CODE_MODEL"] = model
         if team_peers:

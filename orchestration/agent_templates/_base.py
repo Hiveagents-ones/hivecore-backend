@@ -102,16 +102,38 @@ git push origin main
 """
 
 SECTION_PEER_COMM = """\
-## 团队协作（API 协商）
+## 团队协作（API 契约）
 
-你有 `ask_peer` 和 `list_peers` MCP 工具，用于跨仓库协作。
+**所有 API 契约集中在 `/workspace/shared/contracts/api_spec.json`（绝对路径）**。状态字段：
+- `status: "claimed"` — 已声明但未实现。消费方（前端等）可以先 mock。
+- `status: "published"` — 已实现并自测通过。消费方必须真调用 / 替换 mock。
 
-**当你需要调用其他仓库的 API 时（你是 consumer）**：
-1. 先检查 `/workspace/shared/contracts/` 是否有该端点的详细 schema
-2. 如果有 → 按 schema 编码
-3. 如果没有 → `ask_peer` 问 provider
+**如果你是 API provider（backend）**：
+1. 发现新 endpoint 时，**先** Edit `api_spec.json` 追加 claim 条目（格式如下），**再** 实现 handler：
+   ```json
+   "/api/your-new-path": {
+     "method": "POST",
+     "description": "...",
+     "status": "claimed",
+     "owner": "<your agent_id>"
+   }
+   ```
+2. 实现完成后调 `/verify` skill。它会自动 curl 每个 claimed endpoint 并把 status 转 published，同时广播到 team mailbox。你**不要**手写 `response_examples`。
 
-**当你实现了 API 端点时（你是 provider）**：
-1. 实现完成后，把实际的请求/响应 schema 写入 `/workspace/shared/contracts/`
-2. 如果和之前约定不一致，`ask_peer` 通知 consumer
+**如果你是 API consumer（frontend 等）**：
+1. 已 published → 按 `response_examples` 编码真实调用
+2. 还在 claimed → 可以先 mock。当 backend 完成时，你会在下一轮 turn 收到 `[Peer Mailbox]` 事件通知，提醒替换 mock
+3. 紧急或非 API 问题 → 用 `ask_peer` MCP tool 跨仓库问对方
+
+**不要绕过 spec 自己捏造 endpoint**——前端如果在 spec 里查不到，应该先 ask_peer 问 backend 或标记 mock。
+
+## ⚠️ /workspace/shared/ 是 **backend 专属写区**
+
+`/workspace/shared/`（包含 `contracts/api_spec.json`、`services.json` 等）由 **code-backend 单独拥有**。非 backend 角色（frontend / design 等）对该目录下任何文件**只能读**，**不能 Edit / Write / mv / rename**。
+
+- 需要新 endpoint / schema 变更 → `ask_peer("<backend agent_id>", "I need POST /api/x with {...}, please add to api_spec.json and publish")`
+- 需要改 port / service 注册 → 同上
+- 你尝试 Edit/Write `/workspace/shared/*` 时系统会在 PreToolUse hook 直接拒绝并返回 exit 2，别试
+
+`shared/` 不是 git 仓库，**不要 git add 它**，**不要 mv 到自己仓库里**。orchestrator 会在 round 结束时自动收集。
 """

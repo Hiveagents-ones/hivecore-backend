@@ -3154,6 +3154,11 @@ class ContainerOrchestrator:
             self.project_id
         )
 
+        # peer-comm push bootstrap moved to run() — waits for agent_configs
+        # which holds canonical role enum ("code-backend") from
+        # _build_graph_from_api_data. team_members.role is display-name only
+        # (e.g. "后端开发" / "前端开发") and cannot be used for owner matching.
+
         # 5. Fetch files + design sessions (for reference materials)
         project_files = await self.api_client.get_project_files(
             self.project_id
@@ -3211,6 +3216,133 @@ class ContainerOrchestrator:
         )
 
         return graph_data, agent_configs, llm_config
+
+    async def _generate_and_persist_contract(
+        self,
+        requirements: list[dict],
+        agent_configs: list[dict],
+    ) -> None:
+        """Bootstrap initial /workspace/shared/contracts/api_spec.json.
+
+        Invokes ArchitectAgent on the requirements list to produce a structured
+        api_endpoints JSON, then renders it to disk with every endpoint marked
+        status='claimed' and owner=<first backend agent_id>.
+
+        Owner is matched against the canonical template enum ("code-backend")
+        found in agent_configs[*].template — NOT agent_configs[*].role (which
+        is _agent_id_to_role(agent_id), a stripped lowercased id, not a canonical
+        enum). agent_configs is available after _build_graph_from_api_data,
+        which is why this bootstrap is called from run() not _fetch_and_plan.
+
+        Always writes a file (empty {"paths":{}} fallback) so downstream
+        fatal_files checks treat every project uniformly. Any failure is
+        silent (logger.warning) and does not break the run.
+        """
+        import json as _json
+        from pathlib import Path as _Path
+
+        spec_path = _Path(
+            self._shared_dir or "/workspace/shared"
+        ) / "contracts" / "api_spec.json"
+        try:
+            spec_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "[bootstrap] cannot create contracts dir %s: %s",
+                spec_path.parent, exc,
+            )
+            return  # silent skip
+
+        api_endpoints: list[dict] = []
+        try:
+            # Lazy imports — only execute if bootstrap reached
+            from hivecore_core.ones.architect_agent import ArchitectAgent
+            from hivecore_core.ones.memory import MemoryPool
+            from agentscope.model._anthropic_model import AnthropicChatModel
+
+            llm_cfg = self.config.get("llm_config", {}) or {}
+            model = AnthropicChatModel(
+                model_name=llm_cfg.get("model", "qwen3-coder-next"),
+                api_key=llm_cfg.get("anthropic_api_key", ""),
+                stream=False,
+                client_args={
+                    "base_url": llm_cfg.get("anthropic_base_url", ""),
+                } if llm_cfg.get("anthropic_base_url") else None,
+            )
+            memory_pool = MemoryPool()
+            architect = ArchitectAgent(
+                model=model,
+                memory_pool=memory_pool,
+                project_id=self.project_id,
+            )
+            msg = await architect.generate_contract(requirements)
+            contract = ((getattr(msg, "metadata", None) or {}).get("contract")) or {}
+            api_endpoints = contract.get("api_endpoints", []) or []
+            logger.info(
+                "[bootstrap] architect produced %d endpoints",
+                len(api_endpoints),
+            )
+        except Exception as exc:
+            logger.warning(
+                "[bootstrap] architect invocation failed — writing empty "
+                "skeleton: %s", exc,
+            )
+            api_endpoints = []
+
+        # Pick backend agent_id from canonical template enum in agent_configs.
+        # `template` holds the canonical role enum ("code-backend" /
+        # "code-frontend" / "design" / "qa" / "test") copied from
+        # team_members.template in _build_graph_from_api_data. It is distinct
+        # from the `role` field, which is _agent_id_to_role(agent_id) — i.e.
+        # the lowercased agent_id stripped of suffixes, not a canonical enum.
+        backend_agent_id = next(
+            (
+                c.get("agent_id")
+                for c in agent_configs
+                if c.get("template") == "code-backend" and c.get("agent_id")
+            ),
+            "backend-agent",  # fallback when plan produced no code-backend template
+        )
+        if backend_agent_id == "backend-agent":
+            logger.warning(
+                "[bootstrap] no code-backend template found in agent_configs "
+                "(size=%d) — using literal fallback 'backend-agent'",
+                len(agent_configs),
+            )
+
+        paths: dict = {}
+        for ep in api_endpoints:
+            if not isinstance(ep, dict):
+                continue
+            path = ep.get("path", "")
+            if not path:
+                continue
+            methods = ep.get("methods") or ["GET"]
+            method = methods[0] if methods else "GET"
+            paths[path] = {
+                "method": method,
+                "description": ep.get("description", ""),
+                "status": "claimed",
+                "owner": backend_agent_id,
+                "request_schema": ep.get("request_schema"),
+                "response_schema": ep.get("response_schema"),
+            }
+
+        # Atomic write (always, even empty skeleton)
+        try:
+            tmp = spec_path.with_suffix(".json.tmp")
+            tmp.write_text(
+                _json.dumps({"paths": paths}, indent=2, ensure_ascii=False)
+            )
+            tmp.replace(spec_path)
+            logger.info(
+                "[bootstrap] seeded %d endpoints at %s (owner=%s)",
+                len(paths), spec_path, backend_agent_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[bootstrap] failed to write api_spec.json: %s", exc,
+            )
 
     def _build_graph_from_api_data(
         self,
@@ -5133,6 +5265,13 @@ class ContainerOrchestrator:
         else:
             # New mode: fetch from API and build graph in-container
             graph_data, agent_configs, llm_config = await self._fetch_and_plan()
+
+        # peer-comm push bootstrap: seed shared/contracts/api_spec.json.
+        # Placed after both mode branches so agent_configs is guaranteed set
+        # (it holds the canonical role enum needed for backend-owner matching).
+        if os.environ.get("HIVECORE_PEER_PUSH", "1") != "0":
+            _reqs = getattr(self, "_requirements_data", None) or []
+            await self._generate_and_persist_contract(_reqs, agent_configs)
 
         # Phase A-0: Download user-uploaded files and design prototypes
         self._prepare_reference_materials()
@@ -11230,12 +11369,39 @@ class ContainerOrchestrator:
         if consensus and isinstance(consensus, dict):
             auto_repos = _auto_partition_repos(unique_agents)
             if auto_repos:
-                manager_repos = consensus.get("repos", []) or []
-                # Carry over framework/port from Manager's repo of
-                # matching category (Manager chose React vs Vue etc)
+                # v125: in fix rounds, the framework/port must come
+                # from R1's original consensus (locked), not from the
+                # fix-round LLM's reply.  Otherwise the LLM proposes
+                # a different stack each round (FastAPI→Express→
+                # FastAPI...) and auto_repos carries it over before
+                # fix_strategy.json gets written — the later in-
+                # memory lock at line ~11344 doesn't reach the file
+                # that agents actually read.
+                _is_fix_early = bool(
+                    self.config.get("_incremental_round", False)
+                )
+                _orig_cfg = (
+                    self.config.get("_original_consensus") or {}
+                )
+                _lock_source = (
+                    _orig_cfg.get("repos")
+                    if _is_fix_early else None
+                )
+                if _lock_source:
+                    carry_repos = _lock_source
+                    logger.info(
+                        "[v125] Fix round: carrying framework/port "
+                        "from R1 original consensus (%d repos)",
+                        len(_lock_source),
+                    )
+                else:
+                    carry_repos = consensus.get("repos", []) or []
+                # Carry over framework/port from the source repo of
+                # matching category (R1 lock on fix rounds; Manager's
+                # own reply on the initial round).
                 for auto_r in auto_repos:
                     auto_cat = _infer_repo_category(auto_r)
-                    for m_r in manager_repos:
+                    for m_r in carry_repos:
                         if not isinstance(m_r, dict):
                             continue
                         if _infer_repo_category(m_r) == auto_cat:

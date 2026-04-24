@@ -1733,6 +1733,42 @@ class AcceptanceValidator:
         except Exception as _cde:
             logger.debug("[v116-2c] drift check failed: %s", _cde)
 
+        # peer-comm push: claimed→fail acceptance gate (v119)
+        if os.environ.get("HIVECORE_PEER_PUSH", "1") != "0":
+            try:
+                import os as _os
+                import json as _json
+                _shared = getattr(self, "_shared_dir", None) or "/workspace/shared"
+                _spec_path = _os.path.join(_shared, "contracts", "api_spec.json")
+                if _os.path.exists(_spec_path):
+                    try:
+                        with open(_spec_path) as _f:
+                            _spec = _json.load(_f)
+                    except (_json.JSONDecodeError, OSError):
+                        _spec = {}
+                    _paths = _spec.get("paths") if isinstance(
+                        _spec.get("paths"), dict
+                    ) else {}
+                    _claimed = [
+                        p for p, meta in (_paths or {}).items()
+                        if isinstance(meta, dict) and meta.get("status") == "claimed"
+                    ]
+                    if _claimed:
+                        logger.warning(
+                            "[peer-comm] %d endpoint(s) still status=claimed "
+                            "(backend /verify never transitioned or failed) "
+                            "→ fail backend round: %s",
+                            len(_claimed), _claimed[:5],
+                        )
+                        _ff = acceptance.setdefault("fatal_files", [])
+                        if "shared/contracts/api_spec.json" not in _ff:
+                            _ff.append("shared/contracts/api_spec.json")
+                        acceptance["unpublished_endpoints"] = _claimed
+            except Exception as _cae:
+                logger.debug(
+                    "[peer-comm] claimed gate check failed: %s", _cae,
+                )
+
         # Post-process per_requirement results
         self._post_process_per_requirement(acceptance)
 

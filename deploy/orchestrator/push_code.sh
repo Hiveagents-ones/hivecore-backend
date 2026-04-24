@@ -46,7 +46,11 @@ cp -r src/agentscope    "$TMP_DIR/packages/"
 # ── agent/ → /opt/agent/  (check repo first, fallback to build context)
 BUILD_CTX="/tmp/hivecore-build-context"
 AGENT_SRC=""
-if [ -d deploy/agent/agent_server ]; then
+# v119: PUSH_AGENT_SRC env override wins — needed when building from a worktree
+# whose ../deploy points at main branch but we want feat-branch agent files.
+if [ -n "${PUSH_AGENT_SRC:-}" ] && [ -d "$PUSH_AGENT_SRC/agent_server" ]; then
+    AGENT_SRC="$PUSH_AGENT_SRC"
+elif [ -d deploy/agent/agent_server ]; then
     AGENT_SRC="deploy/agent"
 elif [ -d "../deploy/agent/agent_server" ]; then
     AGENT_SRC="../deploy/agent"
@@ -63,6 +67,9 @@ if [ -n "$AGENT_SRC" ]; then
     [ -f "$AGENT_SRC/a2a_serve.py" ] && cp "$AGENT_SRC/a2a_serve.py" "$TMP_DIR/agent/"
     # Agent start.sh (contains CODE_BUNDLE_URL hot update + sidecar support)
     [ -f "$AGENT_SRC/start.sh" ] && cp "$AGENT_SRC/start.sh" "$TMP_DIR/agent/"
+    # peer-comm push (v119): hooks + /verify skill (silent skip if absent)
+    [ -d "$AGENT_SRC/hooks" ] && cp -r "$AGENT_SRC/hooks"   "$TMP_DIR/agent/"
+    [ -d "$AGENT_SRC/skills" ] && cp -r "$AGENT_SRC/skills" "$TMP_DIR/agent/"
 fi
 
 # ── skills/ → /opt/skills/  (Claude Code skills for container agents)

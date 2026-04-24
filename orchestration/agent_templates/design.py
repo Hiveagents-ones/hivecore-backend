@@ -48,6 +48,7 @@ CLAUDE_MD = """\
 - ❌ 修改业务逻辑、状态管理、路由配置
 - ❌ 修改 API 调用代码
 - ❌ 修改组件的 props 接口或数据结构
+- ❌ **修改 `/workspace/shared/` 下任何文件**（api_spec.json、services.json 等都由 backend 拥有；shared/ 不是 git 仓库，不要 git add 它、不要 mv 到前端仓库里，orchestrator 会自动收集）
 
 ## 工作方式
 

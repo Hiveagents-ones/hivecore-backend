@@ -31,6 +31,7 @@ Supports two modes:
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -43,6 +44,66 @@ logger = logging.getLogger(__name__)
 # Port for git daemon serving bare repos to agent containers.
 # Agents use git://localhost:9418/{repo}.git as remote URL.
 GIT_DAEMON_PORT = 9418
+
+
+def _build_peer_comm_settings(agent_id: str, agent_role: str) -> dict:
+    """Build .claude/settings.local.json content that wires peer-comm hooks.
+
+    Each hook is invoked with explicit AGENT_ID + AGENT_ROLE env injection so
+    it can resolve cursor files and role-aware messaging without depending
+    on process env leakage.
+
+    Args:
+        agent_id (``str``):
+            The unique identifier for this agent container.
+        agent_role (``str``):
+            The role name for this agent (e.g. ``"backend"``,
+            ``"frontend"``).
+
+    Returns:
+        ``dict``:
+            Dict suitable for ``json.dump`` into
+            ``.claude/settings.local.json``.
+    """
+    return {
+        "hooks": {
+            "SessionStart": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": (
+                        f"AGENT_ID={agent_id} AGENT_ROLE={agent_role} "
+                        f"/opt/agent/hooks/session-start.sh"
+                    ),
+                }],
+            }],
+            "UserPromptSubmit": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": (
+                        f"AGENT_ID={agent_id} "
+                        f"/opt/agent/hooks/user-prompt-submit.sh"
+                    ),
+                }],
+            }],
+            "PreToolUse": [{
+                "matcher": "Edit|Write",
+                "hooks": [{
+                    "type": "command",
+                    "command": (
+                        f"AGENT_ROLE={agent_role} "
+                        f"/opt/agent/hooks/shared-readonly-guard.sh"
+                    ),
+                }],
+            }],
+            "PostToolUse": [{
+                "matcher": "Edit|Write",
+                "hooks": [{
+                    "type": "command",
+                    "command": "/opt/agent/hooks/spec-validate.sh",
+                }],
+            }],
+        },
+    }
 
 
 @dataclass
@@ -1146,6 +1207,30 @@ class WorkspaceManager:
         claude_md = os.path.join(clone_path, "CLAUDE.md")
         with open(claude_md, "w", encoding="utf-8") as f:
             f.write(claude_content)
+
+        # peer-comm push: wire hooks via .claude/settings.local.json
+        if os.environ.get("HIVECORE_PEER_PUSH", "1") != "0":
+            try:
+                settings_dir = os.path.join(clone_path, ".claude")
+                os.makedirs(settings_dir, exist_ok=True)
+                settings = _build_peer_comm_settings(
+                    agent_id=agent_id,
+                    agent_role=role,
+                )
+                settings_path = os.path.join(
+                    settings_dir, "settings.local.json",
+                )
+                with open(settings_path, "w", encoding="utf-8") as _f:
+                    json.dump(settings, _f, indent=2, ensure_ascii=False)
+                logger.debug(
+                    "[peer-comm] wrote %s (agent_id=%s role=%s)",
+                    settings_path, agent_id, role,
+                )
+            except Exception as _exc:
+                logger.warning(
+                    "[peer-comm] failed to write settings.local.json: %s",
+                    _exc,
+                )
 
         # .claude/skills/ — lifecycle skills injected per role
         all_skills = {

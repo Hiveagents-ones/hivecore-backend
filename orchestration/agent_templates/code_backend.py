@@ -11,6 +11,11 @@ PLAN_GUIDANCE = """\
 - 实现 API 后，将接口 schema 写入 /workspace/shared/contracts/
 - 如果有前端 Agent，他们可能依赖你的 API，尽快完成核心端点
 - dependencies_on_others: 通常不依赖其他 Agent（你是被依赖方）
+
+## peer-comm push workflow
+- `/workspace/shared/contracts/api_spec.json` 已由 orchestrator bootstrap 初始化（包含 architect 预估的 endpoint 列表）。
+- 发现新 endpoint 时，**先** Edit api_spec.json 追加 `status="claimed"` 条目再实现 handler（确保前端能提前 mock）。
+- 实现完成后调 `/verify` skill，它会自测并自动 publish。**不要手写 `response_examples`**。
 """
 
 from ._base import (
