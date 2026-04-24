@@ -22,6 +22,7 @@ from ._base import (
     SECTION_GIT,
     SECTION_NETWORK,
     SECTION_PEER_COMM,
+    SECTION_PLAN_CRITIQUE,
     SECTION_REFLECTION,
     SECTION_SERVICE_MGMT,
     SECTION_WORKFLOW,
@@ -100,6 +101,7 @@ CLAUDE_MD = """\
 {workflow}
 {git}
 {peer_comm}
+{plan_critique}
 """.replace(
     "{network}", SECTION_NETWORK,
 ).replace(
@@ -112,4 +114,6 @@ CLAUDE_MD = """\
     "{git}", SECTION_GIT,
 ).replace(
     "{peer_comm}", SECTION_PEER_COMM,
+).replace(
+    "{plan_critique}", SECTION_PLAN_CRITIQUE,
 )

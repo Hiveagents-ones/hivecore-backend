@@ -13,7 +13,7 @@ PLAN_GUIDANCE = """\
 - dependencies_on_others: 通常不依赖其他 Agent
 """
 
-from ._base import SECTION_NETWORK, SECTION_REFLECTION
+from ._base import SECTION_NETWORK, SECTION_PLAN_CRITIQUE, SECTION_REFLECTION
 
 CLAUDE_MD = """\
 # 工作规范
@@ -45,8 +45,11 @@ CLAUDE_MD = """\
 
 {network}
 {reflection}
+{plan_critique}
 """.replace(
     "{network}", SECTION_NETWORK,
 ).replace(
     "{reflection}", SECTION_REFLECTION,
+).replace(
+    "{plan_critique}", SECTION_PLAN_CRITIQUE,
 )
