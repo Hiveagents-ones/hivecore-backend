@@ -116,7 +116,56 @@ planner (蓝队) agent 即将执行一个 subtask,他/她给出了一份修改�
 
 {playbook_lines}
 {prior_ce_block}
-## 你要输出的 JSON
+## 你的输出要求(自由叙述)
+
+用工具(Read/Grep/Bash)实际读代码,然后**用中文散文**报告:
+
+1. **每条 counterexample**(可以 0 条,也可以多条)按以下结构写:
+   - 攻击目标: req-xxx
+   - 攻击维度: completeness / break_risk / complexity / test_coverage 中的一个
+   - 证据: 在 `<file>:<line>` 看到 X,plan 的第 N 步会移除/改变 X,因此 req-xxx 的 [具体验证方式] 会失败 (必须给 file:line 或 symbol)
+   - 严重性: high / medium / low
+
+2. **打分(0-10)** 对 plan 的 4 个维度:
+   - completeness: 计划是否完整
+   - break_risk: 破坏 passed req 的风险
+   - complexity: 改动幅度
+   - test_coverage: 验证方式是否充分
+
+3. **总判决**: 写一句话 — 是 "breaks N passed reqs" / "clean" / "divergent" 之一
+
+## 规则
+
+1. Counterexample 必须**具体**: 至少给出 file:line 或 symbol name, 不接受"可能会破坏"这种笼统说法
+2. 如果 planner 声明了 mitigation, 你要验证 mitigation 是否真能闭合攻击; 若不能, 把理由写进 evidence
+3. 如果你**找不到任何 counterexample**, 直接说"verdict: clean,counterexamples 0 条" —— **这是合法结果,不要凑数**
+4. 用 Bash 子集查 imports / git blame / 依赖链以加强证据,不要纯靠推理
+5. **不需要输出 JSON**,自由用中文散文表达,后续 formatter 会把你的散文整理成 JSON。
+
+开始攻击。
+"""
+
+
+def build_formatter_prompt(critique_text: str) -> str:
+    """Build a format-only prompt that converts the critic's prose into JSON.
+
+    The critic LLM (qwen3.5-plus) reliably outputs Chinese prose but
+    rarely emits a fenced JSON block. v120 split: critic stays in prose
+    mode (round 1), this prompt feeds the prose to a second LLM call
+    (round 2) whose only job is mechanical schema conversion.
+
+    Round 2 prompt is short, has no thinking/tool component, and asks
+    only for JSON — failure rate is empirically far below the
+    combined "think + format" load placed on a single critic call.
+    """
+    return f"""\
+将下列 critic 散文整理为严格 JSON。**只输出 JSON 块,不要任何解释文字**。
+
+## Critic 散文
+
+{critique_text}
+
+## 输出 JSON 格式
 
 ```json
 {{
@@ -124,7 +173,7 @@ planner (蓝队) agent 即将执行一个 subtask,他/她给出了一份修改�
     {{
       "target_req": "req-xxx",
       "attack_dim": "completeness|break_risk|complexity|test_coverage",
-      "evidence": "在 <file>:<line> 依赖 X, plan 的 [第 N 步] 会移除/改变 X, 因此 req-xxx 的 [验证方式] 会失败",
+      "evidence": "在 <file>:<line> 依赖 X, plan 的第 N 步会移除/改变 X, 因此 req-xxx 的 [验证方式] 会失败",
       "severity": "high|medium|low"
     }}
   ],
@@ -140,13 +189,10 @@ planner (蓝队) agent 即将执行一个 subtask,他/她给出了一份修改�
 
 ## 规则
 
-1. Counterexample 必须**具体**: 至少给出 file:line 或 symbol name, 不接受"可能会破坏"这种笼统说法
-2. 如果 planner 声明了 mitigation, 你要验证 mitigation 是否真能闭合攻击; 若不能, 把理由写进 evidence
-3. 如果你**找不到任何 counterexample**, 输出空 `counterexamples: []` + verdict "clean" —— **这是合法结果,不要凑数**
-4. 用 Bash 子集查 imports / git blame / 依赖链以加强证据,不要纯靠推理
-5. 只输出 JSON 块,不要其他文字
-
-开始攻击。
+- 完整提取散文里所有 counterexample(0 条则数组留空)
+- 4 个维度评分必须填(散文没说就推断填 5)
+- verdict 必须填,优先用散文里出现的判决词
+- 直接输出 ```json fenced 块,不要 preamble / 解释 / markdown 标题
 """
 
 
@@ -158,49 +204,120 @@ async def run_critic(
     max_turns: int = 20,
     idle_timeout: int = 180,
 ) -> CriticResult:
-    """Invoke ClaudeRunner once (with 1 retry on malformed JSON).
+    """Invoke critic in two passes (v120): freeform prose → JSON formatter.
+
+    v119.18 history: critic LLM (qwen3.5-plus) returned prose 116/142
+    times in round 168, all 3 retries also produced prose, so all 3
+    retries failed parse. Forcing the same model to "think + emit
+    JSON" in one shot is fundamentally fragile.
+
+    v120 split:
+        Pass 1: ClaudeRunner with tool access (Read/Grep/Bash) — let
+                the critic explore the codebase and write Chinese prose
+                naturally, no JSON pressure.
+        Pass 2: A short anthropic SDK call (no tools, no thinking) that
+                converts the prose to a strict JSON schema. This is
+                a mechanical translation and reliably succeeds.
 
     Args:
-        runner: ClaudeRunner instance (or mock with .run() AsyncMock).
-        cwd: Agent workspace path (/workspace/backend, /workspace/frontend, ...).
-        prompt: Critic prompt (from build_critic_prompt).
+        runner: ClaudeRunner instance for Pass 1.
+        cwd: Agent workspace path.
+        prompt: Critic prompt (from build_critic_prompt) — already
+            instructs the LLM to output prose, not JSON.
         cli_config: Dict with model, anthropic_api_key, anthropic_base_url,
             optional disable_thinking.
-        max_turns / idle_timeout: ClaudeRunner params.
+        max_turns / idle_timeout: ClaudeRunner params for Pass 1.
 
     Returns:
-        CriticResult with parsed data on success, error explanation on failure.
+        CriticResult with parsed data on success, error on failure.
     """
-    async def _once() -> tuple[str, int]:
-        result = await runner.run(
-            prompt,
-            cwd=cwd,
-            model=cli_config.get("model", ""),
-            max_turns=max_turns,
-            idle_timeout=idle_timeout,
-            api_key=cli_config.get("anthropic_api_key", ""),
-            base_url=cli_config.get("anthropic_base_url", ""),
-            phase="plan-critique",
-            disable_thinking=cli_config.get("disable_thinking", False),
-            disallowed_tools=CRITIC_DISALLOWED_TOOLS,
+    # ── Pass 1: critic LLM produces freeform prose with tools ──
+    pass1_result = await runner.run(
+        prompt,
+        cwd=cwd,
+        model=cli_config.get("model", ""),
+        max_turns=max_turns,
+        idle_timeout=idle_timeout,
+        api_key=cli_config.get("anthropic_api_key", ""),
+        base_url=cli_config.get("anthropic_base_url", ""),
+        phase="plan-critique-prose",
+        disable_thinking=cli_config.get("disable_thinking", False),
+        disallowed_tools=CRITIC_DISALLOWED_TOOLS,
+    )
+    prose_text = (pass1_result.text or "").strip()
+
+    if not prose_text:
+        return CriticResult(
+            ok=False,
+            raw_text="",
+            error="empty_prose_from_pass1",
         )
-        return result.text or "", getattr(result, "return_code", 0) or 0
 
-    text, _rc = await _once()
-    parsed = parse_critic_output(text)
+    # ── Pass 2: short anthropic call converts prose → JSON ──
+    formatter_prompt = build_formatter_prompt(prose_text)
+    json_text = ""
+    try:
+        import anthropic
+        client = anthropic.AsyncAnthropic(
+            base_url=cli_config.get("anthropic_base_url", ""),
+            api_key=cli_config.get("anthropic_api_key", ""),
+        )
+        msg = await client.messages.create(
+            model=cli_config.get("model", ""),
+            max_tokens=2048,
+            messages=[{"role": "user", "content": formatter_prompt}],
+            extra_body={"thinking": {"type": "disabled"}},
+        )
+        # Concatenate text content blocks
+        for block in (msg.content or []):
+            t = getattr(block, "text", "") or ""
+            if t:
+                json_text += t
+    except Exception as exc:
+        logger.warning(
+            "[v126 T5] critic formatter (Pass 2) failed: %s", exc,
+        )
+        return CriticResult(
+            ok=False,
+            raw_text=prose_text,
+            error=f"formatter_call_failed: {exc}",
+        )
+
+    parsed = parse_critic_output(json_text)
     if parsed.ok:
-        return CriticResult(ok=True, data=parsed.data, raw_text=text)
+        logger.info(
+            "[v126 T5] critic two-pass ok (prose=%d chars, json=%d chars)",
+            len(prose_text), len(json_text),
+        )
+        return CriticResult(
+            ok=True,
+            data=parsed.data,
+            raw_text=prose_text,
+        )
 
-    logger.warning("[v126 T5] critic malformed (%s), retrying once", parsed.error)
-    text2, _rc2 = await _once()
-    parsed2 = parse_critic_output(text2)
-    if parsed2.ok:
-        return CriticResult(ok=True, data=parsed2.data, raw_text=text2)
+    # Last-resort: try parsing the raw prose itself in case Pass 1
+    # actually emitted JSON despite the prose-mode prompt.
+    parsed_fallback = parse_critic_output(prose_text)
+    if parsed_fallback.ok:
+        logger.info(
+            "[v126 T5] critic prose contained JSON (formatter "
+            "skipped) — using prose JSON",
+        )
+        return CriticResult(
+            ok=True,
+            data=parsed_fallback.data,
+            raw_text=prose_text,
+        )
 
+    logger.warning(
+        "[v126 T5] critic two-pass failed: pass1_prose_chars=%d "
+        "pass2_json_chars=%d parse_err=%s",
+        len(prose_text), len(json_text), parsed.error,
+    )
     return CriticResult(
         ok=False,
-        raw_text=(text2 or text),
-        error=f"malformed_after_retry: {parsed2.error}",
+        raw_text=prose_text,
+        error=f"two_pass_format_failed: {parsed.error}",
     )
 
 
@@ -264,26 +381,45 @@ def build_root_cause(
 async def _invoke_planner_with_retry(
     planner_invoker: Any,
     prompt: str,
+    max_retries: int = 3,
 ) -> ParseResult:
-    """Call planner; retry once on malformed output.
+    """Call planner; retry up to `max_retries` times on malformed output.
+
+    v119.18: bumped retries 1 → 3.  qwen3.5-plus has stochastic JSON
+    output quality (round 167 had 9 missing-field warnings); a third
+    attempt frequently lands a complete schema.  Combined with the
+    parse_planner_output schema-tolerant fallback in _plan_arbiter,
+    most loops should now reach the critic stage instead of force_pass.
 
     Args:
         planner_invoker: Async callable(prompt_str) -> raw_llm_text.
         prompt (`str`):
             The planner prompt to send.
+        max_retries (`int`, optional):
+            Total attempts (initial + retries).  Default 3.
 
     Returns:
         `ParseResult`:
-            ParseResult with ok=True on success, ok=False after two failures.
+            ParseResult with ok=True on first success, ok=False after
+            all attempts failed.
     """
-    raw = await planner_invoker(prompt)
-    r = parse_planner_output(raw or "")
-    if r.ok:
-        return r
-    logger.warning("[v126 T6] planner malformed (%s), retrying once", r.error)
-    raw2 = await planner_invoker(prompt)
-    r2 = parse_planner_output(raw2 or "")
-    return r2
+    last_result: ParseResult | None = None
+    for attempt in range(1, max_retries + 1):
+        raw = await planner_invoker(prompt)
+        r = parse_planner_output(raw or "")
+        if r.ok:
+            if attempt > 1:
+                logger.info(
+                    "[v126 T6] planner recovered on attempt %d", attempt,
+                )
+            return r
+        last_result = r
+        if attempt < max_retries:
+            logger.warning(
+                "[v126 T6] planner malformed (%s) attempt %d/%d, retrying",
+                r.error, attempt, max_retries,
+            )
+    return last_result or ParseResult(ok=False, error="no_result")
 
 
 def _planner_prompt(

@@ -61,8 +61,26 @@ SECTION_SERVICE_MGMT = """\
 - **A2A Server**（端口 `$A2A_PORT`，48000+ 范围）— 系统进程，**绝对禁止 kill**
 - **业务服务**（你自己启动的）— 可以安全重启
 
-业务服务端口选择：使用 3000-9999 范围（如 3000、5173、8000、8080）。
-**48000-48999 端口段为系统保留，禁止使用。**
+### 端口绑定（强制）
+
+**必须**使用 supervisor 分配的端口，**不得**使用 framework 默认值。来源:
+1. **首选** `$MY_SERVICE_PORT` 环境变量（容器启动时已注入,你的服务的官方端口）
+2. **次选** `/workspace/shared/services.json` 里 `services.<your-name>.port`（与 $MY_SERVICE_PORT 同源）
+3. supervisor 维护的端口分配范围：frontend=3000、backend=3001、admin=3002、ui=3003、api=3004 起，每实例 +10
+
+**为什么不能用 framework 默认值（`vite dev` 默认 5173 / Express `app.listen()` 不传 port 默认 3000 / Next.js `next dev` 默认 3000）**:
+- **80 需 root 权限**，sidecar 以 node user 运行,bind 80 直接失败
+- **多 service 端口默认值互相冲突**（vite/express/Next 都默认 3000）
+- supervisor 在 ECI 同一卷上做端口分配,framework 默认值会与系统保留段或友邻服务冲突
+- 验收阶段 supervisor 在固定端口探活,你跑在框架默认值上会被判定"服务未启动"
+
+所以：
+- 启动 vite 必须 `vite --port $MY_SERVICE_PORT --host 0.0.0.0`,**禁止** `vite` 或 `vite dev`
+- 启动 express 必须 `app.listen(parseInt(process.env.MY_SERVICE_PORT))`,**禁止** `app.listen(3000)` 或 `app.listen()`
+- 启动 Next.js 必须 `next dev -p $MY_SERVICE_PORT -H 0.0.0.0`,**禁止** `next dev`
+- 配置文件（`vite.config.js` / `next.config.js`）的 `server.port` 也要读 env,不写死
+
+**业务服务端口范围**：3000-9999（48000-48999 系统保留禁用）。
 
 需要重启业务服务时，使用 **/restart-service** skill。
 **绝对禁止**：
@@ -70,6 +88,7 @@ SECTION_SERVICE_MGMT = """\
 - `pkill -f uvicorn` 等模式匹配 kill（会误杀 A2A）
 - 遍历 `/proc` kill 所有匹配进程
 - 在 48000-48999 端口启动任何服务
+- 用 framework 默认端口（绕过 $MY_SERVICE_PORT）
 """
 
 SECTION_GIT = """\
