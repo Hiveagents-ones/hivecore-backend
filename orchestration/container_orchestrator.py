@@ -3202,6 +3202,24 @@ class ContainerOrchestrator:
         )
         if board is None:
             return ""
+        # v119.16 — wake the sidecar's board_loop via A2A streaming.
+        # push_tasks_to_agent only POSTs to /tasks; the sidecar's
+        # execute() is invoked only on incoming A2A messages.  Without
+        # this wake, the synthetic task sits pending forever and
+        # _await_plan_reply times out (round 165 RCA).
+        # Background task so we can poll concurrently — the streaming
+        # call returns when the sidecar has drained the board (which
+        # includes the synthetic task we just pushed).
+        import asyncio as _asyncio
+        _asyncio.create_task(self.executor.execute_board(
+            agent_url=inst.url,
+            agent_role=agent_id,
+            context=(
+                "Plan-critique synthetic task pushed to your board. "
+                "Run it via the standard board flow."
+            ),
+            agent_id=agent_id,
+        ))
         return await self._await_plan_reply(
             agent_id=agent_id,
             task_id=synthetic_task["task_id"],
@@ -3837,6 +3855,73 @@ class ContainerOrchestrator:
         # the requirement.  In the ECI container we cannot import
         # agentscope.agent; instead we pick the closest existing team
         # member and create a profile with enhanced capabilities.
+        # v120-followup: weighted keyword sets for frontend/backend
+        # disambiguation. Used when the original name-overlap scoring
+        # leaves backend agents idle (round on project 491: 17 reqs ×
+        # 4 sub-reqs all routed to frontend agent because req text
+        # never literally said "后端"/"API" — it said "用户认证"/"录
+        # 入功能" etc, which are implicit-backend tasks). New scorer:
+        # assigns frontend/backend via these weighted sets, ties go to
+        # backend (CRUD/auth/data are backend-by-default; frontend
+        # mostly displays what backend produces).
+        _FE_STRONG_KW = (
+            "页面", "视图", "组件", "样式", "布局", "动画", "响应式",
+            "tokens", "vue", "react", "vite", "html", "css", "tailwind",
+            "scss", "screen", " page", " ui", "ux", "视觉", "界面",
+            "交互", "图标", "海报", "banner", "封面", "轮播",
+        )
+        _BE_STRONG_KW = (
+            "api", "接口", "端点", "endpoint", "rest", "graphql",
+            "数据库", "存储", "保存", "持久化", "sqlite", "mysql",
+            "postgres", "认证", "登录", "注册", "鉴权", "权限",
+            "jwt", "token", "session", "加密", "查询", "查找", "搜索",
+            "过滤", "分页", "filter", "pagination", "node.js", "express",
+            "fastify", "nest", "koa", "fastapi", "flask", "django",
+            "服务端", "后台", "逻辑", "校验", "validation", "计算",
+            "统计", "排序", "导出", "下载", "上传", "录入", "管理",
+            "crud",
+        )
+
+        def _classify_req_template(req_text: str) -> str:
+            """Pick preferred template for a requirement by keyword score.
+
+            Returns 'code-frontend' or 'code-backend'.  Tie/no-signal
+            defaults to 'code-backend' so a backend agent always gets
+            spawned when present in the team (round 491 fail mode:
+            backend stayed idle because req descriptions were generic).
+            """
+            t = (req_text or "").lower()
+            fe = sum(1 for kw in _FE_STRONG_KW if kw in t)
+            be = sum(1 for kw in _BE_STRONG_KW if kw in t)
+            if fe > be:
+                return "code-frontend"
+            return "code-backend"
+
+        def _agent_implied_template(name: str, duty: str) -> str:
+            """Infer template from agent name/duty (DB template not
+            propagated through API).  Cheap heuristic.
+            """
+            blob = f"{name} {duty}".lower()
+            if any(kw in blob for kw in (
+                "后端", "backend", "服务端", "api", "server",
+            )):
+                return "code-backend"
+            if any(kw in blob for kw in (
+                "前端", "frontend", "ui ", "界面", "客户端", "client",
+            )):
+                return "code-frontend"
+            if any(kw in blob for kw in ("设计", "design", "ui设计")):
+                return "design"
+            return ""
+
+        # Pre-compute implied template per team member once.
+        _aid_to_template: dict[str, str] = {
+            aid: _agent_implied_template(
+                tm.get("name", ""), tm.get("duty", ""),
+            )
+            for aid, tm in _team_member_map.items()
+        }
+
         def _container_spawn_factory(
             requirement: "Requirement", utterance: str,
         ) -> tuple[AgentProfile, None]:
@@ -3847,22 +3932,40 @@ class ContainerOrchestrator:
             inferred = self._infer_tags(req_text)
             req_tags.update(inferred)
 
-            # Pick best existing team member by keyword overlap
+            # v120-followup: template-based routing first.  If the
+            # team has both code-frontend and code-backend agents,
+            # classify the requirement by keyword and prefer the
+            # matching template before falling back to name overlap.
             best_aid = ""
-            best_score = -1
-            for aid, tm_info in _team_member_map.items():
-                name_lower = tm_info["name"].lower()
-                score = 0
-                for tag in req_tags:
-                    if tag.lower() in name_lower:
-                        score += 1
-                # Also check role keywords
-                for role_kw, _ in _ROLE_TAG_MAP.items():
-                    if role_kw in name_lower and role_kw in req_text:
-                        score += 3
-                if score > best_score:
-                    best_score = score
-                    best_aid = aid
+            templates_present = set(_aid_to_template.values())
+            if (
+                "code-frontend" in templates_present
+                and "code-backend" in templates_present
+            ):
+                preferred = _classify_req_template(req_text)
+                # Pick first agent matching the preferred template.
+                for aid, tmpl in _aid_to_template.items():
+                    if tmpl == preferred:
+                        best_aid = aid
+                        break
+
+            # Fallback (no template signal, or template not matched):
+            # original keyword-overlap scoring.
+            if not best_aid:
+                best_score = -1
+                for aid, tm_info in _team_member_map.items():
+                    name_lower = tm_info["name"].lower()
+                    score = 0
+                    for tag in req_tags:
+                        if tag.lower() in name_lower:
+                            score += 1
+                    # Also check role keywords
+                    for role_kw, _ in _ROLE_TAG_MAP.items():
+                        if role_kw in name_lower and role_kw in req_text:
+                            score += 3
+                    if score > best_score:
+                        best_score = score
+                        best_aid = aid
 
             # Fallback to first team member
             if not best_aid and _team_member_map:
