@@ -361,6 +361,41 @@ class AssistantOrchestrator:
             if decision.selected:
                 rankings[node_id] = decision.selected
 
+            # v121-followup: when _select fell back to spawn_factory
+            # (e.g. simple project where every candidate has fit<0.10),
+            # the spawn_factory has already produced the routing decision
+            # — using keyword classification on the requirement vs the
+            # team's templates. Re-running team_selector.select_team
+            # at this point would *override* that decision because its
+            # _select_single_best_agent fallback (no LLM model wired)
+            # just picks the highest-fit existing candidate, which is
+            # usually the frontend agent for simple CRUD projects
+            # (round on project 491 hit this: 57/59 reqs were spawn-
+            # routed to backend agent but team_selector overrode every
+            # one to frontend, leaving backend without git clone or
+            # board tasks).  Build the team_selection directly from
+            # the spawn output so the routing survives downstream.
+            if (
+                decision.selected
+                and decision.decision_source == "spawn"
+                and self._candidates
+            ):
+                from ..aa import (
+                    RoleAssignment as _RA,
+                )
+                team_selection = TeamSelection(
+                    requirement_id=node_id,
+                    assignments=[_RA(
+                        role=decision.selected.profile.name or "spawned",
+                        agent=decision.selected.profile,
+                        ranking=decision.selected,
+                        is_required=True,
+                    )],
+                    collaboration_mode=CollaborationMode.SINGLE,
+                )
+                team_selections[node_id] = team_selection
+                continue
+
             # Multi-agent team selection (LLM-driven)
             if self.enable_multi_agent and self._candidates:
                 team_selection = self.team_selector.select_team(
