@@ -394,10 +394,14 @@ def _inject_plan_critique_result(original_description: str, adversarial_result) 
     return banner + original_description
 
 
-# Path used by _run_plan_critique_for_subtask to fetch contracts
-# summary for critic prompt injection. Module-level so tests can
-# monkeypatch.
-_API_SPEC_PATH = "/workspace/shared/contracts/api_spec.json"
+# Module-level paths used by _run_plan_critique_for_subtask to fetch
+# cross-agent context for the critic prompt. Module-level so tests
+# can monkeypatch; env vars allow ops to redirect.
+_API_SPEC_PATH = os.environ.get(
+    "HIVECORE_API_SPEC_PATH",
+    "/workspace/shared/contracts/api_spec.json",
+)
+_FIX_STRATEGY_FILENAME = "fix_strategy.json"
 
 
 async def _run_plan_critique_for_subtask(
@@ -494,51 +498,71 @@ async def _run_plan_critique_for_subtask(
 
     # Inject cross-agent context that critic running inside the
     # sidecar may not see. Sidecar critic has cwd = worker
-    # working_dir; /workspace/shared is mounted but contracts and
+    # working_dir; /workspace/shared is mounted but contracts/
     # fix_strategy aren't part of the worker's natural read flow.
     # Spec: docs/superpowers/specs/2026-04-26-critic-in-sidecar-design.md
     extra_playbook: list[str] = list(regression_playbook or [])
 
-    # 1. fix_strategy: repos + fine_dependencies summary
-    fix_strategy = (
-        getattr(orchestrator_self, "_fix_strategy", None) or {}
-    )
-    repos = fix_strategy.get("repos") or []
-    if repos:
-        repos_summary = ", ".join(
-            f"{r.get('name','?')}({r.get('framework','?')},port={r.get('port','?')})"
-            for r in repos[:4]
+    # 1. fix_strategy: read from /workspace/shared/fix_strategy.json
+    # (written by consensus at line ~12446). Summarizes repos that
+    # are locked for this fix round.
+    shared_dir = getattr(orchestrator_self, "_shared_dir", None)
+    if shared_dir:
+        fix_strategy_path = os.path.join(
+            shared_dir, _FIX_STRATEGY_FILENAME,
         )
-        extra_playbook.append(
-            f"[fix_strategy] repos: {repos_summary}"
-        )
-    fine_deps = subtask.get("fine_dependencies") or []
-    if fine_deps:
-        deps_summary = "; ".join(
-            f"{d.get('source','?')}→{d.get('target','?')}: {d.get('why','')[:60]}"
-            for d in fine_deps[:3]
-        )
-        extra_playbook.append(f"[fine_deps] {deps_summary}")
+        try:
+            with open(fix_strategy_path, "r", encoding="utf-8") as f:
+                fix_strategy = json.load(f)
+            repos = fix_strategy.get("repos") or []
+            valid_repos = [r for r in repos[:4] if isinstance(r, dict)]
+            if valid_repos:
+                repos_summary = ", ".join(
+                    f"{r.get('name','?')}"
+                    f"({r.get('framework','?')},"
+                    f"port={r.get('port','?')})"
+                    for r in valid_repos
+                )
+                extra = (
+                    f" (+{len(repos) - 4} more)"
+                    if len(repos) > 4 else ""
+                )
+                extra_playbook.append(
+                    f"[fix_strategy] repos: {repos_summary}{extra}"
+                )
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            pass
 
     # 2. contracts: frozen endpoints critic must NOT alter
     try:
         with open(_API_SPEC_PATH, "r", encoding="utf-8") as f:
             api_spec = json.load(f)
-        paths = api_spec.get("paths", {}) or {}
-        if paths:
+        paths = api_spec.get("paths", {})
+        if isinstance(paths, dict) and paths:
             endpoints = []
             for path, methods in list(paths.items())[:10]:
+                # Defense vs malformed schema: methods must be dict
                 if not isinstance(methods, dict):
                     continue
                 ms = ",".join(
-                    str(m).upper() for m in methods.keys()
+                    str(m).upper()
+                    for m in methods.keys()
                     if isinstance(m, str)
                 )
-                endpoints.append(f"{ms} {path}")
-            extra_playbook.append(
-                "[contracts] frozen endpoints (do not alter): "
-                + " | ".join(endpoints)
-            )
+                # Markdown safety: strip newlines/backticks from path
+                safe_path = (
+                    str(path).replace("\n", " ").replace("`", "")[:120]
+                )
+                endpoints.append(f"{ms} {safe_path}")
+            if endpoints:
+                extra = (
+                    f" (+{len(paths) - 10} more)"
+                    if len(paths) > 10 else ""
+                )
+                extra_playbook.append(
+                    "[contracts] frozen endpoints (do not alter): "
+                    + " | ".join(endpoints) + extra
+                )
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         pass
 

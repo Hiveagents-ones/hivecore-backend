@@ -224,24 +224,23 @@ async def test_run_plan_critique_swap_uses_a2a_critic_runner(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_run_plan_critique_appends_fix_strategy_to_playbook(monkeypatch, tmp_path):
-    """Verify _run_plan_critique_for_subtask injects repos summary +
-    fine_deps + contracts summary into regression_playbook before
-    invoking run_adversarial_loop. critic running in sidecar may not
-    see /workspace/shared, so prompt-injection is required."""
+    """Verify fix_strategy.json (from _shared_dir) and api_spec.json
+    summaries are injected into regression_playbook before
+    run_adversarial_loop."""
     from orchestration import container_orchestrator as co_mod
 
-    captured: dict = {}
-    async def fake_run_adversarial_loop(**kwargs):
-        captured.update(kwargs)
-        return None
-    monkeypatch.setattr(
-        "orchestration._plan_critique.run_adversarial_loop",
-        fake_run_adversarial_loop,
+    # Stub fix_strategy.json + api_spec.json in tmp shared dir
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "fix_strategy.json").write_text(
+        '{"repos": ['
+        '{"name": "backend", "framework": "Express", "port": 8000},'
+        '{"name": "frontend", "framework": "Vite", "port": 5173}'
+        "]}",
+        encoding="utf-8",
     )
-
-    # Stub api_spec.json under /tmp so the contracts summary can read it
-    contracts_dir = tmp_path / "shared" / "contracts"
-    contracts_dir.mkdir(parents=True)
+    contracts_dir = shared / "contracts"
+    contracts_dir.mkdir()
     api_spec_path = contracts_dir / "api_spec.json"
     api_spec_path.write_text(
         '{"paths": {'
@@ -255,50 +254,6 @@ async def test_run_plan_critique_appends_fix_strategy_to_playbook(monkeypatch, t
         str(api_spec_path),
     )
 
-    orch = co_mod.ContainerOrchestrator.__new__(co_mod.ContainerOrchestrator)
-    orch.config = {"llm_config": {"model": "qwen3.5-plus"}}
-    orch._fix_strategy = {
-        "repos": [
-            {"name": "backend", "framework": "Express", "port": 8000},
-            {"name": "frontend", "framework": "Vite", "port": 5173},
-        ],
-    }
-    inst = MagicMock()
-    inst.url = "http://127.0.0.1:48001"
-    orch._agent_instances = {"Agent-X": inst}
-    orch.sse = None
-
-    await co_mod._run_plan_critique_for_subtask(
-        orchestrator_self=orch,
-        agent_id="Agent-X",
-        subtask={
-            "task_id": "t1",
-            "description": "do thing",
-            "fine_dependencies": [
-                {
-                    "source": "Agent-X/task-2",
-                    "target": "Agent-Y/task-1",
-                    "why": "needs API contract from Y",
-                },
-            ],
-        },
-        passed_reqs_snapshot=[],
-        regression_playbook=["existing pattern"],
-        agent_repo_path="/workspace/agent-X",
-    )
-    pb = captured.get("regression_playbook") or []
-    assert "existing pattern" in pb  # original entries preserved
-    assert any("[fix_strategy]" in p and "backend" in p for p in pb), pb
-    assert any("[fine_deps]" in p and "Agent-Y/task-1" in p for p in pb), pb
-    assert any("[contracts]" in p and "/api/v1/tasks" in p for p in pb), pb
-
-
-@pytest.mark.asyncio
-async def test_run_plan_critique_handles_missing_contracts_gracefully(monkeypatch, tmp_path):
-    """If api_spec.json doesn't exist, _run_plan_critique_for_subtask
-    must NOT crash; it just skips the contracts entry."""
-    from orchestration import container_orchestrator as co_mod
-
     captured: dict = {}
     async def fake_run_adversarial_loop(**kwargs):
         captured.update(kwargs)
@@ -307,14 +262,10 @@ async def test_run_plan_critique_handles_missing_contracts_gracefully(monkeypatc
         "orchestration._plan_critique.run_adversarial_loop",
         fake_run_adversarial_loop,
     )
-    monkeypatch.setattr(
-        "orchestration.container_orchestrator._API_SPEC_PATH",
-        str(tmp_path / "missing.json"),  # nonexistent
-    )
 
     orch = co_mod.ContainerOrchestrator.__new__(co_mod.ContainerOrchestrator)
     orch.config = {"llm_config": {"model": "qwen3.5-plus"}}
-    orch._fix_strategy = {}  # no repos
+    orch._shared_dir = str(shared)
     inst = MagicMock()
     inst.url = "http://127.0.0.1:48001"
     orch._agent_instances = {"Agent-X": inst}
@@ -325,9 +276,99 @@ async def test_run_plan_critique_handles_missing_contracts_gracefully(monkeypatc
         agent_id="Agent-X",
         subtask={"task_id": "t1", "description": "do thing"},
         passed_reqs_snapshot=[],
+        regression_playbook=["existing pattern"],
+        agent_repo_path="/workspace/agent-X",
+    )
+    pb = captured.get("regression_playbook") or []
+    assert "existing pattern" in pb
+    assert any("[fix_strategy]" in p and "backend" in p and "Express" in p for p in pb), pb
+    assert any("[contracts]" in p and "/api/v1/tasks" in p for p in pb), pb
+
+
+@pytest.mark.asyncio
+async def test_run_plan_critique_handles_missing_files_gracefully(monkeypatch, tmp_path):
+    """Both fix_strategy.json and api_spec.json missing → no crash,
+    no extra playbook entries."""
+    from orchestration import container_orchestrator as co_mod
+    monkeypatch.setattr(
+        "orchestration.container_orchestrator._API_SPEC_PATH",
+        str(tmp_path / "missing.json"),
+    )
+    captured: dict = {}
+    async def fake_run_adversarial_loop(**kwargs):
+        captured.update(kwargs)
+        return None
+    monkeypatch.setattr(
+        "orchestration._plan_critique.run_adversarial_loop",
+        fake_run_adversarial_loop,
+    )
+    orch = co_mod.ContainerOrchestrator.__new__(co_mod.ContainerOrchestrator)
+    orch.config = {"llm_config": {"model": "qwen3.5-plus"}}
+    orch._shared_dir = str(tmp_path / "missing_shared")  # also missing
+    inst = MagicMock()
+    inst.url = "http://127.0.0.1:48001"
+    orch._agent_instances = {"Agent-X": inst}
+    orch.sse = None
+    await co_mod._run_plan_critique_for_subtask(
+        orchestrator_self=orch,
+        agent_id="Agent-X",
+        subtask={"task_id": "t1", "description": "do thing"},
+        passed_reqs_snapshot=[],
         regression_playbook=[],
         agent_repo_path="/workspace/agent-X",
     )
     pb = captured.get("regression_playbook") or []
-    # No fix_strategy, no contracts → playbook stays empty
     assert pb == []
+
+
+@pytest.mark.asyncio
+async def test_run_plan_critique_handles_malformed_paths(monkeypatch, tmp_path):
+    """api_spec.json with paths as list (not dict), or repos with
+    non-dict elements, must not crash."""
+    from orchestration import container_orchestrator as co_mod
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    # Malformed: repos has non-dict element + paths is list not dict
+    (shared / "fix_strategy.json").write_text(
+        '{"repos": ['
+        '{"name": "backend"},'
+        '"not-a-dict",'
+        'null'
+        "]}",
+        encoding="utf-8",
+    )
+    api_spec_path = shared / "api_spec.json"
+    api_spec_path.write_text('{"paths": ["not", "a", "dict"]}', encoding="utf-8")
+    monkeypatch.setattr(
+        "orchestration.container_orchestrator._API_SPEC_PATH",
+        str(api_spec_path),
+    )
+    captured: dict = {}
+    async def fake_run_adversarial_loop(**kwargs):
+        captured.update(kwargs)
+        return None
+    monkeypatch.setattr(
+        "orchestration._plan_critique.run_adversarial_loop",
+        fake_run_adversarial_loop,
+    )
+    orch = co_mod.ContainerOrchestrator.__new__(co_mod.ContainerOrchestrator)
+    orch.config = {"llm_config": {"model": "qwen3.5-plus"}}
+    orch._shared_dir = str(shared)
+    inst = MagicMock()
+    inst.url = "http://127.0.0.1:48001"
+    orch._agent_instances = {"Agent-X": inst}
+    orch.sse = None
+    # Must not raise — defensive isinstance guards skip malformed
+    await co_mod._run_plan_critique_for_subtask(
+        orchestrator_self=orch,
+        agent_id="Agent-X",
+        subtask={"task_id": "t1", "description": "do thing"},
+        passed_reqs_snapshot=[],
+        regression_playbook=[],
+        agent_repo_path="/workspace/agent-X",
+    )
+    pb = captured.get("regression_playbook") or []
+    # repos has 1 valid dict ({name:backend}), so [fix_strategy] entry exists
+    assert any("[fix_strategy]" in p and "backend" in p for p in pb), pb
+    # paths is list not dict → contracts skipped silently
+    assert not any("[contracts]" in p for p in pb), pb
