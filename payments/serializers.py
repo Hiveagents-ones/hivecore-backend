@@ -9,11 +9,11 @@ from rest_framework import serializers
 
 from .models import PaymentOrder
 
-# Subscription tier pricing (CNY per month)
+# Subscription tier pricing (CNY per month, except supporter = one-time)
 SUBSCRIPTION_PRICES = {
-    'pro': Decimal('29.00'),
-    'supporter': Decimal('59.00'),
-    'max': Decimal('99.00'),
+    'pro':       Decimal('50.00'),    # ¥/month
+    'supporter': Decimal('168.00'),   # ¥ one-time
+    'max':       Decimal('200.00'),   # ¥/month
 }
 
 
@@ -122,8 +122,35 @@ class CreateOrderSerializer(serializers.Serializer):
                 raise serializers.ValidationError(
                     {'subscription_tier': 'Required for subscription orders.'}
                 )
+
+            if tier == 'supporter':
+                # Force one-time semantics: supporter is a lifetime purchase
+                attrs['subscription_months'] = 1
+                # Repurchase + sold-out checks (only if authenticated request user attached)
+                request = self.context.get('request')
+                if request and getattr(request, 'user', None) and request.user.is_authenticated:
+                    from tenants.models import Tenant
+                    profile = getattr(request.user, 'tenant_profile', None)
+                    if profile:
+                        tenant = profile.tenant
+                        if tenant.supporter_number is not None:
+                            raise serializers.ValidationError({
+                                'subscription_tier': (
+                                    f"You're already a supporter "
+                                    f"(#{tenant.supporter_number}). "
+                                    f"This tier cannot be repurchased."
+                                ),
+                            })
+                    current_supporters = (Tenant.objects
+                                          .exclude(supporter_number__isnull=True)
+                                          .exclude(supporter_number='')
+                                          .count())
+                    if current_supporters >= 100:
+                        raise serializers.ValidationError({
+                            'subscription_tier': "Supporter is sold out (100/100).",
+                        })
+
             months = attrs.get('subscription_months', 1)
-            # Calculate amount from tier pricing
             price = SUBSCRIPTION_PRICES.get(tier)
             if not price:
                 raise serializers.ValidationError(
