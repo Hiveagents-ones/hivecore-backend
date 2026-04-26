@@ -407,18 +407,13 @@ async def _run_plan_critique_for_subtask(
     Returns AdversarialResult or None on setup failure (treat as skip).
     """
     from orchestration._plan_critique import run_adversarial_loop
-    try:
-        from claude_runner import ClaudeRunner  # sidecar-style import
-    except ImportError:
-        # Import path differs in backend deployment; fall back
-        return None
+    from orchestration._plan_critique_a2a import A2ACriticRunner
 
-    # v123 fix: cli_config key was never populated in self.config —
-    # critic ClaudeRunner got empty model/api_key, Claude Code CLI
-    # responded "Not logged in · Please run /login" with rc=1 token
-    # usage 0/0, which we mis-read as "qwen outputs prose" for 4
-    # rounds (round 168/169/v120 all hit this).  Source the same
-    # llm_config + acceptance overlay used by self-test (line 16670).
+    # cli_config still drives the Pass 2 anthropic formatter
+    # (orchestrator side, mechanical prose→JSON). The Pass 1 critic
+    # LLM now runs in the worker sidecar via _invoke_agent_for_critic
+    # (Task 2), so the sidecar's own llm_config applies there — no
+    # local ClaudeRunner needed.
     llm_config = orchestrator_self.config.get("llm_config", {}) or {}
     cli_config = dict(llm_config)
     acceptance_cfg = (
@@ -428,7 +423,13 @@ async def _run_plan_critique_for_subtask(
         cli_config.update(acceptance_cfg)
     cli_config["disable_thinking"] = True
     sse = getattr(orchestrator_self, "sse", None)
-    critic_runner = ClaudeRunner(sse=sse)
+
+    async def _critic_invoker(prompt: str) -> str:
+        """Push critic prompt to worker sidecar and return text reply."""
+        return await orchestrator_self._invoke_agent_for_critic(
+            agent_id=agent_id, critic_prompt=prompt,
+        )
+    critic_runner = A2ACriticRunner(_critic_invoker)
 
     async def planner_invoker(prompt: str) -> str:
         """Call planner agent via existing A2A push_tasks_to_agent + wait."""
