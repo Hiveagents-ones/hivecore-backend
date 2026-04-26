@@ -85,19 +85,59 @@ def _build_peer_comm_settings(agent_id: str, agent_role: str) -> dict:
                     ),
                 }],
             }],
-            "PreToolUse": [{
-                # Bash added: round 152 UI designer used `mv` (a Bash tool
-                # call) to move /workspace/shared into frontend/shared,
-                # which slipped past an Edit|Write-only matcher.
-                "matcher": "Edit|Write|Bash",
-                "hooks": [{
-                    "type": "command",
-                    "command": (
-                        f"AGENT_ROLE={agent_role} "
-                        f"/opt/agent/hooks/shared-readonly-guard.sh"
-                    ),
-                }],
-            }],
+            "PreToolUse": [
+                {
+                    # Bash added: round 152 UI designer used `mv` (a
+                    # Bash tool call) to move /workspace/shared into
+                    # frontend/shared, which slipped past an
+                    # Edit|Write-only matcher.  v119.14 extension:
+                    # shared-readonly-guard now ALSO rejects non-owner
+                    # writes that fabricate API contract files (e.g.
+                    # apiVersionConfig.ts) inside their own repo.
+                    "matcher": "Edit|Write|Bash",
+                    "hooks": [{
+                        "type": "command",
+                        "command": (
+                            f"AGENT_ROLE={agent_role} "
+                            f"/opt/agent/hooks/shared-readonly-guard.sh"
+                        ),
+                    }],
+                },
+                {
+                    # v119.14 — service-guard (Bash only, behavior
+                    # match).  Blocks nohup/bare `&`/disown/setsid/
+                    # tmux/screen detach — any language/framework.
+                    # Forces services through `svc-start` so
+                    # supervisord owns lifecycle + port alignment.
+                    "matcher": "Bash",
+                    "hooks": [{
+                        "type": "command",
+                        "command": (
+                            f"AGENT_ROLE={agent_role} "
+                            f"/opt/agent/hooks/service-guard.sh"
+                        ),
+                    }],
+                },
+                {
+                    # v130 — contract-check-gate (Bash only, frontend
+                    # only).  Intercepts `git commit` / `git push`,
+                    # runs contract-check.py, blocks the commit
+                    # (exit 2 + stderr report) on mismatches.
+                    # Self-skips for non-frontend roles and for
+                    # non-git Bash commands.  v129 evidence: prompt
+                    # alone got 0 contract-check invocations across
+                    # 3 rounds — frontend LLMs went straight to
+                    # commit + push.
+                    "matcher": "Bash",
+                    "hooks": [{
+                        "type": "command",
+                        "command": (
+                            f"AGENT_ROLE={agent_role} "
+                            f"/opt/agent/hooks/contract-check-gate.sh"
+                        ),
+                    }],
+                },
+            ],
             "PostToolUse": [{
                 "matcher": "Edit|Write",
                 "hooks": [{

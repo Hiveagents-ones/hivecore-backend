@@ -155,29 +155,69 @@ def _normalize_score_dict(d: Any) -> dict[str, int]:
     return {a: _clamp_score_axis(d.get(a, 0)) for a in _AXES}
 
 
+def _loads_with_repair(js: str) -> tuple[Any, str | None]:
+    """json.loads with json_repair fallback (v119.17).
+
+    Returns (parsed, error).  error is None on success (possibly after
+    repair); otherwise describes the decode failure.  Round 166 v126 T6
+    data showed qwen3.5-plus routinely emits JSON with missing commas,
+    trailing text, or unquoted keys — json_repair handles most of these
+    heuristically and lets the adversarial loop proceed with critic
+    actually running instead of always falling back to force_pass.
+    """
+    try:
+        return json.loads(js), None
+    except json.JSONDecodeError as e:
+        try:
+            import json_repair
+        except ImportError:
+            return None, f"json_decode_error: {e} (json_repair unavailable)"
+        try:
+            repaired = json_repair.loads(js)
+            if repaired in (None, "", [], {}):
+                return None, f"json_decode_error: {e} (repair empty)"
+            return repaired, None
+        except Exception as re_exc:
+            return None, f"json_decode_error: {e} (repair also failed: {re_exc})"
+
+
 def parse_planner_output(raw: str) -> ParseResult:
     """Parse planner LLM output into dict with required fields.
 
-    Required keys: plan (list), mitigations (dict), self_score (4-axis dict).
-    Optional keys: brainstorm (str), spec (str).
-    Score values clamped to 0-10. Missing required keys → ok=False.
+    v119.18 schema-tolerant:
+        Missing/wrong-type fields are filled with defaults rather than
+        rejected.  Round 167 RCA showed qwen3.5-plus often returns valid
+        JSON syntax (json_repair-recovered) but with the ``mitigations``
+        field absent — old strict mode flagged this as ``missing_field:
+        mitigations``,  retried once,  failed again,  fell back to
+        force_pass for every subtask.  Schema-tolerant parse keeps the
+        critic in the loop with whatever the planner produced — even a
+        partial plan is enough material for the red team to attack.
+
+    Defaults:
+        plan         = []           (no steps proposed)
+        mitigations  = {}           (no risk mitigations declared)
+        self_score   = 0/0/0/0      (zero on all axes, lets arbiter use
+                                     critic_score uncontested)
+        brainstorm   = ""           (already optional)
+        spec         = ""           (already optional)
+
+    The only ok=False outcome: the LLM produced no JSON at all (or a
+    non-object root).  In that case retry/force_pass still applies.
     """
     js = _extract_json(raw)
     if js is None:
         return ParseResult(ok=False, error="json_not_found")
-    try:
-        parsed = json.loads(js)
-    except json.JSONDecodeError as e:
-        return ParseResult(ok=False, error=f"json_decode_error: {e}")
+    parsed, err = _loads_with_repair(js)
+    if err is not None:
+        return ParseResult(ok=False, error=err)
     if not isinstance(parsed, dict):
         return ParseResult(ok=False, error="not_object")
-    for required in ("plan", "mitigations", "self_score"):
-        if required not in parsed:
-            return ParseResult(ok=False, error=f"missing_field: {required}")
+    # v119.18 — schema-tolerant: fill defaults instead of reject.
     if not isinstance(parsed.get("plan"), list):
-        return ParseResult(ok=False, error="plan_not_list")
+        parsed["plan"] = []
     if not isinstance(parsed.get("mitigations"), dict):
-        return ParseResult(ok=False, error="mitigations_not_dict")
+        parsed["mitigations"] = {}
     parsed["self_score"] = _normalize_score_dict(parsed.get("self_score"))
     parsed.setdefault("brainstorm", "")
     parsed.setdefault("spec", "")
@@ -187,21 +227,22 @@ def parse_planner_output(raw: str) -> ParseResult:
 def parse_critic_output(raw: str) -> ParseResult:
     """Parse critic LLM output into dict with required fields.
 
-    Required keys: counterexamples (list), critic_score (4-axis dict),
-    verdict (str). Malformed CE entries dropped; score clamped.
+    v119.18 schema-tolerant:
+        Missing fields filled with defaults — empty CE list, zero
+        critic_score, "pass" verdict (means critic found no attack).
+        This keeps the arbiter in the loop instead of force_pass.
     """
     js = _extract_json(raw)
     if js is None:
         return ParseResult(ok=False, error="json_not_found")
-    try:
-        parsed = json.loads(js)
-    except json.JSONDecodeError as e:
-        return ParseResult(ok=False, error=f"json_decode_error: {e}")
+    parsed, err = _loads_with_repair(js)
+    if err is not None:
+        return ParseResult(ok=False, error=err)
     if not isinstance(parsed, dict):
         return ParseResult(ok=False, error="not_object")
-    for required in ("counterexamples", "critic_score", "verdict"):
-        if required not in parsed:
-            return ParseResult(ok=False, error=f"missing_field: {required}")
+    # v119.18 — schema-tolerant defaults
+    parsed.setdefault("counterexamples", [])
+    parsed.setdefault("verdict", "pass")
     # Sanitize counterexamples
     raw_ces = parsed.get("counterexamples") or []
     clean_ces = []

@@ -53,6 +53,105 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+# v139 — async logging via QueueHandler + thread listener.
+#
+# v131 491 R2 + v137 335 R1 froze the event loop with NO heartbeat,
+# NO watchdog kill log.  Suspect: under high tool_use volume, every
+# `logger.info(...)` performs a sync `write(stdout)` which can block
+# when ECI's containerd log driver back-pressures.  Each blocked log
+# call holds the event loop's call frame open, starving every
+# coroutine.  Routing all log records through a bounded queue +
+# dedicated writer thread decouples logging latency from the loop —
+# even if stdout pauses for 60s, the loop keeps scheduling.
+def _install_async_log_listener() -> None:
+    """Replace root logger's handlers with a QueueHandler so logger
+    calls are O(1) on the event loop thread.  A dedicated daemon
+    listener thread drains the queue and writes to the original
+    handlers (stdout / file) — slow IO there is harmless."""
+    import queue as _queue
+    from logging.handlers import QueueHandler, QueueListener
+
+    root = logging.getLogger()
+    # Capture current handlers (stdout from basicConfig, possibly the
+    # file handler installed in main()).  These will be the actual
+    # output sinks for the listener thread.
+    sink_handlers = list(root.handlers)
+    if any(isinstance(h, QueueHandler) for h in sink_handlers):
+        return  # already installed
+    # Bounded queue: 100k records is ~50MB worst-case, plenty of
+    # headroom but not unbounded.  When full, queue.put_nowait raises
+    # Full and we silently drop — better than blocking the loop.
+    log_queue: "_queue.Queue[Any]" = _queue.Queue(maxsize=100_000)
+    qh = QueueHandler(log_queue)
+    qh.setLevel(logging.DEBUG)
+    # Replace handlers atomically.
+    for h in sink_handlers:
+        root.removeHandler(h)
+    root.addHandler(qh)
+    listener = QueueListener(log_queue, *sink_handlers, respect_handler_level=True)
+    listener.start()
+    # Stash on module so it isn't GC'd; v139_log_listener also
+    # exposed for tests / shutdown hooks.
+    global v139_log_listener
+    v139_log_listener = listener
+    # Drop policy: monkey-patch QueueHandler.enqueue to swallow Full.
+    _orig_enqueue = qh.enqueue
+
+    def _safe_enqueue(record: Any) -> None:
+        try:
+            log_queue.put_nowait(record)
+        except _queue.Full:
+            # Cannot log the drop (would re-enter); track via counter.
+            global v139_log_drops
+            v139_log_drops += 1
+
+    qh.enqueue = _safe_enqueue  # type: ignore
+
+
+v139_log_listener = None  # type: ignore[assignment]
+v139_log_drops = 0
+
+
+# v139 — event loop stall detector (independent OS thread).
+#
+# Same threat model as the per-phase ClaudeRunner thread watchdog
+# (v138) but at the orchestrator level.  Continuously prints the
+# observed sleep delta from a non-asyncio thread; if delta exceeds
+# the expected sleep by more than 5s, the event loop is starving.
+# Output goes through stderr (also async-queued by v139_log_listener)
+# so it survives loop freeze if the freeze is logger-related, but
+# even when the listener is also stuck, the thread itself keeps
+# accumulating timestamps in memory for post-mortem.
+def _start_event_loop_stall_detector(
+    interval: float = 1.0, threshold: float = 5.0,
+) -> None:
+    import threading as _threading
+    import time as _time
+
+    last_ts = _time.monotonic()
+
+    def _detect() -> None:
+        nonlocal last_ts
+        while True:
+            _time.sleep(interval)
+            now = _time.monotonic()
+            delta = now - last_ts
+            last_ts = now
+            if delta > interval + threshold:
+                logger.error(
+                    "[v139 STALL] event loop or logger lagged by "
+                    "%.1fs (threshold %.1fs).  Possible deadlock; "
+                    "asyncio.sleep callbacks deferred.  Recent log "
+                    "drops=%d.",
+                    delta, interval + threshold, v139_log_drops,
+                )
+
+    t = _threading.Thread(
+        target=_detect, daemon=True, name="v139-stall-detector",
+    )
+    t.start()
+
+
 # [v121-B] Monkey-patch anthropic SDK to disable thinking globally.
 # DashScope qwen models return `thinking` content blocks on reasoning
 # tasks (large prompts, tool_use with complex plan). anthropic SDK
@@ -3152,6 +3251,22 @@ class ContainerOrchestrator:
                 agent_id, task_id,
             )
             return
+        # v140 — force-reset status to "pending" before re-pushing.
+        # Original cached `status` may be "blocked" (set at consensus
+        # time when cross-agent deps existed).  Those deps were
+        # unblocked later via PATCH /taskboard/tasks/{id} which only
+        # touches the a2a server's board, not this orchestrator
+        # cache.  Re-pushing the stale "blocked" status causes the
+        # a2a server's upsert (taskboard_routes:208 board.tasks[id]
+        # = item) to overwrite the unblocked state, leaving the
+        # frontend agent forever "Waiting for 1 blocked task(s)".
+        # Round 335 v139 home-content RCA: 12+ min frontend deadlock
+        # after Circuit breaker KILL → redispatch → status flipped
+        # back to blocked.  Reset is unconditional because by the
+        # time a task fails and qualifies for retry, all of its
+        # original cross-agent deps are necessarily satisfied (the
+        # task already ran once → it was unblocked).
+        task_dict = {**task_dict, "status": "pending"}
         try:
             result = await self.executor.push_tasks_to_agent(
                 agent_url, [task_dict],
@@ -3652,6 +3767,35 @@ class ContainerOrchestrator:
                 len(agent_configs),
             )
 
+        # v134 layer-2: resolve schema name refs ("MemberCreate" / "Member")
+        # against architect's data_models so the spec carries inline field
+        # definitions.  Frontend agents and contract-check can then read
+        # response field names directly off api_spec.json without needing
+        # to hunt through data_models or a separate schemas registry.
+        # Falls back to the raw value if it's already inline (a list/dict)
+        # or if the name is not in data_models.
+        data_models = contract.get("data_models") or []
+        model_lookup: dict[str, list[dict]] = {}
+        if isinstance(data_models, list):
+            for m in data_models:
+                if isinstance(m, dict):
+                    name = m.get("name")
+                    fields = m.get("fields")
+                    if isinstance(name, str) and isinstance(fields, list):
+                        model_lookup[name] = fields
+
+        def _resolve_schema(value):
+            # string → look up in data_models
+            if isinstance(value, str):
+                fields = model_lookup.get(value)
+                if fields is not None:
+                    return {"name": value, "fields": fields}
+                return {"name": value, "fields": []}  # unknown ref
+            # already inline (list of fields, or dict with fields key)
+            if isinstance(value, (dict, list)):
+                return value
+            return None
+
         paths: dict = {}
         for ep in api_endpoints:
             if not isinstance(ep, dict):
@@ -3666,8 +3810,8 @@ class ContainerOrchestrator:
                 "description": ep.get("description", ""),
                 "status": "claimed",
                 "owner": backend_agent_id,
-                "request_schema": ep.get("request_schema"),
-                "response_schema": ep.get("response_schema"),
+                "request_schema": _resolve_schema(ep.get("request_schema")),
+                "response_schema": _resolve_schema(ep.get("response_schema")),
             }
 
         # Atomic write (always, even empty skeleton)
@@ -6173,6 +6317,13 @@ class ContainerOrchestrator:
 
                 # Not passed — prepare feedback for next round
                 if round_num < self.max_rounds:
+                    # v128 主线 2: stash structured action_items so
+                    # _build_context can render per-agent targeted
+                    # feedback (file:line + root cause) instead of
+                    # the flat recommendations text.
+                    self.config["_action_items_for_fix"] = (
+                        acceptance.get("action_items", {}) or {}
+                    )
                     acceptance_feedback = acceptance.get(
                         "recommendations", []
                     )
@@ -6864,6 +7015,54 @@ class ContainerOrchestrator:
             task_dict.setdefault("metadata", {})["plan_critique_verdict"] = \
                 "degraded_skipped"
 
+    async def _apply_plan_critique_batch(
+        self,
+        items: list[tuple[str, dict]],
+        max_concurrent: int = 4,
+    ) -> None:
+        """v131: run plan-critique for many subtasks concurrently.
+
+        Replaces serial ``await _apply_plan_critique_to_task`` loops at
+        the fix-round dispatch sites.  Each adversarial loop is
+        independent (different subtask, different agent_repo) so they
+        can run in parallel.  v130 evidence: 9 failed nodes in round
+        491 took ~26 min serially because each plan-critique averages
+        ~120s (planner + critic prose + formatter + arbiter).  With
+        max_concurrent=4 this drops to ~6-8 min.
+
+        max_concurrent is intentionally small — concurrent ClaudeRunner
+        subprocesses + DashScope API calls have a finite throughput
+        ceiling, and the formatter (Pass 2) shares the same model.
+        4 concurrent is a safe default for the qwen3.5-plus quota
+        observed in production rounds.
+
+        Mutates task_dict objects in place; preserves all
+        per-task semantics (tracker recording, verdict tagging,
+        degraded_skipped fallback).
+        """
+        if not items:
+            return
+        sem = asyncio.Semaphore(max(1, int(max_concurrent)))
+
+        async def _one(agent_id: str, task_dict: dict) -> None:
+            async with sem:
+                try:
+                    await self._apply_plan_critique_to_task(
+                        agent_id, task_dict,
+                    )
+                except Exception as exc:
+                    # Silent skip — plan-critique failure must not
+                    # break the fix-round dispatch.
+                    logger.warning(
+                        "[v131] plan-critique batch item failed for %s: %s",
+                        agent_id, exc,
+                    )
+
+        await asyncio.gather(
+            *[_one(aid, td) for aid, td in items],
+            return_exceptions=False,
+        )
+
     # ------------------------------------------------------------------
     # Continuous Roundtable: fix round (agents stay alive)
     # ------------------------------------------------------------------
@@ -7092,6 +7291,11 @@ class ContainerOrchestrator:
         self._req_to_subtasks.clear()
 
         agent_tasks_map: dict[str, list[dict]] = {}
+        # v131: collect (agent_id, task_dict) pairs for batched concurrent
+        # plan-critique after both dispatch branches finish building the
+        # task list (v130 evidence: serial await took ~26 min for 9
+        # nodes; batched async drops it to ~6-8 min).
+        _pending_critique: list[tuple[str, dict]] = []
 
         if consensus_plans:
             # ── Consensus-driven: agents planned their own subtasks ──
@@ -7140,8 +7344,8 @@ class ContainerOrchestrator:
                         ),
                         "status": "pending",
                     }
-                    # v126 T7+T9: plan-critique gate before dispatch
-                    await self._apply_plan_critique_to_task(aid, task_dict)
+                    # v131: defer plan-critique to batched concurrent run
+                    _pending_critique.append((aid, task_dict))
                     agent_tasks_map.setdefault(aid, []).append(task_dict)
         else:
             # ── Fallback: use original graph assignments ─────────────
@@ -7203,13 +7407,29 @@ class ContainerOrchestrator:
                         ),
                         "status": "pending",
                     }
-                    # v126 T7+T9: plan-critique gate before dispatch
-                    await self._apply_plan_critique_to_task(
-                        agent_id, task_dict,
-                    )
+                    # v131: defer plan-critique to batched concurrent run
+                    _pending_critique.append((agent_id, task_dict))
                     agent_tasks_map.setdefault(agent_id, []).append(
                         task_dict,
                     )
+
+        # v131: batch concurrent plan-critique across all collected
+        # subtasks. Replaces the serial await loops above; each subtask's
+        # adversarial gate runs in parallel up to max_concurrent=4.
+        if _pending_critique:
+            logger.info(
+                "[v131] Running plan-critique for %d subtask(s) "
+                "concurrently (max_concurrent=4)",
+                len(_pending_critique),
+            )
+            _pc_t0 = time.monotonic()
+            await self._apply_plan_critique_batch(
+                _pending_critique, max_concurrent=4,
+            )
+            logger.info(
+                "[v131] Plan-critique batch done in %.1fs",
+                time.monotonic() - _pc_t0,
+            )
 
         # Append verify+deliver to each agent's fix tasks — inline
         # key steps so the agent executes them directly.
@@ -9133,6 +9353,8 @@ class ContainerOrchestrator:
 
         # Step 2: Build task dicts with correct blocked/pending status.
         agent_tasks_map: dict[str, list[dict]] = {}
+        # v131: collect for batched concurrent plan-critique
+        _pending_critique: list[tuple[str, dict]] = []
         for node in work_nodes:
             nid = node.get("node_id", "")
             agent_id = node_agent.get(nid, "")
@@ -9171,12 +9393,31 @@ class ContainerOrchestrator:
                     )
                 },
             }
-            # v126 T7+T9: plan-critique adversarial gate (shared helper)
-            await self._apply_plan_critique_to_task(agent_id, task_dict)
+            # v131: defer plan-critique to batched concurrent run
+            _pending_critique.append((agent_id, task_dict))
 
             agent_tasks_map.setdefault(agent_id, []).append(task_dict)
             # v115-2a: cache for redispatch on retry
             self._task_dispatch_cache[(agent_id, nid)] = task_dict
+
+        # v131: batch concurrent plan-critique. R1 path no-ops inside
+        # the helper (`_should_run_plan_critique` returns False when
+        # `_incremental_round` is unset), so the only real workload here
+        # is when this code path is taken for fix rounds.
+        if _pending_critique:
+            logger.info(
+                "[v131] task-graph plan-critique batch: %d subtask(s) "
+                "(no-op on R1)",
+                len(_pending_critique),
+            )
+            _pc_t0 = time.monotonic()
+            await self._apply_plan_critique_batch(
+                _pending_critique, max_concurrent=4,
+            )
+            logger.info(
+                "[v131] task-graph plan-critique batch done in %.1fs",
+                time.monotonic() - _pc_t0,
+            )
 
         # Inject skill invocations into task lists:
         # - First task: prepend /setup skill call
@@ -15724,18 +15965,77 @@ class ContainerOrchestrator:
         parts.append("\n".join(shared_sections))
 
         # Acceptance feedback from previous round
-        feedback = self.config.get("acceptance_feedback")
-        if feedback:
-            parts.append(
-                "## Feedback from Previous Round\n\n"
-                "The previous execution round did NOT pass acceptance. "
-                "You MUST address the following issues:\n\n"
-                + (
-                    "\n".join(f"- {f}" for f in feedback)
-                    if isinstance(feedback, list)
-                    else str(feedback)
+        # v128 主线 2: prefer structured action_items per agent over flat
+        # recommendations text. action_items has shape:
+        #   {"frontend":[...], "backend":[...], "<agent_id>":[...]}
+        # each item: {req, type, detail, affected_files, owner_enum,
+        #             owner_agent}
+        # Round 461/491/335 dump 验证 action_items 比 recommendations
+        # 更精确:绑定到具体 agent + req + 文件路径,LLM 可直接定位。
+        action_items = self.config.get("_action_items_for_fix") or {}
+        my_items: list = []
+        if isinstance(action_items, dict) and agent_id:
+            # Combine items targeted at this agent_id + role bucket.
+            # owner_enum is "frontend"/"backend"/"shared_contract"/...
+            my_role = self._agent_id_to_role(agent_id) if hasattr(
+                self, "_agent_id_to_role"
+            ) else ""
+            for k, v in action_items.items():
+                if not isinstance(v, list):
+                    continue
+                if k == agent_id:
+                    my_items.extend(v)
+                elif k in (my_role, "collaborative", "fullstack"):
+                    my_items.extend(v)
+
+        if my_items:
+            lines = [
+                "## Feedback from Previous Round (Structured)",
+                "",
+                "Previous round did NOT pass acceptance. The orchestrator "
+                "produced **per-agent action items** with root cause + "
+                "affected files. You MUST address each item below by "
+                "editing the listed files.",
+                "",
+            ]
+            for i, it in enumerate(my_items[:20], 1):
+                if not isinstance(it, dict):
+                    continue
+                req = it.get("req") or "(no-req)"
+                t = it.get("type") or "issue"
+                detail = (it.get("detail") or "").strip()
+                files = it.get("affected_files") or []
+                lines.append(f"### {i}. [{req}] {t}")
+                if detail:
+                    lines.append(f"**Root cause / detail**: {detail}")
+                if files:
+                    lines.append(
+                        f"**Affected files**: {', '.join(files[:5])}"
+                    )
+                lines.append(
+                    "**Action**: Read each affected file, identify the "
+                    "specific bug described above, fix it, then verify "
+                    "the change addresses the root cause (not just "
+                    "the symptom)."
                 )
-            )
+                lines.append("")
+            parts.append("\n".join(lines))
+        else:
+            # Fallback to flat recommendations list when action_items
+            # is unavailable (e.g. acceptance failed before producing
+            # structured items, or this agent has no targeted items).
+            feedback = self.config.get("acceptance_feedback")
+            if feedback:
+                parts.append(
+                    "## Feedback from Previous Round\n\n"
+                    "The previous execution round did NOT pass acceptance. "
+                    "You MUST address the following issues:\n\n"
+                    + (
+                        "\n".join(f"- {f}" for f in feedback)
+                        if isinstance(feedback, list)
+                        else str(feedback)
+                    )
+                )
 
         # Show existing workspace files in incremental rounds
         if self.config.get("_incremental_round"):
@@ -18206,6 +18506,15 @@ def _contracts_validate(
 
                 if is_route or is_client:
                     for c in contracts:
+                        # v127: defensive — contracts list may contain
+                        # non-dict entries (string-form path) when the
+                        # consensus LLM returns a flat list of paths
+                        # instead of {path, method, provider, consumer}
+                        # objects. Round 335 v126 R2 crashed here:
+                        # AttributeError: 'str' object has no attribute
+                        # 'get'.
+                        if not isinstance(c, dict):
+                            continue
                         path = c.get("path", "")
                         method = c.get("method", "")
                         provider = c.get("provider", "")
@@ -19319,7 +19628,28 @@ async def _scan_live_routes_v116(
 
 async def main() -> int:
     """Main entry point for container orchestration."""
-    logger.info("Container Orchestrator starting...")
+    # v139 — install async log listener BEFORE first logger call so
+    # the rest of the run is decoupled from stdout back-pressure.
+    # Also enable asyncio debug to surface slow callbacks (>1s) which
+    # are the canonical sign of a coroutine performing sync I/O on
+    # the event loop thread.
+    try:
+        _install_async_log_listener()
+    except Exception as exc:  # pylint: disable=broad-except
+        # If install fails, fall back to default logging silently —
+        # we never want to crash main() over diagnostics.
+        sys.stderr.write(f"[v139] async log install failed: {exc}\n")
+
+    try:
+        loop = asyncio.get_event_loop()
+        loop.set_debug(True)
+        loop.slow_callback_duration = 1.0  # warn on >1s callbacks
+    except Exception:
+        pass
+
+    _start_event_loop_stall_detector()
+
+    logger.info("Container Orchestrator starting (v139 instrumentation)...")
 
     # ── Persist logs to file (OSS upload deprecated in v98+) ────
     # Previously logs were rsynced to OSS every 5min ("upload") for
@@ -19336,7 +19666,14 @@ async def main() -> int:
     _file_handler.setFormatter(logging.Formatter(
         "%(asctime)s %(levelname)s %(message)s",
     ))
-    logging.getLogger().addHandler(_file_handler)
+    # v139: route file handler through QueueListener (already running)
+    # so file IO also doesn't block the event loop.
+    if v139_log_listener is not None:
+        v139_log_listener.handlers = (
+            *v139_log_listener.handlers, _file_handler,
+        )
+    else:
+        logging.getLogger().addHandler(_file_handler)
 
     # ── Install PostToolUse hook for MCP tool result logging ──
     # Must be done here (not in start.sh) because hot-code update

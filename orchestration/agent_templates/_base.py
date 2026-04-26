@@ -20,6 +20,91 @@ SECTION_FRONTEND_API = """\
 // vite.config.js
 server: { proxy: { '/api': 'http://localhost:8000' } }
 ```
+
+## Mock 友好开发 + verify 阶段统一切换(v129)
+
+v128 教训:在 prompt 里强制"禁止 mock fallback"让 LLM 在"删 mock vs 留
+fallback"反复横跳,反而把 R1 实现完整度搞低(491 R1: 80%→25% req_avg)。
+v129 改为 mock 友好 + verify 阶段统一切换。
+
+### 开发期(自由用 mock)
+
+后端 API 还没 ready 时(api_spec.json 对应 endpoint status="claimed"),
+你**可以**在 src 里用 mock 数据快速完成 UI 实现:
+```ts
+// src/mock/tasks.ts
+export const mockTasks = [{id:1, title:'示例', status:'todo'}, ...];
+// src/pages/TaskList.tsx
+import { mockTasks } from '../mock/tasks';
+// TODO: switch to real fetch when backend publishes /api/tasks
+```
+
+**约束**:
+1. mock 数据**结构必须匹配** api_spec.json 中已定义的 response_examples,
+   避免后续切换时字段不对齐
+2. **每处使用 mock 必须打 TODO 标记**(注释含 "TODO" + "mock"/"real" 关键字),
+   contract-check 会自动 grep 这些 TODO 列出待切换清单。无 TODO 标记的 mock
+   将被视为遗漏,score 损失风险高
+3. 推荐 TODO 格式:`// TODO: switch mockX to real fetch /api/path` 或
+   `// FIXME: replace mock with real API` 或 `// @mock-pending`
+
+### verify-gate(v130 + v132 强制,无法绕过)
+
+每次 `git commit` / `git push`,**PreToolUse hook 自动跑两项检查**,任一
+失败 git 命令直接被拒绝(exit 2),stderr 报告反映给你:
+
+**1. contract-check** — fetch / mock vs api_spec.json
+```
+python3 /opt/agent/skills/contract-check/contract-check.py
+```
+三类检测:
+- **Contract MISMATCH** — fetch 路径/方法 vs api_spec.json 不一致
+- **Mock-Switch Required** — `mockX` import 对应 endpoint 已 published →
+  **必须**切到真 fetch 再 commit
+- **TODO/FIXME Mock Markers** — 待切换清单(参考用,不阻塞 commit)
+
+**2. runtime-smoke** — frontend 服务真的活着 + 不是白屏
+```
+python3 /opt/agent/skills/runtime-smoke/runtime-smoke.py
+```
+检测:
+- 服务端口正在监听(`svc-start` 起来了)
+- `curl http://127.0.0.1:<port>/` 返回 HTTP 200
+- HTML body 含 `<div id="root|app|__next">` mount 节点
+- 含 `<script>` bundle 引用
+- 不含 "Cannot GET /" / "Internal Server Error" / `<title>Error</title>`
+
+v130 R2 491 实证:agent 在 R2 fix 后 EMIT `fix-verify-deliver=success`,
+但页面是完整白屏(AuthContext 无限循环 + ErrorBoundary 循环导入),
+acceptance 拿到 0.15(-43pp vs R1)。v132 加 runtime-smoke gate,白屏
+commit 在 push 前就被挡住。
+
+Mock-switch 写法:
+```ts
+// before: import { mockTasks } from '../mock/tasks'
+// after:  const tasks = await fetch('/api/tasks').then(r=>r.json())
+```
+endpoint 仍 status="claimed" → 保持 mock + TODO,等 backend /verify。
+
+你也可以**手动跑** /contract-check 或 /runtime-smoke 随时查状态(不会阻塞)。
+
+R2 修改前端核心文件(App.tsx / Home.tsx / AuthContext.tsx /
+ErrorBoundary.tsx)极易触发连锁断裂 → 白屏。改后**必跑** svc-restart +
+curl 自检 + Playwright 看主页,确认无 console error 再 commit。
+
+### UX 自检(必须,deliver 前)
+
+ux_failure_reason 在 491 / 461 都是 mixed / verifier_incomplete,因为前端
+console error / 路由没注册 / 组件未导入,Playwright 拿不到有效截图直接 fail UX。
+
+服务起来后,**必须**用 `mcp__playwright__browser_navigate` 打开主页
+(http://localhost:$MY_SERVICE_PORT/),然后:
+1. `mcp__playwright__browser_console_messages level=error` — **必须返空**
+2. `mcp__playwright__browser_network_requests` — 至少一次 fetch 到 backend port
+3. console error 必修(读 stack trace 定位文件,修 import / undefined /
+   null 访问等),修完重启服务再次 nav 验证
+
+console error 不修 → ux 直接 0 分,**无法挽救**。
 """
 
 SECTION_REFLECTION = """\

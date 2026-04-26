@@ -155,6 +155,11 @@ fi
 if [ -f "$_AGENT_CFG/bashrc-extra.sh" ]; then
     cat "$_AGENT_CFG/bashrc-extra.sh" >> /home/node/.bashrc
     echo "[Orchestrator] .bashrc extras installed from bundle"
+    # v119.11 — generate /usr/local/bin/svc-* wrappers.  bash -c (Claude
+    # Code Bash tool) does not read .bashrc, so the functions alone are
+    # unreachable.  Wrappers forward to the sourced functions.
+    bash "$_AGENT_CFG/bashrc-extra.sh" --install-wrappers || \
+        echo "[Orchestrator] svc-* wrapper install warned (non-fatal)"
 fi
 if [ -d "$_AGENT_CFG/hooks" ]; then
     mkdir -p /home/node/.claude/hooks
@@ -215,6 +220,7 @@ if [ -n "$CODE_BUNDLE_URL" ]; then
         fi
         if [ -f "$_AGENT_CFG/bashrc-extra.sh" ]; then
             cat "$_AGENT_CFG/bashrc-extra.sh" >> /home/node/.bashrc
+            bash "$_AGENT_CFG/bashrc-extra.sh" --install-wrappers || true
         fi
         # Re-install skills from updated bundle
         if [ -d /opt/skills ]; then

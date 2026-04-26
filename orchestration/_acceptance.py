@@ -174,8 +174,22 @@ def _format_tool_desc(tool_name: str, tool_input: dict[str, Any]) -> str:
 # path (prefix match, ignore query string). mock_indicators counts
 # URLs that look hard-coded (hosted on /mock/, data: URIs, localhost
 # non-service port, etc.).
+# v137 — extended to also match Playwright MCP's native output format,
+# which the acceptance LLM frequently copies verbatim into the report
+# instead of reformatting to the spec'd "NETWORK: METHOD url → status"
+# string.  Round 491 v133 RCA: Playwright captured 12 valid requests
+# but ux_network.captured_at_all stayed False because every line in
+# the LLM's report looked like ``[GET] http://localhost:3000/x => [404]``
+# and the old anchored ``NETWORK:`` regex skipped them all → UX cap
+# triggered → score crushed.  v137 accepts both shapes.
+#
+# Matched forms (one per line, ``^`` anchored in multiline mode):
+#   ``NETWORK: GET /api/x → 200``
+#   ``NETWORK: POST /api/x -> 404``
+#   ``[GET] http://localhost:3000/api/x => [404] Not Found``
+#   ``[POST] /api/auth/login => [401]``
 _NETWORK_LINE = re.compile(
-    r"^NETWORK:\s*(\w+)\s+(\S+)\s*(?:→|->)\s*(\d+)",
+    r"^(?:NETWORK:\s*\[?|\[)(\w+)\]?\s+(\S+)\s*(?:→|->|=>)\s*\[?(\d+)",
     re.MULTILINE,
 )
 _MOCK_INDICATORS = (
@@ -2226,14 +2240,190 @@ class AcceptanceValidator:
         if touched:
             acceptance["roundtable_touched"] = touched
             logger.info(
-                "Roundtable: %d rid(s) touched — will be re-checked "
-                "next round (re-score by running validation again "
-                "is deferred to the top-level loop to avoid another "
-                "LLM call inside acceptance).",
-                len(touched),
+                "Roundtable: %d rid(s) touched", len(touched),
             )
 
+        # v135: re-verify acceptance for rids that the roundtable just
+        # asked agents to fix.  Without this, a successful hot-patch
+        # (agent fixed + git push) lands AFTER acceptance score is
+        # frozen → rid stays marked fail in final acceptance_map even
+        # though the code on disk now satisfies the requirement.
+        # 461 v133 evidence: req-2953.c (workflow permission UI) was
+        # asked at 12:23 and agent committed the fix at 12:24:46,
+        # but final acceptance written at 12:34 still flagged it
+        # failed.  Re-verify pulls latest delivery and asks a quick
+        # verifier LLM whether each fixed rid now passes.
+        if touched:
+            try:
+                await self._reverify_after_roundtable(
+                    acceptance, [
+                        i for i in issues if i.get("agent_response")
+                    ],
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[v135] _reverify_after_roundtable raised: %s",
+                    exc, exc_info=True,
+                )
+
         return issues
+
+    async def _reverify_after_roundtable(
+        self,
+        acceptance: dict[str, Any],
+        processed_issues: list[dict[str, Any]],
+    ) -> None:
+        """v135: catch the acceptance-roundtable hot-patch race.
+
+        Acceptance gives a *raw* score from the LLM tool_use, then runs
+        Roundtable which sends ask_peer to agents — agents commit fixes
+        in seconds, but the score is already frozen.  This method
+        bridges the gap by:
+
+          1. ``git pull`` /workspace/delivery so we see latest commits.
+          2. For each processed (agent acknowledged) issue, ask a
+             focused verifier LLM (one short prompt, no tool budget)
+             whether the requirement now passes on the latest code.
+          3. Upgrade ``per_requirement[rid]`` for passes (passed=True,
+             score=1.0, ``roundtable_fixed=True`` audit flag).
+          4. Recompute ``acceptance.score`` (mean of per_requirement
+             scores) and ``status`` if any req got upgraded.
+
+        Silent on failure — if the verifier LLM times out or
+        misbehaves, we leave the original score (the existing v131/v133
+        baseline behaviour).
+        """
+        if not processed_issues:
+            return
+        delivery_dir = getattr(self.workspace, "repo_dir", None) or "/workspace/delivery"
+        # Step 1: pull latest. Best-effort; if this fails we still
+        # try the verifier (it'll see whatever's on disk).
+        try:
+            import subprocess
+            await asyncio.to_thread(
+                subprocess.run,
+                ["git", "-C", delivery_dir, "pull",
+                 "--rebase", "--autostash"],
+                capture_output=True, text=True, timeout=30,
+            )
+        except Exception as exc:
+            logger.warning("[v135] git pull delivery failed: %s", exc)
+
+        cli_config = self.config.get("cli_config", {}) or {}
+
+        # Step 2: per-rid quick verify. Run sequentially — these are
+        # cheap reads, parallel adds noise without much wallclock
+        # benefit since we're <=5 reqs typically.
+        try:
+            from claude_runner import ClaudeRunner
+        except ImportError:
+            logger.warning("[v135] claude_runner unavailable — skip re-verify")
+            return
+
+        runner = ClaudeRunner(sse=self.sse)
+        per_req = acceptance.setdefault("per_requirement", {})
+        upgraded: list[str] = []
+
+        for issue in processed_issues:
+            rid = issue.get("requirement_id") or issue.get("rid")
+            if not rid:
+                continue
+            cur = per_req.get(rid)
+            if not isinstance(cur, dict):
+                continue
+            if cur.get("passed"):
+                continue  # already passing; skip
+
+            req_desc = cur.get("description") or cur.get("notes") or ""
+            reason = issue.get("reason", "")
+            agent_resp_excerpt = (issue.get("agent_response") or "")[:500]
+            file_hint = issue.get("file") or cur.get("file") or ""
+
+            prompt = (
+                "你是验收复检员。一个 agent 刚刚在 roundtable 阶段被要求修复以下需求,"
+                "他已经提交并 push 了改动。请基于 latest 代码判断该需求现在是否真的通过。\n\n"
+                f"需求 ID: {rid}\n"
+                f"需求描述: {req_desc}\n"
+                f"原 fail 原因: {reason}\n"
+                + (f"涉及文件: {file_hint}\n" if file_hint else "")
+                + "\nAgent 回复(前 500 字):\n" + agent_resp_excerpt
+                + "\n\n你的任务:\n"
+                "1. 用 Read / Grep 实际读相关代码 (cwd 已经是最新 delivery 仓库)。\n"
+                "2. 判断当前代码是否满足需求(不是是否完美,而是核心功能是否到位)。\n"
+                "3. 输出**单行 JSON** 在最后一行: "
+                '{\"verdict\":\"pass\"|\"fail\",\"evidence\":\"<file:line 引用>\"}\n\n'
+                "约束:max_turns=8。verdict=pass 必须有具体 file:line 证据。"
+            )
+            try:
+                result = await runner.run(
+                    prompt,
+                    cwd=delivery_dir,
+                    model=cli_config.get("model", ""),
+                    max_turns=8, idle_timeout=120,
+                    api_key=cli_config.get("anthropic_api_key", ""),
+                    base_url=cli_config.get("anthropic_base_url", ""),
+                    phase="reverify",
+                    disable_thinking=cli_config.get(
+                        "disable_thinking", False,
+                    ),
+                )
+                text = (result.text or "").strip()
+            except Exception as exc:
+                logger.warning(
+                    "[v135] re-verify %s LLM call failed: %s", rid, exc,
+                )
+                continue
+
+            # Parse last JSON line
+            verdict = ""
+            for line in reversed(text.splitlines()):
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(line)
+                    verdict = str(obj.get("verdict", "")).lower()
+                    break
+                except json.JSONDecodeError:
+                    continue
+            if verdict == "pass":
+                cur["passed"] = True
+                cur["score"] = 1.0
+                cur["roundtable_fixed"] = True
+                upgraded.append(rid)
+                logger.info(
+                    "[v135] re-verify %s → PASS (upgraded)", rid,
+                )
+            else:
+                logger.info(
+                    "[v135] re-verify %s → fail/unclear (kept)", rid,
+                )
+
+        # Step 3: recompute score if anything got upgraded
+        if upgraded:
+            scores = [
+                d.get("score", 0) for d in per_req.values()
+                if isinstance(d, dict) and isinstance(
+                    d.get("score"), (int, float),
+                )
+            ]
+            if scores:
+                new_score = sum(scores) / len(scores)
+                old_score = acceptance.get("score", 0)
+                acceptance["score"] = new_score
+                acceptance["roundtable_upgraded_reqs"] = upgraded
+                if new_score >= 0.9:
+                    acceptance["status"] = "passed"
+                elif new_score >= 0.5:
+                    acceptance["status"] = "partial"
+                else:
+                    acceptance["status"] = "failed"
+                logger.info(
+                    "[v135] re-verify upgraded %d req(s); "
+                    "score %.2f → %.2f, status=%s",
+                    len(upgraded), old_score, new_score,
+                    acceptance["status"],
+                )
 
     def _check_regression(self, acceptance: dict[str, Any]) -> None:
         """Compare this round's score to the previous round's.
@@ -3467,14 +3657,15 @@ const {{ chromium }} = require('playwright');
             "本地 JSON 文件、跟 contract 完全不匹配的 URL）\n\n"
             "不调用 network_requests = UX 分数直接封顶 20%，"
             "因为无法证明前端真的跟后端对接。\n"
-            "在最终 UX 报告里按以下格式列出你看到的关键请求：\n"
+            "在最终 UX 报告里把你看到的关键请求**逐行列出**,以下两种格式**任意一种**都会被解析:\n"
             "```\n"
             "NETWORK: <method> <url> → <status>\n"
+            "[<method>] <url> => [<status>]    (Playwright 原生格式,可以直接复制粘贴)\n"
             "```\n"
-            "例如：\n"
+            "例如:\n"
             "```\n"
             "NETWORK: POST /api/apk/download → 200\n"
-            "NETWORK: GET /api/points/balance → 404\n"
+            "[GET] http://localhost:3000/api/points/balance => [404] Not Found\n"
             "```\n\n"
             f"## 原始需求\n\n{self.requirement}\n\n"
         )

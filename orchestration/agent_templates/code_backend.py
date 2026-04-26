@@ -95,6 +95,28 @@ CLAUDE_MD = """\
 
 `/verify` 是幂等的,被多次调用无副作用。
 
+### 完成度自查（v128 主线 4，必做）
+
+`/verify` 跑完后会在 stderr 输出 owner-endpoint 完成度。**只有 100% published
+才算 task 完成**:
+
+```
+[publish-verify] OK: 12 owner-endpoint(s) all published   ← 通过
+[publish-verify] INCOMPLETE: 3/12 of your endpoints are still claimed ← 必须继续做
+  POST /api/users/register
+  POST /api/notifications/send
+  GET  /api/admin/metrics
+```
+
+收到 INCOMPLETE 报错时:
+1. 读 `[publish-verify] Still claimed:` 列出的每个 endpoint
+2. Grep 你的 backend 源码,确认 handler 是否注册了 (找不到 → 实现一个)
+3. 服务确认 listening (`curl localhost:$MY_SERVICE_PORT/<path>`)
+4. 重跑 /verify,直到 publish-verify 输出 OK
+
+**禁止行为**: 看到 INCOMPLETE 后跳过 /deliver / 把 task 标 done。每个未实现
+endpoint 直接对应一个 acceptance fail req,严重影响 score。
+
 {network}
 {service_mgmt}
 {reflection}

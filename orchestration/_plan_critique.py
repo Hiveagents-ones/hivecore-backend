@@ -452,13 +452,47 @@ def _planner_prompt(
             "\n\n## 上一轮 critic 攻击点 (你必须在 mitigations 里逐条消解)\n\n"
             f"```json\n{ce_json}\n```\n"
         )
+    # v135: inline JSON schema directly — earlier prompt referenced
+    # "CLAUDE.md `## 修复轮计划对抗` 段" but that section was never added
+    # to the sidecar CLAUDE.md, so the planner had no schema to follow
+    # and emitted prose 37/37 times in 335 v133 R2 (every retry hit
+    # `planner malformed (json_not_found)` → AdversarialResult.verdict
+    # = "force_pass" → critic verdict was thrown away → fix-round
+    # bypassed adversarial review → R2 -43pp regression).  Inlining
+    # the schema removes the dependency on a sister doc.
     return (
         "[PLAN_CRITIQUE_REQUIRED]\n\n"
         f"当前 subtask:\n{subtask_description}\n\n"
         f"已通过的 requirements (攻击目标, 你不能破坏这些):\n{snap_lines}\n"
         f"{prior_block}"
-        "按 CLAUDE.md `## 修复轮计划对抗` 段描述的 JSON 格式输出你的 plan。\n"
-        "只输出一个 JSON 块,不要 edit/write/bash。\n"
+        "请只输出**单个 JSON 代码块**,不要任何前后文/解释/markdown 标题/工具调用。\n"
+        "**不要** Edit/Write/Bash —— 这是 plan 阶段,只规划不执行。\n\n"
+        "## 输出 JSON schema (严格遵守)\n\n"
+        "```json\n"
+        "{\n"
+        '  "plan": [\n'
+        '    {"step": 1, "action": "edit", "file": "<path>", "what": "<具体改动>"},\n'
+        '    {"step": 2, "action": "edit|create|delete", "file": "<path>", "what": "..."}\n'
+        "  ],\n"
+        '  "mitigations": {\n'
+        '    "<已通过 req-id>": "<具体说明你的改动如何不破坏该 req>"\n'
+        "  },\n"
+        '  "self_score": {\n'
+        '    "completeness": 0-10,\n'
+        '    "break_risk": 0-10,\n'
+        '    "complexity": 0-10,\n'
+        '    "test_coverage": 0-10\n'
+        "  },\n"
+        '  "rationale": "<一两句话解释整体思路>"\n'
+        "}\n"
+        "```\n\n"
+        "## 规则\n\n"
+        "1. `plan` 列出每一步要改的文件 + 改什么(描述粒度精确到 function / 字段名)\n"
+        "2. `mitigations` 必须**逐条**列出 passed_reqs_snapshot 中可能受影响的 req,\n"
+        "   key 是 req-id,value 是文字说明。空对象 `{}` 只在确认完全无影响时使用\n"
+        "3. `self_score.break_risk` ≥ 7 表示你认为有较高风险破坏已通过 req —— 这种情况\n"
+        "   你必须在 `mitigations` 里详细说明,并把 break_risk 在 rationale 里展开\n"
+        "4. 不要输出 markdown 标题/编号/解释文字,只一个 ```json fenced block\n"
     )
 
 
