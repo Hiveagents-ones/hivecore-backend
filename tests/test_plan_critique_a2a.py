@@ -151,3 +151,21 @@ async def test_invoke_agent_for_critic_returns_empty_when_push_fails():
         agent_id="Agent-X", critic_prompt="x",
     )
     assert result == ""
+
+
+@pytest.mark.asyncio
+async def test_invoke_agent_for_critic_skips_rules_recap():
+    """Critic prompt must NOT have _TASK_RULES_RECAP appended.
+    _append_rules_recap must skip critic tasks (parallel to
+    plan_critique_plan_only short-circuit)."""
+    from orchestration.container_orchestrator import (
+        ContainerOrchestrator, _append_rules_recap, _TASK_RULES_RECAP,
+    )
+    critic_task = {
+        "task_id": "plan-critique-critic-Agent-X-abc",
+        "description": "pure critic prompt",
+        "metadata": {"plan_critique_critic": "true"},
+    }
+    out = _append_rules_recap(critic_task)
+    assert _TASK_RULES_RECAP not in out["description"]
+    assert out["description"] == "pure critic prompt"

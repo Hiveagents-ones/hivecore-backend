@@ -322,6 +322,11 @@ def _append_rules_recap(task: dict) -> dict:
     meta = task.get("metadata") or {}
     if str(meta.get("plan_critique_plan_only", "")).lower() == "true":
         return task
+    # critic-in-sidecar (Task 2): same rationale as plan_only — critic
+    # prompt is read-only and must not be polluted with leader/follower
+    # collaboration rules.
+    if str(meta.get("plan_critique_critic", "")).lower() == "true":
+        return task
     desc = task.get("description") or ""
     if "BLOCKING（再次提醒）" in desc:
         return task
@@ -3366,6 +3371,14 @@ class ContainerOrchestrator:
         ``plan_critique_critic="true"`` so the sidecar routes to
         ``_handle_critic_query`` (read-only critic prompt).
 
+        .. warning::
+            Requires sidecar Task 3 (``_handle_critic_query``) to be
+            deployed. If called before Task 3 lands, the sidecar's
+            default task handler will execute the critic prompt as a
+            normal work task (writing files, running build, etc.) —
+            a destructive no-op. Verify sidecar bundle includes Task 3
+            before calling.
+
         The sidecar runs the critic ClaudeRunner in its own working
         directory — same cwd as the worker agent — so the critic sees
         the same files as the agent it is critiquing. This avoids the
@@ -3380,14 +3393,14 @@ class ContainerOrchestrator:
         Returns:
             Sidecar's text response, or "" on missing agent / timeout.
         """
-        import time
+        import uuid
         inst = self._agent_instances.get(agent_id)
         if not inst:
             return ""
         synthetic_task = {
             "task_id": (
                 f"plan-critique-critic-{agent_id}-"
-                f"{int(time.monotonic()*1000)}"
+                f"{uuid.uuid4().hex[:12]}"
             ),
             "description": critic_prompt,
             "status": "pending",
