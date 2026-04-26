@@ -3,7 +3,7 @@
 Defines quota limits and feature flags for each subscription tier.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 _GB = 1024 * 1024 * 1024
 _MB = 1024 * 1024
@@ -118,27 +118,6 @@ _TIER_MAP: dict[str, TierLimits] = {
         has_supporter_wall=False,
         support_response_hours=48,
     ),
-    "supporter": TierLimits(
-        max_concurrent_tasks=10,
-        max_projects=0,
-        max_storage_bytes=50 * _GB,
-        max_file_size_bytes=200 * _MB,
-        max_agents_per_project=20,
-        registration_credits=1680,
-        monthly_credits=0,
-        has_video_generation=True,
-        has_music_generation=True,
-        has_private_projects=True,
-        has_export=True,
-        has_api_access=True,
-        has_priority_queue=False,
-        has_usage_analytics=False,
-        has_supporter_badge=True,
-        has_early_access=True,
-        has_direct_feedback=True,
-        has_supporter_wall=True,
-        support_response_hours=48,
-    ),
     "max": TierLimits(
         max_concurrent_tasks=10,
         max_projects=0,
@@ -163,17 +142,49 @@ _TIER_MAP: dict[str, TierLimits] = {
 }
 
 
-def get_tier_limits(tier: str) -> TierLimits:
-    """Get quota limits for a subscription tier.
+# Supporter status is orthogonal to tier. These flags are merged on top of
+# the base TierLimits whenever tenant.is_supporter is True.
+SUPPORTER_OVERLAY = {
+    'has_supporter_badge': True,
+    'has_early_access': True,
+    'has_direct_feedback': True,
+    'has_supporter_wall': True,
+}
+
+
+def get_effective_limits(tenant) -> TierLimits:
+    """Return effective limits for a tenant: base tier + supporter overlay.
 
     Args:
-        tier (`str`):
-            Tier name (free, pro, supporter, max).
-            Supporter tier maps to founding supporter (one-time purchase).
+        tenant (`Tenant`):
+            Tenant instance with effective_tier and is_supporter properties.
 
     Returns:
         `TierLimits`:
-            Frozen dataclass with all limits and feature flags.
-            Falls back to 'free' for unknown tiers.
+            Base limits derived from tenant.effective_tier, with
+            SUPPORTER_OVERLAY merged when tenant.is_supporter is True.
     """
-    return _TIER_MAP.get(tier, _TIER_MAP["free"])
+    base = get_tier_limits(tenant.effective_tier)
+    if tenant.is_supporter:
+        return replace(base, **SUPPORTER_OVERLAY)
+    return base
+
+
+def get_tier_limits(tier: str) -> TierLimits:
+    """Get quota limits for a subscription tier (string-based).
+
+    Args:
+        tier (`str`):
+            Tier name: 'free', 'pro', or 'max'.
+
+    Returns:
+        `TierLimits`:
+            The tier's quota configuration.
+
+    Raises:
+        ValueError:
+            If tier is not in _TIER_MAP.
+    """
+    if tier not in _TIER_MAP:
+        raise ValueError(f"Unknown tier: {tier!r}. Valid: {list(_TIER_MAP)}")
+    return _TIER_MAP[tier]
