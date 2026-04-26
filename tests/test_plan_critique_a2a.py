@@ -220,3 +220,114 @@ async def test_run_plan_critique_swap_uses_a2a_critic_runner(monkeypatch):
     assert cfg["anthropic_base_url"] == "https://x.example.com"
     assert cfg["disable_thinking"] is True
     assert cfg["model"] == "qwen3.5-plus"
+
+
+@pytest.mark.asyncio
+async def test_run_plan_critique_appends_fix_strategy_to_playbook(monkeypatch, tmp_path):
+    """Verify _run_plan_critique_for_subtask injects repos summary +
+    fine_deps + contracts summary into regression_playbook before
+    invoking run_adversarial_loop. critic running in sidecar may not
+    see /workspace/shared, so prompt-injection is required."""
+    from orchestration import container_orchestrator as co_mod
+
+    captured: dict = {}
+    async def fake_run_adversarial_loop(**kwargs):
+        captured.update(kwargs)
+        return None
+    monkeypatch.setattr(
+        "orchestration._plan_critique.run_adversarial_loop",
+        fake_run_adversarial_loop,
+    )
+
+    # Stub api_spec.json under /tmp so the contracts summary can read it
+    contracts_dir = tmp_path / "shared" / "contracts"
+    contracts_dir.mkdir(parents=True)
+    api_spec_path = contracts_dir / "api_spec.json"
+    api_spec_path.write_text(
+        '{"paths": {'
+        '"/api/v1/tasks": {"get": {}, "post": {}},'
+        '"/api/v1/tasks/{id}": {"get": {}, "put": {}, "delete": {}}'
+        "}}",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "orchestration.container_orchestrator._API_SPEC_PATH",
+        str(api_spec_path),
+    )
+
+    orch = co_mod.ContainerOrchestrator.__new__(co_mod.ContainerOrchestrator)
+    orch.config = {"llm_config": {"model": "qwen3.5-plus"}}
+    orch._fix_strategy = {
+        "repos": [
+            {"name": "backend", "framework": "Express", "port": 8000},
+            {"name": "frontend", "framework": "Vite", "port": 5173},
+        ],
+    }
+    inst = MagicMock()
+    inst.url = "http://127.0.0.1:48001"
+    orch._agent_instances = {"Agent-X": inst}
+    orch.sse = None
+
+    await co_mod._run_plan_critique_for_subtask(
+        orchestrator_self=orch,
+        agent_id="Agent-X",
+        subtask={
+            "task_id": "t1",
+            "description": "do thing",
+            "fine_dependencies": [
+                {
+                    "source": "Agent-X/task-2",
+                    "target": "Agent-Y/task-1",
+                    "why": "needs API contract from Y",
+                },
+            ],
+        },
+        passed_reqs_snapshot=[],
+        regression_playbook=["existing pattern"],
+        agent_repo_path="/workspace/agent-X",
+    )
+    pb = captured.get("regression_playbook") or []
+    assert "existing pattern" in pb  # original entries preserved
+    assert any("[fix_strategy]" in p and "backend" in p for p in pb), pb
+    assert any("[fine_deps]" in p and "Agent-Y/task-1" in p for p in pb), pb
+    assert any("[contracts]" in p and "/api/v1/tasks" in p for p in pb), pb
+
+
+@pytest.mark.asyncio
+async def test_run_plan_critique_handles_missing_contracts_gracefully(monkeypatch, tmp_path):
+    """If api_spec.json doesn't exist, _run_plan_critique_for_subtask
+    must NOT crash; it just skips the contracts entry."""
+    from orchestration import container_orchestrator as co_mod
+
+    captured: dict = {}
+    async def fake_run_adversarial_loop(**kwargs):
+        captured.update(kwargs)
+        return None
+    monkeypatch.setattr(
+        "orchestration._plan_critique.run_adversarial_loop",
+        fake_run_adversarial_loop,
+    )
+    monkeypatch.setattr(
+        "orchestration.container_orchestrator._API_SPEC_PATH",
+        str(tmp_path / "missing.json"),  # nonexistent
+    )
+
+    orch = co_mod.ContainerOrchestrator.__new__(co_mod.ContainerOrchestrator)
+    orch.config = {"llm_config": {"model": "qwen3.5-plus"}}
+    orch._fix_strategy = {}  # no repos
+    inst = MagicMock()
+    inst.url = "http://127.0.0.1:48001"
+    orch._agent_instances = {"Agent-X": inst}
+    orch.sse = None
+
+    await co_mod._run_plan_critique_for_subtask(
+        orchestrator_self=orch,
+        agent_id="Agent-X",
+        subtask={"task_id": "t1", "description": "do thing"},
+        passed_reqs_snapshot=[],
+        regression_playbook=[],
+        agent_repo_path="/workspace/agent-X",
+    )
+    pb = captured.get("regression_playbook") or []
+    # No fix_strategy, no contracts → playbook stays empty
+    assert pb == []

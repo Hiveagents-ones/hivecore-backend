@@ -394,6 +394,12 @@ def _inject_plan_critique_result(original_description: str, adversarial_result) 
     return banner + original_description
 
 
+# Path used by _run_plan_critique_for_subtask to fetch contracts
+# summary for critic prompt injection. Module-level so tests can
+# monkeypatch.
+_API_SPEC_PATH = "/workspace/shared/contracts/api_spec.json"
+
+
 async def _run_plan_critique_for_subtask(
     orchestrator_self,
     agent_id: str,
@@ -486,6 +492,56 @@ async def _run_plan_critique_for_subtask(
         except Exception as exc:
             logger.warning("[v126 T11] oss upload failed for %s: %s", key, exc)
 
+    # Inject cross-agent context that critic running inside the
+    # sidecar may not see. Sidecar critic has cwd = worker
+    # working_dir; /workspace/shared is mounted but contracts and
+    # fix_strategy aren't part of the worker's natural read flow.
+    # Spec: docs/superpowers/specs/2026-04-26-critic-in-sidecar-design.md
+    extra_playbook: list[str] = list(regression_playbook or [])
+
+    # 1. fix_strategy: repos + fine_dependencies summary
+    fix_strategy = (
+        getattr(orchestrator_self, "_fix_strategy", None) or {}
+    )
+    repos = fix_strategy.get("repos") or []
+    if repos:
+        repos_summary = ", ".join(
+            f"{r.get('name','?')}({r.get('framework','?')},port={r.get('port','?')})"
+            for r in repos[:4]
+        )
+        extra_playbook.append(
+            f"[fix_strategy] repos: {repos_summary}"
+        )
+    fine_deps = subtask.get("fine_dependencies") or []
+    if fine_deps:
+        deps_summary = "; ".join(
+            f"{d.get('source','?')}→{d.get('target','?')}: {d.get('why','')[:60]}"
+            for d in fine_deps[:3]
+        )
+        extra_playbook.append(f"[fine_deps] {deps_summary}")
+
+    # 2. contracts: frozen endpoints critic must NOT alter
+    try:
+        with open(_API_SPEC_PATH, "r", encoding="utf-8") as f:
+            api_spec = json.load(f)
+        paths = api_spec.get("paths", {}) or {}
+        if paths:
+            endpoints = []
+            for path, methods in list(paths.items())[:10]:
+                if not isinstance(methods, dict):
+                    continue
+                ms = ",".join(
+                    str(m).upper() for m in methods.keys()
+                    if isinstance(m, str)
+                )
+                endpoints.append(f"{ms} {path}")
+            extra_playbook.append(
+                "[contracts] frozen endpoints (do not alter): "
+                + " | ".join(endpoints)
+            )
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        pass
+
     try:
         return await run_adversarial_loop(
             planner_invoker=planner_invoker,
@@ -493,7 +549,7 @@ async def _run_plan_critique_for_subtask(
             cwd=agent_repo_path,
             subtask_description=subtask.get("description", ""),
             passed_reqs_snapshot=passed_reqs_snapshot,
-            regression_playbook=regression_playbook,
+            regression_playbook=extra_playbook,
             cli_config=cli_config,
             cap=5,
             event_sink=event_sink,
