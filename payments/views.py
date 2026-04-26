@@ -33,6 +33,26 @@ from .services import AlipayService, WechatPayService, generate_order_no
 logger = logging.getLogger(__name__)
 
 
+class SupporterSoldOutError(Exception):
+    """Raised when 100 supporter slots have been allocated."""
+
+
+def _allocate_supporter_number() -> int:
+    """Return next supporter number (1-100). Caller handles IntegrityError on save."""
+    from django.db.models import Max
+    from tenants.models import Tenant
+
+    SUPPORTER_LIMIT = 100
+    last = (Tenant.objects
+            .exclude(supporter_number__isnull=True)
+            .exclude(supporter_number='')
+            .aggregate(max_no=Max('supporter_number')))
+    next_no = int(last['max_no'] or '0') + 1
+    if next_no > SUPPORTER_LIMIT:
+        raise SupporterSoldOutError("Supporter is sold out (100/100)")
+    return next_no
+
+
 @extend_schema(tags=["支付"], summary="创建支付订单", description="创建充值或订阅支付订单，调用支付宝等支付平台生成支付链接，返回订单详情及支付 URL。")
 class CreateOrderView(APIView):
     """Create a payment order and return the QR code URL.
@@ -263,66 +283,92 @@ class AlipayNotifyView(APIView):
 
     @staticmethod
     def _handle_subscription(order):
-        """Process a subscription purchase order.
-
-        Upgrades tenant tier, sets expiry, and grants monthly credits.
+        """Process a paid subscription order under the dual-bucket model.
 
         Args:
             order (`PaymentOrder`):
                 The paid subscription order to process.
+
+        Raises:
+            ValueError:
+                If supporter is purchased by an already-supporter tenant.
+            SupporterSoldOutError:
+                If 100 supporter slots are exhausted.
+            IntegrityError:
+                Re-raised after exhausting retries on supporter_number conflict.
         """
         from dateutil.relativedelta import relativedelta
-
+        from django.db import IntegrityError, transaction
+        from django.utils import timezone
         from tenants.models import Tenant
-        from tenants.wallet import grant_monthly_credits
+        from tenants.wallet import grant_subscription_credits, grant_supporter_credits
 
-        tenant = Tenant.objects.select_for_update().get(pk=order.tenant_id)
+        with transaction.atomic():
+            tenant = Tenant.objects.select_for_update().get(pk=order.tenant_id)
+            now = timezone.now()
+            tier = order.subscription_tier
+            save_fields = ['updated_at']
 
-        now = timezone.now()
-        months = order.subscription_months
+            if tier == 'pro':
+                months = order.subscription_months
+                delta = relativedelta(months=months)
+                base = max(now, tenant.pro_expires_at or now)
+                tenant.pro_expires_at = base + delta
+                save_fields.append('pro_expires_at')
+                tenant.save(update_fields=save_fields)
+                grant_subscription_credits(tenant, 'pro', months)
 
-        # If existing subscription hasn't expired, extend from current expiry
-        if (
-            tenant.subscription_expires_at
-            and tenant.subscription_expires_at > now
-            and tenant.tier == order.subscription_tier
-        ):
-            base = tenant.subscription_expires_at
-        else:
-            base = now
+            elif tier == 'max':
+                months = order.subscription_months
+                delta = relativedelta(months=months)
+                base = max(now, tenant.max_expires_at or now)
+                tenant.max_expires_at = base + delta
+                save_fields.append('max_expires_at')
+                if tenant.pro_expires_at and tenant.pro_expires_at > now:
+                    tenant.pro_expires_at = tenant.pro_expires_at + delta
+                    save_fields.append('pro_expires_at')
+                tenant.save(update_fields=save_fields)
+                grant_subscription_credits(tenant, 'max', months)
 
-        new_expiry = base + relativedelta(months=months)
+            elif tier == 'supporter':
+                if tenant.supporter_number:
+                    raise ValueError(
+                        f"Tenant {tenant.id} already supporter "
+                        f"(#{tenant.supporter_number})"
+                    )
+                # Force 1 month, ignore order.subscription_months
+                delta = relativedelta(months=1)
+                base = max(now, tenant.max_expires_at or now)
+                tenant.max_expires_at = base + delta
+                save_fields.append('max_expires_at')
+                if tenant.pro_expires_at and tenant.pro_expires_at > now:
+                    tenant.pro_expires_at = tenant.pro_expires_at + delta
+                    save_fields.append('pro_expires_at')
 
-        tenant.tier = order.subscription_tier
-        tenant.subscription_expires_at = new_expiry
+                # Retry on unique-conflict (parallel supporter sales)
+                for attempt in range(3):
+                    try:
+                        next_no = _allocate_supporter_number()
+                        tenant.supporter_number = f"{next_no:03d}"
+                        save_fields_with_no = save_fields + ['supporter_number']
+                        tenant.save(update_fields=save_fields_with_no)
+                        break
+                    except IntegrityError as e:
+                        if 'supporter_number' in str(e).lower() and attempt < 2:
+                            tenant.refresh_from_db()
+                            continue
+                        raise
+                grant_supporter_credits(tenant)
 
-        # Assign supporter number on first supporter/max activation
-        if (
-            order.subscription_tier in (Tenant.Tier.SUPPORTER, Tenant.Tier.MAX)
-            and not tenant.supporter_number
-        ):
-            from django.db.models import Max
-
-            last = (
-                Tenant.objects
-                .exclude(supporter_number__isnull=True)
-                .exclude(supporter_number='')
-                .aggregate(max_no=Max('supporter_number'))
-            )
-            next_no = int(last['max_no'] or '0') + 1
-            tenant.supporter_number = f"{next_no:03d}"
-
-        save_fields = ['tier', 'subscription_expires_at', 'updated_at']
-        if tenant.supporter_number:
-            save_fields.append('supporter_number')
-        tenant.save(update_fields=save_fields)
-
-        # Grant monthly credits for the subscription
-        grant_monthly_credits(tenant)
+            else:
+                logger.error(
+                    f"[Subscription] Unknown tier {tier!r} for order {order.order_no}"
+                )
+                return
 
         logger.info(
-            f"[Subscription] Activated {order.subscription_tier} for "
-            f"tenant {tenant.id}, expires {new_expiry.isoformat()}"
+            f"[Subscription] Activated {tier} for tenant {tenant.id}, "
+            f"pro_until={tenant.pro_expires_at}, max_until={tenant.max_expires_at}"
         )
 
 
