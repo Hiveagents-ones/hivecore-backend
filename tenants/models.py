@@ -159,6 +159,34 @@ class Tenant(models.Model):
         """Check if tenant can start a new task based on available balance."""
         return self.get_available_balance() > Decimal('0')
 
+    @property
+    def effective_tier(self) -> str:
+        """Derived current tier based on duration buckets.
+
+        Returns:
+            `str`:
+                'max' if max_expires_at is in the future,
+                'pro' if pro_expires_at is in the future,
+                'free' otherwise.
+        """
+        from django.utils import timezone
+        now = timezone.now()
+        if self.max_expires_at and self.max_expires_at > now:
+            return 'max'
+        if self.pro_expires_at and self.pro_expires_at > now:
+            return 'pro'
+        return 'free'
+
+    @property
+    def is_supporter(self) -> bool:
+        """Whether this tenant has acquired permanent supporter status.
+
+        Returns:
+            `bool`:
+                True if supporter_number has been assigned, False otherwise.
+        """
+        return self.supporter_number is not None
+
 
 class TenantUser(models.Model):
     """Association between User and Tenant.
