@@ -68,8 +68,22 @@ class A2ACriticRunner:
 
         cwd and other kwargs are ignored — the sidecar already runs in
         the worker agent's working_dir, which is the whole point.
+
+        Mirrors ``ClaudeRunner.run`` swallow-and-encode-as-rc semantics:
+        invoker exceptions are captured and surfaced via
+        ``return_code=-1`` + ``loop_reason`` rather than propagated.
         """
-        text = await self._invoker(prompt)
-        text = text or ""
+        try:
+            text = await self._invoker(prompt)
+        except Exception as exc:  # noqa: BLE001 — see docstring
+            return _A2AResult(
+                text="",
+                return_code=-1,
+                loop_reason=f"a2a_invoker_exception: {exc!r}",
+            )
+        if text is None:
+            text = ""
+        elif not isinstance(text, str):
+            text = str(text)
         rc = 0 if text.strip() else -1
         return _A2AResult(text=text, return_code=rc)

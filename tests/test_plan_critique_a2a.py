@@ -61,3 +61,27 @@ async def test_run_ignores_extra_kwargs():
         disallowed_tools=["Edit", "Write"],
     )
     assert result.text == "ok"
+
+
+@pytest.mark.asyncio
+async def test_run_invoker_exception_marks_idle_timeout():
+    async def invoker(prompt: str) -> str:
+        raise RuntimeError("a2a channel down")
+    runner = A2ACriticRunner(invoker)
+    result = await runner.run("p", cwd="/x")
+    assert result.text == ""
+    assert result.return_code == -1
+    assert result.idle_timeout is True
+    assert "a2a_invoker_exception" in result.loop_reason
+    assert "a2a channel down" in result.loop_reason
+
+
+@pytest.mark.asyncio
+async def test_run_invoker_returns_non_str_coerces_to_str():
+    async def invoker(prompt: str) -> str:
+        return {"unexpected": "dict"}  # type: ignore[return-value]
+    runner = A2ACriticRunner(invoker)
+    result = await runner.run("p", cwd="/x")
+    assert isinstance(result.text, str)
+    # truthy non-str → str() conversion → non-empty → rc=0
+    assert result.return_code == 0
