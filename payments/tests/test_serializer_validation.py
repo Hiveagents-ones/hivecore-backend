@@ -83,6 +83,28 @@ class TestSupporterValidation:
 
 
 @pytest.mark.django_db
+def test_create_order_view_blocks_repurchase(user_tenant):
+    """End-to-end: CreateOrderView wires context correctly so supporter guards work."""
+    from rest_framework.test import APIClient
+    u, t = user_tenant
+    t.supporter_number = '042'
+    t.save()
+    c = APIClient()
+    c.force_authenticate(user=u)
+    # Attach a fake tenant to the request (normally set by TenantMiddleware)
+    from unittest.mock import patch
+    with patch('payments.views.getattr', side_effect=lambda obj, attr, *args: t if attr == 'tenant' else getattr(obj, attr, *args)):
+        resp = c.post('/api/v1/payments/create-order/', data={
+            'order_type': 'subscription',
+            'subscription_tier': 'supporter',
+            'payment_method': 'alipay',
+        }, format='json')
+    # Should return 400 because serializer now gets request context and can check supporter status
+    assert resp.status_code == 400
+    assert 'already a supporter' in str(resp.json()).lower()
+
+
+@pytest.mark.django_db
 class TestProMaxPricing:
     def test_pro_1mo_priced_50(self, user_tenant):
         u, _ = user_tenant

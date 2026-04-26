@@ -1,4 +1,5 @@
 from django.contrib import admin
+from django.utils import timezone
 from .models import Tenant, TenantUser, WalletTransaction
 
 
@@ -6,11 +7,13 @@ from .models import Tenant, TenantUser, WalletTransaction
 class TenantAdmin(admin.ModelAdmin):
     list_display = [
         'name', 'slug', 'credits_balance',
-        'wallet_balance', 'overdraft_limit', 'is_active', 'created_at',
+        'wallet_balance', 'overdraft_limit', 'is_active',
+        'effective_tier', 'supporter_number', 'max_expires_at',
+        'created_at',
     ]
     list_filter = ['is_active']
     search_fields = ['name', 'slug']
-    readonly_fields = ['id', 'api_key', 'created_at', 'updated_at']
+    readonly_fields = ['id', 'api_key', 'created_at', 'updated_at', 'effective_tier']
 
     fieldsets = (
         (None, {
@@ -28,6 +31,13 @@ class TenantAdmin(admin.ModelAdmin):
             'fields': ('wallet_balance', 'overdraft_limit'),
             'description': 'CNY balance retained for financial audit.',
         }),
+        ('Subscription Buckets', {
+            'fields': ('pro_expires_at', 'max_expires_at', 'supporter_number', 'effective_tier'),
+            'description': (
+                'Subscription expiry dates and supporter slot. '
+                'effective_tier is read-only (computed from current expiry).'
+            ),
+        }),
         ('Quotas', {
             'fields': ('max_tokens_per_month', 'max_projects', 'max_agents_per_project')
         }),
@@ -35,6 +45,18 @@ class TenantAdmin(admin.ModelAdmin):
             'fields': ('is_active', 'created_at', 'updated_at')
         }),
     )
+
+    @admin.display(description='Effective Tier')
+    def effective_tier(self, obj):
+        """Return the current active subscription tier for display."""
+        now = timezone.now()
+        if obj.supporter_number:
+            return f'Supporter #{obj.supporter_number}'
+        if obj.max_expires_at and obj.max_expires_at > now:
+            return 'Max'
+        if obj.pro_expires_at and obj.pro_expires_at > now:
+            return 'Pro'
+        return 'Free'
 
 
 @admin.register(TenantUser)

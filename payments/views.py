@@ -74,7 +74,7 @@ class CreateOrderView(APIView):
         Returns:
             Response with order details including qr_code_url.
         """
-        serializer = CreateOrderSerializer(data=request.data)
+        serializer = CreateOrderSerializer(data=request.data, context={'request': request})
         serializer.is_valid(raise_exception=True)
 
         amount_cny = serializer.validated_data['amount_cny']
@@ -345,15 +345,20 @@ class AlipayNotifyView(APIView):
                     tenant.pro_expires_at = tenant.pro_expires_at + delta
                     save_fields.append('pro_expires_at')
 
-                # Retry on unique-conflict (parallel supporter sales)
+                # Retry with nested savepoints (each IntegrityError rolls back its own
+                # savepoint without poisoning the outer transaction — required for Postgres
+                # which aborts the entire tx after an unhandled IntegrityError).
+                last_err = None
                 for attempt in range(3):
                     try:
-                        next_no = _allocate_supporter_number()
-                        tenant.supporter_number = f"{next_no:03d}"
-                        save_fields_with_no = save_fields + ['supporter_number']
-                        tenant.save(update_fields=save_fields_with_no)
-                        break
+                        with transaction.atomic():  # nested savepoint
+                            next_no = _allocate_supporter_number()
+                            tenant.supporter_number = f"{next_no:03d}"
+                            save_fields_with_no = save_fields + ['supporter_number']
+                            tenant.save(update_fields=save_fields_with_no)
+                        break  # success
                     except IntegrityError as e:
+                        last_err = e
                         if 'supporter_number' in str(e).lower() and attempt < 2:
                             tenant.refresh_from_db()
                             continue

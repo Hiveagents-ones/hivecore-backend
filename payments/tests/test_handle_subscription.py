@@ -191,3 +191,29 @@ class TestSupporter:
         # Still exactly 1 calendar month, NOT 12
         expected = before + relativedelta(months=1)
         _assert_close(t.max_expires_at, expected, 'max_expires_at')
+
+    def test_buy_supporter_retries_on_conflict(self, user_tenant, monkeypatch):
+        """If first allocation collides, nested savepoint retry should succeed."""
+        u, t = user_tenant
+        # Pre-existing #005
+        Tenant.objects.create(name='other', slug='other', api_key='ko',
+                              supporter_number='005')
+
+        # Mock _allocate_supporter_number: 1st call returns 5 (collision), 2nd uses real
+        from payments import views as views_module
+        real = views_module._allocate_supporter_number
+        call_count = {'n': 0}
+
+        def fake_alloc():
+            call_count['n'] += 1
+            if call_count['n'] == 1:
+                return 5  # will collide with existing #005
+            return real()
+
+        monkeypatch.setattr(views_module, '_allocate_supporter_number', fake_alloc)
+
+        order = _make_order(t, u, 'supporter')
+        AlipayNotifyView._handle_subscription(order)
+        t.refresh_from_db()
+        assert t.supporter_number == '006'  # retry succeeded with real allocator
+        assert call_count['n'] >= 2
