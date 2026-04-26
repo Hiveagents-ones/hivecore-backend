@@ -17,21 +17,9 @@ class Tenant(models.Model):
     Each tenant represents an organization or user group with isolated data.
     """
 
-    class Tier(models.TextChoices):
-        FREE = 'free', 'Free'
-        PRO = 'pro', 'Pro'
-        SUPPORTER = 'supporter', 'Supporter'
-        MAX = 'max', 'Max'
-
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=200, verbose_name='Tenant name')
     slug = models.SlugField(unique=True, verbose_name='Unique slug')
-    tier = models.CharField(
-        max_length=20,
-        choices=Tier.choices,
-        default=Tier.FREE,
-        verbose_name='Subscription tier'
-    )
 
     # API Key for agentscope integration
     api_key = models.CharField(
@@ -76,18 +64,6 @@ class Tenant(models.Model):
         verbose_name='Overdraft limit (CNY)'
     )
 
-    # Monthly credits grant tracking
-    # DEPRECATED: removed in 0009 (Task 10), replaced by per-bucket grant tracking
-    last_monthly_grant_at = models.DateTimeField(
-        null=True,
-        blank=True,
-        verbose_name='Last monthly credits grant',
-        help_text=(
-            'Prevents duplicate monthly grants. Set by subscription renewal callback. '
-            'DEPRECATED: removed in 0009 (Task 10), replaced by per-bucket grant tracking.'
-        ),
-    )
-
     # Supporter member number (3-digit, e.g. "001")
     supporter_number = models.CharField(
         max_length=3,
@@ -96,18 +72,6 @@ class Tenant(models.Model):
         blank=True,
         verbose_name='Supporter number',
         help_text='Auto-assigned 3-digit number when supporter tier is activated.',
-    )
-
-    # Subscription expiry tracking
-    # DEPRECATED: removed in 0009 (Task 10), use pro_expires_at / max_expires_at
-    subscription_expires_at = models.DateTimeField(
-        null=True,
-        blank=True,
-        verbose_name='Subscription expiry time',
-        help_text=(
-            'When the current paid tier expires. Null for free tier. '
-            'DEPRECATED: removed in 0009 (Task 10), use pro_expires_at / max_expires_at.'
-        ),
     )
 
     # Subscription duration buckets (replaces single subscription_expires_at)
@@ -186,6 +150,18 @@ class Tenant(models.Model):
                 True if supporter_number has been assigned, False otherwise.
         """
         return self.supporter_number is not None
+
+    @property
+    def subscription_expires_at(self) -> "datetime | None":
+        """Latest expiry timestamp across both buckets.
+
+        Returns:
+            `datetime | None`:
+                max(pro_expires_at, max_expires_at), or None if both null.
+                Used for backward-compat with frontend "有效时间" display.
+        """
+        candidates = [t for t in (self.pro_expires_at, self.max_expires_at) if t]
+        return max(candidates) if candidates else None
 
 
 class TenantUser(models.Model):

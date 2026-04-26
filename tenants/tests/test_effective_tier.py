@@ -65,7 +65,6 @@ class TestIsSupporter:
         assert t.is_supporter is True
 
 
-@pytest.mark.skip(reason="property added in Task 10 after field is dropped")
 @pytest.mark.django_db
 class TestSubscriptionExpiresAt:
     def test_both_null_returns_none(self):

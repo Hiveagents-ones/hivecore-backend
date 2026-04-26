@@ -5,23 +5,23 @@ from .models import Tenant, TenantUser, WalletTransaction
 @admin.register(Tenant)
 class TenantAdmin(admin.ModelAdmin):
     list_display = [
-        'name', 'slug', 'tier', 'credits_balance',
+        'name', 'slug', 'credits_balance',
         'wallet_balance', 'overdraft_limit', 'is_active', 'created_at',
     ]
-    list_filter = ['tier', 'is_active']
+    list_filter = ['is_active']
     search_fields = ['name', 'slug']
     readonly_fields = ['id', 'api_key', 'created_at', 'updated_at']
 
     fieldsets = (
         (None, {
-            'fields': ('id', 'name', 'slug', 'tier')
+            'fields': ('id', 'name', 'slug')
         }),
         ('API Access', {
             'fields': ('api_key',),
             'classes': ('collapse',)
         }),
         ('Credits', {
-            'fields': ('credits_balance', 'last_monthly_grant_at'),
+            'fields': ('credits_balance',),
             'description': 'Primary consumption unit. 1 credit = 0.10 CNY.',
         }),
         ('Wallet (CNY Audit)', {

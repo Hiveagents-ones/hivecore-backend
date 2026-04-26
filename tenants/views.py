@@ -120,12 +120,6 @@ class QuotaView(APIView):
         )
         used_bytes = storage_stats['total_size'] or 0
 
-        # Derive subscription_expires_at from dual buckets (Task 9).
-        # Will be replaced by @property in Task 10 after old field is dropped.
-        _dates = [d for d in (tenant.pro_expires_at, tenant.max_expires_at) if d]
-        _sub_dt = max(_dates) if _dates else None
-        subscription_expires_at = _sub_dt.isoformat() if _sub_dt else None
-
         return Response({
             'tier': tenant.effective_tier,
             'supporter_number': tenant.supporter_number,
@@ -140,7 +134,10 @@ class QuotaView(APIView):
             ),
             'credits_balance': tenant.credits_balance,
             'wallet_balance_cny': str(tenant.wallet_balance),
-            'subscription_expires_at': subscription_expires_at,
+            'subscription_expires_at': (
+                tenant.subscription_expires_at.isoformat()
+                if tenant.subscription_expires_at else None
+            ),
             'concurrent_tasks': {
                 'running': running_tasks,
                 'limit': limits.max_concurrent_tasks,
