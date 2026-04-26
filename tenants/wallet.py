@@ -226,53 +226,42 @@ def initialize_wallet_for_tenant(
         return txn
 
 
-def grant_monthly_credits(tenant: "Tenant") -> "WalletTransaction | None":
-    """Grant monthly credits on subscription renewal.
+def grant_subscription_credits(
+    tenant: "Tenant", tier: str, months: int,
+) -> "WalletTransaction | None":
+    """One-time grant on subscription purchase.
 
-    Idempotent: checks last_monthly_grant_at to prevent duplicate grants
-    within the same calendar month.
+    Issues N × tier.monthly_credits credits at once. Credits never expire.
 
     Args:
-        tenant: Tenant instance.
+        tenant (`Tenant`):
+            Tenant instance.
+        tier (`str`):
+            Subscription tier ('pro' or 'max').
+        months (`int`):
+            Number of months purchased.
 
     Returns:
-        WalletTransaction if credits were granted, None otherwise.
-    """
-    from django.utils import timezone
+        `WalletTransaction | None`:
+            The deposit transaction, or None if the tier grants 0 credits.
 
+    Raises:
+        ValueError: If tier is unknown.
+    """
     from .models import Tenant, WalletTransaction
     from .tier_config import get_tier_limits
 
-    limits = get_tier_limits(tenant.tier)
-    if limits.monthly_credits <= 0:
+    limits = get_tier_limits(tier)  # raises ValueError for unknown tier
+    credits = limits.monthly_credits * months
+    if credits <= 0:
         return None
-
-    now = timezone.now()
+    cny_equivalent = Decimal(str(credits)) / 10
 
     with transaction.atomic():
         tenant = Tenant.objects.select_for_update().get(pk=tenant.pk)
-
-        # Check if already granted this month
-        if tenant.last_monthly_grant_at:
-            if (
-                tenant.last_monthly_grant_at.year == now.year
-                and tenant.last_monthly_grant_at.month == now.month
-            ):
-                logger.info(
-                    f"[Wallet] Monthly credits already granted for tenant {tenant.id} "
-                    f"this month ({now.year}-{now.month:02d})"
-                )
-                return None
-
-        credits = limits.monthly_credits
-        cny_equivalent = Decimal(str(credits)) / 10
-
         tenant.credits_balance += credits
         tenant.wallet_balance += cny_equivalent
-        tenant.last_monthly_grant_at = now
-        tenant.save(update_fields=[
-            "credits_balance", "wallet_balance", "last_monthly_grant_at", "updated_at",
-        ])
+        tenant.save(update_fields=["credits_balance", "wallet_balance", "updated_at"])
 
         txn = WalletTransaction.objects.create(
             tenant=tenant,
@@ -281,12 +270,49 @@ def grant_monthly_credits(tenant: "Tenant") -> "WalletTransaction | None":
             balance_after=tenant.wallet_balance,
             credits_amount=credits,
             credits_balance_after=tenant.credits_balance,
-            description=f"Monthly grant ({tenant.tier}): +{credits} credits",
+            description=f"Subscription credits ({tier} × {months}mo): +{credits}",
             source="subscription",
         )
-
         logger.info(
-            f"[Wallet] Monthly grant: +{credits} credits for tenant {tenant.id}"
+            f"[Wallet] Subscription grant: +{credits} credits to "
+            f"tenant {tenant.id} (tier={tier}, months={months})"
         )
+        return txn
 
+
+def grant_supporter_credits(tenant: "Tenant") -> "WalletTransaction":
+    """One-time supporter purchase grant: +1680 credits.
+
+    Args:
+        tenant (`Tenant`):
+            Tenant instance.
+
+    Returns:
+        `WalletTransaction`:
+            The deposit transaction.
+    """
+    from .models import Tenant, WalletTransaction
+
+    credits = 1680
+    cny_equivalent = Decimal('168')
+
+    with transaction.atomic():
+        tenant = Tenant.objects.select_for_update().get(pk=tenant.pk)
+        tenant.credits_balance += credits
+        tenant.wallet_balance += cny_equivalent
+        tenant.save(update_fields=["credits_balance", "wallet_balance", "updated_at"])
+
+        txn = WalletTransaction.objects.create(
+            tenant=tenant,
+            transaction_type=WalletTransaction.TransactionType.DEPOSIT,
+            amount=cny_equivalent,
+            balance_after=tenant.wallet_balance,
+            credits_amount=credits,
+            credits_balance_after=tenant.credits_balance,
+            description=f"Supporter one-time credits: +{credits}",
+            source="supporter",
+        )
+        logger.info(
+            f"[Wallet] Supporter grant: +{credits} credits to tenant {tenant.id}"
+        )
         return txn
