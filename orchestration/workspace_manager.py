@@ -407,8 +407,9 @@ class WorkspaceManager:
                 "  fi\n"
                 '  for commit in $COMMITS; do\n'
                 '    EMAIL=$(git log -1 --format="%ce" "$commit")\n'
-                '    AGENT=$(echo "$EMAIL" | sed "s/@hivecore//")\n'
-                '    if ! grep -qF "$AGENT" "$ALLOWED" 2>/dev/null; then\n'
+                '    AGENT=$(echo "$EMAIL" | sed -E "s/@.*$//" '
+                "| tr '[:upper:]' '[:lower:]')\n"
+                '    if ! grep -qFi "$AGENT" "$ALLOWED" 2>/dev/null; then\n'
                 '      echo "REJECTED: $AGENT not authorized for this repo"\n'
                 '      echo "Allowed: $(cat $ALLOWED 2>/dev/null)"\n'
                 "      exit 1\n"
@@ -433,8 +434,9 @@ class WorkspaceManager:
                 existing = {
                     line.strip() for line in f if line.strip()
                 }
-        if agent_id not in existing:
-            existing.add(agent_id)
+        agent_id_lower = agent_id.lower()
+        if agent_id_lower not in existing:
+            existing.add(agent_id_lower)
             with open(allowed_file, "w") as f:
                 f.write("\n".join(sorted(existing)) + "\n")
 
