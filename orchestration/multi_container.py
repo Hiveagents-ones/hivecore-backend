@@ -326,9 +326,27 @@ def _build_agent_container(
         name=f"agent-{index}",
         image=image,
         image_pull_policy="Always",
-        # Override CMD — same image as orchestrator but different entrypoint.
-        command=["/bin/bash"],
-        arg=["/opt/agent/start.sh"],
+        # Override CMD — inline bootstrap (NOT baked-in start.sh) so the
+        # bundle's start.sh always runs, even when image-baked
+        # /opt/agent/start.sh is old (e.g. missing svc-* wrapper install).
+        # Old behavior: bash loads /opt/agent/start.sh into memory, bundle
+        # extract overwrites the file but the running bash continues with
+        # the old version → bundle changes to start.sh never take effect.
+        # New behavior: this inline bash downloads + extracts the bundle
+        # synchronously, THEN exec's /opt/agent/start.sh which is now the
+        # new bundle version. Image-baked content becomes a no-op.
+        command=["/bin/bash", "-c"],
+        arg=[
+            'if [ -n "$CODE_BUNDLE_URL" ]; then '
+            'BUNDLE=/tmp/_b.tar.gz; '
+            'if curl -sfL -o "$BUNDLE" "$CODE_BUNDLE_URL"; then '
+            '  sudo tar xzf "$BUNDLE" -C /opt 2>/dev/null || true; '
+            '  sudo chmod -R a+rX /opt/agent /opt/orchestrator /opt/packages 2>/dev/null || true; '
+            '  rm -f "$BUNDLE"; '
+            'fi; '
+            'fi; '
+            'exec /opt/agent/start.sh'
+        ],
         port=[ContainerPort(port=port, protocol="TCP")],
         volume_mount=mounts,
         environment_var=env_vars,
