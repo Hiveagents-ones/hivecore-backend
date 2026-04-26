@@ -425,9 +425,16 @@ async def _run_plan_critique_for_subtask(
     sse = getattr(orchestrator_self, "sse", None)
 
     async def _critic_invoker(prompt: str) -> str:
-        """Push critic prompt to worker sidecar and return text reply."""
+        """Push critic prompt to worker sidecar and return text reply.
+
+        Sidecar imposes its own idle_timeout (180s, set by Task 3
+        _handle_critic_query). Orchestrator-side a2a poll uses 300s
+        as outer wall-clock — generous so sidecar stops critic first.
+        """
         return await orchestrator_self._invoke_agent_for_critic(
-            agent_id=agent_id, critic_prompt=prompt,
+            agent_id=agent_id,
+            critic_prompt=prompt,
+            timeout=300.0,  # explicit; sidecar critic limited to 180s anyway
         )
     critic_runner = A2ACriticRunner(_critic_invoker)
 

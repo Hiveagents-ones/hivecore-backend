@@ -169,3 +169,54 @@ async def test_invoke_agent_for_critic_skips_rules_recap():
     out = _append_rules_recap(critic_task)
     assert _TASK_RULES_RECAP not in out["description"]
     assert out["description"] == "pure critic prompt"
+
+
+@pytest.mark.asyncio
+async def test_run_plan_critique_swap_uses_a2a_critic_runner(monkeypatch):
+    """End-to-end test: _run_plan_critique_for_subtask creates an
+    A2ACriticRunner (not ClaudeRunner) and the run_adversarial_loop
+    receives it. Also verifies cli_config carries anthropic_api_key
+    from acceptance_cfg overlay (regression test for v126 #168)."""
+    from orchestration import container_orchestrator as co_mod
+    from orchestration._plan_critique_a2a import A2ACriticRunner
+
+    captured: dict = {}
+    async def fake_run_adversarial_loop(**kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr(
+        "orchestration._plan_critique.run_adversarial_loop",
+        fake_run_adversarial_loop,
+    )
+
+    orch = co_mod.ContainerOrchestrator.__new__(co_mod.ContainerOrchestrator)
+    orch.config = {
+        "llm_config": {"model": "qwen3.5-plus"},
+        "acceptance_llm_config": {
+            "anthropic_api_key": "sk-test",
+            "anthropic_base_url": "https://x.example.com",
+        },
+    }
+    inst = MagicMock()
+    inst.url = "http://127.0.0.1:48001"
+    orch._agent_instances = {"Agent-X": inst}
+    orch.sse = None
+
+    await co_mod._run_plan_critique_for_subtask(
+        orchestrator_self=orch,
+        agent_id="Agent-X",
+        subtask={"task_id": "t1", "description": "do thing"},
+        passed_reqs_snapshot=[],
+        regression_playbook=[],
+        agent_repo_path="/workspace/agent-X",
+    )
+
+    # Critical: critic_runner is A2ACriticRunner, not ClaudeRunner
+    assert isinstance(captured["critic_runner"], A2ACriticRunner)
+    # cli_config carries Pass 2 formatter creds (regression v126 #168)
+    cfg = captured["cli_config"]
+    assert cfg["anthropic_api_key"] == "sk-test"
+    assert cfg["anthropic_base_url"] == "https://x.example.com"
+    assert cfg["disable_thinking"] is True
+    assert cfg["model"] == "qwen3.5-plus"
