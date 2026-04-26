@@ -172,7 +172,7 @@ def initialize_wallet_for_tenant(
 
     Args:
         tenant: Tenant instance.
-        tier: Subscription tier (if None, uses tenant.tier).
+        tier: Subscription tier (if None, uses tenant.effective_tier).
 
     Returns:
         WalletTransaction record for initial grant.
@@ -180,7 +180,7 @@ def initialize_wallet_for_tenant(
     from .models import Tenant, WalletTransaction
     from .tier_config import get_tier_limits
 
-    tier = tier or tenant.tier
+    tier = tier or tenant.effective_tier
 
     # Get tier configuration
     tier_config = getattr(settings, "WALLET_TIER_CONFIG", {}).get(tier, {})

@@ -51,7 +51,7 @@ class Command(BaseCommand):
         for tenant in tenants:
             if dry_run:
                 self.stdout.write(
-                    f"  Would initialize: {tenant.name} (tier: {tenant.tier})"
+                    f"  Would initialize: {tenant.name} (tier: {tenant.effective_tier})"
                 )
             else:
                 try:

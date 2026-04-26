@@ -95,9 +95,9 @@ class QuotaView(APIView):
             raise BusinessError(4990006)
 
         from django.db.models import Sum, Count
-        from .tier_config import get_tier_limits
+        from .tier_config import get_effective_limits
 
-        limits = get_tier_limits(tenant.tier)
+        limits = get_effective_limits(tenant)
 
         # Running execution rounds
         from execution.models import ExecutionRound
@@ -126,7 +126,7 @@ class QuotaView(APIView):
         )
 
         return Response({
-            'tier': tenant.tier,
+            'tier': tenant.effective_tier,
             'supporter_number': tenant.supporter_number,
             'credits_balance': tenant.credits_balance,
             'wallet_balance_cny': str(tenant.wallet_balance),
@@ -541,9 +541,9 @@ class TenantStorageView(APIView):
         from django.db.models import Sum, Count, Q
         from api.models import File, DesignSession
         from execution.models import ExecutionArtifact
-        from .tier_config import get_tier_limits
+        from .tier_config import get_effective_limits
 
-        limits = get_tier_limits(tenant.tier)
+        limits = get_effective_limits(tenant)
 
         # ── User uploads (File) — the ONLY source that counts toward quota ──
         upload_qs = File.objects.filter(project__tenant=tenant)

@@ -161,7 +161,7 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         tenant = getattr(self.request, 'tenant', None)
         if tenant:
             from tenants.guards import check_project_limit
-            from tenants.tier_config import get_tier_limits
+            from tenants.tier_config import get_effective_limits
 
             can, msg = check_project_limit(tenant)
             if not can:
@@ -170,7 +170,7 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
 
             # Private project gate
             if serializer.validated_data.get('is_private', False):
-                limits = get_tier_limits(tenant.tier)
+                limits = get_effective_limits(tenant)
                 if not limits.has_private_projects:
                     from rest_framework.exceptions import PermissionDenied
                     raise PermissionDenied(

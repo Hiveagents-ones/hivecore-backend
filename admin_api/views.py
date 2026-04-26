@@ -379,7 +379,7 @@ class TenantViewSet(viewsets.ModelViewSet):
             'id': str(tenant.id),
             'name': tenant.name,
             'slug': tenant.slug,
-            'tier': tenant.tier,
+            'tier': tenant.effective_tier,
             'is_active': tenant.is_active,
             'wallet_balance': str(tenant.wallet_balance),
             'overdraft_limit': str(tenant.overdraft_limit),

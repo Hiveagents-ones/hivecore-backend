@@ -31,9 +31,9 @@ def require_feature(feature_flag: str, upgrade_tier: str = "pro"):
         def wrapper(view_instance, request, *args, **kwargs):
             tenant = getattr(request, "tenant", None)
             if tenant:
-                from .tier_config import get_tier_limits
+                from .tier_config import get_effective_limits
 
-                limits = get_tier_limits(tenant.tier)
+                limits = get_effective_limits(tenant)
                 if not getattr(limits, feature_flag, False):
                     return Response(
                         {
@@ -41,7 +41,7 @@ def require_feature(feature_flag: str, upgrade_tier: str = "pro"):
                                      f"'{upgrade_tier}' tier or above.",
                             "feature": feature_flag,
                             "required_tier": upgrade_tier,
-                            "current_tier": tenant.tier,
+                            "current_tier": tenant.effective_tier,
                         },
                         status=403,
                     )
@@ -61,9 +61,9 @@ def check_project_limit(tenant) -> tuple[bool, str]:
     Returns:
         (allowed, message) tuple.
     """
-    from .tier_config import get_tier_limits
+    from .tier_config import get_effective_limits
 
-    limits = get_tier_limits(tenant.tier)
+    limits = get_effective_limits(tenant)
     if limits.max_projects == 0:
         return True, "Unlimited projects"
 
@@ -87,9 +87,9 @@ def check_concurrent_tasks(tenant) -> tuple[bool, str]:
     Returns:
         (allowed, message) tuple.
     """
-    from .tier_config import get_tier_limits
+    from .tier_config import get_effective_limits
 
-    limits = get_tier_limits(tenant.tier)
+    limits = get_effective_limits(tenant)
 
     from execution.models import ExecutionRound
 
@@ -117,9 +117,9 @@ def check_storage_limit(tenant, additional_bytes: int = 0) -> tuple[bool, str]:
     Returns:
         (allowed, message) tuple.
     """
-    from .tier_config import get_tier_limits
+    from .tier_config import get_effective_limits
 
-    limits = get_tier_limits(tenant.tier)
+    limits = get_effective_limits(tenant)
 
     from django.db.models import Sum
 
@@ -150,9 +150,9 @@ def check_file_size(tenant, file_size_bytes: int) -> tuple[bool, str]:
     Returns:
         (allowed, message) tuple.
     """
-    from .tier_config import get_tier_limits
+    from .tier_config import get_effective_limits
 
-    limits = get_tier_limits(tenant.tier)
+    limits = get_effective_limits(tenant)
     if file_size_bytes > limits.max_file_size_bytes:
         limit_mb = limits.max_file_size_bytes / (1024 * 1024)
         file_mb = file_size_bytes / (1024 * 1024)

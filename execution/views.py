@@ -582,8 +582,8 @@ class ProjectExecuteView(APIView):
             # Max-tier users get priority queue
             queue = None
             if tenant:
-                from tenants.tier_config import get_tier_limits
-                if get_tier_limits(tenant.tier).has_priority_queue:
+                from tenants.tier_config import get_effective_limits
+                if get_effective_limits(tenant).has_priority_queue:
                     queue = getattr(settings, 'CELERY_PRIORITY_QUEUE', None)
 
             task = execute_project_a2a.apply_async(

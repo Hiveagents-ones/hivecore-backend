@@ -48,9 +48,9 @@ def get_max_file_size(tenant=None) -> int:
             Maximum file size in bytes.
     """
     if tenant:
-        from tenants.tier_config import get_tier_limits
+        from tenants.tier_config import get_effective_limits
 
-        return get_tier_limits(tenant.tier).max_file_size_bytes
+        return get_effective_limits(tenant).max_file_size_bytes
     return 10 * 1024 * 1024  # 10MB default for unauthenticated
 
 # Multipart upload threshold (100MB, use multipart above this)

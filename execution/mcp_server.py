@@ -113,17 +113,17 @@ def _check_and_deduct_sync(tool_name: str, char_count: int = 0) -> None:
         raise RuntimeError("Auth context not available")
 
     # Tier-based multimodal gate
-    from tenants.tier_config import get_tier_limits
+    from tenants.tier_config import get_effective_limits
 
-    limits = get_tier_limits(tenant.tier)
+    limits = get_effective_limits(tenant)
     if tool_name in _VIDEO_MUSIC_TOOLS:
         if tool_name == "generate_video" and not limits.has_video_generation:
             raise ValueError(
-                f"Video generation requires Pro tier or above (current: {tenant.tier})"
+                f"Video generation requires Pro tier or above (current: {tenant.effective_tier})"
             )
         if tool_name == "music_generation" and not limits.has_music_generation:
             raise ValueError(
-                f"Music generation requires Pro tier or above (current: {tenant.tier})"
+                f"Music generation requires Pro tier or above (current: {tenant.effective_tier})"
             )
 
     # 来源: src/agentscope/observability/_pricing.py:61
