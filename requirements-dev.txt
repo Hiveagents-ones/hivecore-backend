@@ -1,0 +1,10 @@
+# Backend dev/test dependencies
+# Install: pip install -r requirements.txt -r requirements-dev.txt
+
+-r requirements.txt
+
+# Testing
+pytest>=8.0,<9.0
+pytest-django>=4.0,<5.0
+pytest-asyncio>=1.0,<2.0
+django-test-migrations>=1.5,<2.0

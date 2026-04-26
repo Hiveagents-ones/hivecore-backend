@@ -77,11 +77,15 @@ class Tenant(models.Model):
     )
 
     # Monthly credits grant tracking
+    # DEPRECATED: removed in 0009 (Task 10), replaced by per-bucket grant tracking
     last_monthly_grant_at = models.DateTimeField(
         null=True,
         blank=True,
         verbose_name='Last monthly credits grant',
-        help_text='Prevents duplicate monthly grants. Set by subscription renewal callback.',
+        help_text=(
+            'Prevents duplicate monthly grants. Set by subscription renewal callback. '
+            'DEPRECATED: removed in 0009 (Task 10), replaced by per-bucket grant tracking.'
+        ),
     )
 
     # Supporter member number (3-digit, e.g. "001")
@@ -95,11 +99,27 @@ class Tenant(models.Model):
     )
 
     # Subscription expiry tracking
+    # DEPRECATED: removed in 0009 (Task 10), use pro_expires_at / max_expires_at
     subscription_expires_at = models.DateTimeField(
         null=True,
         blank=True,
         verbose_name='Subscription expiry time',
-        help_text='When the current paid tier expires. Null for free tier.',
+        help_text=(
+            'When the current paid tier expires. Null for free tier. '
+            'DEPRECATED: removed in 0009 (Task 10), use pro_expires_at / max_expires_at.'
+        ),
+    )
+
+    # Subscription duration buckets (replaces single subscription_expires_at)
+    pro_expires_at = models.DateTimeField(
+        null=True, blank=True,
+        verbose_name='Pro 时长到期',
+        help_text='Pro tier benefit expires at this timestamp. Includes Max-shift extension.',
+    )
+    max_expires_at = models.DateTimeField(
+        null=True, blank=True,
+        verbose_name='Max 时长到期',
+        help_text='Max tier benefit expires at this timestamp. Consumed before Pro.',
     )
 
     # Status

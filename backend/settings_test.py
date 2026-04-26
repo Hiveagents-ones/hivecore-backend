@@ -32,6 +32,7 @@ INSTALLED_APPS = [
     "authentication",
     "admin_api",
     "core",
+    "payments",
 ]
 
 DATABASES = {
