@@ -85,3 +85,69 @@ async def test_run_invoker_returns_non_str_coerces_to_str():
     assert isinstance(result.text, str)
     # truthy non-str → str() conversion → non-empty → rc=0
     assert result.return_code == 0
+
+
+# ── Task 2: _invoke_agent_for_critic integration tests ──
+import pytest
+from unittest.mock import AsyncMock, MagicMock
+
+
+@pytest.mark.asyncio
+async def test_invoke_agent_for_critic_pushes_critic_metadata():
+    """_invoke_agent_for_critic must push synthetic task with
+    metadata.plan_critique_critic == 'true' and skip_plan_critique
+    set so the sidecar doesn't recurse."""
+    from orchestration.container_orchestrator import ContainerOrchestrator
+
+    orch = ContainerOrchestrator.__new__(ContainerOrchestrator)
+    inst = MagicMock()
+    inst.url = "http://127.0.0.1:48001"
+    orch._agent_instances = {"Agent-X": inst}
+    orch.executor = MagicMock()
+    orch.executor.push_tasks_to_agent = AsyncMock(return_value={"ok": True})
+    orch.executor.execute_board = AsyncMock()
+    orch._await_plan_reply = AsyncMock(return_value="critic prose output")
+
+    result = await orch._invoke_agent_for_critic(
+        agent_id="Agent-X",
+        critic_prompt="attack this plan",
+        timeout=10,
+    )
+    assert result == "critic prose output"
+
+    pushed_tasks = orch.executor.push_tasks_to_agent.call_args[0][1]
+    assert len(pushed_tasks) == 1
+    task = pushed_tasks[0]
+    assert task["description"] == "attack this plan"
+    assert task["status"] == "pending"
+    assert task["metadata"]["plan_critique_critic"] == "true"
+    assert task["metadata"]["skip_plan_critique"] == "true"
+    assert task["task_id"].startswith("plan-critique-critic-Agent-X-")
+
+
+@pytest.mark.asyncio
+async def test_invoke_agent_for_critic_returns_empty_when_agent_missing():
+    from orchestration.container_orchestrator import ContainerOrchestrator
+    orch = ContainerOrchestrator.__new__(ContainerOrchestrator)
+    orch._agent_instances = {}
+    result = await orch._invoke_agent_for_critic(
+        agent_id="Agent-Missing", critic_prompt="x",
+    )
+    assert result == ""
+
+
+@pytest.mark.asyncio
+async def test_invoke_agent_for_critic_returns_empty_when_push_fails():
+    """If push_tasks_to_agent returns None (board push failed),
+    _invoke_agent_for_critic must short-circuit to empty string."""
+    from orchestration.container_orchestrator import ContainerOrchestrator
+    orch = ContainerOrchestrator.__new__(ContainerOrchestrator)
+    inst = MagicMock()
+    inst.url = "http://127.0.0.1:48001"
+    orch._agent_instances = {"Agent-X": inst}
+    orch.executor = MagicMock()
+    orch.executor.push_tasks_to_agent = AsyncMock(return_value=None)
+    result = await orch._invoke_agent_for_critic(
+        agent_id="Agent-X", critic_prompt="x",
+    )
+    assert result == ""

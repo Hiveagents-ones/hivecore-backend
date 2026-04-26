@@ -3354,6 +3354,70 @@ class ContainerOrchestrator:
             timeout=timeout,
         )
 
+    async def _invoke_agent_for_critic(
+        self,
+        agent_id: str,
+        critic_prompt: str,
+        timeout: float = 300.0,
+    ) -> str:
+        """Push a critic synthetic task to the agent sidecar.
+
+        Mirrors `_invoke_agent_for_plan` but uses metadata
+        ``plan_critique_critic="true"`` so the sidecar routes to
+        ``_handle_critic_query`` (read-only critic prompt).
+
+        The sidecar runs the critic ClaudeRunner in its own working
+        directory — same cwd as the worker agent — so the critic sees
+        the same files as the agent it is critiquing. This avoids the
+        path-mismatch counterexample loop documented in
+        docs/superpowers/specs/2026-04-26-critic-in-sidecar-design.md.
+
+        Args:
+            agent_id: Target agent (e.g. "Agent-323-1-2cc959").
+            critic_prompt: Output of ``build_critic_prompt``.
+            timeout: Poll deadline in seconds.
+
+        Returns:
+            Sidecar's text response, or "" on missing agent / timeout.
+        """
+        import time
+        inst = self._agent_instances.get(agent_id)
+        if not inst:
+            return ""
+        synthetic_task = {
+            "task_id": (
+                f"plan-critique-critic-{agent_id}-"
+                f"{int(time.monotonic()*1000)}"
+            ),
+            "description": critic_prompt,
+            "status": "pending",
+            "metadata": {
+                "plan_critique_critic": "true",
+                "skip_plan_critique": "true",  # prevent recursion
+            },
+        }
+        board = await self.executor.push_tasks_to_agent(
+            inst.url, [synthetic_task],
+        )
+        if board is None:
+            return ""
+        # Wake the sidecar's board loop (mirrors _invoke_agent_for_plan)
+        import asyncio as _asyncio
+        _asyncio.create_task(self.executor.execute_board(
+            agent_url=inst.url,
+            agent_role=agent_id,
+            context=(
+                "Plan-critique critic synthetic task pushed to your "
+                "board. Run it via the standard board flow."
+            ),
+            agent_id=agent_id,
+        ))
+        return await self._await_plan_reply(
+            agent_id=agent_id,
+            task_id=synthetic_task["task_id"],
+            timeout=timeout,
+        )
+
     async def _await_plan_reply(
         self,
         agent_id: str,
