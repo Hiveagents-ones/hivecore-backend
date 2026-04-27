@@ -74,10 +74,25 @@ def build_critic_prompt(
         Prompt string to feed to ClaudeRunner.
     """
     planner_json = json.dumps(planner_output, ensure_ascii=False, indent=2)
-    snap_lines = "\n".join(
-        f"- {e['req_id']}: {e.get('reason', '')[:80]} | hints={e.get('hints', {})}"
-        for e in passed_reqs_snapshot
-    ) or "(no passed reqs yet)"
+    snap_lines_parts = []
+    for e in passed_reqs_snapshot:
+        rid = e["req_id"]
+        reason = e.get("reason", "")[:80]
+        file_anchor = e.get("file") or ""
+        # Render file as visible anchor (`证据`) so critic can
+        # formulate concrete counterexamples like "plan step N
+        # touches src/Foo.tsx where req-X anchors at file:42 — N
+        # will break it because ...". Other hints (endpoint, etc)
+        # remain in hints dict for completeness but are secondary.
+        if file_anchor:
+            snap_lines_parts.append(
+                f"- {rid}: {reason}\n  证据: {file_anchor}"
+            )
+        else:
+            other = {k: v for k, v in (e.get("hints") or {}).items() if v}
+            tail = f" | hints={other}" if other else ""
+            snap_lines_parts.append(f"- {rid}: {reason}{tail}")
+    snap_lines = "\n".join(snap_lines_parts) or "(no passed reqs yet)"
     playbook_lines = "\n".join(f"- {p}" for p in regression_playbook) or "(empty)"
     prior_ce_block = ""
     if prior_counterexamples:
