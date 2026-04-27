@@ -175,11 +175,15 @@ class AlipayService:
         try:
             return verify_with_rsa(
                 alipay_public_key,
-                unsigned_str,
+                unsigned_str.encode('utf-8'),
                 sign,
             )
         except Exception as e:
-            logger.error(f"[Alipay] Signature verification failed: {e}")
+            logger.error(
+                "[Alipay] Signature verification failed: "
+                "type=%s msg=%r unsigned_len=%d sign_prefix=%r",
+                type(e).__name__, str(e), len(unsigned_str), sign[:32],
+            )
             return False
 
     def query_trade(self, order_no: str) -> dict:
