@@ -451,7 +451,7 @@ def _build_full_topology(execution_round) -> dict | None:
     return {
         'execution_round_id': str(execution_round.id),
         'round_number': execution_round.round_number,
-        'max_rounds': (execution_round.options or {}).get('max_rounds', 3),
+        'max_rounds': (execution_round.options or {}).get('max_rounds', 99),
         'status': execution_round.status,
         'pipeline': pipeline,
         'edges': edges,

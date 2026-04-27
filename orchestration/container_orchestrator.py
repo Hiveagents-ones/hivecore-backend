@@ -2002,7 +2002,7 @@ class ContainerSSEBridge:
         self, graph_data: dict, agent_map: dict,
         completed_nodes: set[str] | None = None,
         round_number: int = 1,
-        max_rounds: int = 3,
+        max_rounds: int = 99,
         stage_status: dict[str, str] | None = None,
         requirements_data: list[dict] | None = None,
         passed_node_ids: list[str] | None = None,
@@ -3124,7 +3124,7 @@ class ContainerOrchestrator:
         self.tenant_id = config["tenant_id"]
         self.project_id = config.get("project_id", "")
         self.requirement = config.get("requirement", "")
-        self.max_rounds = config.get("max_rounds", 2)
+        self.max_rounds = config.get("max_rounds", 99)
         self.skip_acceptance = config.get("skip_acceptance", False)
 
         from .workspace_manager import WorkspaceManager

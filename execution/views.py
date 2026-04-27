@@ -2696,7 +2696,7 @@ class ExecutionTopologyView(APIView):
         return Response({
             'execution_round_id': str(er.id),
             'round_number': er.round_number,
-            'max_rounds': (er.options or {}).get('max_rounds', 3),
+            'max_rounds': (er.options or {}).get('max_rounds', 99),
             'status': er.status,
             'pipeline': pipeline,
             'edges': edges,

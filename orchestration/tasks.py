@@ -759,7 +759,7 @@ async def _execute_a2a_async(
                 "project_id": project_id,
                 "conversation_id": conversation_id,
                 "requirement": execution_round.requirement_text or "",
-                "max_rounds": options.get("max_rounds", 2),
+                "max_rounds": options.get("max_rounds", 99),
                 "skip_acceptance": options.get("skip_validation", False),
                 "project_files": _collect_project_files(project),
                 "design_sessions": _collect_design_sessions(project),
