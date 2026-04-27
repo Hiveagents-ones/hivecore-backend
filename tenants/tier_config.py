@@ -26,8 +26,11 @@ class TierLimits:
             Maximum agents assignable to a single project.
         registration_credits (`int`):
             One-time credits granted on sign-up.
-        monthly_credits (`int`):
-            Credits granted per subscription renewal.
+        credits_per_month (`int`):
+            Credits granted per subscription month at purchase time.
+            Total grant = months purchased × credits_per_month, paid out
+            in one transaction. Credits never expire (only the tier's
+            functional benefits do, gated by pro_expires_at / max_expires_at).
         has_video_generation (`bool`):
             Access to video generation tools.
         has_music_generation (`bool`):
@@ -60,7 +63,7 @@ class TierLimits:
     max_file_size_bytes: int
     max_agents_per_project: int
     registration_credits: int
-    monthly_credits: int
+    credits_per_month: int
     has_video_generation: bool
     has_music_generation: bool
     has_private_projects: bool
@@ -83,7 +86,7 @@ _TIER_MAP: dict[str, TierLimits] = {
         max_file_size_bytes=10 * _MB,
         max_agents_per_project=5,
         registration_credits=100,
-        monthly_credits=0,
+        credits_per_month=0,
         has_video_generation=False,
         has_music_generation=False,
         has_private_projects=False,
@@ -104,7 +107,7 @@ _TIER_MAP: dict[str, TierLimits] = {
         max_file_size_bytes=50 * _MB,
         max_agents_per_project=10,
         registration_credits=100,
-        monthly_credits=500,
+        credits_per_month=500,
         has_video_generation=True,
         has_music_generation=True,
         has_private_projects=True,
@@ -125,7 +128,7 @@ _TIER_MAP: dict[str, TierLimits] = {
         max_file_size_bytes=200 * _MB,
         max_agents_per_project=20,
         registration_credits=100,
-        monthly_credits=2000,
+        credits_per_month=2000,
         has_video_generation=True,
         has_music_generation=True,
         has_private_projects=True,

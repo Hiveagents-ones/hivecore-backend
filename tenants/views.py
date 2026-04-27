@@ -165,8 +165,42 @@ class QuotaView(APIView):
                 'direct_feedback': limits.has_direct_feedback,
                 'supporter_wall': limits.has_supporter_wall,
             },
-            'monthly_credits': limits.monthly_credits,
+            'credits_per_month': limits.credits_per_month,
+            # DEPRECATED: kept for backward compat; will be removed once
+            # frontend migrates to credits_per_month.
+            'monthly_credits': limits.credits_per_month,
             'support_response_hours': limits.support_response_hours,
+        })
+
+
+@extend_schema(
+    tags=["租户"],
+    summary="Supporter 计数",
+    description="公开端点(无需鉴权),返回 supporter 当前已售份数与剩余份数。营销页 / Pricing 页用于展示库存与售罄状态。",
+)
+class SupporterStatsView(APIView):
+    """Public stats for supporter membership.
+
+    No authentication required - this is marketing data, safe to expose.
+    """
+
+    permission_classes = []
+    authentication_classes = []
+
+    SUPPORTER_LIMIT = 100
+
+    def get(self, request):
+        from .models import Tenant
+
+        current = (Tenant.objects
+                   .exclude(supporter_number__isnull=True)
+                   .exclude(supporter_number='')
+                   .count())
+        remaining = max(0, self.SUPPORTER_LIMIT - current)
+        return Response({
+            'total_limit': self.SUPPORTER_LIMIT,
+            'current_count': current,
+            'remaining': remaining,
         })
 
 

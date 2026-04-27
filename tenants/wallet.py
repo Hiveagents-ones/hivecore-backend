@@ -231,7 +231,7 @@ def grant_subscription_credits(
 ) -> "WalletTransaction | None":
     """One-time grant on subscription purchase.
 
-    Issues N × tier.monthly_credits credits at once. Credits never expire.
+    Issues N × tier.credits_per_month credits at once. Credits never expire.
 
     Args:
         tenant (`Tenant`):
@@ -252,7 +252,7 @@ def grant_subscription_credits(
     from .tier_config import get_tier_limits
 
     limits = get_tier_limits(tier)  # raises ValueError for unknown tier
-    credits = limits.monthly_credits * months
+    credits = limits.credits_per_month * months
     if credits <= 0:
         return None
     cny_equivalent = Decimal(str(credits)) / 10
