@@ -302,10 +302,38 @@ $_fn \"\$@\""
     echo "[svc] wrappers ready at /usr/local/bin/svc-* (source=$src)"
 }
 
-# CLI entry: `bash bashrc-extra.sh --install-wrappers` → install
-# only. Sourced usage (>> .bashrc or `source bashrc-extra.sh`) →
-# just define functions, do nothing extra.
+_install_superpowers() {
+    # Install superpowers plugin into the cache path Claude CLI auto-
+    # discovers (~/.claude/plugins/cache/<marketplace>/<plugin>/<ver>).
+    # Idempotent: skips if plugin.json already present at the target.
+    local src="/opt/agent/skills/superpowers"
+    local dst="/home/node/.claude/plugins/cache/claude-plugins-official/superpowers/5.0.7"
+    if [ ! -d "$src" ]; then
+        echo "[superpowers] source missing at $src — skip" >&2
+        return 0
+    fi
+    if [ -f "$dst/.claude-plugin/plugin.json" ]; then
+        echo "[superpowers] already installed at $dst — skip" >&2
+        return 0
+    fi
+    sudo mkdir -p "$(dirname "$dst")" 2>/dev/null || mkdir -p "$(dirname "$dst")" 2>/dev/null
+    if sudo cp -r "$src" "$dst" 2>/dev/null || cp -r "$src" "$dst" 2>/dev/null; then
+        sudo chown -R node:node /home/node/.claude/plugins/ 2>/dev/null || true
+        echo "[superpowers] plugin installed at $dst"
+        return 0
+    fi
+    echo "[superpowers] install failed (cp returned non-zero)" >&2
+    return 1
+}
+
+# CLI entry: `bash bashrc-extra.sh --install-wrappers` → install svc-*
+# wrappers + superpowers plugin. Sourced usage (>> .bashrc or
+# `source bashrc-extra.sh`) → just define functions, do nothing extra.
 if [ "${BASH_SOURCE[0]:-}" = "${0:-}" ] && [ "${1:-}" = "--install-wrappers" ]; then
     _install_svc_wrappers
+    rc=$?
+    _install_superpowers
+    sp_rc=$?
+    [ $rc -eq 0 ] && [ $sp_rc -eq 0 ]
     exit $?
 fi
