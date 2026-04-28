@@ -540,35 +540,86 @@ async def _invoke_planner_with_retry(
     }
     cli_config = cli_config or {}
     last_result: ParseResult | None = None
+    enriched_prompt = prompt
     for attempt in range(1, max_retries + 1):
         # v142: Pass 1 — sidecar worker writes Chinese prose (no JSON
         # pressure).  Pass 2 — orchestrator-side anthropic call extracts
         # the structured fields via build_planner_formatter_prompt.
-        raw = await planner_invoker(prompt)
+        raw = await planner_invoker(enriched_prompt)
         prose = (raw or "").strip()
         if not prose:
             r = ParseResult(ok=False, error="empty_prose_from_pass1")
         else:
             r = await _format_planner_prose(prose, cli_config)
         if r.ok:
-            # v141 mitigation coverage check — best-effort warn-only.
-            # v142 supersedes this with prose+formatter two-pass that
-            # avoids the lazy-JSON pathology entirely; the warning is
-            # kept here as a regression canary for any callers still
-            # routing through this single-pass JSON path.
+            # v148 (P0) — mitigation coverage REJECT (was warn-only in v141).
+            # 335 round 95c2cf8d R3 RCA: when critic attacked req-1566.a, the
+            # planner's first 3 attempts returned mitigations:{} or empty
+            # plan, and the warn-only branch let the empty plan ride through
+            # to the worker, which reverse-engineered its own implementation
+            # and broke req-1566.a.  Now the planner must populate every
+            # mitigation entry (or explicitly mark OUT_OF_SCOPE).  Any miss
+            # forces a retry with the missing list inlined into the prompt
+            # so the next attempt gets concrete guidance.
             if required_targets:
                 mitigations = (r.data or {}).get("mitigations") or {}
                 missing = [
                     t for t in required_targets
                     if not str(mitigations.get(t, "")).strip()
                 ]
-                if missing:
-                    logger.warning(
-                        "[v141] planner skipped %d CE mitigation(s) "
-                        "on attempt %d/%d: %s",
-                        len(missing), attempt, max_retries,
-                        missing[:3],
-                    )
+                # v148 (P1) — empty plan also counts as a regression-prone
+                # state.  An empty plan yields "(no plan steps)" in the
+                # worker banner; the worker has nothing to follow and the
+                # critic has nothing to attack on the next iteration → false
+                # clean.  Force retry with explicit "MUST give at least 1
+                # plan step" guidance.
+                plan_steps = (r.data or {}).get("plan") or []
+                empty_plan = not (
+                    isinstance(plan_steps, list) and len(plan_steps) > 0
+                )
+
+                if missing or empty_plan:
+                    if attempt < max_retries:
+                        logger.warning(
+                            "[v148] planner gap on attempt %d/%d: "
+                            "missing_mitigations=%s empty_plan=%s — "
+                            "retrying with inlined corrective prompt",
+                            attempt, max_retries,
+                            missing[:3], empty_plan,
+                        )
+                        # Build a corrective prompt fragment so the next
+                        # attempt's prose generation sees the gap.
+                        gap_lines = []
+                        if missing:
+                            gap_lines.append(
+                                "## 上次输出缺失的 mitigation\n"
+                                "你**必须**对以下每个 target_req 写一段 "
+                                "mitigation (≥30 字, 或显式标 "
+                                "'OUT_OF_SCOPE: <原因>'):"
+                            )
+                            for t in missing:
+                                gap_lines.append(f"- {t}")
+                        if empty_plan:
+                            gap_lines.append(
+                                "## 上次 plan 为空\n"
+                                "你**必须**给出至少 1 个具体的 plan 步骤 "
+                                "(file + symbol + 改动)。空 plan 会让 "
+                                "worker 无指引,触发自由发挥并破坏已通过 "
+                                "req。"
+                            )
+                        enriched_prompt = (
+                            prompt + "\n\n" + "\n".join(gap_lines)
+                        )
+                        continue
+                    else:
+                        # Last attempt still gapped — log loudly so the
+                        # arbiter / acceptance can flag the round.
+                        logger.warning(
+                            "[v148] planner gap PERSISTED after %d "
+                            "attempts: missing=%s empty_plan=%s — "
+                            "downstream may regress",
+                            max_retries, missing[:3], empty_plan,
+                        )
             if attempt > 1:
                 logger.info(
                     "[v126 T6] planner recovered on attempt %d", attempt,
@@ -785,6 +836,7 @@ async def run_adversarial_loop(
             critic_score=critic_last.get("critic_score", {}),
             counterexamples=critic_last.get("counterexamples", []),
             cap=cap,
+            plan_steps=planner_last.get("plan", []),  # v148 P1
         )
         decision_log.append(decision)
 

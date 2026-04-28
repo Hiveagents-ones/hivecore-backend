@@ -50,15 +50,17 @@ def arbitrate(
     critic_score: dict,
     counterexamples: list[dict],
     cap: int = 5,
+    plan_steps: list | None = None,
 ) -> ArbiterDecision:
     """Decide pass / loop / force_pass for one iteration.
 
     Rules (in order):
         1. iter_idx >= cap → force_pass (cap_exhausted)
         2. counterexamples > 0 → loop (ce_present)
-        3. ce=0 AND diff within thresholds → pass (clean)
-        4. ce=0 AND diff beyond thresholds AND iter_idx == 1 → loop (divergence)
-        5. ce=0 AND iter_idx >= 2 → pass (divergence_accepted)
+        3. v148 (P1): empty plan AND critic clean → loop (false_clean)
+        4. ce=0 AND diff within thresholds → pass (clean)
+        5. ce=0 AND diff beyond thresholds AND iter_idx == 1 → loop (divergence)
+        6. ce=0 AND iter_idx >= 2 → pass (divergence_accepted)
     """
     diff = score_diff(planner_score, critic_score)
     ce_count = len(counterexamples or [])
@@ -79,6 +81,25 @@ def arbitrate(
             iter_idx=iter_idx,
             score_diff_axes=diff,
             ce_count=ce_count,
+        )
+
+    # v148 (P1) — empty plan + critic clean = false clean.
+    # 335 R3 RCA: planner R2/R3 returned plan:[] under critic attack
+    # (摆烂 behaviour), critic on R4 evaluated a fresh non-empty plan
+    # in isolation and returned clean. Worker received an empty
+    # plan_block in the banner, fell back to reverse-engineering the
+    # subtask description, and broke the very req critic was guarding
+    # against. Now an explicit empty plan_steps=[] can never resolve
+    # as clean — must loop back to force the planner to produce real
+    # steps.  plan_steps=None (caller didn't pass) preserves legacy
+    # behaviour and skips this guard for backward compatibility.
+    if plan_steps is not None and len(plan_steps) == 0 and iter_idx < cap:
+        return ArbiterDecision(
+            verdict="loop",
+            reason=f"empty_plan iter={iter_idx} (false_clean guard)",
+            iter_idx=iter_idx,
+            score_diff_axes=diff,
+            ce_count=0,
         )
 
     total = sum(diff.values())
