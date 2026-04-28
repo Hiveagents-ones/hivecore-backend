@@ -94,3 +94,19 @@ class TestBusinessError:
         err = BusinessError(4010005)
         assert err.http_status == 400
         assert err.status_code == 400
+
+    def test_invitation_code_invalid_registered(self):
+        """4020007 should be registered with the expected attributes."""
+        err = BusinessError(4020007)
+        assert err.module == "REG"
+        assert err.http_status == 400
+        assert "邀请码无效" in err.get_message("zh")
+        assert "Invalid invitation code" in err.get_message("en")
+
+    def test_invitation_code_exhausted_registered(self):
+        """4020008 should be registered with the expected attributes."""
+        err = BusinessError(4020008)
+        assert err.module == "REG"
+        assert err.http_status == 400
+        assert "邀请码已失效" in err.get_message("zh")
+        assert "usage limit" in err.get_message("en")

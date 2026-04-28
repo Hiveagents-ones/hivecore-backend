@@ -19,6 +19,8 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from core import BusinessError
+
 from .models import SocialAccount
 from tenants.models import Tenant, TenantUser
 from api.models import Project
@@ -867,25 +869,21 @@ class PhoneLoginView(APIView):
 
         # Validate input
         if not phone or not verification_code:
-            return Response(
-                {'error': '请填写手机号和验证码'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            missing = []
+            if not phone:
+                missing.append("手机号")
+            if not verification_code:
+                missing.append("验证码")
+            raise BusinessError(4990004, params={"field": "、".join(missing)})
 
         # Validate phone format (Chinese mobile)
         import re
         if not re.match(r'^1[3-9]\d{9}$', phone):
-            return Response(
-                {'error': '请输入正确的手机号码'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            raise BusinessError(4990005, params={"detail": "请输入正确的手机号"})
 
         # Verify code
         if not SmsVerificationService.verify_code(phone, verification_code):
-            return Response(
-                {'error': '验证码错误或已过期'},
-                status=status.HTTP_401_UNAUTHORIZED
-            )
+            raise BusinessError(4010008)
 
         # Check if user already exists
         username = f'phone_{phone}'
@@ -898,15 +896,9 @@ class PhoneLoginView(APIView):
             try:
                 invitation_code_obj = InvitationCode.objects.get(code=invitation_code)
                 if not invitation_code_obj.is_valid:
-                    return Response(
-                        {'error': '邀请码已失效或已达到使用上限'},
-                        status=status.HTTP_400_BAD_REQUEST
-                    )
+                    raise BusinessError(4020008)
             except InvitationCode.DoesNotExist:
-                return Response(
-                    {'error': '邀请码无效，请输入正确的邀请码'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
+                raise BusinessError(4020007)
 
         # Get or create user by phone
         user, is_new = User.objects.get_or_create(
@@ -1098,26 +1090,22 @@ class EmailLoginView(APIView):
 
         # Validate input
         if not email or not verification_code:
-            return Response(
-                {'error': '请填写邮箱和验证码'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            missing = []
+            if not email:
+                missing.append("邮箱")
+            if not verification_code:
+                missing.append("验证码")
+            raise BusinessError(4990004, params={"field": "、".join(missing)})
 
         # Validate email format
         import re
         email_pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
         if not re.match(email_pattern, email):
-            return Response(
-                {'error': '请输入正确的邮箱地址'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            raise BusinessError(4990005, params={"detail": "请输入正确的邮箱地址"})
 
         # Verify code
         if not EmailVerificationService.verify_code(email, verification_code):
-            return Response(
-                {'error': '验证码错误或已过期'},
-                status=status.HTTP_401_UNAUTHORIZED
-            )
+            raise BusinessError(4010008)
 
         # Check if user with this email already exists
         invitation_code_obj = None
@@ -1130,15 +1118,9 @@ class EmailLoginView(APIView):
             try:
                 invitation_code_obj = InvitationCode.objects.get(code=invitation_code)
                 if not invitation_code_obj.is_valid:
-                    return Response(
-                        {'error': '邀请码已失效或已达到使用上限'},
-                        status=status.HTTP_400_BAD_REQUEST
-                    )
+                    raise BusinessError(4020008)
             except InvitationCode.DoesNotExist:
-                return Response(
-                    {'error': '邀请码无效，请输入正确的邀请码'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
+                raise BusinessError(4020007)
 
             # Generate username from email prefix
             base_username = email.split('@')[0][:30]

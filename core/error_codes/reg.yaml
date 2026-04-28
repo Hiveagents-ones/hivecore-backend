@@ -129,3 +129,47 @@
     action: modal
     redirect_to: ~
     retry_after: ~
+
+"4020007":
+  module: REG
+  type: error
+  http_status: 400
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "邀请码无效，请输入正确的邀请码"
+      resolution: "联系管理员获取有效邀请码"
+    en:
+      message: "Invalid invitation code, please enter a valid one"
+      resolution: "Contact the administrator for a valid invitation code"
+  ui_hint:
+    action: toast
+    redirect_to: ~
+    retry_after: ~
+
+"4020008":
+  module: REG
+  type: error
+  http_status: 400
+  level: WARN
+  retryable: false
+  alert: false
+  alert_threshold: ~
+  deprecated: false
+  params: []
+  i18n:
+    zh:
+      message: "邀请码已失效或已达到使用上限"
+      resolution: "联系管理员获取新的邀请码"
+    en:
+      message: "Invitation code is invalid or has reached its usage limit"
+      resolution: "Contact the administrator for a new invitation code"
+  ui_hint:
+    action: modal
+    redirect_to: ~
+    retry_after: ~

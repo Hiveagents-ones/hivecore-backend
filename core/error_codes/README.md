@@ -1,6 +1,6 @@
 # HiveCore 错误码表
 
-> 共 78 条，10 个模块 | 编码规则：`T(1位) + MM(2位模块码) + NNNN(4位序号)` = 7 位纯数字
+> 共 80 条，10 个模块 | 编码规则：`T(1位) + MM(2位模块码) + NNNN(4位序号)` = 7 位纯数字
 >
 > T: `4`=客户端问题 `5`=服务端问题 `2`=业务状态（非错误）
 >
@@ -30,7 +30,7 @@
 | `4010016` | error | 400 | DEBUG | 密码不符合要求，至少需要6个字符 | Password does not meet requirements, minimum 6 characters | 是 | 否 | toast | — |
 | `4010017` | error | 400 | WARN | 原密码错误 | Current password is incorrect | 是 | 否 | toast | — |
 
-### REG（02 — 注册与激活）6 条
+### REG（02 — 注册与激活）8 条
 
 | 错误码 | 类型 | HTTP | 等级 | 场景(中) | 场景(英) | 可重试 | 告警 | action | params |
 |--------|------|------|------|----------|----------|--------|------|--------|--------|
@@ -40,6 +40,8 @@
 | `4020004` | error | 400 | DEBUG | 注册验证码已过期 | Verification code expired | 是 | 否 | toast | — |
 | `4020005` | error | 400 | INFO | 激活链接已过期 | Activation link expired | 是 | 否 | toast | — |
 | `4020006` | error | 400 | WARN | 激活链接无效 | Invalid activation link | 否 | 否 | modal | — |
+| `4020007` | error | 400 | WARN | 邀请码无效，请输入正确的邀请码 | Invalid invitation code, please enter a valid one | 否 | 否 | toast | — |
+| `4020008` | error | 400 | WARN | 邀请码已失效或已达到使用上限 | Invitation code is invalid or has reached its usage limit | 否 | 否 | modal | — |
 
 ### PERM（03 — 权限与访问控制）3 条
 

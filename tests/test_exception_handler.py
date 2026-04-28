@@ -44,23 +44,35 @@ class TestCustomExceptionHandler:
         context = {"request": _make_request(), "view": MagicMock()}
         response = custom_exception_handler(exc, context)
         assert response.status_code == 404
-        assert "code" in response.data
-        assert "message" in response.data
+        assert response.data["code"] == 4990003
+        # Fallback now renders the canonical i18n message instead of the
+        # upstream library detail.
+        assert response.data["message"] == "资源不存在"
+
+    def test_drf_not_found_wrapped_english(self):
+        exc = NotFound("Resource not found")
+        context = {"request": _make_request("en"), "view": MagicMock()}
+        response = custom_exception_handler(exc, context)
+        assert response.status_code == 404
+        assert response.data["code"] == 4990003
+        assert response.data["message"] == "Resource not found"
 
     def test_drf_validation_error_wrapped(self):
         exc = ValidationError({"name": ["This field is required."]})
         context = {"request": _make_request(), "view": MagicMock()}
         response = custom_exception_handler(exc, context)
         assert response.status_code == 400
-        assert "code" in response.data
-        assert "message" in response.data
+        assert response.data["code"] == 4990001
+        # Original detail should be replaced by the registry message.
+        assert "This field is required" not in response.data["message"]
 
     def test_drf_permission_denied_wrapped(self):
         exc = PermissionDenied("Not allowed")
         context = {"request": _make_request(), "view": MagicMock()}
         response = custom_exception_handler(exc, context)
         assert response.status_code == 403
-        assert "code" in response.data
+        assert response.data["code"] == 4030003
+        assert response.data["message"] == "无权限执行该操作"
 
     def test_business_error_has_error_field(self):
         """Response should include 'error' field for frontend compatibility."""

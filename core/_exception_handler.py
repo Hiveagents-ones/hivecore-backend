@@ -133,15 +133,32 @@ def custom_exception_handler(
     # --- Standard DRF exceptions -----------------------------------------
     response = drf_exception_handler(exc, context)
     if response is not None:
+        from core._error_registry import get_registry
+
         status = response.status_code
         fallback_code = _DRF_STATUS_TO_CODE.get(status, 4990001)
-        message = _extract_drf_message(response.data)
+        debug_detail = _extract_drf_message(response.data)
+
+        # Render the canonical i18n message from the registry rather than
+        # leaking the upstream library's debug string (e.g. simplejwt's
+        # "Given token not valid for any token type") to the client. The
+        # original detail is still logged for debugging.
+        registry = get_registry()
+        defn = registry.get(fallback_code)
+        if defn is not None:
+            i18n = defn.get("i18n", {})
+            lang_data = i18n.get(lang, i18n.get("zh", {}))
+            template = lang_data.get("message", debug_detail)
+            message = registry.render_message(template, {})
+        else:
+            message = debug_detail
 
         logger.warning(
-            "DRF exception [%s] status=%s: %s",
+            "DRF exception [%s] status=%s code=%s detail=%s",
             type(exc).__name__,
             status,
-            message,
+            fallback_code,
+            debug_detail,
         )
 
         response.data = {
