@@ -372,6 +372,9 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         """
         import uuid
         from django.db import transaction
+        # Lazy import: execution.views.* lazy-imports api.models, so a top-level
+        # import here would cycle; function-scope is safe.
+        from execution.views import _infer_template_from_name
 
         project = self.get_object()
         selections = request.data.get("selections", [])
@@ -439,6 +442,7 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                         tags=tags,
                         domains=domains,
                         tenant=tenant,
+                        template=_infer_template_from_name(name),
                     )
                     created_agents.append(agent)
 
@@ -504,6 +508,7 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                         tags=new_tags,
                         domains=new_domains,
                         tenant=tenant,
+                        template=_infer_template_from_name(source_agent.name),
                     )
                     created_agents.append(agent)
 
