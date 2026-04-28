@@ -185,6 +185,224 @@ class ConflictInfo:
     file_contents: dict[str, str] = field(default_factory=dict)
 
 
+# ---------------------------------------------------------------------------
+# Templates injected into agent clones
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Single-repo templates
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# CLAUDE.md templates (role-specific, injected at clone root)
+# ---------------------------------------------------------------------------
+
+_AGENT_CLAUDE_MD = """\
+# 工作规范
+
+你是 **{role}** 角色。
+
+## 网络环境
+
+当前运行在中国大陆 VPC 网络，npm/pip 默认源不可达。
+环境变量 `NPM_CONFIG_REGISTRY` 和 `PIP_INDEX_URL` 已设置国内镜像，
+直接使用 `npm install` / `pip install` 即可。
+
+## 前端 API 配置（重要）
+
+前端调用后端 API 时**必须使用相对路径**（如 `/api/members`），
+**禁止**使用 `http://localhost:8000/api/members` 这种绝对 URL。
+同时配置 Vite dev server 代理：
+
+```js
+// vite.config.js
+server: {{ proxy: {{ '/api': 'http://localhost:8000' }} }}
+```
+
+这样开发和预览部署环境都能正常工作。
+
+## 自省与经验共享
+
+你有一个 `reflection` MCP 工具集，**必须**使用它来保持自我意识：
+
+- **任务开始时**: 调用 `get_learnings()` 查看团队经验，避免重复踩坑
+- **每 5-10 个工具调用**: 调用 `check_status()` 检查耗时，防止陷入循环
+- **发现有价值的信息时**: 调用 `record_learning()` 记录，帮助队友
+- **卡住超过 3 分钟时**: 调用 `reflect()` 进行结构化反思，调整策略
+
+## 工作流程
+
+工作目录是一个 git clone，remote origin 指向共享交付仓库。
+你的 `.claude/skills/` 目录包含以下 skill：
+
+### 首轮（正常开发）
+1. **/setup** — 开工前执行，读取团队契约和项目规范
+2. 编写代码（你的核心工作）
+3. **/verify** — 编码完成后执行，写 manifest + 自测服务
+4. **/deliver** — 自测通过后执行，提交并推送代码
+
+### 修复轮（收到修复任务时）
+1. **/fix** — 根据验收反馈定向修复，保护已通过需求
+2. **/verify** — 重新验证
+3. **/deliver** — 提交推送
+
+### 紧急修复（环境问题）
+- **/env-fix** — 只修复构建/启动问题，不改业务逻辑
+
+## Git 规则
+
+- 禁止: `git push --force`, `git rebase`, `git reset --hard`
+- **禁止修改 git remote** — 不要执行 `git remote set-url`、`git remote add` 等
+- origin 指向本地共享仓库，**不是 GitHub**，不要修改
+- 只 `git add` 你创建或修改的文件，不要 `git add -A`
+- 安装依赖后确认 node_modules/、__pycache__/ 等在 .gitignore 中
+- 其他 Agent 也在向同一个仓库推送，push 前先 pull：
+
+```bash
+# 推送代码的标准流程
+git add -A && git commit -m "feat: 你的改动描述"
+git pull --no-rebase origin main   # 先拉取队友的最新代码
+git push origin main
+```
+
+- 如果 pull 后出现冲突（`<<<<<<<` 标记），说明你和队友改了同一个文件，\
+  这是正常的。读懂双方代码，合并保留两边功能：
+
+```bash
+# 冲突解决流程
+# 1. 打开冲突文件，阅读 <<<<<<< 和 >>>>>>> 之间的两段代码
+# 2. 理解"我的版本"和"队友的版本"各自的意图
+# 3. 写出合并版本，保留双方的功能代码
+# 4. 删除所有冲突标记
+git add <已解决的文件>
+git commit -m "merge: resolve conflict with teammate"
+git push origin main
+```
+
+## 团队协作（API 协商）
+
+你有 `ask_peer` 和 `list_peers` MCP 工具，用于跨仓库协作。
+
+**当你需要调用其他仓库的 API 时（你是 consumer）**：
+1. 先检查 `/workspace/shared/contracts/` 是否有该端点的详细 schema
+2. 如果有 → 按 schema 编码
+3. 如果没有或字段格式不明确 → `ask_peer` 问 provider：
+   "GET /api/apps 的返回格式是什么？字段名和类型？"
+4. 对方已实现 → 告诉你实际格式；未实现 → 告诉你计划格式
+5. 把协商结果写入 `/workspace/shared/contracts/` 供双方参考
+
+**当你实现了 API 端点时（你是 provider）**：
+1. 实现完成后，把实际的请求/响应 schema 写入 `/workspace/shared/contracts/`
+2. 如果和之前约定不一致，`ask_peer` 通知 consumer 约定已变更
+"""
+
+_SCAFFOLD_CLAUDE_MD = """\
+# 工作规范
+
+你是 **{role}** 角色，负责创建项目初始结构。
+
+## 网络环境
+
+当前运行在中国大陆 VPC 网络，npm/pip 默认源不可达。
+环境变量 `NPM_CONFIG_REGISTRY` 和 `PIP_INDEX_URL` 已设置国内镜像，
+直接使用 `npm install` / `pip install` 即可。
+
+## 自省与经验共享
+
+你有一个 `reflection` MCP 工具集，**必须**使用它来保持自我意识：
+
+- **任务开始时**: 调用 `get_learnings()` 查看团队经验，避免重复踩坑
+- **每 5-10 个工具调用**: 调用 `check_status()` 检查耗时，防止陷入循环
+- **发现有价值的信息时**: 调用 `record_learning()` 记录，帮助队友
+- **卡住超过 3 分钟时**: 调用 `reflect()` 进行结构化反思，调整策略
+
+## Git 工作流
+
+工作目录是一个 git clone，remote origin 指向共享交付仓库。
+
+- 每完成一个子任务就提交并推送，保持小粒度
+- 推送: `git push origin main`
+- 只 `git add` 你创建或修改的文件，不要 `git add -A`
+
+## .gitignore（必须）
+
+项目根目录必须包含 `.gitignore`，至少排除以下内容：
+
+```
+node_modules/
+__pycache__/
+dist/
+build/
+.next/
+*.pyc
+.env
+.venv/
+venv/
+.cache/
+*.log
+```
+"""
+
+# ---------------------------------------------------------------------------
+# Composer flag helper — resolves CLAUDE.md from template or Composer
+# ---------------------------------------------------------------------------
+
+
+def _resolve_claude_md(
+    *, template: str | None, role: str, project_id: str | None = None,
+) -> str:
+    """根据 template 和 flag 决定 CLAUDE.md 内容。
+
+    Flag OFF 路径：完全等价于现有 get_template 字符串。
+    Flag ON 路径：通过 Composer 装配，Phase 0 byte-equivalent 已守门。
+
+    Args:
+        template (`str | None`):
+            Agent template name (e.g. ``"code-frontend"``); ``None`` for
+            scaffold/generic agents.
+        role (`str`):
+            Agent role label (substituted into ``{role}`` placeholder).
+        project_id (`str | None`, optional):
+            Project ID for per-project flag rollout. Defaults to ``None``.
+
+    Returns:
+        `str`:
+            CLAUDE.md content ready to write to the agent's workspace.
+    """
+    if role in ("scaffold", "architect", "planner"):
+        return _SCAFFOLD_CLAUDE_MD.format(role=role)
+
+    if not template:
+        return _AGENT_CLAUDE_MD.format(role=role)
+
+    try:
+        from orchestration.composer.feature_flags import composer_backed_template_enabled
+        if composer_backed_template_enabled(project_id=project_id):
+            from orchestration.composer.composer import Composer
+            from orchestration.composer.builtin_skills import BUILTIN_SKILLS
+            from orchestration.composer.parity import preset_for_legacy_template
+            from orchestration.composer.skill_registry import SkillRegistry
+            from django.conf import settings as _s
+            reg_path = getattr(
+                _s, "HIVECORE_SKILL_REGISTRY_PATH",
+                "deliverables/skills/registry.json",
+            )
+            registry = SkillRegistry.load(reg_path)
+            preset = preset_for_legacy_template(template, role=role)
+            if preset is not None:
+                composer = Composer(registry=registry, builtin_skills=BUILTIN_SKILLS)
+                out = composer.assemble(preset)
+                if out.claude_md.strip():
+                    return out.claude_md
+    except Exception:  # 安全 fallback：任何异常退回老路径
+        logger.warning(
+            "[Composer] _resolve_claude_md fell back to legacy",
+            exc_info=True,
+        )
+    from orchestration.agent_templates import get_template
+    return get_template(template, role=role)
+
+
 class WorkspaceManager:
     """Manage git repositories for multi-agent execution.
 
@@ -207,11 +425,13 @@ class WorkspaceManager:
         self,
         repo_dir: str = "/workspace/repo",
         worktree_base: str | None = None,
+        project_id: str = "",
     ) -> None:
         self.repo_dir = repo_dir
         self.worktree_base = worktree_base or str(
             Path(repo_dir).parent
         )
+        self._project_id = project_id
         self.delivery_repo: str = ""  # default bare repo (single-repo compat)
         self._delivery_repos: dict[str, str] = {}  # name -> bare repo path
         self._clones: dict[str, str] = {}     # agent_id -> clone root
@@ -1201,13 +1421,11 @@ class WorkspaceManager:
                 CLAUDE.md instead of the generic one.
         """
         # Choose CLAUDE.md content based on template
-        if role in ("scaffold", "architect", "planner"):
-            claude_content = _SCAFFOLD_CLAUDE_MD.format(role=role)
-        elif template:
-            from orchestration.agent_templates import get_template
-            claude_content = get_template(template, role=role)
-        else:
-            claude_content = _AGENT_CLAUDE_MD.format(role=role)
+        claude_content = _resolve_claude_md(
+            template=template,
+            role=role,
+            project_id=getattr(self, "_project_id", None),
+        )
 
         # Multi-repo: inject repo directory layout so Agent knows
         # where to cd and that it must NOT git init at root.
@@ -1700,163 +1918,6 @@ class WorkspaceManager:
             raise RuntimeError(f"git {args[0]} timed out after 60s")
 
 
-# ---------------------------------------------------------------------------
-# Templates injected into agent clones
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# Single-repo templates
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# CLAUDE.md templates (role-specific, injected at clone root)
-# ---------------------------------------------------------------------------
-
-_AGENT_CLAUDE_MD = """\
-# 工作规范
-
-你是 **{role}** 角色。
-
-## 网络环境
-
-当前运行在中国大陆 VPC 网络，npm/pip 默认源不可达。
-环境变量 `NPM_CONFIG_REGISTRY` 和 `PIP_INDEX_URL` 已设置国内镜像，
-直接使用 `npm install` / `pip install` 即可。
-
-## 前端 API 配置（重要）
-
-前端调用后端 API 时**必须使用相对路径**（如 `/api/members`），
-**禁止**使用 `http://localhost:8000/api/members` 这种绝对 URL。
-同时配置 Vite dev server 代理：
-
-```js
-// vite.config.js
-server: {{ proxy: {{ '/api': 'http://localhost:8000' }} }}
-```
-
-这样开发和预览部署环境都能正常工作。
-
-## 自省与经验共享
-
-你有一个 `reflection` MCP 工具集，**必须**使用它来保持自我意识：
-
-- **任务开始时**: 调用 `get_learnings()` 查看团队经验，避免重复踩坑
-- **每 5-10 个工具调用**: 调用 `check_status()` 检查耗时，防止陷入循环
-- **发现有价值的信息时**: 调用 `record_learning()` 记录，帮助队友
-- **卡住超过 3 分钟时**: 调用 `reflect()` 进行结构化反思，调整策略
-
-## 工作流程
-
-工作目录是一个 git clone，remote origin 指向共享交付仓库。
-你的 `.claude/skills/` 目录包含以下 skill：
-
-### 首轮（正常开发）
-1. **/setup** — 开工前执行，读取团队契约和项目规范
-2. 编写代码（你的核心工作）
-3. **/verify** — 编码完成后执行，写 manifest + 自测服务
-4. **/deliver** — 自测通过后执行，提交并推送代码
-
-### 修复轮（收到修复任务时）
-1. **/fix** — 根据验收反馈定向修复，保护已通过需求
-2. **/verify** — 重新验证
-3. **/deliver** — 提交推送
-
-### 紧急修复（环境问题）
-- **/env-fix** — 只修复构建/启动问题，不改业务逻辑
-
-## Git 规则
-
-- 禁止: `git push --force`, `git rebase`, `git reset --hard`
-- **禁止修改 git remote** — 不要执行 `git remote set-url`、`git remote add` 等
-- origin 指向本地共享仓库，**不是 GitHub**，不要修改
-- 只 `git add` 你创建或修改的文件，不要 `git add -A`
-- 安装依赖后确认 node_modules/、__pycache__/ 等在 .gitignore 中
-- 其他 Agent 也在向同一个仓库推送，push 前先 pull：
-
-```bash
-# 推送代码的标准流程
-git add -A && git commit -m "feat: 你的改动描述"
-git pull --no-rebase origin main   # 先拉取队友的最新代码
-git push origin main
-```
-
-- 如果 pull 后出现冲突（`<<<<<<<` 标记），说明你和队友改了同一个文件，\
-  这是正常的。读懂双方代码，合并保留两边功能：
-
-```bash
-# 冲突解决流程
-# 1. 打开冲突文件，阅读 <<<<<<< 和 >>>>>>> 之间的两段代码
-# 2. 理解"我的版本"和"队友的版本"各自的意图
-# 3. 写出合并版本，保留双方的功能代码
-# 4. 删除所有冲突标记
-git add <已解决的文件>
-git commit -m "merge: resolve conflict with teammate"
-git push origin main
-```
-
-## 团队协作（API 协商）
-
-你有 `ask_peer` 和 `list_peers` MCP 工具，用于跨仓库协作。
-
-**当你需要调用其他仓库的 API 时（你是 consumer）**：
-1. 先检查 `/workspace/shared/contracts/` 是否有该端点的详细 schema
-2. 如果有 → 按 schema 编码
-3. 如果没有或字段格式不明确 → `ask_peer` 问 provider：
-   "GET /api/apps 的返回格式是什么？字段名和类型？"
-4. 对方已实现 → 告诉你实际格式；未实现 → 告诉你计划格式
-5. 把协商结果写入 `/workspace/shared/contracts/` 供双方参考
-
-**当你实现了 API 端点时（你是 provider）**：
-1. 实现完成后，把实际的请求/响应 schema 写入 `/workspace/shared/contracts/`
-2. 如果和之前约定不一致，`ask_peer` 通知 consumer 约定已变更
-"""
-
-_SCAFFOLD_CLAUDE_MD = """\
-# 工作规范
-
-你是 **{role}** 角色，负责创建项目初始结构。
-
-## 网络环境
-
-当前运行在中国大陆 VPC 网络，npm/pip 默认源不可达。
-环境变量 `NPM_CONFIG_REGISTRY` 和 `PIP_INDEX_URL` 已设置国内镜像，
-直接使用 `npm install` / `pip install` 即可。
-
-## 自省与经验共享
-
-你有一个 `reflection` MCP 工具集，**必须**使用它来保持自我意识：
-
-- **任务开始时**: 调用 `get_learnings()` 查看团队经验，避免重复踩坑
-- **每 5-10 个工具调用**: 调用 `check_status()` 检查耗时，防止陷入循环
-- **发现有价值的信息时**: 调用 `record_learning()` 记录，帮助队友
-- **卡住超过 3 分钟时**: 调用 `reflect()` 进行结构化反思，调整策略
-
-## Git 工作流
-
-工作目录是一个 git clone，remote origin 指向共享交付仓库。
-
-- 每完成一个子任务就提交并推送，保持小粒度
-- 推送: `git push origin main`
-- 只 `git add` 你创建或修改的文件，不要 `git add -A`
-
-## .gitignore（必须）
-
-项目根目录必须包含 `.gitignore`，至少排除以下内容：
-
-```
-node_modules/
-__pycache__/
-dist/
-build/
-.next/
-*.pyc
-.env
-.venv/
-venv/
-.cache/
-*.log
-```
-"""
 
 # ---------------------------------------------------------------------------
 # Skill templates — injected into .claude/skills/<name>/SKILL.md

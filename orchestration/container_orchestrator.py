@@ -3122,6 +3122,83 @@ class _RequirementWatcherContext:
 
 
 # -----------------------------------------------------------------------
+# Composer helper — module-level (no class dependency)
+# -----------------------------------------------------------------------
+
+def _composer_skill_md_for_agent(
+    *,
+    agent_data: dict,
+    registry: "SkillRegistry | None" = None,
+) -> "str | None":
+    """通过 Composer 装一份 agent 的 SKILL.md。
+
+    Args:
+        agent_data (`dict`):
+            Agent metadata (agent_id / name / role / tags / domains / skill_ids).
+        registry (`SkillRegistry | None`, optional):
+            Pre-loaded skill registry; if ``None``, loads from default path.
+
+    Returns:
+        `str | None`:
+            Rendered SKILL.md content with frontmatter; returns ``None`` to
+            signal fallback to legacy ``_format_skill_md`` (registry miss /
+            empty product / any exception).
+    """
+    try:
+        from orchestration.composer.composer import Composer
+        from orchestration.composer.builtin_skills import BUILTIN_SKILLS
+        from orchestration.composer.models import BodyTier, Preset
+        from orchestration.composer.skill_registry import SkillRegistry
+        from django.conf import settings as _s
+        if registry is None:
+            reg_path = getattr(
+                _s, "HIVECORE_SKILL_REGISTRY_PATH",
+                "deliverables/skills/registry.json",
+            )
+            registry = SkillRegistry.load(reg_path)
+
+        skill_ids = list(agent_data.get("skill_ids", []) or [])
+        if not skill_ids:
+            return None  # 没有 explicit skill_ids → fallback to LLM path
+        composer = Composer(registry=registry, builtin_skills=BUILTIN_SKILLS)
+        preset = Preset(
+            body_tier=BodyTier.WORKSHOP,
+            skill_ids=skill_ids,
+            role=agent_data.get("role", ""),
+        )
+        out = composer.assemble(preset)
+        # 拼一个完整 SKILL.md frontmatter，与 _format_skill_md 字段对齐
+        aid = agent_data.get("agent_id", "agent")
+        name = agent_data.get("name", aid)
+        role = agent_data.get("role", "")
+        tags = agent_data.get("tags", [])
+        domains = agent_data.get("domains", [])
+        all_tags = list(dict.fromkeys(tags + domains))  # dedupe, keep order
+        tags_str = ", ".join(all_tags) if all_tags else name
+        desc = f"{name} — {role}" if role else name
+        front = (
+            "---\n"
+            f"name: {aid}\n"
+            f'description: "{desc}"\n'
+            f"tags: [{tags_str}]\n"
+            "user-invocable: false\n"
+            "allowed-tools: Read, Grep, Glob, Bash(python3 *), "
+            "mcp__mcp-metaso__metaso_search, mcp__mcp-metaso__metaso_reader\n"
+            "---\n\n"
+        )
+        body = out.claude_md.strip()
+        if not body:
+            return None
+        return front + body + "\n"
+    except Exception:
+        logger.warning(
+            "[Composer] _composer_skill_md_for_agent failed; falling back",
+            exc_info=True,
+        )
+        return None
+
+
+# -----------------------------------------------------------------------
 # Main Container Orchestrator
 # -----------------------------------------------------------------------
 
@@ -3165,6 +3242,7 @@ class ContainerOrchestrator:
         self.workspace = WorkspaceManager(
             repo_dir="/workspace/repo",
             worktree_base="/workspace",
+            project_id=self.project_id,
         )
         self._use_delivery_repo = config.get("use_delivery_repo", True)
         self._repo_layout: dict[str, list[str]] | None = None
@@ -5516,9 +5594,24 @@ class ContainerOrchestrator:
                     "title": title, "url": url, "file": fname,
                 })
 
-            skill_md = self._format_skill_md(
-                agent_data, search_data, ref_files,
-            )
+            project_id = self.project_id
+            skill_md = None
+            try:
+                from orchestration.composer.feature_flags import (
+                    composer_backed_template_enabled,
+                )
+                if composer_backed_template_enabled(project_id=project_id):
+                    skill_md = _composer_skill_md_for_agent(agent_data=agent_data)
+            except Exception:
+                logger.warning(
+                    "[Composer] flag check failed; using legacy path",
+                    exc_info=True,
+                )
+            if not skill_md:
+                # fallback：走原 LLM enrich + AI search 产物
+                skill_md = self._format_skill_md(
+                    agent_data, search_data, ref_files,
+                )
             if not skill_md:
                 continue
 

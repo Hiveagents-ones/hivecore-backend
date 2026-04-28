@@ -9,6 +9,19 @@ re-register this.
 """
 import sys
 import types
+from pathlib import Path
+
+# Ensure the worktree's own src/ shadows the installed (editable) backend/src.
+# The agentscope .pth file adds /Users/prayer/yiju/backend/src unconditionally;
+# inserting the worktree src at position 0 lets tests import the branch-under-test.
+_WORKTREE_SRC = str(Path(__file__).parent.parent / "src")
+if _WORKTREE_SRC not in sys.path:
+    sys.path.insert(0, _WORKTREE_SRC)
+# Invalidate any already-imported hivecore_core modules so the next import
+# picks up the worktree version.
+for _key in list(sys.modules):
+    if _key.startswith("hivecore_core"):
+        del sys.modules[_key]
 
 
 def _install_task_board_stub() -> None:

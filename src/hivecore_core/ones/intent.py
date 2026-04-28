@@ -327,6 +327,15 @@ class AssistantOrchestrator:
 
             self._runtime_agents[profile.agent_id] = agent_instance
             self.register_candidates([profile])
+
+            # 旁路双写到 SkillRegistry（feature flag 不需要—— ephemeral 数据
+            # 写在独立 JSON 文件里，不影响任何运行时路径）。
+            try:
+                project_id = getattr(self, "_project_id", "") or ""
+                _composer_dual_write_spawn(spec=agent_spec, project_id=project_id)
+            except Exception:
+                pass
+
             return profile
 
         except Exception as e:
@@ -730,4 +739,80 @@ class AssistantOrchestrator:
                 The LLM model instance for team analysis.
         """
         self.team_selector._model = model
+
+
+# ---------------------------------------------------------------------------
+# Phase-2 helper: 旁路双写（module-level，不属于任何 class）
+# ---------------------------------------------------------------------------
+
+def _composer_dual_write_spawn(
+    *,
+    spec: "Any",
+    project_id: str,
+    registry: "Any | None" = None,
+) -> None:
+    """阶段 2 旁路双写：把 LLM-spawn 的 AgentSpec 拆为 ephemeral skill 写入
+    SkillRegistry。主路径完全不受影响（任何异常被吞掉）。
+
+    Args:
+        spec (`Any`):
+            LLM-spawn 产出的 AgentSpec 对象（有 agent_id/name/system_prompt/
+            domains/tags 属性）。传 None 时静默返回。
+        project_id (`str`):
+            当前项目 ID，写入 SkillEntry.project_id。
+        registry (`Any | None`, optional):
+            显式传入 SkillRegistry 实例（主要用于测试）。
+            为 None 时从 Django settings.HIVECORE_SKILL_REGISTRY_PATH 加载。
+    """
+    try:
+        from orchestration.composer.skill_registry import (
+            SkillEntry, SkillRegistry,
+        )
+        if registry is None:
+            try:
+                from django.conf import settings as _s
+                reg_path = getattr(
+                    _s, "HIVECORE_SKILL_REGISTRY_PATH",
+                    "deliverables/skills/registry.json",
+                )
+            except Exception:
+                reg_path = "deliverables/skills/registry.json"
+            registry = SkillRegistry.load(reg_path)
+
+        agent_id = getattr(spec, "agent_id", "")
+        if not agent_id:
+            return
+
+        # persona skill: 把 system_prompt 整段当作 inline persona
+        registry.register(SkillEntry(
+            skill_id=f"persona_ephemeral_{project_id}_{agent_id}",
+            name=f"[ephemeral] {getattr(spec, 'name', agent_id)} persona",
+            skill_type="persona",
+            slot_class="persona",
+            description=(getattr(spec, "system_prompt", "") or "")[:200],
+            ephemeral=True,
+            project_id=project_id,
+            created_by="llm_spawn",
+        ))
+
+        # knowledge skill: 标签 / 领域信息
+        domains = list(getattr(spec, "domains", []) or [])
+        tags = list(getattr(spec, "tags", []) or [])
+        if domains or tags:
+            registry.register(SkillEntry(
+                skill_id=f"knowledge_ephemeral_{project_id}_{agent_id}",
+                name=f"[ephemeral] {getattr(spec, 'name', agent_id)} knowledge",
+                skill_type="knowledge",
+                slot_class="knowledge",
+                category_tags=domains + tags,
+                ephemeral=True,
+                project_id=project_id,
+                created_by="llm_spawn",
+            ))
+
+        registry.save()
+    except Exception:
+        logger.warning(
+            "[Composer] dual_write_spawn failed (non-fatal)", exc_info=True,
+        )
 
