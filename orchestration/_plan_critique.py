@@ -560,15 +560,30 @@ async def _invoke_planner_with_retry(
             # retry:
             #   - mitigation gap (only when prior_ces present)
             #   - empty plan (always — even iter 1 with no prior CEs)
+            #
+            # v150 — empty_plan now also catches "read-only" plans.
+            # 335 round 68e58cb7 R3 trace: planner's prose was just
+            # "我已经了解了完整的项目状态" + a list of Read steps,
+            # producing a non-empty plan that contained zero edits.
+            # Worker received `plan_block` with 4 read items, did
+            # nothing, fix round failed.  An action-set check that
+            # requires at least one edit/create/delete/bash step
+            # rejects this pattern even when len(plan) > 0.
             mitigations = (r.data or {}).get("mitigations") or {}
             missing = [
                 t for t in required_targets
                 if not str(mitigations.get(t, "")).strip()
             ] if required_targets else []
             plan_steps_out = (r.data or {}).get("plan") or []
+            _ACTIONABLE = {"edit", "create", "delete", "write", "bash"}
+            actionable_steps = [
+                s for s in plan_steps_out
+                if isinstance(s, dict)
+                and str(s.get("action", "")).lower() in _ACTIONABLE
+            ]
             empty_plan = not (
                 isinstance(plan_steps_out, list)
-                and len(plan_steps_out) > 0
+                and len(actionable_steps) > 0
             )
 
             if missing or empty_plan:
@@ -592,11 +607,16 @@ async def _invoke_planner_with_retry(
                             gap_lines.append(f"- {t}")
                     if empty_plan:
                         gap_lines.append(
-                            "## 上次 plan 为空\n"
-                            "你**必须**给出至少 1 个具体的 plan 步骤 "
-                            "(file + symbol + 改动)。空 plan 会让 "
-                            "worker 无指引,触发自由发挥并破坏已通过 "
-                            "req。"
+                            "## 上次 plan 没有任何改动步骤\n"
+                            "你**必须**给出至少 1 个 action 是 "
+                            "**edit / create / delete / bash** 的步骤。"
+                            "上次只有 read/grep 步骤,等于探查代码后"
+                            "就停止——worker 拿到这种 plan 会无指引,"
+                            "触发自由发挥并破坏已通过 req。\n"
+                            "**禁止**用「我已经了解了状态」这种探查"
+                            "总结作为 plan,必须给出具体改动: "
+                            "「edit X.ts 的 fooBar() 函数,改成…」"
+                            "或「create Y.tsx 包含…」。"
                         )
                     enriched_prompt = (
                         prompt + "\n\n" + "\n".join(gap_lines)
@@ -673,13 +693,18 @@ def _planner_prompt(
         "你是 fix-round plan 对抗系统的 **planner (蓝队)**。critic 会读你写的 plan "
         "并攻击,你需要让 plan 既能完成 subtask,又不破坏已通过的 requirements。\n\n"
         "你**只能规划,不能改**: 不要调用 Edit/Write/MultiEdit/Bash 修改文件。"
-        "可以用 Read/Grep 查文件确认状态。\n\n"
+        "可以用 Read/Grep 查文件确认状态,但 Read/Grep 只是辅助,**不算 plan 步骤**。\n\n"
         f"## 当前 subtask\n\n{subtask_description}\n\n"
         f"## 已通过的 requirements (你不能破坏这些)\n\n{snap_lines}\n"
         f"{prior_block}"
         "## 你的输出要求 (自由叙述,不用 JSON)\n\n"
         "用**中文散文**报告以下内容,后续会有 formatter 把你的散文整理成 JSON:\n\n"
-        "1. **修改 plan**: 列出每一步,精确到 file:function/字段。建议格式:\n"
+        "1. **修改 plan**: 列出每一步,精确到 file:function/字段。\n"
+        "   **硬约束**: plan 必须包含至少 1 个改动步骤,**action 是 "
+        "edit / create / delete / bash 中的一个**。\n"
+        "   只写 `action: read` 的 plan 等于没 plan,worker 不会做任何修改,"
+        "fix round 失败。**不允许**只写「我已经了解了状态」这种探查总结。\n"
+        "   建议格式:\n"
         "   - 第 1 步: edit `path/to/file.ts` 的 `funcX` —— 改成 ...\n"
         "   - 第 2 步: create `path/to/new.ts` —— 包含 ... 内容\n"
         "   - 第 3 步: bash 启动服务 svc-start ...(如需运行时验证)\n\n"
@@ -694,12 +719,14 @@ def _planner_prompt(
         "   - 不允许敷衍跳过,每个 target_req 都要回应一次\n\n"
         "4. **自我评分** (0-10 各 4 个维度,中文给出): completeness 完整度 / break_risk "
         "破坏风险 / complexity 改动幅度 / test_coverage 验证充分度。\n\n"
-        "5. **一句话总结**: 整体思路 (rationale)。\n\n"
+        "5. **一句话总结**: 整体思路 (rationale)。**rationale 不能是**"
+        "「我已经了解了完整状态」这种探查总结,**必须**说明你打算怎么修。\n\n"
         "## 规则\n\n"
         "- 自由用中文散文,不需要 JSON 代码块,formatter 会负责结构化\n"
         "- plan 步骤具体: 给 file + symbol + 改什么,不接受「修复 bug」这种笼统话\n"
         "- 每个 prior CE 的 target_req 必须独立段落回应 (接受 / OUT_OF_SCOPE)\n"
-        "- 一律不调用 Edit/Write/MultiEdit/Bash 写操作; Read/Grep 读操作可以\n"
+        "- 一律不调用 Edit/Write/MultiEdit/Bash 写操作; Read/Grep 读操作可以,但"
+        "**最终 plan 至少 1 个 edit/create/delete/bash 步骤**\n"
     )
 
 
