@@ -115,3 +115,36 @@ def test_composer_concatenation_order():
     assert p_idx < w_idx < k_idx, (
         f"order mismatch: persona@{p_idx} workflow@{w_idx} knowledge@{k_idx}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Task 10: semantic guards on _build_agent_skills fixtures
+# ---------------------------------------------------------------------------
+
+import re
+
+
+@pytest.mark.parametrize(
+    "skill_md_path",
+    sorted(BUILD_SKILLS_DIR.rglob("SKILL.md")),
+)
+def test_build_skills_fixture_has_frontmatter(skill_md_path: Path):
+    content = skill_md_path.read_text(encoding="utf-8")
+    assert content.startswith("---"), (
+        f"{skill_md_path}: missing YAML frontmatter (expected --- at top)"
+    )
+    m = re.search(r"^---\s*\n(.*?)\n---\s*\n", content, re.DOTALL)
+    assert m, "frontmatter not closed"
+    front = m.group(1)
+    assert "name:" in front
+    assert "description:" in front
+
+
+@pytest.mark.parametrize(
+    "skill_md_path",
+    sorted(BUILD_SKILLS_DIR.rglob("SKILL.md")),
+)
+def test_build_skills_fixture_has_min_length(skill_md_path: Path):
+    content = skill_md_path.read_text(encoding="utf-8")
+    # 真实生产 SKILL.md 通常 > 1KB；< 200 字节几乎肯定是降级产物
+    assert len(content) >= 200, f"{skill_md_path}: too short ({len(content)} bytes)"
