@@ -11631,24 +11631,65 @@ class ContainerOrchestrator:
             "目录结构、子任务时必须用合法 ASCII 包名，不要用中文/拼音翻译。\n"
         )
 
-        # v113-C: required_flows generation directive
+        # v113-C / v148-C: required_flows generation directive
         # R1 consensus 阶段就让 agents 从 requirements 推断 UX 关键交互流程，
         # 写入 project_spec.required_flows；orchestrator 后续把这批流程
         # 固化为 /workspace/shared/required-flows.json 供 UX 验收消费。
+        #
+        # v148-C 改进 (335 round 95c2cf8d RCA):
+        #   旧 prompt 把 5 类预设 (login/search/detail/form_submit/
+        #   network_check) 当模板,LLM 凑满 5 类即停,79 reqs 项目实际
+        #   只生成 5-15 个 flow,覆盖率 < 20%。多语言/下载/外链/弹层等
+        #   业务功能完全没 flow,UX validator 看到 flow 不够用就自由
+        #   发挥,行为方差大 → 触发 v113-B reason=mixed 砍价 (factor=0.6)
+        #   导致总分震荡。
+        #   新 prompt 移除 5 类硬限定,要求按业务覆盖率 ≥ 60% UX-testable
+        #   req,且 tool_sequence 必须用具体 selector (#id / button:has-text)
+        #   避免通用 .primary 这种匹配不到的废选择器。
         _required_flows_rule = (
-            "\n\n【UX 流程推断 (v113)】\n"
-            "你需要从 requirements 推断该项目的关键 UX 交互流程，输出到 "
-            "project_spec.required_flows 字段（list of dict）：\n"
-            "每个流程 {id, description, tool_sequence, "
-            "expected_network_calls, source_reqs}。\n"
-            "- tool_sequence 用 MCP playwright 工具名（browser_navigate / "
+            "\n\n【UX 流程推断 (v148-C)】\n"
+            "你需要从 requirements 推断该项目的**全部** UX 关键交互"
+            "流程,输出到 project_spec.required_flows 字段(list of "
+            "dict):每个流程 {id, description, tool_sequence, "
+            "expected_network_calls, source_reqs}。\n\n"
+            "## 覆盖率要求 (硬约束)\n"
+            "- 对于每条 UX-testable 的 requirement 至少推 1 个对应 "
+            "flow。判断标准: 该 req 描述的功能能用浏览器交互验证 "
+            "(点击/输入/导航/查看 DOM)。\n"
+            "- 总 flow 数 = round(UX-testable req 数 × 0.6) 起步,"
+            "**禁止只给 5-10 个通用 flow**。79 个 req 的项目至少给 "
+            "20-30 个 flow。\n\n"
+            "## 推荐覆盖维度 (不限于此)\n"
+            "- 页面访问: 每个独立路由 1 个 navigate flow\n"
+            "- 列表筛选: 每个 filter/Tab/状态切换 1 个 flow\n"
+            "- CRUD: create/read/update/delete 各 1 个 flow,带网络断言\n"
+            "- 弹层/Modal: open/close/确认/取消 各 1 个 flow\n"
+            "- 多语言切换 (如有 i18n)\n"
+            "- 下载/上传: trigger + 验证文件/Header\n"
+            "- 外链跳转 (WhatsApp/邮件/电话 deep link)\n"
+            "- 表单校验: 错误状态 + 边界值\n"
+            "- 数据展示: 排行榜/统计/图表加载验证\n"
+            "- 后台管理 (如适用): 各 entity 的 list/create/edit\n\n"
+            "## tool_sequence 规则\n"
+            "- 用 MCP playwright 工具名: browser_navigate / "
             "browser_click / browser_fill_form / browser_network_requests "
-            "/ browser_take_screenshot / browser_console_messages）\n"
-            "- 至少涵盖 login / search / detail / form_submit / network_check "
-            "5 类（若 req 无对应就跳过）\n"
-            "- 每个主要 req 推 1-2 个流程\n"
-            "若输出空或格式错误，orchestrator 会 fallback 到 "
-            "required-flows-default.json 通用 5 流程。\n"
+            "/ browser_take_screenshot / browser_console_messages / "
+            "browser_select_option / browser_press_key\n"
+            "- selector 必须**具体**: #id / button:has-text(\"创建\") / "
+            "[data-testid=\"submit\"]。**禁用** button.primary / "
+            ".card 这种通用 class — 它们容易在 fix round 改动后失效。\n"
+            "- expected_network_calls 列出该 flow 应触发的 API: "
+            "['POST /api/tasks', 'GET /api/tasks?status=todo']。\n"
+            "- source_reqs 列出该 flow 覆盖的 req-id 列表 (如 "
+            "['req-1553.a', 'req-1553.b'])。\n\n"
+            "## 不输出的情况\n"
+            "- 该 req 是纯后端逻辑/CDN 配置/防刷算法等无 UX 表现的,"
+            "不要硬编 flow,在 source_reqs 不出现即可。\n"
+            "- 第三方集成 (GA4/Sentry) 验证不需要 flow,只在 "
+            "expected_network_calls 中包含其 endpoint。\n\n"
+            "若输出空或格式错误,orchestrator 会 fallback 到 "
+            "required-flows-default.json 通用 5 流程,但这会让 UX 验收"
+            "覆盖度严重不足,直接拖累 acceptance UX 分数。\n"
         )
 
         async def _agent_round1(
