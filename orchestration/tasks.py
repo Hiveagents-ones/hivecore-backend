@@ -875,7 +875,7 @@ async def _execute_a2a_async(
             execution_round.ecs_context = {
                 "task_arn": container.container_group_id,
                 "container_group_id": container.container_group_id,
-                "architecture": "a2a-single-container-eci",
+                "architecture": container.architecture,
             }
 
         # ── 5. Save state and return ─────────────────────────
@@ -1278,6 +1278,10 @@ async def _launch_orchestrator_eci(
             agent_id="orchestrator",
             role="orchestrator",
             container_group_id=container_group_id,
+            architecture=(
+                "a2a-multi-container-eci" if use_sidecar
+                else "a2a-single-container-eci"
+            ),
         )
         logger.info(
             "ECI orchestrator created: %s", container_group_id,

@@ -54,6 +54,12 @@ class AgentInstance:
     eip_address: str = ""
     status: str = "pending"  # pending, running, stopped, failed
     launched_at: float = field(default_factory=time.time)
+    # v147 — architecture string written into ExecutionRound.ecs_context.
+    # ``"a2a-multi-container-eci"`` when the ContainerGroup runs the
+    # orchestrator + N agent sidecars (default for any project with
+    # team_members), ``"a2a-single-container-eci"`` when the launcher
+    # falls back to a single orchestrator-only container.
+    architecture: str = "a2a-single-container-eci"
 
     # Alias so callers that reference ``task_arn`` (ECS convention) still work.
     @property
