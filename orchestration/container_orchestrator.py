@@ -11877,6 +11877,46 @@ class ContainerOrchestrator:
                                     },
                                 },
                             },
+                            # v149-D — declare required_flows as a tool_use
+                            # field so LLM actually emits them. Earlier
+                            # the prompt asked for required_flows but the
+                            # schema didn't allow it, so Anthropic SDK
+                            # tool_use silently dropped that key, every
+                            # round fell back to required-flows-default.json
+                            # (5 generic flows for 79-req projects).
+                            "required_flows": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": {"type": "string"},
+                                        "description": {"type": "string"},
+                                        "tool_sequence": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                        },
+                                        "expected_network_calls": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                        },
+                                        "source_reqs": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                        },
+                                    },
+                                    "required": ["id", "description", "tool_sequence"],
+                                },
+                                "description": (
+                                    "UX 关键交互流程列表(覆盖率 ≥ 60% "
+                                    "UX-testable req)。每个流程 {id, "
+                                    "description, tool_sequence, "
+                                    "expected_network_calls, source_reqs}。"
+                                    "tool_sequence 用具体 Playwright 工具名 "
+                                    "+ 具体 selector(#id / "
+                                    "button:has-text)。79-req 项目应给 "
+                                    "20-30 个 flow,不是 5-10 个。"
+                                ),
+                            },
                             "shared_env": {"type": "object"},
                         },
                     },
