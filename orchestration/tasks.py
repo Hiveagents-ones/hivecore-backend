@@ -1089,6 +1089,19 @@ async def _launch_orchestrator_eci(
     # Keep container alive after execution for debugging
     env_pairs.append(("KEEP_ALIVE", "1"))
 
+    # Composer feature flag passthrough (skills-first migration phase 0-2).
+    # Without this, ECI containers don't inherit the staging/rollout flag
+    # set in /etc/hivecore-celery-extra.env on the celery host.
+    for _composer_k in (
+        "COMPOSER_BACKED_TEMPLATE",
+        "COMPOSER_BACKED_TEMPLATE_PROJECTS",
+        "COMPOSER_BACKED_TEAMSELECT",
+        "COMPOSER_BACKED_TEAMSELECT_PROJECTS",
+    ):
+        _v = os.environ.get(_composer_k, "")
+        if _v:
+            env_pairs.append((_composer_k, _v))
+
     env_dict = dict(env_pairs)
 
     # If config too large for env var (>6KB), upload to OSS
