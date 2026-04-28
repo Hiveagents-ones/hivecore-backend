@@ -84,3 +84,4 @@ sessions_mount_dir/
 .milvus_demo.db.lock
 .cache/
 tests/local_orchestrator_config.json
+.worktrees/
