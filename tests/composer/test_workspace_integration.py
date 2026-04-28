@@ -27,4 +27,4 @@ def test_resolve_claude_md_flag_on_byte_equivalent(monkeypatch):
     from orchestration.workspace_manager import _resolve_claude_md
     got = _resolve_claude_md(template="code-frontend", role="dev", project_id="x")
     expected = _legacy_claude_md("code-frontend", "dev")
-    assert got.startswith(expected.rstrip("\n"))
+    assert got == expected
