@@ -67,7 +67,7 @@ for pyfile in orchestration/*.py; do
     cp "$pyfile" "$TMP_DIR/orchestrator/orchestration/"
 done
 # Sub-packages
-for subpkg in search_providers agent_templates; do
+for subpkg in search_providers agent_templates composer; do
     if [ -d "orchestration/$subpkg" ]; then
         cp -r "orchestration/$subpkg" "$TMP_DIR/orchestrator/orchestration/"
     fi
