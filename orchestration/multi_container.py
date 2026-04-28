@@ -342,9 +342,11 @@ def _build_agent_container(
             'if curl -sfL -o "$BUNDLE" "$CODE_BUNDLE_URL"; then '
             '  sudo tar xzf "$BUNDLE" -C /opt 2>/dev/null || true; '
             '  sudo chmod -R a+rX /opt/agent /opt/orchestrator /opt/packages 2>/dev/null || true; '
+            '  sudo chmod +x /opt/agent/start.sh /opt/agent/*.sh 2>/dev/null || true; '
             '  rm -f "$BUNDLE"; '
             'fi; '
             'fi; '
+            'sudo chmod +x /opt/agent/start.sh 2>/dev/null || true; '
             'exec /opt/agent/start.sh'
         ],
         port=[ContainerPort(port=port, protocol="TCP")],

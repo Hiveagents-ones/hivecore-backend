@@ -359,16 +359,38 @@ def _should_run_plan_critique(config: dict, subtask: dict) -> bool:
 def _inject_plan_critique_result(original_description: str, adversarial_result) -> str:
     """Prepend plan-critique outcome to subtask description for the agent.
 
-    For pass: tag [PLAN_CRITIQUE_PASSED] + include mitigations the agent
-    must follow during edit.
+    For pass: tag [PLAN_CRITIQUE_PASSED] + include the critic-approved
+    plan steps (which the agent MUST follow) and mitigations.
 
     For force_pass: tag [PLAN_CRITIQUE_FORCE_PASS] + include unresolved
-    counterexamples as a strong warning (agent should still try to avoid
-    them even though loop exhausted).
+    counterexamples as a strong warning, the planner's final (still
+    contested) plan, and any declared mitigations.
+
+    v143: include plan steps in the banner.  Earlier behavior emitted
+    only mitigations + CE — the critic-revised plan steps were never
+    shown to the worker, so 5-iter adversarial revisions produced a
+    `final_plan.plan` that the worker never read.  Worker then
+    reverse-engineered its own implementation from the raw subtask
+    description, defeating the purpose of plan-critique.
     """
     plan = adversarial_result.final_plan or {}
     mitigations = plan.get("mitigations") or {}
     mitig_lines = "\n".join(f"- {rid}: {txt}" for rid, txt in mitigations.items())
+    plan_steps = plan.get("plan") or []
+    if isinstance(plan_steps, list) and plan_steps:
+        step_lines: list[str] = []
+        for s in plan_steps:
+            if not isinstance(s, dict):
+                continue
+            num = s.get("step", "?")
+            action = s.get("action", "?")
+            fp = s.get("file") or "-"
+            what = (s.get("what") or "").strip()
+            step_lines.append(f"  {num}. {action} `{fp}` — {what}")
+        plan_block = "\n".join(step_lines) if step_lines else "(no plan steps)"
+    else:
+        plan_block = "(no plan steps)"
+    rationale = (plan.get("rationale") or "").strip()
 
     if adversarial_result.verdict == "force_pass":
         rc = adversarial_result.root_cause or {}
@@ -379,15 +401,26 @@ def _inject_plan_critique_result(original_description: str, adversarial_result) 
         )
         banner = (
             f"[PLAN_CRITIQUE_FORCE_PASS] (iter={adversarial_result.iterations})\n"
-            f"以下是 critic 未消解的攻击点 — 尽量避免触发,但 orchestrator 已放行:\n"
+            "对抗循环 cap 耗尽 — orchestrator 已放行,但 critic 仍有 "
+            "未消解攻击点。请尽量遵循下面的 plan,并避开 CE 列出的失败路径。\n\n"
+            "## Critic 改良后的 plan (你修改代码时按这些步骤执行)\n"
+            f"{plan_block}\n\n"
+            f"理由: {rationale or '(none)'}\n\n"
+            "## Critic 未消解的攻击点 (尽量避开)\n"
             f"{ce_lines or '(none)'}\n\n"
-            f"你之前声明的 mitigations:\n{mitig_lines or '(none)'}\n\n"
+            "## 你声明的 mitigations\n"
+            f"{mitig_lines or '(none)'}\n\n"
             "---\n"
         )
     else:
         banner = (
             f"[PLAN_CRITIQUE_PASSED] (iter={adversarial_result.iterations})\n"
-            f"critic 已审查通过。请严格按以下 mitigations 执行 edit:\n"
+            "critic 已审查通过。**严格按以下 plan 步骤** 执行修改,"
+            "不要 reverse-engineer 自己的方案:\n\n"
+            "## Plan 步骤 (must follow)\n"
+            f"{plan_block}\n\n"
+            f"理由: {rationale or '(none)'}\n\n"
+            "## 不能破坏的 mitigations\n"
             f"{mitig_lines or '(none)'}\n\n"
             "---\n"
         )
@@ -12753,13 +12786,73 @@ class ContainerOrchestrator:
                         getattr(_usage, "input_tokens", "?"),
                         getattr(_usage, "output_tokens", "?"),
                     )
+                    schema_retry = False
                     for block in resp.content:
-                        if block.type == "tool_use":
-                            data = block.input
-                            if isinstance(data, str):
-                                data = json.loads(data)
-                            return _unwrap_tool_input(data)
-                    # No tool_use — retry with reminder
+                        if block.type != "tool_use":
+                            continue
+                        data = block.input
+                        if isinstance(data, str):
+                            data = json.loads(data)
+                        unwrapped = _unwrap_tool_input(data)
+                        # Schema validation: subtasks MUST be list-of-dict.
+                        # DashScope occasionally writes prose into
+                        # `subtasks` (a string of N chars) instead of the
+                        # array-of-object the schema demands; downstream
+                        # `len(subtasks)` is then char-count and
+                        # `for st in subtasks` iterates chars, breaking
+                        # `st.get(...)` with AttributeError. Reject + retry.
+                        sts = (
+                            unwrapped.get("subtasks")
+                            if isinstance(unwrapped, dict) else None
+                        )
+                        valid = (
+                            isinstance(sts, list)
+                            and all(isinstance(s, dict) for s in sts)
+                            and len(sts) > 0
+                        )
+                        if valid:
+                            return unwrapped
+                        logger.warning(
+                            "Plan tool call [%s]: invalid subtasks schema "
+                            "on attempt %d/%d (type=%s, len=%s) — retry",
+                            label or "?", attempt + 1, max_retries,
+                            type(sts).__name__,
+                            len(sts) if hasattr(sts, "__len__") else "?",
+                        )
+                        if attempt < max_retries - 1:
+                            messages.append({
+                                "role": "assistant",
+                                "content": [{
+                                    "type": "tool_use",
+                                    "id": block.id,
+                                    "name": block.name,
+                                    "input": data,
+                                }],
+                            })
+                            messages.append({
+                                "role": "user",
+                                "content": [{
+                                    "type": "tool_result",
+                                    "tool_use_id": block.id,
+                                    "content": (
+                                        "schema 错误: `subtasks` 必须是 "
+                                        "array of object (每个 element 是 "
+                                        "一个 {id, description, "
+                                        "parent_requirements, files} "
+                                        "对象), 不能是字符串或其他类型。"
+                                        "请重新调用 submit_plan,严格按 "
+                                        "schema 输出。"
+                                    ),
+                                    "is_error": True,
+                                }],
+                            })
+                            schema_retry = True
+                        break  # exit block loop after first tool_use
+                    if schema_retry:
+                        continue  # next attempt
+                    # Fall through to text-fallback path: either no
+                    # tool_use was emitted, or last attempt's tool_use
+                    # was schema-invalid (return None below).
                     text_reply = " ".join(
                         b.text for b in resp.content
                         if b.type == "text"
@@ -13335,7 +13428,7 @@ class ContainerOrchestrator:
             _warned = sum(
                 1 for p in agent_plans_data.values()
                 for st in p.get("subtasks", [])
-                if st.get("_contract_warnings")
+                if isinstance(st, dict) and st.get("_contract_warnings")
             )
             if _warned:
                 logger.info(

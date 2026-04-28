@@ -156,6 +156,11 @@ planner (蓝队) agent 即将执行一个 subtask,他/她给出了一份修改�
 3. 如果你**找不到任何 counterexample**, 直接说"verdict: clean,counterexamples 0 条" —— **这是合法结果,不要凑数**
 4. 用 Bash 子集查 imports / git blame / 依赖链以加强证据,不要纯靠推理
 5. **不需要输出 JSON**,自由用中文散文表达,后续 formatter 会把你的散文整理成 JSON。
+6. **Scope 约束 (重要)**: 你只能攻击当前 subtask 责任范围内的回归。如果你想攻击的"缺失步骤"属于其他 subtask 的职责
+   (例如「实现存储」子任务里你想攻击「没有重启服务后验证持久化」,但重启验证通常是后续验证子任务的事),
+   不要在 completeness 维度攻击 —— acceptance 阶段会处理 cross-subtask 漏洞。判断标准: 若 evidence 需要
+   touch 的 file 不在当前 subtask 描述提到的范围,且修复需要在其他 agent / 其他 subtask 才能完成,即视为越权,
+   verdict 改为 clean。允许的攻击维度只剩 break_risk (plan 步骤会破坏 passed_reqs_snapshot 中已通过的 req)。
 
 开始攻击。
 """
@@ -393,10 +398,108 @@ def build_root_cause(
     }
 
 
+def build_planner_formatter_prompt(prose_text: str) -> str:
+    """v142: Convert planner prose into strict JSON via second LLM call.
+
+    Mirrors `build_formatter_prompt` (critic side).  The prose-writing
+    LLM (sidecar worker, qwen3.5-plus) reliably produces 中文散文 with
+    expanded mitigation reasoning, but cannot be coerced into a clean
+    JSON schema in one shot — round b71ce205 showed 3/3 retries copied
+    `mitigations:{}` despite a 30-char-min rule.  This second pass is
+    a mechanical translation: short prompt, no thinking, no tools.
+    """
+    return f"""\
+将下列 planner 散文整理为严格 JSON。**只输出 JSON 块,不要任何解释文字**。
+
+## Planner 散文
+
+{prose_text}
+
+## 输出 JSON 格式
+
+```json
+{{
+  "plan": [
+    {{"step": 1, "action": "edit|create|delete|read|bash", "file": "<path>", "what": "<具体改动>"}}
+  ],
+  "mitigations": {{
+    "<target_req_or_passed_req_id>": "<对应散文段的内容,必须 30+ 字,接受 OUT_OF_SCOPE: 前缀>"
+  }},
+  "self_score": {{
+    "completeness": 0-10,
+    "break_risk": 0-10,
+    "complexity": 0-10,
+    "test_coverage": 0-10
+  }},
+  "rationale": "<散文里的总结句>"
+}}
+```
+
+## 规则
+
+- 完整提取散文里所有 plan 步骤,按出现顺序编号
+- mitigations 的 key 是 target_req (上一轮 critic 攻击点) 或 passed_req_id (作者主动提到的影响),
+  value 是散文里对该 req 的回应段落 (保留原话,可以裁剪到 200 字以内)
+- 散文里写 "OUT_OF_SCOPE: ..." 的,value 也要包含 OUT_OF_SCOPE 前缀
+- 4 个评分维度从散文提取,散文没说就推断填 5
+- rationale 用散文里的"一句话总结"句,没找到就用最后一段第一句
+- 直接输出 ```json fenced 块,不要 preamble / 解释 / markdown 标题
+"""
+
+
+async def _format_planner_prose(
+    prose_text: str,
+    cli_config: dict,
+) -> ParseResult:
+    """v142: Pass 2 of planner two-pass — prose → JSON.
+
+    Calls anthropic SDK directly from orchestrator container (no tool
+    access needed; this is a mechanical schema conversion). Mirrors
+    the Pass 2 path inside `run_critic`.
+    """
+    if not prose_text.strip():
+        return ParseResult(ok=False, error="empty_prose")
+    formatter_prompt = build_planner_formatter_prompt(prose_text)
+    try:
+        import anthropic
+        client = anthropic.AsyncAnthropic(
+            base_url=cli_config.get("anthropic_base_url", ""),
+            api_key=cli_config.get("anthropic_api_key", ""),
+        )
+        msg = await client.messages.create(
+            model=cli_config.get("model", ""),
+            max_tokens=4096,
+            messages=[{"role": "user", "content": formatter_prompt}],
+            extra_body={"thinking": {"type": "disabled"}},
+        )
+        json_text = ""
+        for block in (msg.content or []):
+            t = getattr(block, "text", "") or ""
+            if t:
+                json_text += t
+    except Exception as exc:
+        logger.warning("[v142] planner formatter (Pass 2) failed: %s", exc)
+        return ParseResult(ok=False, error=f"formatter_call_failed:{exc}")
+    parsed = parse_planner_output(json_text)
+    if parsed.ok:
+        logger.info(
+            "[v142] planner two-pass ok (prose=%d chars, json=%d chars)",
+            len(prose_text), len(json_text),
+        )
+    else:
+        logger.warning(
+            "[v142] planner formatter parse failed: %s; json=%r",
+            parsed.error, json_text[:300],
+        )
+    return parsed
+
+
 async def _invoke_planner_with_retry(
     planner_invoker: Any,
     prompt: str,
     max_retries: int = 3,
+    prior_ces: list[dict] | None = None,
+    cli_config: dict | None = None,
 ) -> ParseResult:
     """Call planner; retry up to `max_retries` times on malformed output.
 
@@ -406,23 +509,66 @@ async def _invoke_planner_with_retry(
     parse_planner_output schema-tolerant fallback in _plan_arbiter,
     most loops should now reach the critic stage instead of force_pass.
 
+    v141: when `prior_ces` is non-empty (prior critic round attacks),
+    enforce that `mitigations` covers every CE's target_req.  Round
+    323 v140 evidence: planner ran 5 cap_exhausted iterations on
+    task-2/4/5 with `mitigations: {}` every iteration — silent
+    refusal.  Coverage check forces the planner to either acknowledge
+    the attack (write a real mitigation) or explicitly mark it
+    OUT_OF_SCOPE — both are accountable, mute refusal is not.
+
     Args:
         planner_invoker: Async callable(prompt_str) -> raw_llm_text.
         prompt (`str`):
             The planner prompt to send.
         max_retries (`int`, optional):
             Total attempts (initial + retries).  Default 3.
+        prior_ces (`list[dict] | None`, optional):
+            Counterexamples from the previous critic iteration.  When
+            non-empty, the planner output must mitigate each one (or
+            mark OUT_OF_SCOPE).  Pass None on iter=1.
 
     Returns:
         `ParseResult`:
             ParseResult with ok=True on first success, ok=False after
             all attempts failed.
     """
+    prior_ces = prior_ces or []
+    required_targets = {
+        c.get("target_req") for c in prior_ces
+        if isinstance(c, dict) and c.get("target_req")
+    }
+    cli_config = cli_config or {}
     last_result: ParseResult | None = None
     for attempt in range(1, max_retries + 1):
+        # v142: Pass 1 — sidecar worker writes Chinese prose (no JSON
+        # pressure).  Pass 2 — orchestrator-side anthropic call extracts
+        # the structured fields via build_planner_formatter_prompt.
         raw = await planner_invoker(prompt)
-        r = parse_planner_output(raw or "")
+        prose = (raw or "").strip()
+        if not prose:
+            r = ParseResult(ok=False, error="empty_prose_from_pass1")
+        else:
+            r = await _format_planner_prose(prose, cli_config)
         if r.ok:
+            # v141 mitigation coverage check — best-effort warn-only.
+            # v142 supersedes this with prose+formatter two-pass that
+            # avoids the lazy-JSON pathology entirely; the warning is
+            # kept here as a regression canary for any callers still
+            # routing through this single-pass JSON path.
+            if required_targets:
+                mitigations = (r.data or {}).get("mitigations") or {}
+                missing = [
+                    t for t in required_targets
+                    if not str(mitigations.get(t, "")).strip()
+                ]
+                if missing:
+                    logger.warning(
+                        "[v141] planner skipped %d CE mitigation(s) "
+                        "on attempt %d/%d: %s",
+                        len(missing), attempt, max_retries,
+                        missing[:3],
+                    )
             if attempt > 1:
                 logger.info(
                     "[v126 T6] planner recovered on attempt %d", attempt,
@@ -462,52 +608,58 @@ def _planner_prompt(
     ) or "(none)"
     prior_block = ""
     if prior_counterexamples:
-        ce_json = json.dumps(prior_counterexamples, ensure_ascii=False, indent=2)
+        ce_lines = []
+        for ce in prior_counterexamples:
+            tgt = ce.get("target_req", "?")
+            dim = ce.get("attack_dim", "?")
+            ev = ce.get("evidence", "")[:200]
+            ce_lines.append(f"- target={tgt} dim={dim}: {ev}")
         prior_block = (
-            "\n\n## 上一轮 critic 攻击点 (你必须在 mitigations 里逐条消解)\n\n"
-            f"```json\n{ce_json}\n```\n"
+            "\n\n## 上一轮 critic 攻击点 (你必须逐条回应)\n\n"
+            + "\n".join(ce_lines)
+            + "\n"
         )
-    # v135: inline JSON schema directly — earlier prompt referenced
-    # "CLAUDE.md `## 修复轮计划对抗` 段" but that section was never added
-    # to the sidecar CLAUDE.md, so the planner had no schema to follow
-    # and emitted prose 37/37 times in 335 v133 R2 (every retry hit
-    # `planner malformed (json_not_found)` → AdversarialResult.verdict
-    # = "force_pass" → critic verdict was thrown away → fix-round
-    # bypassed adversarial review → R2 -43pp regression).  Inlining
-    # the schema removes the dependency on a sister doc.
+    # v142: switched from JSON schema-forced output to prose+formatter
+    # two-pass.  Pass 1 (this prompt) lets planner write Chinese prose
+    # naturally — no JSON pressure, mitigation paragraphs expand on
+    # their own.  Pass 2 (build_planner_formatter_prompt) extracts the
+    # structured fields mechanically.  Reason: v141 evidence on round
+    # b71ce205 showed sidecar worker ignored "must populate mitigations"
+    # JSON rule and copied `mitigations:{}` across all 3 retries.  When
+    # asked to write prose ("explain how each plan step impacts each
+    # passed req"), the same model produces 5+ sentence paragraphs.
     return (
         "[PLAN_CRITIQUE_REQUIRED]\n\n"
-        f"当前 subtask:\n{subtask_description}\n\n"
-        f"已通过的 requirements (攻击目标, 你不能破坏这些):\n{snap_lines}\n"
+        "你是 fix-round plan 对抗系统的 **planner (蓝队)**。critic 会读你写的 plan "
+        "并攻击,你需要让 plan 既能完成 subtask,又不破坏已通过的 requirements。\n\n"
+        "你**只能规划,不能改**: 不要调用 Edit/Write/MultiEdit/Bash 修改文件。"
+        "可以用 Read/Grep 查文件确认状态。\n\n"
+        f"## 当前 subtask\n\n{subtask_description}\n\n"
+        f"## 已通过的 requirements (你不能破坏这些)\n\n{snap_lines}\n"
         f"{prior_block}"
-        "请只输出**单个 JSON 代码块**,不要任何前后文/解释/markdown 标题/工具调用。\n"
-        "**不要** Edit/Write/Bash —— 这是 plan 阶段,只规划不执行。\n\n"
-        "## 输出 JSON schema (严格遵守)\n\n"
-        "```json\n"
-        "{\n"
-        '  "plan": [\n'
-        '    {"step": 1, "action": "edit", "file": "<path>", "what": "<具体改动>"},\n'
-        '    {"step": 2, "action": "edit|create|delete", "file": "<path>", "what": "..."}\n'
-        "  ],\n"
-        '  "mitigations": {\n'
-        '    "<已通过 req-id>": "<具体说明你的改动如何不破坏该 req>"\n'
-        "  },\n"
-        '  "self_score": {\n'
-        '    "completeness": 0-10,\n'
-        '    "break_risk": 0-10,\n'
-        '    "complexity": 0-10,\n'
-        '    "test_coverage": 0-10\n'
-        "  },\n"
-        '  "rationale": "<一两句话解释整体思路>"\n'
-        "}\n"
-        "```\n\n"
+        "## 你的输出要求 (自由叙述,不用 JSON)\n\n"
+        "用**中文散文**报告以下内容,后续会有 formatter 把你的散文整理成 JSON:\n\n"
+        "1. **修改 plan**: 列出每一步,精确到 file:function/字段。建议格式:\n"
+        "   - 第 1 步: edit `path/to/file.ts` 的 `funcX` —— 改成 ...\n"
+        "   - 第 2 步: create `path/to/new.ts` —— 包含 ... 内容\n"
+        "   - 第 3 步: bash 启动服务 svc-start ...(如需运行时验证)\n\n"
+        "2. **对每条 passed req 的影响分析**: 对 passed_reqs_snapshot 里**可能受你"
+        "改动影响**的 req,逐条说明你的 plan 如何不破坏它(改了哪个 file/symbol、避开了"
+        "什么、做了什么 mitigation 步骤)。无影响的 req 不用提。\n\n"
+        "3. **如果上面有「上一轮 critic 攻击点」**: 对每个 target_req 写一段:\n"
+        "   - 如果你接受攻击: 解释你 plan 怎么具体消解(改哪个 step / file / 避开"
+        "哪个 symbol)\n"
+        "   - 如果你认为攻击越权 (该问题属于其他 subtask): 写明 'OUT_OF_SCOPE: "
+        "<原因>',例如「该攻击点属于验证子任务范围,我的 subtask 仅负责实现」\n"
+        "   - 不允许敷衍跳过,每个 target_req 都要回应一次\n\n"
+        "4. **自我评分** (0-10 各 4 个维度,中文给出): completeness 完整度 / break_risk "
+        "破坏风险 / complexity 改动幅度 / test_coverage 验证充分度。\n\n"
+        "5. **一句话总结**: 整体思路 (rationale)。\n\n"
         "## 规则\n\n"
-        "1. `plan` 列出每一步要改的文件 + 改什么(描述粒度精确到 function / 字段名)\n"
-        "2. `mitigations` 必须**逐条**列出 passed_reqs_snapshot 中可能受影响的 req,\n"
-        "   key 是 req-id,value 是文字说明。空对象 `{}` 只在确认完全无影响时使用\n"
-        "3. `self_score.break_risk` ≥ 7 表示你认为有较高风险破坏已通过 req —— 这种情况\n"
-        "   你必须在 `mitigations` 里详细说明,并把 break_risk 在 rationale 里展开\n"
-        "4. 不要输出 markdown 标题/编号/解释文字,只一个 ```json fenced block\n"
+        "- 自由用中文散文,不需要 JSON 代码块,formatter 会负责结构化\n"
+        "- plan 步骤具体: 给 file + symbol + 改什么,不接受「修复 bug」这种笼统话\n"
+        "- 每个 prior CE 的 target_req 必须独立段落回应 (接受 / OUT_OF_SCOPE)\n"
+        "- 一律不调用 Edit/Write/MultiEdit/Bash 写操作; Read/Grep 读操作可以\n"
     )
 
 
@@ -572,6 +724,7 @@ async def run_adversarial_loop(
         )
         planner_parsed = await _invoke_planner_with_retry(
             planner_invoker, planner_prompt,
+            prior_ces=prior_ces, cli_config=cli_config,
         )
         if not planner_parsed.ok:
             # Planner malformed after retry → force_pass immediately

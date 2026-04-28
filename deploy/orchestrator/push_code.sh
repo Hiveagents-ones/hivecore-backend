@@ -101,7 +101,11 @@ if [ -n "$AGENT_SRC" ]; then
     cp    "$AGENT_SRC/claude_runner.py" "$TMP_DIR/agent/"
     [ -f "$AGENT_SRC/a2a_serve.py" ] && cp "$AGENT_SRC/a2a_serve.py" "$TMP_DIR/agent/"
     # Agent start.sh (contains CODE_BUNDLE_URL hot update + sidecar support)
-    [ -f "$AGENT_SRC/start.sh" ] && cp "$AGENT_SRC/start.sh" "$TMP_DIR/agent/"
+    # Force +x even if source repo dropped the bit (multi_container.py inline-
+    # bootstrap exec's this file directly, so a 644 mode → "Permission denied"
+    # crash-loops the sidecar).
+    [ -f "$AGENT_SRC/start.sh" ] && cp "$AGENT_SRC/start.sh" "$TMP_DIR/agent/" && \
+        chmod +x "$TMP_DIR/agent/start.sh"
     # peer-comm push (v119): hooks + /verify skill + slash commands
     # (silent skip if absent so older deploy repos still build).
     [ -d "$AGENT_SRC/hooks" ]    && cp -r "$AGENT_SRC/hooks"    "$TMP_DIR/agent/"
@@ -278,11 +282,20 @@ cp "$AGENT_CFG_SRC/CLAUDE.md" \
    "$TMP_DIR/orchestrator/agent-config/CLAUDE.md"
 cp "$AGENT_CFG_SRC/bashrc-extra.sh" \
    "$TMP_DIR/orchestrator/agent-config/bashrc-extra.sh"
-# Copy every *.sh under hooks/ (v106 added pretool-service-guard.sh;
-# earlier bundles only shipped log-mcp-result.sh).
+# Copy every *.sh under hooks/ to BOTH:
+#   - $TMP_DIR/orchestrator/agent-config/hooks/ → /opt/orchestrator/agent-config/hooks/
+#       (used by _hooks.py:install_agent_hooks to copy into ~/.claude/hooks)
+#   - $TMP_DIR/agent/hooks/                    → /opt/agent/hooks/
+#       (where workspace_manager.py registers PreToolUse hooks via
+#        settings.local.json command paths). Without this second copy
+#        service-guard / contract-check-gate / plan-gate / etc. never
+#        fire — Claude Code silently skips a missing hook command.
+mkdir -p "$TMP_DIR/agent/hooks"
 for hk in "$AGENT_CFG_SRC"/hooks/*.sh; do
     [ -f "$hk" ] || continue
     cp "$hk" "$TMP_DIR/orchestrator/agent-config/hooks/"
+    cp "$hk" "$TMP_DIR/agent/hooks/"
+    chmod +x "$TMP_DIR/agent/hooks/$(basename "$hk")"
 done
 
 # ── Fix permissions before archiving (macOS mktemp is 700 by default)
