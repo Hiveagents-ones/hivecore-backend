@@ -382,9 +382,8 @@ def _resolve_claude_md(
             from orchestration.composer.builtin_skills import BUILTIN_SKILLS
             from orchestration.composer.parity import preset_for_legacy_template
             from orchestration.composer.skill_registry import SkillRegistry
-            from django.conf import settings as _s
-            reg_path = getattr(
-                _s, "HIVECORE_SKILL_REGISTRY_PATH",
+            reg_path = os.environ.get(
+                "HIVECORE_SKILL_REGISTRY_PATH",
                 "deliverables/skills/registry.json",
             )
             registry = SkillRegistry.load(reg_path)
