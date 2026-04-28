@@ -71,7 +71,7 @@
 
 **业务服务端口范围**：3000-9999（48000-48999 系统保留禁用）。
 
-需要重启业务服务时，使用 **/restart-service** skill。
+需要重启业务服务时，使用 **/service-manager** skill 或 `svc-start` / `svc-stop` / `svc-restart` 命令。
 **绝对禁止**：
 - `killall uvicorn`、`killall python3`、`killall node` 等全局 kill 命令
 - `pkill -f uvicorn` 等模式匹配 kill（会误杀 A2A）
