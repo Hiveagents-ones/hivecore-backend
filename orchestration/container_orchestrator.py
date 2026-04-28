@@ -20373,6 +20373,151 @@ def _parse_services_from_manifest(
     return out
 
 
+_FRONTEND_FRAMEWORK_KEYS = (
+    "react", "vite", "vue", "next", "nuxt", "svelte", "angular",
+    "remix", "preact", "solid", "astro",
+)
+
+
+def _build_services_from_consensus(
+    shared_dir: str,
+    manifest: dict,
+) -> list[dict]:
+    """v147 — Build PreviewService payload from ``services.json``.
+
+    Consensus stage (R5 round-table) writes
+    ``/workspace/shared/services.json`` as the **authoritative port
+    contract**: every framework + port + agent is declared there.
+    Earlier behaviour relied on ``_read_startup_manifest()`` which
+    only saw whatever ``startup_<agent>.json`` fragments agents
+    happened to write — frontends that forgot the fragment (round
+    28c72881 v146 R2) had their service silently dropped, the
+    Caddyfile lost its primary ``host p{prefix}.ones.yisuitec.com``
+    entry, and the public preview URL stayed 404.
+
+    Reading services.json directly removes that dependency on
+    agent-side bookkeeping.  ``startup_*.json`` is still consulted
+    via ``manifest`` for **optional metadata enrichment** (label,
+    credentials, description).
+
+    Returns ``[]`` if services.json is absent / empty / malformed —
+    caller should fall back to ``_parse_services_from_manifest``.
+    """
+    import socket
+
+    svc_path = os.path.join(shared_dir, "services.json")
+    if not os.path.exists(svc_path):
+        logger.info(
+            "[v147 ServicesJson] %s missing — falling back to startup manifest",
+            svc_path,
+        )
+        return []
+    try:
+        with open(svc_path, "r", encoding="utf-8") as f:
+            sj = json.load(f)
+    except (json.JSONDecodeError, OSError) as exc:
+        logger.warning("[v147 ServicesJson] read failed: %s", exc)
+        return []
+
+    services_map = sj.get("services") if isinstance(sj, dict) else None
+    if not isinstance(services_map, dict) or not services_map:
+        logger.warning(
+            "[v147 ServicesJson] no 'services' dict — falling back",
+        )
+        return []
+
+    def _is_alive(port: int) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                return True
+        except OSError:
+            return False
+
+    def _slugify(s: str) -> str:
+        import re as _re
+        out = _re.sub(r"[^a-z0-9]+", "-", (s or "").lower()).strip("-")
+        return out or "svc"
+
+    # Index manifest startup fragments by port for metadata enrichment.
+    # Each entry: {port: {label, description, credentials, ...}}
+    manifest_by_port: dict[int, dict] = {}
+    for ms in (manifest.get("services") or []):
+        try:
+            manifest_by_port[int(ms.get("port", 0) or 0)] = ms
+        except (TypeError, ValueError):
+            continue
+
+    out: list[dict] = []
+    seen_slugs: set[str] = set()
+    primary_set = False
+    for name, meta in services_map.items():
+        port = int(meta.get("port", 0) or 0)
+        if not port:
+            continue
+        if not _is_alive(port):
+            logger.warning(
+                "[v147 ServicesJson] '%s' port %d not alive, dropping",
+                name, port,
+            )
+            continue
+        framework = (meta.get("framework", "") or "").lower()
+        is_frontend = any(k in framework for k in _FRONTEND_FRAMEWORK_KEYS)
+        svc_type = "frontend" if is_frontend else "backend"
+
+        # Prefer manifest's slug if same port; else slugify name.
+        manifest_meta = manifest_by_port.get(port, {})
+        slug = (manifest_meta.get("slug") or "").strip().lower()
+        if not slug:
+            # default slugs: tasks for primary frontend, api for backend
+            if is_frontend and not primary_set:
+                slug = "tasks"
+            else:
+                slug = "api" if not is_frontend else _slugify(name)
+        # Uniqueness within this round
+        base_slug = slug
+        i = 2
+        while slug in seen_slugs:
+            slug = f"{base_slug}-{i}"
+            i += 1
+        seen_slugs.add(slug)
+
+        is_primary = is_frontend and not primary_set
+        if is_primary:
+            primary_set = True
+
+        metadata: dict = {
+            "framework": meta.get("framework", ""),
+            "agents": meta.get("agents", []),
+        }
+        # Enrich from startup_*.json if present
+        for k in ("description", "credentials", "entry_paths"):
+            v = manifest_meta.get(k)
+            if v:
+                metadata[k] = v
+        # Drop empty
+        metadata = {k: v for k, v in metadata.items() if v}
+
+        out.append({
+            "name": manifest_meta.get("name", "") or name,
+            "type": svc_type,
+            "slug": slug,
+            "label": (
+                manifest_meta.get("label", "")
+                or ("前端" if is_frontend else "后端 API")
+            ),
+            "port": port,
+            "is_primary": is_primary,
+            "metadata": metadata,
+        })
+
+    logger.info(
+        "[v147 ServicesJson] %d service(s) from consensus: %s",
+        len(out),
+        [f"{s['slug']}/{s['type']}:{s['port']}" for s in out],
+    )
+    return out
+
+
 async def _notify_preview_ready(
     orchestrator: ContainerOrchestrator,
     manifest: dict,
@@ -20407,10 +20552,20 @@ async def _notify_preview_ready(
     port_match = re.search(r":(\d+)", service_url)
     service_port = int(port_match.group(1)) if port_match else 8081
 
-    # Parse + liveness-probe all services declared in the manifest.
-    # The list is forwarded as-is to the backend which creates
-    # PreviewService rows — N frontends and N backends are supported.
-    parsed_services = _parse_services_from_manifest(manifest)
+    # v147 — prefer consensus services.json (authoritative port
+    # contract written at R5 round-table) over startup_*.json
+    # fragments which depend on every agent remembering to write
+    # them.  Round 28c72881 RCA: frontend agent didn't write its
+    # fragment after R2 fix, frontend service was silently
+    # dropped, primary Caddyfile entry never generated, public
+    # preview URL stayed 404.
+    parsed_services = _build_services_from_consensus(
+        "/workspace/shared", manifest,
+    )
+    if not parsed_services:
+        # Fallback: legacy path (may miss services if agents didn't
+        # write fragments, but better than nothing).
+        parsed_services = _parse_services_from_manifest(manifest)
 
     payload = json.dumps({
         "execution_round_id": orchestrator.execution_round_id,
