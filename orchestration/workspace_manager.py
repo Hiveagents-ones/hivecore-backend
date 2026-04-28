@@ -1201,13 +1201,11 @@ class WorkspaceManager:
                 CLAUDE.md instead of the generic one.
         """
         # Choose CLAUDE.md content based on template
-        if role in ("scaffold", "architect", "planner"):
-            claude_content = _SCAFFOLD_CLAUDE_MD.format(role=role)
-        elif template:
-            from orchestration.agent_templates import get_template
-            claude_content = get_template(template, role=role)
-        else:
-            claude_content = _AGENT_CLAUDE_MD.format(role=role)
+        claude_content = _resolve_claude_md(
+            template=template,
+            role=role,
+            project_id=getattr(self, "_project_id", None),
+        )
 
         # Multi-repo: inject repo directory layout so Agent knows
         # where to cd and that it must NOT git init at root.
@@ -1857,6 +1855,67 @@ venv/
 *.log
 ```
 """
+
+# ---------------------------------------------------------------------------
+# Composer flag helper — resolves CLAUDE.md from template or Composer
+# ---------------------------------------------------------------------------
+
+
+def _resolve_claude_md(
+    *, template: str | None, role: str, project_id: str | None = None,
+) -> str:
+    """根据 template 和 flag 决定 CLAUDE.md 内容。
+
+    Flag OFF 路径：完全等价于现有 get_template 字符串。
+    Flag ON 路径：通过 Composer 装配，Phase 0 byte-equivalent 已守门。
+
+    Args:
+        template (`str | None`):
+            Agent template name (e.g. ``"code-frontend"``); ``None`` for
+            scaffold/generic agents.
+        role (`str`):
+            Agent role label (substituted into ``{role}`` placeholder).
+        project_id (`str | None`, optional):
+            Project ID for per-project flag rollout. Defaults to ``None``.
+
+    Returns:
+        `str`:
+            CLAUDE.md content ready to write to the agent's workspace.
+    """
+    if role in ("scaffold", "architect", "planner"):
+        return _SCAFFOLD_CLAUDE_MD.format(role=role)
+
+    if not template:
+        return _AGENT_CLAUDE_MD.format(role=role)
+
+    from orchestration.composer.feature_flags import composer_backed_template_enabled
+    if composer_backed_template_enabled(project_id=project_id):
+        try:
+            from orchestration.composer.composer import Composer
+            from orchestration.composer.builtin_skills import BUILTIN_SKILLS
+            from orchestration.composer.parity import preset_for_legacy_template
+            from orchestration.composer.skill_registry import SkillRegistry
+            from django.conf import settings as _s
+            reg_path = getattr(
+                _s, "HIVECORE_SKILL_REGISTRY_PATH",
+                "deliverables/skills/registry.json",
+            )
+            registry = SkillRegistry.load(reg_path)
+            preset = preset_for_legacy_template(template, role=role)
+            if preset is not None:
+                composer = Composer(registry=registry, builtin_skills=BUILTIN_SKILLS)
+                out = composer.assemble(preset)
+                if out.claude_md.strip():
+                    return out.claude_md
+        except Exception:  # 安全 fallback：任何异常退回老路径
+            import logging as _logging
+            _logging.getLogger(__name__).warning(
+                "[Composer] _resolve_claude_md fell back to legacy",
+                exc_info=True,
+            )
+    from orchestration.agent_templates import get_template
+    return get_template(template, role=role)
+
 
 # ---------------------------------------------------------------------------
 # Skill templates — injected into .claude/skills/<name>/SKILL.md
