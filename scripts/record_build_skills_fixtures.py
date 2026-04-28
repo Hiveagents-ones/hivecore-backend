@@ -41,7 +41,13 @@ def eci_exec(eci_id: str, command: str) -> str:
         "--Command", json.dumps(["/bin/sh", "-c", command]),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    data = json.loads(proc.stdout)
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"eci_exec: non-JSON response for command {command!r}\n"
+            f"stdout: {proc.stdout[:200]!r}"
+        ) from exc
     return data.get("SyncResponse", "")
 
 
