@@ -3167,12 +3167,24 @@ def _composer_skill_md_for_agent(
             role=agent_data.get("role", ""),
         )
         out = composer.assemble(preset)
-        # 拼一个最小完整 SKILL.md（必须有 frontmatter）
+        # 拼一个完整 SKILL.md frontmatter，与 _format_skill_md 字段对齐
+        aid = agent_data.get("agent_id", "agent")
+        name = agent_data.get("name", aid)
+        role = agent_data.get("role", "")
+        tags = agent_data.get("tags", [])
+        domains = agent_data.get("domains", [])
+        all_tags = list(dict.fromkeys(tags + domains))  # dedupe, keep order
+        tags_str = ", ".join(all_tags) if all_tags else name
+        desc = f"{name} — {role}" if role else name
         front = (
-            f"---\n"
-            f"name: {agent_data.get('agent_id', 'agent')}\n"
-            f"description: {agent_data.get('name', '')}\n"
-            f"---\n\n"
+            "---\n"
+            f"name: {aid}\n"
+            f'description: "{desc}"\n'
+            f"tags: [{tags_str}]\n"
+            "user-invocable: false\n"
+            "allowed-tools: Read, Grep, Glob, Bash(python3 *), "
+            "mcp__mcp-metaso__metaso_search, mcp__mcp-metaso__metaso_reader\n"
+            "---\n\n"
         )
         body = out.claude_md.strip()
         if not body:
