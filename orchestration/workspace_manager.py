@@ -425,11 +425,13 @@ class WorkspaceManager:
         self,
         repo_dir: str = "/workspace/repo",
         worktree_base: str | None = None,
+        project_id: str = "",
     ) -> None:
         self.repo_dir = repo_dir
         self.worktree_base = worktree_base or str(
             Path(repo_dir).parent
         )
+        self._project_id = project_id
         self.delivery_repo: str = ""  # default bare repo (single-repo compat)
         self._delivery_repos: dict[str, str] = {}  # name -> bare repo path
         self._clones: dict[str, str] = {}     # agent_id -> clone root

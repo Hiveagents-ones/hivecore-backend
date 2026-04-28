@@ -3242,6 +3242,7 @@ class ContainerOrchestrator:
         self.workspace = WorkspaceManager(
             repo_dir="/workspace/repo",
             worktree_base="/workspace",
+            project_id=self.project_id,
         )
         self._use_delivery_repo = config.get("use_delivery_repo", True)
         self._repo_layout: dict[str, list[str]] | None = None
@@ -5593,7 +5594,7 @@ class ContainerOrchestrator:
                     "title": title, "url": url, "file": fname,
                 })
 
-            project_id = self.config.get("project_id", "")
+            project_id = self.project_id
             skill_md = None
             try:
                 from orchestration.composer.feature_flags import (
