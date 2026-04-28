@@ -35,3 +35,83 @@ def test_template_fixture_well_formed(fixture_path: Path):
     assert "=== CLAUDE_MD ===" in content
     assert "=== PLAN_GUIDANCE ===" in content
     assert "=== REPO_GUIDANCE ===" in content
+
+
+# ---------------------------------------------------------------------------
+# Task 9: byte-equivalent parity gate
+# ---------------------------------------------------------------------------
+
+from orchestration.composer.builtin_skills import BUILTIN_SKILLS
+from orchestration.composer.composer import Composer
+from orchestration.composer.parity import preset_for_legacy_template
+from orchestration.composer.skill_registry import SkillRegistry
+
+
+def _split_fixture(content: str) -> dict[str, str]:
+    """parse fixture content into sections."""
+    sections: dict[str, str] = {}
+    cur = None
+    buf: list[str] = []
+    for line in content.splitlines(keepends=True):
+        if line.startswith("=== ") and line.rstrip().endswith(" ==="):
+            if cur is not None:
+                sections[cur] = "".join(buf).rstrip("\n") + "\n"
+            cur = line.strip().strip("= ")
+            buf = []
+        else:
+            buf.append(line)
+    if cur is not None:
+        sections[cur] = "".join(buf).rstrip("\n") + "\n"
+    return sections
+
+
+@pytest.mark.parametrize("fixture_path", sorted(TEMPLATE_DIR.glob("*.md")))
+def test_composer_byte_equivalent_to_legacy(fixture_path: Path, tmp_path: Path):
+    name = fixture_path.stem  # e.g. "code-frontend.frontend_dev"
+    template_name, role = name.split(".", 1)
+
+    fixture = _split_fixture(fixture_path.read_text(encoding="utf-8"))
+    legacy_claude = fixture["CLAUDE_MD"]
+
+    reg = SkillRegistry(tmp_path / "skills.json")
+    composer = Composer(registry=reg, builtin_skills=BUILTIN_SKILLS)
+    preset = preset_for_legacy_template(template_name, role=role)
+    assert preset is not None
+    out = composer.assemble(preset)
+
+    # 我们的 _legacy_split 把整段塞进 PersonaSkill.prompt_section，
+    # WorkflowSkill / KnowledgeSkill 装的是 PLAN_GUIDANCE / REPO_GUIDANCE
+    # （这两段 *不* 在 legacy CLAUDE.md 里）。
+    # 所以 byte-equivalent 比较的是 persona 段 == legacy CLAUDE.md。
+    assert out.claude_md.startswith(legacy_claude.rstrip("\n")), (
+        f"composer claude_md prefix mismatch for {name}\n"
+        f"--- legacy ---\n{legacy_claude[:200]}\n"
+        f"--- composer ---\n{out.claude_md[:200]}\n"
+    )
+
+
+def test_composer_concatenation_order():
+    """守门测试：Composer 必须按 persona → workflow → knowledge 顺序拼接。
+
+    顺序错了会破坏 byte-equivalent 守护。
+    """
+    from orchestration.composer.models import (
+        Preset, BodyTier, PersonaSkill, WorkflowSkill, KnowledgeSkill,
+    )
+    from orchestration.composer.skill_registry import SkillRegistry
+
+    reg = SkillRegistry(Path("/tmp/_unused.json"))
+    skills = {
+        "p": PersonaSkill(skill_id="p", name="P", prompt_section="PERSONA_MARKER"),
+        "w": WorkflowSkill(skill_id="w", name="W", prompt_section="WORKFLOW_MARKER"),
+        "k": KnowledgeSkill(skill_id="k", name="K", skill_md="KNOWLEDGE_MARKER"),
+    }
+    composer = Composer(registry=reg, builtin_skills=skills)
+    out = composer.assemble(Preset(BodyTier.WORKSHOP, ["k", "p", "w"], role="dev"))
+
+    p_idx = out.claude_md.index("PERSONA_MARKER")
+    w_idx = out.claude_md.index("WORKFLOW_MARKER")
+    k_idx = out.claude_md.index("KNOWLEDGE_MARKER")
+    assert p_idx < w_idx < k_idx, (
+        f"order mismatch: persona@{p_idx} workflow@{w_idx} knowledge@{k_idx}"
+    )
