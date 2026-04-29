@@ -7626,11 +7626,33 @@ class ContainerOrchestrator:
                     self.task_board.assign_task_to_agent(
                         task_item, aid, role,
                     )
+                    # v151 — file-scope lock: explicitly list the files
+                    # this fix subtask is allowed to edit.  Worker must
+                    # NOT touch other files.  Round 335 RCA: fix round
+                    # changes to file A frequently broke unrelated reqs
+                    # whose code lived in file B because worker
+                    # "improved" adjacent code while it was open.
+                    # Locking the editable set forces stop-energy.
+                    file_lock = ""
+                    if files:
+                        flist = "\n".join(f"  - `{f}`" for f in files)
+                        file_lock = (
+                            "\n\n## 🔒 文件范围锁定 (必须遵守)\n\n"
+                            "**只允许编辑以下文件**, 修改任何"
+                            "其他文件 = task 失败:\n\n"
+                            f"{flist}\n\n"
+                            "如果你认为修复需要改其他文件,**先停下**,"
+                            "用 ROLLBACK 标识 task 并在 description "
+                            "里说明,等下一轮 consensus 重新分配范围。"
+                            "**不要**自由发挥扩大改动范围 —— 这是"
+                            "335 round 反复 R3→R4 回归的根因。\n"
+                        )
                     task_dict = {
                         "task_id": st_id,
                         "description": (
                             "执行 /fix 修复以下失败需求：\n\n"
                             + st_desc
+                            + file_lock
                         ),
                         "status": "pending",
                     }
