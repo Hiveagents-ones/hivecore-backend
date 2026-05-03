@@ -13,6 +13,7 @@ from .views import (
     AgentThinkingViewSet,
     AgentViewSetExtended,
     ConversationViewSet,
+    CouplingEstimateView,
     DeliveryStandardViewSet,
     DesignSessionViewSet,
     FileViewSet,
@@ -74,4 +75,6 @@ urlpatterns = [
     # User Assistant endpoints
     path("assistant/", UserAssistantView.as_view(), name="user-assistant"),
     path("assistant/memory/", UserAssistantMemoryView.as_view(), name="user-assistant-memory"),
+    # Project coupling estimator (Tier prediction before agent dispatch)
+    path("intent/coupling-estimate/", CouplingEstimateView.as_view(), name="coupling-estimate"),
 ]

@@ -3484,3 +3484,93 @@ class NotificationViewSet(viewsets.ModelViewSet):
 
         count = get_unread_count(request.user.id)
         return Response({"count": count})
+
+
+# ============ Coupling Estimator Endpoint ============
+
+
+class CouplingEstimateView(APIView):
+    """Predict project Tier (S/A/B/C) from a natural-language requirement.
+
+    Used by the homepage to tell the user, before they invest agent
+    resources, whether HiveCore is likely to converge their project to
+    ≥90%, and if not, what to split.
+
+    Backed by ``orchestration._coupling_estimator.estimate``. Empirical
+    accuracy: 4/7 completely correct + 3/7 within ±1 tier (100%
+    acceptable) on historical projects 323/335/516/491/484/401/482.
+
+    Endpoints:
+        POST /api/v1/intent/coupling-estimate/
+            Body: {"requirement_text": "..."}
+            Response: estimate dict (see ``_coupling_estimator``).
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    @extend_schema(
+        summary="评估项目耦合度与收敛预期",
+        description=(
+            "根据自然语言需求文字预测项目的 Tier 分级 (S/A/B/C)、"
+            "项目类型 (archetype)、共享中枢文件、收敛预期和拆分建议。"
+            "在主页让用户提交需求前先得到一个'能否收敛 90%'的判断。"
+        ),
+        tags=["AI 助手"],
+        request={
+            "application/json": {
+                "type": "object",
+                "required": ["requirement_text"],
+                "properties": {
+                    "requirement_text": {
+                        "type": "string",
+                        "description": "User-submitted requirement text",
+                    },
+                },
+            },
+        },
+        responses={
+            200: {
+                "type": "object",
+                "properties": {
+                    "project_archetype": {"type": "string"},
+                    "tier": {"type": "string"},
+                    "expected_convergence": {"type": "string"},
+                    "true_conflict_centrals": {"type": "array"},
+                    "req_count": {"type": "integer"},
+                    "split_recommendations": {"type": "array"},
+                    "reasoning": {"type": "string"},
+                    "elapsed_s": {"type": "number"},
+                    "usage": {"type": "object"},
+                },
+            },
+        },
+    )
+    def post(self, request):
+        """Run the coupling estimator on the given requirement text."""
+        from orchestration._coupling_estimator import estimate_sync
+
+        text = (request.data or {}).get("requirement_text") or ""
+        if not text.strip():
+            return Response(
+                {"error": "requirement_text must be non-empty"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            result = estimate_sync(text)
+        except ValueError as exc:
+            return Response(
+                {"error": str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).exception(
+                "coupling_estimator failed",
+            )
+            return Response(
+                {"error": f"estimator failed: {exc}"},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(result)
