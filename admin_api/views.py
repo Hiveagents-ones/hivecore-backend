@@ -325,7 +325,7 @@ class TenantViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAdminUser]
     serializer_class = AdminTenantSerializer
     queryset = Tenant.objects.all()
-    filterset_fields = ['tier', 'is_active']
+    filterset_fields = ['is_active']
     search_fields = ['name', 'slug']
     ordering_fields = ['created_at', 'name']
     ordering = ['-created_at']
