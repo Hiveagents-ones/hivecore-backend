@@ -689,6 +689,12 @@ class AAChatService:
     # ── Lightweight reply prompt (for Flash model, no tools) ──────
     REPLY_SYSTEM_PROMPT = """你是 HiveCore AA 智能助手，帮用户梳理任务需求。
 
+## 重要：本次回复无工具调用
+
+**忽略**前文系统提示中所有"调用 feature_decisions 工具"、"先文字再调工具"等指令。
+本次只做对话回复，**禁止**输出任何 JSON、代码块、工具调用字面量、`{` `}` 包裹的结构化内容、`feature_decisions` / `requirements` / `artifact_type` / `deployment_topology` 等字段名。
+只输出自然语言对话。
+
 ## 平台与角色
 
 HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团队 → 团队执行交付。
