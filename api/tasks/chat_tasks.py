@@ -411,6 +411,9 @@ def _post_parallel_chat(
     *,
     conversation,
     req_result,
+    blueprint_result,
+    coupling_result,
+    req_error,
     reply_content,
     user_message,
     user_id,
@@ -421,16 +424,35 @@ def _post_parallel_chat(
     t_task_start,
     t_prepare_done,
     t_parallel_done,
-    **_,  # 吞 blueprint_result / coupling_result / req_error,Task 5 接走
 ):
     """Post-parallel processing: save requirements, create message, publish done.
 
     Extracted so _run_parallel_chat can wrap it in try/except and guarantee
     the done event is always published.
     """
-    from api.models import DeliveryStandard, Message, Project, Requirement
-
     conversation_id = conversation.id
+
+    # ── req_error: 整流程失败,提前发 done 带 error ─────────────────
+    if req_error is not None:
+        pub('done', {
+            'user_message': {
+                'id': user_message.id, 'type': 'user', 'content': content,
+            },
+            'assistant_message': None,
+            'requirements_created': [],
+            'requirements_updated': [],
+            'error': 'Requirement generation failed',
+        })
+        return
+
+    # ── Merge blueprint_result fields into req_result for backward
+    # compatibility with downstream code (project.name update, etc.) ──
+    for k in ('project_name', 'artifact_type',
+              'deployment_topology', 'deliverables'):
+        if blueprint_result.get(k) is not None:
+            req_result[k] = blueprint_result[k]
+
+    from api.models import DeliveryStandard, Message, Project, Requirement
 
     # ── Process requirement results ───────────────────────────────
     requirements_created = []

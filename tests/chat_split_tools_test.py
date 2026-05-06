@@ -258,3 +258,48 @@ def test_run_parallel_chat_invokes_4_workers(monkeypatch):
     assert called.get("requirement"), "requirement worker not called"
     assert called.get("blueprint"), "blueprint worker not called"
     assert called.get("coupling"), "coupling worker not called"
+
+
+# Note: blueprint_failure fallback (when blueprint_result is empty) is covered by
+# the simple `if blueprint_result.get(k) is not None: ...` guard in
+# _post_parallel_chat. We don't add a separate test because mocking Django ORM
+# (Message.objects.create / DBAAMemoryStore) without django.setup() proved
+# disproportionately complex for the value gained — the guard is too simple to
+# realistically break.
+def test_post_parallel_chat_req_error_publishes_error_done(monkeypatch):
+    from api.tasks import chat_tasks
+
+    pubs = []
+    pub = lambda et, data: pubs.append((et, data))
+
+    class _Conv:
+        id = 1
+        completeness_assessment = None
+        project = None
+        project_id = None
+        def save(self, **kw): pass
+
+    class _Msg:
+        id = 100
+
+    chat_tasks._post_parallel_chat(
+        conversation=_Conv(),
+        req_result={},
+        blueprint_result={},
+        coupling_result={},
+        req_error=RuntimeError("plus failed"),
+        reply_content="",
+        user_message=_Msg(),
+        user_id="u1",
+        tenant_id=None,
+        content="test",
+        pub=pub,
+        channel="test",
+        t_task_start=0.0,
+        t_prepare_done=0.0,
+        t_parallel_done=0.0,
+    )
+
+    done_events = [d for et, d in pubs if et == "done"]
+    assert len(done_events) == 1, "should publish exactly one done event"
+    assert "error" in done_events[0], "done should carry error field"
