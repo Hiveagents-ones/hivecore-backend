@@ -329,8 +329,11 @@ def _run_parallel_chat(
     def _coupling_worker():
         nonlocal coupling_result, coupling_error
         try:
-            from orchestration._coupling_estimator import estimate_sync
-            coupling_result = estimate_sync(content)
+            # Use _run_async_in_celery instead of estimate_sync because
+            # estimate_sync calls asyncio.run() which conflicts with the
+            # gevent-patched ThreadPoolExecutor's running event loop.
+            from orchestration._coupling_estimator import estimate
+            coupling_result = _run_async_in_celery(estimate(content))
             t_done = time.monotonic()
             logger.info(
                 "[parallel_chat][perf] coupling_done: %.2fs, tier=%s (conv=%d)",

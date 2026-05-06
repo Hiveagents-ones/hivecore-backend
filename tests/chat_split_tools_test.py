@@ -204,7 +204,12 @@ def test_run_parallel_chat_invokes_4_workers(monkeypatch):
             "deployment_topology": "static", "deliverables": [],
         }
 
-    def _est(text):
+    def _run_async_mock(coro):
+        # Drain the coroutine so warning isn't issued; return mock dict
+        try:
+            coro.close()
+        except Exception:
+            pass
         called["coupling"] = True
         return {
             "tier": "S",
@@ -215,10 +220,14 @@ def test_run_parallel_chat_invokes_4_workers(monkeypatch):
             "split_recommendations": [],
         }
 
+    async def _estimate_async(text):
+        return None  # value ignored, _run_async_mock returns mock
+
     monkeypatch.setattr(svc, "reply_stream", _reply)
     monkeypatch.setattr(svc, "reqs_decisions_streaming", _reqs)
     monkeypatch.setattr(svc, "blueprint_streaming", _blueprint)
-    monkeypatch.setattr("orchestration._coupling_estimator.estimate_sync", _est)
+    monkeypatch.setattr("orchestration._coupling_estimator.estimate", _estimate_async)
+    monkeypatch.setattr(chat_tasks, "_run_async_in_celery", _run_async_mock)
 
     # mock _post_parallel_chat 不实际写 DB
     monkeypatch.setattr(chat_tasks, "_post_parallel_chat", lambda **kw: None)
