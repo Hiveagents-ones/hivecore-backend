@@ -166,3 +166,95 @@ def test_blueprint_streaming_returns_metadata_and_deliverables():
     # 不含 reqs / decisions
     assert "requirement_operations" not in result
     assert "decisions" not in result
+
+
+def test_run_parallel_chat_invokes_4_workers(monkeypatch):
+    """4 worker(reply / requirement / blueprint / coupling)都应被调用."""
+    from api.tasks import chat_tasks
+    from api import chat_service as chat_service_mod
+
+    # mock chat_service methods
+    svc = chat_service_mod.AAChatService()
+    svc._model = "qwen3.5-plus"
+    svc._provider = "minimax"
+
+    monkeypatch.setattr(svc, "_build_messages",
+                        lambda *a, **kw: [
+                            {"role": "system", "content": "FULL"},
+                            {"role": "user", "content": "test"},
+                        ])
+
+    called = {}
+
+    def _reply(*a, **kw):
+        called["reply"] = True
+        yield {"type": "token", "content": "hi"}
+
+    def _reqs(system, msgs, conversation_id=None, on_req_event=None):
+        called["requirement"] = True
+        return {
+            "requirement_operations": [],
+            "decisions": {"generate_prototype": False},
+        }
+
+    def _blueprint(system, msgs):
+        called["blueprint"] = True
+        return {
+            "project_name": "x", "artifact_type": "web",
+            "deployment_topology": "static", "deliverables": [],
+        }
+
+    def _est(text):
+        called["coupling"] = True
+        return {
+            "tier": "S",
+            "project_archetype": "spa_simple",
+            "expected_convergence": "≥90%",
+            "true_conflict_centrals": [],
+            "reasoning": "ok",
+            "split_recommendations": [],
+        }
+
+    monkeypatch.setattr(svc, "reply_stream", _reply)
+    monkeypatch.setattr(svc, "reqs_decisions_streaming", _reqs)
+    monkeypatch.setattr(svc, "blueprint_streaming", _blueprint)
+    monkeypatch.setattr("orchestration._coupling_estimator.estimate_sync", _est)
+
+    # mock _post_parallel_chat 不实际写 DB
+    monkeypatch.setattr(chat_tasks, "_post_parallel_chat", lambda **kw: None)
+
+    class _Conv:
+        id = 1
+        completeness_assessment = None
+        project = None
+        project_id = None
+        def save(self, **kw): pass
+
+    class _Msg:
+        id = 100
+
+    pubs = []
+    pub = lambda et, data: pubs.append((et, data))
+
+    chat_tasks._run_parallel_chat(
+        chat_service=svc,
+        conversation=_Conv(),
+        history=[],
+        content="test message",
+        attachments=None,
+        aa_memory_context=None,
+        existing_requirements=None,
+        selected_elements=None,
+        user_message=_Msg(),
+        user_id="u1",
+        tenant_id=None,
+        pub=pub,
+        channel="test",
+        t_task_start=0.0,
+        t_prepare_done=0.0,
+    )
+
+    assert called.get("reply"), "reply worker not called"
+    assert called.get("requirement"), "requirement worker not called"
+    assert called.get("blueprint"), "blueprint worker not called"
+    assert called.get("coupling"), "coupling worker not called"

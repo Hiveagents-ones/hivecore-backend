@@ -217,9 +217,6 @@ def _run_parallel_chat(
     Both publish to the same Centrifugo channel.
     """
     import concurrent.futures
-    import threading
-
-    from api.models import Message, Project
 
     t_stream_start = time.monotonic()
     conversation_id = conversation.id
@@ -236,29 +233,29 @@ def _run_parallel_chat(
     system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
     api_messages = [m for m in messages if m['role'] != 'system']
 
-    # Build reply-specific system prompt (Flash-friendly, no tool rules)
-    reply_system = chat_service.REPLY_SYSTEM_PROMPT
-    # Append AA memory and existing requirements context (keep user awareness)
-    if aa_memory_context:
-        # Extract memory section from full system prompt
-        _full = system_message
-        _mem_marker = "\n\n## 用户背景信息（仅供参考）"
-        if _mem_marker in _full:
-            _mem_start = _full.index(_mem_marker)
-            _next_section = _full.find("\n\n## 当前对话已有的需求列表", _mem_start + 1)
-            if _next_section > 0:
-                reply_system += _full[_mem_start:_next_section]
-            else:
-                reply_system += _full[_mem_start:]
+    # ── reply_system: 复用 system_message 共享 DashScope server-side cache ──
+    # (Plan 1) 取消 mem_marker 截取逻辑;直接拼 FULL system_message + REPLY 后缀
+    reply_system = (
+        system_message
+        + "\n\n## 回复风格补充\n"
+        + chat_service.REPLY_SYSTEM_PROMPT
+    )
 
-    # ── Shared state ──
+    # ── Shared state for 4 workers ────────────────────────────────
     reply_content = ""
     reply_error = None
-    req_result = {}
-    req_error = None
+    reply_content_parts = []
+
+    req_result: dict = {}
+    req_error: Exception | None = None
+
+    blueprint_result: dict = {}
+    blueprint_error: Exception | None = None
+
+    coupling_result: dict = {}
+    coupling_error: Exception | None = None
 
     def _reply_worker():
-        """Stream reply tokens via Flash model."""
         nonlocal reply_content, reply_error
         try:
             pub('status', {'phase': 'streaming', 'message': '正在生成回复...'})
@@ -279,32 +276,95 @@ def _run_parallel_chat(
             reply_error = e
 
     def _requirement_worker():
-        """Generate requirements via Plus model (streaming)."""
         nonlocal req_result, req_error
         try:
             pub('status', {'phase': 'extracting', 'message': '正在提取需求...'})
-            req_result = chat_service.requirement_generate_streaming(
-                system_message, api_messages,
+            req_result = chat_service.reqs_decisions_streaming(
+                system_message + "\n\n" + chat_service.REQUIREMENT_RULE,
+                api_messages,
                 conversation_id=conversation_id,
                 on_req_event=lambda evt_type, evt_data: pub(evt_type, evt_data),
             )
+            t_done = time.monotonic()
             logger.info(
-                "[parallel_chat][perf] requirement_generate done: %.2fs, reqs=%d (conv=%d)",
-                time.monotonic() - t_stream_start,
-                len(req_result.get("requirement_operations", req_result.get("requirements", []))),
+                "[parallel_chat][perf] requirement_done: %.2fs, reqs=%d (conv=%d)",
+                t_done - t_stream_start,
+                len(req_result.get("requirement_operations", [])),
                 conversation_id,
             )
+            pub('requirement_done', {})
         except Exception as e:
             logger.error("[parallel_chat] Requirement worker error: %s", e)
             req_error = e
 
-    # ── Run in parallel using threads (gevent patches them) ───────
-    reply_content_parts = []
+    def _blueprint_worker():
+        nonlocal blueprint_result, blueprint_error
+        try:
+            blueprint_result = chat_service.blueprint_streaming(
+                system_message + "\n\n" + chat_service.BLUEPRINT_RULE,
+                api_messages,
+            )
+            t_done = time.monotonic()
+            logger.info(
+                "[parallel_chat][perf] blueprint_done: %.2fs, deliverables=%d (conv=%d)",
+                t_done - t_stream_start,
+                len(blueprint_result.get("deliverables", [])),
+                conversation_id,
+            )
+            pub('blueprint', {
+                'project_name': blueprint_result.get('project_name'),
+                'artifact_type': blueprint_result.get('artifact_type'),
+                'deployment_topology': blueprint_result.get('deployment_topology'),
+                'deliverables': blueprint_result.get('deliverables', []),
+            })
+            pub('blueprint_done', {})
+        except Exception as e:
+            logger.error("[parallel_chat] Blueprint worker error: %s", e)
+            blueprint_error = e
+            try:
+                pub('blueprint_done', {'error': True})
+            except Exception:
+                pass
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    def _coupling_worker():
+        nonlocal coupling_result, coupling_error
+        try:
+            from orchestration._coupling_estimator import estimate_sync
+            coupling_result = estimate_sync(content)
+            t_done = time.monotonic()
+            logger.info(
+                "[parallel_chat][perf] coupling_done: %.2fs, tier=%s (conv=%d)",
+                t_done - t_stream_start,
+                coupling_result.get('tier'),
+                conversation_id,
+            )
+            pub('coupling_estimate', {
+                'tier': coupling_result.get('tier'),
+                'archetype': coupling_result.get('project_archetype'),
+                'expected_convergence': coupling_result.get('expected_convergence'),
+                'tcc_count': len(coupling_result.get('true_conflict_centrals', [])),
+                'reasoning': coupling_result.get('reasoning', ''),
+                'split_recommendations': coupling_result.get('split_recommendations', []),
+                'require_user_confirmation': coupling_result.get('tier') == 'C',
+            })
+            pub('coupling_done', {})
+        except Exception as e:
+            logger.error("[parallel_chat] Coupling worker error: %s", e)
+            coupling_error = e
+            try:
+                pub('coupling_done', {'error': True})
+            except Exception:
+                pass
+
+    # ── Run 4 workers in parallel ─────────────────────────────────
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         reply_future = pool.submit(_reply_worker)
         req_future = pool.submit(_requirement_worker)
-        concurrent.futures.wait([reply_future, req_future])
+        blueprint_future = pool.submit(_blueprint_worker)
+        coupling_future = pool.submit(_coupling_worker)
+        concurrent.futures.wait([
+            reply_future, req_future, blueprint_future, coupling_future,
+        ])
 
     reply_content = "".join(reply_content_parts)
     t_parallel_done = time.monotonic()
@@ -314,17 +374,13 @@ def _run_parallel_chat(
     )
 
     # ── Post-parallel processing (wrapped to guarantee done event) ─
-    requirements_created = []
-    requirements_updated = []
-    completeness_assessment = None
-    project_name = None
-    deliverables = None
-    assistant_message = None
-
     try:
         _post_parallel_chat(
             conversation=conversation,
             req_result=req_result,
+            blueprint_result=blueprint_result,
+            coupling_result=coupling_result,
+            req_error=req_error,
             reply_content=reply_content,
             user_message=user_message,
             user_id=user_id,
@@ -365,6 +421,7 @@ def _post_parallel_chat(
     t_task_start,
     t_prepare_done,
     t_parallel_done,
+    **_,  # 吞 blueprint_result / coupling_result / req_error,Task 5 接走
 ):
     """Post-parallel processing: save requirements, create message, publish done.
 
