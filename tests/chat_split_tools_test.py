@@ -36,3 +36,90 @@ def test_requirement_rule_and_blueprint_rule_class_attributes():
     assert hasattr(AAChatService, "BLUEPRINT_RULE")
     assert "save_requirements_and_decisions" in AAChatService.REQUIREMENT_RULE
     assert "infer_blueprint" in AAChatService.BLUEPRINT_RULE
+
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+
+def _mock_anthropic_stream_response(tool_input: dict, tool_id: str = "tu1"):
+    """Build a fake Anthropic streaming response with single tool_use block."""
+    final_msg = SimpleNamespace(
+        content=[SimpleNamespace(
+            type="tool_use",
+            id=tool_id,
+            name="save_requirements_and_decisions",
+            input=tool_input,
+        )],
+        usage=SimpleNamespace(input_tokens=500, output_tokens=300),
+    )
+
+    class _FakeStream:
+        def __enter__(self_):
+            return self_
+
+        def __exit__(self_, *a):
+            pass
+
+        def __iter__(self_):
+            import json as _json
+            yield SimpleNamespace(
+                type="content_block_start",
+                content_block=SimpleNamespace(
+                    type="tool_use", id=tool_id,
+                    name="save_requirements_and_decisions",
+                ),
+            )
+            yield SimpleNamespace(
+                type="content_block_delta",
+                delta=SimpleNamespace(
+                    partial_json=_json.dumps(tool_input, ensure_ascii=False),
+                ),
+            )
+
+        def get_final_message(self_):
+            return final_msg
+
+    return _FakeStream()
+
+
+@pytest.fixture(autouse=True)
+def _agent_llm_env(monkeypatch):
+    monkeypatch.setenv("AGENT_LLM_PROVIDER", "minimax")
+    monkeypatch.setenv("AGENT_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("AGENT_LLM_BASE_URL", "https://example.test/anthropic")
+    monkeypatch.setenv("AGENT_LLM_MODEL", "qwen3.5-plus")
+
+
+def test_reqs_decisions_streaming_returns_only_reqs_and_decisions():
+    from api.chat_service import AAChatService
+
+    fake_input = {
+        "requirement_operations": [
+            {"action": "create", "content": "需求1",
+             "type": "requirement",
+             "delivery_standards": ["验收 A"]},
+        ],
+        "decisions": {"generate_prototype": False},
+    }
+    fake_client = MagicMock()
+    fake_client.messages.stream.return_value = _mock_anthropic_stream_response(
+        fake_input,
+    )
+
+    svc = AAChatService()
+    with patch.object(svc, "_get_llm",
+                      return_value=(fake_client, "minimax")):
+        svc._model = "qwen3.5-plus"
+        svc._provider = "minimax"
+        result = svc.reqs_decisions_streaming(
+            "system msg",
+            [{"role": "user", "content": "想做 todo app"}],
+        )
+
+    assert result["requirement_operations"] == fake_input["requirement_operations"]
+    assert result["decisions"] == fake_input["decisions"]
+    # 不再含 metadata / completeness / deliverables
+    assert "completeness_assessment" not in result
+    assert "project_name" not in result
+    assert "deliverables" not in result

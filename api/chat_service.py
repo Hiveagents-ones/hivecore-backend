@@ -2652,6 +2652,200 @@ implicit_requirements：
         logger.error("[requirement_generate] Failed after %d loops", _MAX_LOOPS)
         return {"requirements": [], "error": "Failed to generate requirements"}
 
+    def reqs_decisions_streaming(
+        self,
+        system_message: str,
+        api_messages: list[dict],
+        conversation_id: int | None = None,
+        on_req_event: Any | None = None,
+    ) -> dict:
+        """需求拆解 + 原型决策 路 (Plan B 主路).
+
+        与 :meth:`requirement_generate_streaming` 相比只输出 2 个字段
+        (requirement_operations + decisions),不输出 completeness /
+        metadata / deliverables。保留 design query agentic loop
+        (_MAX_LOOPS=6)给 modify 场景用。
+
+        Args:
+            system_message (`str`): 完整 system prompt(由 caller 拼接 REQUIREMENT_RULE)。
+            api_messages (`list[dict]`): user/assistant 消息历史。
+            conversation_id (`int | None`, optional): 用于 design query tool。
+            on_req_event: ``callback(event_type, data)`` 流式推送回调。
+
+        Returns:
+            `dict`: {
+                'requirement_operations': [...],
+                'decisions': {...},
+                'tool_use_id': str,
+                'tool_use_input': dict,
+            } 或 {'error': '...'} on failure.
+        """
+        client, provider = self._get_llm()
+        if client is None:
+            return {"requirement_operations": [], "error": "LLM not configured"}
+
+        if provider not in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+            # 非 Anthropic 兼容 provider:走非流式 fallback
+            # (与 requirement_generate_streaming 一致)
+            # TODO(Task 4): requirement_generate 返回旧字段 shape (含
+            # completeness_assessment / project_name / deliverables 等),
+            # _requirement_worker 调用此方法时需处理此分支或在此处做 shape 转换。
+            return self.requirement_generate(
+                system_message, api_messages, conversation_id,
+            )
+
+        req_system = system_message + (
+            "\n\n## 重要:直接调用工具\n"
+            "不需要输出任何文字,直接调用 save_requirements_and_decisions 工具即可。"
+        )
+
+        all_tools = [SAVE_REQS_AND_DECISIONS_TOOL] + list(_DESIGN_QUERY_TOOLS)
+        _MAX_LOOPS = 6
+        loop_messages = list(api_messages)
+
+        for loop_idx in range(_MAX_LOOPS):
+            tool_name = None
+            tool_id = None
+            accumulated_json = ""
+            parser = _ReqStreamParser()
+            try:
+                with client.messages.stream(
+                    model=self._model,
+                    system=req_system,
+                    messages=loop_messages,
+                    max_tokens=4096,
+                    tools=all_tools,
+                    tool_choice=self._get_tool_choice({"type": "any"}),
+                ) as stream:
+                    for event in stream:
+                        if event.type == "content_block_start":
+                            block = event.content_block
+                            if block.type == "tool_use":
+                                tool_name = block.name
+                                tool_id = block.id
+                                accumulated_json = ""
+                        elif event.type == "content_block_delta":
+                            delta = event.delta
+                            if (
+                                hasattr(delta, 'partial_json')
+                                and delta.partial_json is not None
+                            ):
+                                chunk = delta.partial_json
+                                accumulated_json += chunk
+                                if (
+                                    tool_name == "save_requirements_and_decisions"
+                                    and on_req_event
+                                ):
+                                    for evt_type, evt_data in parser.feed(chunk):
+                                        try:
+                                            on_req_event(evt_type, evt_data)
+                                        except Exception:
+                                            pass
+                    try:
+                        final_msg = stream.get_final_message()
+                    except Exception:
+                        final_msg = None
+
+                if tool_name == "save_requirements_and_decisions":
+                    if accumulated_json:
+                        try:
+                            tool_input = json.loads(accumulated_json)
+                        except (json.JSONDecodeError, ValueError):
+                            tool_input = _repair_json(accumulated_json)
+                    else:
+                        tool_input = {}
+
+                    if (
+                        isinstance(tool_input, dict)
+                        and 'raw_arguments' in tool_input
+                        and 'requirement_operations' not in tool_input
+                    ):
+                        logger.info(
+                            "[reqs_decisions_streaming] Repairing raw_arguments (len=%d)",
+                            len(tool_input['raw_arguments']),
+                        )
+                        tool_input = _repair_json(tool_input['raw_arguments'])
+
+                    reqs = tool_input.get("requirement_operations", [])
+                    if not isinstance(reqs, list):
+                        if isinstance(reqs, str):
+                            try:
+                                parsed = json.loads(reqs)
+                                reqs = parsed if isinstance(parsed, list) else []
+                            except (json.JSONDecodeError, ValueError):
+                                reqs = []
+                        else:
+                            reqs = []
+
+                    # post-hoc emit fallback (parser 没出事件时)
+                    if on_req_event and reqs and parser._req_idx == 0:
+                        logger.info(
+                            "[reqs_decisions_streaming] Parser emitted 0 events; "
+                            "sending %d reqs post-hoc",
+                            len(reqs),
+                        )
+                        for idx, req in enumerate(reqs):
+                            is_imp = bool(req.get("is_implicit"))
+                            try:
+                                on_req_event('requirement_start',
+                                             {'index': idx, 'is_implicit': is_imp})
+                                on_req_event('requirement_token',
+                                             {'content': json.dumps(
+                                                 req, ensure_ascii=False),
+                                              'index': idx})
+                                on_req_event('requirement_end',
+                                             {'index': idx, 'is_implicit': is_imp})
+                            except Exception:
+                                pass
+
+                    return {
+                        "requirement_operations": reqs,
+                        "decisions": tool_input.get("decisions", {}),
+                        "tool_use_id": tool_id,
+                        "tool_use_input": tool_input,
+                    }
+
+                elif tool_name in _DESIGN_QUERY_TOOL_NAMES:
+                    try:
+                        tool_input = json.loads(accumulated_json) if accumulated_json else {}
+                    except (json.JSONDecodeError, ValueError):
+                        tool_input = {}
+                    result_text = self._execute_design_query_tool(
+                        tool_name, tool_input, conversation_id,
+                    )
+                    loop_messages.append({
+                        "role": "assistant",
+                        "content": (
+                            final_msg.content if final_msg
+                            else [{"type": "tool_use", "id": tool_id,
+                                   "name": tool_name, "input": tool_input}]
+                        ),
+                    })
+                    loop_messages.append({
+                        "role": "user",
+                        "content": [{"type": "tool_result",
+                                     "tool_use_id": tool_id,
+                                     "content": result_text}],
+                    })
+                    continue
+
+                else:
+                    logger.warning(
+                        "[reqs_decisions_streaming] No tool call in round %d",
+                        loop_idx + 1,
+                    )
+                    continue
+
+            except Exception as e:
+                logger.error(
+                    "[reqs_decisions_streaming] Error in loop %d: %s",
+                    loop_idx + 1, e,
+                )
+                break
+
+        logger.error("[reqs_decisions_streaming] Failed after %d loops", _MAX_LOOPS)
+        return {"requirement_operations": [], "error": "Failed to generate"}
+
     def requirement_generate_streaming(
         self,
         system_message: str,
