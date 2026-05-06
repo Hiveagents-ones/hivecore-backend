@@ -2846,6 +2846,70 @@ implicit_requirements：
         logger.error("[reqs_decisions_streaming] Failed after %d loops", _MAX_LOOPS)
         return {"requirement_operations": [], "error": "Failed to generate"}
 
+    def blueprint_streaming(
+        self,
+        system_message: str,
+        api_messages: list[dict],
+    ) -> dict:
+        """项目蓝图 路 (Plan B 副路).
+
+        单次 LLM 调用,无 design query agentic loop,无流式增量推送。
+        输出 4 个项目级字段。
+
+        Args:
+            system_message (`str`): 完整 system prompt(caller 拼接 BLUEPRINT_RULE)。
+            api_messages (`list[dict]`): 对话历史。
+
+        Returns:
+            `dict`: {
+                'project_name': str,
+                'artifact_type': str,
+                'deployment_topology': str,
+                'deliverables': [...],
+            } 或 {} on failure.
+        """
+        client, provider = self._get_llm()
+        if client is None:
+            return {}
+
+        if provider not in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+            return {}
+
+        bp_system = system_message + (
+            "\n\n## 重要:直接调用工具\n"
+            "不需要输出任何文字,直接调用 infer_blueprint 工具即可。"
+        )
+
+        try:
+            create_kwargs = dict(
+                model=self._model,
+                system=bp_system,
+                messages=api_messages,
+                max_tokens=2048,
+                tools=[INFER_BLUEPRINT_TOOL],
+                tool_choice=self._get_tool_choice({"type": "any"}),
+            )
+            if self._supports_thinking_param():
+                create_kwargs["thinking"] = {"type": "disabled"}
+            resp = client.messages.create(**create_kwargs)
+        except Exception as e:
+            logger.error("[blueprint_streaming] LLM call failed: %s", e)
+            return {}
+
+        for block in resp.content:
+            if getattr(block, "type", "") == "tool_use" and block.name == "infer_blueprint":
+                tool_input = block.input or {}
+                return {
+                    "project_name": tool_input.get("project_name"),
+                    "artifact_type": tool_input.get("artifact_type"),
+                    "deployment_topology": tool_input.get("deployment_topology"),
+                    "deliverables": tool_input.get("deliverables", []),
+                    "tool_use_id": block.id,
+                }
+
+        logger.warning("[blueprint_streaming] No infer_blueprint tool_use in response")
+        return {}
+
     def requirement_generate_streaming(
         self,
         system_message: str,

@@ -123,3 +123,46 @@ def test_reqs_decisions_streaming_returns_only_reqs_and_decisions():
     assert "completeness_assessment" not in result
     assert "project_name" not in result
     assert "deliverables" not in result
+
+
+def test_blueprint_streaming_returns_metadata_and_deliverables():
+    from api.chat_service import AAChatService
+
+    fake_input = {
+        "project_name": "待办管家",
+        "artifact_type": "web",
+        "deployment_topology": "static",
+        "deliverables": [
+            {"name": "index.html", "format": "html",
+             "description": "任务列表入口"},
+        ],
+    }
+    fake_resp = SimpleNamespace(
+        content=[SimpleNamespace(
+            type="tool_use",
+            id="tu_blueprint",
+            name="infer_blueprint",
+            input=fake_input,
+        )],
+        usage=SimpleNamespace(input_tokens=400, output_tokens=200),
+    )
+    fake_client = MagicMock()
+    fake_client.messages.create.return_value = fake_resp
+
+    svc = AAChatService()
+    with patch.object(svc, "_get_llm",
+                      return_value=(fake_client, "minimax")):
+        svc._model = "qwen3.5-plus"
+        svc._provider = "minimax"
+        result = svc.blueprint_streaming(
+            "system msg",
+            [{"role": "user", "content": "想做 todo app"}],
+        )
+
+    assert result["project_name"] == "待办管家"
+    assert result["artifact_type"] == "web"
+    assert result["deployment_topology"] == "static"
+    assert len(result["deliverables"]) == 1
+    # 不含 reqs / decisions
+    assert "requirement_operations" not in result
+    assert "decisions" not in result
