@@ -122,6 +122,7 @@ class AdminTenantSerializer(serializers.ModelSerializer):
 
     user_count = serializers.SerializerMethodField()
     project_count = serializers.SerializerMethodField()
+    tier = serializers.CharField(source='effective_tier', read_only=True)
 
     class Meta:
         model = Tenant
