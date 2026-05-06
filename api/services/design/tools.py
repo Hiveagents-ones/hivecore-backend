@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Literal
 
@@ -883,7 +884,15 @@ async def design_prototype_tool(
                 op_stream = _stream_design_ops_text(system_prompt, user_prompt, llm_client)
 
             # Unified operation consumer loop
+            _t_first_op = None
+            _t_loop_start = time.time()
             async for op in op_stream:
+                if _t_first_op is None:
+                    _t_first_op = time.time()
+                    logger.info(
+                        "[design_task][perf] TTFE: %.2fs (session=%s, action=%s)",
+                        _t_first_op - _t_loop_start, session_id_str, current_action,
+                    )
                 result = state_manager.apply_operation(op)
 
                 if not result.success:
