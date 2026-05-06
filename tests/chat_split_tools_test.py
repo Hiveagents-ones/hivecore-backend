@@ -303,3 +303,10 @@ def test_post_parallel_chat_req_error_publishes_error_done(monkeypatch):
     done_events = [d for et, d in pubs if et == "done"]
     assert len(done_events) == 1, "should publish exactly one done event"
     assert "error" in done_events[0], "done should carry error field"
+
+
+def test_requirement_generate_streaming_is_removed():
+    from api.chat_service import AAChatService
+
+    assert not hasattr(AAChatService, "requirement_generate_streaming"), \
+        "requirement_generate_streaming should be removed in this version"
