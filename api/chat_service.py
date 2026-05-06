@@ -308,6 +308,44 @@ FEATURE_DECISIONS_TOOL = {
     }
 }
 
+# =============================================================================
+# Split tools: Plan B (4-way parallel chat-stream)
+# =============================================================================
+SAVE_REQS_AND_DECISIONS_TOOL = {
+    "name": "save_requirements_and_decisions",
+    "description": "拆解用户需求为可独立验收项 + 决定是否触发原型生成。",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "requirement_operations":
+                FEATURE_DECISIONS_TOOL["input_schema"]["properties"]["requirement_operations"],
+            "decisions":
+                FEATURE_DECISIONS_TOOL["input_schema"]["properties"]["decisions"],
+        },
+        "required": ["requirement_operations", "decisions"],
+    },
+}
+
+INFER_BLUEPRINT_TOOL = {
+    "name": "infer_blueprint",
+    "description": "推断项目蓝图:类型 + 部署拓扑 + 文件清单。",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "project_name":
+                FEATURE_DECISIONS_TOOL["input_schema"]["properties"]["project_name"],
+            "artifact_type":
+                FEATURE_DECISIONS_TOOL["input_schema"]["properties"]["artifact_type"],
+            "deployment_topology":
+                FEATURE_DECISIONS_TOOL["input_schema"]["properties"]["deployment_topology"],
+            "deliverables":
+                FEATURE_DECISIONS_TOOL["input_schema"]["properties"]["deliverables"],
+        },
+        "required": ["project_name", "artifact_type",
+                     "deployment_topology", "deliverables"],
+    },
+}
+
 # OpenAI function calling 格式（用于 SiliconFlow / OpenAI-compatible providers）
 # 复用 Anthropic FEATURE_DECISIONS_TOOL 的 input_schema，转换为 OpenAI parameters 格式
 _OPENAI_FEATURE_DECISIONS_TOOLS = [{
@@ -664,6 +702,24 @@ HiveCore 是 AI Agent 协作平台：你梳理需求 → 平台匹配 Agent 团�
 4. 不要问用户怎么执行，平台会安排
 5. 识别隐含需求时，以追问形式向用户确认，不要直接添加
 6. 回复要自然、简洁，像一个高效的产品经理在对话"""
+
+    # ── Split worker prompts (Plan B) ─────────────────────────────
+    REQUIREMENT_RULE = """## 你的职责
+
+仅负责 (1) 把对话拆解为可独立验收的需求 (2) 决定是否触发原型生成。
+
+直接调用 save_requirements_and_decisions 工具,不要输出文字。
+
+每个需求必须有可验证的 delivery_standards;
+不要把 AA 工作步骤当成需求。"""
+
+    BLUEPRINT_RULE = """## 你的职责
+
+仅负责推断项目蓝图:项目名 + artifact_type + deployment_topology + deliverables。
+
+直接调用 infer_blueprint 工具,不要输出文字。
+
+deliverables 数量与项目复杂度匹配,每个含 name(文件名)/format/description(10-30字)。"""
 
     # System prompt for AA assistant (simplified - tool use handles structure)
     SYSTEM_PROMPT = """你是 HiveCore AA 智能助手，帮用户梳理任务需求。
