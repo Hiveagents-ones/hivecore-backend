@@ -397,3 +397,77 @@ async def estimate(
 def estimate_sync(requirement_text: str, **kwargs: Any) -> dict[str, Any]:
     """Synchronous wrapper for ``estimate`` — convenient for Django views."""
     return asyncio.run(estimate(requirement_text, **kwargs))
+
+
+def estimate_blocking(
+    requirement_text: str,
+    *,
+    model: str | None = None,
+    timeout_s: float = 120.0,
+) -> dict[str, Any]:
+    """Sync version that does NOT use asyncio — safe to call from gevent /
+    Celery ThreadPoolExecutor workers where ``asyncio.run`` conflicts with
+    a running event loop.
+
+    Same return shape as :func:`estimate`. Uses Anthropic SDK's blocking
+    ``client.messages.create`` directly — Anthropic SDK supports a
+    ``timeout`` kwarg for per-request hard timeout.
+    """
+    if not requirement_text or not requirement_text.strip():
+        raise ValueError("requirement_text must be non-empty")
+
+    client, configured_model = _llm_client_and_model()
+    resolved_model = model or configured_model
+    if not resolved_model:
+        raise RuntimeError(
+            "coupling_estimator requires AGENT_LLM_MODEL or explicit "
+            "model= argument"
+        )
+
+    t0 = time.time()
+    create_kwargs: dict[str, Any] = dict(
+        model=resolved_model,
+        max_tokens=8000,
+        tools=[_TOOL],
+        tool_choice={"type": "tool", "name": "emit_estimate"},
+        messages=[
+            {
+                "role": "user",
+                "content": _PROMPT.format(requirement_text=requirement_text),
+            },
+        ],
+        timeout=timeout_s,
+    )
+    create_kwargs["thinking"] = {"type": "disabled"}
+    resp = client.messages.create(**create_kwargs)
+    elapsed = time.time() - t0
+
+    for block in resp.content:
+        if getattr(block, "type", None) == "tool_use":
+            data = dict(block.input)
+            tier = data.get("tier", "")
+            data.setdefault(
+                "expected_convergence",
+                _EXPECTED_CONVERGENCE.get(tier, "unknown"),
+            )
+            data["elapsed_s"] = round(elapsed, 1)
+            data["usage"] = {
+                "input_tokens": resp.usage.input_tokens,
+                "output_tokens": resp.usage.output_tokens,
+            }
+            logger.info(
+                "[coupling-estimator-blocking] model=%s archetype=%s tier=%s "
+                "tcc=%d reqs=%d elapsed=%.1fs",
+                resolved_model,
+                data.get("project_archetype"),
+                tier,
+                len(data.get("true_conflict_centrals") or []),
+                data.get("req_count", 0),
+                elapsed,
+            )
+            return data
+
+    raise RuntimeError(
+        f"LLM did not return tool_use block: "
+        f"content_types={[type(b).__name__ for b in resp.content]}"
+    )
