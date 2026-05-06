@@ -123,6 +123,24 @@ _PROMPT = """你是软件工程架构师。预估项目耦合度,判断收敛能
 - ❌ 不要因为 reqs 多就判严 — 140 reqs 小程序也只 A
 - ❌ 不要把 routes/api.ts / types.ts 算 TCC,除非它们有顺序敏感的全局逻辑
 
+## STEP 5: 解耦引导(tier=B/C 时必须填 split_recommendations)
+
+当 tier ∈ {{B, C}} 时,split_recommendations 必填 2-5 条具体可执行的拆分建议。
+
+每条建议明确指出:
+- 哪些 req 属于"主期"(可独立交付)
+- 哪些 req 应该推迟为"次期"或拆出独立项目
+- 中枢冲突文件(TCC)如何解开,例如"App.tsx 中央路由用 file-based router 替代"
+
+示例(tier=C 大型 loan H5,79 reqs):
+✅ "把'管理后台 4 项需求'拆为独立项目第二期,本期只保留前端 H5"
+✅ "App.tsx 用 Next.js file-based router 替代,降低中枢冲突"
+✅ "数据看板与基础下载跟踪解耦:本期只做下载跟踪,看板放第二期"
+❌ "需求拆分一下"(太抽象)
+❌ "解耦组件"(没说怎么解)
+
+tier ∈ {{S, A}} 时 split_recommendations 可为空数组。
+
 ## 项目需求
 
 ```

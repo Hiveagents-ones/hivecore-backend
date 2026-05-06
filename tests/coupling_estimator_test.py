@@ -252,3 +252,18 @@ def test_tier_to_convergence_map_covers_all_tiers():
         ("C", "<50%"),
     ]:
         assert est._EXPECTED_CONVERGENCE[tier] == expected
+
+
+def test_prompt_contains_split_recommendations_step():
+    """estimator prompt 必须包含 STEP 5 解耦引导规则."""
+    from orchestration import _coupling_estimator as est
+
+    # _PROMPT contains {{B, C}} (literal double-brace) which becomes {B, C}
+    # after .format(). Test against the formatted version.
+    formatted = est._PROMPT.format(requirement_text="dummy")
+    assert "STEP 5" in formatted
+    assert "split_recommendations" in formatted
+    # 必填条件(B/C 级) — verify after format()
+    assert "tier ∈ {B, C}" in formatted
+    # 可空条件(S/A 级)
+    assert "tier ∈ {S, A}" in formatted
