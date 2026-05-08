@@ -1525,6 +1525,61 @@ class Notification(models.Model):
         return f"{self.notification_type}: {self.title}"
 
 
+class LLMProfile(models.Model):
+    """Reusable LLM platform connection bundle.
+
+    Holds the bits that multiple ``LLMConfig`` rows commonly share —
+    provider / base_url / api_key / auth_token / default_model_id —
+    so changing a key or upgrading the default model only requires
+    editing one row, not each call site.
+
+    A ``LLMConfig`` row may bind to a ``LLMProfile`` via ``profile`` FK.
+    Resolution rules (see ``agentscope.scripts._llm_config._load_db_config``):
+
+    * ``base_url`` / ``api_key`` / ``auth_token`` / ``provider`` come
+      from the profile; ``LLMConfig`` may override any non-empty field.
+    * ``model_id`` comes from ``LLMConfig.model_id``; falls back to
+      ``profile.default_model_id`` when the LLMConfig field is blank.
+    * ``extra`` is profile.extra merged shallowly with LLMConfig.extra
+      (LLMConfig wins on key collision).
+
+    Add new platforms by creating a profile with the appropriate
+    ``provider`` value (used by the existing ``if provider == ...``
+    branches in chat_service / suggest_agents / etc.).
+    """
+
+    name = models.CharField(
+        max_length=64, unique=True,
+        help_text="Display name, e.g. 'dashscope-qwen' or 'siliconflow'",
+    )
+    provider = models.CharField(
+        max_length=32,
+        help_text=(
+            "dashscope / anthropic / openai / openai_compatible / "
+            "siliconflow / minimax / zhipu / minimax-image"
+        ),
+    )
+    base_url = models.URLField(max_length=512)
+    api_key_encrypted = models.BinaryField(blank=True, default=b"")
+    auth_token_encrypted = models.BinaryField(blank=True, default=b"")
+    default_model_id = models.CharField(
+        max_length=128, blank=True, default="",
+        help_text="Used when an LLMConfig row leaves model_id blank.",
+    )
+    extra = models.JSONField(default=dict, blank=True)
+    description = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name"]
+        verbose_name = "LLM Profile"
+        verbose_name_plural = "LLM Profiles"
+
+    def __str__(self):
+        return f"{self.name} ({self.provider})"
+
+
 class LLMConfig(models.Model):
     """Per-purpose LLM provider configuration, DB-backed.
 
@@ -1535,6 +1590,11 @@ class LLMConfig(models.Model):
     (already-running rounds keep their boot-time env). The
     ``api_key_encrypted`` and ``auth_token_encrypted`` fields hold
     Fernet-encrypted bytes; decode via ``api._llm_secrets.decrypt``.
+
+    May bind to a ``LLMProfile`` to inherit base_url / api_key /
+    auth_token / provider; per-row fields override the profile when
+    non-empty. ``model_id`` falls back to ``profile.default_model_id``
+    when blank.
     """
 
     PURPOSE_CHOICES = [
@@ -1552,14 +1612,23 @@ class LLMConfig(models.Model):
     purpose = models.CharField(
         max_length=64, unique=True, choices=PURPOSE_CHOICES,
     )
+    profile = models.ForeignKey(
+        LLMProfile,
+        null=True, blank=True,
+        on_delete=models.PROTECT,
+        related_name="configs",
+        help_text="When set, base_url / api_key / auth_token / provider "
+                  "default to the profile.",
+    )
     provider = models.CharField(
-        max_length=32,
+        max_length=32, blank=True, default="",
         help_text=(
-            "dashscope / anthropic / openai / openai_compatible / "
-            "siliconflow / minimax / zhipu"
+            "Override for profile.provider; leave blank to inherit. "
+            "Supported: dashscope / anthropic / openai / openai_compatible "
+            "/ siliconflow / minimax / zhipu"
         ),
     )
-    base_url = models.URLField(max_length=512)
+    base_url = models.URLField(max_length=512, blank=True, default="")
     model_id = models.CharField(max_length=128, blank=True, default="")
     api_key_encrypted = models.BinaryField(blank=True, default=b"")
     auth_token_encrypted = models.BinaryField(blank=True, default=b"")
@@ -1594,5 +1663,17 @@ def _invalidate_llm_config_cache(sender, instance, **kwargs):
         from agentscope.scripts._llm_config import invalidate_db_cache
 
         invalidate_db_cache(instance.purpose)
+    except Exception:
+        pass
+
+
+@receiver(post_save, sender=LLMProfile)
+@receiver(post_delete, sender=LLMProfile)
+def _invalidate_llm_profile_cache(sender, instance, **kwargs):
+    """Profile changes affect every LLMConfig that binds to it; flush all."""
+    try:
+        from agentscope.scripts._llm_config import invalidate_db_cache
+
+        invalidate_db_cache()
     except Exception:
         pass
