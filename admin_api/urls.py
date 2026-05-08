@@ -8,6 +8,7 @@ from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 
 from . import views
+from .views_llm_config import LLMConfigViewSet
 
 router = DefaultRouter()
 
@@ -40,6 +41,9 @@ router.register(r'execution-artifacts', views.ExecutionArtifactViewSet, basename
 router.register(r'execution-logs', views.ExecutionLogViewSet, basename='admin-execution-logs')
 router.register(r'execution-progress', views.ExecutionProgressViewSet, basename='admin-execution-progress')
 router.register(r'preview-sessions', views.PreviewSessionViewSet, basename='admin-preview-sessions')
+
+# LLM Configuration
+router.register(r'llm-configs', LLMConfigViewSet, basename='admin-llm-configs')
 
 # Finance
 router.register(r'wallets', views.WalletTransactionViewSet, basename='admin-wallets')
