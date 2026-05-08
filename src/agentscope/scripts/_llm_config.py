@@ -27,6 +27,80 @@ _AWS_REGION = os.getenv("AWS_DEFAULT_REGION", "ap-northeast-1")
 _SECRET_TTL = 60
 _secret_cache: dict[str, tuple[dict[str, str], float]] = {}
 
+# DB cache: same TTL contract as Secrets Manager
+_DB_TTL = 60
+_db_cache: dict[str, tuple[dict[str, str] | None, float]] = {}
+
+
+def invalidate_db_cache(purpose: str | None = None) -> None:
+    """Drop the in-process LLMConfig cache.
+
+    Called automatically by ``api.models.LLMConfig`` post_save / post_delete
+    signals, and exposed for ops to flush cache after raw SQL updates.
+    """
+    if purpose:
+        _db_cache.pop(purpose, None)
+    else:
+        _db_cache.clear()
+
+
+def _load_db_config(purpose: str) -> dict[str, str] | None:
+    """Look up an active LLMConfig row by ``purpose``.
+
+    Returns ``None`` (and caches the negative result for ``_DB_TTL``
+    seconds) when:
+
+    * Django is not configured or the api app isn't ready,
+    * no active row exists for ``purpose``,
+    * the DB query itself fails (logged at debug level).
+
+    Otherwise returns a dict with keys ``provider`` / ``base_url`` /
+    ``model`` / ``api_key`` / ``auth_token`` / ``extra``.
+    """
+    now = time.time()
+    cached = _db_cache.get(purpose)
+    if cached is not None and cached[1] > now:
+        return cached[0]
+
+    try:
+        from api._llm_secrets import decrypt
+        from api.models import LLMConfig
+    except Exception:
+        _db_cache[purpose] = (None, now + _DB_TTL)
+        return None
+
+    try:
+        row = (
+            LLMConfig.objects
+            .filter(purpose=purpose, is_active=True)
+            .first()
+        )
+    except Exception as exc:
+        logger.debug("LLMConfig query failed for %s: %s", purpose, exc)
+        _db_cache[purpose] = (None, now + _DB_TTL)
+        return None
+
+    if row is None:
+        _db_cache[purpose] = (None, now + _DB_TTL)
+        return None
+
+    result = {
+        "provider": row.provider or "",
+        "base_url": row.base_url or "",
+        "model": row.model_id or "",
+        "api_key": (
+            decrypt(bytes(row.api_key_encrypted))
+            if row.api_key_encrypted else ""
+        ),
+        "auth_token": (
+            decrypt(bytes(row.auth_token_encrypted))
+            if row.auth_token_encrypted else ""
+        ),
+        "extra": dict(row.extra or {}),
+    }
+    _db_cache[purpose] = (result, now + _DB_TTL)
+    return result
+
 
 def _load_aliyun_secret(secret_name: str) -> dict[str, str]:
     """Load from Aliyun KMS Secrets Manager.
@@ -162,16 +236,28 @@ def _load_env_file() -> None:
                 pass
 
 
-def get_agent_llm_config() -> dict[str, str]:
-    """Get Agent LLM configuration (no auto-detection, direct read).
+def get_agent_llm_config(purpose: str = "chat") -> dict[str, str]:
+    """Get Agent LLM configuration.
 
-    Priority: AWS Secret > environment variable.
+    Lookup precedence: ``LLMConfig`` row for ``purpose`` → cloud Secret
+    ``hivecore/agent-llm`` → ``AGENT_LLM_*`` env vars. ``purpose``
+    defaults to ``chat`` for back-compat with callers that don't yet
+    name their site.
 
     Returns:
         `dict[str, str]`:
             Keys: provider, api_key, base_url, model.
     """
     _load_env_file()
+    db = _load_db_config(purpose)
+    if db and (db.get("api_key") or db.get("base_url")):
+        return {
+            "provider": db.get("provider")
+            or os.getenv("AGENT_LLM_PROVIDER", ""),
+            "api_key": db.get("api_key", ""),
+            "base_url": db.get("base_url", ""),
+            "model": db.get("model", ""),
+        }
     secret = _load_secret("hivecore/agent-llm")
     return {
         "provider": (
@@ -201,7 +287,8 @@ def get_sandbox_llm_config() -> dict[str, str]:
     direct, ZhiPu, etc.) only requires updating the Secret — no code
     change, no image rebuild.
 
-    Priority: AWS Secret > environment variable.
+    Lookup precedence: ``LLMConfig`` row for ``sandbox_claude_code`` →
+    cloud Secret → env var.
 
     Returns:
         `dict[str, str]`:
@@ -209,6 +296,14 @@ def get_sandbox_llm_config() -> dict[str, str]:
             Values may be empty strings (e.g. ANTHROPIC_API_KEY="" for OpenRouter).
     """
     _load_env_file()
+    db = _load_db_config("sandbox_claude_code")
+    if db and (db.get("api_key") or db.get("base_url") or db.get("auth_token")):
+        return {
+            "ANTHROPIC_BASE_URL": db.get("base_url", ""),
+            "ANTHROPIC_API_KEY": db.get("api_key", ""),
+            "ANTHROPIC_AUTH_TOKEN": db.get("auth_token", ""),
+            "CLAUDE_CODE_MODEL": db.get("model", ""),
+        }
     secret = _load_secret("hivecore/sandbox-llm")
     return {
         "ANTHROPIC_BASE_URL": (
@@ -238,19 +333,33 @@ def get_sandbox_llm_config() -> dict[str, str]:
 def get_acceptance_llm_config() -> dict[str, str]:
     """Get LLM config for acceptance tasks (supports vision/screenshots).
 
-    Reads from ``hivecore/acceptance-llm`` secret.  This allows using
-    a vision-capable model (e.g. SiliconFlow Kimi K2.5) for acceptance
-    while keeping a cheaper text-only model for coding tasks.
+    Reads from ``LLMConfig`` row for ``acceptance_scoring`` first,
+    then ``hivecore/acceptance-llm`` secret, then ``ACCEPTANCE_LLM_*``
+    env vars. This allows using a vision-capable model
+    (e.g. SiliconFlow Kimi K2.5) for acceptance while keeping a cheaper
+    text-only model for coding tasks.
 
-    Falls back to :func:`get_sandbox_llm_config` if the secret is not
-    configured or empty.
+    Falls back to :func:`get_sandbox_llm_config` if no source is
+    configured.
 
     Returns:
         `dict[str, str]`:
             Keys: ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY,
-            ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_MODEL.
+            ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_MODEL, SCORING_MODEL.
     """
     _load_env_file()
+    db = _load_db_config("acceptance_scoring")
+    if db and (db.get("api_key") or db.get("base_url")):
+        return {
+            "ANTHROPIC_BASE_URL": db.get("base_url", ""),
+            "ANTHROPIC_API_KEY": db.get("api_key", ""),
+            "ANTHROPIC_AUTH_TOKEN": db.get("auth_token", ""),
+            "CLAUDE_CODE_MODEL": db.get("model", ""),
+            "SCORING_MODEL": (
+                db.get("extra", {}).get("scoring_model")
+                or db.get("model", "")
+            ),
+        }
     # Check env vars first, then secret, then fallback to sandbox
     has_env = bool(os.getenv("ACCEPTANCE_LLM_API_KEY") or os.getenv("ACCEPTANCE_LLM_BASE_URL"))
     secret = _load_secret("hivecore/acceptance-llm") if not has_env else {}
@@ -306,9 +415,88 @@ def get_claude_code_config() -> dict[str, str]:
     }
 
 
+def get_embedding_config(
+    purpose: str = "agent_embedding",
+) -> dict[str, str]:
+    """Get embedding-API configuration.
+
+    Lookup precedence: ``LLMConfig`` row for ``purpose`` →
+    ``SILICONFLOW_*`` env vars.
+
+    Returns:
+        `dict[str, str]`:
+            Keys: provider, api_key, base_url, model.
+    """
+    _load_env_file()
+    db = _load_db_config(purpose)
+    if db and (db.get("api_key") or db.get("base_url")):
+        return {
+            "provider": db.get("provider") or "siliconflow",
+            "api_key": db.get("api_key", ""),
+            "base_url": (
+                db.get("base_url", "")
+                or "https://api.siliconflow.cn/v1"
+            ),
+            "model": (
+                db.get("model")
+                or db.get("extra", {}).get("embedding_model")
+                or ""
+            ),
+        }
+    return {
+        "provider": "siliconflow",
+        "api_key": (
+            os.getenv("SILICONFLOW_API_KEY", "")
+            or os.getenv("API_KEY", "")
+        ),
+        "base_url": (
+            os.getenv("SILICONFLOW_BASE_URL", "")
+            or "https://api.siliconflow.cn/v1"
+        ),
+        "model": os.getenv("SILICONFLOW_EMBEDDING_MODEL", ""),
+    }
+
+
+def get_image_gen_config(
+    purpose: str = "image_generation",
+) -> dict[str, str | dict]:
+    """Get image-generation API configuration.
+
+    Lookup precedence: ``LLMConfig`` row for ``purpose`` → ``MINIMAX_*``
+    env vars.
+
+    Returns:
+        `dict`:
+            Keys: provider, api_key, base_url, model, extra (dict).
+    """
+    _load_env_file()
+    db = _load_db_config(purpose)
+    if db and (db.get("api_key") or db.get("base_url")):
+        return {
+            "provider": db.get("provider") or "minimax",
+            "api_key": db.get("api_key", ""),
+            "base_url": db.get("base_url", ""),
+            "model": db.get("model", ""),
+            "extra": dict(db.get("extra") or {}),
+        }
+    return {
+        "provider": "minimax",
+        "api_key": os.environ.get("MINIMAX_API_KEY", ""),
+        "base_url": os.environ.get(
+            "MINIMAX_IMAGE_API_BASE",
+            "https://api.minimaxi.com/v1",
+        ),
+        "model": "",
+        "extra": {},
+    }
+
+
 __all__ = [
     "get_acceptance_llm_config",
     "get_agent_llm_config",
     "get_claude_code_config",
+    "get_embedding_config",
+    "get_image_gen_config",
     "get_sandbox_llm_config",
+    "invalidate_db_cache",
 ]
