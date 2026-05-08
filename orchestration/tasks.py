@@ -801,9 +801,15 @@ async def _execute_a2a_async(
                     api_key=llm_cfg.get("anthropic_api_key", ""),
                     base_url=llm_cfg.get("anthropic_base_url", ""),
                 )
+                # llm_cfg["model"] (project-level override) wins over the
+                # process-wide CONSENSUS_MODEL env var. Otherwise a
+                # per-project switch (e.g. P323 -> vapeur sonnet-4-6) sends
+                # the env's qwen3.5-plus model id to the project's endpoint
+                # and gets 403 permission_error from providers that don't
+                # know that model id.
                 _split_model = (
-                    container_config.get("consensus_model")
-                    or llm_cfg.get("model", "")
+                    llm_cfg.get("model")
+                    or container_config.get("consensus_model", "")
                 )
                 if _split_client and _split_model:
                     split_result = await split_into_departments(
