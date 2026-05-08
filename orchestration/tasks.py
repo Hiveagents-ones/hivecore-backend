@@ -1195,16 +1195,35 @@ async def _launch_orchestrator_eci(
         # Override with ECI_AGENT_IMAGE env var only if a dedicated
         # lighter agent image is available.
         agent_image = os.environ.get("ECI_AGENT_IMAGE", "")
+        # Per-project LLM override: when Project.llm_config provides
+        # values, they take precedence over the worker-process env.
+        # Without this, a project switching to e.g. vapeur claude-sonnet-4-6
+        # gets the right anthropic_*_url/key (via ORCHESTRATOR_CONFIG_B64)
+        # but agent containers still receive backend env's
+        # SANDBOX_CLAUDE_CODE_MODEL=qwen3.5-plus and SANDBOX_ANTHROPIC_*,
+        # so claude-code CLI sends model=qwen3.5-plus to vapeur and gets
+        # 403 permission_error for every call (silently 0-char output).
+        _proj_llm = config.get("llm_config", {}) or {}
         agent_base_env = {
-            k: env_dict.get(k, os.environ.get(k, ""))
-            for k in [
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_BASE_URL",
-                "ANTHROPIC_AUTH_TOKEN",
-            ]
+            "ANTHROPIC_API_KEY": (
+                _proj_llm.get("anthropic_api_key")
+                or env_dict.get("ANTHROPIC_API_KEY")
+                or os.environ.get("ANTHROPIC_API_KEY", "")
+            ),
+            "ANTHROPIC_BASE_URL": (
+                _proj_llm.get("anthropic_base_url")
+                or env_dict.get("ANTHROPIC_BASE_URL")
+                or os.environ.get("ANTHROPIC_BASE_URL", "")
+            ),
+            "ANTHROPIC_AUTH_TOKEN": (
+                _proj_llm.get("anthropic_auth_token")
+                or env_dict.get("ANTHROPIC_AUTH_TOKEN")
+                or os.environ.get("ANTHROPIC_AUTH_TOKEN", "")
+            ),
         }
-        agent_base_env["CLAUDE_CODE_MODEL"] = os.environ.get(
-            "SANDBOX_CLAUDE_CODE_MODEL", "",
+        agent_base_env["CLAUDE_CODE_MODEL"] = (
+            _proj_llm.get("model")
+            or os.environ.get("SANDBOX_CLAUDE_CODE_MODEL", "")
         )
         agent_base_env["CLAUDE_CODE_MAX_TURNS"] = "0"
         agent_base_env["CLAUDE_CODE_TASK_TIMEOUT"] = os.environ.get(
