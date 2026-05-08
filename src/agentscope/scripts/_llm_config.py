@@ -54,6 +54,11 @@ def _load_db_config(purpose: str) -> dict[str, str] | None:
     * no active row exists for ``purpose``,
     * the DB query itself fails (logged at debug level).
 
+    When the row binds to an ``LLMProfile``, the profile supplies
+    defaults for provider / base_url / api_key / auth_token / extra;
+    non-empty per-row fields override the profile. ``model`` is the
+    per-row ``model_id`` falling back to ``profile.default_model_id``.
+
     Otherwise returns a dict with keys ``provider`` / ``base_url`` /
     ``model`` / ``api_key`` / ``auth_token`` / ``extra``.
     """
@@ -72,6 +77,7 @@ def _load_db_config(purpose: str) -> dict[str, str] | None:
     try:
         row = (
             LLMConfig.objects
+            .select_related("profile")
             .filter(purpose=purpose, is_active=True)
             .first()
         )
@@ -84,19 +90,44 @@ def _load_db_config(purpose: str) -> dict[str, str] | None:
         _db_cache[purpose] = (None, now + _DB_TTL)
         return None
 
+    # Profile-aware resolution: profile fields are defaults; per-row
+    # non-empty fields override.
+    prof = row.profile
+    prof_api_key = (
+        decrypt(bytes(prof.api_key_encrypted))
+        if prof and prof.api_key_encrypted else ""
+    )
+    prof_auth = (
+        decrypt(bytes(prof.auth_token_encrypted))
+        if prof and prof.auth_token_encrypted else ""
+    )
+    row_api_key = (
+        decrypt(bytes(row.api_key_encrypted))
+        if row.api_key_encrypted else ""
+    )
+    row_auth = (
+        decrypt(bytes(row.auth_token_encrypted))
+        if row.auth_token_encrypted else ""
+    )
+
+    merged_extra = dict((prof.extra or {}) if prof else {})
+    merged_extra.update(row.extra or {})
+
     result = {
-        "provider": row.provider or "",
-        "base_url": row.base_url or "",
-        "model": row.model_id or "",
-        "api_key": (
-            decrypt(bytes(row.api_key_encrypted))
-            if row.api_key_encrypted else ""
+        "provider": (
+            row.provider or (prof.provider if prof else "") or ""
         ),
-        "auth_token": (
-            decrypt(bytes(row.auth_token_encrypted))
-            if row.auth_token_encrypted else ""
+        "base_url": (
+            row.base_url or (prof.base_url if prof else "") or ""
         ),
-        "extra": dict(row.extra or {}),
+        "model": (
+            row.model_id
+            or (prof.default_model_id if prof else "")
+            or ""
+        ),
+        "api_key": row_api_key or prof_api_key,
+        "auth_token": row_auth or prof_auth,
+        "extra": merged_extra,
     }
     _db_cache[purpose] = (result, now + _DB_TTL)
     return result
