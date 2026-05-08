@@ -329,7 +329,7 @@ class DeliveryAnalyzer:
 
         from agentscope.scripts._llm_config import get_agent_llm_config
 
-        cfg = get_agent_llm_config()
+        cfg = get_agent_llm_config(purpose="delivery_analyzer")
         provider = cfg["provider"]
         api_key = cfg["api_key"]
         base_url = cfg["base_url"]

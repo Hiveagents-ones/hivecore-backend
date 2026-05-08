@@ -249,7 +249,7 @@ def _llm_config() -> dict[str, str]:
     """
     from agentscope.scripts._llm_config import get_agent_llm_config
 
-    return get_agent_llm_config()
+    return get_agent_llm_config(purpose="coupling_estimator")
 
 
 def _llm_client_and_model() -> tuple[Any, str]:

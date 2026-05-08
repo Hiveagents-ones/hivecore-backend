@@ -942,7 +942,7 @@ implicit_requirements：
 
         try:
             from agentscope.scripts._llm_config import get_agent_llm_config
-            cfg = get_agent_llm_config()
+            cfg = get_agent_llm_config(purpose="chat")
             provider = cfg["provider"]
             api_key = cfg["api_key"]
             base_url = cfg["base_url"]

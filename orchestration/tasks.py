@@ -3314,8 +3314,15 @@ def _get_llm_config(project) -> dict:
             config["anthropic_base_url"] = sandbox["ANTHROPIC_BASE_URL"]
         if sandbox.get("ANTHROPIC_AUTH_TOKEN"):
             config["anthropic_auth_token"] = sandbox["ANTHROPIC_AUTH_TOKEN"]
-        # Container-specific model override
-        container_model = os.environ.get("CONTAINER_AGENT_MODEL", "")
+        # Container-specific model override (LLMConfig 'container_agent'
+        # row > CONTAINER_AGENT_MODEL env > sandbox CLAUDE_CODE_MODEL).
+        from agentscope.scripts._llm_config import _load_db_config
+
+        container_db = _load_db_config("container_agent") or {}
+        container_model = (
+            container_db.get("model")
+            or os.environ.get("CONTAINER_AGENT_MODEL", "")
+        )
         if container_model:
             config["model"] = container_model
         elif sandbox.get("CLAUDE_CODE_MODEL"):

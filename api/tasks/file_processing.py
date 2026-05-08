@@ -392,10 +392,18 @@ def _download_file(file_obj) -> bytes | None:
 
 
 def _get_minimax_api_key() -> str | None:
-    """Get MiniMax API key from environment.
+    """Get MiniMax API key (DB row first, then env).
 
     Returns:
         `str | None`:
-            API key, or None if not configured
+            API key, or None if not configured.
     """
+    try:
+        from agentscope.scripts._llm_config import get_image_gen_config
+
+        cfg = get_image_gen_config()
+        if cfg.get("api_key"):
+            return cfg["api_key"]
+    except Exception:
+        pass
     return os.environ.get("MINIMAX_API_KEY")

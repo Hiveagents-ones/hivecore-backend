@@ -905,7 +905,7 @@ def suggest_agents_for_requirements(
         raise ValueError("Requirements list cannot be empty")
 
     # Initialize LLM client
-    cfg = get_agent_llm_config()
+    cfg = get_agent_llm_config(purpose="suggest_agents")
     provider = cfg["provider"]
     api_key = cfg["api_key"]
     base_url = cfg["base_url"]

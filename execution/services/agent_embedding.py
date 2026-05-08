@@ -21,24 +21,30 @@ DEFAULT_EMBEDDING_DIMENSIONS = 1024
 
 
 def _get_embedding_config() -> dict[str, str]:
-    """Get SiliconFlow embedding configuration from environment.
+    """Get embedding configuration (DB-first, env fallback).
+
+    Lookup precedence: ``LLMConfig`` row for ``agent_embedding`` →
+    ``SILICONFLOW_*`` env vars.
 
     Returns:
         `dict[str, str]`:
             Dict with keys: api_key, base_url, model.
 
     Raises:
-        ValueError: If SILICONFLOW_API_KEY is not configured.
+        ValueError: If neither DB row nor env provides an api_key.
     """
-    api_key = os.getenv("SILICONFLOW_API_KEY") or os.getenv("API_KEY")
+    from agentscope.scripts._llm_config import get_embedding_config
+
+    cfg = get_embedding_config()
+    api_key = cfg.get("api_key") or os.getenv("API_KEY", "")
     if not api_key:
         raise ValueError(
-            "SILICONFLOW_API_KEY not configured. "
-            "Agent profile embeddings require a SiliconFlow API key."
+            "Embedding api_key not configured. "
+            "Set LLMConfig 'agent_embedding' or SILICONFLOW_API_KEY env."
         )
-    base_url = os.getenv("SILICONFLOW_BASE_URL") or "https://api.siliconflow.cn/v1"
+    base_url = cfg.get("base_url") or "https://api.siliconflow.cn/v1"
     model = (
-        os.getenv("SILICONFLOW_EMBEDDING_MODEL")
+        cfg.get("model")
         or os.getenv("SILICONFLOW_EMBED_MODEL")
         or "BAAI/bge-large-zh-v1.5"
     )

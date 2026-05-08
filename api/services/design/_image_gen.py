@@ -21,21 +21,34 @@ import httpx
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# MiniMax image generation config
+# MiniMax image generation config (DB-first, env fallback)
 # ---------------------------------------------------------------------------
 
-_MINIMAX_API_BASE = os.environ.get(
-    "MINIMAX_IMAGE_API_BASE",
-    "https://api.minimaxi.com",
-)
+
+def _get_minimax_api_base() -> str:
+    """Resolve MiniMax image API base URL (DB row > env)."""
+    from agentscope.scripts._llm_config import get_image_gen_config
+
+    cfg = get_image_gen_config()
+    return (
+        cfg.get("base_url")
+        or os.environ.get("MINIMAX_IMAGE_API_BASE")
+        or "https://api.minimaxi.com"
+    )
 
 
 def _get_minimax_image_key() -> str:
     """Get API key for MiniMax image generation.
 
-    Falls back through several environment variables.
+    Lookup precedence: ``LLMConfig`` row for ``image_generation`` →
+    ``MINIMAX_API_KEY`` → ``SANDBOX_ANTHROPIC_*`` env fallbacks.
     """
-    key = os.environ.get("MINIMAX_API_KEY", "")
+    from agentscope.scripts._llm_config import get_image_gen_config
+
+    cfg = get_image_gen_config()
+    key = cfg.get("api_key") or ""
+    if not key:
+        key = os.environ.get("MINIMAX_API_KEY", "")
     if not key:
         key = os.environ.get("SANDBOX_ANTHROPIC_API_KEY", "")
     if not key:
@@ -181,7 +194,7 @@ async def generate_image(
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(
-                f"{_MINIMAX_API_BASE}/v1/image_generation",
+                f"{_get_minimax_api_base()}/v1/image_generation",
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
@@ -333,7 +346,7 @@ def generate_image_sync(
     try:
         with _httpx.Client(timeout=120.0) as client:
             resp = client.post(
-                f"{_MINIMAX_API_BASE}/v1/image_generation",
+                f"{_get_minimax_api_base()}/v1/image_generation",
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
