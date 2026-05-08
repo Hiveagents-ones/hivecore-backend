@@ -27,6 +27,39 @@ _MODEL_PRICING: Dict[str, Dict[str, float]] = {
     "claude-3-opus": {"input_per_1k": 0.105 * _MARKUP, "output_per_1k": 0.525 * _MARKUP},
     "claude-3-sonnet": {"input_per_1k": 0.021 * _MARKUP, "output_per_1k": 0.105 * _MARKUP},
     "claude-3-haiku": {"input_per_1k": 0.00175 * _MARKUP, "output_per_1k": 0.00875 * _MARKUP},
+    # Claude Sonnet 4.x: $3/M input, $15/M output, $0.30/M cache_read,
+    # $3.75/M cache_write (5min). 汇率 7.2, × markup.
+    "claude-sonnet-4-6": {
+        "input_per_1k": 0.0216 * _MARKUP,
+        "output_per_1k": 0.108 * _MARKUP,
+        "cache_read_per_1k": 0.00216 * _MARKUP,
+        "cache_write_per_1k": 0.027 * _MARKUP,
+    },
+    "claude-sonnet-4-5": {
+        "input_per_1k": 0.0216 * _MARKUP,
+        "output_per_1k": 0.108 * _MARKUP,
+        "cache_read_per_1k": 0.00216 * _MARKUP,
+        "cache_write_per_1k": 0.027 * _MARKUP,
+    },
+    "claude-sonnet-4": {  # generic prefix
+        "input_per_1k": 0.0216 * _MARKUP,
+        "output_per_1k": 0.108 * _MARKUP,
+        "cache_read_per_1k": 0.00216 * _MARKUP,
+        "cache_write_per_1k": 0.027 * _MARKUP,
+    },
+    # Claude Opus 4.x: $15/M input, $75/M output (5x sonnet)
+    "claude-opus-4-7": {
+        "input_per_1k": 0.108 * _MARKUP,
+        "output_per_1k": 0.54 * _MARKUP,
+        "cache_read_per_1k": 0.0108 * _MARKUP,
+        "cache_write_per_1k": 0.135 * _MARKUP,
+    },
+    "claude-opus-4": {
+        "input_per_1k": 0.108 * _MARKUP,
+        "output_per_1k": 0.54 * _MARKUP,
+        "cache_read_per_1k": 0.0108 * _MARKUP,
+        "cache_write_per_1k": 0.135 * _MARKUP,
+    },
     # Google (官方定价 × 汇率 × 2)
     "gemini-1.5-pro": {"input_per_1k": 0.00875 * _MARKUP, "output_per_1k": 0.035 * _MARKUP},
     "gemini-1.5-flash": {"input_per_1k": 0.000525 * _MARKUP, "output_per_1k": 0.0021 * _MARKUP},
@@ -213,6 +246,11 @@ def get_model_pricing(model_name: str) -> Dict[str, float]:
         ("gpt-4-turbo", "gpt-4-turbo"),
         ("gpt-4", "gpt-4"),
         ("gpt-3.5", "gpt-3.5-turbo"),
+        ("claude-sonnet-4-6", "claude-sonnet-4-6"),
+        ("claude-sonnet-4-5", "claude-sonnet-4-5"),
+        ("claude-sonnet-4", "claude-sonnet-4"),
+        ("claude-opus-4-7", "claude-opus-4-7"),
+        ("claude-opus-4", "claude-opus-4"),
         ("claude-3-5-sonnet", "claude-3-5-sonnet"),
         ("claude-3-opus", "claude-3-opus"),
         ("claude-3-sonnet", "claude-3-sonnet"),
