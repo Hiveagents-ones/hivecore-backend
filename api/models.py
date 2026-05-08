@@ -1523,3 +1523,76 @@ class Notification(models.Model):
 
     def __str__(self):
         return f"{self.notification_type}: {self.title}"
+
+
+class LLMConfig(models.Model):
+    """Per-purpose LLM provider configuration, DB-backed.
+
+    Each row is consumed by a single call site through
+    ``agentscope.scripts._llm_config`` helpers. Switching model/provider/
+    api_key updates take effect within ``_DB_TTL`` seconds in backend
+    processes; ECI containers pick up new values at next round launch
+    (already-running rounds keep their boot-time env). The
+    ``api_key_encrypted`` and ``auth_token_encrypted`` fields hold
+    Fernet-encrypted bytes; decode via ``api._llm_secrets.decrypt``.
+    """
+
+    PURPOSE_CHOICES = [
+        ("chat", "主页 Chat"),
+        ("suggest_agents", "Agent 推荐"),
+        ("delivery_analyzer", "验收交付分析"),
+        ("coupling_estimator", "耦合度估算"),
+        ("acceptance_scoring", "验收打分"),
+        ("agent_embedding", "Agent Embedding"),
+        ("image_generation", "图片生成"),
+        ("sandbox_claude_code", "Sandbox Claude Code"),
+        ("container_agent", "Container Agent (override sandbox model)"),
+    ]
+
+    purpose = models.CharField(
+        max_length=64, unique=True, choices=PURPOSE_CHOICES,
+    )
+    provider = models.CharField(
+        max_length=32,
+        help_text=(
+            "dashscope / anthropic / openai / openai_compatible / "
+            "siliconflow / minimax / zhipu"
+        ),
+    )
+    base_url = models.URLField(max_length=512)
+    model_id = models.CharField(max_length=128, blank=True, default="")
+    api_key_encrypted = models.BinaryField(blank=True, default=b"")
+    auth_token_encrypted = models.BinaryField(blank=True, default=b"")
+    extra = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Misc params (max_concurrent, scheduler_prefix, etc.)",
+    )
+    is_active = models.BooleanField(default=True)
+    description = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["purpose"]
+        verbose_name = "LLM Config"
+        verbose_name_plural = "LLM Configs"
+
+    def __str__(self):
+        marker = "" if self.is_active else " [inactive]"
+        return f"{self.purpose} ({self.provider}/{self.model_id}){marker}"
+
+
+from django.db.models.signals import post_delete, post_save  # noqa: E402
+from django.dispatch import receiver  # noqa: E402
+
+
+@receiver(post_save, sender=LLMConfig)
+@receiver(post_delete, sender=LLMConfig)
+def _invalidate_llm_config_cache(sender, instance, **kwargs):
+    try:
+        from agentscope.scripts._llm_config import invalidate_db_cache
+
+        invalidate_db_cache(instance.purpose)
+    except Exception:
+        pass

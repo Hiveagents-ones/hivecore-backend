@@ -14,6 +14,7 @@ from .models import (
     Department,
     File,
     Folder,
+    LLMConfig,
     Message,
     Project,
     Requirement,
@@ -180,3 +181,24 @@ class FileAdmin(admin.ModelAdmin):
     list_display = ["id", "name", "project", "folder", "file_type", "size", "created_at"]
     search_fields = ["name", "description"]
     list_filter = ["project", "file_type", "created_at"]
+
+
+@admin.register(LLMConfig)
+class LLMConfigAdmin(admin.ModelAdmin):
+    list_display = ["purpose", "provider", "model_id", "is_active", "updated_at"]
+    list_filter = ["purpose", "provider", "is_active"]
+    search_fields = ["purpose", "model_id", "base_url"]
+    readonly_fields = [
+        "created_at", "updated_at",
+        "api_key_encrypted", "auth_token_encrypted",
+    ]
+    fieldsets = (
+        (None, {"fields": ("purpose", "provider", "is_active", "description")}),
+        ("Endpoint", {"fields": ("base_url", "model_id")}),
+        (
+            "Secrets (encrypted, edit via React admin or shell)",
+            {"fields": ("api_key_encrypted", "auth_token_encrypted")},
+        ),
+        ("Extra", {"fields": ("extra",)}),
+        ("Timestamps", {"fields": ("created_at", "updated_at")}),
+    )
