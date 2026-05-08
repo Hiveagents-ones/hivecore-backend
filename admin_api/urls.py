@@ -9,6 +9,7 @@ from rest_framework.routers import DefaultRouter
 
 from . import views
 from .views_llm_config import LLMConfigViewSet
+from .views_llm_profile import LLMProfileViewSet
 
 router = DefaultRouter()
 
@@ -43,6 +44,7 @@ router.register(r'execution-progress', views.ExecutionProgressViewSet, basename=
 router.register(r'preview-sessions', views.PreviewSessionViewSet, basename='admin-preview-sessions')
 
 # LLM Configuration
+router.register(r'llm-profiles', LLMProfileViewSet, basename='admin-llm-profiles')
 router.register(r'llm-configs', LLMConfigViewSet, basename='admin-llm-configs')
 
 # Finance
