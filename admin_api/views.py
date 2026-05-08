@@ -8,6 +8,7 @@ import datetime
 from decimal import Decimal
 
 from django.contrib.auth.models import User
+from django.db import transaction as db_transaction
 from django.db.models import Count, Sum
 from django.utils import timezone
 from rest_framework import viewsets, status
@@ -334,30 +335,40 @@ class TenantViewSet(viewsets.ModelViewSet):
     def adjust_balance(self, request, pk=None):
         """Manually adjust tenant wallet balance.
 
+        Dual-writes wallet_balance (CNY) and credits_balance (1 CNY = 10 credits)
+        atomically under row lock, mirroring `tenants.wallet.add_balance` semantics.
+
         POST /api/admin/tenants/{id}/adjust_balance/
         Body: {"amount": "10.00", "description": "Manual top-up"}
         """
-        tenant = self.get_object()
         amount = Decimal(request.data.get('amount', '0'))
-        description = request.data.get('description', '')
+        description = request.data.get('description', '') or f'Admin adjustment: {amount}'
 
         if amount == 0:
             raise BusinessError(4990005, params={"detail": "Amount must not be zero"})
 
-        tenant.wallet_balance += amount
-        tenant.save(update_fields=['wallet_balance', 'updated_at'])
+        credits_delta = int(amount * 10)
 
-        WalletTransaction.objects.create(
-            tenant=tenant,
-            transaction_type='adjustment',
-            amount=amount,
-            balance_after=tenant.wallet_balance,
-            description=description or f'Admin adjustment: {amount}',
-            source='admin_api',
-        )
+        with db_transaction.atomic():
+            tenant = Tenant.objects.select_for_update().get(pk=pk)
+            tenant.wallet_balance += amount
+            tenant.credits_balance += credits_delta
+            tenant.save(update_fields=['wallet_balance', 'credits_balance', 'updated_at'])
+
+            WalletTransaction.objects.create(
+                tenant=tenant,
+                transaction_type='adjustment',
+                amount=amount,
+                balance_after=tenant.wallet_balance,
+                credits_amount=credits_delta,
+                credits_balance_after=tenant.credits_balance,
+                description=description,
+                source='admin_api',
+            )
 
         return Response({
             'wallet_balance': str(tenant.wallet_balance),
+            'credits_balance': tenant.credits_balance,
             'amount_adjusted': str(amount),
         })
 
