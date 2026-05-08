@@ -23,7 +23,6 @@ from core import BusinessError
 
 from .models import SocialAccount
 from tenants.models import Tenant, TenantUser
-from api.models import Project
 
 logger = logging.getLogger(__name__)
 
@@ -155,14 +154,6 @@ class OAuthBaseView(APIView):
             # Initialize wallet for new tenant
             from tenants.wallet import initialize_wallet_for_tenant
             initialize_wallet_for_tenant(tenant)
-
-            # Create default project for new user
-            Project.objects.create(
-                tenant=tenant,
-                name="My First Project",
-                description="Welcome to your first project!",
-                status=Project.Status.DRAFT,
-            )
 
             logger.info(
                 f"Created new user via OAuth: provider={provider}, "
@@ -937,11 +928,6 @@ class PhoneLoginView(APIView):
                 from tenants.wallet import initialize_wallet_for_tenant
                 initialize_wallet_for_tenant(tenant)
 
-                Project.objects.create(
-                    tenant=tenant,
-                    name='默认项目',
-                    description='自动创建的默认项目',
-                )
             logger.info(f"Created new user via phone login: {phone[:3]}***{phone[-4:]}")
 
         # Generate JWT tokens
@@ -1165,11 +1151,6 @@ class EmailLoginView(APIView):
                 from tenants.wallet import initialize_wallet_for_tenant
                 initialize_wallet_for_tenant(tenant)
 
-                Project.objects.create(
-                    tenant=tenant,
-                    name='默认项目',
-                    description='自动创建的默认项目',
-                )
             logger.info(f"Created new user via email login: {email[:3]}***")
 
         # Generate JWT tokens

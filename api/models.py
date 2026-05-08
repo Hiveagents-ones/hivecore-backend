@@ -327,7 +327,7 @@ class Project(models.Model):
     # 主对话（需求澄清对话）
     main_conversation = models.OneToOneField(
         'Conversation',
-        on_delete=models.SET_NULL,
+        on_delete=models.CASCADE,
         null=True,
         blank=True,
         related_name='as_main_project',

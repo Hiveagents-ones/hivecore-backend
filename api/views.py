@@ -178,7 +178,23 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     )
 
         super().perform_create(serializer)
-        self._copy_conversation_decisions(serializer.instance)
+        project = serializer.instance
+
+        # 兜底:每个 Project 必须挂一个 Conversation,否则侧边栏(以
+        # Conversation 为锚)不可见,与 OverviewHistory(以 Project 为锚)出现
+        # 项目数量不一致。任何路径(StartProjectNot、社区克隆、外部 POST)
+        # 没传 main_conversation 时,这里自动建一个空 Conversation 双向绑定。
+        if project.main_conversation_id is None:
+            from api.models import Conversation
+            conv = Conversation.objects.create(
+                project=project,
+                title=project.name,
+                created_by=self.request.user if self.request.user.is_authenticated else None,
+            )
+            project.main_conversation = conv
+            project.save(update_fields=["main_conversation", "updated_at"])
+
+        self._copy_conversation_decisions(project)
 
     def perform_update(self, serializer):
         """Update project and copy AA decisions if main_conversation just set."""
