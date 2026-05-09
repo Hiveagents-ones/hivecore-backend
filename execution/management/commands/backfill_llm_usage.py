@@ -76,13 +76,17 @@ class Command(BaseCommand):
         total_amount = Decimal("0")
 
         for r in qs:
-            span_id = f"round_{r.id}_usage"
-            if UsageRecord.objects.filter(span_id=span_id).exists():
+            # 检查是否已经扣过 (chunk 增量 / settle 末态 / 旧版 usage)
+            already_q = UsageRecord.objects.filter(
+                span_id__startswith=f"round_{r.id}_",
+            )
+            if already_q.exists():
                 already_done += 1
                 continue
             if not r.tenant_id:
                 skipped_no_tenant += 1
                 continue
+            span_id = f"round_{r.id}_backfill"
 
             cost = Decimal(str(r.total_cost_usd))
             tokens = r.total_tokens or 0

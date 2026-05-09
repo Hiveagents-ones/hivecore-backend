@@ -1815,6 +1815,9 @@ async def _relay_redis_to_centrifugo(
         return
 
     logger.info("Started Redis→Centrifugo relay for %s", channel)
+    # 累计已扣的 cost (用于增量扣费 — 容器推的是累计值,不是 delta)
+    last_charged_cost = 0.0
+    chunk_seq = 0
     try:
         while True:
             msg = await asyncio.to_thread(
@@ -1835,6 +1838,38 @@ async def _relay_redis_to_centrifugo(
                             execution_round_id
                         )
                     client.publish(channel, centrifugo_data)
+
+                    # 实时增量扣费:容器每次 _accumulate_usage 都会推
+                    # phase=usage_update 携带累计 total_cost_usd。计算
+                    # delta 后异步 deduct,不阻塞 relay。
+                    if (
+                        event_type == "execution_progress"
+                        and event_data.get("phase") == "usage_update"
+                    ):
+                        try:
+                            cum_cost = float(
+                                event_data.get("total_cost_usd", 0) or 0
+                            )
+                        except (TypeError, ValueError):
+                            cum_cost = 0.0
+                        delta = cum_cost - last_charged_cost
+                        # 阈值 $0.001 防止 float 抖动 + 频繁微扣费
+                        if delta > 0.001:
+                            chunk_seq += 1
+                            last_charged_cost = cum_cost
+                            asyncio.create_task(
+                                _deduct_token_chunk(
+                                    execution_round_id=execution_round_id,
+                                    chunk_seq=chunk_seq,
+                                    delta_cost=delta,
+                                    cum_tokens=int(
+                                        event_data.get("total_tokens", 0) or 0
+                                    ),
+                                    cum_calls=int(
+                                        event_data.get("total_llm_calls", 0) or 0
+                                    ),
+                                )
+                            )
                 except Exception:
                     pass  # best-effort, never block the relay loop
     except asyncio.CancelledError:
@@ -1847,6 +1882,81 @@ async def _relay_redis_to_centrifugo(
         except Exception:
             pass
         logger.info("Stopped Redis→Centrifugo relay for %s", channel)
+
+
+async def _deduct_token_chunk(
+    *,
+    execution_round_id: str,
+    chunk_seq: int,
+    delta_cost: float,
+    cum_tokens: int,
+    cum_calls: int,
+) -> None:
+    """Deduct an incremental LLM token cost from tenant wallet.
+
+    Called from the SSE relay loop when a ``usage_update`` event arrives.
+    Idempotent via ``UsageRecord.span_id = round_{id}_chunk_{seq}``.
+    """
+    from asgiref.sync import sync_to_async
+
+    @sync_to_async
+    def _do_deduct() -> None:
+        from decimal import Decimal
+
+        from execution.models import ExecutionRound
+        from observability.models import UsageRecord
+        from tenants.wallet import deduct_for_usage
+
+        try:
+            er = ExecutionRound.objects.select_related(
+                "tenant", "project",
+            ).get(id=execution_round_id)
+        except ExecutionRound.DoesNotExist:
+            return
+        if not er.tenant_id:
+            return
+
+        span_id = f"round_{er.id}_chunk_{chunk_seq}"
+        usage_record, created = UsageRecord.objects.get_or_create(
+            span_id=span_id,
+            defaults={
+                "tenant": er.tenant,
+                "project": er.project,
+                "timestamp": timezone.now(),
+                "agentscope_project_id": str(er.project_id or ""),
+                "agentscope_agent_id": "orchestrator",
+                "agent_name": "ClaudeCode (chunk)",
+                "model_name": "unknown",
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": cum_tokens,
+                "cost_usd": delta_cost,
+                "duration_ms": 0,
+            },
+        )
+        if not created:
+            return
+        try:
+            deduct_for_usage(
+                tenant=er.tenant,
+                amount=Decimal(str(delta_cost)),
+                usage_record=usage_record,
+                execution_round=er,
+                description=(
+                    f"LLM round={er.id} chunk={chunk_seq} "
+                    f"cum_tokens={cum_tokens} cum_calls={cum_calls}"
+                ),
+            )
+        except Exception as e:
+            logger.warning(
+                "[token_chunk] deduct failed: round=%s chunk=%d err=%s",
+                er.id, chunk_seq, e,
+            )
+
+    try:
+        await _do_deduct()
+    except Exception as e:
+        logger.warning("[token_chunk] async wrapper failed: %s", e)
 
 
 async def _wait_for_container(
@@ -2113,52 +2223,69 @@ def _update_execution_round(execution_round, result: dict) -> None:
 
     execution_round.save()
 
-    # 容器内 ClaudeCode token 扣费 + UsageRecord 双写。
-    # final_result.json 的 _cumulative_usage 已经有完整 token 和 cost,
-    # 之前只写 ExecutionRound 字段,wallet 一直没扣。span_id 用 round id
-    # 保证幂等(重试 callback 不会重复扣费)。
+    # 末态校对: SSE relay 增量扣费已经在跑了 (_deduct_token_chunk),
+    # 这里只补 SSE 漏帧 + 最后一帧没到的差额。
+    # round_{id}_settle 是终态 settlement 记录,与 round_{id}_chunk_N 互不冲突。
     if usage and cost and execution_round.tenant_id:
         try:
             from decimal import Decimal
+            from django.db.models import Sum
+
             from observability.models import UsageRecord
             from tenants.wallet import deduct_for_usage
 
-            usage_record, created = UsageRecord.objects.get_or_create(
-                span_id=f"round_{execution_round.id}_usage",
-                defaults={
-                    "tenant": execution_round.tenant,
-                    "project": execution_round.project,
-                    "timestamp": timezone.now(),
-                    "agentscope_project_id": str(execution_round.project_id or ""),
-                    "agentscope_agent_id": "orchestrator",
-                    "agent_name": "ClaudeCode (round)",
-                    "model_name": str(usage.get("model", "") or "unknown"),
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
-                    "total_tokens": total_tokens,
-                    "cost_usd": cost,
-                    "duration_ms": 0,
-                },
-            )
-            if created:
-                deduct_for_usage(
-                    tenant=execution_round.tenant,
-                    amount=Decimal(str(cost)),
-                    usage_record=usage_record,
-                    execution_round=execution_round,
-                    description=(
-                        f"LLM round={execution_round.id} "
-                        f"tokens={total_tokens} calls={llm_calls}"
-                    ),
+            already = UsageRecord.objects.filter(
+                span_id__startswith=f"round_{execution_round.id}_chunk_",
+            ).aggregate(s=Sum("cost_usd"))["s"] or 0
+            already_f = float(already)
+            remaining = float(cost) - already_f
+
+            # 最后一帧通常 < $0.01,$0.001 阈值忽略浮点抖动
+            if remaining > 0.001:
+                usage_record, created = UsageRecord.objects.get_or_create(
+                    span_id=f"round_{execution_round.id}_settle",
+                    defaults={
+                        "tenant": execution_round.tenant,
+                        "project": execution_round.project,
+                        "timestamp": timezone.now(),
+                        "agentscope_project_id": str(
+                            execution_round.project_id or ""
+                        ),
+                        "agentscope_agent_id": "orchestrator",
+                        "agent_name": "ClaudeCode (settle)",
+                        "model_name": str(usage.get("model", "") or "unknown"),
+                        "input_tokens": input_tokens,
+                        "output_tokens": output_tokens,
+                        "total_tokens": total_tokens,
+                        "cost_usd": remaining,
+                        "duration_ms": 0,
+                    },
                 )
+                if created:
+                    deduct_for_usage(
+                        tenant=execution_round.tenant,
+                        amount=Decimal(str(remaining)),
+                        usage_record=usage_record,
+                        execution_round=execution_round,
+                        description=(
+                            f"LLM round={execution_round.id} settle "
+                            f"(total ${cost:.4f}, already ${already_f:.4f})"
+                        ),
+                    )
+                    logger.info(
+                        "[_update_execution_round] Settled LLM remainder: "
+                        "round=%s remaining=$%.4f (total=$%.4f, already=$%.4f)",
+                        execution_round.id, remaining, float(cost), already_f,
+                    )
+            else:
                 logger.info(
-                    "[_update_execution_round] Deducted LLM cost: round=%s "
-                    "tokens=%d cost=$%s",
-                    execution_round.id, total_tokens, cost,
+                    "[_update_execution_round] No remainder: round=%s "
+                    "total=$%.4f already=$%.4f",
+                    execution_round.id, float(cost), already_f,
                 )
         except Exception as e:
             logger.warning(
-                "[_update_execution_round] LLM deduction failed: %s", e,
+                "[_update_execution_round] LLM settlement failed: %s", e,
             )
 
     # v116-5b: archive orchestrator log to OSS for post-mortem
