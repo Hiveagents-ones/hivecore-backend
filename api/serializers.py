@@ -131,12 +131,19 @@ class ConversationSerializer(serializers.ModelSerializer):
             "messages",
             "requirements",
             "completeness_assessment",
+            "coupling_assessment",
             "is_pinned",
             "pinned_at",
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "created_at", "updated_at", "completeness_assessment"]
+        read_only_fields = [
+            "id",
+            "created_at",
+            "updated_at",
+            "completeness_assessment",
+            "coupling_assessment",
+        ]
 
 
 class ConversationListSerializer(serializers.ModelSerializer):

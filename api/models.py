@@ -416,6 +416,12 @@ class Conversation(models.Model):
         verbose_name="Requirement completeness assessment",
         help_text="Latest assessment of requirement completeness from AA",
     )
+    coupling_assessment = models.JSONField(
+        null=True,
+        blank=True,
+        verbose_name="Coupling estimate assessment",
+        help_text="Latest coupling estimator output: tier, expected_convergence, archetype, reasoning, split_recommendations, true_conflict_centrals",
+    )
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,

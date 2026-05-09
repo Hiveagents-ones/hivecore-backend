@@ -560,6 +560,21 @@ def _post_parallel_chat(
         conversation.completeness_assessment = assessment
         conversation.save(update_fields=['completeness_assessment', 'updated_at'])
 
+    # ── Coupling assessment 双写 (供 V2 历史对话恢复) ─────────────────
+    # coupling_estimate 是 SSE 临时事件,前端 hydrate 时无处可拿。
+    # 这里把 estimate_blocking 的结果落库到 conversation 上。
+    if coupling_result and coupling_result.get('tier'):
+        coupling_assessment = {
+            'tier': coupling_result.get('tier'),
+            'archetype': coupling_result.get('project_archetype'),
+            'expected_convergence': coupling_result.get('expected_convergence'),
+            'true_conflict_centrals': coupling_result.get('true_conflict_centrals', []),
+            'reasoning': coupling_result.get('reasoning', ''),
+            'split_recommendations': coupling_result.get('split_recommendations', []),
+        }
+        conversation.coupling_assessment = coupling_assessment
+        conversation.save(update_fields=['coupling_assessment', 'updated_at'])
+
     if project_name and project:
         current_name = project.name
         if current_name.startswith('项目 ') or current_name.startswith('设计项目 ') or not current_name:
