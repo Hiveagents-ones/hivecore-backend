@@ -2093,6 +2093,11 @@ def _update_execution_round(execution_round, result: dict) -> None:
 
     # Extract token usage from container result
     usage = result.get("usage", {})
+    input_tokens = 0
+    output_tokens = 0
+    total_tokens = 0
+    cost = 0
+    llm_calls = 0
     if usage:
         input_tokens = int(usage.get("input_tokens", 0))
         output_tokens = int(usage.get("output_tokens", 0))
@@ -2107,6 +2112,54 @@ def _update_execution_round(execution_round, result: dict) -> None:
             execution_round.total_llm_calls = llm_calls
 
     execution_round.save()
+
+    # 容器内 ClaudeCode token 扣费 + UsageRecord 双写。
+    # final_result.json 的 _cumulative_usage 已经有完整 token 和 cost,
+    # 之前只写 ExecutionRound 字段,wallet 一直没扣。span_id 用 round id
+    # 保证幂等(重试 callback 不会重复扣费)。
+    if usage and cost and execution_round.tenant_id:
+        try:
+            from decimal import Decimal
+            from observability.models import UsageRecord
+            from tenants.wallet import deduct_for_usage
+
+            usage_record, created = UsageRecord.objects.get_or_create(
+                span_id=f"round_{execution_round.id}_usage",
+                defaults={
+                    "tenant": execution_round.tenant,
+                    "project": execution_round.project,
+                    "timestamp": timezone.now(),
+                    "agentscope_project_id": str(execution_round.project_id or ""),
+                    "agentscope_agent_id": "orchestrator",
+                    "agent_name": "ClaudeCode (round)",
+                    "model_name": str(usage.get("model", "") or "unknown"),
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "total_tokens": total_tokens,
+                    "cost_usd": cost,
+                    "duration_ms": 0,
+                },
+            )
+            if created:
+                deduct_for_usage(
+                    tenant=execution_round.tenant,
+                    amount=Decimal(str(cost)),
+                    usage_record=usage_record,
+                    execution_round=execution_round,
+                    description=(
+                        f"LLM round={execution_round.id} "
+                        f"tokens={total_tokens} calls={llm_calls}"
+                    ),
+                )
+                logger.info(
+                    "[_update_execution_round] Deducted LLM cost: round=%s "
+                    "tokens=%d cost=$%s",
+                    execution_round.id, total_tokens, cost,
+                )
+        except Exception as e:
+            logger.warning(
+                "[_update_execution_round] LLM deduction failed: %s", e,
+            )
 
     # v116-5b: archive orchestrator log to OSS for post-mortem
     try:
