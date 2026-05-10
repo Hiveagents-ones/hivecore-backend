@@ -489,7 +489,6 @@ CELERY_TASK_ROUTES = {
     'api.tasks.chat_tasks.*': {'queue': f'{_QUEUE_PREFIX}chat'},
     'api.tasks.memory_tasks.*': {'queue': f'{_QUEUE_PREFIX}chat'},
     'api.tasks.image_gen_tasks.*': {'queue': f'{_QUEUE_PREFIX}image_gen'},
-    'execution.tasks.suggest_agents_task': {'queue': f'{_QUEUE_PREFIX}chat'},
     'orchestration.tasks.relay_redis_centrifugo_task': {'queue': f'{_QUEUE_PREFIX}chat'},
     'orchestration.tasks.check_stale_executions': {'queue': f'{_QUEUE_PREFIX}chat'},
     # Execution tasks use dedicated prefork worker to avoid gevent+asyncio conflict
