@@ -1623,7 +1623,7 @@ def suggest_agents_task(self, project_id, requirements, stream_id, user_id, tena
             _find_best_library_agent_for_role,
             _compute_metaso_estimated_score,
         )
-        from execution.suggest_agents_stream import _compute_parent_requirement_indices
+        from execution._dep_indices import _compute_parent_requirement_indices
     except Exception as exc:
         logger.error("[suggest_agents_task] Failed to import agent matching modules: %s", exc)
         _publish('error', {'error': f'Internal error: {exc}', 'phase': 'init'})
