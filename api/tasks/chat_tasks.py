@@ -677,6 +677,11 @@ def _post_parallel_chat(
                 conversation.save(update_fields=['project'])
                 project.main_conversation = conversation
                 project.save(update_fields=['main_conversation'])
+                # Notify frontend so HomePage projectId state can update
+                pub('project_attached', {
+                    'project_id': project.id,
+                    'name': project.name,
+                })
 
             if session_id_design:
                 from api.services.design.tools import (
@@ -1326,6 +1331,11 @@ def chat_stream_task(
                             conversation.save(update_fields=['project'])
                             project.main_conversation = conversation
                             project.save(update_fields=['main_conversation'])
+                            # Notify frontend so HomePage projectId state can update
+                            pub('project_attached', {
+                                'project_id': project.id,
+                                'name': project.name,
+                            })
 
                         # If task is running, write pending modification instead of new task
                         if session_id:
@@ -1463,6 +1473,11 @@ def _handle_design_prototype(
             project.main_conversation = conversation
             project.save(update_fields=['main_conversation'])
             logger.info("[chat_task] Created project %s", project.id)
+            # Notify frontend so HomePage projectId state can update
+            pub('project_attached', {
+                'project_id': project.id,
+                'name': project.name,
+            })
 
             # Back-fill artifact_type and deployment_topology from assessment
             # (they were extracted before project existed)
