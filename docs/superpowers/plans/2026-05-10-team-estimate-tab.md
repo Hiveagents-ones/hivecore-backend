@@ -429,18 +429,17 @@ Insert after the `requirements_final` handler block, inside the same `for event 
                         'total': len(roles),
                     })
 
-                project = Project.objects.filter(
+                # `Project.main_conversation` is a OneToOneField — reverse on Conversation
+                # is `as_main_project`. There is no `Project.conversation` field
+                # (Conversation -> Project FK exists but its reverse name is `conversations`,
+                # plural). So filtering Project by main_conversation is the only
+                # safe lookup; if no project found, silently skip persist.
+                team_project = Project.objects.filter(
                     main_conversation=conversation,
                 ).first()
-                if project is None:
-                    project = (
-                        Project.objects
-                        .filter(conversation=conversation)
-                        .first()
-                    )
-                if project is not None:
-                    project.team_plan = roles
-                    project.save(update_fields=['team_plan', 'updated_at'])
+                if team_project is not None:
+                    team_project.team_plan = roles
+                    team_project.save(update_fields=['team_plan', 'updated_at'])
 
                 pub('team_estimate_end', {
                     'role_count': len(roles),
