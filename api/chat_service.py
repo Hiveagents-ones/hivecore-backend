@@ -2045,40 +2045,67 @@ implicit_requirements：
                                     try:
                                         tool_input = _repair_json(tool_use_json)
                                         pending_requirements = []
-                                        for req_data in tool_input.get('requirements', []):
-                                            if req_data.get('content'):
-                                                req_id = req_data.get('id')
-                                                if req_id is not None:
-                                                    try:
-                                                        req_id = int(req_id)
-                                                    except (ValueError, TypeError):
-                                                        req_id = None
-                                                pending_requirements.append({
-                                                    'id': req_id,
-                                                    'content': req_data.get('content', ''),
-                                                    'type': req_data.get('type', 'requirement'),
-                                                    'delivery_standards': req_data.get('delivery_standards', []),
-                                                    'role': req_data.get('role') or '',
-                                                })
-                                        # Extract implicit requirements
                                         pending_implicit = []
+
+                                        # Read requirement_operations (current schema);
+                                        # fall back to obsolete 'requirements' for backward compat
+                                        # if the LLM emits old shape.
+                                        ops = tool_input.get('requirement_operations', [])
+                                        if not ops:
+                                            ops = tool_input.get('requirements', [])
+
+                                        for req_data in ops:
+                                            if not isinstance(req_data, dict):
+                                                continue
+                                            action = req_data.get('action', 'create')
+                                            # delete operations: skip during streaming preview
+                                            # (they're handled in DB save phase from final tool_use)
+                                            if action == 'delete':
+                                                continue
+                                            if not req_data.get('content'):
+                                                continue
+                                            req_id = req_data.get('id')
+                                            if req_id is not None:
+                                                try:
+                                                    req_id = int(req_id)
+                                                except (ValueError, TypeError):
+                                                    req_id = None
+                                            entry = {
+                                                'id': req_id,
+                                                'content': req_data.get('content', ''),
+                                                'type': req_data.get('type', 'requirement'),
+                                                'delivery_standards': req_data.get('delivery_standards', []),
+                                                'role': req_data.get('role') or '',
+                                            }
+                                            if req_data.get('is_implicit', False):
+                                                entry['reason'] = req_data.get('reason', '')
+                                                entry['is_implicit'] = True
+                                                pending_implicit.append(entry)
+                                            else:
+                                                pending_requirements.append(entry)
+
+                                        # Backward compat: if LLM emits a separate
+                                        # implicit_requirements array (old shape), absorb it too
                                         for imp_data in tool_input.get('implicit_requirements', []):
-                                            if imp_data.get('content'):
-                                                imp_id = imp_data.get('id')
-                                                if imp_id is not None:
-                                                    try:
-                                                        imp_id = int(imp_id)
-                                                    except (ValueError, TypeError):
-                                                        imp_id = None
-                                                pending_implicit.append({
-                                                    'id': imp_id,
-                                                    'content': imp_data.get('content', ''),
-                                                    'type': imp_data.get('type', 'requirement'),
-                                                    'delivery_standards': imp_data.get('delivery_standards', []),
-                                                    'role': imp_data.get('role') or '',
-                                                    'reason': imp_data.get('reason', ''),
-                                                    'is_implicit': True,
-                                                })
+                                            if not isinstance(imp_data, dict):
+                                                continue
+                                            if not imp_data.get('content'):
+                                                continue
+                                            imp_id = imp_data.get('id')
+                                            if imp_id is not None:
+                                                try:
+                                                    imp_id = int(imp_id)
+                                                except (ValueError, TypeError):
+                                                    imp_id = None
+                                            pending_implicit.append({
+                                                'id': imp_id,
+                                                'content': imp_data.get('content', ''),
+                                                'type': imp_data.get('type', 'requirement'),
+                                                'delivery_standards': imp_data.get('delivery_standards', []),
+                                                'role': imp_data.get('role') or '',
+                                                'reason': imp_data.get('reason', ''),
+                                                'is_implicit': True,
+                                            })
 
                                         logger.info(
                                             "[stream] Extracted %d requirements + %d implicit from feature_decisions",
