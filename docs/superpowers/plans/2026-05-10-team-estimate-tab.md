@@ -4,6 +4,8 @@
 
 **Goal:** Replace the standalone TeamFormTree drag-and-drop page and the heavy `suggest_agents_stream` LLM pipeline with an in-stream lightweight team estimator that surfaces a third "团队" tab on the existing requirement-confirmation page, then lets the user click "需求确认" to go straight to /monitoring.
 
+**Scope guard:** Implementation stops at staging verification (V7). V8 (prod merge) / V9 (prod smoke) / V10 (branch cleanup) are **deferred** per user instruction (2026-05-10: "现在只合 staging,不操作任何 prod"). Subagent-driven implementer must NOT run any V8/V9/V10 commands.
+
 **Architecture:** Backend appends three new SSE events (`team_estimate_start` / `role_estimate` / `team_estimate_end`) to `chat_stream_task` after `requirements_final`, computed by a new lightweight `api/team_estimator.py` (one LLM call, three-field schema). The result is persisted into the existing `Project.team_plan` JSON field. `confirm_team` is rewritten to read `Project.team_plan` instead of accepting per-call `selections`. Frontend `RequirementsLayout` gains a third `team` tab (switch-mode) and the user clicking "需求确认" runs `confirmTeam → startExecution` directly (no /teamFormTree stop). All `suggest_agents_*` files, the `/suggest-agents-stream/` URL, the `SuggestAgentsStreamView`, the `suggest_agents_task` Celery task, the `TeamFormTree` component tree, and the `/teamFormTree` route are deleted.
 
 **Tech Stack:** Django REST Framework, Celery, Redis pub-sub (SSE relay), Anthropic SDK (qwen DashScope vapeur via `get_agent_llm_config(purpose="suggest_agents")`), React + TypeScript, Vitest + React Testing Library, vite.
@@ -1947,9 +1949,30 @@ User opens `bittest.yisuitec.com`, types a real requirement, and verifies:
 
 Halt and ask the user before proceeding if any of the above fails.
 
-### V8: Promote to prod
+### STOP — V8/V9/V10 are deferred (no prod operations in this iteration)
 
-After user OK:
+> **CRITICAL — implementer agents must not execute V8/V9/V10.**
+>
+> User instruction (2026-05-10): *"现在只合 staging,不操作任何 prod"*.
+>
+> After V7 succeeds, the implementation is **done** for this iteration. Report success and **stop**. Do **not**:
+> - merge `skills-on-demand` into `aliyun` (backend or frontend)
+> - push to `origin/aliyun`
+> - `ssh aliyun-hivecore` to pull/restart prod services
+> - run `gh workflow run ... -f environment=prod`
+> - run any command targeting `bit.yisuitec.com` / `mainapi.yisuitec.com`
+> - delete the `skills-on-demand` branch or the worktrees
+>
+> The user will run V8 / V9 / V10 manually when they decide to promote. Until then the changes live only on `skills-on-demand` branch + staging environments (`bittest.yisuitec.com` / `testapi.yisuitec.com`).
+
+### V8 (DEFERRED — DO NOT RUN): Promote to prod
+
+> **Status:** Deferred until user explicitly approves. Subagent-driven implementer must skip this section entirely.
+
+The original procedure is preserved below for the future user-triggered promotion only:
+
+<details>
+<summary>Reference only — do not execute</summary>
 
 **Backend:**
 
@@ -1975,13 +1998,19 @@ gh workflow run deploy-aliyun-oss.yaml --ref aliyun -f environment=prod
 gh run watch
 ```
 
-### V9: Prod smoke
+</details>
 
-User opens `bit.yisuitec.com`, runs the simple-code scenario via the `test-e2e` skill, and confirms the same flow works in production. If anything regresses, do not roll back via feature flag — `git revert` the offending commit on `aliyun` and redeploy. Use `git log skills-on-demand --oneline` to find the right SHAs.
+### V9 (DEFERRED — DO NOT RUN): Prod smoke
 
-### V10: Cleanup the worktree branch
+> **Status:** Deferred. Will follow V8 only when user approves.
 
-After two days of stable prod operation:
+Reference: open `bit.yisuitec.com`, run `test-e2e` simple-code scenario, confirm the flow works in production. On regression: `git revert` on `aliyun` and redeploy.
+
+### V10 (DEFERRED — DO NOT RUN): Cleanup the worktree branch
+
+> **Status:** Deferred. Branch + worktrees stay alive throughout P-A/B/C/D as well; cleanup only after every slice in the skills-on-demand series is in prod.
+
+Reference:
 
 ```bash
 cd /Users/prayer/yiju/backend
@@ -1992,7 +2021,7 @@ git worktree remove .worktrees/skills-on-demand
 git branch -d skills-on-demand
 ```
 
-> **Note:** The `skills-on-demand` branch is the long-lived parent for P-A through P-E. P-E is just the first commit set on it. Do NOT delete the branch until P-A/B/C/D are also merged. Until then, keep both worktrees and continue the next slice on the same branch.
+> **Note:** The `skills-on-demand` branch is the long-lived parent for P-A through P-E. P-E is just the first commit set on it. Do NOT delete the branch until P-A/B/C/D are also merged.
 
 ---
 
@@ -2013,7 +2042,7 @@ git branch -d skills-on-demand
 | 7.4 project.ts API surface change | Task 12 |
 | 7.5 frontend deletion list (TeamFormTree + suggestAgents APIs + StartProjectNot) | Tasks 13–14 |
 | 8 SSE event contract | Task 2 (server) + Task 10 (client) |
-| 9 Environment matrix + staging gate | V1–V9 |
+| 9 Environment matrix + staging gate | V1–V7 (V8/V9/V10 deferred per user instruction) |
 | 10 Edge cases | Task 1 (estimator failure) + Task 3 (fallback role) + V7 (manual verify schema) |
 
 No gaps.
