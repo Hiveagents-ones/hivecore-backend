@@ -1508,6 +1508,10 @@ requirements with content lookup."
 
 ### Task 10: `HomePage` — handle three new SSE events + state
 
+> **⚠️ Architectural prerequisite from Task 8 spec review (2026-05-10):** the `RequirementsLayout` tab bar is rendered inside `renderRequirementsPanel()`, which is gated by `useV2Layout = showPrototypePreview || isDesignGenerating` (`RequirementsLayout.tsx:287`). At the HomePage callsite (`HomePage.tsx:1448`), `showPrototypePreview` defaults to `showDesignPreview || isDesignGenerating` — both false until the user triggers design preview. So **without an extra trigger, the team tab is invisible during the requirements-confirmation phase** (which is exactly when we want it visible).
+>
+> **Fix in this task:** also pass `showPrototypePreview={showDesignPreview || isDesignGenerating || estimatedRoles.length > 0 || isTeamEstimating}` so any team-estimate activity flips the requirements panel into V2 layout. (Or alternatively, expand the condition inside `RequirementsLayout.tsx` itself; either works. Pass-from-HomePage is cleaner since it doesn't couple the layout component to estimator semantics.)
+
 **Files:**
 - Modify: `frontend/src/pages/HomePage/HomePage.tsx`
 
