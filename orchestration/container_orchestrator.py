@@ -5889,7 +5889,7 @@ class ContainerOrchestrator:
                 logger.info("No LLM API key for enrichment, skipping")
                 return
 
-            if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
+            if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow", "dashscope"):
                 from anthropic import Anthropic
 
                 extra_kwargs = {}

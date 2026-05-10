@@ -952,7 +952,7 @@ implicit_requirements：
                 logger.warning("[LLM] AGENT_LLM_API_KEY not configured, using mock mode")
                 return None, 'mock'
 
-            if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
+            if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow", "dashscope"):
                 from anthropic import Anthropic
                 # MiniMax 直连使用 auth_token; SiliconFlow/其他使用 api_key
                 if provider == "minimax":
@@ -1457,7 +1457,7 @@ implicit_requirements：
         for attempt in range(max_retries + 1):
             try:
                 # Call LLM with Tool Use for structured output
-                if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+                if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow', 'dashscope'):
                     # Anthropic-compatible API with Tool Use
                     system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                     api_messages = [m for m in messages if m['role'] != 'system']
