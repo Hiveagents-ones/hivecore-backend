@@ -16,6 +16,8 @@
 - Backend: `/Users/prayer/yiju/backend/.worktrees/skills-on-demand` (branch `skills-on-demand`)
 - Frontend: `/Users/prayer/yiju/frontend/.worktrees/skills-on-demand` (branch `skills-on-demand`)
 
+**Test settings:** Use `DJANGO_SETTINGS_MODULE=backend.settings_test` for all pytest / manage.py invocations on dev machines. `backend.settings` requires a live `DATABASE_URL` (Aliyun RDS) and will fail to load locally; `settings_test` uses in-memory SQLite + the same conftest path setup. Keep `backend.settings` only for staging/prod runtime (V3+).
+
 ---
 
 ## File Structure
@@ -167,7 +169,7 @@ def test_estimate_team_returns_empty_on_empty_input():
 
 ```bash
 cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
-DJANGO_SETTINGS_MODULE=backend.settings pytest tests/team_estimator_test.py -v 2>&1 | tail -20
+DJANGO_SETTINGS_MODULE=backend.settings_test pytest tests/team_estimator_test.py -v 2>&1 | tail -20
 ```
 
 Expected: 4 tests, all fail with `ModuleNotFoundError: No module named 'api.team_estimator'`.
@@ -362,7 +364,7 @@ def estimate_team(requirements: list[dict[str, Any]]) -> dict[str, Any]:
 
 ```bash
 cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
-DJANGO_SETTINGS_MODULE=backend.settings pytest tests/team_estimator_test.py -v 2>&1 | tail -10
+DJANGO_SETTINGS_MODULE=backend.settings_test pytest tests/team_estimator_test.py -v 2>&1 | tail -10
 ```
 
 Expected: 4 passed.
@@ -478,7 +480,7 @@ def test_chat_stream_task_pubs_team_estimate_events(monkeypatch):
 
 ```bash
 cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
-DJANGO_SETTINGS_MODULE=backend.settings python -c "from api.tasks.chat_tasks import chat_stream_task; print('OK')"
+DJANGO_SETTINGS_MODULE=backend.settings_test python -c "from api.tasks.chat_tasks import chat_stream_task; print('OK')"
 ```
 
 Expected: `OK`. No ImportError.
@@ -619,7 +621,7 @@ def test_confirm_team_does_not_overwrite_existing_main_conversation():
 
 ```bash
 cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
-DJANGO_SETTINGS_MODULE=backend.settings pytest tests/confirm_team_test.py -v 2>&1 | tail -20
+DJANGO_SETTINGS_MODULE=backend.settings_test pytest tests/confirm_team_test.py -v 2>&1 | tail -20
 ```
 
 Expected: tests fail because the existing `confirm_team` requires `selections` (raises `BusinessError 4990003` when missing).
@@ -738,7 +740,7 @@ Read the current `confirm_team` (lines 383–500 of `backend/api/views.py`) and 
 
 ```bash
 cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
-DJANGO_SETTINGS_MODULE=backend.settings pytest tests/confirm_team_test.py -v 2>&1 | tail -10
+DJANGO_SETTINGS_MODULE=backend.settings_test pytest tests/confirm_team_test.py -v 2>&1 | tail -10
 ```
 
 Expected: 3 passed.
@@ -781,7 +783,7 @@ Edit `backend/.worktrees/skills-on-demand/api/models.py` lines 368–373:
 
 ```bash
 cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
-DJANGO_SETTINGS_MODULE=backend.settings python manage.py makemigrations api
+DJANGO_SETTINGS_MODULE=backend.settings_test python manage.py makemigrations api
 ls -la api/migrations/ | tail -3
 ```
 
@@ -799,7 +801,7 @@ Expected: an `AlterField` operation with only `verbose_name` / `help_text` chang
 
 ```bash
 cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
-DJANGO_SETTINGS_MODULE=backend.settings python manage.py migrate api
+DJANGO_SETTINGS_MODULE=backend.settings_test python manage.py migrate api
 ```
 
 Expected: migration applied successfully.
@@ -881,7 +883,7 @@ Expected: only `execution/_dep_indices.py` (the definition) and `execution/tasks
 
 ```bash
 cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
-DJANGO_SETTINGS_MODULE=backend.settings python -c "from execution._dep_indices import _compute_parent_requirement_indices; print('OK')"
+DJANGO_SETTINGS_MODULE=backend.settings_test python -c "from execution._dep_indices import _compute_parent_requirement_indices; print('OK')"
 git add execution/_dep_indices.py execution/tasks.py
 git commit -m "refactor(execution): relocate _compute_parent_requirement_indices
 
@@ -971,7 +973,7 @@ If found, delete the class. If not present, skip.
 
 ```bash
 cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
-DJANGO_SETTINGS_MODULE=backend.settings python manage.py check 2>&1 | tail -10
+DJANGO_SETTINGS_MODULE=backend.settings_test python manage.py check 2>&1 | tail -10
 ```
 
 Expected: `System check identified no issues`.
@@ -1019,8 +1021,8 @@ Expected: `OK: deleted`.
 
 ```bash
 cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
-DJANGO_SETTINGS_MODULE=backend.settings python manage.py check 2>&1 | tail -5
-DJANGO_SETTINGS_MODULE=backend.settings python -c "import execution.tasks; import execution.views; print('imports OK')"
+DJANGO_SETTINGS_MODULE=backend.settings_test python manage.py check 2>&1 | tail -5
+DJANGO_SETTINGS_MODULE=backend.settings_test python -c "import execution.tasks; import execution.views; print('imports OK')"
 ```
 
 Expected: both clean.
@@ -1029,7 +1031,7 @@ Expected: both clean.
 
 ```bash
 cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
-DJANGO_SETTINGS_MODULE=backend.settings pytest tests/ -x --ignore=tests/stress 2>&1 | tail -15
+DJANGO_SETTINGS_MODULE=backend.settings_test pytest tests/ -x --ignore=tests/stress 2>&1 | tail -15
 ```
 
 Expected: existing pass rate stays the same; no new failures introduced by missing `suggest_agents` module.
@@ -1892,7 +1894,7 @@ These steps are operational, not implementation. Run them in order after Task 14
 
 ```bash
 cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
-DJANGO_SETTINGS_MODULE=backend.settings pytest tests/ --ignore=tests/stress 2>&1 | tail -20
+DJANGO_SETTINGS_MODULE=backend.settings_test pytest tests/ --ignore=tests/stress 2>&1 | tail -20
 ```
 
 Expected: pass rate is at least the same as the pre-branch baseline. New tests added (`team_estimator_test.py`, `confirm_team_test.py`) all pass.
