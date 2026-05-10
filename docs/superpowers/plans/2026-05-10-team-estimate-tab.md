@@ -501,6 +501,14 @@ yields empty roles + error string in team_estimate_end."
 
 ### Task 3: Rewrite `confirm_team` view + tests
 
+> **⚠️ Plan drift (recorded after implementation):** the snippets below had 5 model-field hallucinations that the implementer caught and fixed. Authoritative implementation is commits `5752584d` (initial) + `bbd2a38a` (review polish). Drift notes:
+> 1. `TeamMember` model has NO `template` / `order` / `tenant` fields (verified `api/models.py:637-674`). `template=` belongs on `Agent.objects.create(...)` (Agent has `template` at `api/models.py:126`). The OLD `confirm_team` already followed this pattern; new code does too.
+> 2. `Requirement` has no `requirement_id` field; use `id` (DB PK) and `str()` it to match the team_estimator tool-schema array-of-string contract.
+> 3. `Conversation.project` reverse FK is `conversations` (plural, not Django default `conversation_set`).
+> 4. `TenantQuerySetMixin` returns `qs.none()` when `request.tenant=None`. Tests need `patch.object(ProjectViewSet, 'get_queryset', lambda self: Project.objects.all())` per-test bypass.
+> 5. Test fixture must create the Requirements FIRST then assemble `team_plan` referring to their IDs (not the other way around).
+> Additionally: response shape is now bare `[TeamMemberSerializer.data]` (intentional; frontend Task 12 updates the consumer in the same branch). `project.phase` and `project.member_count` are deliberately not updated here — `phase` gets re-set by `execute_project_a2a` (`orchestration/tasks.py:665`); `member_count` is a `SerializerMethodField` that recomputes on read (`api/serializers.py:263`).
+
 **Files:**
 - Modify: `backend/api/views.py:383`
 - Create: `backend/tests/confirm_team_test.py`
