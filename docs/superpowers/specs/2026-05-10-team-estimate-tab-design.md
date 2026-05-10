@@ -82,7 +82,7 @@
 
 ## 6. 后端改动详细
 
-### 6.1 新增:`backend/chat/team_estimator.py`
+### 6.1 新增:`backend/api/team_estimator.py`
 
 > **来源**:本节 schema 与 prompt 全部新写,无既有代码可复用。
 
@@ -171,7 +171,7 @@ def estimate_team(requirements: list[dict[str, Any]]) -> dict[str, Any]:
 
 ```python
 # After requirements_final: estimate team roles for in-stream preview.
-from chat.team_estimator import estimate_team
+from api.team_estimator import estimate_team
 
 pub('team_estimate_start', {'message': 'Estimating team composition...'})
 
@@ -297,7 +297,7 @@ def confirm_team(self, request, pk=None):
 | `backend/execution/suggest_agents.py` | 整个文件(1101 行) |
 | `backend/backend/urls.py:75` | `path('api/v1/projects/<int:project_id>/suggest-agents-stream/', SuggestAgentsStreamView.as_view(), name='project-suggest-agents-stream')` 一行 |
 | `backend/execution/views.py` | `SuggestAgentsStreamView` 类 + 顶部 `from .suggest_agents_stream import suggest_agents_stream` import + 任何 `_compute_parent_requirement_indices` 旧引用(若 estimator 不需要) |
-| `backend/execution/tasks.py:1626` | `from execution.suggest_agents_stream import _compute_parent_requirement_indices` — 若 `tasks.py` 仍需要这个工具,迁移到新文件 `chat/team_estimator.py` 或 `execution/_dep_indices.py`,避免随 suggest_agents_stream 一起被删 |
+| `backend/execution/tasks.py:1626` | `from execution.suggest_agents_stream import _compute_parent_requirement_indices` — 若 `tasks.py` 仍需要这个工具,迁移到新文件 `execution/_dep_indices.py`,避免随 suggest_agents_stream 一起被删 |
 
 > **风险**:`_compute_parent_requirement_indices` 在 `execution/tasks.py:1626` 有引用。实施前先 grep 全部使用点,迁移到独立小文件后再删 `suggest_agents_stream.py`。
 
@@ -533,7 +533,7 @@ export async function confirmTeam(
 
 | 阶段 | 项目 | 检查 |
 |---|---|---|
-| 单元测试 | `backend/chat/team_estimator.py` | mock LLM 调用,验证空输入 / 空输出 / 正常输出 / parse 错误四种情况 |
+| 单元测试 | `backend/api/team_estimator.py` | mock LLM 调用,验证空输入 / 空输出 / 正常输出 / parse 错误四种情况 |
 | 单元测试 | `backend/api/views.py:confirm_team` | 验证 team_plan 为空走兜底、有数据走正常流、Conversation 关联正确 |
 | 集成测试 | `chat_stream_task` end-to-end | mock LLM,跑一次完整 chat-stream,验证 SSE 事件序列 + Project.team_plan 落库正确 |
 | 单元测试 | `RequirementsLayout` | 三个 tab 切换、角色卡渲染、estimator loading/error 状态 |
