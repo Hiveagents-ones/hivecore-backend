@@ -1066,6 +1066,41 @@ def chat_stream_task(
                     len(_requirements_created), len(_requirements_updated), conversation_id,
                 )
 
+                # ── new: estimate team and pub three events ──
+                from api.team_estimator import estimate_team
+                from api.models import Project
+
+                pub('team_estimate_start', {
+                    'message': 'Estimating team composition...',
+                })
+
+                all_saved = _requirements_created + _requirements_updated
+                estimator_input = [
+                    {"id": r['id'], "content": r['content']}
+                    for r in all_saved
+                ]
+                estimate = estimate_team(estimator_input)
+                roles = estimate.get('roles', [])
+
+                for idx, role in enumerate(roles):
+                    pub('role_estimate', {
+                        'role': role,
+                        'index': idx,
+                        'total': len(roles),
+                    })
+
+                team_project = Project.objects.filter(
+                    main_conversation=conversation,
+                ).first()
+                if team_project is not None:
+                    team_project.team_plan = roles
+                    team_project.save(update_fields=['team_plan', 'updated_at'])
+
+                pub('team_estimate_end', {
+                    'role_count': len(roles),
+                    'error': estimate.get('error', ''),
+                })
+
             elif event['type'] == 'done':
                 t_stream_done = time.monotonic()
                 logger.info(
