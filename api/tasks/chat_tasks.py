@@ -1079,7 +1079,10 @@ def chat_stream_task(
                     {"id": r['id'], "content": r['content']}
                     for r in all_saved
                 ]
-                estimate = estimate_team(estimator_input)
+                if estimator_input:
+                    estimate = estimate_team(estimator_input)
+                else:
+                    estimate = {"roles": [], "error": ""}
                 roles = estimate.get('roles', [])
 
                 for idx, role in enumerate(roles):
