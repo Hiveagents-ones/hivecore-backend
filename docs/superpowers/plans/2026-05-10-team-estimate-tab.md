@@ -1770,6 +1770,12 @@ the in-stream team_estimator covers that responsibility now."
 
 ### Task 13: Delete `TeamFormTree` directory + route + sidebar nav
 
+> **⚠️ Plan drift recorded after implementation (commit `e3e165b`):**
+> - **Scale**: actual deletion was 27 files / -7898 lines (plan estimated 5 files / 2510 lines).
+> - **References**: 8 reference sites in production code, not 4. Extra references found by implementer's grep: `pages/HomeV2/modules/tabs/TeamTab.tsx` (dead code wrapping `<TeamFormTree hideBottomToolbar />`, `visibleWhen: () => false`), `pages/MonitoringPage/MonitoringPage.tsx` (`SlotCardData` type import → changed to `unknown[]`), `pages/index.ts` (re-export), `pages/OverviewHistory/OverviewHistory.tsx` (`team_building` phase navigate target).
+> - **navigate target choice**: implementer changed `navigate("/teamFormTree", ...)` to `navigate("/?projectId=...", ...)` (NOT `/monitoring` as plan suggested). Reason: when navigating from sidebar / OverviewHistory in `team_building` phase, there is no monitoring data yet — the team-building activity now lives on the requirements page (in-stream team tab), so the home page is the right destination.
+> - **TypeScript verification command**: this monorepo uses project references (`tsconfig.json` has `"files": []`), so plain `tsc --noEmit` returns exit 0 even on real errors. **Use `tsc -b --noEmit` (note the `-b`) for actual type-checking.** Plan's Step 6 / Task 14 verification commands need this fix.
+
 **Files:**
 - Delete: `frontend/src/components/TeamFormTree/` (entire directory)
 - Modify: `frontend/src/components/index.ts`
