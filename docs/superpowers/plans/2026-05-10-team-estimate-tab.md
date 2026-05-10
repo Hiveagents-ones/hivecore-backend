@@ -999,22 +999,53 @@ Celery task obsolete. Also remove SuggestAgentsRequestSerializer."
 
 ---
 
-### Task 7: Delete `suggest_agents_stream.py` and `suggest_agents.py`
+### Task 7: Delete `suggest_agents_stream.py` + `suggest_agents.py` + downstream sync views
+
+> **⚠️ Plan scope expanded after Task 6 spec review (2026-05-10):** The Task 6 spec reviewer found that `SuggestAgentsView` (`execution/views.py:733-789`) and `RankAgentsView` (`execution/views.py:850-915`) both import from `execution.suggest_agents`. Deleting `suggest_agents.py` without removing these two views first would cause ImportError at module load. Since the user-stated goal is to remove the entire library-matching concept (agents are templates+skills now, library matching is meaningless), Task 7 now also deletes these two views, their URL routes, and their request/response serializers. Frontend Task 12 will independently delete `suggestAgents` / `suggestAgentsEnhanced` consumers in the same branch.
 
 **Files:**
 - Delete: `backend/execution/suggest_agents_stream.py`
 - Delete: `backend/execution/suggest_agents.py`
+- Modify: `backend/execution/views.py` — delete `SuggestAgentsView` (lines ~733-789) AND `RankAgentsView` (lines ~850-915, verify with grep)
+- Modify: `backend/backend/urls.py` — delete `/api/v1/projects/<int:project_id>/suggest-agents/` route AND any `rank-agents` route + `SuggestAgentsView` / `RankAgentsView` imports
+- Modify: `backend/execution/serializers.py` — delete `SuggestAgentsRequestSerializer`, `SuggestAgentsResponseSerializer`, `RankAgentsRequestSerializer`, `RankAgentsResponseSerializer` if present
 
-- [ ] **Step 1: Verify no remaining imports**
+- [ ] **Step 1: Locate the two surviving views and their dependencies**
+
+```bash
+cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
+grep -n "^class SuggestAgentsView\|^class RankAgentsView\|^class \|^def " execution/views.py | head -40
+grep -n "from execution.suggest_agents\|import execution.suggest_agents\|from .suggest_agents" --include="*.py" -r 2>/dev/null
+grep -n "SuggestAgentsView\|RankAgentsView\|suggest-agents/\|rank-agents/" backend/urls.py
+grep -n "SuggestAgentsRequestSerializer\|SuggestAgentsResponseSerializer\|RankAgentsRequestSerializer\|RankAgentsResponseSerializer" execution/serializers.py
+```
+
+Expected: only `SuggestAgentsView` / `RankAgentsView` in `execution/views.py` import from `execution/suggest_agents`. URL routes for both views in `backend/urls.py`. Several serializers in `execution/serializers.py`.
+
+- [ ] **Step 1.5: Delete `SuggestAgentsView` + `RankAgentsView` + URL routes + serializers**
+
+a. Find exact line ranges for the two view classes (use grep output from Step 1). Delete each class with `sed -i '' 'X,Yd'` or via Edit tool.
+
+b. In `backend/urls.py`: delete the route lines for `suggest-agents/` (NOT `suggest-agents-stream/` — that was already deleted in Task 6) and `rank-agents/` if present. Also remove `SuggestAgentsView` and `RankAgentsView` from any `from execution.views import (...)` import block.
+
+c. In `execution/serializers.py`: delete the four serializer classes if present.
+
+d. Verify clean:
+```bash
+grep -rn "SuggestAgentsView\|RankAgentsView\|suggest-agents/\|rank-agents/" --include="*.py" 2>/dev/null
+```
+Expected: zero matches in production code (test files referencing them must also be checked — flag if any test file still imports them).
+
+- [ ] **Step 2: Verify no remaining imports of suggest_agents.py**
 
 ```bash
 cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
 grep -rn "from execution.suggest_agents\|import execution.suggest_agents\|from .suggest_agents" --include="*.py" 2>/dev/null
 ```
 
-Expected: no matches (all consumers were deleted in Tasks 5–6).
+Expected: zero matches (all consumers deleted in Tasks 5, 6, and Step 1.5 of Task 7).
 
-- [ ] **Step 2: Delete the two files**
+- [ ] **Step 2.5: Delete the two files**
 
 ```bash
 cd /Users/prayer/yiju/backend/.worktrees/skills-on-demand
