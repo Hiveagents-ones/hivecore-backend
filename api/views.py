@@ -358,22 +358,16 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
     @extend_schema(
         summary="确认团队",
         description="""
-        从 suggest_agents 结果中确认团队成员。
+        基于 chat-stream 阶段产出的 Project.team_plan 确认团队。
 
-        该接口将：
-        1. 为 Metaso Agent（source_type='metaso'）创建 Agent 记录
-        2. 创建 TeamMember 记录，将 Agent 与项目关联
-        3. 将项目阶段更新为 'working'
+        该接口将:
+        1. 读取 Project.team_plan 中的角色(每条含 name / brief / assigned_requirement_ids)
+        2. 为每个角色创建一条 Agent + TeamMember 记录
+        3. team_plan 为空时退化为单个"通用工程师"承接所有需求
 
-        请求体：
+        请求体(可选):
         {
-            "selections": [
-                {
-                    "selected_type": "metaso",  // 或 "library"
-                    "metaso_agent": {...},      // 来自 suggest_agents
-                    "library_agent_id": 123     // 库中 Agent 的 DB ID
-                }
-            ]
+            "conversation_id": "<uuid>"
         }
         """,
         tags=["项目"],
@@ -393,6 +387,15 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
 
         Returns:
             ``[TeamMemberSerializer.data]`` with HTTP 200.
+
+        Note:
+            Does NOT write ``project.phase`` or ``project.member_count``.
+            Phase is set to "working" immediately after by
+            ``execute_project_a2a`` (``orchestration/tasks.py:665``);
+            ``member_count`` is a ``SerializerMethodField`` that
+            recomputes from ``team_members.count()`` on every read
+            (``api/serializers.py:263``), so the DB column doesn't
+            need refresh here.
         """
         import uuid
         from django.db import transaction
@@ -427,7 +430,6 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                 "assigned_requirement_ids": all_req_ids,
             }]
 
-        created_agents = []
         team_members = []
 
         with transaction.atomic():
@@ -465,7 +467,6 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     tenant=tenant,
                     template=_infer_template_from_name(role_name),
                 )
-                created_agents.append(agent)
 
                 # NOTE: TeamMember has no `template` or `order` field
                 # (verified api/models.py:637). Template lives on Agent.
