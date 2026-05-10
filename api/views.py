@@ -381,191 +381,114 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
     )
     @action(detail=True, methods=["post"], url_path="confirm-team")
     def confirm_team(self, request, pk=None):
-        """Confirm team with selected agents from suggest_agents results.
+        """Confirm team based on Project.team_plan estimated during chat-stream.
 
-        This creates Agent records (for Metaso type) and TeamMember associations.
-        Knowledge bases are NOT built here - they are built lazily during execution.
+        Reads roles from ``Project.team_plan`` (populated by the in-stream
+        team_estimator). Falls back to a single "通用工程师" role owning all
+        requirements when team_plan is empty (estimator failed).
+
+        Body:
+            {"conversation_id": "<uuid>"}  # optional; used to maintain
+                                            # Conversation <-> Project link
+
+        Returns:
+            ``[TeamMemberSerializer.data]`` with HTTP 200.
         """
         import uuid
         from django.db import transaction
-        # Lazy import: execution.views.* lazy-imports api.models, so a top-level
-        # import here would cycle; function-scope is safe.
+        # Lazy import: execution.views.* lazy-imports api.models, so a
+        # top-level import here would cycle; function-scope is safe.
         from execution.views import _infer_template_from_name
 
         project = self.get_object()
-        selections = request.data.get("selections", [])
         conversation_id = request.data.get("conversation_id")
-
-        if not selections:
-            from core._exceptions import BusinessError
-            raise BusinessError(4990003)  # SYS: resource not found
-
-        # Get tenant from request (for Metaso agents)
         tenant = getattr(request, 'tenant', None)
+
+        roles = project.team_plan or []
+        # Detect old-schema entries (had `role` / `library_agent` etc.); treat
+        # as empty so we go through the fallback path on legacy projects.
+        roles = [r for r in roles if isinstance(r, dict) and r.get("name")]
+
+        if not roles:
+            # CRITICAL: the reverse-FK accessor for Conversation -> Project is
+            # `conversations` (plural), NOT `conversation_set`. Verified in
+            # api/models.py:399 (Conversation.project related_name="conversations").
+            # Requirement has no `requirement_id` field; use `id` (DB PK) and
+            # stringify so downstream consumers (which expect string IDs from
+            # team_estimator's tool schema) see a uniform shape.
+            all_req_ids = [
+                str(rid) for rid in Requirement.objects
+                .filter(conversation__in=project.conversations.all())
+                .values_list('id', flat=True)
+            ]
+            roles = [{
+                "name": "通用工程师",
+                "brief": "负责完成所有需求",
+                "assigned_requirement_ids": all_req_ids,
+            }]
 
         created_agents = []
         team_members = []
 
         with transaction.atomic():
-            # Clear existing team members if re-confirming
             project.team_members.all().delete()
 
-            for idx, selection in enumerate(selections):
-                selected_type = selection.get("selected_type", "metaso")
+            for idx, role in enumerate(roles):
+                agent_no = f"Agent-{project.id}-{idx + 1}-{uuid.uuid4().hex[:6]}"
+                runtime_id = f"metaso_{uuid.uuid4().hex[:8]}"
+                role_name = role["name"]
+                role_brief = role.get("brief", "")
+                assigned_req_ids = role.get("assigned_requirement_ids", [])
 
-                if selected_type == "metaso":
-                    # Create new Metaso Agent record
-                    metaso_spec = selection.get("metaso_agent", {})
-                    if not metaso_spec:
-                        continue
+                agent = Agent.objects.create(
+                    name=role_name,
+                    agent_no=agent_no,
+                    duty=role_brief,
+                    detail=role_brief,
+                    source_type=Agent.SourceType.METASO,
+                    runtime_agent_id=runtime_id,
+                    knowledge_collection=runtime_id.replace("-", "_"),
+                    knowledge_initialized=False,
+                    profile_json={
+                        "tags": [],
+                        "domains": [],
+                        "system_prompt": "",
+                        "search_query": "",
+                        "assigned_requirements": assigned_req_ids,
+                        "priority": "medium",
+                        "mcp_configs": [],
+                        "skills_search_queries": [],
+                        "skill_ids": [],
+                    },
+                    tags=[],
+                    domains=[],
+                    tenant=tenant,
+                    template=_infer_template_from_name(role_name),
+                )
+                created_agents.append(agent)
 
-                    # Generate unique agent_no
-                    agent_no = f"Agent-{project.id}-{idx + 1}-{uuid.uuid4().hex[:6]}"
-
-                    # Extract fields from metaso_spec
-                    runtime_id = metaso_spec.get("agent_id", f"metaso_{uuid.uuid4().hex[:8]}")
-                    name = metaso_spec.get("name", "Metaso Agent")
-                    description = metaso_spec.get("description", "")
-                    tags = metaso_spec.get("tags", metaso_spec.get("skills", []))
-                    domains = metaso_spec.get("domains", [])
-                    system_prompt = metaso_spec.get("system_prompt", "")
-                    search_query = metaso_spec.get("search_query", "")
-
-                    # Extract MCP configs if provided
-                    mcp_configs = metaso_spec.get("mcp_configs", [])
-
-                    # Create Agent record (knowledge_initialized=False)
-                    agent = Agent.objects.create(
-                        name=name,
-                        agent_no=agent_no,
-                        duty=metaso_spec.get("role", description[:100] if description else name),
-                        detail=description,
-                        source_type=Agent.SourceType.METASO,
-                        runtime_agent_id=runtime_id,
-                        knowledge_collection=runtime_id.replace("-", "_"),
-                        knowledge_initialized=False,  # Will be built during execution
-                        profile_json={
-                            "tags": tags,
-                            "domains": domains,
-                            "system_prompt": system_prompt,
-                            "search_query": search_query,
-                            "assigned_requirements": metaso_spec.get("assigned_requirements", []),
-                            "priority": metaso_spec.get("priority", "medium"),
-                            "mcp_configs": mcp_configs,
-                            "skills_search_queries": metaso_spec.get("skills_search_queries", []),
-                            "skill_ids": metaso_spec.get("skill_ids", []),
-                        },
-                        tags=tags,
-                        domains=domains,
-                        tenant=tenant,
-                        template=_infer_template_from_name(name),
-                    )
-                    created_agents.append(agent)
-
-                elif selected_type == "library":
-                    # Clone library Agent for this project (project-scoped)
-                    library_agent_id = selection.get("library_agent_id")
-                    if not library_agent_id:
-                        continue
-
-                    try:
-                        source_agent = Agent.objects.get(id=library_agent_id)
-                    except Agent.DoesNotExist:
-                        continue
-
-                    # Use metaso_agent spec (from suggest_agents) if provided,
-                    # otherwise fall back to source agent's existing profile.
-                    metaso_spec = selection.get("metaso_agent", {})
-                    role = selection.get("role", source_agent.duty or source_agent.name)
-                    runtime_id = f"metaso_{uuid.uuid4().hex[:8]}"
-
-                    new_tags = metaso_spec.get("tags", source_agent.tags or [])
-                    new_domains = metaso_spec.get("domains", source_agent.domains or [])
-
-                    agent = Agent.objects.create(
-                        name=source_agent.name,
-                        agent_no=f"Agent-{project.id}-{idx + 1}-{uuid.uuid4().hex[:6]}",
-                        duty=role,
-                        detail=metaso_spec.get("description", source_agent.detail),
-                        avatar=source_agent.avatar,
-                        source_type=Agent.SourceType.METASO,
-                        runtime_agent_id=runtime_id,
-                        knowledge_collection=runtime_id.replace("-", "_"),
-                        knowledge_initialized=False,
-                        profile_json={
-                            "tags": new_tags,
-                            "domains": new_domains,
-                            "system_prompt": metaso_spec.get(
-                                "system_prompt",
-                                source_agent.profile_json.get("system_prompt", ""),
-                            ),
-                            "search_query": metaso_spec.get(
-                                "search_query",
-                                source_agent.profile_json.get("search_query", ""),
-                            ),
-                            "assigned_requirements": metaso_spec.get(
-                                "assigned_requirements", [],
-                            ),
-                            "priority": metaso_spec.get("priority", "medium"),
-                            "mcp_configs": metaso_spec.get(
-                                "mcp_configs",
-                                source_agent.profile_json.get("mcp_configs", []),
-                            ),
-                            "skills_search_queries": metaso_spec.get(
-                                "skills_search_queries",
-                                source_agent.profile_json.get("skills_search_queries", []),
-                            ),
-                            "skill_ids": metaso_spec.get(
-                                "skill_ids",
-                                source_agent.profile_json.get("skill_ids", []),
-                            ),
-                            "source_agent_id": source_agent.id,
-                        },
-                        tags=new_tags,
-                        domains=new_domains,
-                        tenant=tenant,
-                        template=_infer_template_from_name(source_agent.name),
-                    )
-                    created_agents.append(agent)
-
-                else:
-                    continue
-
-                # Create TeamMember association
-                role = selection.get("role", agent.duty or agent.name)
-                member = TeamMember.objects.create(
+                # NOTE: TeamMember has no `template` or `order` field
+                # (verified api/models.py:637). Template lives on Agent.
+                tm = TeamMember.objects.create(
                     project=project,
                     agent=agent,
-                    role=role,
+                    role=role_name,
                     status=TeamMember.MemberStatus.AWAIT,
-                    time_spent="0mins",
-                    cost=0,
-                    progress=0,
-                    progress_total=100,
                 )
-                team_members.append(member)
+                team_members.append(tm)
 
-            # Update project
-            project.phase = Project.Phase.WORKING
-            project.member_count = len(team_members)
-            update_fields = ["phase", "member_count", "updated_at"]
-
-            # Set main_conversation if provided and not already set
             if conversation_id and not project.main_conversation_id:
                 try:
                     conv = Conversation.objects.get(id=conversation_id)
                     project.main_conversation = conv
-                    update_fields.append("main_conversation")
+                    project.save(update_fields=['main_conversation', 'updated_at'])
                 except Conversation.DoesNotExist:
                     pass
 
-            project.save(update_fields=update_fields)
-
-        return Response({
-            "message": f"Team confirmed with {len(team_members)} members ({len(created_agents)} new Metaso agents)",
-            "team_members": TeamMemberSerializer(team_members, many=True).data,
-            "created_agent_ids": [a.id for a in created_agents],
-        }, status=status.HTTP_200_OK)
+        return Response(
+            TeamMemberSerializer(team_members, many=True).data,
+            status=status.HTTP_200_OK,
+        )
 
 
 @extend_schema_view(
