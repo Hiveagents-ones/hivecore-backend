@@ -1541,7 +1541,7 @@ implicit_requirements：
                         "请立即调用 feature_decisions 工具。"
                     )
                     # Get text from response for history
-                    if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+                    if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow', 'dashscope'):
                         assistant_text = "".join(
                             block.text for block in response.content if block.type == "text"
                         )
@@ -1553,7 +1553,7 @@ implicit_requirements：
                 else:
                     logger.warning(f"[chat] No requirements found after {max_retries + 1} attempts")
                     # Return what we have
-                    if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+                    if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow', 'dashscope'):
                         response_text = "".join(
                             block.text for block in response.content if block.type == "text"
                         )
@@ -1829,7 +1829,7 @@ implicit_requirements：
 
         try:
             # Stream response with Tool Use + agentic design-query loop
-            if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+            if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow', 'dashscope'):
                 # Anthropic API with Tool Use
                 system_message = messages[0]['content'] if messages and messages[0]['role'] == 'system' else ''
                 api_messages = [m for m in messages if m['role'] != 'system']
@@ -2485,7 +2485,7 @@ implicit_requirements：
         reply_model = self._get_reply_model()
 
         try:
-            if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+            if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow', 'dashscope'):
                 with client.messages.stream(
                     model=reply_model,
                     system=system_message,
@@ -2549,7 +2549,7 @@ implicit_requirements：
 
         for loop_idx in range(_MAX_LOOPS):
             try:
-                if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+                if provider in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow', 'dashscope'):
                     resp = client.messages.create(
                         model=self._model,
                         system=req_system,
@@ -2690,7 +2690,7 @@ implicit_requirements：
         if client is None:
             return {"requirement_operations": [], "error": "LLM not configured"}
 
-        if provider not in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+        if provider not in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow', 'dashscope'):
             # 非 Anthropic 兼容 provider:走非流式 fallback
             # (与 requirement_generate_streaming 一致)
             # TODO(Task 4): requirement_generate 返回旧字段 shape (含
@@ -2878,7 +2878,7 @@ implicit_requirements：
         if client is None:
             return {}
 
-        if provider not in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow'):
+        if provider not in ('zhipu-anthropic', 'minimax', 'anthropic', 'siliconflow', 'dashscope'):
             return {}
 
         bp_system = system_message + (
