@@ -368,8 +368,8 @@ class Project(models.Model):
     team_plan = models.JSONField(
         default=list,
         blank=True,
-        verbose_name="Team plan from suggest-agents",
-        help_text="suggest-agents-stream 生成的团队推荐方案快照"
+        verbose_name="Team plan from team_estimator",
+        help_text="api.team_estimator 生成的角色快照: [{name, brief, assigned_requirement_ids}]"
     )
 
     created_at = models.DateTimeField(auto_now_add=True)
