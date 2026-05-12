@@ -134,6 +134,13 @@ class QuotaView(APIView):
             ),
             'credits_balance': tenant.credits_balance,
             'wallet_balance_cny': str(tenant.wallet_balance),
+            # Overdraft-aware balance fields (P2-T1).
+            # `has_balance` is the canonical "can start task?" gate that
+            # mirrors :pyattr:`Tenant.has_balance`, so frontend stops
+            # making its own (now-stale) "wallet > 0" judgement.
+            'overdraft_limit': f"{tenant.overdraft_limit:.2f}",
+            'available_balance_cny': f"{tenant.get_available_balance():.2f}",
+            'has_balance': tenant.has_balance,
             'subscription_expires_at': (
                 tenant.subscription_expires_at.isoformat()
                 if tenant.subscription_expires_at else None
