@@ -666,6 +666,21 @@ class TeamMember(models.Model):
     )
     is_dept_manager = models.BooleanField(default=False, verbose_name="Is department manager")
     is_qa = models.BooleanField(default=False, verbose_name="Is QA agent")
+    # P-G.1: persona — user-selected during 装配阶段 (HomeV2 team picker).
+    # Propagated to sidecar via AGENT_PERSONA env, consumed by
+    # executor._build_prompt as "## Persona" section.  Empty string =
+    # legacy V1 record (no persona chosen).
+    persona = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        verbose_name="Persona ID",
+        help_text=(
+            "User-selected persona identifier (P-G aspect 装配). Resolved "
+            "to full persona text by team_estimator and injected into "
+            "Claude Code system prompt."
+        ),
+    )
 
     class Meta:
         verbose_name = "Team Member"
