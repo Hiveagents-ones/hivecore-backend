@@ -142,6 +142,9 @@ def add_balance(
             f"credits: {tenant.credits_balance}"
         )
 
+        # Pull overdraft up to tier default if it has drifted (idempotent)
+        reconcile_overdraft(tenant)
+
         return txn
 
 
@@ -277,6 +280,10 @@ def grant_subscription_credits(
             f"[Wallet] Subscription grant: +{credits} credits to "
             f"tenant {tenant.id} (tier={tier}, months={months})"
         )
+
+        # Pull overdraft up to tier default if it has drifted (idempotent)
+        reconcile_overdraft(tenant)
+
         return txn
 
 
@@ -315,4 +322,45 @@ def grant_supporter_credits(tenant: "Tenant") -> "WalletTransaction":
         logger.info(
             f"[Wallet] Supporter grant: +{credits} credits to tenant {tenant.id}"
         )
+
+        # Pull overdraft up to tier default if it has drifted (idempotent)
+        reconcile_overdraft(tenant)
+
         return txn
+
+
+def reconcile_overdraft(tenant: "Tenant") -> bool:
+    """Pull overdraft_limit up to tier default if it is currently lower.
+
+    Idempotent: only raises, never lowers. Preserves manually-set high values
+    such as the 99999 admin override.
+
+    Args:
+        tenant (`Tenant`):
+            Tenant instance.
+
+    Returns:
+        `bool`:
+            True if overdraft_limit was changed, False otherwise.
+    """
+    from .models import Tenant
+
+    target = settings.WALLET_TIER_CONFIG.get(
+        tenant.effective_tier, {}
+    ).get("overdraft_limit", Decimal("0"))
+
+    if tenant.overdraft_limit >= target:
+        return False
+
+    with transaction.atomic():
+        locked = Tenant.objects.select_for_update().get(pk=tenant.pk)
+        if locked.overdraft_limit >= target:
+            return False
+        locked.overdraft_limit = target
+        locked.save(update_fields=["overdraft_limit", "updated_at"])
+        tenant.overdraft_limit = locked.overdraft_limit
+        logger.info(
+            f"[Wallet] reconcile_overdraft tenant {tenant.id} "
+            f"({tenant.effective_tier}): -> ¥{target}"
+        )
+        return True
