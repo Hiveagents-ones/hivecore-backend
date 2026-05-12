@@ -65,3 +65,24 @@ class ReconcileOverdraftCommandTest(TestCase):
         assert self.t_max.overdraft_limit == Decimal("20.00")
         assert self.t_admin.overdraft_limit == Decimal("99999")
         assert self.t_free.overdraft_limit == Decimal("0")
+
+    def test_apply_is_idempotent_on_rerun(self):
+        """Running --apply twice should result in 0 updates the second time."""
+        with self._patched_property():
+            # First run: should update 3 tenants (pro/supporter/max)
+            out1 = StringIO()
+            call_command("reconcile_overdraft", "--apply", stdout=out1)
+            assert "Updated 3 tenants" in out1.getvalue()
+
+            # Second run: all already at target, should update 0
+            out2 = StringIO()
+            call_command("reconcile_overdraft", "--apply", stdout=out2)
+            assert "Updated 0 tenants" in out2.getvalue()
+
+    def test_dry_run_and_apply_conflict_raises(self):
+        from django.core.management.base import CommandError
+        try:
+            call_command("reconcile_overdraft", "--dry-run", "--apply")
+            assert False, "expected CommandError"
+        except CommandError as e:
+            assert "conflict" in str(e).lower()

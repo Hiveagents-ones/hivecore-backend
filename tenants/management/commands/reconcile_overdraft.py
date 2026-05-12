@@ -9,7 +9,7 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
 
@@ -35,6 +35,11 @@ class Command(BaseCommand):
         from django.conf import settings
         from tenants.models import Tenant
 
+        if opts["dry_run"] and opts["apply"]:
+            raise CommandError(
+                "conflicting flags: --dry-run and --apply cannot both be set"
+            )
+
         tier_config = settings.WALLET_TIER_CONFIG
         apply_changes = opts["apply"]
 
@@ -58,8 +63,9 @@ class Command(BaseCommand):
             if t.overdraft_limit < target:
                 diffs.append((t, target))
 
+        verb = "Will update" if apply_changes else "would update"
         self.stdout.write(
-            f"Total tenants: {len(rows)}, would update: {len(diffs)}"
+            f"Total tenants: {len(rows)}, {verb}: {len(diffs)}"
         )
         for t, target in diffs[:10]:
             self.stdout.write(
@@ -73,7 +79,15 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING("dry-run: no DB writes"))
             return
 
-        backup_path.write_text(json.dumps(rows, indent=2, ensure_ascii=False))
+        try:
+            backup_path.write_text(
+                json.dumps(rows, indent=2, ensure_ascii=False)
+            )
+        except (IOError, OSError) as exc:
+            self.stderr.write(
+                f"DB UNTOUCHED -- backup write failed: {exc}"
+            )
+            return
         self.stdout.write(f"Backup written to {backup_path}")
 
         updated = 0
