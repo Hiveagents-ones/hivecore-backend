@@ -123,6 +123,8 @@ def build_multi_container_group(
             index=i,
             agent_id=cfg["agent_id"],
             role=cfg["role"],
+            template=cfg.get("template", ""),
+            persona=cfg.get("persona", ""),
             image=effective_agent_image,
             base_env=agent_base_env,
             cpu=agent_cpu,
@@ -260,6 +262,8 @@ def _build_agent_container(
     index: int,
     agent_id: str,
     role: str,
+    template: str = "",
+    persona: str = "",
     image: str,
     base_env: dict[str, str],
     cpu: float,
@@ -275,6 +279,12 @@ def _build_agent_container(
             Unique agent identifier injected as ``AGENT_ID``.
         role (`str`):
             Agent role injected as ``AGENT_ROLE``.
+        template (`str`, optional):
+            P-G躯壳模板 (code-frontend/code-backend/design/research). Injected
+            as ``AGENT_TEMPLATE``. Empty string when V1 caller has not migrated.
+        persona (`str`, optional):
+            User-selected persona identifier (P-G装配阶段). Injected as
+            ``AGENT_PERSONA``. Sidecar executor wraps it into the system prompt.
         image (`str`):
             Full container image URL.
         base_env (`dict[str, str]`):
@@ -313,10 +323,15 @@ def _build_agent_container(
     ]
 
     # ---- Env vars ----
+    # P-G note: AGENT_TEMPLATE / AGENT_PERSONA are always present (empty
+    # string when caller has not migrated) so sidecar can safely use
+    # ``os.environ.get("AGENT_TEMPLATE", "")`` without conditional logic.
     merged_env = {
         **base_env,
         "AGENT_ID": agent_id,
         "AGENT_ROLE": role,
+        "AGENT_TEMPLATE": template,
+        "AGENT_PERSONA": persona,
         "A2A_PORT": str(port),
         "WORKSPACE_DIR": "/workspace",
     }

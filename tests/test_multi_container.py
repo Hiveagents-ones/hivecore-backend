@@ -228,6 +228,47 @@ class TestAgentEnv:
         assert env_map.get("AGENT_ID") == "agent-0"
         assert env_map.get("A2A_PORT") == "8001"
 
+    def test_agent_env_includes_template_and_persona(self):
+        """P-G.1: AGENT_TEMPLATE and AGENT_PERSONA propagated from cfg."""
+        result = build_multi_container_group(
+            agent_configs=[
+                {
+                    "agent_id": "agent-0",
+                    "role": "frontend",
+                    "template": "code-frontend",
+                    "persona": "principled-react-engineer",
+                },
+            ],
+            orchestrator_image="orch:latest",
+            agent_image="agent:latest",
+            orchestrator_env={},
+            agent_base_env={},
+        )
+        agent0 = next(c for c in result["containers"] if c.name == "agent-0")
+        env_map = {e.key: e.value for e in agent0.environment_var}
+
+        assert env_map.get("AGENT_TEMPLATE") == "code-frontend"
+        assert env_map.get("AGENT_PERSONA") == "principled-react-engineer"
+
+    def test_agent_env_template_and_persona_default_empty(self):
+        """P-G.1: missing template/persona in cfg → env keys present but empty.
+
+        Sidecar code does ``os.environ.get("AGENT_TEMPLATE", "")`` so the env
+        var must always exist (empty string is fine) — never KeyError.
+        """
+        result = build_multi_container_group(
+            agent_configs=[{"agent_id": "agent-0", "role": "frontend"}],
+            orchestrator_image="orch:latest",
+            agent_image="agent:latest",
+            orchestrator_env={},
+            agent_base_env={},
+        )
+        agent0 = next(c for c in result["containers"] if c.name == "agent-0")
+        env_map = {e.key: e.value for e in agent0.environment_var}
+
+        assert env_map.get("AGENT_TEMPLATE") == ""
+        assert env_map.get("AGENT_PERSONA") == ""
+
 
 # ---------------------------------------------------------------------------
 # Orchestrator sidecar env tests
