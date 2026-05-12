@@ -1,0 +1,481 @@
+# -*- coding: utf-8 -*-
+"""Skills Creator — LLM-driven distillation of materials into a skill bundle.
+
+P-G.2 Task 3 — given user-uploaded materials already normalised to
+markdown (Task 2 :mod:`material_parser`) and a small metadata blob,
+ask an LLM to produce a Claude-conformant skill directory:
+
+::
+
+    {name}/
+    ├── SKILL.md                # frontmatter + body
+    ├── references/             # only if LLM kept any
+    │   └── *.md
+    ├── scripts/                # only if LLM extracted any
+    │   └── *.{py,sh,js,...}
+    └── templates/              # only if LLM extracted any
+        └── *
+
+The LLM is constrained to ``tool_use`` with a strict schema so the
+output is always parseable; ``thinking=disabled`` works around the
+v121-B SDK hang (see ``memory/v121_b_sdk_thinking_bug.md``).
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Public dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Material:
+    """One user-uploaded item, already markdown-normalised by Task 2."""
+
+    filename: str
+    content: str
+
+
+@dataclass
+class CreatorMetadata:
+    """Creator-supplied metadata about the skill being authored.
+
+    Free-form (not validated against the SkillRelease enum at this
+    layer) so the Creator can be reused for ephemeral / experimental
+    skills that bypass the formal registry.
+    """
+
+    name: str
+    description_hint: str = ""
+    intended_templates: list[str] = field(default_factory=list)
+    hivecore_type: str = "knowledge"
+    hivecore_tier: str = "workshop"
+
+
+# ---------------------------------------------------------------------------
+# LLM contract
+# ---------------------------------------------------------------------------
+
+
+_TOOL: dict[str, Any] = {
+    "name": "emit_skill_bundle",
+    "description": (
+        "Emit a Claude-conformant skill bundle. The caller will wrap "
+        "skill_md_body in YAML frontmatter and write subdirectories "
+        "for references/scripts/templates only when their list is "
+        "non-empty."
+    ),
+    "input_schema": {
+        "type": "object",
+        "required": ["description", "skill_md_body"],
+        "properties": {
+            "description": {
+                "type": "string",
+                "description": (
+                    "One short imperative sentence that goes into the "
+                    "SKILL.md frontmatter `description` field. Must "
+                    "begin with 'Use when ...' or 'Use ... when ...' "
+                    "and contain trigger keywords — Claude uses this "
+                    "for progressive disclosure."
+                ),
+            },
+            "skill_md_body": {
+                "type": "string",
+                "description": (
+                    "The markdown body of SKILL.md, AFTER frontmatter. "
+                    "Distil the user's materials into a focused, "
+                    "actionable guide; do NOT include the '---' "
+                    "frontmatter delimiters or the `name`/`description` "
+                    "fields — the caller adds those."
+                ),
+            },
+            "references": {
+                "type": "array",
+                "description": (
+                    "Original-source material worth preserving for "
+                    "lazy-loaded reference. Each item becomes a file "
+                    "under references/. Use this for long-form content "
+                    "the LLM should re-read on demand (e.g. API specs, "
+                    "lookup tables). Leave empty if the body already "
+                    "captures everything."
+                ),
+                "items": {
+                    "type": "object",
+                    "required": ["filename", "content"],
+                    "properties": {
+                        "filename": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                },
+            },
+            "scripts": {
+                "type": "array",
+                "description": (
+                    "Executable helpers extracted from the materials. "
+                    "Each item becomes a file under scripts/ with "
+                    "exec bit set. Include only when there's a clearly "
+                    "runnable artefact (e.g. a CLI, a build script)."
+                ),
+                "items": {
+                    "type": "object",
+                    "required": ["filename", "content"],
+                    "properties": {
+                        "filename": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                },
+            },
+            "templates": {
+                "type": "array",
+                "description": (
+                    "Sample / template files. Each becomes a file "
+                    "under templates/. Use for boilerplate the LLM "
+                    "should copy then modify (config files, "
+                    "scaffolding)."
+                ),
+                "items": {
+                    "type": "object",
+                    "required": ["filename", "content"],
+                    "properties": {
+                        "filename": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                },
+            },
+        },
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Prompt construction
+# ---------------------------------------------------------------------------
+
+
+_SYSTEM = (
+    "You are the HiveCore Skills Creator. Your job is to distill "
+    "user-uploaded materials into a Claude-conformant skill bundle.\n\n"
+    "Claude skill convention:\n"
+    "- SKILL.md frontmatter has `name`, `description` (caller adds these).\n"
+    "- The body is the guide an agent reads when the description matches.\n"
+    "- references/ holds long-form sources for lazy re-reading.\n"
+    "- scripts/ holds executable helpers (one file per tool).\n"
+    "- templates/ holds boilerplate the agent copies and modifies.\n\n"
+    "Guidelines:\n"
+    "- Keep `description` to one sentence with a clear trigger.\n"
+    "- The body should be opinionated and actionable; avoid pasting "
+    "  raw materials wholesale into the body — that's what references/ "
+    "  is for.\n"
+    "- Only include references / scripts / templates when they add "
+    "  value; leave the array empty otherwise.\n"
+    "- File names must be safe relative paths (no '..', no leading '/')."
+)
+
+
+def build_prompt(
+    materials: list[Material], metadata: CreatorMetadata,
+) -> str:
+    """Format a user-side prompt embedding metadata + all materials.
+
+    Args:
+        materials (`list[Material]`):
+            Markdown-normalised user uploads.
+        metadata (`CreatorMetadata`):
+            Skill identity (name, description hint, target templates,
+            HiveCore type / tier).
+
+    Returns:
+        `str`:
+            A single user message with metadata header followed by all
+            materials, each preceded by its filename.
+    """
+    header = (
+        f"# Skill to author\n\n"
+        f"- name: {metadata.name}\n"
+        f"- description hint: {metadata.description_hint or '(none — infer from materials)'}\n"
+        f"- intended templates: {', '.join(metadata.intended_templates) or '(any)'}\n"
+        f"- hivecore_type: {metadata.hivecore_type}\n"
+        f"- hivecore_tier: {metadata.hivecore_tier}\n\n"
+    )
+
+    if not materials:
+        body = (
+            f"## Materials\n\n"
+            f"(none provided — base the skill on the description hint "
+            f"and your domain knowledge)\n"
+        )
+    else:
+        chunks = [f"## Materials ({len(materials)} items)\n"]
+        for m in materials:
+            chunks.append(f"### `{m.filename}`\n\n{m.content}\n")
+        body = "\n".join(chunks)
+
+    instruction = (
+        "\n## Task\n\n"
+        "Emit a skill bundle via the `emit_skill_bundle` tool. "
+        "Decide what belongs in the body vs references/scripts/templates."
+    )
+
+    return header + body + instruction
+
+
+# ---------------------------------------------------------------------------
+# Filename sanitisation
+# ---------------------------------------------------------------------------
+
+
+_UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._\-/]")
+
+
+def _safe_relative(name: str) -> str | None:
+    """Sanitise an LLM-provided filename or return ``None`` to reject.
+
+    Rules:
+    * No absolute paths.
+    * No ``..`` components.
+    * No non-ASCII / control / shell-meta characters.
+    * No empty name.
+
+    Returns the normalised relative path or ``None`` if the input is
+    irrecoverable (caller skips the entry and logs a warning).
+    """
+    if not name:
+        return None
+    # Strip leading separators — the LLM occasionally prefixes "/".
+    cleaned = name.lstrip("/\\")
+    if not cleaned or cleaned.startswith("."):
+        return None
+    if ".." in cleaned.split("/"):
+        return None
+    if _UNSAFE_FILENAME_RE.search(cleaned):
+        return None
+    return cleaned
+
+
+# ---------------------------------------------------------------------------
+# Frontmatter assembly
+# ---------------------------------------------------------------------------
+
+
+def _frontmatter(metadata: CreatorMetadata, description: str) -> str:
+    """Build a YAML frontmatter block for SKILL.md.
+
+    Includes name/description (Claude required) plus HiveCore tags
+    (hivecore_type, hivecore_tier, for_templates) that downstream
+    Composer logic consumes for tier derivation.
+    """
+    lines = [
+        "---",
+        f"name: {metadata.name}",
+        f"description: {description}",
+        f"hivecore_type: {metadata.hivecore_type}",
+        f"hivecore_tier: {metadata.hivecore_tier}",
+    ]
+    if metadata.intended_templates:
+        lines.append("for_templates:")
+        for t in metadata.intended_templates:
+            lines.append(f"  - {t}")
+    else:
+        lines.append("for_templates: []")
+    lines.append("---")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Creator
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SkillsCreator:
+    """Drives the Skills Creator LLM and writes the resulting bundle to disk.
+
+    Args:
+        client:
+            An Anthropic-compatible client instance (e.g. built via
+            ``orchestration._coupling_estimator._llm_client_and_model``
+            for production, or a ``MagicMock`` for tests).
+        model:
+            Model identifier (e.g. ``"qwen3.5-plus"``).
+        max_tokens:
+            Per-request output cap.  10K is enough for a long SKILL.md
+            with several references; bump if the LLM truncates.
+    """
+
+    client: Any
+    model: str
+    max_tokens: int = 10_000
+
+    def create_bundle(
+        self,
+        *,
+        materials: list[Material],
+        metadata: CreatorMetadata,
+        output_root: str,
+    ) -> str:
+        """Generate the skill bundle directory.
+
+        Args:
+            materials (`list[Material]`):
+                Markdown-normalised user uploads.
+            metadata (`CreatorMetadata`):
+                Skill identity + HiveCore tags.
+            output_root (`str`):
+                Parent directory where the ``{name}/`` bundle dir is
+                written.  Caller is responsible for creating /
+                cleaning it.
+
+        Returns:
+            `str`:
+                Absolute path to the newly-created bundle directory.
+
+        Raises:
+            RuntimeError: If the LLM did not return a ``tool_use``
+                block (likely a prompt or model misconfiguration).
+        """
+        prompt = build_prompt(materials, metadata)
+        logger.info(
+            "[skills-creator] model=%s name=%s materials=%d",
+            self.model, metadata.name, len(materials),
+        )
+
+        t0 = time.time()
+        resp = self.client.messages.create(
+            model=self.model,
+            max_tokens=self.max_tokens,
+            tools=[_TOOL],
+            tool_choice={"type": "tool", "name": "emit_skill_bundle"},
+            # v121-B SDK bug — qwen models hang when thinking is on and
+            # tool_choice is set.  See memory: v121_b_sdk_thinking_bug.md.
+            thinking={"type": "disabled"},
+            system=_SYSTEM,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        elapsed = time.time() - t0
+
+        bundle_data: dict[str, Any] | None = None
+        for block in resp.content:
+            if getattr(block, "type", None) == "tool_use":
+                bundle_data = dict(block.input)
+                break
+
+        if bundle_data is None:
+            raise RuntimeError(
+                f"LLM did not return tool_use block: "
+                f"content_types={[type(b).__name__ for b in resp.content]}"
+            )
+
+        logger.info(
+            "[skills-creator] name=%s elapsed=%.1fs in=%d out=%d",
+            metadata.name, elapsed,
+            getattr(resp.usage, "input_tokens", 0),
+            getattr(resp.usage, "output_tokens", 0),
+        )
+
+        return self._write_bundle(bundle_data, metadata, output_root)
+
+    # ------------------------------------------------------------------
+    # Bundle writing (no LLM here — purely deterministic)
+    # ------------------------------------------------------------------
+
+    def _write_bundle(
+        self,
+        bundle: dict[str, Any],
+        metadata: CreatorMetadata,
+        output_root: str,
+    ) -> str:
+        """Persist the LLM-emitted bundle dict to disk."""
+        safe_name = _safe_relative(metadata.name)
+        if safe_name is None:
+            raise ValueError(
+                f"skill name {metadata.name!r} contains unsafe characters"
+            )
+
+        bundle_dir = Path(output_root) / safe_name
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+
+        # SKILL.md = frontmatter + body
+        description = bundle.get("description", "").strip()
+        body = bundle.get("skill_md_body", "").strip()
+        skill_md = bundle_dir / "SKILL.md"
+        skill_md.write_text(
+            _frontmatter(metadata, description) + "\n\n" + body + "\n",
+            encoding="utf-8",
+        )
+
+        # Subdirectories — only create when non-empty
+        for subdir, entries, set_exec in (
+            ("references", bundle.get("references", []), False),
+            ("scripts", bundle.get("scripts", []), True),
+            ("templates", bundle.get("templates", []), False),
+        ):
+            if not entries:
+                continue
+            target_dir = bundle_dir / subdir
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for entry in entries:
+                fname = _safe_relative(entry.get("filename", ""))
+                if fname is None:
+                    logger.warning(
+                        "[skills-creator] dropping unsafe filename %r in %s",
+                        entry.get("filename"), subdir,
+                    )
+                    continue
+                # Disallow escaping target_dir even after _safe_relative
+                # (defence in depth — _safe_relative already blocks "..").
+                target = (target_dir / fname).resolve()
+                try:
+                    target.relative_to(target_dir.resolve())
+                except ValueError:
+                    logger.warning(
+                        "[skills-creator] dropping out-of-bundle path %s",
+                        target,
+                    )
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(entry.get("content", ""), encoding="utf-8")
+                if set_exec:
+                    try:
+                        target.chmod(0o755)
+                    except OSError:
+                        pass
+
+        return str(bundle_dir)
+
+    # ------------------------------------------------------------------
+    # Async convenience wrapper
+    # ------------------------------------------------------------------
+
+    async def create_bundle_async(
+        self,
+        *,
+        materials: list[Material],
+        metadata: CreatorMetadata,
+        output_root: str,
+        timeout_s: float = 180.0,
+    ) -> str:
+        """Async wrapper running :meth:`create_bundle` in a thread.
+
+        Same return / raise contract as the sync version, plus
+        :class:`asyncio.TimeoutError` if ``timeout_s`` is exceeded.
+        """
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                self.create_bundle,
+                materials=materials,
+                metadata=metadata,
+                output_root=output_root,
+            ),
+            timeout=timeout_s,
+        )
