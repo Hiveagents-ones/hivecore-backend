@@ -1205,6 +1205,49 @@ def _extract_hints_from_action_items(
     return hints
 
 
+def _glob_match_in_workspace(
+    workspace_dir: str,
+    files_glob: list[str],
+    tags: set[str],
+) -> list[str]:
+    """B+ T6: glob match within workspace for regression fallback.
+
+    Used when git grep finds no tracked files in ``best`` for the
+    regression hints — fall back to file pattern matching on the
+    current workspace (relative paths returned).
+
+    Args:
+        workspace_dir: Absolute path to workspace root.
+        files_glob: Glob patterns like ``['frontend/src/pages/Product*.tsx']``.
+        tags: Reserved for future use (semantic tag hints), currently unused
+              to avoid false positives — see spec design tradeoffs.
+
+    Returns:
+        Sorted list of relative paths (relative to ``workspace_dir``).
+        Empty if no match, workspace missing, or all patterns rejected.
+    """
+    import glob as _glob
+    if not workspace_dir or not os.path.isdir(workspace_dir):
+        return []
+    matches: set[str] = set()
+    for pattern in files_glob or []:
+        # Security: reject path traversal — pattern must not escape
+        # workspace_dir even via .. or absolute paths.
+        if ".." in pattern or pattern.startswith("/"):
+            continue
+        full_pattern = os.path.join(workspace_dir, pattern)
+        for p in _glob.glob(full_pattern, recursive=True):
+            try:
+                rel = os.path.relpath(p, workspace_dir)
+            except ValueError:
+                continue
+            if rel.startswith(".."):
+                continue
+            if os.path.isfile(p):
+                matches.add(rel)
+    return sorted(matches)
+
+
 # v103 #2: cross-round tech stack lock.  Prevents Consensus from
 # flip-flopping frameworks across rounds (v98 Node→Java; v101
 # react→vue3→react).  Lock file lives at
@@ -8329,6 +8372,32 @@ class ContainerOrchestrator:
                                 candidate_files.add(fpath)
                 except Exception:
                     continue
+
+            # B+ T6: glob fallback when git grep produced nothing.
+            # 7307377b 实证 R3 — hints 提取出来了但 best ref 里
+            # git grep 找不到匹配 (内容改写过). 用 req 的 files_hint
+            # 做 file glob 匹配兜底. 只 fallback 不替换, 假阳风险有限.
+            if not candidate_files:
+                files_glob_hints: list[str] = []
+                for rid in regressed_reqs:
+                    prev = prev_per_req.get(rid)
+                    if isinstance(prev, dict):
+                        fh = prev.get("files_hint") or []
+                        if isinstance(fh, list):
+                            files_glob_hints.extend(
+                                str(p) for p in fh if isinstance(p, str)
+                            )
+                if files_glob_hints:
+                    glob_matches = _glob_match_in_workspace(
+                        clone_dir, files_glob_hints, set(),
+                    )
+                    if glob_matches:
+                        candidate_files.update(glob_matches)
+                        logger.info(
+                            "[Regression] %s glob fallback found "
+                            "%d file(s) via files_hint",
+                            aid, len(glob_matches),
+                        )
 
             for fpath in candidate_files:
                 try:
