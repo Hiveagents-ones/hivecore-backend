@@ -676,9 +676,10 @@ class TeamMember(models.Model):
         default="",
         verbose_name="Persona ID",
         help_text=(
-            "User-selected persona identifier (P-G aspect 装配). Resolved "
-            "to full persona text by team_estimator and injected into "
-            "Claude Code system prompt."
+            "User-selected persona identifier (P-G 装配 UI). Resolved "
+            "to full markdown text by orchestration.persona_registry "
+            "and injected into the sidecar's Claude Code system prompt "
+            "via AGENT_PERSONA env."
         ),
     )
 

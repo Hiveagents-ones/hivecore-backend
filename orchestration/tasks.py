@@ -3195,15 +3195,27 @@ def _collect_team_members(project) -> list[dict]:
             agent = tm.agent
             if not agent:
                 continue
+            # P-G.1: TeamMember.persona is a short id (max 64 chars);
+            # resolve to full markdown text here so multi_container's
+            # AGENT_PERSONA env carries content the sidecar can render
+            # directly (executor._build_prompt prepends "## Persona\n\n"
+            # to whatever text we set).
+            from orchestration.persona_registry import resolve_persona
+
+            _persona_id = getattr(tm, "persona", "") or ""
+            _persona_text = resolve_persona(_persona_id)
+
             entry = {
                 "agent_id": agent.agent_no or str(agent.id),
                 "db_agent_id": agent.id,
                 "name": agent.name,
                 "role": tm.role or agent.duty or "",
                 "template": getattr(agent, "template", ""),
-                # P-G.1: persona is on TeamMember (per-project user choice),
-                # not on Agent.  Falls back to "" until P-G.1 Task 6 migration.
-                "persona": getattr(tm, "persona", "") or "",
+                # P-G.1: persona text (resolved from id via persona_registry).
+                # Empty string when user has not chosen one in 装配 UI yet,
+                # or when the registry no longer ships the id.
+                "persona": _persona_text,
+                "persona_id": _persona_id,  # kept for audit/debug only
                 "source_type": agent.source_type or "predefined",
                 "tags": agent.tags or [],
                 "domains": agent.domains or [],
