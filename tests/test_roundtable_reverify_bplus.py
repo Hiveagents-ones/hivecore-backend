@@ -1,4 +1,4 @@
-"""Test B+ T1: Roundtable reverify runs for all dispatched rids,
+"""Test: Roundtable reverify runs for all dispatched rids,
 not just those with non-empty agent_response (case 3 fix).
 
 Background: 1ed6bfa7 实证 — agent 走 tool_use 干完事 (git push),
@@ -7,7 +7,7 @@ reverify 跳过 → score 不升级 → 死锁.
 
 Fix: 不再用 agent_response 当 gate, 所有 dispatched rid 全部进 reverify.
 """
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 
@@ -32,7 +32,7 @@ async def test_reverify_runs_for_empty_response_when_dispatched():
         "reason": "broken",
     }]
 
-    await av._dispatch_reverify_bplus(acceptance, issues)
+    await av._dispatch_reverify_after_roundtable(acceptance, issues)
 
     av._reverify_after_roundtable.assert_called_once()
     call_args = av._reverify_after_roundtable.call_args
@@ -57,7 +57,50 @@ async def test_reverify_skips_non_dispatched_issues():
         {"requirement_id": "req-2", "agent_id": "unknown", "agent_response": "x"},
     ]
 
-    await av._dispatch_reverify_bplus(acceptance, issues)
+    await av._dispatch_reverify_after_roundtable(acceptance, issues)
 
     av._reverify_after_roundtable.assert_not_called()
     assert "roundtable_dispatched" not in acceptance
+
+
+@pytest.mark.asyncio
+async def test_reverify_forwards_both_empty_and_nonempty_responses():
+    """case 3 关键: 不能再用 agent_response 当 gate.
+
+    防回退: 未来若有人误加 `if i.get("agent_response")` 过滤,
+    本测试会 fail.
+    """
+    from orchestration._acceptance import AcceptanceValidator
+
+    av = AcceptanceValidator.__new__(AcceptanceValidator)
+    av._agent_instances = {
+        "agent-A": MagicMock(agent_id="agent-A"),
+        "agent-B": MagicMock(agent_id="agent-B"),
+    }
+    av._reverify_after_roundtable = AsyncMock()
+
+    issues = [
+        {"requirement_id": "req-1", "agent_id": "agent-A", "agent_response": ""},
+        {"requirement_id": "req-2", "agent_id": "agent-B", "agent_response": "done"},
+    ]
+    await av._dispatch_reverify_after_roundtable({"per_requirement": {}}, issues)
+
+    forwarded = av._reverify_after_roundtable.call_args[0][1]
+    assert {i["requirement_id"] for i in forwarded} == {"req-1", "req-2"}
+
+
+@pytest.mark.asyncio
+async def test_dispatch_swallows_reverify_exceptions():
+    """`_reverify_after_roundtable` 抛异常时, _dispatch 必须 silent
+    swallow (logger.warning + 不抛). 否则一次 LLM 抖动会破坏整轮 roundtable."""
+    from orchestration._acceptance import AcceptanceValidator
+
+    av = AcceptanceValidator.__new__(AcceptanceValidator)
+    av._agent_instances = {"agent-A": MagicMock()}
+    av._reverify_after_roundtable = AsyncMock(side_effect=RuntimeError("boom"))
+
+    # 不应抛
+    await av._dispatch_reverify_after_roundtable(
+        {"per_requirement": {}},
+        [{"requirement_id": "r", "agent_id": "agent-A"}],
+    )

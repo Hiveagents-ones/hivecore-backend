@@ -2229,22 +2229,22 @@ class AcceptanceValidator:
                 len(deferred) - collab_count,
             )
 
-        # B+ T1 (case 3 死锁修复): 不再用 agent_response 当 trigger 信号.
+        # case 3 死锁修复: 不再用 agent_response 当 trigger 信号.
         # agent 在 tool_use only 模式下可能没产 final text 但已 git push,
         # 让 reverify 用代码事实判断,而非预筛.  实证: 1ed6bfa7 R4 全部
         # agent (0 chars) 实际多数都已经 commit 了改动.
-        await self._dispatch_reverify_bplus(acceptance, issues)
+        await self._dispatch_reverify_after_roundtable(acceptance, issues)
 
         return issues
 
-    async def _dispatch_reverify_bplus(
+    async def _dispatch_reverify_after_roundtable(
         self,
         acceptance: dict[str, Any],
         issues: list[dict[str, Any]],
     ) -> None:
-        """v_bplus T1: re-verify ALL dispatched rids (case 3 fix).
+        """Re-verify ALL dispatched rids (case 3 死锁修复).
 
-        Background: prior to v_bplus, ``touched`` was filtered by
+        Background: prior to this fix, ``touched`` was filtered by
         ``i.get("agent_response")``.  qwen3.5-plus 偶发跳过 final
         text turn 即 case 3 (executor.py:_handle_peer_query — agent
         did real work via Read/Write/Bash + git push but emitted no
@@ -2270,14 +2270,14 @@ class AcceptanceValidator:
         rids = [i["requirement_id"] for i in dispatched]
         acceptance["roundtable_dispatched"] = rids
         logger.info(
-            "Roundtable: %d rid(s) dispatched for reverify (B+ T1)",
+            "Roundtable: %d rid(s) dispatched for reverify",
             len(rids),
         )
         try:
             await self._reverify_after_roundtable(acceptance, dispatched)
         except Exception as exc:
             logger.warning(
-                "[B+ T1] _reverify_after_roundtable raised: %s",
+                "_reverify_after_roundtable raised: %s",
                 exc, exc_info=True,
             )
 
