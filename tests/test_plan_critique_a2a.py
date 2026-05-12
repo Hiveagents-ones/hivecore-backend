@@ -372,3 +372,122 @@ async def test_run_plan_critique_handles_malformed_paths(monkeypatch, tmp_path):
     assert any("[fix_strategy]" in p and "backend" in p for p in pb), pb
     # paths is list not dict → contracts skipped silently
     assert not any("[contracts]" in p for p in pb), pb
+
+
+# ── _await_plan_reply: sidecar 协议契约 ──────────────────────────────
+# round 797 实测:旧代码 GET /taskboard/tasks/{id} 每次都拿到 405,
+# 每个 plan-critique subtask 干等 timeout 秒,容器累计死锁 5h+。
+# sidecar (agent_server/taskboard_routes.py) 暴露的是 GET /taskboard
+# 整板 + PATCH /taskboard/tasks/{id},没有 GET 单任务。
+
+@pytest.mark.asyncio
+async def test_await_plan_reply_polls_full_board_not_single_task():
+    """orchestrator 必须 GET /taskboard 整板再本地过滤,而不是
+    GET /taskboard/tasks/{id} (该路径 sidecar 不存在,永远 405)。"""
+    from unittest.mock import AsyncMock, MagicMock
+    from orchestration.container_orchestrator import ContainerOrchestrator
+
+    orch = ContainerOrchestrator.__new__(ContainerOrchestrator)
+    inst = MagicMock()
+    inst.url = "http://127.0.0.1:48001"
+    orch._agent_instances = {"Agent-X": inst}
+
+    requested_paths: list[str] = []
+
+    async def fake_get(url, *args, **kwargs):
+        requested_paths.append(url)
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json = lambda: {
+            "agent_id": "Agent-X",
+            "agent_name": "x",
+            "role": "r",
+            "status": "ok",
+            "current_task_id": None,
+            "tasks": [
+                {"task_id": "other-task", "status": "running"},
+                {
+                    "task_id": "plan-critique-Agent-X-1",
+                    "status": "success",
+                    "output": "plan prose body",
+                },
+            ],
+            "completion_rate": 0.5,
+        }
+        return resp
+
+    client = MagicMock()
+    client.get = AsyncMock(side_effect=fake_get)
+    orch.executor = MagicMock()
+    orch.executor._get_http_client = AsyncMock(return_value=client)
+
+    result = await orch._await_plan_reply(
+        agent_id="Agent-X",
+        task_id="plan-critique-Agent-X-1",
+        timeout=2.0,
+    )
+    assert result == "plan prose body"
+    # 必须只打 /taskboard,不能打 /taskboard/tasks/{id}
+    assert all(
+        p.endswith("/taskboard") for p in requested_paths
+    ), requested_paths
+    assert not any(
+        "/taskboard/tasks/" in p for p in requested_paths
+    ), requested_paths
+
+
+@pytest.mark.asyncio
+async def test_await_plan_reply_returns_empty_on_failed_status():
+    from unittest.mock import AsyncMock, MagicMock
+    from orchestration.container_orchestrator import ContainerOrchestrator
+
+    orch = ContainerOrchestrator.__new__(ContainerOrchestrator)
+    inst = MagicMock()
+    inst.url = "http://127.0.0.1:48001"
+    orch._agent_instances = {"Agent-X": inst}
+
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.json = lambda: {
+        "agent_id": "Agent-X", "agent_name": "x", "role": "r",
+        "status": "ok", "current_task_id": None,
+        "tasks": [{"task_id": "t1", "status": "failed", "error": "boom"}],
+        "completion_rate": 0.0,
+    }
+    client = MagicMock()
+    client.get = AsyncMock(return_value=resp)
+    orch.executor = MagicMock()
+    orch.executor._get_http_client = AsyncMock(return_value=client)
+
+    result = await orch._await_plan_reply(
+        agent_id="Agent-X", task_id="t1", timeout=2.0,
+    )
+    assert result == ""
+
+
+@pytest.mark.asyncio
+async def test_await_plan_reply_times_out_when_task_never_appears():
+    from unittest.mock import AsyncMock, MagicMock
+    from orchestration.container_orchestrator import ContainerOrchestrator
+
+    orch = ContainerOrchestrator.__new__(ContainerOrchestrator)
+    inst = MagicMock()
+    inst.url = "http://127.0.0.1:48001"
+    orch._agent_instances = {"Agent-X": inst}
+
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.json = lambda: {
+        "agent_id": "Agent-X", "agent_name": "x", "role": "r",
+        "status": "ok", "current_task_id": None,
+        "tasks": [], "completion_rate": 0.0,
+    }
+    client = MagicMock()
+    client.get = AsyncMock(return_value=resp)
+    orch.executor = MagicMock()
+    orch.executor._get_http_client = AsyncMock(return_value=client)
+
+    result = await orch._await_plan_reply(
+        agent_id="Agent-X", task_id="never-appears", timeout=0.5,
+    )
+    assert result == ""
