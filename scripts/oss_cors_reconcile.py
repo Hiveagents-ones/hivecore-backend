@@ -12,6 +12,7 @@ import argparse
 import json
 import logging
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -79,9 +80,20 @@ def reconcile(apply: bool, backup_dir: Path = Path(".")):
         try:
             current = bucket.get_bucket_cors()
             current_rules = [_serialize_rule(r) for r in current.rules]
+            fetch_ok = True
         except Exception as e:
-            logger.warning(f"[{bucket_name}] no CORS or fetch failed: {e}")
-            current_rules = []
+            # Try to detect NoSuchCors specifically; oss2 raises ServerError with code='NoSuchCorsConfiguration'
+            err_code = getattr(e, "code", "") or ""
+            if "NoSuchCors" in err_code or "NoSuchCors" in str(e):
+                logger.info(f"[{bucket_name}] no CORS configured yet")
+                current_rules = []
+                fetch_ok = True
+            else:
+                logger.error(f"[{bucket_name}] get_bucket_cors failed: {e}; SKIPPING this bucket")
+                fetch_ok = False
+                if apply:
+                    print(f"[{bucket_name}] SKIPPED — fetch failed, refusing to apply without valid backup")
+                continue
 
         diff_msg = (
             f"[{bucket_name}] current_origins="
@@ -91,6 +103,11 @@ def reconcile(apply: bool, backup_dir: Path = Path(".")):
         print(diff_msg)
 
         if not apply:
+            continue
+
+        # Idempotency short-circuit: skip put when current already matches target.
+        if len(current_rules) == 1 and set(current_rules[0]["allowed_origins"]) == set(target_origins):
+            print(f"[{bucket_name}] no change needed (already at target)")
             continue
 
         backup_path = backup_dir / f"oss-cors-backup-{bucket_name}-{ts}.json"
@@ -107,7 +124,12 @@ def reconcile(apply: bool, backup_dir: Path = Path(".")):
 
 def restore_from_backup(backup_path: Path):
     data = json.loads(backup_path.read_text())
-    bucket_name = backup_path.stem.split("-")[3]  # oss-cors-backup-<bucket>-<ts>
+    # Bucket name may contain hyphens (e.g. pro-hive, test-hives), so anchor on
+    # the trailing timestamp suffix to extract everything in between.
+    match = re.match(r"oss-cors-backup-(.+)-(\d{8}_\d{6})$", backup_path.stem)
+    if not match:
+        raise ValueError(f"Cannot parse bucket from backup filename: {backup_path}")
+    bucket_name = match.group(1)
     bucket = _get_bucket(bucket_name)
     import oss2
     rules = [oss2.models.CorsRule(**rule) for rule in data]
