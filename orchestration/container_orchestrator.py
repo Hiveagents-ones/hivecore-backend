@@ -6155,6 +6155,31 @@ class ContainerOrchestrator:
         # Phase A-1.5: Built-in skills are already installed inside
         # _build_agent_skills() → _install_builtin_skills().
 
+        # Phase A-1.6 (P-G.1): Install image-baked skills baseline to
+        # each agent's home volume.  Standard Claude Code path
+        # ``skills/{name}/`` so the sidecar's CCC picks them up on
+        # next task spawn.  Dynamic (registry) skills land here too
+        # once P-G.3 Manager integration wires the third arg.
+        if self._sidecar_mode and agent_configs:
+            from orchestration.agent_home_preparer import prepare_agent_home
+
+            for _cfg in agent_configs:
+                _aid = _cfg.get("agent_id")
+                if not _aid:
+                    continue
+                try:
+                    prepare_agent_home(
+                        agent_id=_aid,
+                        home_root=self._agent_home_dir(_aid),
+                        # dynamic_skills=[] until P-G.3 consensus integration
+                    )
+                except Exception:
+                    logger.exception(
+                        "[%s] prepare_agent_home failed; continuing without "
+                        "baked-skill baseline",
+                        _aid,
+                    )
+
         acceptance_feedback: list[str] | None = self.config.get(
             "acceptance_feedback"
         )
