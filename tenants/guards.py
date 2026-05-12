@@ -164,11 +164,12 @@ def check_file_size(tenant, file_size_bytes: int) -> tuple[bool, str]:
 
 
 def check_credits_balance(tenant) -> tuple[bool, str]:
-    """Check if tenant can start a new task given wallet + overdraft limit.
+    """Check if tenant has positive available balance.
 
-    Uses ``Tenant.can_start_new_task()`` (wallet_balance + overdraft_limit > 0)
-    so allowed overdraft per tier is enforced at the gate while still letting
-    the in-flight round drain into the negative until it finishes naturally.
+    Available balance = wallet_balance + overdraft_limit. Aligns with
+    ``Tenant.has_balance`` so guards and model truth match — in-flight
+    rounds keep draining into the negative until they finish naturally,
+    new rounds blocked once the overdraft floor is hit.
 
     Args:
         tenant: Tenant instance.
@@ -176,7 +177,7 @@ def check_credits_balance(tenant) -> tuple[bool, str]:
     Returns:
         (allowed, message) tuple.
     """
-    if tenant.can_start_new_task():
+    if tenant.has_balance:
         return True, (
             f"Available: ¥{tenant.get_available_balance():.2f} "
             f"(wallet ¥{tenant.wallet_balance:.2f}, "

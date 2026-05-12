@@ -119,9 +119,24 @@ class Tenant(models.Model):
         """Get available balance (balance + overdraft limit)."""
         return self.wallet_balance + self.overdraft_limit
 
-    def can_start_new_task(self) -> bool:
-        """Check if tenant can start a new task based on available balance."""
+    @property
+    def has_balance(self) -> bool:
+        """Whether tenant has positive available balance (wallet + overdraft).
+
+        Returns:
+            `bool`:
+                True if `wallet_balance + overdraft_limit > 0`, else False.
+                This is the canonical balance gate used by guards and
+                quota APIs so they share one source of truth.
+        """
         return self.get_available_balance() > Decimal('0')
+
+    def can_start_new_task(self) -> bool:
+        """Check if tenant can start a new task based on available balance.
+
+        Backward-compatible alias for :pyattr:`has_balance`.
+        """
+        return self.has_balance
 
     @property
     def effective_tier(self) -> str:
