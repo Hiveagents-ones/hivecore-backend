@@ -1179,6 +1179,10 @@ async def _launch_orchestrator_eci(
                 "agent_id": tm["agent_id"],
                 "role": tm.get("role", "developer"),
                 "template": tm.get("template", ""),
+                # P-G.1: persona — user-selected during 装配阶段,injected
+                # as AGENT_PERSONA env into sidecar.  Empty string when
+                # legacy V1 team_member (no persona field).
+                "persona": tm.get("persona", ""),
             }
             for tm in config.get("team_members", [])
             if tm.get("agent_id")
@@ -3197,6 +3201,9 @@ def _collect_team_members(project) -> list[dict]:
                 "name": agent.name,
                 "role": tm.role or agent.duty or "",
                 "template": getattr(agent, "template", ""),
+                # P-G.1: persona is on TeamMember (per-project user choice),
+                # not on Agent.  Falls back to "" until P-G.1 Task 6 migration.
+                "persona": getattr(tm, "persona", "") or "",
                 "source_type": agent.source_type or "predefined",
                 "tags": agent.tags or [],
                 "domains": agent.domains or [],
