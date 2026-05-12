@@ -506,11 +506,34 @@ class ProjectExecuteView(APIView):
 
             can, msg = check_credits_balance(tenant)
             if not can:
-                raise BusinessError(4050003, params={"balance": "0"})
+                # Surface the real on-record credits_balance so the modal
+                # can display the actual deficit (negative values allowed
+                # under overdraft semantics — see check_credits_balance).
+                raise BusinessError(
+                    4050003,
+                    params={"balance": str(tenant.credits_balance)},
+                )
 
             can, msg = check_concurrent_tasks(tenant)
             if not can:
-                raise BusinessError(4050002, params={"tier": "current", "current": "N/A", "max": "N/A"})
+                # Surface the real tier / running count / tier-cap so the
+                # modal can render an actionable message instead of "N/A".
+                from execution.models import ExecutionRound
+                from tenants.tier_config import get_effective_limits
+
+                running = ExecutionRound.objects.filter(
+                    tenant=tenant,
+                    status__in=("pending", "running"),
+                ).count()
+                limits = get_effective_limits(tenant)
+                raise BusinessError(
+                    4050002,
+                    params={
+                        "tier": tenant.effective_tier,
+                        "current": str(running),
+                        "max": str(limits.max_concurrent_tasks),
+                    },
+                )
 
         # Validate input
         serializer = ExecutionStartSerializer(data=request.data)
