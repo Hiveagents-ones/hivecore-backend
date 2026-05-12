@@ -3644,16 +3644,30 @@ class ContainerOrchestrator:
         inst = self._agent_instances.get(agent_id)
         if not inst:
             return ""
+        # sidecar 只暴露 GET /taskboard (整板) + PATCH /taskboard/tasks/{id}
+        # 没有 GET /taskboard/tasks/{id};早先的 GET 单任务路径在每次
+        # 轮询都拿到 405 Method Not Allowed,deadline 前永远等不到状态
+        # 翻转,plan-critique 每个 subtask 干等 timeout 秒后 force_pass。
+        # round 797 因此卡 5h+。改成 GET 整板再本地按 task_id 过滤。
         while _time.monotonic() < deadline:
             try:
                 client = await self.executor._get_http_client(inst.url)
-                resp = await client.get(f"{inst.url}/taskboard/tasks/{task_id}")
+                resp = await client.get(f"{inst.url}/taskboard")
                 if resp.status_code == 200:
                     body = resp.json()
-                    if body.get("status") in ("success", "completed"):
-                        return body.get("output", "") or ""
-                    if body.get("status") == "failed":
-                        return ""
+                    task = next(
+                        (
+                            t for t in body.get("tasks", [])
+                            if t.get("task_id") == task_id
+                        ),
+                        None,
+                    )
+                    if task is not None:
+                        status = task.get("status")
+                        if status in ("success", "completed"):
+                            return task.get("output", "") or ""
+                        if status == "failed":
+                            return ""
             except Exception:
                 pass
             await asyncio.sleep(2.0)
@@ -7341,11 +7355,16 @@ class ContainerOrchestrator:
                         agent_id, task_dict,
                     )
                 except Exception as exc:
-                    # Silent skip — plan-critique failure must not
-                    # break the fix-round dispatch.
+                    # B+ T3: print full traceback for diagnosis.
+                    # 1ed6bfa7 实证 R3 12 条 "'list' object has no
+                    # attribute 'get'" 全部吞栈,无法定位是哪个 .get()
+                    # 在 _inject_plan_critique_result / mitigations
+                    # path 上踩到 list. 保留 silent skip 语义
+                    # (warning 级,不破坏 fix-round dispatch).
+                    import traceback as _tb
                     logger.warning(
-                        "[v131] plan-critique batch item failed for %s: %s",
-                        agent_id, exc,
+                        "[v131] plan-critique batch item failed for %s: %s\n%s",
+                        agent_id, exc, _tb.format_exc(),
                     )
 
         await asyncio.gather(
