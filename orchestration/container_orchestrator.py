@@ -8375,14 +8375,17 @@ class ContainerOrchestrator:
 
             # B+ T6: glob fallback when git grep produced nothing.
             # 7307377b 实证 R3 — hints 提取出来了但 best ref 里
-            # git grep 找不到匹配 (内容改写过). 用 req 的 files_hint
+            # git grep 找不到匹配 (内容改写过). 用 req 的 affected_files
             # 做 file glob 匹配兜底. 只 fallback 不替换, 假阳风险有限.
+            # 注: affected_files 是 acceptance LLM 输出的 per-req
+            # 文件路径(可含 glob 模式如 'src/pages/Product*.tsx'),
+            # 见 _acceptance.py:589 routing 流程也用此字段.
             if not candidate_files:
                 files_glob_hints: list[str] = []
                 for rid in regressed_reqs:
                     prev = prev_per_req.get(rid)
                     if isinstance(prev, dict):
-                        fh = prev.get("files_hint") or []
+                        fh = prev.get("affected_files") or []
                         if isinstance(fh, list):
                             files_glob_hints.extend(
                                 str(p) for p in fh if isinstance(p, str)
@@ -8395,7 +8398,7 @@ class ContainerOrchestrator:
                         candidate_files.update(glob_matches)
                         logger.info(
                             "[Regression] %s glob fallback found "
-                            "%d file(s) via files_hint",
+                            "%d file(s) via affected_files",
                             aid, len(glob_matches),
                         )
 
