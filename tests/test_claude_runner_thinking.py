@@ -6,11 +6,15 @@ Verifies the static parser _extract_text_from_stream_json:
 - text empty + thinking present → fallback to thinking with prefix
 - both present → text only (正常情况, qwen 默认输出双 block)
 """
+import os
 import sys
 import pytest
 
-# Make claude_runner importable from deploy/agent
-sys.path.insert(0, "/Users/prayer/yiju/deploy/agent")
+# Make claude_runner importable from deploy/agent (relative path so it
+# works in CI and on other dev machines).
+sys.path.insert(0, os.path.join(
+    os.path.dirname(__file__), "..", "..", "deploy", "agent"
+))
 
 
 def test_extract_text_only():
