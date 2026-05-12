@@ -73,9 +73,11 @@ def prepare_agent_home(
 
     Returns:
         `int`:
-            Number of skill directories successfully installed (baked +
-            dynamic).  Useful for logging / assertions; does not include
-            skills that already existed and were overwritten.
+            Number of skill directories traversed and copied to the
+            target — counts both fresh installs and refreshes (overwrites
+            on rerun).  Useful for logging / assertions; matches the
+            number of distinct top-level dirs across all ``baked_paths``
+            (sum of dynamic skills not yet implemented in P-G.1).
     """
     if baked_paths is None:
         baked_paths = DEFAULT_BAKED_PATHS
