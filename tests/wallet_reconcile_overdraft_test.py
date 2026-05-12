@@ -56,3 +56,39 @@ class ReconcileOverdraftTest(TestCase):
         assert changed is False
         t.refresh_from_db()
         assert t.overdraft_limit == Decimal("0")
+
+
+class WalletReconcileInvariantTest(TestCase):
+    def setUp(self):
+        from tenants.models import Tenant
+        from unittest.mock import patch
+        self.t = Tenant.objects.create(
+            name="invariant-test",
+            slug="invariant-test",
+            overdraft_limit=Decimal("0"),
+            wallet_balance=Decimal("0"),
+            credits_balance=0,
+        )
+        self._patch = patch.object(Tenant, "effective_tier", "supporter")
+        self._patch.start()
+
+    def tearDown(self):
+        self._patch.stop()
+
+    @override_settings(WALLET_TIER_CONFIG={
+        "supporter": {"initial_balance": Decimal("0"), "overdraft_limit": Decimal("10.00")},
+    })
+    def test_add_balance_reconciles_overdraft(self):
+        from tenants.wallet import add_balance
+        add_balance(self.t, Decimal("5.00"), credits_amount=50, source="manual")
+        self.t.refresh_from_db()
+        assert self.t.overdraft_limit == Decimal("10.00")
+
+    @override_settings(WALLET_TIER_CONFIG={
+        "supporter": {"initial_balance": Decimal("0"), "overdraft_limit": Decimal("10.00")},
+    })
+    def test_grant_supporter_credits_reconciles_overdraft(self):
+        from tenants.wallet import grant_supporter_credits
+        grant_supporter_credits(self.t)
+        self.t.refresh_from_db()
+        assert self.t.overdraft_limit == Decimal("10.00")

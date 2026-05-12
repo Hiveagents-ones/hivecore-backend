@@ -142,6 +142,9 @@ def add_balance(
             f"credits: {tenant.credits_balance}"
         )
 
+        # Pull overdraft up to tier default if it has drifted (idempotent)
+        reconcile_overdraft(tenant)
+
         return txn
 
 
@@ -277,6 +280,10 @@ def grant_subscription_credits(
             f"[Wallet] Subscription grant: +{credits} credits to "
             f"tenant {tenant.id} (tier={tier}, months={months})"
         )
+
+        # Pull overdraft up to tier default if it has drifted (idempotent)
+        reconcile_overdraft(tenant)
+
         return txn
 
 
@@ -315,6 +322,10 @@ def grant_supporter_credits(tenant: "Tenant") -> "WalletTransaction":
         logger.info(
             f"[Wallet] Supporter grant: +{credits} credits to tenant {tenant.id}"
         )
+
+        # Pull overdraft up to tier default if it has drifted (idempotent)
+        reconcile_overdraft(tenant)
+
         return txn
 
 
