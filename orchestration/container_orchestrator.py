@@ -12900,6 +12900,17 @@ class ContainerOrchestrator:
                     # privileged-port bind failures (agent runs as node
                     # user, can't bind <1024)
                     _v115_normalize_service_ports(svc_map)
+                    # Sync the normalized port back into repos so
+                    # downstream consumers reading ``consensus['repos']``
+                    # see the same port that services.json declares.
+                    # 661 R5 实证: _pre_acceptance_check 读
+                    # consensus['repos'][].port,没 sync 时拿到旧的 8000,
+                    # PreCheck 反复报"backend 端口 8000 不可达"-但服务
+                    # 实际跑在 svc_map 重写后的 3001 上。
+                    for _repo in repos:
+                        _name = _repo.get("name", "")
+                        if _name in svc_map:
+                            _repo["port"] = svc_map[_name]["port"]
                     services_data = {
                         "services": svc_map,
                         "api_contracts": consensus.get(
