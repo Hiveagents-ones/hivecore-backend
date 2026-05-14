@@ -8,7 +8,10 @@ import logging
 
 import pytest
 
-from orchestration.container_orchestrator import _flatten_consensus_skills
+from orchestration.container_orchestrator import (
+    _flatten_consensus_skills,
+    _merge_skill_install_reports,
+)
 
 
 def test_flatten_skills_simple():
@@ -91,3 +94,49 @@ def test_flatten_skills_empty_skills_list_skipped():
         {"consensus": {"repos": [{"name": "x", "agents": ["a"], "skills": []}]}}
     )
     assert out == {}
+
+
+def test_merge_reports_sums_installed_count():
+    """installed_count fields are summed across A-1.6 and B.2-skills reports."""
+    a = {
+        "installed_count": 30,
+        "missing_skills": [],
+        "failed_skills": [],
+    }
+    b = {
+        "installed_count": 2,
+        "missing_skills": ["x"],
+        "failed_skills": [],
+    }
+    out = _merge_skill_install_reports(a, b)
+    assert out["installed_count"] == 32
+    assert out["missing_skills"] == ["x"]
+    assert out["failed_skills"] == []
+
+
+def test_merge_reports_concats_missing_and_failed():
+    """List fields (missing_skills, failed_skills) are concatenated."""
+    a = {
+        "installed_count": 1,
+        "missing_skills": ["m1"],
+        "failed_skills": ["f1"],
+    }
+    b = {
+        "installed_count": 1,
+        "missing_skills": ["m2"],
+        "failed_skills": [],
+    }
+    out = _merge_skill_install_reports(a, b)
+    assert out["missing_skills"] == ["m1", "m2"]
+    assert out["failed_skills"] == ["f1"]
+    assert out["installed_count"] == 2
+
+
+def test_merge_reports_no_existing_returns_new():
+    """When existing is None, new report is returned as-is."""
+    new = {
+        "installed_count": 3,
+        "missing_skills": [],
+        "failed_skills": [],
+    }
+    assert _merge_skill_install_reports(None, new) == new

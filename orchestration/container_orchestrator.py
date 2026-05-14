@@ -949,6 +949,40 @@ def _flatten_consensus_skills(consensus_result: dict) -> dict[str, list[str]]:
     return by_agent
 
 
+def _merge_skill_install_reports(
+    existing: dict | None, new: dict
+) -> dict:
+    """Merge a second-pass prepare_agent_home report into an existing one.
+
+    List fields are concatenated; int fields are summed; other fields are
+    overwritten by the new report.
+
+    Args:
+        existing (`dict | None`):
+            The baseline report from A-1.6. If None, new report is returned
+            as-is.
+        new (`dict`):
+            The second-pass report (e.g., from B.2-skills dynamic layer).
+
+    Returns:
+        `dict`:
+            Merged report with lists concatenated, ints summed, and other
+            fields overwritten by new values.
+    """
+    if not existing:
+        return new
+    merged = dict(existing)
+    for k, v in new.items():
+        existing_v = merged.get(k)
+        if isinstance(v, list) and isinstance(existing_v, list):
+            merged[k] = existing_v + v
+        elif isinstance(v, int) and isinstance(existing_v, int):
+            merged[k] = existing_v + v
+        else:
+            merged[k] = v
+    return merged
+
+
 def _sanitize_repos_for_java(repos: list[dict]) -> list[dict]:
     """If any repo's framework is Java/Kotlin/SpringBoot, ASCII-slug
     its name so the agent can derive a valid Java package path.
@@ -9256,16 +9290,11 @@ class ContainerOrchestrator:
                             dynamic_skills=_dyn_skills,
                         )
                         # Merge dynamic report into A-1.6 baseline report.
-                        _prev = self._skill_install_reports.get(_aid) or {}
-                        _merged = dict(_prev)
-                        for _k, _v in _report.items():
-                            if isinstance(_v, list) and isinstance(
-                                _merged.get(_k), list
-                            ):
-                                _merged[_k] = _merged[_k] + _v
-                            else:
-                                _merged[_k] = _v
-                        self._skill_install_reports[_aid] = _merged
+                        self._skill_install_reports[_aid] = (
+                            _merge_skill_install_reports(
+                                self._skill_install_reports.get(_aid), _report
+                            )
+                        )
                         logger.info(
                             "[B.7] %s: installed dynamic skills %s",
                             _aid,
