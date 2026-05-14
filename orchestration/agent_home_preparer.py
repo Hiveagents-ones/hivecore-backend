@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """Prepare a sidecar agent's home volume with installed skills.
 
-P-G.1 background
-----------------
+Background
+----------
 Each sidecar mounts an EmptyDir volume ``home-{i}`` at
 ``/home/node/.claude/``.  The orchestrator container mounts the SAME
 volume at ``/workspace/_agent-homes/{agent_id}/``.  So anything the
@@ -13,12 +13,15 @@ is immediately visible inside the sidecar at
 This module gives the orchestrator a single entry point to populate that
 home volume:
 
-- **Baked skills**: image-baked content under ``/opt/agent/skills`` and
-  ``/opt/skills`` (~30 default skills).  Copied unconditionally so every
-  agent gets the platform-wide baseline.
-- **Dynamic skills**: project-level skills resolved per-round by the
-  Manager (P-G.3 consensus).  In P-G.1 the parameter is wired but the
-  registry pull is a stub — P-G.2 fills it in.
+- **Baked layer** (P-G.1): image-baked content under ``/opt/agent/skills``
+  and ``/opt/skills`` (~30 default skills).  Copied unconditionally so
+  every agent gets the platform-wide baseline.
+- **Dynamic layer** (P-G.2): project-level skills resolved from the OSS-
+  backed ``SkillRelease`` registry via
+  ``orchestration.composer.skill_registry.install_skill_bundle``.  Each
+  skill is fetched and extracted on top of the baked baseline.
+- **P-G.3 (Manager consensus)**: the Manager decides which skill names go
+  into ``dynamic_skills``; this module only executes the install.
 
 Sidecar reload is implicit: Claude Code CLI re-scans the skills
 directory each time it spawns (each task = fresh subprocess), so writing
@@ -48,36 +51,42 @@ def prepare_agent_home(
     home_root: str,
     baked_paths: list[str] | None = None,
     dynamic_skills: list[str] | None = None,
-) -> int:
+) -> dict:
     """Populate an agent's home volume with skills.
+
+    Composes:
+      - **Baked layer** (P-G.1): image-baked skill directories under
+        ``baked_paths`` (defaults to ``DEFAULT_BAKED_PATHS``). Always
+        copied as the platform-wide baseline.
+      - **Dynamic layer** (P-G.2): names of skills registered in
+        ``SkillRelease`` to be pulled from OSS and extracted on top.
+        Resolved per-round by the Manager (P-G.3 consensus integration).
 
     Args:
         agent_id (`str`):
-            The agent's identifier; only used for logging.
+            The agent's identifier; used for logging.
         home_root (`str`):
-            Absolute path to the agent's home volume root as visible to
-            the orchestrator container (typically
-            ``/workspace/_agent-homes/{agent_id}``).  ``skills/`` will be
-            created beneath it.
-        baked_paths (`list[str]`, optional):
-            Source directories containing image-baked skills.  Each
-            top-level entry under one of these paths is treated as a
-            skill and copied verbatim.  Missing paths are silently
-            skipped (some images may not have ``/opt/skills``).  Defaults
-            to :data:`DEFAULT_BAKED_PATHS`.
+            Absolute path to the agent's home volume root.
+        baked_paths (`list[str] | None`, optional):
+            Source dirs containing image-baked skills. Missing paths
+            are silently skipped. Defaults to :data:`DEFAULT_BAKED_PATHS`.
         dynamic_skills (`list[str] | None`, optional):
-            Names of registry skills to pull on top of the baked set
-            (P-G.3 Manager output).  In P-G.1 the registry is a stub and
-            unknown names are skipped without error; P-G.2 wires the
-            real OSS-backed registry.
+            Names of registry skills to install on top of the baked
+            baseline. Each entry resolves to the current production
+            ``SkillRelease`` for that name. Unknown names go into
+            ``missing_skills``; install errors go into ``failed_skills``;
+            neither aborts the call.
 
     Returns:
-        `int`:
-            Number of skill directories traversed and copied to the
-            target — counts both fresh installs and refreshes (overwrites
-            on rerun).  Useful for logging / assertions; matches the
-            number of distinct top-level dirs across all ``baked_paths``
-            (sum of dynamic skills not yet implemented in P-G.1).
+        `dict` with keys:
+          - ``installed_count`` (int): total skills copied/extracted
+            (baked + successful dynamic).
+          - ``missing_skills`` (list[str]): dynamic skill names with no
+            current SkillRelease row in the requested tier.
+          - ``failed_skills`` (list[str]): dynamic skill names that
+            raised during fetch/extract (OSS error, corrupt tarball,
+            etc.). Distinct from ``missing_skills`` so callers can tell
+            "未注册" from "注册了但拉不到".
     """
     if baked_paths is None:
         baked_paths = DEFAULT_BAKED_PATHS
@@ -87,7 +96,7 @@ def prepare_agent_home(
 
     installed = 0
 
-    # ---- Baked layer ----
+    # ---- Baked layer (P-G.1) ----
     for src in baked_paths:
         if not os.path.isdir(src):
             logger.debug(
@@ -105,18 +114,42 @@ def prepare_agent_home(
             shutil.copytree(entry_src, entry_dst, dirs_exist_ok=True)
             installed += 1
 
-    # ---- Dynamic layer (P-G.1 stub) ----
-    # Registry resolution lives in P-G.2 (orchestration.composer.skill_registry).
-    # For now we log and skip, so callers can already pass dynamic_skills
-    # without breaking.
+    # ---- Dynamic layer (P-G.2) ----
+    missing: list[str] = []
+    failed: list[str] = []
+
     if dynamic_skills:
-        logger.info(
-            "[%s] dynamic skills requested but registry is P-G.2 stub: %s",
-            agent_id, dynamic_skills,
-        )
+        import orchestration.composer.skill_registry as _skill_registry
+        for sname in dynamic_skills:
+            try:
+                ok = _skill_registry.install_skill_bundle(
+                    name=sname, dest_dir=skills_dir, tier="production",
+                )
+            except Exception:
+                logger.exception(
+                    "[%s] dynamic skill %s install raised; recording in failed",
+                    agent_id, sname,
+                )
+                failed.append(sname)
+                continue
+            if ok:
+                installed += 1
+                logger.info(
+                    "[%s] dynamic skill %s installed", agent_id, sname,
+                )
+            else:
+                logger.warning(
+                    "[%s] dynamic skill %s not registered; recording in missing",
+                    agent_id, sname,
+                )
+                missing.append(sname)
 
     logger.info(
-        "[%s] prepared home volume at %s (%d skills installed)",
-        agent_id, skills_dir, installed,
+        "[%s] prepared home at %s (%d installed, %d missing, %d failed)",
+        agent_id, skills_dir, installed, len(missing), len(failed),
     )
-    return installed
+    return {
+        "installed_count": installed,
+        "missing_skills": missing,
+        "failed_skills": failed,
+    }

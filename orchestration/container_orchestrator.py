@@ -896,6 +896,93 @@ def _ascii_slug(name: str) -> str:
     return ascii_part
 
 
+def _flatten_consensus_skills(consensus_result: dict) -> dict[str, list[str]]:
+    """Return agent_id → skill names derived from consensus.repos[].skills.
+
+    Reads the ``repos`` list that the Manager emits via ``submit_consensus``
+    and maps each agent_id that appears in ``repo.agents`` to the skill names
+    listed in ``repo.skills``.  An agent that appears in multiple repos
+    accumulates skills from all of them.
+
+    If the Manager omitted ``skills`` from a repo (the common case before
+    P-G.3 is fully rolled out) the repo is skipped silently.  A non-list
+    value for ``skills`` (Manager bug) emits a WARNING and is skipped.
+
+    Args:
+        consensus_result (`dict`):
+            The full consensus dict as stored in
+            ``self.config["_original_consensus"]``.  Expected shape::
+
+                {
+                    "consensus": {
+                        "repos": [
+                            {
+                                "name": "backend",
+                                "agents": ["agent_1"],
+                                "skills": ["django-orm"],   # optional
+                            },
+                            ...
+                        ],
+                    },
+                }
+
+    Returns:
+        `dict[str, list[str]]`:
+            Mapping of agent_id to list of skill names.  Returns ``{}``
+            when ``consensus_result`` is empty or contains no repos with
+            skills.
+    """
+    by_agent: dict[str, list[str]] = {}
+    repos = (consensus_result.get("consensus") or {}).get("repos") or []
+    for repo in repos:
+        skills = repo.get("skills") or []
+        if not isinstance(skills, list):
+            logger.warning(
+                "[home-prep] consensus.repos[].skills not a list: %r; skipping",
+                skills,
+            )
+            continue
+        if not skills:
+            continue
+        for aid in repo.get("agents", []):
+            by_agent.setdefault(aid, []).extend(skills)
+    return by_agent
+
+
+def _merge_skill_install_reports(
+    existing: dict | None, new: dict
+) -> dict:
+    """Merge a second-pass prepare_agent_home report into an existing one.
+
+    List fields are concatenated; int fields are summed; other fields are
+    overwritten by the new report.
+
+    Args:
+        existing (`dict | None`):
+            The baseline report from A-1.6. If None, new report is returned
+            as-is.
+        new (`dict`):
+            The second-pass report (e.g., from B.2-skills dynamic layer).
+
+    Returns:
+        `dict`:
+            Merged report with lists concatenated, ints summed, and other
+            fields overwritten by new values.
+    """
+    if not existing:
+        return new
+    merged = dict(existing)
+    for k, v in new.items():
+        existing_v = merged.get(k)
+        if isinstance(v, list) and isinstance(existing_v, list):
+            merged[k] = existing_v + v
+        elif isinstance(v, int) and isinstance(existing_v, int):
+            merged[k] = existing_v + v
+        else:
+            merged[k] = v
+    return merged
+
+
 def _sanitize_repos_for_java(repos: list[dict]) -> list[dict]:
     """If any repo's framework is Java/Kotlin/SpringBoot, ASCII-slug
     its name so the agent can derive a valid Java package path.
@@ -3345,6 +3432,17 @@ class ContainerOrchestrator:
         # Used by _supervisor_loop/_escalate_post_verify to skip probes during
         # the first 5min when agents are still booting (v115 saw 18x false ESC)
         self._eci_start_ts = time.time()
+
+        # Reports from prepare_agent_home keyed by agent_id (P-G.2 D8).
+        # Lifetime: per orchestrator-instance, NOT per-round. Written by
+        # Phase A-1.6 (baked baseline, before the round loop) and merged
+        # by Phase B.2-skills (after Manager consensus, dynamic skills);
+        # read by B.7b at every round completion. The orchestrator
+        # instance handles one project end-to-end, so the same snapshot
+        # appears in every round's `skill_install_report` field —
+        # intentional: operators see the project-wide skill state, not
+        # a stale-vs-fresh distinction.
+        self._skill_install_reports: dict[str, dict] = {}
 
     def _accumulate_usage(
         self, usage: dict, model: str = "",
@@ -6158,8 +6256,14 @@ class ContainerOrchestrator:
         # Phase A-1.6 (P-G.1): Install image-baked skills baseline to
         # each agent's home volume.  Standard Claude Code path
         # ``skills/{name}/`` so the sidecar's CCC picks them up on
-        # next task spawn.  Dynamic (registry) skills land here too
-        # once P-G.3 Manager integration wires the third arg.
+        # next task spawn.
+        #
+        # NOTE (B.7): dynamic (registry) skills from consensus.repos[].skills
+        # are NOT available here — consensus runs inside _execute_task_graph
+        # which is called from within the round loop (after this point).  A
+        # second pass of prepare_agent_home that adds dynamic_skills fires
+        # inside _execute_task_graph right after _run_consensus sets
+        # self.config["_original_consensus"].  See Phase B.2-skills below.
         if self._sidecar_mode and agent_configs:
             from orchestration.agent_home_preparer import prepare_agent_home
 
@@ -6168,11 +6272,14 @@ class ContainerOrchestrator:
                 if not _aid:
                     continue
                 try:
-                    prepare_agent_home(
+                    _report = prepare_agent_home(
                         agent_id=_aid,
                         home_root=self._agent_home_dir(_aid),
-                        # dynamic_skills=[] until P-G.3 consensus integration
+                        # dynamic_skills omitted: baked-only baseline pass.
+                        # Dynamic layer applied in Phase B.2-skills (B.7).
                     )
+                    # Phase A-1.6 runs once before the round loop; overwrite is safe.
+                    self._skill_install_reports[_aid] = _report
                 except Exception:
                     logger.exception(
                         "[%s] prepare_agent_home failed; continuing without "
@@ -7101,6 +7208,7 @@ class ContainerOrchestrator:
                     for o in failed
                 ],
             }
+            round_result["skill_install_report"] = self._build_skill_install_report()
             return round_result
 
         round_result["execution_ok"] = True
@@ -7146,6 +7254,7 @@ class ContainerOrchestrator:
                         f"{', '.join(merge.conflict_files[:10])}"
                     ],
                 }
+                round_result["skill_install_report"] = self._build_skill_install_report()
                 return round_result
 
         # Phase E: Acceptance
@@ -7267,6 +7376,9 @@ class ContainerOrchestrator:
             acceptance.get("status") in ("passed", "skipped")
             or score >= self.ACCEPTANCE_THRESHOLD
         )
+
+        # B.7b (D8): surface per-agent skill install diagnostics
+        round_result["skill_install_report"] = self._build_skill_install_report()
 
         return round_result
 
@@ -7851,6 +7963,7 @@ class ContainerOrchestrator:
                     len(agent_tasks_map),
                 )
                 round_result["execution_ok"] = False
+                round_result["skill_install_report"] = self._build_skill_install_report()
                 return round_result
 
         # --- Step 3: Trigger execution + wait for completion ---
@@ -7989,6 +8102,7 @@ class ContainerOrchestrator:
                     "(possible timeout or connection error)"
                 ],
             }
+            round_result["skill_install_report"] = self._build_skill_install_report()
             return round_result
         else:
             # All outputs are failures
@@ -7999,6 +8113,7 @@ class ContainerOrchestrator:
                     f"Fix round: all tasks failed"
                 ],
             }
+            round_result["skill_install_report"] = self._build_skill_install_report()
             return round_result
         service_url: str | None = None
 
@@ -8135,7 +8250,52 @@ class ContainerOrchestrator:
             or score >= self.ACCEPTANCE_THRESHOLD
         )
 
+        # B.7b (D8): surface per-agent skill install diagnostics
+        round_result["skill_install_report"] = self._build_skill_install_report()
+
         return round_result
+
+    # ------------------------------------------------------------------
+    # B.7b: skill-install report aggregation (D8 diagnosability)
+    # ------------------------------------------------------------------
+
+    def _build_skill_install_report(self) -> dict:
+        """Aggregate per-agent skill install reports into a round-level summary.
+
+        Note:
+            ``_skill_install_reports`` is populated once per orchestrator
+            instance (Phase A-1.6 + Phase B.2-skills) and lives across all
+            rounds in the same run. This method returns the same snapshot
+            on every round's completion — by design, since the orchestrator
+            runs one project end-to-end. If a future flow refreshes the
+            home volumes between rounds, it must also reset this dict.
+
+        Returns:
+            `dict` with keys:
+
+              - ``by_agent`` (dict[str, dict]): the raw per-agent reports
+                stored in ``self._skill_install_reports``.
+              - ``missing_skills_union`` (list[str]): sorted union of all
+                missing skill names across agents (no duplicates).
+              - ``failed_skills_union`` (list[str]): sorted union of all
+                failed skill names across agents (no duplicates).
+
+        If no agents have reports (e.g. non-sidecar mode), returns an
+        empty structure with empty unions — never None.
+        """
+        reports = self._skill_install_reports or {}
+        missing: set[str] = set()
+        failed: set[str] = set()
+        for _aid, _report in reports.items():
+            for sname in _report.get("missing_skills", []) or []:
+                missing.add(sname)
+            for sname in _report.get("failed_skills", []) or []:
+                failed.add(sname)
+        return {
+            "by_agent": dict(reports),
+            "missing_skills_union": sorted(missing),
+            "failed_skills_union": sorted(failed),
+        }
 
     async def _cleanup_round(
         self,
@@ -9158,6 +9318,52 @@ class ContainerOrchestrator:
                             project_spec,
                         )
                     )
+
+        # --- Phase B.2-skills (P-G.3 / B.7): dynamic-skill second pass ---
+        # consensus is now available (or absent for single-agent flows).
+        # Call prepare_agent_home again — this time with dynamic_skills from
+        # consensus.repos[].skills — so the sidecar picks up registry skills
+        # before agents start executing tasks.  baked_paths=[] skips the
+        # image-baked layer that was already installed in Phase A-1.6.
+        if self._sidecar_mode and agent_configs:
+            _consensus_for_skills = (
+                self.config.get("_original_consensus") or {}
+            )
+            _dyn_by_agent = _flatten_consensus_skills(_consensus_for_skills)
+            if _dyn_by_agent:
+                from orchestration.agent_home_preparer import prepare_agent_home
+
+                for _cfg in agent_configs:
+                    _aid = _cfg.get("agent_id")
+                    if not _aid:
+                        continue
+                    _dyn_skills = _dyn_by_agent.get(_aid, [])
+                    if not _dyn_skills:
+                        continue
+                    try:
+                        _report = prepare_agent_home(
+                            agent_id=_aid,
+                            home_root=self._agent_home_dir(_aid),
+                            baked_paths=[],  # skip re-baking; dynamic only
+                            dynamic_skills=_dyn_skills,
+                        )
+                        # Merge dynamic report into A-1.6 baseline report.
+                        self._skill_install_reports[_aid] = (
+                            _merge_skill_install_reports(
+                                self._skill_install_reports.get(_aid), _report
+                            )
+                        )
+                        logger.info(
+                            "[B.7] %s: installed dynamic skills %s",
+                            _aid,
+                            _dyn_skills,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "[%s] B.7 dynamic prepare_agent_home failed; "
+                            "continuing without dynamic skills",
+                            _aid,
+                        )
 
         # --- Init delivery repos from consensus (after consensus writes
         # project_spec.json, before scaffold/agents need the repos) ---
@@ -11996,6 +12202,16 @@ class ContainerOrchestrator:
                                             "type": "array",
                                             "items": {"type": "string"},
                                         },
+                                        "skills": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                            "description": (
+                                                "可选 - SkillRelease 中注册的 skill 名(kebab-case)。"
+                                                "补充镜像 baked 30 个基线之外的领域知识/工具/工作流。"
+                                                "未注册的名字会被记入 missing_skills(round 不会失败)。"
+                                                "留空或省略时只用 baked baseline。"
+                                            ),
+                                        },
                                     },
                                     "required": [
                                         "name", "framework", "language",
@@ -12303,6 +12519,15 @@ class ContainerOrchestrator:
             "示例2中 agent-C 共享 frontend 仓库，"
             "scaffold_agent 为 agent-A，"
             "agent-C 在执行计划中声明 blocking 依赖 agent-A。\n"
+            "\n\n**关于 consensus.repos[].skills(可选字段)**\n"
+            "- 此字段为该 repo 的 agent 指定额外要安装的 skill 名"
+            "(kebab-case,如 django-orm-advanced)。\n"
+            "- **默认省略此字段**;仅当用户需求中明确提到某项 SkillRelease "
+            "注册的 skill 时填写。skill 名必须与 SkillRelease 表中"
+            "注册名完全匹配。\n"
+            "- 未在 SkillRelease 注册的名字会被记入 round 结果的 "
+            "missing_skills,不会让 round 失败,但会浪费一次查询。\n"
+            "- baked 镜像已含 ~30 个基线 skill;大多数项目无需追加。\n"
             # v108 T7: append collaborative-item instruction at end
             # (strongest attention in LLM prompt).  Empty string on
             # fresh R1 / when there are no collaborative items.

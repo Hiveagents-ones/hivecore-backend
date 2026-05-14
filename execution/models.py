@@ -1264,6 +1264,14 @@ class SkillRelease(models.Model):
         help_text='OSS object key under the skills bucket prefix '
                   '(e.g. "skills/fastapi-async/2026-05-12-001.tar.gz").',
     )
+    sha256 = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text='Hex sha256 of the tarball bytes uploaded to OSS. '
+                  'Used by fetch_skill_bundle to verify integrity. '
+                  'Blank for rows predating migration 0020.',
+    )
     tier = models.CharField(
         max_length=16, choices=Tier.choices, default=Tier.BETA,
     )
