@@ -31,6 +31,8 @@ from .views import (
     UserAssistantMemoryView,
     UserAssistantView,
 )
+from .views_skills import SkillCatalogViewSet
+
 router = DefaultRouter()
 # Core resources
 router.register(r"agents", AgentViewSetExtended, basename="agent")
@@ -67,6 +69,9 @@ router.register(r"tickets", TicketViewSet, basename="ticket")
 
 # Notifications
 router.register(r"notifications", NotificationViewSet, basename="notification")
+
+# Skill catalog (P-G.4)
+router.register(r"skills", SkillCatalogViewSet, basename="skill-catalog")
 
 urlpatterns = [
     path("", include(router.urls)),
