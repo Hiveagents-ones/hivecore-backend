@@ -6,6 +6,7 @@ from .models import (
     ExecutionLog,
     ExecutionProgress,
     ExecutionRound,
+    SkillRelease,
 )
 
 
@@ -49,6 +50,41 @@ class BundleReleaseAdmin(admin.ModelAdmin):
         self.message_user(
             request,
             f'Retired {queryset.count()} bundle(s).',
+            level=messages.SUCCESS,
+        )
+
+
+@admin.register(SkillRelease)
+class SkillReleaseAdmin(admin.ModelAdmin):
+    list_display = ['name', 'version', 'tier', 'hivecore_type', 'hivecore_tier', 'is_current', 'created_at']
+    list_filter = ['tier', 'is_current', 'hivecore_type', 'hivecore_tier']
+    search_fields = ['name', 'version', 'description']
+    readonly_fields = ['created_at', 'updated_at']
+    actions = ['promote_to_production', 'retire']
+
+    @admin.action(description='Promote selected to production (is_current=True)')
+    def promote_to_production(self, request, queryset):
+        if queryset.count() != 1:
+            self.message_user(
+                request,
+                'Select exactly one skill release to promote.',
+                level=messages.ERROR,
+            )
+            return
+        release = queryset.first()
+        release.promote(SkillRelease.Tier.PRODUCTION)
+        self.message_user(
+            request,
+            f'{release.name}@{release.version} is now the current production skill.',
+            level=messages.SUCCESS,
+        )
+
+    @admin.action(description='Retire selected (tier=retired, is_current=False)')
+    def retire(self, request, queryset):
+        queryset.update(tier=SkillRelease.Tier.RETIRED, is_current=False)
+        self.message_user(
+            request,
+            f'Retired {queryset.count()} skill release(s).',
             level=messages.SUCCESS,
         )
 

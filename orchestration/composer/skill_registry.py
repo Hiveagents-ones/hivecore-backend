@@ -14,7 +14,11 @@ import tarfile
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Optional
+
+from django.db import transaction
+
+from backend.cloud_storage import upload_object
 
 
 SKILL_TYPES = (
@@ -203,3 +207,103 @@ def pack_skill_bundle(bundle_dir: str) -> tuple[bytes, str]:
                         tar.addfile(info, fh)
     blob = buf.getvalue()
     return blob, hashlib.sha256(blob).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# OSS registration — Task A.2
+# ---------------------------------------------------------------------------
+
+def _skill_oss_key(name: str, version: str) -> str:
+    """Return the canonical OSS object key for a skill release.
+
+    Args:
+        name (`str`):
+            Skill name (kebab-case).
+        version (`str`):
+            Version string (e.g. ``2026-05-14-001``).
+
+    Returns:
+        `str`:
+            Object key of the form ``skills/{name}/{version}.tar.gz``.
+    """
+    return f"skills/{name}/{version}.tar.gz"
+
+
+def register_skill_release(
+    *,
+    name: str,
+    version: str,
+    tarball: bytes,
+    sha256_hex: str,
+    hivecore_type: str,
+    hivecore_tier: str,
+    for_templates: Optional[list[str]] = None,
+    description: str = "",
+    tier: Optional[str] = None,
+    created_by_tenant=None,
+) -> "SkillRelease":
+    """Upload a packed skill bundle to OSS and register it.
+
+    Order is strict: OSS upload first, then DB row.  Failure on
+    upload raises RuntimeError without leaving a dangling row.
+    Failure on DB insert leaves the OSS object orphaned — caller can
+    re-run with the same (name, version) since the key is
+    deterministic and OSS overwrite is idempotent.
+
+    Args:
+        name (`str`):
+            Skill name (kebab-case).
+        version (`str`):
+            Version string per D1 (default ``YYYY-MM-DD-NNN``).
+        tarball (`bytes`):
+            tar.gz blob from :func:`pack_skill_bundle`.
+        sha256_hex (`str`):
+            Hex sha256 of ``tarball``; must be exactly 64 lowercase hex
+            characters.  Persisted to ``SkillRelease.sha256`` (D4).
+        hivecore_type (`str`):
+            One of ``SkillRelease.HivecoreType`` values.
+        hivecore_tier (`str`):
+            One of ``SkillRelease.HivecoreTier`` values.
+        for_templates (`list[str] | None`, optional):
+            Shell template ids; empty list = universal.
+        description (`str`, optional):
+            Free-form description.
+        tier (`str | None`, optional):
+            Release tier; defaults to ``SkillRelease.Tier.BETA``.
+        created_by_tenant:
+            Authoring tenant (None for platform skills).
+
+    Returns:
+        `SkillRelease`:
+            The persisted ORM instance, ``is_current=False`` until
+            ``promote()`` is called.
+
+    Raises:
+        ValueError: ``sha256_hex`` is not a valid 64-character hex string.
+        RuntimeError: OSS upload returned False.
+    """
+    from execution.models import SkillRelease
+
+    if len(sha256_hex) != 64 or not all(c in "0123456789abcdefABCDEF" for c in sha256_hex):
+        raise ValueError(
+            f"sha256_hex must be a 64-character hex string, got {sha256_hex!r}"
+        )
+
+    key = _skill_oss_key(name, version)
+    if not upload_object(key, tarball):
+        raise RuntimeError(f"OSS upload failed for {key}")
+
+    with transaction.atomic():
+        rel = SkillRelease.objects.create(
+            name=name,
+            version=version,
+            oss_key=key,
+            sha256=sha256_hex,  # D4 — 专门列
+            tier=tier or SkillRelease.Tier.BETA,
+            hivecore_type=hivecore_type,
+            hivecore_tier=hivecore_tier,
+            for_templates=for_templates or [],
+            description=description,
+            created_by_tenant=created_by_tenant,
+        )
+    return rel
