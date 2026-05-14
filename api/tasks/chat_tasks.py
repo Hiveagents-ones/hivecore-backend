@@ -14,44 +14,28 @@ logger = logging.getLogger(__name__)
 
 
 def _run_async_in_celery(coro):
-    """Run an async coroutine safely inside a Celery task.
+    """Run an async coroutine inside a Celery task.
 
-    Handles both gevent-patched and prefork workers:
-    - gevent: spawns a daemon thread with its own event loop to avoid
-      conflicts with gevent's hub.
-    - prefork: creates a local event loop without polluting global state.
+    The chat worker runs with ``-P threads``: each task already executes
+    on its own OS thread with a clean asyncio thread-local, so we just
+    spin up a fresh event loop and run the coroutine.
+
+    The previous gevent-aware branch tried to isolate the loop in a new
+    ``threading.Thread``, but ``gevent.monkey.patch_all()`` rewrites
+    ``threading.Thread`` into a greenlet that shares the OS thread's
+    asyncio thread-local, which made ``loop.run_until_complete`` raise
+    ``RuntimeError: Cannot run the event loop while another loop is
+    running`` whenever the chat task had previously touched asyncio.
+    Switching the chat worker pool away from gevent makes that
+    isolation unnecessary.
     """
     import asyncio
 
+    loop = asyncio.new_event_loop()
     try:
-        import gevent  # noqa: F401
-        from gevent.event import AsyncResult as _GResult
-        import threading
-
-        gr = _GResult()
-
-        def _run():
-            loop = asyncio.new_event_loop()
-            try:
-                result = loop.run_until_complete(coro)
-                gr.set(result)
-            except Exception as exc:
-                gr.set_exception(exc)
-            finally:
-                loop.close()
-
-        t = threading.Thread(target=_run, daemon=True)
-        t.start()
-        return gr.get(timeout=1500)
-    except ImportError:
-        # Not running under gevent — use asyncio directly.
-        # Do NOT call asyncio.set_event_loop() to avoid polluting
-        # process-global state in prefork workers.
-        loop = asyncio.new_event_loop()
-        try:
-            return loop.run_until_complete(coro)
-        finally:
-            loop.close()
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
 
 
 def _save_single_requirement(conversation, req_data):
