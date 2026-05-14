@@ -5,7 +5,11 @@
 """
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import os
+import tarfile
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -153,3 +157,37 @@ class SkillRegistry:
         for sid, raw in data.get("entries", {}).items():
             reg._entries[sid] = SkillEntry(**raw)
         return reg
+
+
+def pack_skill_bundle(bundle_dir: str) -> tuple[bytes, str]:
+    """Pack a skill bundle directory into a gzipped tarball.
+
+    The top-level directory name is stripped from member paths so the
+    archive untars cleanly into a caller-chosen destination directory.
+    All mtimes are normalized to 0 so the same input yields the same
+    bytes (sha256 stable across builds).
+
+    Args:
+        bundle_dir (`str`):
+            Absolute path to a directory laid out as SkillsCreator
+            produces (``SKILL.md`` plus optional ``references/`` /
+            ``scripts/`` / ``templates/`` subdirs).
+
+    Returns:
+        `tuple[bytes, str]`:
+            The tar.gz bytes and the sha256 hex digest of those bytes.
+    """
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for root, _dirs, files in sorted(os.walk(bundle_dir)):
+            for fname in sorted(files):
+                full = os.path.join(root, fname)
+                arcname = os.path.relpath(full, bundle_dir)
+                info = tar.gettarinfo(full, arcname=arcname)
+                info.mtime = 0
+                info.uid = info.gid = 0
+                info.uname = info.gname = ""
+                with open(full, "rb") as fh:
+                    tar.addfile(info, fh)
+    blob = buf.getvalue()
+    return blob, hashlib.sha256(blob).hexdigest()
