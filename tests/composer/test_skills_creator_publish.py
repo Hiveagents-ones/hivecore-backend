@@ -34,7 +34,7 @@ def test_create_and_publish_skill_full_flow(tmp_path: Path):
         description_hint="test",
         hivecore_type=SkillRelease.HivecoreType.KNOWLEDGE,
         hivecore_tier=SkillRelease.HivecoreTier.WORKSHOP,
-        for_templates=[],
+        intended_templates=[],
     )
 
     with patch(
@@ -53,3 +53,7 @@ def test_create_and_publish_skill_full_flow(tmp_path: Path):
     assert rel.name == "my-skill"
     assert rel.version == "2026-05-14-001"
     assert rel.oss_key == "skills/my-skill/2026-05-14-001.tar.gz"
+    assert rel.sha256 != ""
+    assert len(rel.sha256) == 64
+    assert all(c in "0123456789abcdef" for c in rel.sha256)
+    assert rel.for_templates == metadata.intended_templates

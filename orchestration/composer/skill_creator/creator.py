@@ -61,7 +61,6 @@ class CreatorMetadata:
     intended_templates: list[str] = field(default_factory=list)
     hivecore_type: str = "knowledge"
     hivecore_tier: str = "workshop"
-    for_templates: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

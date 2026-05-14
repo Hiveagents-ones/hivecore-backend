@@ -48,8 +48,12 @@ def create_and_publish_skill(
         version (`str`):
             Release version (D1).
         workdir (`str`):
-            Writable directory for staging the bundle before tar.gz.
-            Cleared after publish unless ``cleanup=False``.
+            Writable directory where SkillsCreator writes the bundle
+            dir ``{name}/``.  Only the inner ``{name}/`` is removed
+            on success when ``cleanup=True``; the workdir itself is
+            the caller's responsibility — typically a per-publish
+            ``tempfile.TemporaryDirectory()`` that the caller cleans
+            up after this function returns.
         created_by_tenant:
             Authoring tenant FK, or None for platform skills.
         cleanup (`bool`, optional):
@@ -60,12 +64,13 @@ def create_and_publish_skill(
             The newly-registered row, ``is_current=False``.
             Caller may chain ``rel.promote()`` to make it default.
     """
-    bundle_dir = creator.create_bundle(
-        materials=materials,
-        metadata=metadata,
-        output_root=workdir,
-    )
+    bundle_dir: str | None = None
     try:
+        bundle_dir = creator.create_bundle(
+            materials=materials,
+            metadata=metadata,
+            output_root=workdir,
+        )
         blob, sha = pack_skill_bundle(bundle_dir)
         rel = register_skill_release(
             name=metadata.name,
@@ -74,12 +79,12 @@ def create_and_publish_skill(
             sha256_hex=sha,
             hivecore_type=metadata.hivecore_type,
             hivecore_tier=metadata.hivecore_tier,
-            for_templates=metadata.for_templates,
-            description=metadata.description_hint,
+            for_templates=metadata.intended_templates,
+            description=metadata.description_hint,  # intentional: hint becomes the registry description
             created_by_tenant=created_by_tenant,
         )
     finally:
-        if cleanup and os.path.isdir(bundle_dir):
+        if cleanup and bundle_dir and os.path.isdir(bundle_dir):
             shutil.rmtree(bundle_dir, ignore_errors=True)
     logger.info(
         "[skills-creator] published %s@%s (sha=%s, %d bytes)",
