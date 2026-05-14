@@ -293,6 +293,20 @@ ssh aliyun-staging "cd /opt/hivecore-backend && /opt/miniconda3/envs/venv-uv/bin
 
 (只有在 staging 真要恢复到 0019 时执行;一般情况保留 0020 即可。)
 
+### 6.1 ⚠️ `.env.bak` 注意事项
+
+2026-05-14 bootstrap 时发现 staging `.env` 里 `OSS_BUCKET=hivecore-media-prod` 是个**不存在的 bucket**(`NoSuchBucket` 404),手动改成了 `test-hives` 才能 publish skill。当时备份了原 `.env` 到 `/opt/hivecore-backend/.env.bak.<timestamp>`。
+
+**如果回滚时把 `.env.bak.*` 还原回去** → OSS_BUCKET 又会变回坏值 → 后续任何 upload(skill / deliverable / build artifact)都会 `OSS upload failed for ...`。
+
+回滚 .env 后必须立即重新跑:
+
+```bash
+ssh aliyun-staging 'sudo sed -i "s|^OSS_BUCKET=hivecore-media-prod$|OSS_BUCKET=test-hives|" /opt/hivecore-backend/.env && sudo systemctl restart hivecore-backend hivecore-celery hivecore-celery-chat hivecore-celery-exec hivecore-celery-beat'
+```
+
+或者直接从 `.env.staging` 模板(已在 commit `9bc771d7` 修正)重新生成 `.env`。
+
 ## 7. Follow-ups (非阻塞,post-staging)
 
 按 final review 标记的优先级:
