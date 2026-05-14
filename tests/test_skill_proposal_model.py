@@ -1,6 +1,7 @@
 """Unit tests for execution.models.SkillProposal/ProjectSkillGrant/PushSubscription (P-G.4 Task 2)."""
 import pytest
 from django.contrib.auth import get_user_model
+from django.db import IntegrityError, transaction
 
 from api.models import Project
 from execution.models import (
@@ -82,10 +83,13 @@ def test_project_skill_grant_unique_per_project_skill(setup_tenant_project_round
         project=project, skill_name='django-orm-basics', granted_by_proposal=sp,
     )
     # Same (project, skill_name) cannot be duplicated.
-    with pytest.raises(Exception):
-        ProjectSkillGrant.objects.create(
-            project=project, skill_name='django-orm-basics', granted_by_proposal=sp,
-        )
+    # Wrap in atomic() so the IntegrityError doesn't poison the outer
+    # transaction the test runner uses for cleanup.
+    with pytest.raises(IntegrityError):
+        with transaction.atomic():
+            ProjectSkillGrant.objects.create(
+                project=project, skill_name='django-orm-basics', granted_by_proposal=sp,
+            )
 
 
 @pytest.mark.django_db
@@ -99,3 +103,28 @@ def test_push_subscription_create(setup_tenant_project_round):
     )
     assert ps.user_id == user.id
     assert ps.endpoint.startswith('https://')
+
+
+@pytest.mark.django_db
+def test_skill_proposal_decide_raises_on_none(setup_tenant_project_round):
+    """final_skills=None is invalid — must raise ValueError, not silently no-op."""
+    _, user, _, er = setup_tenant_project_round
+    sp = SkillProposal.objects.create(round=er, round_seq=0, proposed_skills=[])
+    with pytest.raises(ValueError):
+        sp.decide(final_skills=None, decided_by=user)
+
+
+@pytest.mark.django_db
+def test_skill_proposal_decide_auto_paths(setup_tenant_project_round):
+    """auto=True picks AUTO_APPROVED for non-empty, AUTO_REJECTED for empty."""
+    _, _, _, er = setup_tenant_project_round
+    # auto-approved (e.g. all skills are platform skills)
+    sp1 = SkillProposal.objects.create(round=er, round_seq=0, proposed_skills=[])
+    sp1.decide(final_skills=['platform-skill'], decided_by=None, auto=True)
+    sp1.refresh_from_db()
+    assert sp1.status == SkillProposal.Status.AUTO_APPROVED
+    # auto-rejected (e.g. 24h timeout)
+    sp2 = SkillProposal.objects.create(round=er, round_seq=1, proposed_skills=[])
+    sp2.decide(final_skills=[], decided_by=None, auto=True)
+    sp2.refresh_from_db()
+    assert sp2.status == SkillProposal.Status.AUTO_REJECTED
