@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Execution models for tracking project execution state."""
 import uuid
+from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
@@ -1304,6 +1305,36 @@ class SkillRelease(models.Model):
         related_name='authored_skills',
         help_text='Tenant who authored this skill via Skill Wizard. '
                   'NULL = platform-provided.',
+    )
+    author_user_id = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True, blank=True,
+        related_name='authored_skill_releases',
+        help_text='User who authored this skill (royalty recipient). '
+                  'NULL = platform-provided skill (no royalty).',
+    )
+    royalty_percent = models.DecimalField(
+        max_digits=5, decimal_places=2,
+        default=0,
+        help_text='Author royalty percentage on each install or per-use '
+                  'charge. 0..100. Combined with billing engine - billing '
+                  'logic itself is out of P-G.4 scope.',
+    )
+    est_cost_cny = models.DecimalField(
+        max_digits=10, decimal_places=4,
+        null=True, blank=True,
+        help_text='Estimated cost in CNY for one install/use. NULL = '
+                  'undisclosed (frontend renders "成本待定"). The actual '
+                  'cost model (per-install vs per-use) is deferred '
+                  'beyond P-G.4 MVP.',
+    )
+    description_short = models.CharField(
+        max_length=500, blank=True, default='',
+        help_text='<=500-char summary shown in the proposal UI and '
+                  'included in Claude Code init payload. Use this '
+                  'instead of `description` for UI-facing text - keeps '
+                  'sidecar init token cost bounded.',
     )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
