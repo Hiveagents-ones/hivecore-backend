@@ -3346,6 +3346,11 @@ class ContainerOrchestrator:
         # the first 5min when agents are still booting (v115 saw 18x false ESC)
         self._eci_start_ts = time.time()
 
+        # P-G.2 D8: agent_id → prepare_agent_home report dict.
+        # Populated during Phase A-1.6 home-volume preparation.
+        # Consumed by B.7b to surface missing/failed skills in round results.
+        self._skill_install_reports: dict[str, dict] = {}
+
     def _accumulate_usage(
         self, usage: dict, model: str = "",
     ) -> None:
@@ -6168,11 +6173,12 @@ class ContainerOrchestrator:
                 if not _aid:
                     continue
                 try:
-                    prepare_agent_home(
+                    _report = prepare_agent_home(
                         agent_id=_aid,
                         home_root=self._agent_home_dir(_aid),
-                        # dynamic_skills=[] until P-G.3 consensus integration
+                        # dynamic_skills empty until B.7 wires Manager consensus
                     )
+                    self._skill_install_reports.setdefault(_aid, _report)
                 except Exception:
                     logger.exception(
                         "[%s] prepare_agent_home failed; continuing without "
