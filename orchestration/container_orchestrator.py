@@ -7203,6 +7203,7 @@ class ContainerOrchestrator:
                     for o in failed
                 ],
             }
+            round_result["skill_install_report"] = self._build_skill_install_report()
             return round_result
 
         round_result["execution_ok"] = True
@@ -7248,6 +7249,7 @@ class ContainerOrchestrator:
                         f"{', '.join(merge.conflict_files[:10])}"
                     ],
                 }
+                round_result["skill_install_report"] = self._build_skill_install_report()
                 return round_result
 
         # Phase E: Acceptance
@@ -7369,6 +7371,9 @@ class ContainerOrchestrator:
             acceptance.get("status") in ("passed", "skipped")
             or score >= self.ACCEPTANCE_THRESHOLD
         )
+
+        # B.7b (D8): surface per-agent skill install diagnostics
+        round_result["skill_install_report"] = self._build_skill_install_report()
 
         return round_result
 
@@ -7953,6 +7958,7 @@ class ContainerOrchestrator:
                     len(agent_tasks_map),
                 )
                 round_result["execution_ok"] = False
+                round_result["skill_install_report"] = self._build_skill_install_report()
                 return round_result
 
         # --- Step 3: Trigger execution + wait for completion ---
@@ -8091,6 +8097,7 @@ class ContainerOrchestrator:
                     "(possible timeout or connection error)"
                 ],
             }
+            round_result["skill_install_report"] = self._build_skill_install_report()
             return round_result
         else:
             # All outputs are failures
@@ -8101,6 +8108,7 @@ class ContainerOrchestrator:
                     f"Fix round: all tasks failed"
                 ],
             }
+            round_result["skill_install_report"] = self._build_skill_install_report()
             return round_result
         service_url: str | None = None
 
@@ -8237,7 +8245,44 @@ class ContainerOrchestrator:
             or score >= self.ACCEPTANCE_THRESHOLD
         )
 
+        # B.7b (D8): surface per-agent skill install diagnostics
+        round_result["skill_install_report"] = self._build_skill_install_report()
+
         return round_result
+
+    # ------------------------------------------------------------------
+    # B.7b: skill-install report aggregation (D8 diagnosability)
+    # ------------------------------------------------------------------
+
+    def _build_skill_install_report(self) -> dict:
+        """Aggregate per-agent skill install reports into a round-level summary.
+
+        Returns:
+            `dict` with keys:
+
+              - ``by_agent`` (dict[str, dict]): the raw per-agent reports
+                stored in ``self._skill_install_reports``.
+              - ``missing_skills_union`` (list[str]): sorted union of all
+                missing skill names across agents (no duplicates).
+              - ``failed_skills_union`` (list[str]): sorted union of all
+                failed skill names across agents (no duplicates).
+
+        If no agents have reports (e.g. non-sidecar mode), returns an
+        empty structure with empty unions — never None.
+        """
+        reports = self._skill_install_reports or {}
+        missing: set[str] = set()
+        failed: set[str] = set()
+        for _aid, _report in reports.items():
+            for sname in _report.get("missing_skills", []) or []:
+                missing.add(sname)
+            for sname in _report.get("failed_skills", []) or []:
+                failed.add(sname)
+        return {
+            "by_agent": dict(reports),
+            "missing_skills_union": sorted(missing),
+            "failed_skills_union": sorted(failed),
+        }
 
     async def _cleanup_round(
         self,
