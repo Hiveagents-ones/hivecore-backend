@@ -1381,3 +1381,178 @@ class SkillRelease(models.Model):
             self.tier = to_tier
             self.is_current = True
             self.save(update_fields=['tier', 'is_current', 'updated_at'])
+
+
+class SkillProposal(models.Model):
+    """A skill-install proposal awaiting user decision (P-G.4).
+
+    One row per orchestrator-submitted proposal within an ExecutionRound.
+    ``round_seq`` distinguishes the initial-round proposal (0) from
+    fix-round-N proposals (1, 2, ...). History is preserved (P5 — design
+    doc 2026-05-14).
+
+    Decision is captured in ``final_skills`` (the canonical authoritative
+    list — P7 decision):
+      * NULL → still pending
+      * [] (empty list) → user rejected; round soft-fails with baked baseline
+      * non-empty → user approved (possibly with edits); install this list
+
+    The ``status`` enum is derived from ``final_skills`` + ``decided_at``
+    on every ``decide()`` call. Do not write status directly.
+    """
+
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'Pending user decision'
+        APPROVED = 'approved', 'User approved'
+        REJECTED = 'rejected', 'User rejected'
+        AUTO_REJECTED = 'auto_rejected', 'Auto-rejected (24h timeout)'
+        AUTO_APPROVED = 'auto_approved', 'Auto-approved (all platform skills)'
+
+    round = models.ForeignKey(
+        'execution.ExecutionRound',
+        on_delete=models.CASCADE,
+        related_name='skill_proposals',
+    )
+    round_seq = models.PositiveSmallIntegerField(
+        default=0,
+        help_text='0 = initial-round proposal; 1, 2, ... = fix-round-N. '
+                  'Unique within (round, round_seq).',
+    )
+    status = models.CharField(
+        max_length=20, choices=Status.choices, default=Status.PENDING,
+        db_index=True,
+    )
+    proposed_skills = models.JSONField(
+        default=list,
+        help_text='List of {name, est_cost_cny, requested_by_agents[]} '
+                  'submitted by orchestrator (platform skills excluded - '
+                  'those are auto-installed without proposal).',
+    )
+    final_skills = models.JSONField(
+        null=True, blank=True,
+        help_text='Authoritative list of skill names the user wishes to '
+                  'install. NULL = pending. [] = rejected. Non-empty = '
+                  'approved (may differ from proposed_skills if user '
+                  'edited).',
+    )
+    requested_at = models.DateTimeField(auto_now_add=True)
+    decided_at = models.DateTimeField(null=True, blank=True)
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True, blank=True,
+        related_name='decided_skill_proposals',
+    )
+
+    class Meta:
+        ordering = ['round_id', 'round_seq']
+        unique_together = [('round', 'round_seq')]
+        indexes = [
+            models.Index(
+                fields=['round', 'status'], name='sp_round_status_idx',
+            ),
+        ]
+
+    def __str__(self):
+        return (
+            f'SkillProposal(round={self.round_id}, '
+            f'seq={self.round_seq}, status={self.status})'
+        )
+
+    def decide(self, final_skills, decided_by=None, auto=False):
+        """Apply a user decision (or auto-decision).
+
+        Args:
+            final_skills (`list[str] | None`):
+                Final authoritative skill-name list. Empty list means
+                reject. ``None`` is invalid here (use directly on the
+                ORM if you really need to clear).
+            decided_by (`User | None`):
+                The user who decided. NULL when ``auto=True``.
+            auto (`bool`):
+                Whether this is an auto-decision (timeout or platform-only
+                auto-approve). Picks the appropriate AUTO_* status.
+        """
+        if final_skills is None:
+            raise ValueError('final_skills must be a list, not None')
+        self.final_skills = list(final_skills)
+        self.decided_at = timezone.now()
+        self.decided_by = decided_by
+        if not final_skills:
+            self.status = (
+                self.Status.AUTO_REJECTED if auto else self.Status.REJECTED
+            )
+        else:
+            self.status = (
+                self.Status.AUTO_APPROVED if auto else self.Status.APPROVED
+            )
+        self.save(update_fields=[
+            'final_skills', 'decided_at', 'decided_by', 'status',
+        ])
+
+
+class ProjectSkillGrant(models.Model):
+    """Per-project ledger of approved skills (P-G.4 P6 — same-project reuse).
+
+    Once a user approves a skill in any ExecutionRound under a Project, the
+    skill is automatically pre-approved for subsequent ExecutionRounds in
+    the same Project. New Projects do NOT inherit grants.
+
+    Granted by skill *name* (not version) — re-publishing a skill under
+    the same name keeps the grant.
+    """
+
+    project = models.ForeignKey(
+        'api.Project',
+        on_delete=models.CASCADE,
+        related_name='skill_grants',
+    )
+    skill_name = models.CharField(max_length=128, db_index=True)
+    granted_at = models.DateTimeField(auto_now_add=True)
+    granted_by_proposal = models.ForeignKey(
+        'execution.SkillProposal',
+        on_delete=models.SET_NULL,
+        null=True, blank=True,
+        related_name='grants_created',
+    )
+
+    class Meta:
+        unique_together = [('project', 'skill_name')]
+        indexes = [
+            models.Index(
+                fields=['project', 'skill_name'], name='psg_proj_name_idx',
+            ),
+        ]
+
+    def __str__(self):
+        return f'ProjectSkillGrant({self.project_id}, {self.skill_name})'
+
+
+class PushSubscription(models.Model):
+    """Browser Web Push subscription (P-G.4 P4).
+
+    Created by the frontend after the user accepts
+    ``Notification.requestPermission()`` and obtains a PushManager
+    subscription. Backend uses ``pywebpush`` + VAPID keys to deliver
+    "skill proposal ready" notifications.
+    """
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='push_subscriptions',
+    )
+    endpoint = models.URLField(max_length=512, unique=True)
+    p256dh_key = models.CharField(max_length=128)
+    auth_key = models.CharField(max_length=64)
+    user_agent = models.CharField(max_length=256, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['user'], name='pushsub_user_idx'),
+        ]
+
+    def __str__(self):
+        return f'PushSubscription(user={self.user_id}, endpoint={self.endpoint[:40]}...)'
