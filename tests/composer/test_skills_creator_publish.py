@@ -34,7 +34,7 @@ def test_create_and_publish_skill_full_flow(tmp_path: Path):
         description_hint="test",
         hivecore_type=SkillRelease.HivecoreType.KNOWLEDGE,
         hivecore_tier=SkillRelease.HivecoreTier.WORKSHOP,
-        intended_templates=[],
+        intended_templates=["code-frontend", "code-backend"],
     )
 
     with patch(
