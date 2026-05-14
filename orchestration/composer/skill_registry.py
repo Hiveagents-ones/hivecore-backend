@@ -19,7 +19,7 @@ from typing import Iterable
 
 from django.db import transaction
 
-from backend.cloud_storage import upload_object
+from backend.cloud_storage import download_object, upload_object
 
 logger = logging.getLogger(__name__)
 
@@ -322,3 +322,99 @@ def register_skill_release(
         name, version, rel.tier, key, sha256_hex[:8],
     )
     return rel
+
+
+# ---------------------------------------------------------------------------
+# OSS fetch / install — Task A.3
+# ---------------------------------------------------------------------------
+
+def fetch_skill_bundle(
+    name: str, *, tier: str = "production",
+) -> bytes | None:
+    """Look up the current SkillRelease for ``(name, tier)`` and pull
+    the tarball from OSS.
+
+    Args:
+        name (`str`):
+            Skill name (matches ``SkillRelease.name``).
+        tier (`str`, optional):
+            One of ``production`` / ``beta`` / ``experimental``.
+            Defaults to ``production`` (D5).
+
+    Returns:
+        `bytes | None`:
+            tar.gz bytes, or None if no current row exists for
+            ``(name, tier)`` or OSS download failed.
+    """
+    from execution.models import SkillRelease
+
+    rel = (
+        SkillRelease.objects
+        .filter(name=name, tier=tier, is_current=True)
+        .first()
+    )
+    if rel is None:
+        logger.warning(
+            "[skill-registry] fetch_skill_bundle: no current release for %s (tier=%s)",
+            name, tier,
+        )
+        return None
+
+    blob = download_object(rel.oss_key)
+    if blob is None:
+        logger.warning(
+            "[skill-registry] fetch_skill_bundle: OSS download failed for %s key=%s",
+            name, rel.oss_key,
+        )
+        return None
+
+    logger.info(
+        "[skill-registry] fetched %s (tier=%s, %d bytes)", name, tier, len(blob),
+    )
+    return blob
+
+
+def install_skill_bundle(
+    *, name: str, dest_dir: str, tier: str = "production",
+) -> bool:
+    """Fetch a skill bundle and extract it to ``dest_dir/{name}/``.
+
+    Args:
+        name (`str`):
+            Skill name to install.
+        dest_dir (`str`):
+            Parent directory; ``{name}/`` will be created beneath it
+            from the tarball.
+        tier (`str`, optional):
+            Release tier, default ``production``.
+
+    Returns:
+        `bool`:
+            True if a skill was extracted, False if no such skill is
+            registered or download failed.
+    """
+    blob = fetch_skill_bundle(name, tier=tier)
+    if blob is None:
+        return False
+
+    target = os.path.join(dest_dir, name)
+    os.makedirs(target, exist_ok=True)
+
+    buf = io.BytesIO(blob)
+    with tarfile.open(fileobj=buf, mode="r:gz") as tar:
+        # Guard against path traversal: reject absolute paths and any
+        # member whose path component is "..".
+        safe = [
+            m for m in tar.getmembers()
+            if not (m.name.startswith("/") or ".." in m.name.split("/"))
+        ]
+        # filter="data" is the strictest built-in filter (Python 3.12+):
+        # sanitizes mode bits, refuses absolute paths and "..", refuses
+        # symlinks pointing outside the destination.  Belt-and-suspenders
+        # on top of the manual pre-filter above.
+        tar.extractall(path=target, members=safe, filter="data")
+
+    logger.info(
+        "[skill-registry] installed %s (tier=%s) -> %s", name, tier, target,
+    )
+    return True
