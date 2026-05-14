@@ -77,10 +77,10 @@ def test_manager_prompt_mentions_skills_field():
     src = _read_orchestrator_source()
     # Coarse smoke test: all three markers must appear together in source.
     # "SkillRelease 表注册" is the specific phrase added to the prompt.
-    assert "SkillRelease 表注册" in src, (
-        'Manager prompt missing "SkillRelease 表注册" — '
+    assert "SkillRelease 表中" in src, (
+        'Manager prompt missing "SkillRelease 表中" — '
         "prompt description of skills field was not added"
     )
-    assert "consensus.repos" in src or "repos" in src, (
-        "Expected repos field mention in source"
+    assert "kebab-case" in src and "missing_skills" in src, (
+        "Manager prompt or schema must mention kebab-case format and missing_skills behavior"
     )

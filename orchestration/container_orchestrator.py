@@ -12008,18 +12008,10 @@ class ContainerOrchestrator:
                                             "type": "array",
                                             "items": {"type": "string"},
                                             "description": (
-                                                "可选 - SkillRelease 中注册的"
-                                                " skill 名(kebab-case)，由 "
-                                                "agent_home_preparer 在该 repo"
-                                                " 所有 agent 的 "
-                                                "/home/node/.claude/skills/ 下"
-                                                "安装。补充镜像 baked 30 个基线"
-                                                "之外的领域知识/工具/工作流。"
-                                                "不在 SkillRelease 表中的名字会"
-                                                "被记入 round 结果的 "
-                                                "missing_skills（不会让 round "
-                                                "失败）。留空或省略时只用 baked"
-                                                " baseline。"
+                                                "可选 - SkillRelease 中注册的 skill 名(kebab-case)。"
+                                                "补充镜像 baked 30 个基线之外的领域知识/工具/工作流。"
+                                                "未注册的名字会被记入 missing_skills(round 不会失败)。"
+                                                "留空或省略时只用 baked baseline。"
                                             ),
                                         },
                                     },
@@ -12329,15 +12321,15 @@ class ContainerOrchestrator:
             "示例2中 agent-C 共享 frontend 仓库，"
             "scaffold_agent 为 agent-A，"
             "agent-C 在执行计划中声明 blocking 依赖 agent-A。\n"
-            "\n**关于 consensus.repos[].skills（可选字段）**：\n"
-            "- 这个字段让你为每个 repo 指定额外要安装的 skill 名"
-            "（超出镜像 baked 的 30 个基线）。\n"
-            "- 仅当 baked skill 显然不够，且该项目需要特定领域知识/工具时"
-            "填写。例如：Django ORM 高级用法、FastAPI 异步模式、"
-            "Tailwind 设计 tokens 等。\n"
-            "- skill 必须已在 SkillRelease 表注册；"
-            "未注册的名字会被静默跳过（round 不会失败）。\n"
-            "- 大多数情况下省略 skills 字段或留空数组即可。\n"
+            "\n\n**关于 consensus.repos[].skills(可选字段)**\n"
+            "- 此字段为该 repo 的 agent 指定额外要安装的 skill 名"
+            "(kebab-case,如 django-orm-advanced)。\n"
+            "- **默认省略此字段**;仅当用户需求中明确提到某项 SkillRelease "
+            "注册的 skill 时填写。skill 名必须与 SkillRelease 表中"
+            "注册名完全匹配。\n"
+            "- 未在 SkillRelease 注册的名字会被记入 round 结果的 "
+            "missing_skills,不会让 round 失败,但会浪费一次查询。\n"
+            "- baked 镜像已含 ~30 个基线 skill;大多数项目无需追加。\n"
             # v108 T7: append collaborative-item instruction at end
             # (strongest attention in LLM prompt).  Empty string on
             # fresh R1 / when there are no collaborative items.
