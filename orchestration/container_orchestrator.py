@@ -6982,6 +6982,16 @@ class ContainerOrchestrator:
             self.sse.on_execution_failed(str(exc))
 
         finally:
+            # B.7b followthrough: surface skill_install_report on the
+            # final_result so it lands in OSS final_result.json and is
+            # readable by the orchestrator-callback handler. Per-round
+            # injections (the 7 sites added by B.7b) only populated
+            # round_result; final_result.update(...) blocks never
+            # carried the field forward.
+            final_result["skill_install_report"] = (
+                self._build_skill_install_report()
+            )
+
             # If execution succeeded and a preview service is running,
             # keep agent processes alive so the service survives for
             # preview keepalive.  Otherwise do full cleanup.
