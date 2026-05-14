@@ -1,0 +1,306 @@
+# Skills-on-Demand 灰度上线 Runbook
+
+> Plan: `docs/superpowers/plans/2026-05-14-skills-on-demand-pg2-pg3-rollout.md`
+> Code: feature/pg2-pg3-rollout 已合并到 beta (merge commit `e8a20573`)
+> Companion: `composer-rollout.md`(Phase 0-2 旁路 Composer 的灰度 flag,与本 runbook 平行)
+
+本 runbook 覆盖 P-G.2/P-G.3 端到端链路的部署、bootstrap 与运维诊断。**前提:** beta 分支已合入本期改动且本地 yisui-staging/backend 已 `git pull`。
+
+## 0. 部署前清单
+
+- [ ] `feature/pg2-pg3-rollout` 已合到 beta(单一 merge commit `e8a20573`)
+- [ ] 本地 `git log --oneline beta -1` = `e8a20573 Merge feature/pg2-pg3-rollout...`
+- [ ] `pytest tests/composer/ tests/test_agent_home_preparer.py` = 155 passed,2 pre-existing(`test_workspace_integration.py`,与本期无关)
+- [ ] 已 `git push origin beta`(将 merge commit 推到 GitHub)
+
+⚠️ 本期变更**默认不改变任何 round 行为** — `SkillRelease` 表初始为空时,Manager 即使填了 `consensus.repos[].skills`,所有名字都会落入 `missing_skills` 软跳过,round 正常完成。要真正"看到"动态 skill 安装,必须先 bootstrap(§3)。
+
+## 1. Staging 部署
+
+```bash
+# 从 prod backend checkout 跑 deploy script
+bash /Users/prayer/yiju/backend/scripts/staging-services.sh deploy
+```
+
+该脚本会:
+1. `ssh aliyun-staging "cd /opt/hivecore-backend && git pull origin beta"` — 拉到 merge commit
+2. 跑 migrate(包括新 `0020_add_skillrelease_sha256`)
+3. 重启 6 个服务(`hivecore-backend / celery / celery-chat` × staging 变体)
+
+### 1.1 验证 migration 0020 已应用
+
+```bash
+ssh aliyun-staging "cd /opt/hivecore-backend && /opt/miniconda3/envs/venv-uv/bin/python manage.py showmigrations execution | tail -5"
+```
+
+期望末尾出现 `[X] 0020_add_skillrelease_sha256`。如果是 `[ ]`,migrate 没跑成功 — 手动:
+
+```bash
+ssh aliyun-staging "cd /opt/hivecore-backend && /opt/miniconda3/envs/venv-uv/bin/python manage.py migrate execution"
+```
+
+### 1.2 验证 SkillRelease 表可访问
+
+```bash
+ssh aliyun-staging "cd /opt/hivecore-backend && /opt/miniconda3/envs/venv-uv/bin/python manage.py shell -c \"
+from execution.models import SkillRelease
+print('SkillRelease count:', SkillRelease.objects.count())
+print('sha256 field:', [f.name for f in SkillRelease._meta.get_fields() if f.name == 'sha256'])
+\""
+```
+
+期望:
+```
+SkillRelease count: 0
+sha256 field: ['sha256']
+```
+
+### 1.3 健康检查
+
+```bash
+bash /Users/prayer/yiju/backend/scripts/staging-services.sh status
+bash /Users/prayer/yiju/backend/scripts/staging-services.sh health
+```
+
+6 个服务都应 `active (running)`,health 探测 `https://testapi.yisuitec.com/` 返回 200。
+
+## 2. 灰度起点:无副作用部署
+
+部署后立即跑一个常规 round(任何 staging 测试项目),确认:
+
+- Round 完成,无 skill 相关错误
+- `round_result["skill_install_report"]` 出现在事件 payload(SSE / DB)中,`by_agent` 字段填好,`missing_skills_union / failed_skills_union` 均为 `[]`
+- staging journalctl 出现 `[%s] prepared home at .../skills (N installed, 0 missing, 0 failed)` 这条新增日志
+
+```bash
+ssh aliyun-staging "journalctl -u hivecore-backend --since '1 hour ago' | grep 'prepared home\|skill-registry\|skills-creator' | tail -20"
+```
+
+⚠️ 如果**没有**这些日志,说明 round 没真的跑(可能项目卡在 chat 阶段),不是 P-G 失败。先排查项目本身,再追踪 P-G。
+
+## 3. Bootstrap 第一个 SkillRelease
+
+`SkillRelease` 表初始为空。要让 dynamic skill 链路实际生效,必须人工 publish + promote 至少一个。**目前无管理命令也无 UI**,通过 Django shell:
+
+### 3.1 准备 bundle 目录(本地或 staging shell 内)
+
+最小化的 skill bundle:
+
+```bash
+mkdir -p /tmp/skill-bundles/django-orm-basics
+cat > /tmp/skill-bundles/django-orm-basics/SKILL.md <<'EOF'
+---
+name: django-orm-basics
+description: Django ORM 基础用法速查(staging bootstrap skill)
+for_templates: [code-backend]
+---
+
+# Django ORM Basics
+
+这是 staging bootstrap skill,用于验证 SkillRelease → install_skill_bundle 链路。
+
+## 常用查询
+
+- `Model.objects.filter(...)` — WHERE 子句
+- `Model.objects.select_related(...)` — JOIN 减少 N+1
+- `Model.objects.prefetch_related(...)` — 反向关系预取
+EOF
+```
+
+### 3.2 publish + promote
+
+```bash
+ssh aliyun-staging
+cd /opt/hivecore-backend
+/opt/miniconda3/envs/venv-uv/bin/python manage.py shell <<'PY'
+from execution.models import SkillRelease
+from orchestration.composer.skill_creator.publish import create_and_publish_skill
+from orchestration.composer.skill_creator.creator import CreatorMetadata, Material
+from unittest.mock import MagicMock
+from pathlib import Path
+
+# 直接复用文件而不跑 LLM:fake creator 把已有目录作为 bundle 返回
+src_bundle = "/tmp/skill-bundles/django-orm-basics"
+
+def _fake_create_bundle(*, materials, metadata, output_root):
+    import shutil, os
+    dest = os.path.join(output_root, metadata.name)
+    shutil.copytree(src_bundle, dest, dirs_exist_ok=True)
+    return dest
+
+creator = MagicMock()
+creator.create_bundle.side_effect = _fake_create_bundle
+
+workdir = "/tmp/skill-workdir"
+Path(workdir).mkdir(parents=True, exist_ok=True)
+
+rel = create_and_publish_skill(
+    creator=creator,
+    materials=[Material(filename="seed.md", content="")],
+    metadata=CreatorMetadata(
+        name="django-orm-basics",
+        description_hint="Django ORM 基础速查",
+        hivecore_type=SkillRelease.HivecoreType.KNOWLEDGE,
+        hivecore_tier=SkillRelease.HivecoreTier.WORKSHOP,
+        intended_templates=["code-backend"],
+    ),
+    version="2026-05-14-001",
+    workdir=workdir,
+)
+print("Published:", rel)
+print("OSS key:", rel.oss_key)
+print("sha256:", rel.sha256)
+
+rel.promote(to_tier=SkillRelease.Tier.PRODUCTION)
+rel.refresh_from_db()
+print("Promoted:", rel, "is_current:", rel.is_current)
+PY
+```
+
+期望输出末尾:
+
+```
+Published: django-orm-basics@2026-05-14-001 [beta]
+OSS key: skills/django-orm-basics/2026-05-14-001.tar.gz
+sha256: <64 chars hex>
+Promoted: django-orm-basics@2026-05-14-001 [production] * is_current: True
+```
+
+### 3.3 验证 OSS 对象
+
+```bash
+aliyun oss ls oss://test-hives/skills/ --endpoint oss-cn-hangzhou.aliyuncs.com
+```
+
+期望:`skills/django-orm-basics/2026-05-14-001.tar.gz`(几 KB)。
+
+### 3.4 验证 round-time 拉取链路
+
+跑下一个项目并让 Manager 输出 `consensus.repos[].skills: ["django-orm-basics"]`(后端 repo)。可以临时人工 inject 一个测试项目的 consensus 来强制走该路径。
+
+Round 完成后:
+
+```bash
+# Sidecar 视角:文件实际落到 agent home volume
+ssh aliyun-staging "find /opt/hivecore-backend/oss-cache/projects/<project_id>/_agent-homes -name 'SKILL.md' 2>/dev/null | xargs grep -l 'django-orm-basics'"
+
+# Round 结果:skill_install_report 包含该 skill
+ssh aliyun-staging "journalctl -u hivecore-backend --since '10 min ago' | grep 'dynamic skill django-orm-basics installed'"
+```
+
+## 4. 运维诊断:"skill X 没装上 agent Y"
+
+按以下顺序排查。
+
+### 4.1 SkillRelease 是否注册且 is_current
+
+```python
+# Django shell
+SkillRelease.objects.filter(name="X", tier="production", is_current=True).values()
+```
+
+- 无行 → skill 未 promote 到 production,或根本没 publish。Manager 输出的名字 → `missing_skills`。
+- 有行 → 继续 4.2。
+
+### 4.2 OSS 对象是否存在
+
+```bash
+aliyun oss stat oss://test-hives/<oss_key>
+```
+
+`<oss_key>` 来自 4.1 查询结果。
+
+- 404 → OSS 上传失败时 DB 行已建(`register_skill_release` 旧 docstring 警告过这种 orphan 反向情况;现在 publish 顺序是 upload-then-DB,所以理论不会发生。如果真碰到,手动 `aliyun oss cp` 上传或 retire 该 SkillRelease 行)。
+- 200 → 继续 4.3。
+
+### 4.3 round 是否真有跑到 Phase B.2-skills
+
+```bash
+ssh aliyun-staging "journalctl -u hivecore-backend --since '1 hour ago' | grep '\[skill-registry\]\|prepared home\|dynamic skill'"
+```
+
+期望看到 `dynamic skill X installed` 或 `dynamic skill X install raised` 或 `dynamic skill X not registered`:
+
+- `installed` → 一切正常,sidecar 应该已有文件。如果用户仍报告"没生效",问题可能在 Claude Code CLI 的 skill 缓存(每次 spawn 重新扫描,所以问题不在这层)。
+- `install raised` → 看 traceback。最常见:OSS download 超时、tarball 损坏(sha256 mismatch)、disk full。
+- `not registered` → 与 4.1 矛盾;检查 tier(可能 SkillRelease 在 BETA 而 fetch 默认 production)。
+
+### 4.4 round 结果是否记录
+
+```bash
+ssh aliyun-staging "/opt/miniconda3/envs/venv-uv/bin/python manage.py shell -c \"
+from execution.models import ExecutionRound
+r = ExecutionRound.objects.filter(project_id=<project_id>).latest('created_at')
+print(r.report_json.get('skill_install_report') if hasattr(r, 'report_json') else 'check actual field')
+\""
+```
+
+期望看到:
+```python
+{
+  "by_agent": {"agent_be_1": {"installed_count": 31, "missing_skills": [], "failed_skills": []}, ...},
+  "missing_skills_union": [],
+  "failed_skills_union": [],
+}
+```
+
+注意:`installed_count` 是 baked(~30) + dynamic 合计;`missing/failed` 列出该 round 期间所有 agent 涉及的失败 skill 名(去重排序)。
+
+## 5. OSS Orphan 排查
+
+理论上 `register_skill_release` 是 upload-then-DB 顺序,DB insert 失败会留下 OSS orphan(`SkillRelease` 行不存在但 OSS 对象在)。检测:
+
+```bash
+# 列 OSS 上所有 skill 对象
+aliyun oss ls oss://test-hives/skills/ --endpoint oss-cn-hangzhou.aliyuncs.com --recursive
+
+# 列 DB 里已注册的 oss_key
+ssh aliyun-staging "/opt/miniconda3/envs/venv-uv/bin/python manage.py shell -c \"
+from execution.models import SkillRelease
+for k in SkillRelease.objects.values_list('oss_key', flat=True):
+    print(k)
+\""
+```
+
+diff 两个列表,OSS 有但 DB 没有的 key 就是 orphan。手动:
+
+```bash
+aliyun oss rm oss://test-hives/<orphan_key>
+```
+
+未来可加 cron 自动清理(post-deploy follow-up)。
+
+## 6. 回滚
+
+任何阶段失败 → 回滚 staging 部署到合并前:
+
+```bash
+ssh aliyun-staging "cd /opt/hivecore-backend && git checkout 2aaf7aaf && sudo systemctl restart hivecore-backend hivecore-celery hivecore-celery-chat"
+```
+
+`2aaf7aaf` 是合并前的 beta HEAD(plan 决策落定的 commit)。回滚后:
+
+- migration 0020 应用过 — staging DB 上 `SkillRelease.sha256` 列还在(无害,旧代码不读这列)
+- bootstrap 进去的 SkillRelease 行也保留 — 旧代码不查这表(Phase A-1.6 只跑 baked,A.5/B.7 都未部署)
+
+零数据丢失。
+
+完全干净回滚(若需要还原 schema):
+
+```bash
+ssh aliyun-staging "cd /opt/hivecore-backend && /opt/miniconda3/envs/venv-uv/bin/python manage.py migrate execution 0019_add_skill_release"
+```
+
+(只有在 staging 真要恢复到 0019 时执行;一般情况保留 0020 即可。)
+
+## 7. Follow-ups (非阻塞,post-staging)
+
+按 final review 标记的优先级:
+
+1. 写 `python manage.py publish_skill` 管理命令(目前必须 shell + 手填 boilerplate)
+2. 加 tarball 大小硬上限(50MB)于 `register_skill_release`
+3. OSS orphan 清理 cron
+4. `_finish_round` wrapper DRY 7 处 `round_result["skill_install_report"] = ...`
+5. Prometheus 指标:`skills_missing_total / skills_failed_total`
+6. `TypedDict` for `prepare_agent_home` 返回
+7. Per-agent tier override(目前 Manager 选的 skill 总是从 production tier 拉)
