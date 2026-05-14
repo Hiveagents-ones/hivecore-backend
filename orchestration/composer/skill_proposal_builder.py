@@ -69,10 +69,10 @@ def build_proposal(
         if rel is None:
             unknown.append(name)
             continue
-        is_platform = (
-            rel.author_user_id is None
-            and rel.created_by_tenant_id is None
-        )
+        # Use the model's ``is_platform`` property so the predicate
+        # (no author, no tenant) has a single source of truth shared
+        # with the catalog serializer.
+        is_platform = rel.is_platform
         is_granted = name in granted_names
         if is_platform or is_granted:
             auto_install.append(name)

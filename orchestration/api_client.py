@@ -46,6 +46,12 @@ class HiveCoreAPIClient:
         self.auth_token = auth_token
         self.timeout = timeout
         self._client: Any = None  # lazy httpx.AsyncClient
+        # Lazy sync client — only instantiated when the P-G.4 sync
+        # helpers (``post`` / ``get`` / ``decide_proposal``) run.
+        # Reused across the entire orchestrator-instance lifetime so
+        # the 24h polling loop (~8 640 GETs worst-case) amortises one
+        # TCP/TLS handshake.
+        self._sync_http: Any = None  # lazy httpx.Client
 
     async def _get_client(self) -> Any:
         """Get or create the httpx async client."""
@@ -64,10 +70,19 @@ class HiveCoreAPIClient:
         return self._client
 
     async def close(self) -> None:
-        """Close the underlying HTTP client."""
+        """Close the underlying HTTP client(s)."""
         if self._client:
             await self._client.aclose()
             self._client = None
+        if self._sync_http is not None:
+            try:
+                self._sync_http.close()
+            except Exception:
+                logger.warning(
+                    "sync httpx.Client close failed; ignoring",
+                    exc_info=True,
+                )
+            self._sync_http = None
 
     # ------------------------------------------------------------------
     # Generic helpers
@@ -352,6 +367,26 @@ class HiveCoreAPIClient:
             "Accept": "application/json",
         }
 
+    def _get_sync_http(self) -> Any:
+        """Lazy-init the shared synchronous ``httpx.Client``.
+
+        Returns:
+            `httpx.Client`:
+                Singleton for the duration of the API-client lifetime.
+                One TCP/TLS handshake amortised across all sync calls
+                (matters because the proposal poll loop can issue
+                thousands of GETs over a 24h window).
+        """
+        if self._sync_http is None:
+            import httpx
+
+            self._sync_http = httpx.Client(
+                base_url=self.base_url,
+                timeout=self.timeout,
+                headers=self._sync_headers(),
+            )
+        return self._sync_http
+
     def post(self, path: str, body: dict | None = None) -> Any:
         """Synchronous POST returning parsed JSON.
 
@@ -365,16 +400,10 @@ class HiveCoreAPIClient:
             `Any`:
                 Parsed JSON response.
         """
-        import httpx
-
-        with httpx.Client(
-            base_url=self.base_url,
-            timeout=self.timeout,
-            headers=self._sync_headers(),
-        ) as client:
-            resp = client.post(path, json=body or {})
-            resp.raise_for_status()
-            return resp.json()
+        client = self._get_sync_http()
+        resp = client.post(path, json=body or {})
+        resp.raise_for_status()
+        return resp.json()
 
     def get(self, path: str, params: dict | None = None) -> Any:
         """Synchronous GET returning parsed JSON.
@@ -389,16 +418,10 @@ class HiveCoreAPIClient:
             `Any`:
                 Parsed JSON response (dict or list).
         """
-        import httpx
-
-        with httpx.Client(
-            base_url=self.base_url,
-            timeout=self.timeout,
-            headers=self._sync_headers(),
-        ) as client:
-            resp = client.get(path, params=params)
-            resp.raise_for_status()
-            return resp.json()
+        client = self._get_sync_http()
+        resp = client.get(path, params=params)
+        resp.raise_for_status()
+        return resp.json()
 
     def decide_proposal(
         self,

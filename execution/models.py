@@ -1363,6 +1363,19 @@ class SkillRelease(models.Model):
         marker = ' *' if self.is_current else ''
         return f'{self.name}@{self.version} [{self.tier}]{marker}'
 
+    @property
+    def is_platform(self) -> bool:
+        """True iff this skill is platform-provided (no author, no tenant).
+
+        Platform skills auto-install without user approval (P-G.4 P3).
+        Single source of truth for the predicate — used by the catalog
+        serializer and the proposal builder.
+        """
+        return (
+            self.author_user_id is None
+            and self.created_by_tenant_id is None
+        )
+
     def promote(self, to_tier: str = Tier.PRODUCTION) -> None:
         """Atomically mark this skill as current within ``(name, to_tier)``.
 

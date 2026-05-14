@@ -29,11 +29,10 @@ class SkillCatalogSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_is_platform(self, obj: SkillRelease) -> bool:
-        """True for platform-provided skills (no author, no tenant).
+        """True for platform-provided skills.
 
-        Task 1 review renamed the FK to ``author_user`` so the auto-generated
-        column is ``author_user_id`` (single ``_id`` suffix). Source:
-        ``execution/models.py:1311`` for ``author_user`` and
-        ``execution/models.py:1303`` for ``created_by_tenant``.
+        Delegates to :attr:`SkillRelease.is_platform` so the predicate
+        (no ``author_user`` AND no ``created_by_tenant``) has a single
+        definition shared with the proposal builder.
         """
-        return obj.author_user_id is None and obj.created_by_tenant_id is None
+        return obj.is_platform

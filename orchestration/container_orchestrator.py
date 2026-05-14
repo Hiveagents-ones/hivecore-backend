@@ -3363,27 +3363,32 @@ def _wait_for_skill_approval(
     poll_path = create_path  # list endpoint shares the create URL
     proposed_names = {item['name'] for item in proposed_skills}
 
-    while time.time() < deadline:
-        listing = api_client.get(poll_path)
-        # Tolerate three response shapes:
-        #   (a) paginated dict {results: [...], count: ...}
-        #   (b) bare list [...]
-        #   (c) single-dict (test fakes return one object)
-        item = None
+    def _extract_item(listing):
+        """Tolerate three GET response shapes:
+
+        * paginated dict ``{results: [...], count: ...}``
+        * bare list ``[...]``
+        * single-dict (test fakes return one object).
+        """
         if isinstance(listing, dict):
             if 'results' in listing:
-                item = next(
+                return next(
                     (it for it in listing['results']
                      if it.get('id') == proposal_id),
                     None,
                 )
-            elif listing.get('id') == proposal_id:
-                item = listing
-        elif isinstance(listing, list):
-            item = next(
+            if listing.get('id') == proposal_id:
+                return listing
+            return None
+        if isinstance(listing, list):
+            return next(
                 (it for it in listing if it.get('id') == proposal_id),
                 None,
             )
+        return None
+
+    while time.time() < deadline:
+        item = _extract_item(api_client.get(poll_path))
         status = (item or {}).get('status', 'pending')
 
         if status in ('approved', 'auto_approved'):
@@ -3405,24 +3410,46 @@ def _wait_for_skill_approval(
             }
         time.sleep(poll_interval_sec)
 
-    # Timeout — explicitly auto-reject via the API so server-side state
-    # matches the local decision.
+    # Timeout — try to auto-reject via the API. The decide endpoint
+    # returns 409 if the proposal is already decided (race: user
+    # approved at exactly the same moment as our deadline). On any
+    # error, re-fetch and reconcile to whatever the API arbitrated so
+    # we never orphan skills the user actually approved.
     try:
         api_client.decide_proposal(
             round_id=round_id, proposal_id=proposal_id, final_skills=[],
         )
+        return {
+            'final_skills': list(auto_install),
+            'rejected_skills': sorted(proposed_names),
+            'decided_via': 'auto_rejected_timeout',
+            'proposal_id': proposal_id,
+        }
     except Exception:
         logger.warning(
             "[P-G.4] decide_proposal(timeout auto-reject) failed; "
-            "proceeding with local fallback",
+            "reconciling with server state",
             exc_info=True,
         )
-    return {
-        'final_skills': list(auto_install),
-        'rejected_skills': sorted(proposed_names),
-        'decided_via': 'auto_rejected_timeout',
-        'proposal_id': proposal_id,
-    }
+        item = _extract_item(api_client.get(poll_path))
+        status = (item or {}).get('status', 'auto_rejected_timeout')
+        user_choice = (item or {}).get('final_skills') or []
+        if status in ('approved', 'auto_approved'):
+            final = sorted(set(list(auto_install) + list(user_choice)))
+            return {
+                'final_skills': final,
+                'rejected_skills': sorted(proposed_names - set(user_choice)),
+                'decided_via': status,
+                'proposal_id': proposal_id,
+            }
+        # Server rejected, stayed pending, or fetch failed — treat as
+        # the original timeout auto-reject.
+        return {
+            'final_skills': list(auto_install),
+            'rejected_skills': sorted(proposed_names),
+            'decided_via': 'auto_rejected_timeout',
+            'proposal_id': proposal_id,
+        }
 
 
 # -----------------------------------------------------------------------
