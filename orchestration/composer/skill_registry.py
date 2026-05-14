@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
@@ -164,8 +165,15 @@ def pack_skill_bundle(bundle_dir: str) -> tuple[bytes, str]:
 
     The top-level directory name is stripped from member paths so the
     archive untars cleanly into a caller-chosen destination directory.
-    All mtimes are normalized to 0 so the same input yields the same
-    bytes (sha256 stable across builds).
+    Both the gzip header and every tar-member's mtime/uid/gid/uname/gname
+    are normalized so the same input directory yields the same bytes
+    (and therefore the same sha256) regardless of when or where the
+    function runs.
+
+    Symlinks present in ``bundle_dir`` are preserved as tar symlink
+    members; the caller (e.g. ``install_skill_bundle``) is responsible
+    for safe extraction (use ``tarfile`` ``filter="data"`` in Python
+    3.12+).
 
     Args:
         bundle_dir (`str`):
@@ -178,16 +186,20 @@ def pack_skill_bundle(bundle_dir: str) -> tuple[bytes, str]:
             The tar.gz bytes and the sha256 hex digest of those bytes.
     """
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        for root, _dirs, files in sorted(os.walk(bundle_dir)):
-            for fname in sorted(files):
-                full = os.path.join(root, fname)
-                arcname = os.path.relpath(full, bundle_dir)
-                info = tar.gettarinfo(full, arcname=arcname)
-                info.mtime = 0
-                info.uid = info.gid = 0
-                info.uname = info.gname = ""
-                with open(full, "rb") as fh:
-                    tar.addfile(info, fh)
+    # Pin gzip header mtime to 0 (gzip.GzipFile defaults to time.time())
+    # and use Plan D3's level 6 explicitly. tarfile.open(mode="w:gz")
+    # would hardcode compresslevel=9 and leave header mtime as wallclock.
+    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=6, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w|") as tar:
+            for root, _dirs, files in sorted(os.walk(bundle_dir)):
+                for fname in sorted(files):
+                    full = os.path.join(root, fname)
+                    arcname = os.path.relpath(full, bundle_dir)
+                    info = tar.gettarinfo(full, arcname=arcname)
+                    info.mtime = 0
+                    info.uid = info.gid = 0
+                    info.uname = info.gname = ""
+                    with open(full, "rb") as fh:
+                        tar.addfile(info, fh)
     blob = buf.getvalue()
     return blob, hashlib.sha256(blob).hexdigest()
