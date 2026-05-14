@@ -17,10 +17,18 @@ loop** introduced by P-G.4:
      using :class:`rest_framework.test.APIClient.force_authenticate` so
      :func:`api._tenant_utils.resolve_tenant` resolves the tenant via the
      user's ``tenant_profile`` reverse relation.
-  5. Wait for the Celery task to complete and inspect the returned
-     ``round_result`` dict for ``skill_install_report.approved_skills`` /
+  5. Wait for ``ExecutionRound.status`` to reach a terminal state
+     (``completed`` / ``failed`` / ``cancelled``), then load
+     ``final_result.json`` from cloud storage via
+     :func:`orchestration.tasks._read_container_result_cloud` and
+     inspect ``skill_install_report.approved_skills`` /
      ``rejected_skills`` populated by ``_build_skill_install_report``
-     (``orchestration/container_orchestrator.py:8450``).
+     (``orchestration/container_orchestrator.py:8450``). The Celery
+     task ``execute_project_a2a`` returns immediately at container
+     launch with only ``{"success", "summary", "launched"}``, so the
+     authoritative round outcome lives in cloud storage and is loaded
+     by the same path that ``OrchestratorCallbackView`` uses
+     (``execution/views.py:2002-2004``).
 
 Exit codes:
 
@@ -67,8 +75,11 @@ import time
 from rest_framework.test import APIClient
 
 from api.models import Project
-from execution.models import ExecutionRound, SkillProposal
-from orchestration.tasks import execute_project_a2a
+from execution.models import BundleRelease, ExecutionRound, SkillProposal
+from orchestration.tasks import (
+    _read_container_result_cloud,
+    execute_project_a2a,
+)
 from tenants.models import TenantUser
 
 
@@ -133,7 +144,30 @@ def main() -> int:
         f"tenant={project.tenant_id} user={user.id} ({user.username})"
     )
 
-    # 2. Create the round. ExecutionRound.id is a UUID; nothing here
+    # 2. Pin the current beta bundle. Without this pin,
+    #    ``orchestration/bundle_resolver.py`` falls back to
+    #    ``tier='production', is_current=True``, which on staging points
+    #    at a pre-Phase-A bundle and therefore never produces a
+    #    SkillProposal (verified during Task 9 e2e debugging:
+    #    ``execution.models.BundleRelease`` row used was
+    #    ``v659plus1-163e5045`` tier=production rather than the freshly
+    #    promoted beta release).
+    beta_bundle = (
+        BundleRelease.objects
+        .filter(tier=BundleRelease.Tier.BETA, is_current=True)
+        .order_by('-id')
+        .first()
+    )
+    if beta_bundle is None:
+        _log(
+            "FAIL: no current beta BundleRelease on staging; run "
+            "deploy/orchestrator/push_code_staging.sh --tier beta "
+            "--promote first."
+        )
+        return 1
+    _log(f"pinning bundle_version={beta_bundle.version}")
+
+    # 3. Create the round. ExecutionRound.id is a UUID; nothing here
     #    relies on int PKs.
     run = ExecutionRound.objects.create(
         project=project,
@@ -144,16 +178,30 @@ def main() -> int:
         ),
         current_inner_round=1,
         status="pending",
+        bundle_version=beta_bundle.version,
     )
     _log(f"created round id={run.id}")
 
-    # 3. Launch the round.  Same idiom as e2e_skills_on_demand_staging.py.
+    # 4. Launch the round.  Same idiom as e2e_skills_on_demand_staging.py.
+    #    Important: ``execute_project_a2a`` returns
+    #    ``{"success", "summary", "launched"}`` immediately after
+    #    launching the ECI container (verified at
+    #    ``orchestration/tasks.py:919-923``); the round itself completes
+    #    asynchronously via the ``/orchestrator-callback/`` handler,
+    #    which writes the final state back to ``ExecutionRound``.
+    #    Therefore ``task.ready()`` MUST NOT be used as the
+    #    round-completion predicate -- it flips to True at launch.
     task = execute_project_a2a.apply_async(args=[str(run.id)])
     run.celery_task_id = task.id
     run.save(update_fields=["celery_task_id"])
     _log(f"celery task queued id={task.id}")
 
-    # 4. Poll for the SkillProposal row (round_seq=0).
+    # 5. Poll for the SkillProposal row (round_seq=0).
+    #    Bound only by wall-clock deadline; the Celery task return is
+    #    irrelevant here (see note above the ``apply_async`` call).
+    #    If the round terminates with status='failed' before a proposal
+    #    surfaces, surface that as a failure so the operator can see
+    #    that the consent gate never had a chance to engage.
     _log(
         f"polling for SkillProposal (round_seq=0) every "
         f"{PROPOSAL_POLL_INTERVAL_S}s up to {PROPOSAL_DEADLINE_S}s..."
@@ -168,19 +216,19 @@ def main() -> int:
         )
         if proposal is not None:
             break
-        if task.ready():
-            # Round finished before any proposal surfaced; that's a
-            # legitimate outcome only if no agent suggested a
-            # non-platform skill. Surface the round result so the
-            # operator can see why the consent gate never fired.
-            tr = task.result
-            if isinstance(tr, dict):
-                detail = f"result keys={sorted(tr.keys())}"
-            else:
-                detail = f"task.result={tr!r}"
+        run.refresh_from_db(fields=["status"])
+        if run.status in ("failed", "cancelled"):
             _log(
-                "FAIL: task finished before any SkillProposal was "
-                f"created; the consent gate did not engage. {detail}"
+                f"FAIL: round ended with status={run.status!r} before "
+                "any SkillProposal was created."
+            )
+            return 2
+        if run.status == "completed":
+            # Completed without ever pausing for consent -- legitimate
+            # only if no agent suggested a non-platform skill.
+            _log(
+                "FAIL: round completed before any SkillProposal was "
+                "created; the consent gate did not engage."
             )
             return 2
         time.sleep(PROPOSAL_POLL_INTERVAL_S)
@@ -232,44 +280,63 @@ def main() -> int:
             f"final_skills={resp.json().get('final_skills')!r}"
         )
 
-    # 6. Wait for the Celery task to finish and read its return value.
-    #    Note: there is *no* ExecutionRound.final_result column on this
-    #    codebase; the round outcome (including ``skill_install_report``)
-    #    is the Celery task return dict. Verified at
-    #    ``orchestration/container_orchestrator.py:7163-7170, 7399, 8154``
-    #    (the report is injected into ``round_result`` and ultimately
-    #    returned by ``_execute_a2a_async``).
+    # 6. Wait for the round to finish.
+    #    The Celery task ``execute_project_a2a`` already returned
+    #    ``{"success", "summary", "launched"}`` at container launch
+    #    (verified at ``orchestration/tasks.py:919-923``); the actual
+    #    round outcome only lands when the ECI container POSTs to
+    #    ``/orchestrator-callback/`` (``execution/views.py:1911``).
+    #    That handler then calls ``_update_execution_round`` which sets
+    #    ``ExecutionRound.status`` to ``completed`` / ``failed``
+    #    (``orchestration/tasks.py:2194-2202``). So the correct
+    #    completion predicate is ``run.status`` reaching a terminal
+    #    state -- NOT ``task.ready()``.
     _log(
-        f"awaiting task completion every {TASK_POLL_INTERVAL_S}s up to "
+        f"awaiting round completion every {TASK_POLL_INTERVAL_S}s up to "
         f"{TASK_DEADLINE_S}s..."
     )
     start = time.time()
-    while not task.ready():
-        elapsed = int(time.time() - start)
-        if elapsed > TASK_DEADLINE_S:
-            _log(f"FAIL: task did not finish within {TASK_DEADLINE_S}s.")
-            return 4
+    terminal_states = ("completed", "failed", "cancelled")
+    while True:
         run.refresh_from_db()
+        elapsed = int(time.time() - start)
         _log(
-            f"  [{elapsed:4d}s] task.ready={task.ready()!s:<5} "
-            f"round.status={run.status:<10} phase={run.execution_phase!r}"
+            f"  [{elapsed:4d}s] round.status={run.status:<10} "
+            f"phase={run.execution_phase!r}"
         )
+        if run.status in terminal_states:
+            break
+        if elapsed > TASK_DEADLINE_S:
+            _log(f"FAIL: round did not finish within {TASK_DEADLINE_S}s.")
+            return 4
         time.sleep(TASK_POLL_INTERVAL_S)
 
-    try:
-        result = task.get(timeout=10)
-    except Exception as exc:
-        _log(f"FAIL: task.get raised {exc!r}")
+    if run.status != "completed":
+        _log(
+            f"FAIL: round terminated with status={run.status!r}; "
+            f"error_message={run.error_message[:200]!r}"
+        )
         return 4
 
+    # The ``skill_install_report`` does NOT live on the model row and
+    # is NOT in the Celery task return dict (the task returned
+    # {"success", "summary", "launched"} at launch). It is in the
+    # orchestrator's ``final_result.json`` in cloud storage, read here
+    # the same way ``OrchestratorCallbackView`` reads it
+    # (``execution/views.py:2002-2004``).
+    result = _read_container_result_cloud(
+        str(run.tenant_id) if run.tenant_id else "",
+        str(run.project_id),
+        str(run.id),
+    )
     if not isinstance(result, dict):
-        _log(f"FAIL: task result is not a dict: {result!r}")
+        _log(f"FAIL: cloud result is not a dict: {result!r}")
         return 4
 
     report = result.get("skill_install_report")
     if not isinstance(report, dict):
         _log(
-            "FAIL: skill_install_report missing from round_result; "
+            "FAIL: skill_install_report missing from cloud final_result; "
             f"keys present: {sorted(result.keys())}"
         )
         return 4
