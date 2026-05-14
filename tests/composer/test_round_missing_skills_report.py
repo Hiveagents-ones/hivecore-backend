@@ -25,10 +25,15 @@ def _make_orchestrator():
 def test_build_report_empty():
     o = _make_orchestrator()
     report = o._build_skill_install_report()
+    # P-G.4 added ``approved_skills`` + ``rejected_skills`` to the
+    # report shape (consent-gate outcome). Empty defaults are safe
+    # via getattr fallback when ``__init__`` was bypassed.
     assert report == {
         "by_agent": {},
         "missing_skills_union": [],
         "failed_skills_union": [],
+        "approved_skills": [],
+        "rejected_skills": [],
     }
 
 

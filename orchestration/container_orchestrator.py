@@ -3285,6 +3285,147 @@ def _composer_skill_md_for_agent(
 
 
 # -----------------------------------------------------------------------
+# P-G.4 Task 7: user-consent pause-and-wait gate for skill install.
+#
+# Synchronous on purpose — the tests (and the in-flight ContainerOrchestrator
+# call site) wrap it via ``asyncio.to_thread`` so we don't block the loop.
+# The API client is duck-typed: any object with ``.post(path, body)``,
+# ``.get(path)`` and ``.decide_proposal(round_id=, proposal_id=, final_skills=)``
+# works. In production this is :class:`HiveCoreAPIClient`; in unit tests it's
+# a ``MagicMock``.
+# -----------------------------------------------------------------------
+
+def _wait_for_skill_approval(
+    *,
+    api_client,
+    round_id,
+    round_seq: int,
+    proposed_skills: list[dict],
+    auto_install: list[str],
+    poll_interval_sec: float = 10.0,
+    timeout_sec: float = 24 * 3600,
+) -> dict:
+    """Submit a SkillProposal and block until user decides (or timeout).
+
+    Behaviour matrix:
+      * ``proposed_skills == []``  → return ``auto_install`` as final;
+        no POST/GET issued. (``decided_via='auto_approved_empty'``).
+      * user approves              → ``auto_install`` ∪ ``user.final_skills``.
+      * user rejects (empty list)  → ``auto_install`` only; proposed
+        skills land in ``rejected_skills``.
+      * 24h timeout                → calls ``decide_proposal(final_skills=[])``
+        on the API client, then returns ``auto_install`` only.
+
+    Args:
+        api_client:
+            Duck-typed client. Must support
+            ``.post(path, body) → dict``,
+            ``.get(path) → dict`` (or list — both shapes tolerated),
+            ``.decide_proposal(round_id=, proposal_id=, final_skills=) → dict``.
+            :class:`HiveCoreAPIClient` is the production impl.
+        round_id:
+            UUID (or string) of the execution round.
+        round_seq (`int`):
+            0 for the initial round, ≥1 for fix rounds.
+        proposed_skills (`list[dict]`):
+            Skills requiring user approval. Each item must include
+            ``name``; cost/royalty metadata is optional.
+        auto_install (`list[str]`):
+            Platform + already-granted skill names; installed unconditionally.
+        poll_interval_sec (`float`, optional):
+            Seconds between polls. Defaults to 10s. Tests use 0.01s.
+        timeout_sec (`float`, optional):
+            Hard ceiling before auto-rejecting. Defaults to 24h.
+
+    Returns:
+        `dict`:
+            Keys ``final_skills`` (list[str]), ``rejected_skills``
+            (list[str]), ``decided_via`` (one of ``auto_approved_empty``,
+            ``approved``, ``auto_approved``, ``rejected``, ``auto_rejected``,
+            ``auto_rejected_timeout``) and ``proposal_id`` (int | None).
+    """
+    import time
+
+    if not proposed_skills:
+        return {
+            'final_skills': list(auto_install),
+            'rejected_skills': [],
+            'decided_via': 'auto_approved_empty',
+            'proposal_id': None,
+        }
+
+    create_path = f'/api/v1/rounds/{round_id}/skill-proposals/'
+    body = {'round_seq': round_seq, 'proposed_skills': proposed_skills}
+    created = api_client.post(create_path, body)
+    proposal_id = created['id']
+
+    deadline = time.time() + timeout_sec
+    poll_path = create_path  # list endpoint shares the create URL
+    proposed_names = {item['name'] for item in proposed_skills}
+
+    while time.time() < deadline:
+        listing = api_client.get(poll_path)
+        # Tolerate three response shapes:
+        #   (a) paginated dict {results: [...], count: ...}
+        #   (b) bare list [...]
+        #   (c) single-dict (test fakes return one object)
+        item = None
+        if isinstance(listing, dict):
+            if 'results' in listing:
+                item = next(
+                    (it for it in listing['results']
+                     if it.get('id') == proposal_id),
+                    None,
+                )
+            elif listing.get('id') == proposal_id:
+                item = listing
+        elif isinstance(listing, list):
+            item = next(
+                (it for it in listing if it.get('id') == proposal_id),
+                None,
+            )
+        status = (item or {}).get('status', 'pending')
+
+        if status in ('approved', 'auto_approved'):
+            user_choice = (item or {}).get('final_skills') or []
+            final = sorted(set(list(auto_install) + list(user_choice)))
+            rejected = sorted(proposed_names - set(user_choice))
+            return {
+                'final_skills': final,
+                'rejected_skills': rejected,
+                'decided_via': status,
+                'proposal_id': proposal_id,
+            }
+        if status in ('rejected', 'auto_rejected'):
+            return {
+                'final_skills': list(auto_install),
+                'rejected_skills': sorted(proposed_names),
+                'decided_via': status,
+                'proposal_id': proposal_id,
+            }
+        time.sleep(poll_interval_sec)
+
+    # Timeout — explicitly auto-reject via the API so server-side state
+    # matches the local decision.
+    try:
+        api_client.decide_proposal(
+            round_id=round_id, proposal_id=proposal_id, final_skills=[],
+        )
+    except Exception:
+        logger.warning(
+            "[P-G.4] decide_proposal(timeout auto-reject) failed; "
+            "proceeding with local fallback",
+            exc_info=True,
+        )
+    return {
+        'final_skills': list(auto_install),
+        'rejected_skills': sorted(proposed_names),
+        'decided_via': 'auto_rejected_timeout',
+        'proposal_id': proposal_id,
+    }
+
+
+# -----------------------------------------------------------------------
 # Main Container Orchestrator
 # -----------------------------------------------------------------------
 
@@ -3443,6 +3584,16 @@ class ContainerOrchestrator:
         # intentional: operators see the project-wide skill state, not
         # a stale-vs-fresh distinction.
         self._skill_install_reports: dict[str, dict] = {}
+
+        # P-G.4 Task 7: outcome of the user-consent gate.
+        # ``_approved_skills`` is the final union (auto_install ∪ user's
+        # final_skills). ``_rejected_skills_for_round`` is whatever the
+        # user said no to (or what we auto-rejected on timeout).
+        # ``_round_seq`` is bumped by ``_execute_fix_round`` so fix-round
+        # proposals get a distinct sequence id.
+        self._approved_skills: list[str] = []
+        self._rejected_skills_for_round: list[str] = []
+        self._round_seq: int = 0
 
     def _accumulate_usage(
         self, usage: dict, model: str = "",
@@ -8305,6 +8456,15 @@ class ContainerOrchestrator:
             "by_agent": dict(reports),
             "missing_skills_union": sorted(missing),
             "failed_skills_union": sorted(failed),
+            # P-G.4 Task 7 additions: surface the outcome of the
+            # user-consent gate (defensive getattr — keeps the early
+            # smoke path safe before __init__ finishes).
+            "approved_skills": list(
+                getattr(self, "_approved_skills", []) or []
+            ),
+            "rejected_skills": list(
+                getattr(self, "_rejected_skills_for_round", []) or []
+            ),
         }
 
     async def _cleanup_round(
@@ -9329,49 +9489,130 @@ class ContainerOrchestrator:
                         )
                     )
 
-        # --- Phase B.2-skills (P-G.3 / B.7): dynamic-skill second pass ---
-        # consensus is now available (or absent for single-agent flows).
-        # Call prepare_agent_home again — this time with dynamic_skills from
-        # consensus.repos[].skills — so the sidecar picks up registry skills
-        # before agents start executing tasks.  baked_paths=[] skips the
-        # image-baked layer that was already installed in Phase A-1.6.
+        # --- Phase B.2-skills (P-G.4): consent-gated install ---
+        # P-G.4 supersedes the P-G.3 "Manager picks skills via
+        # consensus.repos[].skills" flow. The source of truth is now
+        # each agent's R4 plan ``suggested_skills`` field,
+        # partitioned into auto-install vs user-must-approve buckets
+        # by :func:`build_proposal`, then gated by the user via
+        # :func:`_wait_for_skill_approval`. ``_flatten_consensus_skills``
+        # remains in the module but is no longer called from this path.
         if self._sidecar_mode and agent_configs:
-            _consensus_for_skills = (
-                self.config.get("_original_consensus") or {}
+            from orchestration.composer.skill_proposal_builder import (
+                build_proposal,
             )
-            _dyn_by_agent = _flatten_consensus_skills(_consensus_for_skills)
-            if _dyn_by_agent:
-                from orchestration.agent_home_preparer import prepare_agent_home
+
+            # 1. Aggregate per-agent suggested_skills from R4 plans.
+            suggested_by_agent: dict[str, list[str]] = {}
+            for _cfg in agent_configs:
+                _aid = _cfg.get("agent_id")
+                if not _aid:
+                    continue
+                _plan = (consensus_plans or {}).get(_aid, {}) or {}
+                _names: list[str] = []
+                for _st in _plan.get("subtasks", []) or []:
+                    for _s in (_st.get("suggested_skills") or []):
+                        if _s and _s not in _names:
+                            _names.append(_s)
+                if _names:
+                    suggested_by_agent[_aid] = _names
+
+            # 2. Partition + (if needed) ask the user via SkillProposal.
+            try:
+                from api.models import Project
+
+                _project_obj = (
+                    Project.objects.filter(pk=self.project_id).first()
+                    if self.project_id else None
+                )
+            except Exception:
+                logger.exception(
+                    "[P-G.4] failed to resolve Project for proposal; "
+                    "treating all suggestions as unknown",
+                )
+                _project_obj = None
+
+            if _project_obj is None:
+                # Without a Project FK we can't query ProjectSkillGrant.
+                # Degrade gracefully: install nothing dynamic, but keep
+                # the round running.
+                partitioned = {
+                    'auto_install': [],
+                    'to_propose': [],
+                    'unknown': sorted({
+                        n for names in suggested_by_agent.values()
+                        for n in names
+                    }),
+                }
+            else:
+                partitioned = build_proposal(
+                    project=_project_obj,
+                    suggested_by_agent=suggested_by_agent,
+                )
+
+            if partitioned['unknown']:
+                logger.warning(
+                    "[P-G.4] dropping unknown skill names: %s",
+                    partitioned['unknown'],
+                )
+
+            # 3. Pause for user approval (no-op when to_propose is empty).
+            #    The helper is sync; run it in a thread so we don't block
+            #    the orchestrator event loop while polling.
+            import asyncio as _asyncio
+
+            decision = await _asyncio.to_thread(
+                _wait_for_skill_approval,
+                api_client=self.api_client,
+                round_id=self.execution_round_id,
+                round_seq=self._round_seq,
+                proposed_skills=partitioned['to_propose'],
+                auto_install=partitioned['auto_install'],
+                poll_interval_sec=10.0,
+                timeout_sec=24 * 3600,
+            )
+            self._approved_skills = decision['final_skills']
+            self._rejected_skills_for_round = decision['rejected_skills']
+            logger.info(
+                "[P-G.4] proposal decision: via=%s final=%s rejected=%s",
+                decision['decided_via'],
+                decision['final_skills'],
+                decision['rejected_skills'],
+            )
+
+            # 4. Install the approved skill set on every agent home.
+            #    (Same prepare_agent_home call shape as the old P-G.3
+            #    path, just reading from ``self._approved_skills``.)
+            if self._approved_skills:
+                from orchestration.agent_home_preparer import (
+                    prepare_agent_home,
+                )
 
                 for _cfg in agent_configs:
                     _aid = _cfg.get("agent_id")
                     if not _aid:
-                        continue
-                    _dyn_skills = _dyn_by_agent.get(_aid, [])
-                    if not _dyn_skills:
                         continue
                     try:
                         _report = prepare_agent_home(
                             agent_id=_aid,
                             home_root=self._agent_home_dir(_aid),
                             baked_paths=[],  # skip re-baking; dynamic only
-                            dynamic_skills=_dyn_skills,
+                            dynamic_skills=list(self._approved_skills),
                         )
-                        # Merge dynamic report into A-1.6 baseline report.
                         self._skill_install_reports[_aid] = (
                             _merge_skill_install_reports(
-                                self._skill_install_reports.get(_aid), _report
+                                self._skill_install_reports.get(_aid),
+                                _report,
                             )
                         )
                         logger.info(
-                            "[B.7] %s: installed dynamic skills %s",
-                            _aid,
-                            _dyn_skills,
+                            "[P-G.4] %s: installed approved skills %s",
+                            _aid, self._approved_skills,
                         )
                     except Exception:
                         logger.exception(
-                            "[%s] B.7 dynamic prepare_agent_home failed; "
-                            "continuing without dynamic skills",
+                            "[%s] P-G.4 dynamic prepare_agent_home failed; "
+                            "continuing without approved skills",
                             _aid,
                         )
 

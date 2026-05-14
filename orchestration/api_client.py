@@ -336,6 +336,101 @@ class HiveCoreAPIClient:
         }
 
     # ------------------------------------------------------------------
+    # Synchronous helpers (P-G.4 Task 7)
+    #
+    # These are deliberately blocking — the user-consent gate
+    # ``_wait_for_skill_approval`` is a pure-sync helper that the
+    # orchestrator wraps via ``asyncio.to_thread``. Async wrappers
+    # would force the gate to be async too, which the unit tests
+    # (MagicMock-based) intentionally avoid.
+    # ------------------------------------------------------------------
+
+    def _sync_headers(self) -> dict:
+        return {
+            "Authorization": f"Bearer {self.auth_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+    def post(self, path: str, body: dict | None = None) -> Any:
+        """Synchronous POST returning parsed JSON.
+
+        Args:
+            path (`str`):
+                API path relative to ``base_url``.
+            body (`dict | None`):
+                JSON-encodable body.
+
+        Returns:
+            `Any`:
+                Parsed JSON response.
+        """
+        import httpx
+
+        with httpx.Client(
+            base_url=self.base_url,
+            timeout=self.timeout,
+            headers=self._sync_headers(),
+        ) as client:
+            resp = client.post(path, json=body or {})
+            resp.raise_for_status()
+            return resp.json()
+
+    def get(self, path: str, params: dict | None = None) -> Any:
+        """Synchronous GET returning parsed JSON.
+
+        Args:
+            path (`str`):
+                API path relative to ``base_url``.
+            params (`dict | None`):
+                Query parameters.
+
+        Returns:
+            `Any`:
+                Parsed JSON response (dict or list).
+        """
+        import httpx
+
+        with httpx.Client(
+            base_url=self.base_url,
+            timeout=self.timeout,
+            headers=self._sync_headers(),
+        ) as client:
+            resp = client.get(path, params=params)
+            resp.raise_for_status()
+            return resp.json()
+
+    def decide_proposal(
+        self,
+        *,
+        round_id,
+        proposal_id,
+        final_skills: list[str],
+    ) -> Any:
+        """Auto-reject (or approve) a SkillProposal from the orchestrator.
+
+        Used by ``_wait_for_skill_approval`` on the 24h timeout path.
+
+        Args:
+            round_id:
+                UUID of the execution round.
+            proposal_id (`int`):
+                Primary key of the SkillProposal row.
+            final_skills (`list[str]`):
+                The decided skill list. ``[]`` is the canonical
+                auto-reject signal.
+
+        Returns:
+            `Any`:
+                Parsed JSON response from the ``/decide/`` endpoint.
+        """
+        return self.post(
+            f"/api/v1/rounds/{round_id}/skill-proposals/"
+            f"{proposal_id}/decide/",
+            {"final_skills": list(final_skills)},
+        )
+
+    # ------------------------------------------------------------------
     # Finalize callback
     # ------------------------------------------------------------------
 
