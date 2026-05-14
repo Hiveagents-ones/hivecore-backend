@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import tarfile
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
@@ -368,6 +369,21 @@ def fetch_skill_bundle(
         )
         return None
 
+    if rel.sha256:
+        actual = hashlib.sha256(blob).hexdigest()
+        if actual != rel.sha256:
+            logger.error(
+                "[skill-registry] sha256 mismatch for %s key=%s "
+                "expected=%s actual=%s — discarding",
+                name, rel.oss_key, rel.sha256[:8], actual[:8],
+            )
+            return None
+    else:
+        logger.debug(
+            "[skill-registry] fetch_skill_bundle: sha256 not set for %s, skipping verification",
+            name,
+        )
+
     logger.info(
         "[skill-registry] fetched %s (tier=%s, %d bytes)", name, tier, len(blob),
     )
@@ -398,21 +414,30 @@ def install_skill_bundle(
         return False
 
     target = os.path.join(dest_dir, name)
+    # I-3: install is authoritative — clear any stale install first.
+    shutil.rmtree(target, ignore_errors=True)
     os.makedirs(target, exist_ok=True)
 
-    buf = io.BytesIO(blob)
-    with tarfile.open(fileobj=buf, mode="r:gz") as tar:
-        # Guard against path traversal: reject absolute paths and any
-        # member whose path component is "..".
-        safe = [
-            m for m in tar.getmembers()
-            if not (m.name.startswith("/") or ".." in m.name.split("/"))
-        ]
-        # filter="data" is the strictest built-in filter (Python 3.12+):
-        # sanitizes mode bits, refuses absolute paths and "..", refuses
-        # symlinks pointing outside the destination.  Belt-and-suspenders
-        # on top of the manual pre-filter above.
-        tar.extractall(path=target, members=safe, filter="data")
+    try:
+        buf = io.BytesIO(blob)
+        with tarfile.open(fileobj=buf, mode="r:gz") as tar:
+            # Guard against path traversal: reject absolute paths and any
+            # member whose path component is "..".
+            safe = [
+                m for m in tar.getmembers()
+                if not (m.name.startswith("/") or ".." in m.name.split("/"))
+            ]
+            # filter="data" is the strictest built-in filter (Python 3.12+):
+            # sanitizes mode bits, refuses absolute paths and "..", refuses
+            # symlinks pointing outside the destination.  Belt-and-suspenders
+            # on top of the manual pre-filter above.
+            tar.extractall(path=target, members=safe, filter="data")
+    except Exception as exc:
+        logger.error(
+            "[skill-registry] install_skill_bundle: extract failed for %s: %s",
+            name, exc,
+        )
+        return False
 
     logger.info(
         "[skill-registry] installed %s (tier=%s) -> %s", name, tier, target,
