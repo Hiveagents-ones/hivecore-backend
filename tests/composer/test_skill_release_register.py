@@ -12,6 +12,9 @@ def test_register_skill_release_uploads_and_persists():
     blob = b"\x1f\x8b\x08fake tar"  # 不需要真 tar,只是字节
     sha = "deadbeef" * 8
 
+    # We patch the module-level alias rebound by the `from backend.cloud_storage import upload_object`
+    # at the top of skill_registry.py. If upload_object is ever moved to a lazy import inside
+    # register_skill_release, update this patch target accordingly (or patch the source instead).
     with patch(
         "orchestration.composer.skill_registry.upload_object",
         return_value=True,
@@ -52,3 +55,25 @@ def test_register_skill_release_rolls_back_on_upload_failure():
                 hivecore_tier=SkillRelease.HivecoreTier.WORKSHOP,
             )
     assert SkillRelease.objects.filter(name="x", version="v1").count() == 0
+
+
+def test_register_skill_release_rejects_short_sha256():
+    with pytest.raises(ValueError, match="64-character"):
+        register_skill_release(
+            name="x", version="v1",
+            tarball=b"x",
+            sha256_hex="abc",  # too short
+            hivecore_type=SkillRelease.HivecoreType.KNOWLEDGE,
+            hivecore_tier=SkillRelease.HivecoreTier.WORKSHOP,
+        )
+
+
+def test_register_skill_release_rejects_nonhex_sha256():
+    with pytest.raises(ValueError, match="64-character"):
+        register_skill_release(
+            name="x", version="v1",
+            tarball=b"x",
+            sha256_hex="g" * 64,  # non-hex (length OK)
+            hivecore_type=SkillRelease.HivecoreType.KNOWLEDGE,
+            hivecore_tier=SkillRelease.HivecoreTier.WORKSHOP,
+        )

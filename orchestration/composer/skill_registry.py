@@ -14,11 +14,14 @@ import tarfile
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Optional
+import logging
+from typing import Iterable
 
 from django.db import transaction
 
 from backend.cloud_storage import upload_object
+
+logger = logging.getLogger(__name__)
 
 
 SKILL_TYPES = (
@@ -237,18 +240,26 @@ def register_skill_release(
     sha256_hex: str,
     hivecore_type: str,
     hivecore_tier: str,
-    for_templates: Optional[list[str]] = None,
+    for_templates: list[str] | None = None,
     description: str = "",
-    tier: Optional[str] = None,
+    tier: str | None = None,
     created_by_tenant=None,
 ) -> "SkillRelease":
     """Upload a packed skill bundle to OSS and register it.
 
     Order is strict: OSS upload first, then DB row.  Failure on
     upload raises RuntimeError without leaving a dangling row.
-    Failure on DB insert leaves the OSS object orphaned — caller can
-    re-run with the same (name, version) since the key is
-    deterministic and OSS overwrite is idempotent.
+
+    Failure on DB insert leaves the OSS object orphaned.  The OSS
+    overwrite is idempotent (same key on retry), but the DB insert is
+    NOT — ``unique_together = [('name', 'version')]`` will raise
+    ``IntegrityError`` on a retry with the same identifiers.  Callers
+    that need retry semantics must either catch ``IntegrityError`` and
+    treat it as "already registered", or bump the version.
+
+    Concurrent calls with the same ``(name, version)`` race the same
+    way: the second call sees ``IntegrityError`` after a successful
+    redundant OSS upload.  Serialize at the caller if that matters.
 
     Args:
         name (`str`):
@@ -306,4 +317,8 @@ def register_skill_release(
             description=description,
             created_by_tenant=created_by_tenant,
         )
+    logger.info(
+        "[skill-registry] registered %s@%s tier=%s key=%s sha=%s",
+        name, version, rel.tier, key, sha256_hex[:8],
+    )
     return rel
