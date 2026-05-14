@@ -145,7 +145,7 @@ def test_fetch_skill_bundle_skips_verification_when_sha_empty():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.django_db
-def test_install_skill_bundle_returns_false_on_corrupt_tarball():
+def test_install_skill_bundle_returns_false_on_corrupt_tarball(tmp_path):
     """A malformed tar.gz blob makes tarfile.open raise; install
     must catch and return False rather than propagating."""
     SkillRelease.objects.create(
@@ -159,7 +159,7 @@ def test_install_skill_bundle_returns_false_on_corrupt_tarball():
         "orchestration.composer.skill_registry.download_object",
         return_value=b"this is not a tarball",
     ):
-        assert install_skill_bundle(name="bad", dest_dir="/tmp") is False
+        assert install_skill_bundle(name="bad", dest_dir=str(tmp_path)) is False
 
 
 # ---------------------------------------------------------------------------

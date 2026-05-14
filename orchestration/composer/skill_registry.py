@@ -345,7 +345,11 @@ def fetch_skill_bundle(
     Returns:
         `bytes | None`:
             tar.gz bytes, or None if no current row exists for
-            ``(name, tier)`` or OSS download failed.
+            ``(name, tier)``, OSS download failed, or the sha256
+            of the downloaded blob fails to match
+            ``SkillRelease.sha256`` (corruption / mis-upload).
+            Verification is skipped when ``rel.sha256`` is empty
+            (pre-migration rows).
     """
     from execution.models import SkillRelease
 
@@ -407,7 +411,9 @@ def install_skill_bundle(
     Returns:
         `bool`:
             True if a skill was extracted, False if no such skill is
-            registered or download failed.
+            registered, download failed, sha256 verification failed,
+            or tarball extraction raised (corrupt archive, disk full,
+            etc.).
     """
     blob = fetch_skill_bundle(name, tier=tier)
     if blob is None:
