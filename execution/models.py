@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Execution models for tracking project execution state."""
 import uuid
+from decimal import Decimal
+
 from django.conf import settings
 from django.db import models
 from django.utils import timezone
@@ -1306,7 +1308,7 @@ class SkillRelease(models.Model):
         help_text='Tenant who authored this skill via Skill Wizard. '
                   'NULL = platform-provided.',
     )
-    author_user_id = models.ForeignKey(
+    author_user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
         null=True, blank=True,
@@ -1316,7 +1318,7 @@ class SkillRelease(models.Model):
     )
     royalty_percent = models.DecimalField(
         max_digits=5, decimal_places=2,
-        default=0,
+        default=Decimal('0'),
         help_text='Author royalty percentage on each install or per-use '
                   'charge. 0..100. Combined with billing engine - billing '
                   'logic itself is out of P-G.4 scope.',

@@ -1,9 +1,15 @@
 """Unit tests for execution.models.SkillRelease (P-G.2 Task 1)."""
+from decimal import Decimal
+
+import pytest
+from django.contrib.auth import get_user_model
 from django.db import IntegrityError
 from django.test import TestCase
 
 from execution.models import SkillRelease
 from tenants.models import Tenant
+
+User = get_user_model()
 
 
 class SkillReleaseModelTest(TestCase):
@@ -129,33 +135,26 @@ class SkillReleaseModelTest(TestCase):
 # P-G.4 Task 1: author/royalty/cost/desc_short field coverage
 # -----------------------------------------------------------------------------
 
-import pytest
-from decimal import Decimal
-from django.contrib.auth import get_user_model
-from execution.models import SkillRelease as _SkillRelease
-
-User = get_user_model()
-
 
 @pytest.mark.django_db
-def test_skillrelease_has_author_royalty_cost_desc_short_fields():
+def test_skillrelease_persists_author_royalty_cost_desc_short():
     """P-G.4 Task 1: schema columns exist with documented defaults."""
     author = User.objects.create_user(
         username='royalty-author',
         email='royalty@example.com',
         password='pw',
     )
-    rel = _SkillRelease.objects.create(
+    rel = SkillRelease.objects.create(
         name='royalty-skill',
         version='2026-05-14-001',
         oss_key='skills/royalty-skill/2026-05-14-001.tar.gz',
-        hivecore_type=_SkillRelease.HivecoreType.WORKFLOW,
-        author_user_id=author,
+        hivecore_type=SkillRelease.HivecoreType.WORKFLOW,
+        author_user=author,
         royalty_percent=Decimal('15.5'),
         est_cost_cny=Decimal('0.0200'),
         description_short='Short summary for init payload (<=500 chars).',
     )
-    assert rel.author_user_id_id == author.id
+    assert rel.author_user_id == author.id
     assert rel.royalty_percent == Decimal('15.5')
     assert rel.est_cost_cny == Decimal('0.0200')
     assert rel.description_short == 'Short summary for init payload (<=500 chars).'
@@ -163,13 +162,14 @@ def test_skillrelease_has_author_royalty_cost_desc_short_fields():
 
 @pytest.mark.django_db
 def test_skillrelease_platform_defaults_for_new_fields():
-    rel = _SkillRelease.objects.create(
+    """P-G.4 Task 1: platform-provided skill has documented field defaults."""
+    rel = SkillRelease.objects.create(
         name='platform-skill',
         version='2026-05-14-001',
         oss_key='skills/platform-skill/2026-05-14-001.tar.gz',
-        hivecore_type=_SkillRelease.HivecoreType.KNOWLEDGE,
+        hivecore_type=SkillRelease.HivecoreType.KNOWLEDGE,
     )
-    assert rel.author_user_id is None
+    assert rel.author_user is None
     assert rel.royalty_percent == Decimal('0')
     assert rel.est_cost_cny is None
     assert rel.description_short == ''
