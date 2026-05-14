@@ -31,6 +31,7 @@ from .views import (
     UserAssistantMemoryView,
     UserAssistantView,
 )
+from .views_skill_proposal import SkillProposalViewSet
 from .views_skills import SkillCatalogViewSet
 
 router = DefaultRouter()
@@ -82,4 +83,20 @@ urlpatterns = [
     path("assistant/memory/", UserAssistantMemoryView.as_view(), name="user-assistant-memory"),
     # Project coupling estimator (Tier prediction before agent dispatch)
     path("intent/coupling-estimate/", CouplingEstimateView.as_view(), name="coupling-estimate"),
+]
+
+# SkillProposal nested routes (P-G.4 Task 4).
+# ExecutionRound.id is a UUID (see ``execution/models.py:28``); SkillProposal.id
+# is the default AutoField (int).
+urlpatterns += [
+    path(
+        "rounds/<uuid:round_id>/skill-proposals/",
+        SkillProposalViewSet.as_view({"get": "list", "post": "create"}),
+        name="round-skill-proposals",
+    ),
+    path(
+        "rounds/<uuid:round_id>/skill-proposals/<int:pk>/decide/",
+        SkillProposalViewSet.as_view({"post": "decide"}),
+        name="round-skill-proposal-decide",
+    ),
 ]

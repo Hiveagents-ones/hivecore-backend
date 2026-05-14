@@ -16,6 +16,7 @@ from rest_framework.pagination import PageNumberPagination
 
 from execution.models import SkillRelease
 
+from ._tenant_utils import resolve_tenant
 from .serializers_skills import SkillCatalogSerializer
 
 
@@ -25,40 +26,6 @@ class SkillCatalogPagination(PageNumberPagination):
     page_size = 100
     page_size_query_param = 'page_size'
     max_page_size = 500
-
-
-def _resolve_tenant(request):
-    """Resolve the tenant for the current request.
-
-    Two-step lookup, mirroring the codebase's existing convention
-    (see ``tenants.mixins.TenantQuerySetMixin`` + ``TenantMiddleware``):
-
-    1. ``request.tenant`` — set by :class:`tenants.middleware.TenantMiddleware`
-       for API-key / subdomain authenticated requests.
-    2. ``request.user.tenant_profile.tenant`` — the
-       :class:`tenants.models.TenantUser` ``OneToOneField`` with
-       ``related_name='tenant_profile'`` (see ``tenants/models.py:198``).
-       Used for session / JWT / ``force_authenticate`` flows where
-       middleware doesn't run or doesn't have enough info.
-
-    Args:
-        request:
-            The DRF request object.
-
-    Returns:
-        :class:`tenants.models.Tenant` or None when the user has no
-        tenant association.
-    """
-    tenant = getattr(request, 'tenant', None)
-    if tenant is not None:
-        return tenant
-    user = getattr(request, 'user', None)
-    if user is None or not user.is_authenticated:
-        return None
-    profile = getattr(user, 'tenant_profile', None)
-    if profile is None:
-        return None
-    return profile.tenant
 
 
 class SkillCatalogViewSet(viewsets.ReadOnlyModelViewSet):
@@ -80,7 +47,11 @@ class SkillCatalogViewSet(viewsets.ReadOnlyModelViewSet):
     pagination_class = SkillCatalogPagination
 
     def get_queryset(self):
-        tenant = _resolve_tenant(self.request)
+        # Tenant resolution: see ``api/_tenant_utils.py`` for the two-step
+        # lookup (``request.tenant`` → ``user.tenant_profile.tenant``).
+        # The reverse ``related_name='tenant_profile'`` lives at
+        # ``tenants/models.py:201``.
+        tenant = resolve_tenant(self.request)
         qs = SkillRelease.objects.filter(
             is_current=True,
         ).exclude(tier=SkillRelease.Tier.RETIRED)
