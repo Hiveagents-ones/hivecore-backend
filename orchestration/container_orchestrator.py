@@ -3346,9 +3346,10 @@ class ContainerOrchestrator:
         # the first 5min when agents are still booting (v115 saw 18x false ESC)
         self._eci_start_ts = time.time()
 
-        # P-G.2 D8: agent_id → prepare_agent_home report dict.
-        # Populated during Phase A-1.6 home-volume preparation.
-        # Consumed by B.7b to surface missing/failed skills in round results.
+        # Reports from prepare_agent_home keyed by agent_id (P-G.2 D8).
+        # Lifetime: lives on this ContainerOrchestrator instance; written by
+        # Phase A-1.6 (before the round loop) and consumed by B.7b during
+        # round completion, before run() returns.
         self._skill_install_reports: dict[str, dict] = {}
 
     def _accumulate_usage(
@@ -6178,7 +6179,8 @@ class ContainerOrchestrator:
                         home_root=self._agent_home_dir(_aid),
                         # dynamic_skills empty until B.7 wires Manager consensus
                     )
-                    self._skill_install_reports.setdefault(_aid, _report)
+                    # Phase A-1.6 runs once before the round loop; overwrite is safe.
+                    self._skill_install_reports[_aid] = _report
                 except Exception:
                     logger.exception(
                         "[%s] prepare_agent_home failed; continuing without "
