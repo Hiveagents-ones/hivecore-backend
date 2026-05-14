@@ -21,20 +21,20 @@
 
 ## 0 — Decisions
 
-实施前必须落定的设计点。每项给一个 default(我倾向选项),PR 评审时可改。
+实施前已对齐的设计点(2026-05-14 PR 评审落定)。
 
-| # | 问题 | Default | 备选 |
-|---|---|---|---|
-| D1 | SkillRelease.version 命名 schema | `YYYY-MM-DD-NNN` (如 `2026-05-14-001`,与 `BundleRelease` 的 `vX.Y.Z` 体系不同,但 Skill 没"语义版本"概念) | `vMAJOR.MINOR` |
-| D2 | OSS key 前缀 | `skills/{name}/{version}.tar.gz` | `hivecore-skills/...` |
-| D3 | tar.gz 压缩级别 | `gzip` 默认(6) | `9`(更慢但小,skill 体积小所以收益有限) |
-| D4 | bundle 完整性校验 | 仅 sha256 存到 SkillRelease.description JSON(`{"sha256": "..."}`) | 加专门 `sha256` 列(改 schema) |
-| D5 | fetch_skill_bundle tier 默认 | `production`(读 is_current=True) | `beta`(staging 友好,但 prod 用错路径风险) |
-| D6 | Manager consensus.skills 字段位置 | `consensus.repos.items.agents` 旁加 `skills: list[str]`(每个 repo 一个 skills 列表,对所有该 repo 的 agent 生效) | 嵌进每个 agent 单独 skills |
-| D7 | Manager 选不到 skill 时的 fallback | 留空 — `prepare_agent_home` 已有 P-G.1 baked baseline 兜底 | 强制选至少一个 |
-| D8 | dynamic_skills 单条 fetch 失败时的策略 | 该条 skip + log error,其余继续(P-G.2 已有先例) | 整轮失败 |
+| # | 问题 | 决策 |
+|---|---|---|
+| D1 | SkillRelease.version 命名 schema | ✅ `YYYY-MM-DD-NNN`(如 `2026-05-14-001`)— 与 `BundleRelease` 的 `vX.Y.Z` 区分;Skill 无语义版本概念,日期序号更直观 |
+| D2 | OSS key 前缀 | ✅ `skills/{name}/{version}.tar.gz` |
+| D3 | tar.gz 压缩级别 | ✅ `gzip` 默认(level 6)— skill bundle 体积小,更高级别收益有限 |
+| D4 | bundle 完整性校验 | ✅ **新增专门 `sha256` 列**(`SkillRelease.sha256 CharField(64)`)— 需要新一个 migration 0020 |
+| D5 | fetch_skill_bundle tier 默认 | ✅ `production`(读 `is_current=True AND tier='production'`) |
+| D6 | Manager consensus.skills 字段位置 | ✅ `consensus.repos.items` 旁加 `skills: list[str]` — 每个 repo 一组,该 repo 下所有 agent 共享 |
+| D7 | Manager 选不到 skill 时的 fallback | ✅ skills 字段 optional,留空时只装 baked baseline |
+| D8 | dynamic_skills 单条 fetch 失败时的策略 | ✅ **skip + 记在 round 结果**(`missing_skills` / `failed_skills` 透传到 round_executor 收尾) |
 
-⚠️ 这 8 个决策**不是 task**,是 plan 启动前的"对齐清单"。如果决策与本 plan 写法不一致,先改 plan 顶部 §0,再改 task。
+⚠️ 这 8 个决策不是 task,是实施前的"对齐清单"。如果实施中发现决策与现实矛盾,先改 §0,再改 task,再写代码。
 
 ---
 
@@ -43,9 +43,11 @@
 ### 新建
 
 ```
+execution/migrations/0020_add_skillrelease_sha256.py  # D4 新增列
+
 orchestration/composer/skill_registry.py
    - + pack_skill_bundle()         # tar.gz + sha256
-   - + register_skill_release()    # OSS upload + ORM create
+   - + register_skill_release()    # OSS upload + ORM create (写 sha256 列)
    - + fetch_skill_bundle()        # SkillRelease lookup + OSS download
    - + install_skill_bundle()      # fetch + extract to dir (用于 agent_home_preparer)
 
@@ -58,6 +60,7 @@ tests/composer/test_skill_release_fetch.py
 tests/composer/test_skills_creator_publish.py
 tests/composer/test_agent_home_dynamic_skills.py
 tests/composer/test_manager_consensus_skills_schema.py
+tests/composer/test_round_missing_skills_report.py  # D8 round 收尾测试
 
 docs/superpowers/runbooks/skills-on-demand-rollout.md
    - 部署 + 灰度步骤;复用现有 composer-rollout.md 的 flag 章节
@@ -67,15 +70,78 @@ docs/superpowers/runbooks/skills-on-demand-rollout.md
 
 | 文件 | 位置 | 改动 |
 |---|---|---|
+| `execution/models.py` | `SkillRelease` 类 | 加 `sha256 = CharField(max_length=64)` 字段(D4) |
 | `orchestration/composer/skill_registry.py` | 现有文件 | 加 4 个新函数(上表),保留现有 SkillEntry/SkillRegistry JSON 路径不动(那是 Phase 2 旁路双写用,与 SkillRelease 表正交) |
-| `orchestration/agent_home_preparer.py` | `:107-115` dynamic 段 | 调用 `install_skill_bundle` 替换 stub log |
+| `orchestration/agent_home_preparer.py` | `:107-115` dynamic 段 | 调用 `install_skill_bundle` 替换 stub log;返回值从 `int` 改为 `dict`(D8) |
 | `orchestration/container_orchestrator.py` | `:11939` `_consensus_tool` schema | repos.items 加 `skills: list[str]` 字段 + description |
-| `orchestration/container_orchestrator.py` | `:6173` `prepare_agent_home` 调用 | 把 `dynamic_skills` 从 consensus 输出读出来 |
+| `orchestration/container_orchestrator.py` | `:6173` `prepare_agent_home` 调用 | 把 `dynamic_skills` 从 consensus 输出读出来;收集 `prepare_agent_home` 的返回报告并传给 round 收尾(D8) |
 | `orchestration/container_orchestrator.py` | manager prompt 段 | 给 Manager 一段说明:可以从 SkillRelease 选 skills 给每个 repo |
+| round 收尾位置(`round_executor.py` 或 `_acceptance.py`) | round 结果提交点 | 把 `missing_skills` / `failed_skills` 透传到 round 结果(D8) — 具体位置 Task B.7b 现场定 |
 
 ---
 
 ## Phase A — SkillRelease 端到端 (P-G.2)
+
+### Task A.0: 扩展 SkillRelease.sha256 字段 (D4)
+
+**Files:**
+- Modify: `execution/models.py`(`SkillRelease` 类)
+- Create: `execution/migrations/0020_add_skillrelease_sha256.py`
+
+**为什么要这个:** D4 决策把 sha256 放专门列。所有后续 task 的 `register_skill_release` / fetch / 测试断言都建立在这个字段上,所以先做 schema 改动。
+
+- [ ] **Step 1: 改 model**
+
+```python
+# execution/models.py — SkillRelease 类内加字段(放在 oss_key 后)
+sha256 = models.CharField(
+    max_length=64,
+    blank=True,
+    default="",
+    help_text='Hex sha256 of the tarball bytes uploaded to OSS. '
+              'Used by fetch_skill_bundle to verify integrity. '
+              'Blank for rows predating migration 0020.',
+)
+```
+
+- [ ] **Step 2: 生成 migration**
+
+```bash
+cd /Users/prayer/yiju/yisui-staging/backend
+DJANGO_SETTINGS_MODULE=backend.settings_test python manage.py makemigrations execution \
+    --name add_skillrelease_sha256
+```
+
+Expected: 生成 `execution/migrations/0020_add_skillrelease_sha256.py`,内含 `AddField(model_name='skillrelease', name='sha256', field=models.CharField(blank=True, default='', max_length=64, ...))`。
+
+- [ ] **Step 3: 跑 migration(test DB)**
+
+```bash
+DJANGO_SETTINGS_MODULE=backend.settings_test python manage.py migrate execution --plan | tail -5
+DJANGO_SETTINGS_MODULE=backend.settings_test python manage.py migrate execution
+```
+
+Expected: 应用 0020,无报错。
+
+- [ ] **Step 4: 烟测**
+
+```bash
+DJANGO_SETTINGS_MODULE=backend.settings_test python -c "
+from execution.models import SkillRelease
+print([f.name for f in SkillRelease._meta.get_fields() if f.name == 'sha256'])
+"
+```
+
+Expected: `['sha256']`。
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add execution/models.py execution/migrations/0020_add_skillrelease_sha256.py
+git commit -m "feat(execution): add SkillRelease.sha256 column (P-G.2 D4)"
+```
+
+---
 
 ### Task A.1: `pack_skill_bundle()` — tar.gz + sha256
 
@@ -234,8 +300,7 @@ def test_register_skill_release_uploads_and_persists():
     assert SkillRelease.objects.filter(pk=rel.pk).exists()
     assert rel.tier == SkillRelease.Tier.BETA  # default
     assert rel.is_current is False
-    # sha256 嵌进 description (D4 default)
-    assert sha in rel.description
+    assert rel.sha256 == sha  # D4 — 专门列
 
 
 @pytest.mark.django_db
@@ -300,7 +365,7 @@ def register_skill_release(
         tarball (`bytes`):
             tar.gz blob from :func:`pack_skill_bundle`.
         sha256_hex (`str`):
-            sha256 of ``tarball``; persisted to ``description`` per D4.
+            sha256 of ``tarball``; persisted to ``SkillRelease.sha256`` (D4).
         hivecore_type (`str`):
             One of ``SkillRelease.HivecoreType`` values.
         hivecore_tier (`str`):
@@ -328,20 +393,17 @@ def register_skill_release(
     if not upload_object(key, tarball):
         raise RuntimeError(f"OSS upload failed for {key}")
 
-    desc_payload = description.strip()
-    desc_payload += "\n" if desc_payload else ""
-    desc_payload += json.dumps({"sha256": sha256_hex})
-
     with transaction.atomic():
         rel = SkillRelease.objects.create(
             name=name,
             version=version,
             oss_key=key,
+            sha256=sha256_hex,  # D4 — 专门列
             tier=tier or SkillRelease.Tier.BETA,
             hivecore_type=hivecore_type,
             hivecore_tier=hivecore_tier,
             for_templates=for_templates or [],
-            description=desc_payload,
+            description=description,
             created_by_tenant=created_by_tenant,
         )
     return rel
@@ -715,13 +777,14 @@ git commit -m "feat(composer): create_and_publish_skill — e2e Skill Wizard ent
 
 ---
 
-### Task A.5: `agent_home_preparer` dynamic_skills 段落地
+### Task A.5: `agent_home_preparer` dynamic_skills 段落地 + 返回报告 (D8)
 
 **Files:**
-- Modify: `orchestration/agent_home_preparer.py:107-115`
+- Modify: `orchestration/agent_home_preparer.py:107-115`(逻辑) + 函数签名(返回值)
+- Modify: `orchestration/container_orchestrator.py:6173`(调用方适配新返回值)
 - Create: `tests/composer/test_agent_home_dynamic_skills.py`
 
-**为什么要这个:** 这是 P-G.1 留的接口位。Task A.3 的 `install_skill_bundle` 直接在此处调用,P-G.2 OSS 链路对 `agent_home_preparer` 就贯通了。每个 skill 独立 try/except,单失败不阻塞其他(D8)。
+**为什么要这个:** P-G.2 OSS 链路在 P-G.1 留的接口位落地。D8 决定:单 skill fetch 失败不阻塞 round,但要在 round 结果中留痕,所以本 task 把 `prepare_agent_home` 的返回值从 `int` 升级为 `dict`(installed_count + missing_skills + failed_skills)。**这是 breaking change** — 现有唯一调用点(`container_orchestrator.py:6173`)必须同步改,本 task 一并完成。
 
 - [ ] **Step 1: 测试**
 
@@ -747,7 +810,7 @@ def test_dynamic_skill_installed(tmp_path: Path):
         "orchestration.agent_home_preparer.install_skill_bundle",
         side_effect=_fake_install,
     ) as inst:
-        n = prepare_agent_home(
+        report = prepare_agent_home(
             agent_id="a1",
             home_root=str(tmp_path),
             baked_paths=[],  # 跳过 baked,只测 dynamic
@@ -755,7 +818,9 @@ def test_dynamic_skill_installed(tmp_path: Path):
         )
 
     assert inst.call_count == 2
-    assert n == 2
+    assert report["installed_count"] == 2
+    assert report["missing_skills"] == []
+    assert report["failed_skills"] == []
     assert (tmp_path / "skills" / "react-knowledge" / "SKILL.md").exists()
 
 
@@ -770,70 +835,143 @@ def test_dynamic_skill_one_failure_does_not_block_rest(tmp_path: Path):
         "orchestration.agent_home_preparer.install_skill_bundle",
         side_effect=_flaky,
     ):
-        n = prepare_agent_home(
+        report = prepare_agent_home(
             agent_id="a1", home_root=str(tmp_path), baked_paths=[],
             dynamic_skills=["broken", "ok"],
         )
-    assert n == 1  # 只算成功的
+    assert report["installed_count"] == 1
+    assert report["missing_skills"] == []
+    # D8 — exception → failed_skills (与 fetch 找不到的 missing 区分)
+    assert report["failed_skills"] == ["broken"]
     assert (tmp_path / "skills" / "ok").is_dir()
 
 
-def test_dynamic_skill_not_registered_returns_false(tmp_path: Path):
+def test_dynamic_skill_not_registered_goes_to_missing(tmp_path: Path):
     with patch(
         "orchestration.agent_home_preparer.install_skill_bundle",
-        return_value=False,
+        return_value=False,  # SkillRelease 查不到 = missing
     ):
-        n = prepare_agent_home(
+        report = prepare_agent_home(
             agent_id="a1", home_root=str(tmp_path), baked_paths=[],
             dynamic_skills=["does-not-exist"],
         )
-    assert n == 0
+    assert report["installed_count"] == 0
+    assert report["missing_skills"] == ["does-not-exist"]
+    assert report["failed_skills"] == []
+
+
+def test_no_dynamic_skills_returns_zero_report(tmp_path: Path):
+    """无 dynamic_skills 时返回值结构仍然完整(非 None / 非 int)."""
+    report = prepare_agent_home(
+        agent_id="a1", home_root=str(tmp_path), baked_paths=[],
+    )
+    assert isinstance(report, dict)
+    assert report["installed_count"] == 0
+    assert report["missing_skills"] == []
+    assert report["failed_skills"] == []
 ```
 
-- [ ] **Step 2: 改 agent_home_preparer.py**
-
-替换 `:107-115` 段:
+- [ ] **Step 2: 改 agent_home_preparer.py 函数签名 + 实现**
 
 ```python
-# ---- Dynamic layer (P-G.2) ----
-if dynamic_skills:
-    from orchestration.composer.skill_registry import install_skill_bundle
-    for sname in dynamic_skills:
-        try:
-            ok = install_skill_bundle(name=sname, dest_dir=skills_dir)
-        except Exception:
-            logger.exception(
-                "[%s] dynamic skill %s install failed; skipping",
-                agent_id, sname,
-            )
-            continue
-        if ok:
-            installed += 1
-            logger.info(
-                "[%s] dynamic skill %s installed", agent_id, sname,
-            )
-        else:
-            logger.warning(
-                "[%s] dynamic skill %s not registered; skipping",
-                agent_id, sname,
-            )
+# orchestration/agent_home_preparer.py 末尾段替换为:
+
+def prepare_agent_home(
+    *,
+    agent_id: str,
+    home_root: str,
+    baked_paths: list[str] | None = None,
+    dynamic_skills: list[str] | None = None,
+) -> dict:
+    """Populate an agent's home volume with skills.
+
+    Returns:
+        `dict` with keys:
+          - ``installed_count`` (int): total skills copied/extracted
+            (baked + successful dynamic).
+          - ``missing_skills`` (list[str]): dynamic skill names that
+            have no current SkillRelease row in the requested tier.
+          - ``failed_skills`` (list[str]): dynamic skill names that
+            raised during fetch/extract (OSS error, corrupt tarball,
+            etc.).  Distinct from ``missing_skills`` so callers can
+            tell "未注册" from "注册了但拉不到".
+    """
+    # ... (baked layer unchanged) ...
+
+    missing: list[str] = []
+    failed: list[str] = []
+
+    if dynamic_skills:
+        from orchestration.composer.skill_registry import install_skill_bundle
+        for sname in dynamic_skills:
+            try:
+                ok = install_skill_bundle(name=sname, dest_dir=skills_dir)
+            except Exception:
+                logger.exception(
+                    "[%s] dynamic skill %s install failed; recording",
+                    agent_id, sname,
+                )
+                failed.append(sname)
+                continue
+            if ok:
+                installed += 1
+                logger.info(
+                    "[%s] dynamic skill %s installed", agent_id, sname,
+                )
+            else:
+                logger.warning(
+                    "[%s] dynamic skill %s not registered; recording",
+                    agent_id, sname,
+                )
+                missing.append(sname)
+
+    logger.info(
+        "[%s] prepared home (%d installed, %d missing, %d failed)",
+        agent_id, installed, len(missing), len(failed),
+    )
+    return {
+        "installed_count": installed,
+        "missing_skills": missing,
+        "failed_skills": failed,
+    }
 ```
 
-同时更新顶部 docstring:把 "P-G.2 stub" / "P-G.3 fills it in" 改成 "P-G.2 wired,P-G.3 决定 dynamic_skills 列表来源"。
+同时更新顶部 docstring:把 "P-G.2 stub" / "P-G.3 fills it in" 改成 "P-G.2 wired through SkillRelease registry; returns per-agent report for round-level reporting (D8)"。
 
-- [ ] **Step 3: 测试通过**
+- [ ] **Step 3: 改唯一调用点 container_orchestrator.py:6173**
+
+把现有的:
+```python
+prepare_agent_home(agent_id=_aid, home_root=...)
+```
+改为:
+```python
+_report = prepare_agent_home(
+    agent_id=_aid,
+    home_root=self._agent_home_dir(_aid),
+    dynamic_skills=_dyn_by_agent.get(_aid, []),  # B.7 才填,这里先 []
+)
+# 把 missing / failed 暂存到 self._skill_install_reports 以便 round 收尾消费
+self._skill_install_reports.setdefault(_aid, _report)
+```
+
+并在 `__init__` 加 `self._skill_install_reports: dict[str, dict] = {}`。Task B.7 进一步使用 `_dyn_by_agent`,Task B.7b 把 `_skill_install_reports` 透传给 round 收尾。
+
+- [ ] **Step 4: 测试通过**
 
 ```bash
 DJANGO_SETTINGS_MODULE=backend.settings_test pytest tests/composer/test_agent_home_dynamic_skills.py -v
 ```
 
-Expected: 3 PASS.
+Expected: 4 PASS。
 
-- [ ] **Step 4: Commit**
+- [ ] **Step 5: Commit**
 
 ```bash
-git add orchestration/agent_home_preparer.py tests/composer/test_agent_home_dynamic_skills.py
-git commit -m "feat(orch): agent_home_preparer wires dynamic_skills to SkillRelease registry"
+git add orchestration/agent_home_preparer.py \
+        orchestration/container_orchestrator.py \
+        tests/composer/test_agent_home_dynamic_skills.py
+git commit -m "feat(orch): agent_home_preparer wires dynamic_skills + returns report (P-G.2 D8)"
 ```
 
 ---
@@ -1017,6 +1155,70 @@ git commit -m "feat(orch): wire consensus.repos[].skills into prepare_agent_home
 
 ---
 
+### Task B.7b: missing/failed skills 透传到 round 结果 (D8)
+
+**Files:**
+- Modify: round 收尾位置(本 task Step 1 现场定位 — 大概率在 `execution/round_executor.py` 或 `orchestration/_acceptance.py` 的 round 结果提交段)
+- Create: `tests/composer/test_round_missing_skills_report.py`
+
+**为什么要这个:** Task A.5 让 `prepare_agent_home` 收集 missing/failed skills 并暂存在 `self._skill_install_reports`。但如果只 log 不上报 round 结果,D8 等于没落实("记在 round 结果里")。本 task 把这些字段写进 round 收尾的 JSON 输出(或事件 SSE),让运维 / acceptance 能直接看到。
+
+- [ ] **Step 1: 定位 round 结果提交点**
+
+```bash
+grep -rn "round_complete\|complete_round\|finish_round\|round_result\|finalize.*round" \
+    execution/round_executor.py orchestration/_acceptance.py orchestration/container_orchestrator.py | head -20
+```
+
+找到那个把 round 输出写库 / 发 SSE 的位置。
+
+- [ ] **Step 2: 收集 reports 并合并**
+
+伪代码:
+```python
+# 在 round 收尾处
+_skill_reports = self._skill_install_reports  # Task A.5 已暂存
+_all_missing = sorted({s for r in _skill_reports.values() for s in r["missing_skills"]})
+_all_failed = sorted({s for r in _skill_reports.values() for s in r["failed_skills"]})
+
+round_result["skill_install_report"] = {
+    "by_agent": _skill_reports,
+    "missing_skills_union": _all_missing,
+    "failed_skills_union": _all_failed,
+}
+```
+
+- [ ] **Step 3: 测试**
+
+```python
+# tests/composer/test_round_missing_skills_report.py
+"""断言 missing_skills / failed_skills 出现在 round 结果中,
+不阻塞 round 完成。"""
+
+@pytest.mark.django_db
+def test_round_records_missing_skills(...):
+    # mock prepare_agent_home 返回 {missing_skills=['x'], failed_skills=['y'], installed_count=2}
+    # 跑 round 收尾路径
+    # 断言 round_result['skill_install_report']['missing_skills_union'] == ['x']
+    # 断言 round 状态 == complete (不是 failed)
+    pass  # Step 1 定位完后实施
+```
+
+- [ ] **Step 4: pytest**
+
+```bash
+DJANGO_SETTINGS_MODULE=backend.settings_test pytest tests/composer/test_round_missing_skills_report.py -v
+```
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add <round 收尾文件> tests/composer/test_round_missing_skills_report.py
+git commit -m "feat(execution): surface missing/failed skills in round result (P-G.2 D8)"
+```
+
+---
+
 ### Task B.8: 端到端 round dry-run(可选,但强烈建议)
 
 **Files:**
@@ -1120,8 +1322,10 @@ COMPOSER_BACKED_TEMPLATE_PROJECTS=<staging_test_project_id>
 
 ## 实施顺序建议
 
-A.1 → A.2 → A.3 → A.4 → A.5 → B.6 → B.7 → B.8 → Phase C runbook
+A.0 → A.1 → A.2 → A.3 → A.4 → A.5 → B.6 → B.7 → B.7b → B.8 → Phase C runbook
 
-每个 task 独立 commit,A.x 五个都过完再开始 B.x。任何一步失败,前面的 commit 不需要回滚 — 都是新增代码,不动现有运行路径。
+每个 task 独立 commit,A.x 六个都过完再开始 B.x。任何一步失败,前面的 commit 不需要回滚 — 都是新增代码,不动现有运行路径。
 
-实施完成的标志:**staging 上跑一个真实项目,Manager 在 consensus 里返回了至少一个 skill 名,该 skill 的 SKILL.md 出现在 sidecar 的 /home/node/.claude/skills/ 下,round 正常完成**。
+**唯一的 schema 风险点是 A.0**(SkillRelease.sha256 列):一旦合并到 beta 部署上线,staging RDS 就会跑 migration 0020;若回滚 plan 需要再写一个 reverse migration。建议 A.0 单独 commit 单独 push,先在 staging 跑通 migrate 再做后续 task。
+
+实施完成的标志:**staging 上跑一个真实项目,Manager 在 consensus 里返回了至少一个 skill 名,该 skill 的 SKILL.md 出现在 sidecar 的 /home/node/.claude/skills/ 下,round 正常完成,且 round 结果 JSON 中存在 `skill_install_report` 字段**。
