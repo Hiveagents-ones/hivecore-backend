@@ -1,7 +1,3 @@
-import pytest
-
-
-@pytest.mark.django_db
 def test_submit_plan_tool_schema_contains_suggested_skills():
     """The R4 submit_plan tool must expose subtasks[].suggested_skills."""
     from orchestration.container_orchestrator import ContainerOrchestrator
@@ -14,7 +10,6 @@ def test_submit_plan_tool_schema_contains_suggested_skills():
     )
 
 
-@pytest.mark.django_db
 def test_submit_plan_schema_suggested_skills_is_optional():
     """suggested_skills must NOT appear in subtasks.items.required."""
     from orchestration.container_orchestrator import ContainerOrchestrator
