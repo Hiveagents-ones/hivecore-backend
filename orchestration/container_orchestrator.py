@@ -3434,9 +3434,14 @@ class ContainerOrchestrator:
         self._eci_start_ts = time.time()
 
         # Reports from prepare_agent_home keyed by agent_id (P-G.2 D8).
-        # Lifetime: lives on this ContainerOrchestrator instance; written by
-        # Phase A-1.6 (before the round loop) and consumed by B.7b during
-        # round completion, before run() returns.
+        # Lifetime: per orchestrator-instance, NOT per-round. Written by
+        # Phase A-1.6 (baked baseline, before the round loop) and merged
+        # by Phase B.2-skills (after Manager consensus, dynamic skills);
+        # read by B.7b at every round completion. The orchestrator
+        # instance handles one project end-to-end, so the same snapshot
+        # appears in every round's `skill_install_report` field —
+        # intentional: operators see the project-wide skill state, not
+        # a stale-vs-fresh distinction.
         self._skill_install_reports: dict[str, dict] = {}
 
     def _accumulate_usage(
@@ -8256,6 +8261,14 @@ class ContainerOrchestrator:
 
     def _build_skill_install_report(self) -> dict:
         """Aggregate per-agent skill install reports into a round-level summary.
+
+        Note:
+            ``_skill_install_reports`` is populated once per orchestrator
+            instance (Phase A-1.6 + Phase B.2-skills) and lives across all
+            rounds in the same run. This method returns the same snapshot
+            on every round's completion — by design, since the orchestrator
+            runs one project end-to-end. If a future flow refreshes the
+            home volumes between rounds, it must also reset this dict.
 
         Returns:
             `dict` with keys:
