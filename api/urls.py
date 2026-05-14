@@ -31,6 +31,7 @@ from .views import (
     UserAssistantMemoryView,
     UserAssistantView,
 )
+from .views_push_subscriptions import PushSubscriptionViewSet
 from .views_skill_proposal import SkillProposalViewSet
 from .views_skills import SkillCatalogViewSet
 
@@ -73,6 +74,13 @@ router.register(r"notifications", NotificationViewSet, basename="notification")
 
 # Skill catalog (P-G.4)
 router.register(r"skills", SkillCatalogViewSet, basename="skill-catalog")
+
+# Web Push subscriptions (P-G.4 P4)
+router.register(
+    r"push-subscriptions",
+    PushSubscriptionViewSet,
+    basename="push-subscription",
+)
 
 urlpatterns = [
     path("", include(router.urls)),

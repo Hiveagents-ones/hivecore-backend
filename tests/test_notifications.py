@@ -1,0 +1,98 @@
+"""Tests for the proposal notification fan-out (P-G.4 Task 6).
+
+Validates that ``observability.notifications.notify_proposal_ready``:
+  * Publishes an SSE event on the round's Centrifugo channel.
+  * Invokes the Web Push delivery helper for every PushSubscription
+    owned by the round's tenant-owner.
+  * The SMS stub returns ``{'status': 'stub', 'sent': False}``.
+
+NOTE on the "round owner" resolution: ExecutionRound has no direct
+user FK, and Project has no ``owner`` field. We resolve the user to
+notify via the tenant's owner :class:`tenants.models.TenantUser`
+(``role='owner'``). See ``observability.notifications._owner_of_round``.
+"""
+
+import pytest
+from unittest.mock import patch, MagicMock
+from django.contrib.auth import get_user_model
+
+from api.models import Project
+from execution.models import (
+    ExecutionRound, PushSubscription, SkillProposal,
+)
+from tenants.models import Tenant, TenantUser
+
+User = get_user_model()
+
+
+@pytest.fixture
+def proposal_ctx(db):
+    """Set up tenant/user(owner)/project/round/proposal for fan-out tests.
+
+    Returns (user, proposal) so callers can pin push subscriptions to
+    the same user the resolver picks.
+    """
+    t = Tenant.objects.create(name='t', slug='t')
+    u = User.objects.create_user(
+        username='u', email='u@x.com', password='pw',
+    )
+    TenantUser.objects.create(tenant=t, user=u, role='owner')
+    p = Project.objects.create(name='p', tenant=t)
+    er = ExecutionRound.objects.create(
+        project=p, tenant=t, requirement_text='do it',
+    )
+    sp = SkillProposal.objects.create(
+        round=er, round_seq=0, proposed_skills=[],
+    )
+    return u, sp
+
+
+@pytest.mark.django_db
+def test_notify_publishes_sse_event(proposal_ctx):
+    """A new proposal must trigger a Centrifugo publish on execution:round-<id>."""
+    _, sp = proposal_ctx
+    with patch(
+        'observability.notifications.get_centrifugo_client',
+    ) as mock_get_client:
+        mock_client = MagicMock()
+        mock_get_client.return_value = mock_client
+        from observability.notifications import notify_proposal_ready
+        notify_proposal_ready(sp)
+        mock_client.publish.assert_called_once()
+        channel, payload = mock_client.publish.call_args.args
+        # The channel encodes the round id (the actual prefix may depend on
+        # CENTRIFUGO_CHANNEL_PREFIX — verify it contains the round_id).
+        assert str(sp.round_id) in channel or f'round-{sp.round_id}' in channel
+        assert payload['event'] == 'skill_proposal_ready'
+        assert payload['proposal_id'] == sp.id
+
+
+@pytest.mark.django_db
+def test_notify_sends_webpush_to_subscribed_users(proposal_ctx):
+    """If the round owner has a PushSubscription, _send_webpush is invoked."""
+    user, sp = proposal_ctx
+    PushSubscription.objects.create(
+        user=user,
+        endpoint='https://fcm.googleapis.com/fcm/send/abc',
+        p256dh_key='BEy...', auth_key='auth...',
+    )
+    with patch(
+        'observability.notifications._send_webpush',
+    ) as mock_push:
+        from observability.notifications import notify_proposal_ready
+        notify_proposal_ready(sp)
+        assert mock_push.call_count == 1
+        # First positional arg is the PushSubscription.
+        sub_arg = mock_push.call_args.args[0]
+        assert sub_arg.user_id == user.id
+
+
+@pytest.mark.django_db
+def test_sms_stub_logs_and_returns_no_send(proposal_ctx):
+    """The SMS stub must return a stub response indicating no real send."""
+    from observability.sms_tencent_stub import _send_sms
+    result = _send_sms(
+        phone='+8613800000000',
+        message='测试短信',
+    )
+    assert result == {'status': 'stub', 'sent': False}

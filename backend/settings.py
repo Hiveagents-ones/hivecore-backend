@@ -517,6 +517,13 @@ CENTRIFUGO_WS_URL = os.environ.get('CENTRIFUGO_WS_URL', '')  # wss://mainapi.yis
 # Production channels: "sse:xxx", "execution:xxx" (no prefix)
 CENTRIFUGO_CHANNEL_PREFIX = f'{HIVECORE_ENV}.' if HIVECORE_ENV != 'production' else ''
 
+# VAPID keys for Web Push (P-G.4 Task 6). Generate with `vapid --gen`.
+# Used by observability.notifications._send_webpush — empty values
+# disable Web Push gracefully (the fan-out logs and skips).
+VAPID_PUBLIC_KEY = os.environ.get('VAPID_PUBLIC_KEY', '')
+VAPID_PRIVATE_KEY = os.environ.get('VAPID_PRIVATE_KEY', '')
+VAPID_CONTACT_EMAIL = os.environ.get('VAPID_CONTACT_EMAIL', '')
+
 # Redis SSL configuration for AWS ElastiCache
 if REDIS_URL and REDIS_URL.startswith('rediss://'):
     import ssl
