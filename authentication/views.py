@@ -720,7 +720,7 @@ class AvatarUploadView(APIView):
             generate_avatar_key,
             generate_presigned_upload_url,
             get_file_url,
-            _is_s3_enabled,
+            is_cloud_storage_enabled,
         )
 
         filename = request.data.get('filename', 'avatar.jpg')
@@ -734,7 +734,7 @@ class AvatarUploadView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        if not _is_s3_enabled():
+        if not is_cloud_storage_enabled():
             return Response(
                 {'error': 'S3存储未启用'},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE
