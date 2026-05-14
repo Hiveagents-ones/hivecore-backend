@@ -1139,6 +1139,12 @@ async def design_prototype_tool(
                     element_count=len(state.get("elements", {})),
                     project_id=str(project_id),
                 )
+                logger.info(
+                    "[design] epgz uploaded session=%s url=%s size=%d",
+                    session_id_str,
+                    (epgz_url or "")[:80],
+                    epgz_size or 0,
+                )
                 break
 
     except Exception as e:

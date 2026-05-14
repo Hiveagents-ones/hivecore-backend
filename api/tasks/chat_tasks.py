@@ -17,17 +17,27 @@ def _run_async_in_celery(coro):
     """Run an async coroutine inside a Celery task.
 
     The chat worker runs with ``-P threads``: each task already executes
-    on its own OS thread with a clean asyncio thread-local, so we just
-    spin up a fresh event loop and run the coroutine.
+    on its own OS thread with a clean asyncio thread-local, so we spin
+    up a fresh event loop and run the coroutine.
 
-    The previous gevent-aware branch tried to isolate the loop in a new
-    ``threading.Thread``, but ``gevent.monkey.patch_all()`` rewrites
-    ``threading.Thread`` into a greenlet that shares the OS thread's
-    asyncio thread-local, which made ``loop.run_until_complete`` raise
-    ``RuntimeError: Cannot run the event loop while another loop is
-    running`` whenever the chat task had previously touched asyncio.
-    Switching the chat worker pool away from gevent makes that
-    isolation unnecessary.
+    Before closing the loop we explicitly shut down any unfinished
+    async generators and the default thread executor. Without these,
+    Python emits "Task was destroyed but it is pending" every time an
+    ``async for`` consumer (e.g. design_prototype_tool) finishes
+    without aclose() being called on the generator object — the
+    generator's finalizer task is left in PENDING state when the loop
+    is closed. ``asyncio.run`` does this cleanup internally; we mirror
+    it manually because we can't use ``asyncio.run`` here (callers
+    pass us the coroutine, and we want a single, explicit loop
+    lifecycle per task).
+
+    The previous gevent-aware branch tried to isolate the loop in a
+    new ``threading.Thread``, but ``gevent.monkey.patch_all()``
+    rewrites ``threading.Thread`` into a greenlet that shares the OS
+    thread's asyncio thread-local, which made
+    ``loop.run_until_complete`` raise ``RuntimeError: Cannot run the
+    event loop while another loop is running``. Switching the chat
+    worker pool to threads makes that isolation unnecessary.
     """
     import asyncio
 
@@ -35,6 +45,14 @@ def _run_async_in_celery(coro):
     try:
         return loop.run_until_complete(coro)
     finally:
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            logger.debug("[_run_async_in_celery] shutdown_asyncgens failed", exc_info=True)
+        try:
+            loop.run_until_complete(loop.shutdown_default_executor())
+        except Exception:
+            logger.debug("[_run_async_in_celery] shutdown_default_executor failed", exc_info=True)
         loop.close()
 
 
