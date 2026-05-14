@@ -13147,6 +13147,16 @@ class ContainerOrchestrator:
                                     "items": {"type": "string"},
                                     "description": "依赖的子任务 ID",
                                 },
+                                "suggested_skills": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": (
+                                        "建议安装的 skill 名称(kebab-case),"
+                                        "如 'django-orm-basics'。"
+                                        "实际安装需要用户审批 — 不要假定"
+                                        "提交后立即可用。可选。"
+                                    ),
+                                },
                             },
                             "required": [
                                 "id", "description",
@@ -13516,6 +13526,12 @@ class ContainerOrchestrator:
                 "- 具体列出文件路径\n"
                 "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
                 "- 声明对其他 Agent 的依赖（dependencies_on_others）\n"
+                "- 如果你的子任务需要特殊 skill 才能完成"
+                "（例如 django-orm-basics、playwright-e2e、"
+                "tailwind-tokens），在该子任务里填写 suggested_skills "
+                "字段（kebab-case 名称数组，可选）。注意：这只是建议；"
+                "skills 安装需要用户审批后才可用，"
+                "不要假定提交后立即生效。\n"
                 + _scaffold_hint +
                 "- **粒度约束**：\n"
                 "  - 第一个子任务仅限：创建项目骨架"
