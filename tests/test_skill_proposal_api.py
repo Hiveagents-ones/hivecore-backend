@@ -22,10 +22,10 @@ User = get_user_model()
 
 
 @pytest.fixture
-def fixture(db):
+def tenant_round_ctx(db):
     """Set up tenant/user/project/round for proposal API tests.
 
-    NOTE: deviations from the original plan's fixture (carried from Task 2):
+    NOTE: deviations from the original plan's tenant_round_ctx (carried from Task 2):
     - User has no ``tenant`` field; link via :class:`tenants.models.TenantUser`.
     - Project has no ``owner`` field; tenant is the only required scope.
     - ExecutionRound uses ``requirement_text``, not ``prompt``.
@@ -44,8 +44,8 @@ def fixture(db):
 
 
 @pytest.mark.django_db
-def test_create_proposal(fixture):
-    _, u, _, er = fixture
+def test_create_proposal(tenant_round_ctx):
+    _, u, _, er = tenant_round_ctx
     client = APIClient()
     client.force_authenticate(user=u)
     resp = client.post(
@@ -66,8 +66,8 @@ def test_create_proposal(fixture):
 
 
 @pytest.mark.django_db
-def test_list_proposals_for_round(fixture):
-    _, u, _, er = fixture
+def test_list_proposals_for_round(tenant_round_ctx):
+    _, u, _, er = tenant_round_ctx
     SkillProposal.objects.create(round=er, round_seq=0, proposed_skills=[])
     SkillProposal.objects.create(round=er, round_seq=1, proposed_skills=[])
     client = APIClient()
@@ -79,8 +79,8 @@ def test_list_proposals_for_round(fixture):
 
 
 @pytest.mark.django_db
-def test_decide_approves_and_creates_project_grants(fixture):
-    _, u, project, er = fixture
+def test_decide_approves_and_creates_project_grants(tenant_round_ctx):
+    _, u, project, er = tenant_round_ctx
     sp = SkillProposal.objects.create(round=er, round_seq=0, proposed_skills=[])
     client = APIClient()
     client.force_authenticate(user=u)
@@ -101,8 +101,8 @@ def test_decide_approves_and_creates_project_grants(fixture):
 
 
 @pytest.mark.django_db
-def test_decide_empty_list_rejects(fixture):
-    _, u, project, er = fixture
+def test_decide_empty_list_rejects(tenant_round_ctx):
+    _, u, project, er = tenant_round_ctx
     sp = SkillProposal.objects.create(round=er, round_seq=0, proposed_skills=[])
     client = APIClient()
     client.force_authenticate(user=u)
@@ -118,8 +118,8 @@ def test_decide_empty_list_rejects(fixture):
 
 
 @pytest.mark.django_db
-def test_decide_idempotent_only_once(fixture):
-    _, u, _, er = fixture
+def test_decide_idempotent_only_once(tenant_round_ctx):
+    _, u, _, er = tenant_round_ctx
     sp = SkillProposal.objects.create(round=er, round_seq=0, proposed_skills=[])
     client = APIClient()
     client.force_authenticate(user=u)
@@ -135,8 +135,8 @@ def test_decide_idempotent_only_once(fixture):
 
 
 @pytest.mark.django_db
-def test_other_tenant_cannot_decide(fixture):
-    t1, _, _, er = fixture
+def test_other_tenant_cannot_decide(tenant_round_ctx):
+    t1, _, _, er = tenant_round_ctx
     t2 = Tenant.objects.create(name='t2', slug='t2')
     u2 = User.objects.create_user(
         username='u2', email='u2@x.com', password='pw',
@@ -150,3 +150,38 @@ def test_other_tenant_cannot_decide(fixture):
         {'final_skills': ['skill-a']}, format='json',
     )
     assert resp.status_code in (403, 404)
+
+
+@pytest.mark.django_db
+def test_create_proposal_requires_authentication():
+    """Anonymous POST must be rejected with 401/403."""
+    er_id = '00000000-0000-0000-0000-000000000000'
+    resp = APIClient().post(
+        f'/api/v1/rounds/{er_id}/skill-proposals/',
+        {'round_seq': 0, 'proposed_skills': []},
+        format='json',
+    )
+    assert resp.status_code in (401, 403)
+
+
+@pytest.mark.django_db
+def test_decide_idempotent_grant_creation_across_proposals(tenant_round_ctx):
+    """Approving the same skill in two proposals must not raise IntegrityError.
+
+    Same Project, same skill_name — get_or_create should reuse the row.
+    """
+    _, u, project, er = tenant_round_ctx
+    sp1 = SkillProposal.objects.create(round=er, round_seq=0, proposed_skills=[])
+    sp2 = SkillProposal.objects.create(round=er, round_seq=1, proposed_skills=[])
+    client = APIClient()
+    client.force_authenticate(user=u)
+    for sp in (sp1, sp2):
+        resp = client.post(
+            f'/api/v1/rounds/{er.id}/skill-proposals/{sp.id}/decide/',
+            {'final_skills': ['shared-skill']}, format='json',
+        )
+        assert resp.status_code == 200, resp.content
+    grants = ProjectSkillGrant.objects.filter(project=project, skill_name='shared-skill')
+    assert grants.count() == 1
+    # The grant should be attributed to the first proposal (idempotent path).
+    assert grants.first().granted_by_proposal_id == sp1.id

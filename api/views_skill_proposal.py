@@ -53,6 +53,10 @@ class SkillProposalViewSet(viewsets.GenericViewSet):
     URL is nested under ``/api/v1/rounds/<round_id>/skill-proposals/``.
     Tenant scoping piggybacks on the round (the round itself is
     tenant-isolated via :class:`tenants.mixins.TenantModelMixin`).
+    Requires the caller to be associated with a tenant; un-tenanted
+    callers get Http404 from :meth:`_get_round_or_404` (there is no
+    "platform proposals" concept, so degrading to a global view would
+    leak rounds across tenants).
     """
 
     serializer_class = SkillProposalSerializer
@@ -64,15 +68,17 @@ class SkillProposalViewSet(viewsets.GenericViewSet):
 
         Raises:
             Http404:
-                If the round does not exist or does not belong to the
-                caller's tenant.
+                If the caller has no tenant association, or if the round
+                does not exist or does not belong to the caller's tenant.
         """
         round_id = self.kwargs.get('round_id')
         tenant = resolve_tenant(self.request)
-        qs = ExecutionRound.objects.filter(pk=round_id)
-        if tenant is not None:
-            qs = qs.filter(tenant=tenant)
-        er = qs.first()
+        if tenant is None:
+            # Hard-fail: no "platform proposals", so a tenant-less caller
+            # has no legitimate view of any ExecutionRound here. Unlike
+            # ``views_skills.py``, we cannot downgrade to platform-only.
+            raise Http404('caller has no tenant association')
+        er = ExecutionRound.objects.filter(pk=round_id, tenant=tenant).first()
         if er is None:
             raise Http404('round not found or not in your tenant')
         return er
@@ -92,9 +98,9 @@ class SkillProposalViewSet(viewsets.GenericViewSet):
         s = SkillProposalCreateSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         sp = SkillProposal.objects.create(round=er, **s.validated_data)
-        # Fire notifications now (best-effort, never block create).
-        # Implementation lands in Task 6; the import is local so missing
-        # transitive deps don't break this module at import time.
+        # Task 6 will add SSE/pywebpush/SMS dependencies to notifications.py;
+        # keep this import local so that future module-import failures don't
+        # break the unrelated proposal-create code path.
         from observability.notifications import notify_proposal_ready
         try:
             notify_proposal_ready(sp)
@@ -114,17 +120,37 @@ class SkillProposalViewSet(viewsets.GenericViewSet):
         Returns 409 if the proposal has already been decided. On approve,
         writes :class:`ProjectSkillGrant` rows so the same skill is
         auto-permitted in subsequent rounds for this project (P6).
+
+        Concurrency: the ``decided_at`` recheck and the call to
+        :meth:`SkillProposal.decide` both run inside a single
+        ``transaction.atomic()`` block, with the proposal row fetched via
+        ``select_for_update()`` to serialise concurrent deciders. This
+        matters in Task 7 where the orchestrator's auto-reject timeout
+        can fire concurrently with a user manually deciding at the
+        deadline.
         """
         er = self._get_round_or_404()
-        sp = er.skill_proposals.filter(pk=pk).first()
-        if sp is None:
+        # Cheap pre-check so we don't open a transaction for an obviously
+        # missing pk; the authoritative existence/decided checks run under
+        # the row lock below.
+        if not er.skill_proposals.filter(pk=pk).exists():
             return Response({'detail': 'not found'}, status=404)
-        if sp.decided_at is not None:
-            return Response({'detail': 'already decided'}, status=409)
         s = SkillProposalDecideSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         final_skills = s.validated_data['final_skills']
         with transaction.atomic():
+            # ``select_for_update()`` must run inside a transaction; Django
+            # raises ``TransactionManagementError`` otherwise.
+            sp = (
+                er.skill_proposals
+                .select_for_update()
+                .filter(pk=pk)
+                .first()
+            )
+            if sp is None:
+                return Response({'detail': 'not found'}, status=404)
+            if sp.decided_at is not None:
+                return Response({'detail': 'already decided'}, status=409)
             sp.decide(final_skills=final_skills, decided_by=request.user)
             if final_skills:
                 project = er.project
