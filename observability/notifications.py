@@ -85,8 +85,10 @@ def _owner_of_round(round_obj):
          ``owner`` field later, prefer that directly.
       2. Else fall back to the tenant's owner via
          :class:`tenants.models.TenantUser` with ``role='owner'``.
-         A tenant has exactly one OneToOneField from each user, but a
-         tenant can have many members — we pick the first owner.
+         TenantUser is a OneToOne on the user side, so each user belongs
+         to at most one tenant; conversely a tenant may have many
+         TenantUsers. We pick the first 'owner' deterministically by
+         ``joined_at`` (id as stable tiebreaker).
       3. Else any tenant member (any role) so single-member tenants
          created without an explicit owner role still get notified.
       4. ``None`` if nothing resolves (notify only via SSE then).
@@ -114,6 +116,7 @@ def _owner_of_round(round_obj):
     tu = (
         TenantUser.objects
         .filter(tenant=tenant, role=TenantUser.Role.OWNER)
+        .order_by('joined_at', 'id')
         .select_related('user')
         .first()
     )
@@ -124,6 +127,7 @@ def _owner_of_round(round_obj):
     tu = (
         TenantUser.objects
         .filter(tenant=tenant)
+        .order_by('joined_at', 'id')
         .select_related('user')
         .first()
     )

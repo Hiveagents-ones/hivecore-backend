@@ -55,18 +55,24 @@ class PushSubscriptionViewSet(viewsets.ModelViewSet):
         ``endpoint`` URL: we reassign ownership to the current user
         and refresh the keys instead of letting the unique constraint
         explode.
+
+        Uses ``update_or_create`` so the lookup-then-write is a single
+        atomic DB call. A plain filter-then-conditional is TOCTOU-racy:
+        two parallel POSTs (rapid retries, SW re-subscribe lifecycle,
+        double-clicks) can both observe ``existing is None`` and the
+        second insert raises ``IntegrityError`` on the unique constraint,
+        which DRF surfaces as HTTP 500.
         """
-        existing = PushSubscription.objects.filter(
-            endpoint=serializer.validated_data['endpoint'],
-        ).first()
-        if existing is not None:
-            existing.user = self.request.user
-            existing.p256dh_key = serializer.validated_data['p256dh_key']
-            existing.auth_key = serializer.validated_data['auth_key']
-            existing.user_agent = serializer.validated_data.get(
-                'user_agent', '',
-            )
-            existing.save()
-            serializer.instance = existing
-        else:
-            serializer.save(user=self.request.user)
+        endpoint = serializer.validated_data['endpoint']
+        obj, _created = PushSubscription.objects.update_or_create(
+            endpoint=endpoint,
+            defaults={
+                'user': self.request.user,
+                'p256dh_key': serializer.validated_data['p256dh_key'],
+                'auth_key': serializer.validated_data['auth_key'],
+                'user_agent': serializer.validated_data.get(
+                    'user_agent', '',
+                ),
+            },
+        )
+        serializer.instance = obj

@@ -60,9 +60,10 @@ def test_notify_publishes_sse_event(proposal_ctx):
         notify_proposal_ready(sp)
         mock_client.publish.assert_called_once()
         channel, payload = mock_client.publish.call_args.args
-        # The channel encodes the round id (the actual prefix may depend on
-        # CENTRIFUGO_CHANNEL_PREFIX — verify it contains the round_id).
-        assert str(sp.round_id) in channel or f'round-{sp.round_id}' in channel
+        # The channel always carries the `round-<id>` suffix (prefix is
+        # environment-dependent via CENTRIFUGO_CHANNEL_PREFIX, but the
+        # suffix is locked by make_channel('execution', f'round-{id}')).
+        assert f'round-{sp.round_id}' in channel
         assert payload['event'] == 'skill_proposal_ready'
         assert payload['proposal_id'] == sp.id
 
@@ -85,6 +86,11 @@ def test_notify_sends_webpush_to_subscribed_users(proposal_ctx):
         # First positional arg is the PushSubscription.
         sub_arg = mock_push.call_args.args[0]
         assert sub_arg.user_id == user.id
+        # Second positional arg is the payload — locked-in contract
+        # so frontend SW can rely on the schema.
+        payload_arg = mock_push.call_args.args[1]
+        assert payload_arg['event'] == 'skill_proposal_ready'
+        assert payload_arg['proposal_id'] == sp.id
 
 
 @pytest.mark.django_db
