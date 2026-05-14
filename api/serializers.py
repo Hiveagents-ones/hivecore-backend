@@ -119,12 +119,14 @@ class ConversationSerializer(serializers.ModelSerializer):
 
     messages = MessageSerializer(many=True, read_only=True)
     requirements = RequirementSerializer(many=True, read_only=True)
+    linked_project_id = serializers.SerializerMethodField()
 
     class Meta:
         model = Conversation
         fields = [
             "id",
             "project",
+            "linked_project_id",
             "title",
             "source_type",
             "first_user_message",
@@ -143,19 +145,35 @@ class ConversationSerializer(serializers.ModelSerializer):
             "updated_at",
             "completeness_assessment",
             "coupling_assessment",
+            "linked_project_id",
         ]
+
+    def get_linked_project_id(self, obj):
+        # Front-end uses this to skip POST /projects/ when the conversation
+        # is already bound to a project. Two paths can bind: Conversation.project
+        # (ForeignKey, many-to-one) and Project.main_conversation (OneToOne,
+        # the chat-stream auto-create path uses only this one, leaving the
+        # ForeignKey null), so we look at both.
+        if obj.project_id:
+            return obj.project_id
+        try:
+            return obj.as_main_project.id
+        except Project.DoesNotExist:
+            return None
 
 
 class ConversationListSerializer(serializers.ModelSerializer):
     """Simplified serializer for Conversation list view."""
 
     message_count = serializers.SerializerMethodField()
+    linked_project_id = serializers.SerializerMethodField()
 
     class Meta:
         model = Conversation
         fields = [
             "id",
             "project",
+            "linked_project_id",
             "title",
             "source_type",
             "first_user_message",
@@ -168,6 +186,14 @@ class ConversationListSerializer(serializers.ModelSerializer):
 
     def get_message_count(self, obj):
         return obj.messages.count()
+
+    def get_linked_project_id(self, obj):
+        if obj.project_id:
+            return obj.project_id
+        try:
+            return obj.as_main_project.id
+        except Project.DoesNotExist:
+            return None
 
 
 class TeamMemberSerializer(serializers.ModelSerializer):
