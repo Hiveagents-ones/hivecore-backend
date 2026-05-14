@@ -156,6 +156,42 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                 f"deliverables={len(deliverables) if deliverables else 0}"
             )
 
+    def create(self, request, *args, **kwargs):
+        """Create a project, but return 409 + existing_project_id if the
+        target conversation is already bound to a project.
+
+        Background: ``Project.main_conversation`` is a OneToOneField. The
+        SPA used to keep POSTing /projects/ for the same conversation when
+        a user reopened a 6h-old chat link, hitting a 400 ValidationError
+        on the unique constraint with no fallback signal. We now detect
+        the conflict up-front and return 409 with the existing project
+        id, so the frontend can navigate to the bound project instead of
+        retrying the create.
+        """
+        main_conv_id = request.data.get('main_conversation')
+        if main_conv_id:
+            existing = Project.objects.filter(main_conversation_id=main_conv_id).first()
+            if existing is not None:
+                tenant_qs = self.get_queryset().filter(pk=existing.pk)
+                # Only echo back the existing id if the caller may access
+                # that project under their tenant. Cross-tenant conflicts
+                # are still rejected without leaking the bound project.
+                if tenant_qs.exists():
+                    serializer = self.get_serializer(existing)
+                    return Response(
+                        {
+                            'detail': 'Conversation already bound to a project.',
+                            'existing_project_id': existing.id,
+                            'project': serializer.data,
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                return Response(
+                    {'detail': 'Conversation already bound to a project.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+        return super().create(request, *args, **kwargs)
+
     def perform_create(self, serializer):
         """Create project with tenant, enforce limits, and copy AA decisions."""
         tenant = getattr(self.request, 'tenant', None)
