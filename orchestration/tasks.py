@@ -1957,6 +1957,8 @@ def _deduct_token_chunk_sync(
     """
     from decimal import Decimal
 
+    from django.utils import timezone
+
     from execution.models import ExecutionRound
     from observability.models import UsageRecord
     from tenants.wallet import deduct_for_usage
