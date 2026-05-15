@@ -110,3 +110,24 @@ def test_catalog_filters_by_name_in(two_tenants_with_skills):
     # t2-private-skill is filtered out by tenant ACL even though the
     # caller asked for it by name; only platform-skill is returned.
     assert names == {'platform-skill'}
+
+
+@pytest.mark.django_db
+def test_catalog_search_filters_name_and_description(two_tenants_with_skills):
+    """P-G.5 Task 2: ?search=<term> matches name + description_short."""
+    _, _, u1 = two_tenants_with_skills
+    # Add a skill whose only match is in description_short.
+    SkillRelease.objects.create(
+        name='other-skill', version='2026-05-15-001',
+        oss_key='skills/other-skill/2026-05-15-001.tar.gz',
+        hivecore_type=SkillRelease.HivecoreType.WORKFLOW,
+        tier=SkillRelease.Tier.PRODUCTION, is_current=True,
+        description_short='Streaming patterns for FastAPI.',
+    )
+    client = APIClient()
+    client.force_authenticate(user=u1)
+    resp = client.get('/api/v1/skills/?search=streaming')
+    assert resp.status_code == 200
+    names = {item['name'] for item in resp.json()['results']}
+    assert 'other-skill' in names  # matched by description
+    assert 't1-private-skill' not in names  # no match

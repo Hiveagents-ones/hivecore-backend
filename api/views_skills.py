@@ -70,4 +70,12 @@ class SkillCatalogViewSet(viewsets.ReadOnlyModelViewSet):
         names = self.request.query_params.getlist('name')
         if names:
             qs = qs.filter(name__in=names)
+        # P-G.5: search-by-text (matches name OR description_short).
+        # Used by R4 LLM lookup_skills tool to discover relevant skills.
+        search = self.request.query_params.get('search')
+        if search:
+            qs = qs.filter(
+                Q(name__icontains=search)
+                | Q(description_short__icontains=search)
+            )
         return qs.order_by('name')
