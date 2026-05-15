@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 import tempfile
 from typing import Any, Callable
 
@@ -111,6 +112,18 @@ async def trigger_skill_creation(
     if not specs:
         return {"created": [], "failed": []}
 
+    if creator is None:
+        # Callers (Phase B.2-skills in Task 8) MUST inject a configured
+        # SkillsCreator instance — this helper doesn't construct one
+        # because the LLM client/model are orchestrator-scoped (see
+        # _run_consensus). A no-arg SkillsCreator() would TypeError
+        # because it's a @dataclass with required client + model.
+        raise ValueError(
+            "trigger_skill_creation requires creator= kwarg; "
+            "caller must construct SkillsCreator(client=..., model=...) "
+            "using the orchestrator-scoped LLM config."
+        )
+
     # P3: dedup by name, merge requested_by_agent into a list.
     by_name: dict[str, dict] = {}
     for spec in specs:
@@ -125,27 +138,6 @@ async def trigger_skill_creation(
             by_name[name]["requested_by_agents"].append(
                 spec.get("requested_by_agent", "?"),
             )
-
-    if creator is None:
-        # Build a real SkillsCreator. Failure here lands every spec in `failed`.
-        try:
-            from orchestration.composer.skill_creator.creator import (
-                SkillsCreator,
-            )
-            creator = SkillsCreator()  # type: ignore[call-arg]
-        except Exception as exc:  # pragma: no cover - prod-only fallback
-            logger.exception("[skill-creator] failed to build SkillsCreator")
-            return {
-                "created": [],
-                "failed": [
-                    {
-                        "name": n,
-                        "reason": f"creator-init: {exc!r}",
-                        "requested_by_agents": v["requested_by_agents"],
-                    }
-                    for n, v in by_name.items()
-                ],
-            }
 
     if workdir_factory is None:
         workdir_factory = lambda: tempfile.mkdtemp(prefix="skill-creator-")
@@ -181,6 +173,14 @@ async def trigger_skill_creation(
             oss_key, sha256 = await asyncio.to_thread(
                 _upload_to_oss, bundle_dir, name, version,
             )
+            # Empty reason (caller bug at R4) → safe fallback.  The
+            # backend SkillCreateSerializer doesn't currently require
+            # description_short to be non-empty, but a placeholder is
+            # friendlier to anyone reading the SkillRelease row later.
+            description_short = (
+                info["reason"][:500] if info.get("reason")
+                else f"Auto-generated for {name}"
+            )
             register_payload = {
                 "name": name,
                 "version": version,
@@ -188,7 +188,7 @@ async def trigger_skill_creation(
                 "sha256": sha256,
                 "hivecore_type": "knowledge",
                 "hivecore_tier": "workshop",
-                "description_short": info["reason"][:500],
+                "description_short": description_short,
                 "for_templates": [],
             }
             try:
@@ -234,5 +234,11 @@ async def trigger_skill_creation(
                     "requested_by_agents": info["requested_by_agents"],
                 }
             )
+        finally:
+            # Always clean up the workdir we just used.  Existing tests
+            # assert on the return value, not on workdir contents, so
+            # this is safe.  ignore_errors keeps a cleanup failure from
+            # masking the real exception above.
+            shutil.rmtree(workdir, ignore_errors=True)
 
     return {"created": created, "failed": failed}

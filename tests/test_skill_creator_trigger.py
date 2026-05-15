@@ -151,3 +151,15 @@ async def test_trigger_dedups_same_name_specs():
     assert results['created'][0]['name'] == 'shared'
     # Both requesting agents recorded.
     assert set(results['created'][0]['requested_by_agents']) == {'a1', 'a2'}
+
+
+@pytest.mark.asyncio
+async def test_trigger_requires_creator_kwarg():
+    """Task 7 review: explicit ValueError when caller forgets to pass creator."""
+    from orchestration.composer.skill_creator_trigger import trigger_skill_creation
+    with pytest.raises(ValueError, match='requires creator'):
+        await trigger_skill_creation(
+            api_client=MagicMock(),
+            specs=[{'name': 'x', 'reason': 'y', 'requested_by_agent': 'a'}],
+            creator=None,
+        )
