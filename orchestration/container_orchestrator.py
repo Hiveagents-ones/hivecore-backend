@@ -3621,6 +3621,164 @@ def _run_lookup_skills(*, api_client, query: str) -> list[dict]:
 
 
 # -----------------------------------------------------------------------
+# P-G.5: shared tool schemas (consensus + single-agent paths both use)
+# -----------------------------------------------------------------------
+
+def _make_lookup_skills_tool() -> dict:
+    """Return the ``lookup_skills`` tool schema used in R4 plan loops.
+
+    Shared between the multi-agent consensus path
+    (``_run_consensus._call_agent_plan_tool``) and the single-agent
+    fast-path (``_run_planning_phase``) so both can discover catalog
+    skills before filling ``repos[].skills`` on the plan.
+    """
+    return {
+        "name": "lookup_skills",
+        "description": (
+            "查询 catalog 中的可用 skill。返回 top 50 个匹配,每项含 "
+            "{name, description_short}。先用这个工具发现你要写的代码 "
+            "可能用到的 skill,再决定每个 repo 的 skills 列表填到 "
+            "submit_plan 的 repos[].skills 里。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "搜索关键词(在 name 或 description_short 里 "
+                        "匹配)。空字符串返回 catalog 头 50 项。"
+                    ),
+                },
+            },
+            "required": ["query"],
+        },
+    }
+
+
+def _make_submit_plan_tool() -> dict:
+    """Return the ``submit_plan`` tool schema for the R4 plan tool loop.
+
+    Plan schema mirrors what consensus path emits, including the
+    ``repos[].skills`` field that lets the agent declare which skills
+    (catalog or create) each repo needs.
+    """
+    return {
+        "name": "submit_plan",
+        "description": "提交你的详细执行计划",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "subtasks": {
+                    "type": "array",
+                    "description": "子任务列表",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "description": {"type": "string"},
+                            "parent_requirements": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "对应的需求 ID 列表",
+                            },
+                            "files": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "涉及的文件路径",
+                            },
+                            "depends_on": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "依赖的子任务 ID",
+                            },
+                        },
+                        "required": [
+                            "id", "description",
+                            "parent_requirements", "files",
+                        ],
+                    },
+                },
+                "dependencies_on_others": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "agent": {"type": "string"},
+                            "what": {"type": "string"},
+                            "blocking": {"type": "boolean"},
+                        },
+                    },
+                },
+                "estimated_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "repos": {
+                    "type": "array",
+                    "description": (
+                        "你负责的每个仓库的 skill 决策。每个 repo 列出"
+                        "本次需要装的 skill 列表,每项标 source: catalog "
+                        "(从已有 catalog 选,需用户审批) 或 create "
+                        "(catalog 没合适的,容器内现造,无需审批)。可选 — "
+                        "如果不需要额外 skill,留空。"
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": (
+                                    "仓库名(对应 R2 consensus 的 repos[].name)"
+                                ),
+                            },
+                            "skills": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": {
+                                            "type": "string",
+                                            "description": (
+                                                "Skill kebab-case 名称。"
+                                                "source=catalog 时必须是 lookup_skills "
+                                                "返回过的名字;source=create 时 LLM 自定 "
+                                                "(必须是 kebab-case 且具体到使用场景)"
+                                            ),
+                                        },
+                                        "source": {
+                                            "type": "string",
+                                            "enum": ["catalog", "create"],
+                                            "description": (
+                                                "catalog: 装 catalog 已有 skill (走 "
+                                                "SkillProposal 让 user 审批);"
+                                                "create: catalog 没合适的,本轮容器内 "
+                                                "现造一个 (无需 user 审批,但用户能看)"
+                                            ),
+                                        },
+                                        "reason": {
+                                            "type": "string",
+                                            "description": (
+                                                "为什么需要这个 skill。source=create 时,"
+                                                "这段也是 skillscreator 写 SKILL.md 的 "
+                                                "specification 输入,务必详细。"
+                                            ),
+                                        },
+                                    },
+                                    "required": ["name", "source"],
+                                },
+                            },
+                        },
+                        "required": ["name"],
+                    },
+                },
+            },
+            "required": ["subtasks", "estimated_files"],
+        },
+    }
+
+
+# -----------------------------------------------------------------------
 # Main Container Orchestrator
 # -----------------------------------------------------------------------
 
@@ -13565,141 +13723,12 @@ class ContainerOrchestrator:
             message="团队圆桌讨论 (Round 4: 制定执行计划)...",
         )
 
-        _plan_tool = {
-            "name": "submit_plan",
-            "description": "提交你的详细执行计划",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "subtasks": {
-                        "type": "array",
-                        "description": "子任务列表",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": {"type": "string"},
-                                "description": {"type": "string"},
-                                "parent_requirements": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                    "description": "对应的需求 ID 列表",
-                                },
-                                "files": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                    "description": "涉及的文件路径",
-                                },
-                                "depends_on": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                    "description": "依赖的子任务 ID",
-                                },
-                            },
-                            "required": [
-                                "id", "description",
-                                "parent_requirements", "files",
-                            ],
-                        },
-                    },
-                    "dependencies_on_others": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "agent": {"type": "string"},
-                                "what": {"type": "string"},
-                                "blocking": {"type": "boolean"},
-                            },
-                        },
-                    },
-                    "estimated_files": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                    },
-                    "repos": {
-                        "type": "array",
-                        "description": (
-                            "你负责的每个仓库的 skill 决策。每个 repo 列出"
-                            "本次需要装的 skill 列表,每项标 source: catalog "
-                            "(从已有 catalog 选,需用户审批) 或 create "
-                            "(catalog 没合适的,容器内现造,无需审批)。可选 — "
-                            "如果不需要额外 skill,留空。"
-                        ),
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "name": {
-                                    "type": "string",
-                                    "description": "仓库名(对应 R2 consensus 的 repos[].name)",
-                                },
-                                "skills": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "name": {
-                                                "type": "string",
-                                                "description": (
-                                                    "Skill kebab-case 名称。"
-                                                    "source=catalog 时必须是 lookup_skills "
-                                                    "返回过的名字;source=create 时 LLM 自定 "
-                                                    "(必须是 kebab-case 且具体到使用场景)"
-                                                ),
-                                            },
-                                            "source": {
-                                                "type": "string",
-                                                "enum": ["catalog", "create"],
-                                                "description": (
-                                                    "catalog: 装 catalog 已有 skill (走 "
-                                                    "SkillProposal 让 user 审批);"
-                                                    "create: catalog 没合适的,本轮容器内 "
-                                                    "现造一个 (无需 user 审批,但用户能看)"
-                                                ),
-                                            },
-                                            "reason": {
-                                                "type": "string",
-                                                "description": (
-                                                    "为什么需要这个 skill。source=create 时,"
-                                                    "这段也是 skillscreator 写 SKILL.md 的 "
-                                                    "specification 输入,务必详细。"
-                                                ),
-                                            },
-                                        },
-                                        "required": ["name", "source"],
-                                    },
-                                },
-                            },
-                            "required": ["name"],
-                        },
-                    },
-                },
-                "required": ["subtasks", "estimated_files"],
-            },
-        }
-
-        # P-G.5: tool that lets agent LLM discover what's in the catalog
-        _lookup_skills_tool = {
-            "name": "lookup_skills",
-            "description": (
-                "查询 catalog 中的可用 skill。返回 top 50 个匹配,每项含 "
-                "{name, description_short}。先用这个工具发现你要写的代码 "
-                "可能用到的 skill,再决定每个 repo 的 skills 列表填到 "
-                "submit_plan 的 repos[].skills 里。"
-            ),
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": (
-                            "搜索关键词(在 name 或 description_short 里 "
-                            "匹配)。空字符串返回 catalog 头 50 项。"
-                        ),
-                    },
-                },
-                "required": ["query"],
-            },
-        }
+        # P-G.5: tool schemas shared with single-agent path
+        # (see ``_make_submit_plan_tool`` / ``_make_lookup_skills_tool``
+        # near the top of this module).  Both paths exhibit the same
+        # multi-turn loop: lookup_skills 0+ times, then submit_plan.
+        _plan_tool = _make_submit_plan_tool()
+        _lookup_skills_tool = _make_lookup_skills_tool()
 
         # Keep full api_contracts — they are the cross-agent
         # collaboration contract.  Only trim verbose fields.
@@ -15775,8 +15804,14 @@ class ContainerOrchestrator:
 
         # ── Helper: JSON output format instructions ─────────────
         _output_format = (
-            '## Output Format\n\n'
-            'Output EXACTLY this JSON block:\n'
+            '## Output Format (P-G.5 unified tool-use)\n\n'
+            'You have two tools available:\n'
+            '1. `lookup_skills(query)` — discover what skills exist in '
+            'the catalog (call 0+ times with relevant keywords before '
+            'submitting the plan).\n'
+            '2. `submit_plan(...)` — submit the structured execution '
+            'plan. Call this exactly once when ready.\n\n'
+            'Plan shape (passed as `submit_plan` arguments):\n'
             '```json\n'
             '{\n'
             '  "subtasks": [\n'
@@ -15791,16 +15826,29 @@ class ContainerOrchestrator:
             '    {"agent": "agent-id", "what": "API schema", '
             '"blocking": false}\n'
             '  ],\n'
-            '  "estimated_files": ["src/models.py", "src/api.py"]\n'
+            '  "estimated_files": ["src/models.py", "src/api.py"],\n'
+            '  "repos": [\n'
+            '    {"name": "backend", "skills": [\n'
+            '      {"name": "django-orm-basics", "source": "catalog", '
+            '"reason": "..."}\n'
+            '    ]}\n'
+            '  ]\n'
             '}\n'
             '```\n\n'
             'Rules:\n'
+            '- **First call `lookup_skills`** with keywords matching '
+            'your tech stack (e.g. "django", "react", "playwright") '
+            'so you know which catalog skills can be requested.\n'
             '- Only plan what is assigned to you\n'
             '- Be specific about files you will create/modify\n'
             '- Each subtask MUST include `parent_requirements`: the list of '
             'requirement IDs (e.g. ["req-123"]) that this subtask implements. '
             'Use the exact IDs from "Your Assigned Requirements" above.\n'
             '- Declare dependencies on other agents if any\n'
+            '- In `repos[].skills`, mark `source: catalog` for skills '
+            'found via `lookup_skills` (user-approval gated) or '
+            '`source: create` for skills that should be authored this '
+            'round inside the container.\n'
             '- **Your LAST subtask MUST be self-verification** (max 10 tool calls):\n'
             '  **(1) FIRST: write startup manifest** — '
             'write `/workspace/shared/startup_{your_agent_id}.json` '
@@ -15908,11 +15956,35 @@ class ContainerOrchestrator:
                 )
             return boards, raw
 
-        # ── LLM-based planning (pure text, no tool use) ────────────
+        # ── P-G.5 follow-up: tool-use planning (lookup_skills + submit_plan)
+        #
+        # The single-agent fast-path historically ran a plain-text LLM
+        # call and parsed the JSON block from text. To let single-agent
+        # rounds populate ``repos[].skills`` the same way the multi-agent
+        # consensus path does (R4), we now run a multi-turn tool loop
+        # mirroring ``_run_consensus._call_agent_plan_tool``:
+        #   - ``lookup_skills`` (0+ times): catalog discovery
+        #   - ``submit_plan`` (once, terminal): structured plan return
+        #
+        # The result is wrapped as ``{success, output_text}`` so that
+        # the existing ``_results_to_boards`` downstream parser (which
+        # calls ``_parse_plan_output`` on ``output_text``) keeps working
+        # without changes.
+        _plan_tool_local = _make_submit_plan_tool()
+        _lookup_skills_tool_local = _make_lookup_skills_tool()
+        # api_client captured for catalog lookups inside the closure
+        _api_client_for_lookup = self.api_client
+
         async def _call_planning_llm(prompt: str) -> dict:
-            """Call LLM directly via Anthropic SDK for planning.
+            """Call LLM via Anthropic SDK with lookup_skills + submit_plan tools.
+
+            Multi-turn loop (max 10 iterations). Falls back to plain-text
+            mode if the LLM never emits ``submit_plan`` (preserves prior
+            behaviour for models that can't tool-use this prompt shape).
 
             Returns dict with keys: success, output_text, error.
+            ``output_text`` carries the plan JSON so downstream
+            ``_parse_plan_output`` reads it back unchanged.
             """
             try:
                 import anthropic
@@ -15931,24 +16003,206 @@ class ContainerOrchestrator:
                 client = anthropic.AsyncAnthropic(
                     base_url=base_url, api_key=api_key,
                 )
-                response = await asyncio.wait_for(
-                    client.messages.create(
-                        model=model,
-                        max_tokens=4096,
-                        thinking={"type": "disabled"},
-                        messages=[
-                            {"role": "user", "content": prompt},
-                        ],
-                    ),
-                    timeout=60,
+                MAX_ITERATIONS = 10
+                schema_retries_left = 3
+                messages: list[dict] = [
+                    {"role": "user", "content": prompt},
+                ]
+                system_prompt = (
+                    "你是 agent planner。先用 lookup_skills 工具查 catalog,"
+                    "再调用 submit_plan 提交结构化的执行计划。"
                 )
-                text = " ".join(
-                    b.text for b in response.content if b.type == "text"
+
+                last_text = ""
+
+                for iteration in range(MAX_ITERATIONS):
+                    resp = await asyncio.wait_for(
+                        client.messages.create(
+                            model=model,
+                            max_tokens=8192,
+                            system=system_prompt,
+                            tools=[
+                                _lookup_skills_tool_local,
+                                _plan_tool_local,
+                            ],
+                            tool_choice={"type": "auto"},
+                            messages=messages,
+                        ),
+                        timeout=180,
+                    )
+
+                    tool_uses = [
+                        b for b in resp.content if b.type == "tool_use"
+                    ]
+                    # Capture any text in case the LLM falls back to text.
+                    text_blocks = [
+                        b.text for b in resp.content if b.type == "text"
+                    ]
+                    if text_blocks:
+                        last_text = " ".join(text_blocks)
+
+                    if not tool_uses:
+                        # No tool_use — if we got text, treat as plain
+                        # plan output for the legacy text parser.
+                        if last_text.strip():
+                            return {
+                                "success": True,
+                                "output_text": last_text,
+                                "error": "",
+                            }
+                        # No text either — nudge once, then bail.
+                        messages.append({
+                            "role": "assistant",
+                            "content": list(resp.content),
+                        })
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "请使用 lookup_skills 查 catalog,"
+                                "然后调用 submit_plan 提交执行计划。"
+                            ),
+                        })
+                        continue
+
+                    messages.append({
+                        "role": "assistant",
+                        "content": list(resp.content),
+                    })
+
+                    tool_results: list[dict] = []
+                    submit_plan_data: dict | None = None
+                    for block in tool_uses:
+                        data = block.input
+                        if isinstance(data, str):
+                            try:
+                                data = json.loads(data)
+                            except (json.JSONDecodeError, ValueError):
+                                data = {}
+                        if block.name == "lookup_skills":
+                            try:
+                                q = (
+                                    data.get("query", "")
+                                    if isinstance(data, dict) else ""
+                                )
+                                items = _run_lookup_skills(
+                                    api_client=_api_client_for_lookup,
+                                    query=str(q),
+                                )
+                                tool_results.append({
+                                    "type": "tool_result",
+                                    "tool_use_id": block.id,
+                                    "content": json.dumps(
+                                        {
+                                            "count": len(items),
+                                            "items": items,
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                })
+                            except Exception as _lex:
+                                logger.exception(
+                                    "[SingleAgentPlan] lookup_skills "
+                                    "failed: %r", _lex,
+                                )
+                                tool_results.append({
+                                    "type": "tool_result",
+                                    "tool_use_id": block.id,
+                                    "content": json.dumps(
+                                        {"error": str(_lex)}
+                                    ),
+                                    "is_error": True,
+                                })
+                        elif block.name == "submit_plan":
+                            submit_plan_data = (
+                                _unwrap_tool_input(data)
+                                if isinstance(data, dict) else None
+                            )
+                        else:
+                            logger.warning(
+                                "[SingleAgentPlan] unknown tool %r",
+                                block.name,
+                            )
+
+                    if tool_results and submit_plan_data is None:
+                        # Only lookup_skills calls so far — feed the
+                        # results back and continue the loop.
+                        messages.append({
+                            "role": "user",
+                            "content": tool_results,
+                        })
+                        continue
+
+                    if submit_plan_data is not None:
+                        sts = submit_plan_data.get("subtasks")
+                        valid = (
+                            isinstance(sts, list)
+                            and all(isinstance(s, dict) for s in sts)
+                            and len(sts) > 0
+                        )
+                        if valid:
+                            # Wrap plan dict as text so _parse_plan_output
+                            # in _results_to_boards picks it up unchanged.
+                            return {
+                                "success": True,
+                                "output_text": json.dumps(
+                                    submit_plan_data,
+                                    ensure_ascii=False,
+                                ),
+                                "error": "",
+                            }
+                        # Schema-invalid: retry within budget. Match the
+                        # consensus path's tool_result-on-error contract
+                        # so Anthropic API doesn't 400 on next turn.
+                        schema_retries_left -= 1
+                        if schema_retries_left <= 0:
+                            logger.warning(
+                                "[SingleAgentPlan] schema-invalid "
+                                "submit_plan, no retries left",
+                            )
+                            return {
+                                "success": False,
+                                "output_text": "",
+                                "error": "submit_plan schema invalid",
+                            }
+                        submit_plan_block = next(
+                            (
+                                b for b in tool_uses
+                                if b.name == "submit_plan"
+                            ),
+                            None,
+                        )
+                        if submit_plan_block is not None:
+                            tool_results.append({
+                                "type": "tool_result",
+                                "tool_use_id": submit_plan_block.id,
+                                "content": (
+                                    "subtasks 必须是 list-of-dict 且非空。"
+                                    "请重新调用 submit_plan,确保 subtasks "
+                                    "是非空的对象数组。"
+                                ),
+                                "is_error": True,
+                            })
+                        messages.append({
+                            "role": "user",
+                            "content": tool_results,
+                        })
+                        continue
+
+                logger.warning(
+                    "[SingleAgentPlan] max iterations reached without "
+                    "submit_plan; falling back to last text (%d chars)",
+                    len(last_text),
                 )
+                if last_text.strip():
+                    return {
+                        "success": True,
+                        "output_text": last_text,
+                        "error": "",
+                    }
                 return {
-                    "success": True,
-                    "output_text": text,
-                    "error": "",
+                    "success": False,
+                    "output_text": "",
+                    "error": "max iterations without submit_plan",
                 }
             except Exception as exc:
                 logger.warning("Planning LLM call failed: %s", exc)

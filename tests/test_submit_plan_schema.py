@@ -2,15 +2,25 @@
 
 Replaces Phase A Task 5's `subtasks[].suggested_skills` flat list
 with `repos[].skills[{name, source, reason}]` per P-G.5 §D.
+
+P-G.5 follow-up: the submit_plan schema was lifted out of
+``_run_consensus`` to a module-level factory ``_make_submit_plan_tool``
+so the single-agent fast-path (``_run_planning_phase``) can share it.
+The schema tests now scan the module source for the schema text.
 """
 
 import inspect
 
 
+def _submit_plan_source() -> str:
+    """Return the module source where submit_plan schema lives."""
+    from orchestration import container_orchestrator
+    return inspect.getsource(container_orchestrator)
+
+
 def test_submit_plan_tool_has_repos_skills_field():
     """P-G.5: submit_plan must expose repos[].skills[{name, source, reason}]."""
-    from orchestration.container_orchestrator import ContainerOrchestrator
-    src = inspect.getsource(ContainerOrchestrator)
+    src = _submit_plan_source()
     # Locate the submit_plan tool dict.
     idx = src.find('"name": "submit_plan"')
     assert idx != -1, 'submit_plan tool definition not found'
@@ -29,8 +39,7 @@ def test_submit_plan_tool_has_repos_skills_field():
 
 def test_submit_plan_tool_no_longer_has_subtasks_suggested_skills():
     """P-G.5 P7: deprecated flat field removed."""
-    from orchestration.container_orchestrator import ContainerOrchestrator
-    src = inspect.getsource(ContainerOrchestrator)
+    src = _submit_plan_source()
     idx = src.find('"name": "submit_plan"')
     snippet = src[idx:idx + 5000]
     assert '"suggested_skills"' not in snippet, (
@@ -40,8 +49,7 @@ def test_submit_plan_tool_no_longer_has_subtasks_suggested_skills():
 
 def test_submit_plan_tool_repos_skills_optional():
     """repos itself is part of the tool but skills[] inside is optional."""
-    from orchestration.container_orchestrator import ContainerOrchestrator
-    src = inspect.getsource(ContainerOrchestrator)
+    src = _submit_plan_source()
     idx = src.find('"name": "submit_plan"')
     snippet = src[idx:idx + 5000]
     # Find the repos block.
