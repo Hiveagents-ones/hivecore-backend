@@ -3495,6 +3495,36 @@ def _wait_for_skill_approval(
         }
 
 
+def _run_lookup_skills(*, api_client, query: str) -> list[dict]:
+    """Execute a catalog search via HTTP, return top 50 items (P-G.5 P4).
+
+    Used by the R4 LLM tool-use loop to let the agent discover what
+    skills exist in the catalog before deciding which to suggest.
+
+    Args:
+        api_client:
+            HiveCoreAPIClient with sync .get(path).
+        query (`str`):
+            Search term (matches name + description_short server-side).
+            Empty string returns top 50 of full catalog.
+
+    Returns:
+        `list[dict]`: Each item has at minimum {name, description_short}.
+            Hard-capped at 50 entries (P-G.5 P4 decision).
+    """
+    import urllib.parse
+    safe = urllib.parse.quote(query or '', safe='')
+    path = f'/api/v1/skills/?search={safe}&page_size=50'
+    resp = api_client.get(path)
+    if isinstance(resp, dict):
+        items = resp.get('results', [])
+    elif isinstance(resp, list):
+        items = resp
+    else:
+        items = []
+    return items[:50]
+
+
 # -----------------------------------------------------------------------
 # Main Container Orchestrator
 # -----------------------------------------------------------------------
@@ -13596,6 +13626,30 @@ class ContainerOrchestrator:
             },
         }
 
+        # P-G.5: tool that lets agent LLM discover what's in the catalog
+        _lookup_skills_tool = {
+            "name": "lookup_skills",
+            "description": (
+                "查询 catalog 中的可用 skill。返回 top 50 个匹配,每项含 "
+                "{name, description_short}。先用这个工具发现你要写的代码 "
+                "可能用到的 skill,再决定每个 repo 的 skills 列表填到 "
+                "submit_plan 的 repos[].skills 里。"
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": (
+                            "搜索关键词(在 name 或 description_short 里 "
+                            "匹配)。空字符串返回 catalog 头 50 项。"
+                        ),
+                    },
+                },
+                "required": ["query"],
+            },
+        }
+
         # Keep full api_contracts — they are the cross-agent
         # collaboration contract.  Only trim verbose fields.
         _consensus_for_prompt = {
@@ -13610,24 +13664,27 @@ class ContainerOrchestrator:
         async def _call_agent_plan_tool(
             prompt: str, system: str, *, label: str = "",
         ) -> dict | None:
-            """Call agent LLM with submit_plan tool (auto).
+            """Call agent LLM with lookup_skills + submit_plan tools.
 
-            No asyncio.wait_for timeout — complex frontend plans
-            with 20+ subtasks routinely need >120s for the LLM to
-            produce.  Timeout drops the plan silently, leaving the
-            agent with no subtasks → project missing entire frontend.
-            The underlying httpx client has its own default timeout
-            (~10min) as a safety net.
+            Multi-turn loop (max 10 iterations, P-G.5 P5):
+              - Each iteration the LLM may call lookup_skills (0+ times)
+                or submit_plan (once, ends the loop).
+              - lookup_skills tool calls are answered with catalog results
+                and we continue the loop.
+              - submit_plan tool call returns the validated dict (preserves
+                schema-validation retry logic from before P-G.5).
             """
-            max_retries = 3
+            MAX_ITERATIONS = 10
+            schema_retries_left = 3
             messages: list[dict] = [
                 {"role": "user", "content": prompt},
             ]
             logger.info(
-                "[PlanCall] %s: prompt=%d chars, starting",
+                "[PlanCall] %s: prompt=%d chars, starting tool loop",
                 label, len(prompt),
             )
-            # [v118-A] dump prompt for hang forensics — safe to keep on
+            # [v118-A] dump prompt for hang forensics — preserve from
+            # pre-P-G.5 behavior
             try:
                 import os as _os, time as _time
                 _dd = "/tmp/prompts"
@@ -13644,146 +13701,147 @@ class ContainerOrchestrator:
                 logger.warning(
                     "[v118-A] prompt dump failed: %r", _dump_exc,
                 )
-            for attempt in range(max_retries):
+
+            for iteration in range(MAX_ITERATIONS):
                 try:
                     _t0 = asyncio.get_event_loop().time()
                     resp = await client.messages.create(
                         model=model,
                         max_tokens=8192,
                         system=system,
-                        tools=[_plan_tool],
+                        tools=[_lookup_skills_tool, _plan_tool],
                         tool_choice={"type": "auto"},
                         messages=messages,
                     )
                     _elapsed = asyncio.get_event_loop().time() - _t0
                     _usage = getattr(resp, "usage", None)
                     logger.info(
-                        "[PlanCall] %s: %.1fs, in=%s out=%s",
-                        label, _elapsed,
+                        "[PlanCall] %s iter=%d: %.1fs, in=%s out=%s",
+                        label, iteration, _elapsed,
                         getattr(_usage, "input_tokens", "?"),
                         getattr(_usage, "output_tokens", "?"),
                     )
-                    schema_retry = False
-                    for block in resp.content:
-                        if block.type != "tool_use":
-                            continue
+
+                    # Collect all tool_use blocks in the assistant message.
+                    tool_uses = [
+                        b for b in resp.content if b.type == "tool_use"
+                    ]
+                    if not tool_uses:
+                        logger.warning(
+                            "[PlanCall] %s iter=%d: no tool_use, retrying",
+                            label, iteration,
+                        )
+                        messages.append({
+                            "role": "assistant", "content": list(resp.content),
+                        })
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "请使用 lookup_skills 工具查 catalog,"
+                                "然后调用 submit_plan 提交执行计划。"
+                            ),
+                        })
+                        continue
+
+                    # Persist the assistant turn (with all tool calls).
+                    messages.append({
+                        "role": "assistant",
+                        "content": list(resp.content),
+                    })
+
+                    # Process tool calls in order.
+                    tool_results: list[dict] = []
+                    submit_plan_data: dict | None = None
+                    for block in tool_uses:
                         data = block.input
                         if isinstance(data, str):
                             data = json.loads(data)
-                        unwrapped = _unwrap_tool_input(data)
-                        # Schema validation: subtasks MUST be list-of-dict.
-                        # DashScope occasionally writes prose into
-                        # `subtasks` (a string of N chars) instead of the
-                        # array-of-object the schema demands; downstream
-                        # `len(subtasks)` is then char-count and
-                        # `for st in subtasks` iterates chars, breaking
-                        # `st.get(...)` with AttributeError. Reject + retry.
-                        sts = (
-                            unwrapped.get("subtasks")
-                            if isinstance(unwrapped, dict) else None
-                        )
+                        if block.name == "lookup_skills":
+                            try:
+                                q = data.get("query", "") if isinstance(data, dict) else ""
+                                items = _run_lookup_skills(
+                                    api_client=self.api_client,
+                                    query=str(q),
+                                )
+                                tool_results.append({
+                                    "type": "tool_result",
+                                    "tool_use_id": block.id,
+                                    "content": json.dumps(
+                                        {"count": len(items), "items": items},
+                                        ensure_ascii=False,
+                                    ),
+                                })
+                            except Exception as _exc:
+                                logger.exception(
+                                    "[PlanCall] %s lookup_skills failed: %r",
+                                    label, _exc,
+                                )
+                                tool_results.append({
+                                    "type": "tool_result",
+                                    "tool_use_id": block.id,
+                                    "content": json.dumps({"error": str(_exc)}),
+                                    "is_error": True,
+                                })
+                        elif block.name == "submit_plan":
+                            submit_plan_data = (
+                                _unwrap_tool_input(data)
+                                if isinstance(data, dict) else None
+                            )
+                        else:
+                            logger.warning(
+                                "[PlanCall] %s: unknown tool %r",
+                                label, block.name,
+                            )
+
+                    # If lookup happened, send results and continue loop.
+                    if tool_results and submit_plan_data is None:
+                        messages.append({
+                            "role": "user",
+                            "content": tool_results,
+                        })
+                        continue
+
+                    # If submit_plan called, validate and return.
+                    if submit_plan_data is not None:
+                        sts = submit_plan_data.get("subtasks")
                         valid = (
                             isinstance(sts, list)
                             and all(isinstance(s, dict) for s in sts)
                             and len(sts) > 0
                         )
                         if valid:
-                            return unwrapped
-                        logger.warning(
-                            "Plan tool call [%s]: invalid subtasks schema "
-                            "on attempt %d/%d (type=%s, len=%s) — retry",
-                            label or "?", attempt + 1, max_retries,
-                            type(sts).__name__,
-                            len(sts) if hasattr(sts, "__len__") else "?",
-                        )
-                        if attempt < max_retries - 1:
-                            messages.append({
-                                "role": "assistant",
-                                "content": [{
-                                    "type": "tool_use",
-                                    "id": block.id,
-                                    "name": block.name,
-                                    "input": data,
-                                }],
-                            })
-                            messages.append({
-                                "role": "user",
-                                "content": [{
-                                    "type": "tool_result",
-                                    "tool_use_id": block.id,
-                                    "content": (
-                                        "schema 错误: `subtasks` 必须是 "
-                                        "array of object (每个 element 是 "
-                                        "一个 {id, description, "
-                                        "parent_requirements, files} "
-                                        "对象), 不能是字符串或其他类型。"
-                                        "请重新调用 submit_plan,严格按 "
-                                        "schema 输出。"
-                                    ),
-                                    "is_error": True,
-                                }],
-                            })
-                            schema_retry = True
-                        break  # exit block loop after first tool_use
-                    if schema_retry:
-                        continue  # next attempt
-                    # Fall through to text-fallback path: either no
-                    # tool_use was emitted, or last attempt's tool_use
-                    # was schema-invalid (return None below).
-                    text_reply = " ".join(
-                        b.text for b in resp.content
-                        if b.type == "text"
-                    )
-                    logger.warning(
-                        "Plan tool call [%s]: no tool_use on attempt "
-                        "%d/%d, text=%r",
-                        label or "?", attempt + 1, max_retries,
-                        text_reply[:500],
-                    )
-                    if attempt < max_retries - 1:
-                        messages.append({
-                            "role": "assistant",
-                            "content": text_reply[:2000],
-                        })
+                            return submit_plan_data
+                        # Schema-invalid: retry within iteration budget.
+                        schema_retries_left -= 1
+                        if schema_retries_left <= 0:
+                            logger.error(
+                                "[PlanCall] %s: schema-invalid submit_plan, "
+                                "no retries left", label,
+                            )
+                            return None
                         messages.append({
                             "role": "user",
                             "content": (
-                                "你没有调用 submit_plan 工具。"
-                                "请不要用文字回答，必须调用 "
-                                "submit_plan 工具来提交你的执行计划。"
+                                "subtasks 必须是 list-of-dict 且非空。"
+                                "请重新调用 submit_plan。"
                             ),
                         })
                         continue
-                    # Final fallback: parse text as plan
-                    if text_reply:
-                        parsed = self._parse_plan_output(text_reply)
-                        if parsed:
-                            return parsed
-                    return None
-                except Exception as exc:
-                    err_str = str(exc)
-                    retryable = (
-                        "429" in err_str
-                        or "timeout" in err_str.lower()
-                        or "TimeoutError" in type(exc).__name__
+
+                except Exception as _outer:
+                    logger.exception(
+                        "[PlanCall] %s iter=%d: LLM call failed: %r",
+                        label, iteration, _outer,
                     )
-                    if retryable and attempt < max_retries - 1:
-                        wait = 2 ** attempt + 1
-                        logger.warning(
-                            "Plan tool call [%s]: %s on attempt "
-                            "%d/%d, retrying in %ds",
-                            label or "?",
-                            type(exc).__name__,
-                            attempt + 1, max_retries, wait,
-                        )
-                        await asyncio.sleep(wait)
-                        continue
-                    logger.warning(
-                        "Plan tool call [%s] failed after %d "
-                        "attempts: %r",
-                        label or "?", attempt + 1, exc,
-                    )
-                    return None
+                    # Don't retry on unrecoverable errors.
+                    if iteration >= 2:
+                        return None
+                    continue
+
+            logger.warning(
+                "[PlanCall] %s: max iterations (%d) reached without submit_plan",
+                label, MAX_ITERATIONS,
+            )
             return None
 
         # Pre-build all-requirements text for Round 4 prompt
