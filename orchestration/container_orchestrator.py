@@ -12577,16 +12577,6 @@ class ContainerOrchestrator:
                                             "type": "array",
                                             "items": {"type": "string"},
                                         },
-                                        "skills": {
-                                            "type": "array",
-                                            "items": {"type": "string"},
-                                            "description": (
-                                                "可选 - SkillRelease 中注册的 skill 名(kebab-case)。"
-                                                "补充镜像 baked 30 个基线之外的领域知识/工具/工作流。"
-                                                "未注册的名字会被记入 missing_skills(round 不会失败)。"
-                                                "留空或省略时只用 baked baseline。"
-                                            ),
-                                        },
                                     },
                                     "required": [
                                         "name", "framework", "language",
