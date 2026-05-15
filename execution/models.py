@@ -1448,6 +1448,14 @@ class SkillProposal(models.Model):
                   'approved (may differ from proposed_skills if user '
                   'edited).',
     )
+    auto_created_skills = models.JSONField(
+        default=list, blank=True,
+        help_text='Read-only metadata for skills that the orchestrator '
+                  'auto-created via skillscreator during this round (P-G.5). '
+                  'List of {name, requested_by_agent, reason?}. '
+                  'User cannot reject these (they are already created); '
+                  'this field exists so the UI can show them.',
+    )
     requested_at = models.DateTimeField(auto_now_add=True)
     decided_at = models.DateTimeField(null=True, blank=True)
     decided_by = models.ForeignKey(

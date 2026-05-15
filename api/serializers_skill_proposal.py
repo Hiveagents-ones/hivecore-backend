@@ -22,6 +22,7 @@ class SkillProposalSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'round', 'round_seq', 'status',
             'proposed_skills', 'final_skills',
+            'auto_created_skills',  # P-G.5
             'requested_at', 'decided_at', 'decided_by',
         ]
         read_only_fields = [
@@ -35,7 +36,7 @@ class SkillProposalCreateSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = SkillProposal
-        fields = ['round_seq', 'proposed_skills']
+        fields = ['round_seq', 'proposed_skills', 'auto_created_skills']  # P-G.5
 
     def validate_proposed_skills(self, value):
         """Ensure ``proposed_skills`` is a list of objects with ``name``."""

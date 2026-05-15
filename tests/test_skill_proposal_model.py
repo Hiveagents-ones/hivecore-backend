@@ -128,3 +128,21 @@ def test_skill_proposal_decide_auto_paths(setup_tenant_project_round):
     sp2.decide(final_skills=[], decided_by=None, auto=True)
     sp2.refresh_from_db()
     assert sp2.status == SkillProposal.Status.AUTO_REJECTED
+
+
+@pytest.mark.django_db
+def test_skill_proposal_carries_auto_created_skills(setup_tenant_project_round):
+    """P-G.5 Task 3: auto_created_skills is a read-only list of AI-created skill metadata."""
+    _, _, _, er = setup_tenant_project_round
+    sp = SkillProposal.objects.create(
+        round=er, round_seq=0,
+        proposed_skills=[],
+        auto_created_skills=[
+            {'name': 'fastapi-streaming', 'requested_by_agent': 'backend-1',
+             'reason': 'SSE needs'},
+            {'name': 'redis-pubsub-helpers', 'requested_by_agent': 'backend-1'},
+        ],
+    )
+    sp.refresh_from_db()
+    assert len(sp.auto_created_skills) == 2
+    assert sp.auto_created_skills[0]['name'] == 'fastapi-streaming'

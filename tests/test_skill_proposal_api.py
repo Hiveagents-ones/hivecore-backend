@@ -185,3 +185,26 @@ def test_decide_idempotent_grant_creation_across_proposals(tenant_round_ctx):
     assert grants.count() == 1
     # The grant should be attributed to the first proposal (idempotent path).
     assert grants.first().granted_by_proposal_id == sp1.id
+
+
+@pytest.mark.django_db
+def test_create_proposal_with_auto_created_skills(tenant_round_ctx):
+    """Orchestrator POST may include auto_created_skills payload."""
+    _, u, _, er = tenant_round_ctx
+    client = APIClient()
+    client.force_authenticate(user=u)
+    resp = client.post(
+        f'/api/v1/rounds/{er.id}/skill-proposals/',
+        {
+            'round_seq': 0,
+            'proposed_skills': [{'name': 'tenant-skill'}],
+            'auto_created_skills': [
+                {'name': 'fastapi-streaming', 'requested_by_agent': 'backend-1'},
+            ],
+        },
+        format='json',
+    )
+    assert resp.status_code == 201, resp.content
+    body = resp.json()
+    assert len(body['auto_created_skills']) == 1
+    assert body['auto_created_skills'][0]['name'] == 'fastapi-streaming'
