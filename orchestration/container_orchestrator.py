@@ -3345,6 +3345,7 @@ def _wait_for_skill_approval(
     round_seq: int,
     proposed_skills: list[dict],
     auto_install: list[str],
+    auto_created_skills: list[dict] | None = None,
     poll_interval_sec: float = 10.0,
     timeout_sec: float = 24 * 3600,
 ) -> dict:
@@ -3353,6 +3354,9 @@ def _wait_for_skill_approval(
     Behaviour matrix:
       * ``proposed_skills == []``  → return ``auto_install`` as final;
         no POST/GET issued. (``decided_via='auto_approved_empty'``).
+        If ``auto_created_skills`` is non-empty we POST a *noop*
+        proposal first so the UI can display what was minted without
+        any approve/reject buttons.
       * user approves              → ``auto_install`` ∪ ``user.final_skills``.
       * user rejects (empty list)  → ``auto_install`` only; proposed
         skills land in ``rejected_skills``.
@@ -3375,6 +3379,14 @@ def _wait_for_skill_approval(
             ``name``; cost/royalty metadata is optional.
         auto_install (`list[str]`):
             Platform + already-granted skill names; installed unconditionally.
+        auto_created_skills (`list[dict] | None`, optional):
+            P-G.5: read-only metadata about skills the orchestrator
+            auto-created via skillscreator during this round. Forwarded
+            to the SkillProposal payload for UI display; the user cannot
+            reject them (they have already been created and registered).
+            Each entry is shaped
+            ``{'name': str, 'requested_by_agents': list[str]}``.
+            Defaults to ``None`` (treated as empty list).
         poll_interval_sec (`float`, optional):
             Seconds between polls. Defaults to 10s. Tests use 0.01s.
         timeout_sec (`float`, optional):
@@ -3389,7 +3401,28 @@ def _wait_for_skill_approval(
     """
     import time
 
+    auto_created_skills = auto_created_skills or []
+
     if not proposed_skills:
+        # Only created skills exist (and no catalog proposals) → POST
+        # a "noop proposal" so the UI can record auto_created_skills
+        # for display.  Best-effort: a failure here does not abort the
+        # round (the skills are already created and registered).
+        if auto_created_skills:
+            try:
+                api_client.post(
+                    f'/api/v1/rounds/{round_id}/skill-proposals/',
+                    {
+                        'round_seq': round_seq,
+                        'proposed_skills': [],
+                        'auto_created_skills': auto_created_skills,
+                    },
+                )
+            except Exception:
+                logger.warning(
+                    '[P-G.5] noop proposal POST for auto_created failed',
+                    exc_info=True,
+                )
         return {
             'final_skills': list(auto_install),
             'rejected_skills': [],
@@ -3398,7 +3431,11 @@ def _wait_for_skill_approval(
         }
 
     create_path = f'/api/v1/rounds/{round_id}/skill-proposals/'
-    body = {'round_seq': round_seq, 'proposed_skills': proposed_skills}
+    body = {
+        'round_seq': round_seq,
+        'proposed_skills': proposed_skills,
+        'auto_created_skills': auto_created_skills,
+    }
     created = api_client.post(create_path, body)
     proposal_id = created['id']
 
@@ -3493,6 +3530,64 @@ def _wait_for_skill_approval(
             'decided_via': 'auto_rejected_timeout',
             'proposal_id': proposal_id,
         }
+
+
+def _split_skill_sources(plans: dict) -> tuple[dict[str, list[str]], list[dict]]:
+    """Split R4 ``repos[].skills`` into ``(catalog_by_agent, create_specs)``.
+
+    Walks every agent plan's ``repos[].skills`` and routes each
+    ``{name, source, reason}`` entry into one of two streams based on
+    ``source``:
+
+      * ``"catalog"`` → goes into ``catalog_by_agent[agent_id]`` so the
+        existing Phase A :func:`build_proposal` flow can decide
+        auto-install vs user-approval.
+      * ``"create"`` → goes into ``create_specs`` for
+        :func:`trigger_skill_creation` to auto-generate via skillscreator.
+
+    Unknown ``source`` values are logged and skipped — never raised —
+    so a single R4 schema slip doesn't abort the round.
+
+    Args:
+        plans:
+            Map of ``agent_id`` → submit_plan dict (R4 LLM output).
+            Plans without a ``repos`` key or with empty skills lists
+            are tolerated and contribute nothing to either stream.
+
+    Returns:
+        `tuple[dict[str, list[str]], list[dict]]`:
+            Pair of:
+              - ``catalog_by_agent``: dict[agent_id, list[skill_name]]
+                shaped the way :func:`build_proposal` expects.
+              - ``create_specs``: list of
+                ``{name, reason, requested_by_agent}`` dicts. The same
+                agent may appear multiple times if it asked for several
+                create-skills; dedup by name is the trigger's
+                responsibility (see P-G.5 §P3 in skill_creator_trigger).
+    """
+    catalog_by_agent: dict[str, list[str]] = {}
+    create_specs: list[dict] = []
+    for agent_id, plan in (plans or {}).items():
+        for repo in (plan or {}).get('repos', []) or []:
+            for skill in (repo or {}).get('skills', []) or []:
+                name = skill.get('name')
+                source = skill.get('source')
+                if not name or not source:
+                    continue
+                if source == 'catalog':
+                    catalog_by_agent.setdefault(agent_id, []).append(name)
+                elif source == 'create':
+                    create_specs.append({
+                        'name': name,
+                        'reason': skill.get('reason', ''),
+                        'requested_by_agent': agent_id,
+                    })
+                else:
+                    logger.warning(
+                        '[P-G.5] unknown skill source %r on %s/%s, skipping',
+                        source, agent_id, name,
+                    )
+    return catalog_by_agent, create_specs
 
 
 def _run_lookup_skills(*, api_client, query: str) -> list[dict]:
@@ -3691,8 +3786,16 @@ class ContainerOrchestrator:
         # user said no to (or what we auto-rejected on timeout).
         # ``_round_seq`` is bumped by ``_execute_fix_round`` so fix-round
         # proposals get a distinct sequence id.
+        #
+        # P-G.5 Task 8: outcome of the auto-create branch. Skills minted
+        # by skillscreator in this round land in
+        # ``_created_skills_for_round`` (names only); failures are
+        # captured in ``_failed_create_skills_for_round`` as
+        # ``[{name, reason}, ...]`` for the round report.
         self._approved_skills: list[str] = []
         self._rejected_skills_for_round: list[str] = []
+        self._created_skills_for_round: list[str] = []
+        self._failed_create_skills_for_round: list[dict] = []
         self._round_seq: int = 0
 
     def _accumulate_usage(
@@ -8584,6 +8687,19 @@ class ContainerOrchestrator:
             "rejected_skills": list(
                 getattr(self, "_rejected_skills_for_round", []) or []
             ),
+            # P-G.5 Task 8 additions: surface the outcome of the
+            # auto-create branch.  ``created_skills`` is just names;
+            # ``failed_create_skills`` keeps the per-spec failure
+            # reason so the UI/log readers can debug.
+            "created_skills": list(
+                getattr(self, "_created_skills_for_round", []) or []
+            ),
+            "failed_create_skills": [
+                {'name': f['name'], 'reason': f.get('reason', '')}
+                for f in (
+                    getattr(self, "_failed_create_skills_for_round", []) or []
+                )
+            ],
         }
 
     async def _cleanup_round(
@@ -9637,48 +9753,90 @@ class ContainerOrchestrator:
                         )
                     )
 
-        # --- Phase B.2-skills (P-G.4): consent-gated install ---
-        # P-G.4 supersedes the P-G.3 "Manager picks skills via
-        # consensus.repos[].skills" flow. The source of truth is now
-        # each agent's R4 plan ``suggested_skills`` field,
-        # partitioned into auto-install vs user-must-approve buckets
-        # by :func:`build_proposal`, then gated by the user via
-        # :func:`_wait_for_skill_approval`. ``_flatten_consensus_skills``
-        # remains in the module but is no longer called from this path.
+        # --- Phase B.2-skills (P-G.5): two-branch processing ---
+        # P-G.5 supersedes the P-G.4 single-branch flow. R4 LLM now
+        # emits ``repos[].skills[{name, source, reason}]``:
+        #
+        #   - ``source: catalog`` → existing Phase A flow:
+        #     :func:`build_proposal` partitions into auto-install vs
+        #     user-must-approve; user-must-approve skills go through
+        #     the consent gate (:func:`_wait_for_skill_approval`).
+        #   - ``source: create``  → new P-G.5 flow: orchestrator
+        #     auto-generates the skill via skillscreator and registers
+        #     it; no user approval (the user already triggered the
+        #     round, and "create" was R4's judgement of what's needed).
+        #
+        # Both streams' final skills get installed into agent homes
+        # before sidecar startup.
         if self._sidecar_mode and agent_configs:
             from orchestration.composer.skill_proposal_builder import (
                 build_proposal,
             )
+            from orchestration.composer.skill_creator_trigger import (
+                trigger_skill_creation,
+            )
 
-            # 1. Aggregate per-agent suggested_skills from R4 plans.
-            suggested_by_agent: dict[str, list[str]] = {}
-            for _cfg in agent_configs:
-                _aid = _cfg.get("agent_id")
-                if not _aid:
-                    continue
-                _plan = (consensus_plans or {}).get(_aid, {}) or {}
-                _names: list[str] = []
-                for _st in _plan.get("subtasks", []) or []:
-                    for _s in (_st.get("suggested_skills") or []):
-                        if _s and _s not in _names:
-                            _names.append(_s)
-                if _names:
-                    suggested_by_agent[_aid] = _names
+            # 1. Split R4 output by source.  ``_split_skill_sources``
+            #    walks ``consensus_plans[aid].repos[].skills`` and
+            #    returns ``(catalog_by_agent, create_specs)``.
+            catalog_by_agent, create_specs = _split_skill_sources(
+                consensus_plans or {},
+            )
+            logger.info(
+                "[P-G.5] R4 skill sources: %d agents asked catalog, "
+                "%d create specs",
+                len(catalog_by_agent), len(create_specs),
+            )
 
-            # 2. Partition + (if needed) ask the user via SkillProposal.
-            # Phase A.1 hotfix (2026-05-15): the previous code called
-            # ``Project.objects.filter`` here, which fails inside the
-            # ECI container with ``ModuleNotFoundError: api`` (no Django
-            # setup, no app packages). The builder now does its lookups
-            # via HTTP through ``self.api_client``; we just convert
-            # ``self.project_id`` (string) to an int.
+            # 2. === create branch (no user approval) ===
+            create_result: dict = {'created': [], 'failed': []}
+            if create_specs:
+                try:
+                    # Build a sync Anthropic-compatible client for
+                    # SkillsCreator using the orchestrator-scoped
+                    # credentials helper (mirrors chat_service).
+                    from orchestration._coupling_estimator import (
+                        _llm_client_and_model,
+                    )
+                    from orchestration.composer.skill_creator.creator import (
+                        SkillsCreator,
+                    )
+                    _creator_client, _creator_model = _llm_client_and_model()
+                    skills_creator = SkillsCreator(
+                        client=_creator_client, model=_creator_model,
+                    )
+                    create_result = await trigger_skill_creation(
+                        api_client=self.api_client,
+                        specs=create_specs,
+                        creator=skills_creator,
+                    )
+                    logger.info(
+                        "[P-G.5] create result: %d created, %d failed",
+                        len(create_result['created']),
+                        len(create_result['failed']),
+                    )
+                except Exception:
+                    logger.exception(
+                        "[P-G.5] trigger_skill_creation crashed; "
+                        "degrading: skip create branch, keep round running",
+                    )
+                    create_result = {'created': [], 'failed': []}
+
+            newly_created_names = [
+                c['name'] for c in create_result['created']
+            ]
+
+            # 3. === catalog branch (existing Phase A flow) ===
+            # Phase A.1 hotfix (2026-05-15) reminder: project_id must be
+            # an int — ``build_proposal`` does its lookups via HTTP, not
+            # ORM, but the API expects an integer PK.
             try:
                 _project_pk = (
                     int(self.project_id) if self.project_id else None
                 )
             except (TypeError, ValueError):
                 logger.warning(
-                    "[P-G.4] project_id=%r is not a valid int; "
+                    "[P-G.5] project_id=%r is not a valid int; "
                     "skipping grant lookup",
                     self.project_id,
                 )
@@ -9688,31 +9846,31 @@ class ContainerOrchestrator:
                 partitioned = build_proposal(
                     api_client=self.api_client,
                     project_id=_project_pk,
-                    suggested_by_agent=suggested_by_agent,
+                    suggested_by_agent=catalog_by_agent,
                 )
             except Exception:
                 logger.exception(
-                    "[P-G.4] build_proposal failed; degrading: install "
+                    "[P-G.5] build_proposal failed; degrading: install "
                     "nothing dynamic but keep the round running",
                 )
                 partitioned = {
                     'auto_install': [],
                     'to_propose': [],
                     'unknown': sorted({
-                        n for names in suggested_by_agent.values()
+                        n for names in catalog_by_agent.values()
                         for n in names
                     }),
                 }
 
             if partitioned['unknown']:
                 logger.warning(
-                    "[P-G.4] dropping unknown skill names: %s",
+                    "[P-G.5] catalog branch had unknown skill names: %s",
                     partitioned['unknown'],
                 )
 
-            # 3. Pause for user approval (no-op when to_propose is empty).
-            #    The helper is sync; run it in a thread so we don't block
-            #    the orchestrator event loop while polling.
+            # 4. Pause-gate (Phase A): wait for user approval if any
+            #    catalog proposals exist.  Forward auto_created_skills
+            #    so the UI can display what was minted in this round.
             import asyncio as _asyncio
 
             decision = await _asyncio.to_thread(
@@ -9721,22 +9879,42 @@ class ContainerOrchestrator:
                 round_id=self.execution_round_id,
                 round_seq=self._round_seq,
                 proposed_skills=partitioned['to_propose'],
-                auto_install=partitioned['auto_install'],
+                auto_install=(
+                    list(partitioned['auto_install'])
+                    + list(newly_created_names)
+                ),
+                auto_created_skills=[
+                    {
+                        'name': c['name'],
+                        'requested_by_agents': c.get(
+                            'requested_by_agents', [],
+                        ),
+                    }
+                    for c in create_result['created']
+                ],
                 poll_interval_sec=10.0,
                 timeout_sec=24 * 3600,
             )
             self._approved_skills = decision['final_skills']
             self._rejected_skills_for_round = decision['rejected_skills']
+            self._created_skills_for_round = list(newly_created_names)
+            self._failed_create_skills_for_round = list(
+                create_result['failed']
+            )
             logger.info(
-                "[P-G.4] proposal decision: via=%s final=%s rejected=%s",
+                "[P-G.5] decision: via=%s final=%s rejected=%s "
+                "created=%s failed_create=%s",
                 decision['decided_via'],
                 decision['final_skills'],
                 decision['rejected_skills'],
+                newly_created_names,
+                [f['name'] for f in create_result['failed']],
             )
 
-            # 4. Install the approved skill set on every agent home.
-            #    (Same prepare_agent_home call shape as the old P-G.3
-            #    path, just reading from ``self._approved_skills``.)
+            # 5. Install (all approved + all created) to each agent's
+            #    home.  ``self._approved_skills`` already contains the
+            #    union of catalog-approved + newly-created (the gate
+            #    added them via ``auto_install``).
             if self._approved_skills:
                 from orchestration.agent_home_preparer import (
                     prepare_agent_home,
@@ -9760,12 +9938,12 @@ class ContainerOrchestrator:
                             )
                         )
                         logger.info(
-                            "[P-G.4] %s: installed approved skills %s",
+                            "[P-G.5] %s: installed approved skills %s",
                             _aid, self._approved_skills,
                         )
                     except Exception:
                         logger.exception(
-                            "[%s] P-G.4 dynamic prepare_agent_home failed; "
+                            "[%s] P-G.5 dynamic prepare_agent_home failed; "
                             "continuing without approved skills",
                             _aid,
                         )
