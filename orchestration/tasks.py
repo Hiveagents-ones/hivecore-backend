@@ -97,6 +97,12 @@ def _relay_until_done_sync(execution_round_id: str) -> dict:
     db_check_interval = 30
     last_db_check = time.time()
     _got_first_message = False
+    # Incremental LLM chunk billing state. Container publishes cumulative
+    # total_cost_usd (CNY, already × markup) via phase=usage_update; we
+    # deduct the delta since the last chunk to bill in real time instead
+    # of waiting for the round-end settle.
+    last_charged_cost = 0.0
+    chunk_seq = 0
 
     try:
         while True:
@@ -122,6 +128,41 @@ def _relay_until_done_sync(execution_round_id: str) -> dict:
                     if not _got_first_message:
                         _got_first_message = True
                         logger.info("Relay got first container message for %s", channel)
+
+                    # Real-time incremental LLM billing on usage_update.
+                    if (
+                        event_type == "execution_progress"
+                        and event_data.get("phase") == "usage_update"
+                    ):
+                        try:
+                            cum_cost = float(
+                                event_data.get("total_cost_usd", 0) or 0
+                            )
+                        except (TypeError, ValueError):
+                            cum_cost = 0.0
+                        delta = cum_cost - last_charged_cost
+                        # $0.001 threshold suppresses float jitter / micro-deducts
+                        if delta > 0.001:
+                            chunk_seq += 1
+                            last_charged_cost = cum_cost
+                            try:
+                                _deduct_token_chunk_sync(
+                                    execution_round_id=execution_round_id,
+                                    chunk_seq=chunk_seq,
+                                    delta_cost=delta,
+                                    cum_tokens=int(
+                                        event_data.get("total_tokens", 0) or 0
+                                    ),
+                                    cum_calls=int(
+                                        event_data.get("total_llm_calls", 0)
+                                        or 0
+                                    ),
+                                )
+                            except Exception as _dx:
+                                logger.warning(
+                                    "[token_chunk] deduct failed round=%s seq=%d: %s",
+                                    execution_round_id, chunk_seq, _dx,
+                                )
                 except Exception:
                     pass
 
@@ -1898,6 +1939,67 @@ async def _relay_redis_to_centrifugo(
         except Exception:
             pass
         logger.info("Stopped Redis→Centrifugo relay for %s", channel)
+
+
+def _deduct_token_chunk_sync(
+    *,
+    execution_round_id: str,
+    chunk_seq: int,
+    delta_cost: float,
+    cum_tokens: int,
+    cum_calls: int,
+) -> None:
+    """Deduct an incremental LLM token cost from tenant wallet (sync).
+
+    Called from ``_relay_until_done_sync`` (gevent-compatible celery
+    task) when a ``usage_update`` event arrives. Idempotent via
+    ``UsageRecord.span_id = round_{id}_chunk_{seq}``.
+    """
+    from decimal import Decimal
+
+    from execution.models import ExecutionRound
+    from observability.models import UsageRecord
+    from tenants.wallet import deduct_for_usage
+
+    try:
+        er = ExecutionRound.objects.select_related(
+            "tenant", "project",
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        return
+    if not er.tenant_id:
+        return
+
+    span_id = f"round_{er.id}_chunk_{chunk_seq}"
+    usage_record, created = UsageRecord.objects.get_or_create(
+        span_id=span_id,
+        defaults={
+            "tenant": er.tenant,
+            "project": er.project,
+            "timestamp": timezone.now(),
+            "agentscope_project_id": str(er.project_id or ""),
+            "agentscope_agent_id": "orchestrator",
+            "agent_name": "ClaudeCode (chunk)",
+            "model_name": "unknown",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": cum_tokens,
+            "cost_usd": delta_cost,
+            "duration_ms": 0,
+        },
+    )
+    if not created:
+        return
+    deduct_for_usage(
+        tenant=er.tenant,
+        amount=Decimal(str(delta_cost)),
+        usage_record=usage_record,
+        execution_round=er,
+        description=(
+            f"LLM round={er.id} chunk={chunk_seq} "
+            f"cum_tokens={cum_tokens} cum_calls={cum_calls}"
+        ),
+    )
 
 
 async def _deduct_token_chunk(
