@@ -1292,6 +1292,49 @@ def _extract_hints_from_action_items(
     return hints
 
 
+def _glob_match_in_workspace(
+    workspace_dir: str,
+    files_glob: list[str],
+    tags: set[str],
+) -> list[str]:
+    """B+ T6: glob match within workspace for regression fallback.
+
+    Used when git grep finds no tracked files in ``best`` for the
+    regression hints — fall back to file pattern matching on the
+    current workspace (relative paths returned).
+
+    Args:
+        workspace_dir: Absolute path to workspace root.
+        files_glob: Glob patterns like ``['frontend/src/pages/Product*.tsx']``.
+        tags: Reserved for future use (semantic tag hints), currently unused
+              to avoid false positives — see spec design tradeoffs.
+
+    Returns:
+        Sorted list of relative paths (relative to ``workspace_dir``).
+        Empty if no match, workspace missing, or all patterns rejected.
+    """
+    import glob as _glob
+    if not workspace_dir or not os.path.isdir(workspace_dir):
+        return []
+    matches: set[str] = set()
+    for pattern in files_glob or []:
+        # Security: reject path traversal — pattern must not escape
+        # workspace_dir even via .. or absolute paths.
+        if ".." in pattern or pattern.startswith("/"):
+            continue
+        full_pattern = os.path.join(workspace_dir, pattern)
+        for p in _glob.glob(full_pattern, recursive=True):
+            try:
+                rel = os.path.relpath(p, workspace_dir)
+            except ValueError:
+                continue
+            if rel.startswith(".."):
+                continue
+            if os.path.isfile(p):
+                matches.add(rel)
+    return sorted(matches)
+
+
 # v103 #2: cross-round tech stack lock.  Prevents Consensus from
 # flip-flopping frameworks across rounds (v98 Node→Java; v101
 # react→vue3→react).  Lock file lives at
@@ -3920,16 +3963,30 @@ class ContainerOrchestrator:
         inst = self._agent_instances.get(agent_id)
         if not inst:
             return ""
+        # sidecar 只暴露 GET /taskboard (整板) + PATCH /taskboard/tasks/{id}
+        # 没有 GET /taskboard/tasks/{id};早先的 GET 单任务路径在每次
+        # 轮询都拿到 405 Method Not Allowed,deadline 前永远等不到状态
+        # 翻转,plan-critique 每个 subtask 干等 timeout 秒后 force_pass。
+        # round 797 因此卡 5h+。改成 GET 整板再本地按 task_id 过滤。
         while _time.monotonic() < deadline:
             try:
                 client = await self.executor._get_http_client(inst.url)
-                resp = await client.get(f"{inst.url}/taskboard/tasks/{task_id}")
+                resp = await client.get(f"{inst.url}/taskboard")
                 if resp.status_code == 200:
                     body = resp.json()
-                    if body.get("status") in ("success", "completed"):
-                        return body.get("output", "") or ""
-                    if body.get("status") == "failed":
-                        return ""
+                    task = next(
+                        (
+                            t for t in body.get("tasks", [])
+                            if t.get("task_id") == task_id
+                        ),
+                        None,
+                    )
+                    if task is not None:
+                        status = task.get("status")
+                        if status in ("success", "completed"):
+                            return task.get("output", "") or ""
+                        if status == "failed":
+                            return ""
             except Exception:
                 pass
             await asyncio.sleep(2.0)
@@ -7666,11 +7723,16 @@ class ContainerOrchestrator:
                         agent_id, task_dict,
                     )
                 except Exception as exc:
-                    # Silent skip — plan-critique failure must not
-                    # break the fix-round dispatch.
+                    # B+ T3: print full traceback for diagnosis.
+                    # 1ed6bfa7 实证 R3 12 条 "'list' object has no
+                    # attribute 'get'" 全部吞栈,无法定位是哪个 .get()
+                    # 在 _inject_plan_critique_result / mitigations
+                    # path 上踩到 list. 保留 silent skip 语义
+                    # (warning 级,不破坏 fix-round dispatch).
+                    import traceback as _tb
                     logger.warning(
-                        "[v131] plan-critique batch item failed for %s: %s",
-                        agent_id, exc,
+                        "[v131] plan-critique batch item failed for %s: %s\n%s",
+                        agent_id, exc, _tb.format_exc(),
                     )
 
         await asyncio.gather(
@@ -8692,6 +8754,35 @@ class ContainerOrchestrator:
                                 candidate_files.add(fpath)
                 except Exception:
                     continue
+
+            # B+ T6: glob fallback when git grep produced nothing.
+            # 7307377b 实证 R3 — hints 提取出来了但 best ref 里
+            # git grep 找不到匹配 (内容改写过). 用 req 的 affected_files
+            # 做 file glob 匹配兜底. 只 fallback 不替换, 假阳风险有限.
+            # 注: affected_files 是 acceptance LLM 输出的 per-req
+            # 文件路径(可含 glob 模式如 'src/pages/Product*.tsx'),
+            # 见 _acceptance.py:589 routing 流程也用此字段.
+            if not candidate_files:
+                files_glob_hints: list[str] = []
+                for rid in regressed_reqs:
+                    prev = prev_per_req.get(rid)
+                    if isinstance(prev, dict):
+                        fh = prev.get("affected_files") or []
+                        if isinstance(fh, list):
+                            files_glob_hints.extend(
+                                str(p) for p in fh if isinstance(p, str)
+                            )
+                if files_glob_hints:
+                    glob_matches = _glob_match_in_workspace(
+                        clone_dir, files_glob_hints, set(),
+                    )
+                    if glob_matches:
+                        candidate_files.update(glob_matches)
+                        logger.info(
+                            "[Regression] %s glob fallback found "
+                            "%d file(s) via affected_files",
+                            aid, len(glob_matches),
+                        )
 
             for fpath in candidate_files:
                 try:
@@ -13337,6 +13428,17 @@ class ContainerOrchestrator:
                     # privileged-port bind failures (agent runs as node
                     # user, can't bind <1024)
                     _v115_normalize_service_ports(svc_map)
+                    # Sync the normalized port back into repos so
+                    # downstream consumers reading ``consensus['repos']``
+                    # see the same port that services.json declares.
+                    # 661 R5 实证: _pre_acceptance_check 读
+                    # consensus['repos'][].port,没 sync 时拿到旧的 8000,
+                    # PreCheck 反复报"backend 端口 8000 不可达"-但服务
+                    # 实际跑在 svc_map 重写后的 3001 上。
+                    for _repo in repos:
+                        _name = _repo.get("name", "")
+                        if _name in svc_map:
+                            _repo["port"] = svc_map[_name]["port"]
                     services_data = {
                         "services": svc_map,
                         "api_contracts": consensus.get(

@@ -2229,44 +2229,57 @@ class AcceptanceValidator:
                 len(deferred) - collab_count,
             )
 
-        # B3: record which rids were actually touched by Roundtable
-        # (agent ack'd the A2A). Next round can use this to know
-        # "these are being worked on, don't re-dispatch" and to
-        # re-weight regression detection (touched → expect change).
-        touched = [
-            i["requirement_id"] for i in issues
-            if i.get("agent_response")
-        ]
-        if touched:
-            acceptance["roundtable_touched"] = touched
-            logger.info(
-                "Roundtable: %d rid(s) touched", len(touched),
-            )
-
-        # v135: re-verify acceptance for rids that the roundtable just
-        # asked agents to fix.  Without this, a successful hot-patch
-        # (agent fixed + git push) lands AFTER acceptance score is
-        # frozen → rid stays marked fail in final acceptance_map even
-        # though the code on disk now satisfies the requirement.
-        # 461 v133 evidence: req-2953.c (workflow permission UI) was
-        # asked at 12:23 and agent committed the fix at 12:24:46,
-        # but final acceptance written at 12:34 still flagged it
-        # failed.  Re-verify pulls latest delivery and asks a quick
-        # verifier LLM whether each fixed rid now passes.
-        if touched:
-            try:
-                await self._reverify_after_roundtable(
-                    acceptance, [
-                        i for i in issues if i.get("agent_response")
-                    ],
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[v135] _reverify_after_roundtable raised: %s",
-                    exc, exc_info=True,
-                )
+        # case 3 死锁修复: 不再用 agent_response 当 trigger 信号.
+        # agent 在 tool_use only 模式下可能没产 final text 但已 git push,
+        # 让 reverify 用代码事实判断,而非预筛.  实证: 1ed6bfa7 R4 全部
+        # agent (0 chars) 实际多数都已经 commit 了改动.
+        await self._dispatch_reverify_after_roundtable(acceptance, issues)
 
         return issues
+
+    async def _dispatch_reverify_after_roundtable(
+        self,
+        acceptance: dict[str, Any],
+        issues: list[dict[str, Any]],
+    ) -> None:
+        """Re-verify ALL dispatched rids (case 3 死锁修复).
+
+        Background: prior to this fix, ``touched`` was filtered by
+        ``i.get("agent_response")``.  qwen3.5-plus 偶发跳过 final
+        text turn 即 case 3 (executor.py:_handle_peer_query — agent
+        did real work via Read/Write/Bash + git push but emitted no
+        final summary text), making agent_response empty and falsely
+        bypassing reverify.  1ed6bfa7 R4 实证: 11/11 task rc=0 +
+        output_tokens 1k-25k 但 result.text="".
+
+        Fix: trigger reverify for every dispatched rid (rid that
+        has a known agent in our instance pool).  Reverify itself
+        inspects on-disk code via verifier LLM and is silent on
+        failure — no false positives, only catches missed positives.
+        """
+        if not issues:
+            return
+        dispatched = [
+            i for i in issues
+            if i.get("requirement_id")
+            and i.get("agent_id") in self._agent_instances
+        ]
+        if not dispatched:
+            return
+
+        rids = [i["requirement_id"] for i in dispatched]
+        acceptance["roundtable_dispatched"] = rids
+        logger.info(
+            "Roundtable: %d rid(s) dispatched for reverify",
+            len(rids),
+        )
+        try:
+            await self._reverify_after_roundtable(acceptance, dispatched)
+        except Exception as exc:
+            logger.warning(
+                "_reverify_after_roundtable raised: %s",
+                exc, exc_info=True,
+            )
 
     async def _reverify_after_roundtable(
         self,

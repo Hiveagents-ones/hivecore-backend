@@ -518,7 +518,12 @@ class ProjectExecuteView(APIView):
             if not can:
                 # Surface the real tier / running count / tier-cap so the
                 # modal can render an actionable message instead of "N/A".
-                from execution.models import ExecutionRound
+                # ExecutionRound 已在模块顶部 import (line 25);函数内
+                # 再写 from .models import ExecutionRound 会让 Python 把
+                # 整个 post() 里的 ExecutionRound 视为 local var,quota
+                # check 走通分支时 line 547 (existing_active_round 查询)
+                # UnboundLocalError. 661 实证: 2026-05-13 00:31/00:36
+                # 两次 /api/v1/projects/661/execute/ 500.
                 from tenants.tier_config import get_effective_limits
 
                 running = ExecutionRound.objects.filter(
