@@ -1056,22 +1056,6 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
         conversation = self.get_object()
 
-        # Balance precheck for first chat-stream of a conversation:
-        # downstream chat_stream_task auto-creates a Project for unbound
-        # conversations, which is the credit-spending action. Bound
-        # conversations (already linked to a project) are not checked,
-        # consistent with the "execution costs, chat free" model.
-        if conversation.project_id is None:
-            from tenants.guards import check_credits_balance
-            tenant = getattr(request, 'tenant', None)
-            if tenant is not None:
-                can, _ = check_credits_balance(tenant)
-                if not can:
-                    raise BusinessError(
-                        4050003,
-                        params={"balance": str(tenant.credits_balance)},
-                    )
-
         # Validate request
         serializer = ChatRequestSerializer(data=request.data)
         if not serializer.is_valid():
