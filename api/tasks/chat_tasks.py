@@ -536,9 +536,41 @@ def _post_parallel_chat(
     except Exception as e:
         logger.warning("Failed to save assistant message to AA memory: %s", e)
 
-    # ── Ensure project.main_conversation ──────────────────────────
+    # ── Ensure project exists + project.main_conversation ─────────
+    # Previously project was only created on design-path messages (see
+    # `decisions.generate_prototype` branch below at line ~670), which
+    # blocked round launch for backend-API / doc / data-only conversations:
+    # frontend CouplingModule rejected "确认开始" when conversation.project_id
+    # was None. We now auto-create a project for any conversation that
+    # reaches post-parallel processing successfully.
     project = conversation.project
-    if project and not project.main_conversation_id:
+    if project is None:
+        from tenants.models import Tenant
+        tenant_obj = Tenant.objects.filter(pk=tenant_id).first() if tenant_id else None
+        # Use "项目 " prefix so the LLM-derived `project_name` can later
+        # override this placeholder via the check at line ~611 (same pattern
+        # as the design-path "设计项目 " prefix).
+        fallback_name = f"项目 {conversation.title[:180]}" if conversation.title else f"项目 {conversation_id}"
+        project = Project.objects.create(
+            name=fallback_name,
+            description="自动创建",
+            tenant=tenant_obj,
+        )
+        conversation.project = project
+        conversation.save(update_fields=['project'])
+        project.main_conversation = conversation
+        project.save(update_fields=['main_conversation'])
+        # Notify frontend so HomePage projectId state can update and the
+        # "确认开始" button stops being blocked by projectId=None.
+        pub('project_attached', {
+            'project_id': project.id,
+            'name': project.name,
+        })
+        logger.info(
+            "[parallel_chat] Auto-created project %s for conversation %s (non-design path)",
+            project.id, conversation_id,
+        )
+    elif not project.main_conversation_id:
         project.main_conversation = conversation
         project.save(update_fields=['main_conversation'])
 
