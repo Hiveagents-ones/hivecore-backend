@@ -233,6 +233,29 @@ def _skill_oss_key(name: str, version: str) -> str:
     return f"skills/{name}/{version}.tar.gz"
 
 
+def upload_skill_bundle(*, blob: bytes, oss_key: str) -> bool:
+    """Upload a packed skill bundle to OSS.
+
+    Pure OSS write — no Django ORM touch, so this is safe to call from
+    ECI orchestrator containers (where Django isn't set up) via the
+    P-G.5 skill_creator_trigger pipeline.
+
+    Args:
+        blob (`bytes`):
+            The packed tarball bytes (from
+            :func:`pack_skill_bundle`).
+        oss_key (`str`):
+            The destination key, typically formatted by
+            :func:`_skill_oss_key` upstream.
+
+    Returns:
+        `bool`:
+            True on successful upload. The ``upload_object`` helper
+            returns True/False per its own contract.
+    """
+    return upload_object(oss_key, blob)
+
+
 def register_skill_release(
     *,
     name: str,
