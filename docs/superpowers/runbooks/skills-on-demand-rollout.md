@@ -396,3 +396,41 @@ The **key success criterion** stated in the Task 9 plan — *"at least one of 'l
 - `MCP Agent: _start_mcp_agent returned None` (same silent-None as P-G.4 Phase A line 348).
 - `claude` CLI subprocess exits with code 1 immediately after spawn — agent never produces real output → `tokens=0`, no R4 plan → no SkillProposal.
 - `BundleRelease.promote()` moves tier rather than duplicating (because `version` has `unique=True`). To have the same bundle serve both `tier=beta` *and* `tier=production` simultaneously you'd need either two rows (currently impossible) or a follow-up to relax the unique constraint. Workaround: pin rounds by `bundle_version=` regardless of tier.
+
+## Sidecar fragility fix 2026-05-15
+
+**Bundle**: `vBeta-df09d907` promoted (tier=beta + tier=production).
+
+**Root cause**: Two compounding bugs in sidecar mode.
+
+1. **`container_orchestrator._start_per_agent_artifacts` was writing the per-agent MCP config JSON (`{"mcpServers": ...}`) into `~/.claude/settings.json`.** That file is Claude Code's own settings file with a fixed schema (`{"hooks": ..., "permissions": ..., "model": ..., "env": ...}`); feeding `mcpServers` as a top-level key — and worse, **overwriting** any existing hook entries that the agent had already installed — caused the CLI to bail with exit code 1 on its next launch. /health stayed up at the FastAPI layer, but every A2A task that spawned `claude --print` returned rc=1 with empty stdout, freezing the round at R1 (`tokens=0`, no plan). This is the same symptom logged in the Phase A.2 verification section above as "claude CLI subprocess exits with code 1 immediately after spawn".
+2. **`start.sh`'s MCP_CONFIG installer ran under `set -e` with a python3 heredoc** that raised ValueError on malformed JSON — bailing the entire boot sequence before uvicorn ever launched. Defense-in-depth fix: wrap the block so any failure logs a warning and continues.
+
+The vestigial `_start_mcp_agent` function and its call site (~140 LOC) were also removed: in sidecar mode it had been a documented no-op since the ECI launcher cannot append a 4th container at runtime; in process mode no caller depended on its work-agent registration. The pre-allocated `mcp-agent` port slot is gone too, so stray `ask_peer("mcp-agent", ...)` calls (which would have hung on a closed socket) now fall through to the "peer not found" path immediately.
+
+**Fix**: drop the orchestrator-side `settings.json` write entirely; keep `team_peers.json` for peer-comm discovery. Make `start.sh` resilient to bad/missing MCP_CONFIG. Delete `_start_mcp_agent` + its no-op caller + the stale `mcp-agent` port pre-allocation.
+
+**Result**: round `ee28d87d-8de0-4121-b54f-2800efaec4e4` on staging actually exercises the P-G.5 path. ECI orchestrator container `eci-bp161l1nod0jgr0tsq0r` log shows verbatim:
+
+- `2026-05-15 08:30:30,552 INFO [P-G.5] R4 skill sources: 0 agents asked catalog, 0 create specs`
+- `2026-05-15 08:30:30,553 INFO [P-G.5] decision: via=auto_approved_empty final=[] rejected=[] created=[] failed_create=[]`
+
+`SkillProposal.objects.filter(round=er).count() = 0` is the **correct** outcome for this task ("Build a Django REST API listing Project rows" — pure platform skills, no bespoke skill needed). The decision branch reaching `auto_approved_empty` proves R4 looked at the catalog and chose not to propose anything, which is exactly the path we couldn't reach in the previous round.
+
+Sidecar agent `agent-0` log (verbatim) shows the round progressed past R1 into Phase B execution:
+
+- `INFO:     127.0.0.1:44218 - "GET /health HTTP/1.1" 200 OK`
+- `[A2A-Agent] 2026-05-15 08:31:04,634 INFO [通用工程师] Board mode: 8 pending task(s)`
+- `[A2A-Agent] 2026-05-15 08:31:12,666 INFO [通用工程师 turn 1] Read → /workspace/shared/contracts/api_spec.json (6s)`
+
+No `_start_mcp_agent returned None` and no `claude exit code 1` in the new round — the failure modes documented in the Phase A.2 section above are gone.
+
+**Files changed** (P-G.5 follow-up, not in original plan):
+
+- `backend/orchestration/container_orchestrator.py` — drop sidecar settings.json write; delete `_start_mcp_agent` (~140 LOC) + its call site + mcp-agent port pre-allocation; keep `team_peers.json` write for peer-comm
+- `deploy/agent/start.sh` — wrap MCP_CONFIG installer in `if ! python3 - <<PYEOF ... PYEOF then warn fi`; tolerate corrupt on-disk settings.json by resetting to empty dict
+
+**Commits**:
+
+- backend `df09d907` fix(orchestration): stop polluting Claude settings.json + drop dead MCP agent
+- deploy  `993b787`  fix(agent): tolerate malformed MCP_CONFIG in start.sh
