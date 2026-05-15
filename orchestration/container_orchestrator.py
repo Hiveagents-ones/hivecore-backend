@@ -13523,16 +13523,6 @@ class ContainerOrchestrator:
                                     "items": {"type": "string"},
                                     "description": "依赖的子任务 ID",
                                 },
-                                "suggested_skills": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                    "description": (
-                                        "建议安装的 skill 名称(kebab-case),"
-                                        "如 'django-orm-basics'。"
-                                        "实际安装需要用户审批 — 不要假定"
-                                        "提交后立即可用。可选。"
-                                    ),
-                                },
                             },
                             "required": [
                                 "id", "description",
@@ -13554,6 +13544,62 @@ class ContainerOrchestrator:
                     "estimated_files": {
                         "type": "array",
                         "items": {"type": "string"},
+                    },
+                    "repos": {
+                        "type": "array",
+                        "description": (
+                            "你负责的每个仓库的 skill 决策。每个 repo 列出"
+                            "本次需要装的 skill 列表,每项标 source: catalog "
+                            "(从已有 catalog 选,需用户审批) 或 create "
+                            "(catalog 没合适的,容器内现造,无需审批)。可选 — "
+                            "如果不需要额外 skill,留空。"
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {
+                                    "type": "string",
+                                    "description": "仓库名(对应 R2 consensus 的 repos[].name)",
+                                },
+                                "skills": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "name": {
+                                                "type": "string",
+                                                "description": (
+                                                    "Skill kebab-case 名称。"
+                                                    "source=catalog 时必须是 lookup_skills "
+                                                    "返回过的名字;source=create 时 LLM 自定 "
+                                                    "(必须是 kebab-case 且具体到使用场景)"
+                                                ),
+                                            },
+                                            "source": {
+                                                "type": "string",
+                                                "enum": ["catalog", "create"],
+                                                "description": (
+                                                    "catalog: 装 catalog 已有 skill (走 "
+                                                    "SkillProposal 让 user 审批);"
+                                                    "create: catalog 没合适的,本轮容器内 "
+                                                    "现造一个 (无需 user 审批,但用户能看)"
+                                                ),
+                                            },
+                                            "reason": {
+                                                "type": "string",
+                                                "description": (
+                                                    "为什么需要这个 skill。source=create 时,"
+                                                    "这段也是 skillscreator 写 SKILL.md 的 "
+                                                    "specification 输入,务必详细。"
+                                                ),
+                                            },
+                                        },
+                                        "required": ["name", "source"],
+                                    },
+                                },
+                            },
+                            "required": ["name"],
+                        },
                     },
                 },
                 "required": ["subtasks", "estimated_files"],
