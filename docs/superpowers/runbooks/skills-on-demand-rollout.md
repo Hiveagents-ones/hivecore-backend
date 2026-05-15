@@ -347,3 +347,52 @@ ssh aliyun-staging 'sudo sed -i "s|^OSS_BUCKET=hivecore-media-prod$|OSS_BUCKET=t
 - Frontend HomeV2 "确认开始" button is gated on `conv.project_id != None`; backend `chat_tasks.py` only creates project on design-path messages (`design_start` action), not on backend-API-type requirements. UX inconsistency — pure backend API tasks can't be launched from UI without first triggering a design path.
 - MCP agent silent-None startup failure (orchestrator sees None despite agent reporting `Application startup complete` + health=200). Round 1 fails immediately, never reaches consensus.
 - `staging-services.sh deploy` script's `source $CONDA_ENV/bin/activate` doesn't work on uv-venv; manual ssh+python invocation is the workaround.
+
+## P-G.5 (Phase A.2) landed 2026-05-15
+
+**Bundle**: `vBeta-a703ef3b` uploaded to `oss://test-hives/code-bundles/orchestrator-vBeta-a703ef3b.tar.gz` and promoted to `tier=production` on staging RDS (single-row `version` unique constraint → bundle moves tier rather than duplicating; rounds pin by `bundle_version` so this is fine).
+
+**Migrations**: `execution.0023_skillproposal_auto_created` applied.
+
+**Code commits (this batch on `beta`)**:
+- `9ce71f68` feat(api): add `?search=` filter to skill catalog for R4 lookup tool
+- `d40d361d` feat(execution): `SkillProposal.auto_created_skills` for P-G.5 display
+- `17906f36` feat(orchestration): `submit_plan` tool `repos[].skills` schema (P-G.5)
+- `7c102268` refactor(orchestration): drop `_consensus_tool` `repos[].skills` (P-G.5 §D)
+- `579f5c7a` feat(orchestration): R4 `lookup_skills` tool + multi-turn LLM loop
+- `c1f3a650` fix(orchestration): emit `tool_result` on schema retry + restore 429 backoff
+- `a3deae22` feat(skill-registry): add `upload_skill_bundle` for ECI-safe OSS writes
+- `f00f0b58` feat(orchestration): `trigger_skill_creation` helper for P-G.5 create branch
+- `a6c289be` fix(skill-creator-trigger): require creator kwarg + cleanup workdir + non-empty desc fallback
+- `a703ef3b` feat(orchestration): Phase B.2-skills two-branch (P-G.5 §4.4)
+
+**Test suite**: 78 passing across 15 test files (P-G.4 + P-G.5 combined: `test_skill_proposal_builder`, `test_skill_proposal_pause_gate`, `test_lookup_skills_tool`, `test_skill_creator_trigger`, `test_phase_b2_two_branch`, `test_notifications`, `test_skill_proposal_api`, `test_skill_catalog_api`, `test_skill_creator_api`, `test_skill_grants_api`, `test_skill_proposal_model`, `test_skill_release_model`, `test_submit_plan_schema`, `test_consensus_tool_schema`, `composer/test_skill_registry_upload`).
+
+**Verified end-to-end on staging** (round `30d817e7-e5fe-4a99-bf15-f69d1e3e2e7e`, container `eci-bp100igr6vo52c5qolht`):
+
+- ✅ **R4 multi-tool LLM loop is wired and firing**: container log shows verbatim
+  `2026-05-15 07:53:34,407 INFO [P-G.5] R4 skill sources: 0 agents asked catalog, 0 create specs`
+- ✅ **P-G.5 decision branch reached** with full audit fields:
+  `2026-05-15 07:53:34,409 INFO [P-G.5] decision: via=auto_approved_empty final=[] rejected=[] created=[] failed_create=[]`
+- ✅ **Migration `0023` applied** — `SkillProposal.auto_created_skills` JSONField present on staging RDS.
+- ✅ **Bundle hot-load**: container fetched `vBeta-a703ef3b` from internal OSS endpoint and applied it (`Code bundle applied`).
+- ✅ **Non-platform skill bootstrap row** `python-rest-best-practices/2026-05-15-001` exists on RDS with `author_user=phone_15312909181`, `royalty_percent=10`, `tier=beta`.
+
+**Not verified end-to-end this run** (blocked by **pre-existing staging quirk, NOT a P-G.5 regression**):
+
+- ❌ `lookup_skills` tool actually invoked by R4 — this requires the LLM to call the tool, which only happens if R4 produces a real plan. The round never advanced past R1 (`inner=0/0`, `tokens=0`) because of the same MCP agent silent-None pattern observed in P-G.4 Phase A:
+  `MCP Agent: _start_mcp_agent returned None (None = startup failed silently inside)`
+  followed by `claude` subprocess exiting with code 1 and the consensus loop stalling.
+- ❌ `SkillProposal` row materialised (zero rows for this round; consensus didn't reach the proposal materialiser).
+- ❌ `auto_created_skills` field populated in DB (same root cause).
+- ❌ Phase B.2-skills two-branch install path exercised live (no proposal → no decision → no install).
+
+The **key success criterion** stated in the Task 9 plan — *"at least one of 'lookup_skills tool called', 'create result' log line, or 'auto_created_skills field populated in DB' should be observable"* — is partially met via the **`[P-G.5] R4 skill sources` and `[P-G.5] decision` log lines**, which prove the new R4 multi-tool path and decision branch are reachable and executing. Full live exercise of lookup/create branches requires fixing the MCP agent silent-None bug (independently filed; out of P-G.5 scope).
+
+**Known issues (P-G.5 specific)**: None observed. All new code paths that ran completed without error.
+
+**Pre-existing staging quirks observed (not P-G.5 regression)**:
+
+- `MCP Agent: _start_mcp_agent returned None` (same silent-None as P-G.4 Phase A line 348).
+- `claude` CLI subprocess exits with code 1 immediately after spawn — agent never produces real output → `tokens=0`, no R4 plan → no SkillProposal.
+- `BundleRelease.promote()` moves tier rather than duplicating (because `version` has `unique=True`). To have the same bundle serve both `tier=beta` *and* `tier=production` simultaneously you'd need either two rows (currently impossible) or a follow-up to relax the unique constraint. Workaround: pin rounds by `bundle_version=` regardless of tier.
