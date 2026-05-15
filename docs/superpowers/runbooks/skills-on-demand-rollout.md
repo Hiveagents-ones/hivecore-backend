@@ -318,3 +318,32 @@ ssh aliyun-staging 'sudo sed -i "s|^OSS_BUCKET=hivecore-media-prod$|OSS_BUCKET=t
 5. Prometheus 指标:`skills_missing_total / skills_failed_total`
 6. `TypedDict` for `prepare_agent_home` 返回
 7. Per-agent tier override(目前 Manager 选的 skill 总是从 production tier 拉)
+
+---
+
+## P-G.4 Phase A landed 2026-05-15 (after aliyun → beta sync)
+
+**Code state**: `28ce0961` (backend) + `e054c58` cherry-pick (frontend chat-stream fixes)
+
+**Bundle**: `vBeta-28ce0961` promoted to both `tier=beta` (id=87) AND `tier=production` (overriding stale `v659plus1-163e5045`) on staging RDS.
+
+**Migrations**: `execution.0021_skillrelease_author_cost`, `execution.0022_skillproposal_projectgrant` applied.
+
+**Verified end-to-end on staging:**
+
+- ✅ Frontend chat-stream: login (`phone_15312909181`) → HomeV2 → message → requirement-extraction (4 reqs) → CouplingModule renders (deliverables=5, complexity=S, 确认开始 button shown)
+- ✅ Centrifugo SSE delivery: previously broken by frontend `makeChannel()` racing `getRealtimeClient()` token fetch; fixed in commit `e054c58` (staging `CENTRIFUGO_CHANNEL_PREFIX=staging.` was being dropped on cold start). Symptom: subscribe to `chat:<conv>:<uuid>` instead of `staging.chat:<conv>:<uuid>`.
+- ✅ Round triggered via Django shell against Phase A bundle (pinned `bundle_version=vBeta-28ce0961`).
+- ✅ Cloud `final_result.json` at `oss://test-hives/deliveries/.../final_result.json` includes `skill_install_report` with all 5 keys (`by_agent`, `missing_skills_union`, `failed_skills_union`, `approved_skills`, `rejected_skills`).
+
+**Not verified due to pre-existing staging-only bugs (not Phase A):**
+
+- ❌ `SkillProposal` row creation: round failed in R1 (0 input tokens, no agent activity). Same failure mode as Task 9 first attempt — MCP agent silent-None or related upstream issue blocks round before R4 `submit_plan`. Phase A logic at line 9492-9614 of `container_orchestrator.py` was reached (the report fields were written to the round result) but the agent-suggested-skills aggregation can't fire without R4 output.
+- ❌ User approve via `/decide/` endpoint: blocked by ⬆ no proposal to decide.
+- ❌ Phase B.2-skills install: blocked by ⬆ empty `final_skills`.
+
+**Known followups (out of Phase A scope, file separately if pursuing):**
+
+- Frontend HomeV2 "确认开始" button is gated on `conv.project_id != None`; backend `chat_tasks.py` only creates project on design-path messages (`design_start` action), not on backend-API-type requirements. UX inconsistency — pure backend API tasks can't be launched from UI without first triggering a design path.
+- MCP agent silent-None startup failure (orchestrator sees None despite agent reporting `Application startup complete` + health=200). Round 1 fails immediately, never reaches consensus.
+- `staging-services.sh deploy` script's `source $CONDA_ENV/bin/activate` doesn't work on uv-venv; manual ssh+python invocation is the workaround.
