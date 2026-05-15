@@ -5564,135 +5564,14 @@ class ContainerOrchestrator:
     # Per-agent MCP configuration
     # ------------------------------------------------------------------
 
-    async def _start_mcp_agent(
-        self,
-        agent_port_map: dict[str, dict],
-        llm_config: dict,
-    ) -> str | None:
-        """Start the dedicated MCP Agent as a service agent.
-
-        The MCP Agent runs alongside work agents and provides dynamic MCP
-        server discovery, installation, and hot-reload for the team.  Other
-        agents communicate with it via ``ask_peer("mcp-agent", ...)``.
-
-        Args:
-            agent_port_map: Pre-computed port map (will be mutated to
-                include the MCP Agent entry).
-            llm_config: LLM config dict (api key, model, etc.).
-
-        Returns:
-            The MCP Agent's agent_id, or ``None`` if startup failed.
-        """
-        mcp_agent_id = "mcp-agent"
-        mcp_agent_role = "mcp-manager"
-
-        # Build peers: MCP Agent can see all work agents
-        peers = {
-            k: v for k, v in agent_port_map.items() if k != mcp_agent_id
-        }
-        peers_json = json.dumps(peers, ensure_ascii=False)
-
-        # MCP Agent's own MCP config: mcp_manager tools + peer-comm
-        mcp_servers: dict = {}
-
-        # mcp-manager: provides search/install/push tools
-        mcp_servers["mcp-manager"] = {
-            "command": "python3",
-            "args": ["-m", "mcp_manager.server"],
-            "env": {
-                "TEAM_PEERS": peers_json,
-                "AGENT_ID": mcp_agent_id,
-                "SMITHERY_API_KEY": os.environ.get("SMITHERY_API_KEY", ""),
-                "GITHUB_TOKEN": os.environ.get("GITHUB_TOKEN", ""),
-            },
-        }
-
-        # peer-comm: so MCP Agent can also query work agents
-        mcp_servers["peer-comm"] = {
-            "command": "python3",
-            "args": ["-m", "peer_comm.server"],
-            "env": {
-                "TEAM_PEERS": peers_json,
-                "AGENT_ID": mcp_agent_id,
-            },
-        }
-
-        mcp_config_json = json.dumps(
-            {"mcpServers": mcp_servers}, ensure_ascii=False,
-        )
-
-        system_prompt = (
-            "You are the **MCP Manager Agent** for this team. "
-            "Your sole responsibility is to help team members get the "
-            "MCP (Model Context Protocol) tool servers they need.\n\n"
-            "When a team member asks for a new capability:\n"
-            "1. Use `search_mcp_servers` to find relevant MCP servers.\n"
-            "2. Evaluate the options (prefer Smithery websocket servers "
-            "   — they need no local installation).\n"
-            "3. Use `install_mcp_for_agent` to push the config to the "
-            "   requesting agent.\n"
-            "4. Confirm what was installed and that it will be available "
-            "   for their next task.\n\n"
-            "You can also proactively check what MCPs agents have via "
-            "`list_agent_mcps` and suggest additions if you see gaps.\n\n"
-            "IMPORTANT: You do NOT write code or modify files. "
-            "You only manage MCP server configurations."
-        )
-
-        # MCP Agent uses a temp workspace (it doesn't produce code)
-        mcp_work_dir = os.path.join(
-            os.environ.get("WORKSPACE_DIR", "/workspace"),
-            "mcp-agent",
-        )
-        os.makedirs(mcp_work_dir, exist_ok=True)
-
-        if self._sidecar_mode:
-            # MCP Agent is not launched when sidecars are used: the ECI
-            # multi-container launcher pre-allocates containers in
-            # create_container_group and does not support appending a
-            # 4th container at runtime. Work agents therefore cannot
-            # use ask_peer('mcp-agent', ...) to request new MCPs — the
-            # "dynamic install protocol" prompt that depends on
-            # peers['mcp-agent'] is also suppressed (see
-            # _build_identity_prompt). Agents are limited to the
-            # MCPs baked into MCP_CONFIG env at container-group
-            # creation time (peer-comm, reflection, playwright,
-            # multimodal, mcp-metaso).
-            logger.warning(
-                "[MCP Agent] Skipped in sidecar mode — agents cannot "
-                "dynamically install new MCPs this round. Fix requires "
-                "adding mcp-agent as a 4th sidecar in ECI launcher.",
-            )
-            return None
-
-        try:
-            inst = await self.launcher.start_agent(
-                agent_id=mcp_agent_id,
-                role=mcp_agent_role,
-                system_prompt=system_prompt,
-                workspace_dir=mcp_work_dir,
-                team_peers=peers_json,
-                mcp_config=mcp_config_json,
-                **{k: v for k, v in llm_config.items()
-                   if k not in ("agent_id", "role", "system_prompt",
-                                "workspace_dir", "team_peers",
-                                "mcp_config")},
-            )
-            ready = await self.launcher.wait_for_agents([inst])
-            if ready:
-                self._agent_instances[mcp_agent_id] = ready[0]
-                logger.info(
-                    "[MCP Agent] Started with %d peers: %s",
-                    len(peers), list(peers.keys()),
-                )
-                return mcp_agent_id
-            else:
-                logger.warning("[MCP Agent] Failed to become ready")
-                return None
-
-        except Exception as exc:
-            logger.warning("[MCP Agent] Failed to start: %s", exc)
-            return None
+    # P-G.5 cleanup: ``_start_mcp_agent`` removed.
+    # - In sidecar mode it was a no-op (cannot append a 4th container
+    #   at runtime; the function logged a warning and returned ``None``).
+    # - In process mode no caller relied on its work-agent registration;
+    #   work agents reach team MCPs via container-level ``MCP_CONFIG``
+    #   and never used ``ask_peer("mcp-agent", ...)`` in observed rounds.
+    # - The mcp_manager submodule (``deploy/agent/mcp_manager/``) is kept
+    #   for the dynamic /agent/mcp-config PATCH endpoint contract.
 
     def _build_agent_mcp_config(
         self,
@@ -10158,12 +10037,11 @@ class ContainerOrchestrator:
                 }
                 current_port += 1
 
-            # Pre-compute MCP Agent port (comes after all work agents).
-            # Added to agent_port_map so work agents see it in TEAM_PEERS.
-            agent_port_map["mcp-agent"] = {
-                "url": f"http://127.0.0.1:{current_port}",
-                "role": "mcp-manager",
-            }
+            # P-G.5 cleanup: previously pre-allocated a port for the
+            # dedicated MCP Agent (``mcp-agent``) and seeded TEAM_PEERS
+            # with it. That agent has been retired (``_start_mcp_agent``
+            # removed) — leaving the stale peer entry behind would make
+            # ``ask_peer("mcp-agent", ...)`` hang on a closed socket.
 
         agent_instances: list = []
         for aid in work_agent_ids:
@@ -10235,29 +10113,41 @@ class ContainerOrchestrator:
                 )
                 agent_instances.append(inst)
             else:
-                # Sidecar mode: write MCP config and TEAM_PEERS to the
-                # agent's home volume so the pre-started container can
-                # pick them up from files instead of env vars.
+                # Sidecar mode: write TEAM_PEERS to the agent's home
+                # volume so the pre-started container's peer_comm
+                # MCP server can discover its peers via
+                # ``~/.claude/team_peers.json``.
+                #
+                # P-G.5 hotfix: previously we ALSO wrote ``agent_mcp_json``
+                # into ``~/.claude/settings.json`` here. That was wrong on
+                # two counts: (a) Claude Code's ``settings.json`` schema is
+                # ``{"hooks": ..., "permissions": ..., "model": ..., ...}``,
+                # not ``{"mcpServers": ...}`` — feeding the latter caused
+                # the CLI to bail out with exit code 1 on its next launch,
+                # taking out the round; (b) the sidecar reads its MCP
+                # config from the ``AGENT_MCP_CONFIG`` env var (or from
+                # container-level ``MCP_CONFIG``), so writing here had no
+                # downstream consumer anyway. Keep the per-agent peer-comm
+                # registration via the existing env-var path; drop the
+                # settings.json write entirely.
                 agent_home = self._agent_home_dir(aid)
                 os.makedirs(agent_home, exist_ok=True)
 
-                # Write MCP settings.json
-                settings_path = os.path.join(agent_home, "settings.json")
-                with open(settings_path, "w") as f:
-                    f.write(agent_mcp_json)
-                logger.debug(
-                    "Wrote MCP settings.json for agent %s → %s",
-                    aid, settings_path,
-                )
-
                 # Write TEAM_PEERS file
                 peers_path = os.path.join(agent_home, "team_peers.json")
-                with open(peers_path, "w") as f:
-                    json.dump(peers, f, ensure_ascii=False)
-                logger.debug(
-                    "Wrote team_peers.json for agent %s → %s",
-                    aid, peers_path,
-                )
+                try:
+                    with open(peers_path, "w") as f:
+                        json.dump(peers, f, ensure_ascii=False)
+                    logger.debug(
+                        "Wrote team_peers.json for agent %s → %s",
+                        aid, peers_path,
+                    )
+                except OSError as exc:
+                    logger.warning(
+                        "Failed to write team_peers.json for agent %s "
+                        "at %s: %s — peer-comm will fall back to env var",
+                        aid, peers_path, exc,
+                    )
 
         if self._sidecar_mode:
             ready_agents = await self._start_sidecar_agents(
@@ -10271,30 +10161,13 @@ class ContainerOrchestrator:
         if not ready_agents and work_nodes:
             logger.error("No work agents became ready")
 
-        # Start the dedicated MCP Agent AFTER work agents so that the
-        # port allocation order matches the pre-computation above.
-        # Work agents can reach it via ask_peer("mcp-agent", ...).
-        logger.info(
-            "MCP Agent: dispatching _start_mcp_agent "
-            "(work_agents=%d, port_map=%s)",
-            len(ready_agents), list(agent_port_map.keys()),
-        )
-        try:
-            mcp_agent_result = await self._start_mcp_agent(
-                agent_port_map, llm_config,
-            )
-            logger.info(
-                "MCP Agent: _start_mcp_agent returned %r "
-                "(None = startup failed silently inside)",
-                mcp_agent_result,
-            )
-        except Exception:
-            # logger.exception emits the full traceback so the root
-            # cause is visible in ECI stdout — previous logger.warning
-            # with %s on exc silently ate container-level errors.
-            logger.exception(
-                "MCP Agent: _start_mcp_agent raised — continuing without"
-            )
+        # P-G.5 cleanup: previously dispatched ``_start_mcp_agent`` here.
+        # In sidecar mode that function was a documented no-op (the ECI
+        # multi-container launcher cannot append a 4th container at
+        # runtime) and returned ``None`` unconditionally; in process
+        # mode the dedicated MCP Agent was never depended on by the
+        # round (work agents fall through to container-level MCPs). The
+        # call site only produced log noise — removed.
 
         # --- Phase B.5: Planning (from consensus or standalone) ---
         enable_planning = self.config.get("enable_planning", True)
