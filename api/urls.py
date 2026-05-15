@@ -32,6 +32,7 @@ from .views import (
     UserAssistantView,
 )
 from .views_push_subscriptions import PushSubscriptionViewSet
+from .views_skill_creator import SkillCreatorViewSet
 from .views_skill_grants import ProjectSkillGrantViewSet
 from .views_skill_proposal import SkillProposalViewSet
 from .views_skills import SkillCatalogViewSet
@@ -84,6 +85,19 @@ router.register(
 )
 
 urlpatterns = [
+    # Skill collection endpoint (P-G.5 Task 1).
+    # MUST come before ``include(router.urls)`` -- the catalog viewset
+    # registered on ``r"skills"`` is a ReadOnlyModelViewSet that would
+    # otherwise claim ``POST /skills/`` and return 405. Django resolves
+    # urlpatterns top-down by URL (not verb), so we map both GET and
+    # POST here: GET delegates back to the catalog viewset's list logic
+    # via :meth:`SkillCreatorViewSet.list`. ``GET /skills/<pk>/`` is
+    # still served by the router-registered catalog viewset below.
+    path(
+        "skills/",
+        SkillCreatorViewSet.as_view({"get": "list", "post": "create"}),
+        name="skill-create",
+    ),
     path("", include(router.urls)),
     # Project context endpoint (for agent prompts)
     path("projects/<int:project_id>/context/", ProjectContextView.as_view(), name="project-context"),
