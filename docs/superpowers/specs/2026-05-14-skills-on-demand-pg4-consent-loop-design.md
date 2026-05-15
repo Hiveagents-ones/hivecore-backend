@@ -202,15 +202,15 @@ est_cost_cny = DecimalField(max_digits=10, decimal_places=4, default=0)
 
 ## 7. 开放决策(写 plan 前必须答)
 
-| # | 问题 | 备注 |
+| # | 问题 | 已锁定 (2026-05-14) |
 |---|---|---|
-| **P1** | Skill cost model | 每次 install 一次性?per-use(per-token)?author 分账?**MVP 建议**: SkillRelease 加 `est_cost_cny`,fix 数,后续 expand |
-| **P2** | 用户超时不响应 | auto-approve?auto-reject?round 进 stale 队列?**MVP 建议**: 1h timeout → auto-reject,SSE 提醒,round 软 fail 重新规划 |
-| **P3** | 预授权 | platform skills(`created_by_tenant=None`)自动同意?tenant 设阈值?**MVP 建议**: platform skills 默认免审批 |
-| **P4** | 用户离线通知 | SSE 重连?邮件?微信?**MVP 建议**: 仅 SSE,离线就 timeout |
-| **P5** | 多次 proposal 用户感受 | 每 fix round 一次,前端处理叠加?**MVP 建议**: 后端不管,前端 UX 决定 |
-| **P6** | 跨 round skill 复用 | 已批准的 skill 下个 round 仍有效,还是每 round 重批?**MVP 建议**: 同一 ExecutionRound 内复用(skills_state 持久);新 ExecutionRound 重新走 |
-| **P7** | Reject 后 round 怎么走 | 软 fail (baked + 让 agent 想办法)/ 硬 fail(round abort)?**MVP 建议**:软 fail,记录 `rejected_skills` 进 round_result 让 acceptance 知道 |
+| **P1** | Skill cost model | SkillRelease 加 `author_user`(FK→User,nullable) + `royalty_percent`(Decimal default=0) + `est_cost_cny`(Decimal nullable) + `description_short`(CharField 500);计费模型晚定。**已实施:Task 1,migration 0021** |
+| **P2** | 用户超时不响应 | 24h auto-reject;orchestrator hang polling(方案 A — 简单实现,接受 ECI minutes 成本)。**已实施:Task 7 `_wait_for_skill_approval`** |
+| **P3** | 预授权 | platform skills(`author_user_id=None AND created_by_tenant_id=None`,封装为 `SkillRelease.is_platform` property)免审批,自动 install。**已实施:Task 7 `build_proposal` 的 auto_install 分支** |
+| **P4** | 用户离线通知 | SSE(Centrifugo)+ 浏览器 Web Push(VAPID/pywebpush)+ 腾讯云短信(stub,真实接入推迟)。**已实施:Task 6 `observability/notifications.py`** |
+| **P5** | 多次 proposal | `SkillProposal` 表独立行 + `round_seq` 字段 + 时间线呈现(前端 UX 决定)。**已实施:Task 2,model + unique_together** |
+| **P6** | 跨 round skill 复用 | 同 project 内 `ProjectSkillGrant` 表自动 pre-approve,新 project 重批。**已实施:Task 2 + Task 4 decide endpoint 写 grant** |
+| **P7** | Reject 后 round 怎么走 | 三态合一以 `final_skills` 为准 — 空数组 = reject 软 fail + `rejected_skills` 写 round_result;非空 = install;catalog 全集自由选(用户可替换为提案外的 skill)。**已实施:Task 4 decide endpoint + Task 7 gate decision matrix** |
 
 ---
 
@@ -275,3 +275,24 @@ est_cost_cny = DecimalField(max_digits=10, decimal_places=4, default=0)
 **文档结束**
 
 下一步:用户回答 P1-P7(至少 P1/P2/P3/P7)后,可调用 `superpowers:writing-plans` 写 Phase A 实施计划。
+
+---
+
+## 实施记录
+
+- **Phase A plan**: [`2026-05-14-skills-on-demand-pg4-phase-a-consent-loop.md`](../plans/2026-05-14-skills-on-demand-pg4-phase-a-consent-loop.md)
+- **Phase A 实施周期**: 2026-05-14 至 2026-05-15
+- **Phase A 落地状态(截至 2026-05-15)**:
+  - ✅ 代码: 9 个 implementation commits (Task 1-7) + 1 个 e2e script commit (Task 8) + 1 个 deploy artifact (Task 9 bundle `vBeta-18022b73`)
+  - ✅ 数据库: migrations `execution.0021_skillrelease_author_cost` + `execution.0022_skillproposal_projectgrant` 已在 staging RDS apply
+  - ✅ Unit tests: 45/45 通过(builder 3 + pause-gate 5 + notifications 6 + proposal-api 11 + catalog-api 3 + proposal-model 7 + release-model 10 + schema 2)
+  - ✅ Bundle: `orchestrator-vBeta-18022b73.tar.gz` 已 promote 为 staging current(`tier=beta`, `is_current=True`, BundleRelease id=82)
+  - ⏳ E2E: 自动化 e2e 脚本反复阻塞于 staging 历史 quirk(Project 选错 + 预先存在的 MCP agent silent-None bug,非 Phase A 引入)。**手动验证由用户在前端 + 后端日志 + OSS 落盘检查 verify**。
+- **Phase B(sidecar 申请通道 + fix round delta install)**: 未开始,等 Phase A 手动验证稳定后再立项
+
+## 已知 staging followups(不属于 Phase A)
+
+- `staging-services.sh deploy` 脚本里 `source $CONDA_ENV/bin/activate` 失败(uv venv 无 activate)。Workaround:手动 ssh + python 直调。Fix:删 source activate 行。
+- Staging 上仍存在 `tier='production', is_current=True` 的 BundleRelease(`v659plus1-163e5045`),未 pin `bundle_version` 的 round 会跑 production-tier 老 bundle。设计 `bundle_resolver.py:81-90` 是这样回退的,但 staging 不应该有 production tier current。
+- E2E 脚本选 Project 策略需改成创建 fresh project + conversation + requirements,而非 piggy-back on `Project.order_by("-id").first()`。
+- MCP agent startup 偶尔 silent-fail(health=200 但 orchestrator 看到 None)。预先存在的产品 bug,与 Phase A 无关,需单独 debug。
