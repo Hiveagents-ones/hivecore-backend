@@ -32,6 +32,7 @@ from .views import (
     UserAssistantView,
 )
 from .views_push_subscriptions import PushSubscriptionViewSet
+from .views_skill_grants import ProjectSkillGrantViewSet
 from .views_skill_proposal import SkillProposalViewSet
 from .views_skills import SkillCatalogViewSet
 
@@ -106,5 +107,16 @@ urlpatterns += [
         "rounds/<uuid:round_id>/skill-proposals/<int:pk>/decide/",
         SkillProposalViewSet.as_view({"post": "decide"}),
         name="round-skill-proposal-decide",
+    ),
+]
+
+# Project skill-grant listing (P-G.4 Phase A.1).
+# Used by the ECI-side skill_proposal_builder to query already-granted
+# skills via HTTP instead of importing Django ORM.
+urlpatterns += [
+    path(
+        "projects/<int:project_id>/skill-grants/",
+        ProjectSkillGrantViewSet.as_view({"get": "list"}),
+        name="project-skill-grants",
     ),
 ]

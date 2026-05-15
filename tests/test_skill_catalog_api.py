@@ -90,3 +90,23 @@ def test_catalog_only_returns_current_versions(two_tenants_with_skills):
 def test_catalog_unauthenticated_rejected():
     resp = APIClient().get('/api/v1/skills/')
     assert resp.status_code in (401, 403)
+
+
+@pytest.mark.django_db
+def test_catalog_filters_by_name_in(two_tenants_with_skills):
+    """Phase A.1: ``?name=a&name=b`` filters to those names (tenant ACL still applied).
+
+    Used by the ECI-side ``skill_proposal_builder`` to resolve a batch of
+    suggested skill names without importing Django ORM.
+    """
+    _, _, u1 = two_tenants_with_skills
+    client = APIClient()
+    client.force_authenticate(user=u1)
+    resp = client.get(
+        '/api/v1/skills/?name=platform-skill&name=t2-private-skill',
+    )
+    assert resp.status_code == 200
+    names = {item['name'] for item in resp.json()['results']}
+    # t2-private-skill is filtered out by tenant ACL even though the
+    # caller asked for it by name; only platform-skill is returned.
+    assert names == {'platform-skill'}

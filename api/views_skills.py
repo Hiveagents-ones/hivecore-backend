@@ -62,4 +62,12 @@ class SkillCatalogViewSet(viewsets.ReadOnlyModelViewSet):
             )
         else:
             qs = qs.filter(created_by_tenant__isnull=True)
+        # Optional ``?name=a&name=b&name=c`` filter, used by the
+        # ECI-side ``skill_proposal_builder`` (Phase A.1) to resolve a
+        # set of suggested-skill names in one HTTP call without
+        # importing Django ORM. ``getlist`` is DRF's standard
+        # multi-value query-param accessor.
+        names = self.request.query_params.getlist('name')
+        if names:
+            qs = qs.filter(name__in=names)
         return qs.order_by('name')

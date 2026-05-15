@@ -9636,24 +9636,35 @@ class ContainerOrchestrator:
                     suggested_by_agent[_aid] = _names
 
             # 2. Partition + (if needed) ask the user via SkillProposal.
+            # Phase A.1 hotfix (2026-05-15): the previous code called
+            # ``Project.objects.filter`` here, which fails inside the
+            # ECI container with ``ModuleNotFoundError: api`` (no Django
+            # setup, no app packages). The builder now does its lookups
+            # via HTTP through ``self.api_client``; we just convert
+            # ``self.project_id`` (string) to an int.
             try:
-                from api.models import Project
+                _project_pk = (
+                    int(self.project_id) if self.project_id else None
+                )
+            except (TypeError, ValueError):
+                logger.warning(
+                    "[P-G.4] project_id=%r is not a valid int; "
+                    "skipping grant lookup",
+                    self.project_id,
+                )
+                _project_pk = None
 
-                _project_obj = (
-                    Project.objects.filter(pk=self.project_id).first()
-                    if self.project_id else None
+            try:
+                partitioned = build_proposal(
+                    api_client=self.api_client,
+                    project_id=_project_pk,
+                    suggested_by_agent=suggested_by_agent,
                 )
             except Exception:
                 logger.exception(
-                    "[P-G.4] failed to resolve Project for proposal; "
-                    "treating all suggestions as unknown",
+                    "[P-G.4] build_proposal failed; degrading: install "
+                    "nothing dynamic but keep the round running",
                 )
-                _project_obj = None
-
-            if _project_obj is None:
-                # Without a Project FK we can't query ProjectSkillGrant.
-                # Degrade gracefully: install nothing dynamic, but keep
-                # the round running.
                 partitioned = {
                     'auto_install': [],
                     'to_propose': [],
@@ -9662,11 +9673,6 @@ class ContainerOrchestrator:
                         for n in names
                     }),
                 }
-            else:
-                partitioned = build_proposal(
-                    project=_project_obj,
-                    suggested_by_agent=suggested_by_agent,
-                )
 
             if partitioned['unknown']:
                 logger.warning(
