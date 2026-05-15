@@ -91,3 +91,56 @@ def test_create_skill_requires_auth():
     """Anonymous POST rejected."""
     resp = APIClient().post('/api/v1/skills/', {}, format='json')
     assert resp.status_code in (401, 403)
+
+
+@pytest.mark.django_db
+def test_create_skill_rejects_invalid_sha256(tenant_user):
+    """sha256 must be 64 hex chars (review item #3)."""
+    _, u = tenant_user
+    client = APIClient()
+    client.force_authenticate(user=u)
+    resp = client.post(
+        '/api/v1/skills/',
+        {
+            'name': 'short-sha-test',
+            'version': '2026-05-15-001',
+            'oss_key': 'skills/short-sha-test/v1.tar.gz',
+            'sha256': 'tooshort',  # invalid
+            'hivecore_type': 'knowledge',
+            'hivecore_tier': 'workshop',
+            'description_short': 'x',
+        },
+        format='json',
+    )
+    assert resp.status_code == 400
+    assert 'sha256' in resp.json()
+
+
+@pytest.mark.django_db
+def test_create_skill_409_uses_code_not_message_text(tenant_user):
+    """Review item #1: 409 detection must survive serializer message edits.
+
+    The view's 409-vs-400 branch should key off an exception code or
+    class, not the literal English message text.
+    """
+    _, u = tenant_user
+    SkillRelease.objects.create(
+        name='taken', version='v1', oss_key='x',
+        hivecore_type='knowledge', is_current=True, tier='production',
+    )
+    client = APIClient()
+    client.force_authenticate(user=u)
+    resp = client.post(
+        '/api/v1/skills/',
+        {
+            'name': 'taken',
+            'version': '2026-05-15-001',
+            'oss_key': 'y',
+            'sha256': 'a' * 64,
+            'hivecore_type': 'knowledge',
+            'hivecore_tier': 'workshop',
+            'description_short': 'x',
+        },
+        format='json',
+    )
+    assert resp.status_code == 409
