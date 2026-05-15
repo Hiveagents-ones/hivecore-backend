@@ -13819,24 +13819,57 @@ class ContainerOrchestrator:
                                 "no retries left", label,
                             )
                             return None
+                        # Anthropic API requires every tool_use to have a
+                        # matching tool_result. Build a tool_result with
+                        # is_error=True for the invalid submit_plan, AND
+                        # include any lookup_skills tool_results collected
+                        # earlier in this iteration (combined-call case).
+                        submit_plan_block = next(
+                            (b for b in tool_uses if b.name == "submit_plan"),
+                            None,
+                        )
+                        if submit_plan_block is not None:
+                            tool_results.append({
+                                "type": "tool_result",
+                                "tool_use_id": submit_plan_block.id,
+                                "content": (
+                                    "subtasks 必须是 list-of-dict 且非空。"
+                                    "请重新调用 submit_plan,确保 subtasks "
+                                    "是非空的对象数组。"
+                                ),
+                                "is_error": True,
+                            })
                         messages.append({
                             "role": "user",
-                            "content": (
-                                "subtasks 必须是 list-of-dict 且非空。"
-                                "请重新调用 submit_plan。"
-                            ),
+                            "content": tool_results,
                         })
                         continue
 
                 except Exception as _outer:
+                    err_str = repr(_outer)
                     logger.exception(
-                        "[PlanCall] %s iter=%d: LLM call failed: %r",
-                        label, iteration, _outer,
+                        "[PlanCall] %s iter=%d: LLM call failed: %s",
+                        label, iteration, err_str,
                     )
-                    # Don't retry on unrecoverable errors.
-                    if iteration >= 2:
-                        return None
-                    continue
+                    # Retryable transient errors get exponential backoff.
+                    # Match pre-P-G.5 semantics: 3-attempt exception budget
+                    # (MAX_ITERATIONS=10 is the happy-path tool loop, not
+                    # the exception retry budget).
+                    is_retryable = (
+                        '429' in err_str
+                        or 'timeout' in err_str.lower()
+                        or 'connection' in err_str.lower()
+                    )
+                    if is_retryable and iteration < 2:
+                        backoff_s = 2 ** iteration + 1
+                        logger.info(
+                            "[PlanCall] %s: backoff %ds before retry",
+                            label, backoff_s,
+                        )
+                        await asyncio.sleep(backoff_s)
+                        continue
+                    # Non-retryable or budget exhausted.
+                    return None
 
             logger.warning(
                 "[PlanCall] %s: max iterations (%d) reached without submit_plan",
