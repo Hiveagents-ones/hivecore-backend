@@ -863,6 +863,10 @@ async def _execute_a2a_async(
                 "task_arn": container.task_arn,
                 "container_group_id": container.task_arn,
                 "architecture": "a2a-single-container",
+                "total_vcpu": getattr(container, "total_vcpu", 4.0) or 4.0,
+                "total_memory_gb": (
+                    getattr(container, "total_memory_gb", 16.0) or 16.0
+                ),
             }
         else:
             # Aliyun: launch orchestrator via ECI
@@ -882,6 +886,8 @@ async def _execute_a2a_async(
                 "task_arn": container.container_group_id,
                 "container_group_id": container.container_group_id,
                 "architecture": container.architecture,
+                "total_vcpu": container.total_vcpu,
+                "total_memory_gb": container.total_memory_gb,
             }
 
         # ── 5. Save state and return ─────────────────────────
@@ -1312,6 +1318,13 @@ async def _launch_orchestrator_eci(
             logger.error("ECI CreateContainerGroup returned no ID")
             return None
 
+        if use_sidecar:
+            _total_vcpu = float(mc["total_vcpu"])
+            _total_memory_gb = float(mc["total_memory_gb"])
+        else:
+            _total_vcpu = 4.0
+            _total_memory_gb = 16.0
+
         instance = AgentInstance(
             agent_id="orchestrator",
             role="orchestrator",
@@ -1320,9 +1333,12 @@ async def _launch_orchestrator_eci(
                 "a2a-multi-container-eci" if use_sidecar
                 else "a2a-single-container-eci"
             ),
+            total_vcpu=_total_vcpu,
+            total_memory_gb=_total_memory_gb,
         )
         logger.info(
-            "ECI orchestrator created: %s", container_group_id,
+            "ECI orchestrator created: %s (%.1f vCPU + %.1f GB)",
+            container_group_id, _total_vcpu, _total_memory_gb,
         )
         return instance
 
@@ -2503,18 +2519,23 @@ def _deduct_ecs_cost(execution_round) -> None:
     if unbilled_seconds <= 0:
         return
 
+    # Resolve actual ContainerGroup shape recorded at launch time.
+    # Falls back to single-container default for legacy rounds whose
+    # ecs_context predates the vcpu/memory_gb fields.
+    _ecs_ctx = execution_round.ecs_context or {}
+    total_vcpu = float(_ecs_ctx.get("total_vcpu") or 4.0)
+    total_memory_gb = float(_ecs_ctx.get("total_memory_gb") or 16.0)
+
     # Calculate cost
     override = getattr(django_settings, "ECS_COST_PER_HOUR_CNY", Decimal("0"))
     if override and override > 0:
-        billable_seconds = max(unbilled_seconds, 60)
-        cost_cny = float(override) * billable_seconds / 3600
+        cost_cny = float(override) * unbilled_seconds / 3600
     else:
         from agentscope.observability._pricing import calculate_ecs_cost
 
-        task_def = os.environ.get(
-            "ECS_ORCHESTRATOR_TASK_DEF", "hivecore-orchestrator"
+        cost_cny = calculate_ecs_cost(
+            unbilled_seconds, total_vcpu, total_memory_gb,
         )
-        cost_cny = calculate_ecs_cost(unbilled_seconds, task_def)
 
     if cost_cny <= 0:
         return
@@ -2530,7 +2551,9 @@ def _deduct_ecs_cost(execution_round) -> None:
             amount=cost_decimal,
             execution_round=execution_round,
             description=(
-                f"ECS container: {minutes}min, ¥{cost_decimal:.4f}"
+                f"ECI container: {minutes}min, "
+                f"{total_vcpu:.0f}vCPU+{total_memory_gb:.0f}GB, "
+                f"¥{cost_decimal:.4f}"
             ),
         )
 

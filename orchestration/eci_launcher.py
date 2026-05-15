@@ -60,6 +60,12 @@ class AgentInstance:
     # team_members), ``"a2a-single-container-eci"`` when the launcher
     # falls back to a single orchestrator-only container.
     architecture: str = "a2a-single-container-eci"
+    # Total resources allocated to the ContainerGroup. Persisted into
+    # ExecutionRound.ecs_context so _deduct_ecs_cost can price the
+    # actual deployed shape (orchestrator + N agents) rather than a
+    # hard-coded profile.
+    total_vcpu: float = 0.0
+    total_memory_gb: float = 0.0
 
     # Alias so callers that reference ``task_arn`` (ECS convention) still work.
     @property

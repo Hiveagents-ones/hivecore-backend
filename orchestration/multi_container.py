@@ -133,6 +133,10 @@ def build_multi_container_group(
     return {
         "volumes": volumes,
         "containers": [orchestrator, *agents],
+        "total_vcpu": orchestrator_cpu + len(agent_configs) * agent_cpu,
+        "total_memory_gb": (
+            orchestrator_memory + len(agent_configs) * agent_memory
+        ),
     }
 
 

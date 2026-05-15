@@ -125,57 +125,46 @@ _MULTIMODAL_PRICING: Dict[str, Dict[str, Any]] = {
 }
 
 
-# ECS Fargate pricing (ap-northeast-1, per hour, USD)
-# Ref: https://aws.amazon.com/fargate/pricing/
-_ECS_FARGATE_PRICING = {
-    "per_vcpu_hour_usd": 0.05056,
-    "per_gb_hour_usd": 0.00553,
-    "cny_rate": 7.2,            # USD → CNY conversion
-    "minimum_seconds": 60,      # Fargate minimum billing: 1 minute
-}
-
-# Task definition profiles: maps task-def name to (vCPU, memory_gb)
-_ECS_TASK_PROFILES: Dict[str, Dict[str, float]] = {
-    "hivecore-orchestrator": {"vcpu": 2.0, "memory_gb": 8.0},
-    "hivecore-agent": {"vcpu": 1.0, "memory_gb": 4.0},
+# Aliyun ECI pricing (cn-hangzhou, 通用规格, per hour, CNY)
+# Source: https://help.aliyun.com/zh/eci/product-overview/elastic-container-instances
+# Per-second billing, no minimum duration.
+_ECI_PRICING_CNY = {
+    "per_vcpu_hour": 0.1764,
+    "per_gb_hour": 0.0221,
 }
 
 
 def calculate_ecs_cost(
     duration_seconds: float,
-    task_definition: str = "hivecore-orchestrator",
+    vcpu: float,
+    memory_gb: float,
 ) -> float:
-    """Calculate ECS Fargate cost for a container execution.
+    """Calculate Aliyun ECI cost for a ContainerGroup over a duration.
+
+    Selling price = (vcpu × per_vcpu_hour + memory × per_gb_hour) × hours × _MARKUP.
 
     Args:
         duration_seconds (`float`):
             Duration of the container execution in seconds.
-        task_definition (`str`):
-            ECS task definition name to look up CPU/memory profile.
+        vcpu (`float`):
+            Total vCPU allocated to the ContainerGroup (sum of all containers).
+        memory_gb (`float`):
+            Total memory in GiB allocated to the ContainerGroup.
 
     Returns:
         `float`:
-            Estimated cost in CNY.
+            Selling price in CNY (cost × markup).
     """
-    if duration_seconds <= 0:
+    if duration_seconds <= 0 or vcpu <= 0 or memory_gb <= 0:
         return 0.0
 
-    pricing = _ECS_FARGATE_PRICING
-    profile = _ECS_TASK_PROFILES.get(
-        task_definition,
-        _ECS_TASK_PROFILES["hivecore-orchestrator"],
-    )
-
-    # Fargate bills per-second with 1 minute minimum
-    billable_seconds = max(duration_seconds, pricing["minimum_seconds"])
-    billable_hours = billable_seconds / 3600
-
-    cost_usd = (
-        profile["vcpu"] * pricing["per_vcpu_hour_usd"] * billable_hours
-        + profile["memory_gb"] * pricing["per_gb_hour_usd"] * billable_hours
-    )
-
-    return cost_usd * pricing["cny_rate"]
+    pricing = _ECI_PRICING_CNY
+    hours = duration_seconds / 3600
+    cost = (
+        vcpu * pricing["per_vcpu_hour"]
+        + memory_gb * pricing["per_gb_hour"]
+    ) * hours
+    return cost * _MARKUP
 
 
 def calculate_multimodal_cost(
