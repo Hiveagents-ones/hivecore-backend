@@ -1,0 +1,238 @@
+"""Trigger in-container skill creation + register via HTTP (P-G.5).
+
+Called by Phase B.2-skills inside ECI container after R4 completes,
+when ``source: create`` skills need to be auto-generated. Wraps the
+existing P-G.2 skillscreator pipeline (which writes the bundle) +
+the new ``POST /api/v1/skills/`` endpoint (which registers the
+release).
+
+This module deliberately does NOT import any Django ORM — it runs
+in the ECI container and talks to backend over HTTP via the
+``api_client``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import tempfile
+from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
+
+
+def _upload_to_oss(bundle_dir: str, name: str, version: str) -> tuple[str, str]:
+    """Pack a bundle dir and upload to OSS; return ``(oss_key, sha256)``.
+
+    Reuses :func:`pack_skill_bundle` + :func:`upload_skill_bundle` from
+    P-G.2's ``skill_registry``. These are import-safe in ECI context
+    (they don't trigger Django ORM).
+
+    Args:
+        bundle_dir (`str`):
+            Path to the directory written by
+            ``SkillsCreator.create_bundle``.
+        name (`str`):
+            Skill name (kebab-case).
+        version (`str`):
+            Version string (e.g. ``2026-05-15-001``).
+
+    Returns:
+        `tuple[str, str]`:
+            OSS object key and the sha256 hex digest of the packed
+            tarball.
+
+    Raises:
+        RuntimeError: When ``upload_skill_bundle`` returns False.
+    """
+    from orchestration.composer.skill_registry import (
+        pack_skill_bundle,
+        upload_skill_bundle,
+    )
+    blob, sha = pack_skill_bundle(bundle_dir)
+    oss_key = f"skills/{name}/{version}.tar.gz"
+    if not upload_skill_bundle(blob=blob, oss_key=oss_key):
+        raise RuntimeError(f"OSS upload failed for {oss_key}")
+    return oss_key, sha
+
+
+def _make_version_string() -> str:
+    """Return a ``YYYY-MM-DD-NNN`` version string (Plan §D1).
+
+    NNN is a coarse uniqueness suffix derived from epoch seconds.
+
+    Returns:
+        `str`:
+            A version like ``2026-05-15-042``.
+    """
+    import datetime
+    import time
+    today = datetime.date.today().strftime("%Y-%m-%d")
+    return f"{today}-{int(time.time()) % 1000:03d}"
+
+
+async def trigger_skill_creation(
+    *,
+    api_client,
+    specs: list[dict],
+    creator: Any | None = None,
+    workdir_factory: Callable[[], str] | None = None,
+) -> dict:
+    """Create and register each skill spec, dedup by name (P3).
+
+    For each unique ``name`` in ``specs``:
+
+    1. Run ``creator.create_bundle`` to write a bundle directory.
+    2. Pack it and upload to OSS via :func:`_upload_to_oss`.
+    3. POST ``/api/v1/skills/`` to register the release.
+
+    Failures at any stage (including 409 conflict on register) are
+    recorded in ``failed`` instead of raising, so a single bad spec
+    does not abort the whole batch (P2 skip-on-failure).
+
+    Args:
+        api_client:
+            Sync HiveCoreAPIClient (wrapped via ``asyncio.to_thread``
+            to keep this coroutine non-blocking).
+        specs (`list[dict]`):
+            List of ``{name, reason, requested_by_agent}`` dicts.
+        creator:
+            ``SkillsCreator`` instance. If None, builds production
+            default using current LLM credentials.
+        workdir_factory:
+            Callable returning a writable dir per spec; defaults to
+            ``tempfile.mkdtemp``. Tests inject a controlled dir.
+
+    Returns:
+        `dict`:
+            ``{'created': [{name, version, requested_by_agents}, ...],
+            'failed':  [{name, reason, requested_by_agents}, ...]}``.
+    """
+    if not specs:
+        return {"created": [], "failed": []}
+
+    # P3: dedup by name, merge requested_by_agent into a list.
+    by_name: dict[str, dict] = {}
+    for spec in specs:
+        name = spec["name"]
+        if name not in by_name:
+            by_name[name] = {
+                "name": name,
+                "reason": spec.get("reason", ""),
+                "requested_by_agents": [spec.get("requested_by_agent", "?")],
+            }
+        else:
+            by_name[name]["requested_by_agents"].append(
+                spec.get("requested_by_agent", "?"),
+            )
+
+    if creator is None:
+        # Build a real SkillsCreator. Failure here lands every spec in `failed`.
+        try:
+            from orchestration.composer.skill_creator.creator import (
+                SkillsCreator,
+            )
+            creator = SkillsCreator()  # type: ignore[call-arg]
+        except Exception as exc:  # pragma: no cover - prod-only fallback
+            logger.exception("[skill-creator] failed to build SkillsCreator")
+            return {
+                "created": [],
+                "failed": [
+                    {
+                        "name": n,
+                        "reason": f"creator-init: {exc!r}",
+                        "requested_by_agents": v["requested_by_agents"],
+                    }
+                    for n, v in by_name.items()
+                ],
+            }
+
+    if workdir_factory is None:
+        workdir_factory = lambda: tempfile.mkdtemp(prefix="skill-creator-")
+
+    created: list[dict] = []
+    failed: list[dict] = []
+    version = _make_version_string()
+
+    for name, info in by_name.items():
+        workdir = workdir_factory()
+        try:
+            from orchestration.composer.skill_creator.creator import (
+                CreatorMetadata,
+                Material,
+            )
+            metadata = CreatorMetadata(
+                name=name,
+                description_hint=info["reason"],
+                hivecore_type="knowledge",
+                hivecore_tier="workshop",
+                intended_templates=[],  # universal
+            )
+            materials: list[Material] = [
+                Material(filename="requirements.md", content=info["reason"]),
+            ]
+            # creator.create_bundle is sync — wrap in thread.
+            bundle_dir = await asyncio.to_thread(
+                creator.create_bundle,
+                materials=materials,
+                metadata=metadata,
+                output_root=workdir,
+            )
+            oss_key, sha256 = await asyncio.to_thread(
+                _upload_to_oss, bundle_dir, name, version,
+            )
+            register_payload = {
+                "name": name,
+                "version": version,
+                "oss_key": oss_key,
+                "sha256": sha256,
+                "hivecore_type": "knowledge",
+                "hivecore_tier": "workshop",
+                "description_short": info["reason"][:500],
+                "for_templates": [],
+            }
+            try:
+                resp = await asyncio.to_thread(
+                    api_client.post,
+                    "/api/v1/skills/",
+                    register_payload,
+                )
+                created.append(
+                    {
+                        "name": resp["name"],
+                        "version": resp["version"],
+                        "requested_by_agents": info["requested_by_agents"],
+                    }
+                )
+                logger.info(
+                    "[skill-creator] created %s@%s for %s",
+                    name,
+                    version,
+                    info["requested_by_agents"],
+                )
+            except Exception as register_exc:
+                # 409 (duplicate) handled the same as any other failure
+                # at this point — the LLM-rename loop is at R4, not here.
+                logger.warning(
+                    "[skill-creator] register failed for %s: %r",
+                    name,
+                    register_exc,
+                )
+                failed.append(
+                    {
+                        "name": name,
+                        "reason": f"register: {register_exc!r}",
+                        "requested_by_agents": info["requested_by_agents"],
+                    }
+                )
+        except Exception as creator_exc:
+            logger.exception("[skill-creator] failed for %s", name)
+            failed.append(
+                {
+                    "name": name,
+                    "reason": f"create: {creator_exc!r}",
+                    "requested_by_agents": info["requested_by_agents"],
+                }
+            )
+
+    return {"created": created, "failed": failed}

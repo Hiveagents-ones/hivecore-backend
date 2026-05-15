@@ -1,0 +1,153 @@
+"""Tests for trigger_skill_creation (P-G.5 §4.6)."""
+
+import pytest
+from unittest.mock import MagicMock, patch
+
+
+@pytest.mark.asyncio
+async def test_trigger_creates_skill_and_returns_metadata():
+    """Happy path: LLM writes SKILL.md, OSS upload OK, backend register OK."""
+    from orchestration.composer.skill_creator_trigger import trigger_skill_creation
+
+    api_client = MagicMock()
+    api_client.post.return_value = {
+        'id': 1, 'name': 'fastapi-streaming',
+        'version': '2026-05-15-001', 'tier': 'production',
+    }
+
+    fake_creator = MagicMock()
+    # Mock creator.create_bundle to write a fake bundle dir we control.
+    import tempfile, os
+    workdir = tempfile.mkdtemp()
+    bundle_dir = os.path.join(workdir, 'fastapi-streaming')
+    os.makedirs(bundle_dir, exist_ok=True)
+    with open(os.path.join(bundle_dir, 'SKILL.md'), 'w') as f:
+        f.write('# Fake SKILL.md\n')
+    fake_creator.create_bundle.return_value = bundle_dir
+
+    with patch(
+        'orchestration.composer.skill_creator_trigger._upload_to_oss'
+    ) as mock_upload:
+        mock_upload.return_value = (
+            'skills/fastapi-streaming/2026-05-15-001.tar.gz',  # oss_key
+            'a' * 64,  # sha256
+        )
+        results = await trigger_skill_creation(
+            api_client=api_client,
+            specs=[
+                {
+                    'name': 'fastapi-streaming',
+                    'reason': 'Need SSE',
+                    'requested_by_agent': 'backend-1',
+                },
+            ],
+            creator=fake_creator,
+            workdir_factory=lambda: workdir,
+        )
+
+    assert len(results['created']) == 1
+    assert results['created'][0]['name'] == 'fastapi-streaming'
+    assert results['failed'] == []
+    api_client.post.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_trigger_skips_on_409_duplicate():
+    """On 409, skip + record failure (LLM-rename was at R4)."""
+    from orchestration.composer.skill_creator_trigger import trigger_skill_creation
+
+    api_client = MagicMock()
+    # Simulate 409 conflict on POST /skills/.
+    from httpx import HTTPStatusError, Response, Request
+    fake_req = Request('POST', 'http://x/api/v1/skills/')
+    err_resp = Response(409, json={'name': ['already exists']}, request=fake_req)
+    api_client.post.side_effect = HTTPStatusError(
+        'conflict', request=fake_req, response=err_resp,
+    )
+
+    fake_creator = MagicMock()
+    import tempfile, os
+    workdir = tempfile.mkdtemp()
+    bundle_dir = os.path.join(workdir, 'name-clash')
+    os.makedirs(bundle_dir, exist_ok=True)
+    with open(os.path.join(bundle_dir, 'SKILL.md'), 'w') as f:
+        f.write('# x')
+    fake_creator.create_bundle.return_value = bundle_dir
+
+    with patch(
+        'orchestration.composer.skill_creator_trigger._upload_to_oss'
+    ) as mock_upload:
+        mock_upload.return_value = ('skills/name-clash/v1.tar.gz', 'a' * 64)
+        results = await trigger_skill_creation(
+            api_client=api_client,
+            specs=[{'name': 'name-clash', 'reason': '...', 'requested_by_agent': 'a'}],
+            creator=fake_creator,
+            workdir_factory=lambda: workdir,
+        )
+
+    assert results['created'] == []
+    assert len(results['failed']) == 1
+    assert results['failed'][0]['name'] == 'name-clash'
+    assert '409' in results['failed'][0]['reason'] or 'exists' in results['failed'][0]['reason'] or 'conflict' in results['failed'][0]['reason'].lower()
+
+
+@pytest.mark.asyncio
+async def test_trigger_skips_on_oss_failure():
+    """P2: creator/upload failure → skip + record."""
+    from orchestration.composer.skill_creator_trigger import trigger_skill_creation
+
+    api_client = MagicMock()
+    fake_creator = MagicMock()
+    fake_creator.create_bundle.side_effect = RuntimeError('LLM unavailable')
+
+    results = await trigger_skill_creation(
+        api_client=api_client,
+        specs=[{'name': 'sk-1', 'reason': '...', 'requested_by_agent': 'a'}],
+        creator=fake_creator,
+        workdir_factory=lambda: '/tmp/x',
+    )
+    assert results['created'] == []
+    assert len(results['failed']) == 1
+    assert 'LLM unavailable' in results['failed'][0]['reason']
+
+
+@pytest.mark.asyncio
+async def test_trigger_dedups_same_name_specs():
+    """P3: two agents requesting the same skill share one creator call."""
+    from orchestration.composer.skill_creator_trigger import trigger_skill_creation
+
+    api_client = MagicMock()
+    api_client.post.return_value = {
+        'id': 1, 'name': 'shared', 'version': '2026-05-15-001',
+        'tier': 'production',
+    }
+
+    fake_creator = MagicMock()
+    import tempfile, os
+    workdir = tempfile.mkdtemp()
+    bundle_dir = os.path.join(workdir, 'shared')
+    os.makedirs(bundle_dir, exist_ok=True)
+    with open(os.path.join(bundle_dir, 'SKILL.md'), 'w') as f:
+        f.write('# x')
+    fake_creator.create_bundle.return_value = bundle_dir
+
+    with patch(
+        'orchestration.composer.skill_creator_trigger._upload_to_oss'
+    ) as mock_upload:
+        mock_upload.return_value = ('skills/shared/v1.tar.gz', 'a' * 64)
+        results = await trigger_skill_creation(
+            api_client=api_client,
+            specs=[
+                {'name': 'shared', 'reason': 'r1', 'requested_by_agent': 'a1'},
+                {'name': 'shared', 'reason': 'r2', 'requested_by_agent': 'a2'},
+            ],
+            creator=fake_creator,
+            workdir_factory=lambda: workdir,
+        )
+
+    # Only one bundle was created.
+    assert fake_creator.create_bundle.call_count == 1
+    assert len(results['created']) == 1
+    assert results['created'][0]['name'] == 'shared'
+    # Both requesting agents recorded.
+    assert set(results['created'][0]['requested_by_agents']) == {'a1', 'a2'}
