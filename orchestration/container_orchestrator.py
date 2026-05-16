@@ -9733,8 +9733,16 @@ class ContainerOrchestrator:
         )
 
         # --- Phase B.2: Team Consensus + Planning (pre-scaffold) ---
+        #
+        # P-G.5 方案 C (架构对称): single-agent rounds also go through
+        # ``_run_consensus`` so R4 (submit_plan tool loop) is the single
+        # producer of ``consensus_plans``. R1/R2/R3 are skipped for
+        # single-agent because there is nothing to discuss / synthesize /
+        # resolve. The previous gate ``len(work_nodes) > 1`` excluded
+        # 1-requirement rounds — those now also pass through so they
+        # can populate ``repos[].skills`` via lookup_skills+submit_plan.
         consensus_plans = None
-        if len(work_nodes) > 1 and not self.config.get(
+        if work_nodes and not self.config.get(
             "_incremental_round",
         ):
             project_spec, consensus_plans = await self._run_consensus(
@@ -10047,7 +10055,10 @@ class ContainerOrchestrator:
                 pass  # Fall through to normal scaffold execution
 
         # --- Incremental round: team consensus on fix strategy ---
-        if self.config.get("_incremental_round") and len(work_nodes) > 1:
+        # P-G.5 方案 C: drop the ``> 1`` gate so fix rounds with a
+        # single work_node still flow through R4 (skills are still
+        # subject to per-round consent in B.2-skills).
+        if self.config.get("_incremental_round") and work_nodes:
             _, consensus_plans = await self._run_consensus(
                 work_nodes, config_map, llm_config,
                 acceptance_feedback=self.config.get("acceptance_feedback"),
@@ -12389,7 +12400,11 @@ class ContainerOrchestrator:
             ``None`` on failure.
         """
         is_fix_round = bool(acceptance_feedback)
-        if len(work_nodes) < 2 and not is_fix_round:
+        # P-G.5 方案 C: previously skipped when ``len(work_nodes) < 2`` —
+        # but a 1-requirement round still needs R4 to produce a plan
+        # (and to call ``lookup_skills`` for Phase B.2-skills). Only
+        # hard-skip when there is nothing to plan at all.
+        if not work_nodes and not is_fix_round:
             return None, None
 
         import anthropic
@@ -12531,10 +12546,17 @@ class ContainerOrchestrator:
             # Ensure every agent has an entry in agent_reqs
             agent_reqs.setdefault(aid, [])
 
-        if len(unique_agents) < 2:
-            # v106.1 F2 (single-agent branch) — even when consensus is
-            # skipped, still write services.json so the agent has a
-            # port contract.  Without it the agent falls back to
+        # P-G.5 方案 C (架构对称): single-agent rounds skip R1/R2/R3
+        # (no peer to discuss with, no Manager synthesis needed, no
+        # conflicts to resolve) but still run R4 so the plan dict —
+        # including ``repos[].skills`` — is produced via the same
+        # lookup_skills + submit_plan tool loop the multi-agent path
+        # uses. Phase B.2-skills downstream therefore reads a single,
+        # unified ``consensus_plans`` shape.
+        is_single_agent = len(unique_agents) < 2
+        if is_single_agent:
+            # v106.1 F2: still write services.json so the lone agent has
+            # a port contract.  Without it the agent falls back to
             # framework defaults which drift (vite 5173 -> 5186).
             try:
                 self._write_single_agent_services_json(unique_agents)
@@ -12542,7 +12564,33 @@ class ContainerOrchestrator:
                 logger.warning(
                     "single-agent services.json write failed: %s", exc,
                 )
-            return None, None
+            # Synthesise the bits of state R4 expects so we can fall
+            # through into the existing Round 4 code path without
+            # duplicating it. ``round1_results`` is consulted by R4's
+            # _agent_plan to build the "其他 Agent 的讨论概要" — empty
+            # list is the correct value when there is no peer.
+            round1_results: list[tuple[str, str, str]] = []
+            agent_responses = ""
+            manager_data: dict = {}
+            # ``consensus`` shape must mirror what R2 produces: a dict
+            # with at least ``repos`` + ``api_contracts`` + ``shared_env``.
+            # _auto_partition_repos derives the single-agent layout
+            # deterministically from templates (one deployable repo per
+            # template); _sanitize_repos_for_java fixes Java naming.
+            _synth_repos = _auto_partition_repos(unique_agents)
+            if _synth_repos:
+                _synth_repos = _sanitize_repos_for_java(_synth_repos)
+            consensus = {
+                "repos": _synth_repos,
+                "api_contracts": [],
+                "shared_env": {},
+                "required_flows": [],
+            }
+            logger.info(
+                "[P-G.5 C] single-agent round: synthesised consensus "
+                "with %d repo(s), skipping R1/R2/R3",
+                len(_synth_repos),
+            )
 
         # ── Round 1: Open discussion ──────────────────────────────
         self.sse.on_progress(
@@ -12729,26 +12777,33 @@ class ContainerOrchestrator:
 
         # Round 1 with retry — LLM calls may fail transiently (429,
         # timeout, etc.).  Retry up to 2 times before giving up.
-        agent_responses = ""
-        for _r1_attempt in range(3):
-            round1_results = await asyncio.gather(
-                *[_agent_round1(info) for info in unique_agents],
-            )
-            agent_responses = "\n\n".join(
-                f"### {role} ({aid})\n{text}"
-                for aid, role, text in round1_results if text
-            )
-            if agent_responses:
-                break
-            logger.warning(
-                "Consensus Round 1: all agents empty (attempt %d/3), "
-                "retrying in 3s...", _r1_attempt + 1,
-            )
-            await asyncio.sleep(3)
+        #
+        # P-G.5 方案 C: single-agent path already initialised
+        # ``round1_results = []`` and ``agent_responses = ""`` above;
+        # skip the LLM call entirely (there is no peer to discuss
+        # with) and let the rest of the function fall through to R4.
+        if not is_single_agent:
+            agent_responses = ""
+            for _r1_attempt in range(3):
+                round1_results = await asyncio.gather(
+                    *[_agent_round1(info) for info in unique_agents],
+                )
+                agent_responses = "\n\n".join(
+                    f"### {role} ({aid})\n{text}"
+                    for aid, role, text in round1_results if text
+                )
+                if agent_responses:
+                    break
+                logger.warning(
+                    "Consensus Round 1: all agents empty "
+                    "(attempt %d/3), retrying in 3s...",
+                    _r1_attempt + 1,
+                )
+                await asyncio.sleep(3)
 
-        if not agent_responses:
-            logger.warning("Consensus: all agents returned empty after 3 attempts, skipping")
-            return None, None
+            if not agent_responses:
+                logger.warning("Consensus: all agents returned empty after 3 attempts, skipping")
+                return None, None
 
         # ── Tool schemas for Manager function calling ─────────────
         # Build agent ID enum so the LLM can only pick from real IDs.
@@ -13137,25 +13192,30 @@ class ContainerOrchestrator:
             # fresh R1 / when there are no collaborative items.
             + _collab_section
         )
-        manager_data = await _call_manager_tool(manager_prompt)
+        # P-G.5 方案 C: single-agent already initialised manager_data
+        # and consensus above; skip the Manager LLM synthesis.
+        if not is_single_agent:
+            manager_data = await _call_manager_tool(manager_prompt)
 
-        self.sse.on_collaboration(
-            sender_agent_id="manager",
-            sender_role="Manager",
-            msg_type="consensus_manager",
-            content=json.dumps(
-                manager_data, ensure_ascii=False,
-            )[:500] if manager_data else "",
-        )
-
-        if not manager_data:
-            logger.warning(
-                "Consensus: manager tool call returned nothing, "
-                "skipping",
+            self.sse.on_collaboration(
+                sender_agent_id="manager",
+                sender_role="Manager",
+                msg_type="consensus_manager",
+                content=json.dumps(
+                    manager_data, ensure_ascii=False,
+                )[:500] if manager_data else "",
             )
-            return None, None
+
+            if not manager_data:
+                logger.warning(
+                    "Consensus: manager tool call returned nothing, "
+                    "skipping",
+                )
+                return None, None
 
         # ── Round 3 (if conflicts): focused resolution ────────────
+        # P-G.5 方案 C: single-agent has manager_data = {} (no
+        # has_conflicts key) so the existing guard naturally skips R3.
         if manager_data.get("has_conflicts"):
             self.sse.on_progress(
                 phase="consensus",
@@ -13258,7 +13318,10 @@ class ContainerOrchestrator:
                             "Consensus: extracted from final_data "
                             "top-level keys",
                         )
-        else:
+        elif not is_single_agent:
+            # P-G.5 方案 C: single-agent already initialised consensus
+            # from _auto_partition_repos; do not overwrite from a
+            # synthetic empty manager_data here.
             consensus = manager_data.get("consensus")
             # LLM may return consensus as JSON string
             if isinstance(consensus, str):
@@ -13279,7 +13342,16 @@ class ContainerOrchestrator:
         # ── Unified null-consensus retry ──────────────────────────
         # Both has_conflicts paths converge here.  If consensus is
         # still None/empty, retry once with explicit instruction.
-        if not consensus or not isinstance(consensus, dict) or not consensus.get("repos"):
+        # P-G.5 方案 C: skip the retry for single-agent — the
+        # synthesised consensus is authoritative.
+        if (
+            not is_single_agent
+            and (
+                not consensus
+                or not isinstance(consensus, dict)
+                or not consensus.get("repos")
+            )
+        ):
             logger.info(
                 "Consensus: null/empty consensus after Round %s, "
                 "retrying with explicit instruction",
@@ -13323,7 +13395,10 @@ class ContainerOrchestrator:
                 )
             }
 
-        if not _has_repos(consensus):
+        # P-G.5 方案 C: single-agent has a synthesised consensus dict
+        # which may carry empty ``repos`` (e.g. no deployable template);
+        # skip the multi-layer fallback that would clobber it.
+        if not is_single_agent and not _has_repos(consensus):
             # Try: manager_data.consensus (Round 2 may have it)
             r2_consensus = manager_data.get("consensus") if manager_data else None
             if _has_repos(r2_consensus):
@@ -13339,7 +13414,9 @@ class ContainerOrchestrator:
                     "top-level keys",
                 )
 
-        if not consensus or not isinstance(consensus, dict):
+        if not is_single_agent and (
+            not consensus or not isinstance(consensus, dict)
+        ):
             logger.warning(
                 "Consensus: no final consensus produced. "
                 "manager_data keys: %s, consensus type: %s",
@@ -14307,7 +14384,12 @@ class ContainerOrchestrator:
         # ── Round 4.5a: Fast reject ────────────────────────────
         # Quick sanity check: boundary violations, interface breaks,
         # tech stack swaps.  Runs on all rounds.
-        if agent_plans_data:
+        # P-G.5 方案 C: single-agent has no peer to break contracts
+        # with, and consensus["api_contracts"] is empty — skip the
+        # cross-agent reject loop entirely. (The LLM check would only
+        # waste tokens; the code-level boundary check also no-ops
+        # because deployable_cats < 2 for a single template.)
+        if agent_plans_data and not is_single_agent:
             # Step 1: Code-level boundary check (authoritative)
             _code_issues = _fast_reject_check(
                 agent_plans_data, consensus, config_map,
@@ -15956,262 +16038,51 @@ class ContainerOrchestrator:
                 )
             return boards, raw
 
-        # ── P-G.5 follow-up: tool-use planning (lookup_skills + submit_plan)
+        # ── P-G.5 方案 C revert ───────────────────────────────────
         #
-        # The single-agent fast-path historically ran a plain-text LLM
-        # call and parsed the JSON block from text. To let single-agent
-        # rounds populate ``repos[].skills`` the same way the multi-agent
-        # consensus path does (R4), we now run a multi-turn tool loop
-        # mirroring ``_run_consensus._call_agent_plan_tool``:
-        #   - ``lookup_skills`` (0+ times): catalog discovery
-        #   - ``submit_plan`` (once, terminal): structured plan return
-        #
-        # The result is wrapped as ``{success, output_text}`` so that
-        # the existing ``_results_to_boards`` downstream parser (which
-        # calls ``_parse_plan_output`` on ``output_text``) keeps working
-        # without changes.
-        _plan_tool_local = _make_submit_plan_tool()
-        _lookup_skills_tool_local = _make_lookup_skills_tool()
-        # api_client captured for catalog lookups inside the closure
-        _api_client_for_lookup = self.api_client
-
+        # The earlier P-G.5 hotfix (927f765e) added a multi-turn
+        # tool_use loop here so single-agent rounds could call
+        # ``lookup_skills`` + ``submit_plan``. Plan C deprecates that
+        # path entirely: ``_run_consensus`` now handles single-agent
+        # rounds (R1/R2/R3 skipped, R4 unchanged) and is the single
+        # producer of ``consensus_plans``. ``_run_planning_phase`` is
+        # only reached if consensus aborted before producing plans —
+        # in which case we should surface that as a deployment error,
+        # not silently spend more tokens. The closure below is a
+        # no-op stub kept so callers still get a structured failure
+        # result without taking on a second LLM call.
         async def _call_planning_llm(prompt: str) -> dict:
-            """Call LLM via Anthropic SDK with lookup_skills + submit_plan tools.
-
-            Multi-turn loop (max 10 iterations). Falls back to plain-text
-            mode if the LLM never emits ``submit_plan`` (preserves prior
-            behaviour for models that can't tool-use this prompt shape).
-
-            Returns dict with keys: success, output_text, error.
-            ``output_text`` carries the plan JSON so downstream
-            ``_parse_plan_output`` reads it back unchanged.
+            """Deprecated stub — kept only so the dead fallback path
+            (``elif enable_planning and ready_agents and work_nodes``)
+            returns an explicit failure shape instead of crashing.
+            See P-G.5 方案 C: ``_run_consensus`` is now the single
+            plan producer for both single- and multi-agent rounds.
             """
-            try:
-                import anthropic
+            logger.warning(
+                "[P-G.5 C] _run_planning_phase fallback was hit but "
+                "consensus_plans should have populated. Treating as "
+                "no-op; the round will continue without these plans.",
+            )
+            return {
+                "success": False,
+                "output_text": "",
+                "error": (
+                    "P-G.5 C: _run_planning_phase is deprecated; "
+                    "single-agent rounds should obtain plans via "
+                    "_run_consensus R4."
+                ),
+            }
 
-                base_url = llm_config.get("anthropic_base_url", "")
-                api_key = llm_config.get("anthropic_api_key", "")
-                model = llm_config.get("model", "")
-
-                if not base_url or not api_key or not model:
-                    return {
-                        "success": False,
-                        "output_text": "",
-                        "error": "LLM config incomplete for planning",
-                    }
-
-                client = anthropic.AsyncAnthropic(
-                    base_url=base_url, api_key=api_key,
-                )
-                MAX_ITERATIONS = 10
-                schema_retries_left = 3
-                messages: list[dict] = [
-                    {"role": "user", "content": prompt},
-                ]
-                system_prompt = (
-                    "你是 agent planner。先用 lookup_skills 工具查 catalog,"
-                    "再调用 submit_plan 提交结构化的执行计划。"
-                )
-
-                last_text = ""
-
-                for iteration in range(MAX_ITERATIONS):
-                    resp = await asyncio.wait_for(
-                        client.messages.create(
-                            model=model,
-                            max_tokens=8192,
-                            system=system_prompt,
-                            tools=[
-                                _lookup_skills_tool_local,
-                                _plan_tool_local,
-                            ],
-                            tool_choice={"type": "auto"},
-                            messages=messages,
-                        ),
-                        timeout=180,
-                    )
-
-                    tool_uses = [
-                        b for b in resp.content if b.type == "tool_use"
-                    ]
-                    # Capture any text in case the LLM falls back to text.
-                    text_blocks = [
-                        b.text for b in resp.content if b.type == "text"
-                    ]
-                    if text_blocks:
-                        last_text = " ".join(text_blocks)
-
-                    if not tool_uses:
-                        # No tool_use — if we got text, treat as plain
-                        # plan output for the legacy text parser.
-                        if last_text.strip():
-                            return {
-                                "success": True,
-                                "output_text": last_text,
-                                "error": "",
-                            }
-                        # No text either — nudge once, then bail.
-                        messages.append({
-                            "role": "assistant",
-                            "content": list(resp.content),
-                        })
-                        messages.append({
-                            "role": "user",
-                            "content": (
-                                "请使用 lookup_skills 查 catalog,"
-                                "然后调用 submit_plan 提交执行计划。"
-                            ),
-                        })
-                        continue
-
-                    messages.append({
-                        "role": "assistant",
-                        "content": list(resp.content),
-                    })
-
-                    tool_results: list[dict] = []
-                    submit_plan_data: dict | None = None
-                    for block in tool_uses:
-                        data = block.input
-                        if isinstance(data, str):
-                            try:
-                                data = json.loads(data)
-                            except (json.JSONDecodeError, ValueError):
-                                data = {}
-                        if block.name == "lookup_skills":
-                            try:
-                                q = (
-                                    data.get("query", "")
-                                    if isinstance(data, dict) else ""
-                                )
-                                items = _run_lookup_skills(
-                                    api_client=_api_client_for_lookup,
-                                    query=str(q),
-                                )
-                                tool_results.append({
-                                    "type": "tool_result",
-                                    "tool_use_id": block.id,
-                                    "content": json.dumps(
-                                        {
-                                            "count": len(items),
-                                            "items": items,
-                                        },
-                                        ensure_ascii=False,
-                                    ),
-                                })
-                            except Exception as _lex:
-                                logger.exception(
-                                    "[SingleAgentPlan] lookup_skills "
-                                    "failed: %r", _lex,
-                                )
-                                tool_results.append({
-                                    "type": "tool_result",
-                                    "tool_use_id": block.id,
-                                    "content": json.dumps(
-                                        {"error": str(_lex)}
-                                    ),
-                                    "is_error": True,
-                                })
-                        elif block.name == "submit_plan":
-                            submit_plan_data = (
-                                _unwrap_tool_input(data)
-                                if isinstance(data, dict) else None
-                            )
-                        else:
-                            logger.warning(
-                                "[SingleAgentPlan] unknown tool %r",
-                                block.name,
-                            )
-
-                    if tool_results and submit_plan_data is None:
-                        # Only lookup_skills calls so far — feed the
-                        # results back and continue the loop.
-                        messages.append({
-                            "role": "user",
-                            "content": tool_results,
-                        })
-                        continue
-
-                    if submit_plan_data is not None:
-                        sts = submit_plan_data.get("subtasks")
-                        valid = (
-                            isinstance(sts, list)
-                            and all(isinstance(s, dict) for s in sts)
-                            and len(sts) > 0
-                        )
-                        if valid:
-                            # Wrap plan dict as text so _parse_plan_output
-                            # in _results_to_boards picks it up unchanged.
-                            return {
-                                "success": True,
-                                "output_text": json.dumps(
-                                    submit_plan_data,
-                                    ensure_ascii=False,
-                                ),
-                                "error": "",
-                            }
-                        # Schema-invalid: retry within budget. Match the
-                        # consensus path's tool_result-on-error contract
-                        # so Anthropic API doesn't 400 on next turn.
-                        schema_retries_left -= 1
-                        if schema_retries_left <= 0:
-                            logger.warning(
-                                "[SingleAgentPlan] schema-invalid "
-                                "submit_plan, no retries left",
-                            )
-                            return {
-                                "success": False,
-                                "output_text": "",
-                                "error": "submit_plan schema invalid",
-                            }
-                        submit_plan_block = next(
-                            (
-                                b for b in tool_uses
-                                if b.name == "submit_plan"
-                            ),
-                            None,
-                        )
-                        if submit_plan_block is not None:
-                            tool_results.append({
-                                "type": "tool_result",
-                                "tool_use_id": submit_plan_block.id,
-                                "content": (
-                                    "subtasks 必须是 list-of-dict 且非空。"
-                                    "请重新调用 submit_plan,确保 subtasks "
-                                    "是非空的对象数组。"
-                                ),
-                                "is_error": True,
-                            })
-                        messages.append({
-                            "role": "user",
-                            "content": tool_results,
-                        })
-                        continue
-
-                logger.warning(
-                    "[SingleAgentPlan] max iterations reached without "
-                    "submit_plan; falling back to last text (%d chars)",
-                    len(last_text),
-                )
-                if last_text.strip():
-                    return {
-                        "success": True,
-                        "output_text": last_text,
-                        "error": "",
-                    }
-                return {
-                    "success": False,
-                    "output_text": "",
-                    "error": "max iterations without submit_plan",
-                }
-            except Exception as exc:
-                logger.warning("Planning LLM call failed: %s", exc)
-                return {
-                    "success": False,
-                    "output_text": "",
-                    "error": str(exc),
-                }
-
+        # Historical note: the body that used to live here ran a
+        # multi-turn ``lookup_skills`` + ``submit_plan`` tool loop
+        # (P-G.5 hotfix 927f765e). It has been removed because
+        # ``_run_consensus`` now runs that loop for both single- and
+        # multi-agent rounds (P-G.5 方案 C). If you reach this point in
+        # the source it means you are reading the dead fallback path —
+        # the live producer is ``_run_consensus._call_agent_plan_tool``
+        # near the R4 section. Reinstating the per-agent LLM call here
+        # would re-introduce the architectural asymmetry that this
+        # refactor removed.
         # ==============================================================
         # Round 1: Independent draft plans
         # ==============================================================

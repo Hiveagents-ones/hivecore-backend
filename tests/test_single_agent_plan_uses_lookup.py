@@ -1,53 +1,76 @@
-"""P-G.5 follow-up: single-agent fast-path must also run the
-lookup_skills + submit_plan tool loop.
+"""P-G.5 方案 C: ``_run_consensus`` is the single producer of plans.
 
-Background: ``_run_consensus`` (multi-agent path) already runs the R4
-multi-turn loop via ``_call_agent_plan_tool``. When the round only has
-one agent and consensus is skipped, the orchestrator falls back to
-``_run_planning_phase``. Prior to this change, that fallback used a
-pure-text LLM call (``_call_planning_llm``) and could not invoke
-``lookup_skills`` — meaning single-agent rounds never populated
-``repos[].skills`` from the catalog.
+Background: P-G.5 hotfix (927f765e) added a lookup_skills+submit_plan
+tool loop inside ``_run_planning_phase._call_planning_llm`` so the
+single-agent fast-path could populate ``repos[].skills``. Plan C
+deprecates that path: ``_run_consensus`` now handles single-agent
+rounds too (R1/R2/R3 skipped, R4 unchanged), so the per-agent LLM
+call inside ``_run_planning_phase`` is no longer needed and has
+been reverted to a no-op stub.
 
-These tests assert that:
-1. The single-agent path now wires the LLM call with both tools.
-2. The shared tool schemas exist at module level so both paths use
-   the same source of truth.
+These tests now assert the new invariants:
+1. ``_run_consensus`` lets single-agent rounds reach R4 (it does
+   not short-circuit when ``len(unique_agents) < 2``).
+2. ``_call_planning_llm`` inside ``_run_planning_phase`` is the
+   deprecated stub — no LLM call, no tool loop.
+3. The shared tool schemas remain at module level so the single
+   producer (``_run_consensus._call_agent_plan_tool``) keeps using
+   them.
 """
 
 import inspect
 
 
-def test_run_planning_phase_uses_lookup_skills_tool():
-    """The single-agent ``_call_planning_llm`` closure must reference
-    ``lookup_skills`` + ``submit_plan`` tools (P-G.5 follow-up).
+def test_run_consensus_handles_single_agent():
+    """``_run_consensus`` no longer short-circuits when there is only
+    one agent. R1/R2/R3 are skipped and R4 is run so the plan dict
+    populates ``repos[].skills`` for Phase B.2-skills.
     """
     from orchestration.container_orchestrator import ContainerOrchestrator
     src = inspect.getsource(ContainerOrchestrator)
-    # Locate _run_planning_phase body.
+    idx = src.find('async def _run_consensus')
+    assert idx != -1, '_run_consensus not found'
+    # Look for the synthesised-consensus marker that Plan C added.
+    body = src[idx:idx + 200_000]
+    assert 'is_single_agent' in body, (
+        '_run_consensus should branch on is_single_agent (Plan C)'
+    )
+    assert '_auto_partition_repos(unique_agents)' in body, (
+        'single-agent path must synthesise consensus repos via '
+        '_auto_partition_repos so R4 still gets a project_spec'
+    )
+    # The old ``return None, None`` short-circuit at len < 2 must be
+    # gone — instead the function falls through to R4.
+    # We allow ``return None, None`` for other reasons (e.g. failed
+    # LLM call); we just assert the specific len-check guard is gone.
+    assert 'if len(unique_agents) < 2:\n            return None, None' not in body, (
+        'len(unique_agents) < 2 short-circuit must be removed (Plan C)'
+    )
+
+
+def test_call_planning_llm_is_deprecated_stub():
+    """The per-agent LLM call inside ``_run_planning_phase`` has been
+    reverted to a no-op stub. The live producer is
+    ``_run_consensus._call_agent_plan_tool`` (Plan C).
+    """
+    from orchestration.container_orchestrator import ContainerOrchestrator
+    src = inspect.getsource(ContainerOrchestrator)
     idx = src.find('async def _run_planning_phase')
     assert idx != -1, '_run_planning_phase not found'
-    # Find the single-agent log line as an anchor — the tool loop must
-    # be wired before this point so the boards record the new plan.
-    log_idx = src.find('Plan: %d subtasks', idx)
-    assert log_idx != -1, (
-        'single-agent "Plan: %d subtasks" log marker not found'
-    )
-    # Inspect a generous window around _call_planning_llm — the tool
-    # loop should sit in or near this closure.
     window_start = src.find('async def _call_planning_llm', idx)
-    assert window_start != -1, '_call_planning_llm closure not found'
-    window_end = window_start + 8000
-    window = src[window_start:window_end]
-    assert 'lookup_skills' in window, (
-        '_call_planning_llm must reference the lookup_skills tool '
-        '(single-agent path should discover catalog like multi-agent)'
+    assert window_start != -1, '_call_planning_llm stub not found'
+    # The stub body should be small — no anthropic SDK call inside.
+    window = src[window_start:window_start + 2000]
+    assert 'anthropic.AsyncAnthropic' not in window, (
+        '_call_planning_llm must NOT instantiate Anthropic client '
+        '(Plan C: single-agent plans come from _run_consensus R4)'
     )
-    assert 'submit_plan' in window or 'tools=' in window, (
-        '_call_planning_llm must pass tools to LLM for tool_use mode'
+    assert 'client.messages.create' not in window, (
+        '_call_planning_llm must NOT call messages.create '
+        '(Plan C: dead fallback path)'
     )
-    assert 'tool_use' in window or 'tool_result' in window, (
-        '_call_planning_llm must handle the multi-turn tool_use loop'
+    assert 'deprecated' in window.lower() or 'P-G.5' in window, (
+        '_call_planning_llm should document that it is deprecated'
     )
 
 

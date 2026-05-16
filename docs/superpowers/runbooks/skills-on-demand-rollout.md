@@ -434,3 +434,31 @@ No `_start_mcp_agent returned None` and no `claude exit code 1` in the new round
 
 - backend `df09d907` fix(orchestration): stop polluting Claude settings.json + drop dead MCP agent
 - deploy  `993b787`  fix(agent): tolerate malformed MCP_CONFIG in start.sh
+
+## P-G.5 方案 C — 架构对称 2026-05-16
+
+**改动**: single-agent round 不再走独立 fast-path,统一接入 `_run_consensus`:R1/R2/R3 在 single-agent 时 skip,R4 不变(`_call_agent_plan_tool` 用 lookup_skills + submit_plan tool loop)。废弃 `_run_planning_phase` 内的 LLM call(P-G.5 hotfix 927f765e 的 partial revert — `_call_planning_llm` 现在是 no-op stub,记 warning 后返回 `{success: False}`)。
+
+**架构后果**: `consensus_plans: dict[aid, plan_dict]` 现在是 single-agent 和 multi-agent round **统一的 plan 来源**。Phase B.2-skills `_split_skill_sources(consensus_plans or {})` 不再因 single-agent 路径丢 dict 而拿不到 `repos[].skills`。
+
+**diff 范围**:
+- `_run_consensus` 入口:`len(work_nodes) < 2` 短路改成 `not work_nodes`(允许 1-req round 也走 R4)。
+- `_run_consensus` 内:`len(unique_agents) < 2` 短路改成"合成 consensus(`_auto_partition_repos` + `_sanitize_repos_for_java`)+ 跳过 R1/R2/R3 + 直接进 R4"。
+- R1 gather / R2 manager LLM / R2 fallback / Unified retry / Multi-layer fallback / null-consensus return:都加 `if not is_single_agent:` 守卫。
+- R4.5a fast-reject(LLM call):single-agent skip(无 cross-agent contract)。
+- `_execute_task_graph` 调用方:`if len(work_nodes) > 1` → `if work_nodes`(2 处:non-incremental + incremental fix round)。
+- `_run_planning_phase` 内的 `_call_planning_llm`:删除 ~230 行 multi-turn tool loop,改成 4 行 no-op stub。
+
+**测试**:
+- 新增 `test_phase_b2_two_branch.py::test_single_agent_run_consensus_returns_plan_dict`:mock Anthropic SDK,验证 single-agent 输入 → `_run_consensus` 返回 non-None plans,plans 内含 `repos[].skills`(source=create)。
+- 重写 `test_single_agent_plan_uses_lookup.py`:旧测试断言 `_call_planning_llm` 有 tool loop;新测试断言 `_run_consensus` 有 `is_single_agent` 分支 + `_call_planning_llm` 是 deprecated stub。
+- 更新 `warning_audit_upgrade_test.py::test_single_node_no_longer_short_circuits`:旧测试期待 `(None, None)`;新测试期待 hard-stop RuntimeError(因为 config-missing 检查现在先于 work_nodes 短路)。
+- 总计 4 个测试套件 13 passed(consensus / warning_audit / phase_b2 / single_agent_plan_uses_lookup);`test_no_conflict_flow` / `test_conflict_flow` pre-existing 失败(mock 把所有 tool call 都回 submit_consensus,与本改动无关)。
+
+**Bundle**: TBD(待 staging 部署验证)
+
+**待验证 success criterion**:
+1. ECI 日志看到 `[P-G.5 C] single-agent round: synthesised consensus with N repo(s), skipping R1/R2/R3`。
+2. `[P-G.5] R4 skill sources: N agents asked catalog, M create specs` 至少 N+M > 0(LLM 用 lookup_skills + 填 repos[].skills 真实穿到 Phase B.2-skills)。
+3. `lookup_skills` HTTP call 出现(像 `GET /api/v1/skills/?search=django&page_size=50`)。
+4. 最理想:SkillProposal row 创建,proposed_skills 或 auto_created_skills 非空。
