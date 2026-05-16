@@ -433,11 +433,23 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         conversation_id = request.data.get("conversation_id")
 
         if not selections:
-            from core._exceptions import BusinessError
             raise BusinessError(4990003)  # SYS: resource not found
 
         # Get tenant from request (for Metaso agents)
         tenant = getattr(request, 'tenant', None)
+
+        # Balance gate: block team confirmation for insufficient-balance tenants
+        # so they get the PricingModal at button-click instead of getting stuck
+        # in phase=working/status=draft after the execute call later rejects.
+        # Mirrors execution/views.py:503-515.
+        if tenant:
+            from tenants.guards import check_credits_balance
+            can, _ = check_credits_balance(tenant)
+            if not can:
+                raise BusinessError(
+                    4050003,
+                    params={"balance": str(tenant.credits_balance)},
+                )
 
         created_agents = []
         team_members = []
