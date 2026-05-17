@@ -1,5 +1,5 @@
 import os
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 
 import pytest
 from execution.models import SkillRelease
@@ -46,3 +46,36 @@ def test_agent_embedding_config_falls_back_to_dashscope_env():
             cfg = _get_embedding_config()
             assert cfg['model'] == 'text-embedding-v4'
             assert 'dashscope' in cfg['base_url'] or cfg['base_url'].endswith('/v1')
+
+
+def test_embed_query_text_sync_returns_vector(monkeypatch):
+    """embed_query_text_sync calls DashScope HTTP API and returns the vector."""
+    fake_resp = MagicMock()
+    fake_resp.json.return_value = {
+        'data': [{'embedding': [0.1] * 2048, 'index': 0}],
+    }
+    fake_resp.raise_for_status = lambda: None
+
+    monkeypatch.setattr('requests.post', lambda *a, **kw: fake_resp)
+    monkeypatch.setattr(
+        'execution.services.skill_embedding._get_embedding_endpoint',
+        lambda: ('https://example.test/v1', 'sk-test', 'text-embedding-v4'),
+    )
+
+    from execution.services.skill_embedding import embed_query_text_sync
+    vec = embed_query_text_sync(
+        name='django-rest-helpers',
+        description_short='Use when building Django REST APIs.',
+    )
+    assert len(vec) == 2048
+    assert vec[0] == 0.1
+
+
+def test_search_similar_skills_sync_empty_candidates_short_circuits():
+    """search_similar_skills_sync returns [] without DB call when no candidates."""
+    from execution.services.skill_embedding import search_similar_skills_sync
+    out = search_similar_skills_sync(
+        query_embedding=[0.0] * 2048,
+        candidate_doc_ids=[],
+    )
+    assert out == []
