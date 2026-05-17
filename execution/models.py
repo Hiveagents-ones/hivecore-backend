@@ -1647,3 +1647,125 @@ class SkillCreatorSession(models.Model):
     class Meta:
         ordering = ['-created_at']
         indexes = [models.Index(fields=['user', 'status'])]
+
+
+class SkillTestScenario(models.Model):
+    """A test scenario for evaluating a skill (Roadmap 阶段 2 G2).
+
+    Each :class:`SkillRelease` may have multiple named scenarios; each
+    scenario is exercised by the 3-attempt protocol implemented by
+    :class:`SkillTestRun` rows.
+    """
+
+    skill_release = models.ForeignKey(
+        SkillRelease, on_delete=models.CASCADE,
+        related_name='test_scenarios',
+    )
+    scenario_name = models.CharField(max_length=128, db_index=True)
+    prompt = models.TextField(
+        help_text='User-facing prompt that the test agent receives.',
+    )
+    expected_keywords = models.JSONField(
+        default=list,
+        help_text='List of expected substrings in the agent output (judge hint).',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = [('skill_release', 'scenario_name')]
+
+
+class SkillTestRun(models.Model):
+    """One execution of a SkillTestScenario inside skill-test ECI (G1+G2).
+
+    Up to 3 runs per scenario form the protocol; LLM judge scores each
+    run's output for downstream Wizard pass/fail logic.
+    """
+
+    class Status(models.TextChoices):
+        QUEUED = 'queued', 'Queued'
+        RUNNING = 'running', 'Running'
+        COMPLETED = 'completed', 'Completed'
+        FAILED = 'failed', 'Failed'
+
+    scenario = models.ForeignKey(
+        SkillTestScenario, on_delete=models.CASCADE,
+        related_name='runs',
+    )
+    attempt_index = models.PositiveSmallIntegerField(
+        help_text='0-2 for the 3-attempt protocol.',
+    )
+    status = models.CharField(
+        max_length=16, choices=Status.choices,
+        default=Status.QUEUED, db_index=True,
+    )
+    eci_container_id = models.CharField(max_length=128, blank=True, default='')
+    output = models.TextField(blank=True, default='')
+    error = models.TextField(blank=True, default='')
+    llm_score = models.FloatField(null=True, blank=True)
+    llm_reason = models.TextField(blank=True, default='')
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        unique_together = [('scenario', 'attempt_index')]
+        indexes = [models.Index(fields=['status'])]
+
+
+class SkillAdoptionRecord(models.Model):
+    """Per-round audit of which skills loaded onto which agents (G3).
+
+    Written at agent-init time when the composer pushes a skill into a
+    sidecar; the ``was_helpful`` column stays NULL until the daily LLM
+    judge batch evaluates the round's transcript.
+    """
+
+    skill_release = models.ForeignKey(
+        SkillRelease, on_delete=models.CASCADE,
+        related_name='adoption_records',
+    )
+    project = models.ForeignKey(
+        'api.Project', on_delete=models.CASCADE,
+        related_name='skill_adoption_records',
+    )
+    round_seq = models.PositiveIntegerField()
+    agent_runtime_id = models.CharField(max_length=128, db_index=True)
+    was_helpful = models.BooleanField(
+        null=True,
+        help_text='NULL until evaluated by daily LLM batch.',
+    )
+    invocation_count = models.PositiveIntegerField(
+        default=0,
+        help_text='Times agent referenced this skill (simplified: =1 on load).',
+    )
+    recorded_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['skill_release', 'recorded_at']),
+            models.Index(fields=['project', 'round_seq']),
+        ]
+
+
+class SkillDailyMetric(models.Model):
+    """Daily rollup of adoption + LLM-judge scoring (G3 cold-start D4)."""
+
+    skill_release = models.ForeignKey(
+        SkillRelease, on_delete=models.CASCADE,
+        related_name='daily_metrics',
+    )
+    date = models.DateField(db_index=True)
+    invocation_count = models.PositiveIntegerField(default=0)
+    helpful_count = models.PositiveIntegerField(default=0)
+    llm_quality_score = models.FloatField(
+        null=True,
+        help_text='LLM-judge aggregate score over the day.',
+    )
+    common_failure_modes = models.JSONField(
+        default=list,
+        help_text='Top failure descriptions from LLM batch judge.',
+    )
+
+    class Meta:
+        unique_together = [('skill_release', 'date')]
+        indexes = [models.Index(fields=['date', 'skill_release'])]

@@ -32,6 +32,7 @@ from .views import (
     UserAssistantView,
 )
 from .views_push_subscriptions import PushSubscriptionViewSet
+from .views_skill_assembly import SkillAssemblyViewSet
 from .views_skill_creator import SkillCreatorViewSet
 from .views_skill_grants import ProjectSkillGrantViewSet
 from .views_skill_proposal import SkillProposalViewSet
@@ -140,5 +141,27 @@ urlpatterns += [
         "projects/<int:project_id>/skill-grants/",
         ProjectSkillGrantViewSet.as_view({"get": "list"}),
         name="project-skill-grants",
+    ),
+]
+
+# Skill Assembly API 套 4 (Roadmap §3.2 装配阶段).
+# Three project-scoped POST actions that share the SkillAssemblyViewSet.
+# Mounted explicitly (not via DefaultRouter) so they can keep the
+# project-id-based URL shape used by the rest of project-scoped endpoints.
+urlpatterns += [
+    path(
+        "projects/<int:pk>/recommend-skills/",
+        SkillAssemblyViewSet.as_view({"post": "recommend"}),
+        name="project-recommend-skills",
+    ),
+    path(
+        "projects/<int:pk>/preview-assembly/",
+        SkillAssemblyViewSet.as_view({"post": "preview"}),
+        name="project-preview-assembly",
+    ),
+    path(
+        "projects/<int:pk>/confirm-skills/",
+        SkillAssemblyViewSet.as_view({"post": "confirm"}),
+        name="project-confirm-skills",
     ),
 ]
