@@ -1,18 +1,20 @@
 """装配器：从 Preset 产出 AssemblyOutput。
 
-阶段 1 仅支持 persona / persona_modifier / workflow / knowledge 四类的装配，
-满足"4 个 legacy template 等价复刻"。其余 4 类（tools/gates/memory/collaboration）
-在后续阶段添加，此处不做。
+阶段 1 仅支持 persona / persona_modifier / workflow / knowledge 四类的装配。
+阶段 2 G4 扩展为 8 类全量装配：tools (MCP servers) / gates (hooks) /
+memory (memory_config) / collaboration (collaboration_config)。新行为由
+``settings.COMPOSER_FULL_ASSEMBLY``（默认 True）控制，可回退到阶段 1。
 """
 from __future__ import annotations
 
 from typing import Mapping
 
 from orchestration.composer.models import (
-    AgentBody, AssemblyOutput, KnowledgeSkill,
-    PersonaSkill, PersonaModifierSkill, Preset, SkillBase,
-    WorkflowSkill,
+    AgentBody, AssemblyOutput, CollaborationSkill, GatesSkill, KnowledgeSkill,
+    MemorySkill, PersonaSkill, PersonaModifierSkill, Preset, SkillBase,
+    ToolsSkill, WorkflowSkill,
 )
+from orchestration.composer.skill_conflict import ConflictWarning
 from orchestration.composer.skill_registry import SkillRegistry
 
 
@@ -54,8 +56,9 @@ class Composer:
     def assemble(self, preset: Preset) -> AssemblyOutput:
         """装配 Preset 为 AssemblyOutput。
 
-        只处理 persona / persona_modifier / workflow / knowledge 四类；
-        tools / gates / memory / collaboration 静默跳过（阶段 3+ 实装）。
+        阶段 2 G4：8 类 skill 全量 dispatch（tools/gates/memory/collaboration
+        + 原有 persona/persona_modifier/workflow/knowledge）。``settings``
+        中 ``COMPOSER_FULL_ASSEMBLY=False`` 时回退到阶段 1 行为。
 
         Args:
             preset (`Preset`):
@@ -65,17 +68,32 @@ class Composer:
             `AssemblyOutput`:
                 装配产物
         """
-        body = AgentBody.for_tier(preset.body_tier)  # noqa: F841  保留供后续阶段使用
-        warnings: list[str] = []
+        # 阶段 2 G4: feature flag —— 关闭后只走 persona/workflow/knowledge 老路径
+        try:
+            from django.conf import settings
+            full_assembly = getattr(settings, 'COMPOSER_FULL_ASSEMBLY', True)
+        except Exception:
+            # Django 未配置时（如纯单测环境）默认走全量装配
+            full_assembly = True
+
+        body = AgentBody.for_tier(preset.body_tier)
+        warnings: list = []
         persona_chunks: list[str] = []
         workflow_chunks: list[str] = []
         knowledge_chunks: list[str] = []
         skill_files: dict[str, str] = {}
+        mcp_servers: dict[str, dict] = {}
+        hooks: dict[str, list[dict]] = {}
+        memory_config: dict = {}
+        collaboration_config: dict = {}
 
         for sid in preset.skill_ids:
             skill = self._resolve(sid)
             if skill is None:
-                warnings.append(f"skill_id not resolvable: {sid}")
+                warnings.append(ConflictWarning(
+                    code='unresolved',
+                    message=f'skill_id not resolvable: {sid}',
+                ))
                 continue
 
             if isinstance(skill, (PersonaSkill, PersonaModifierSkill)):
@@ -87,7 +105,43 @@ class Composer:
                 skill_files[f"{skill.skill_id}/SKILL.md"] = _render(
                     skill.skill_md, role=preset.role,
                 )
-            # tools / gates / memory / collaboration：阶段 3+ 实装，此处静默跳过
+            elif isinstance(skill, ToolsSkill):
+                # 阶段 2 G4: MCP servers dispatch
+                if not full_assembly:
+                    continue
+                for srv_name, srv_cfg in (skill.mcp_servers or {}).items():
+                    if srv_name in mcp_servers:
+                        warnings.append(ConflictWarning(
+                            code='duplicate_mcp_server',
+                            message=(
+                                f'MCP server {srv_name} overridden by '
+                                f'{skill.skill_id}'
+                            ),
+                            related=[skill.skill_id],
+                        ))
+                    mcp_servers[srv_name] = srv_cfg
+            elif isinstance(skill, GatesSkill):
+                # 阶段 2 G4: hooks dispatch（同时把 skill 自身 hooks 累加到产物）
+                if not full_assembly:
+                    continue
+                for event, hook_list in (skill.hooks or {}).items():
+                    if event in hooks and hooks[event]:
+                        warnings.append(ConflictWarning(
+                            code='hook_event_overlap',
+                            message=(
+                                f'event {event} has hooks from multiple skills'
+                            ),
+                            related=[skill.skill_id],
+                        ))
+                    hooks.setdefault(event, []).extend(hook_list)
+            elif isinstance(skill, MemorySkill):
+                if not full_assembly:
+                    continue
+                memory_config.update(skill.memory_config or {})
+            elif isinstance(skill, CollaborationSkill):
+                if not full_assembly:
+                    continue
+                collaboration_config.update(skill.collaboration_config or {})
 
         system_prompt = "\n".join(c for c in persona_chunks if c)
         claude_md_parts = [
@@ -97,11 +151,20 @@ class Composer:
         ]
         claude_md = "\n".join(claude_md_parts)
 
+        # 跨 skill 冲突检测 (阶段 2 G6)
+        if full_assembly:
+            resolved_skills = [self._resolve(sid) for sid in preset.skill_ids]
+            resolved_skills = [s for s in resolved_skills if s is not None]
+            from .skill_conflict import detect_cross_skill_conflicts
+            warnings.extend(detect_cross_skill_conflicts(resolved_skills, body))
+
         return AssemblyOutput(
             claude_md=claude_md,
             skill_files=skill_files,
-            mcp_servers={},
-            hooks={},
+            mcp_servers=mcp_servers,
+            hooks=hooks,
+            memory_config=memory_config,
+            collaboration_config=collaboration_config,
             system_prompt=system_prompt,
             warnings=warnings,
         )

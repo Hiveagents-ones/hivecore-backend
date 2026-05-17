@@ -290,6 +290,13 @@ SKILL_EVALUATION_ENABLED = (
 SkillRelease stays in experimental tier indefinitely; operator can
 promote manually."""
 
+COMPOSER_FULL_ASSEMBLY = (
+    os.environ.get('COMPOSER_FULL_ASSEMBLY', 'true').lower() != 'false'
+)
+"""When True (default), Composer.assemble dispatches all 8 skill categories
+including tools / gates / memory / collaboration. Set False to fall back
+to 阶段 1 behavior."""
+
 # SiliconFlow Embedding Model for Agent Profile vectorization
 SILICONFLOW_EMBEDDING_MODEL = os.environ.get(
     'SILICONFLOW_EMBEDDING_MODEL',
