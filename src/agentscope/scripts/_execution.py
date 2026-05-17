@@ -755,7 +755,6 @@ async def _process_requirement_parallel(
     serve_url: str | None = None,
     http_server_available: bool = False,
     observer: Any = None,
-    project_context: Any = None,  # roadmap 阶段一-四: EnhancedProjectContext
 ) -> RequirementResult:
     """Process a single requirement (can be run in parallel).
 
@@ -996,28 +995,6 @@ async def _process_requirement_parallel(
             total = max(len(crit), 1)
             pass_ratio = passed_count / total
             overall_passed = qa_report.get("overall_pass", passed_count == total)
-
-            # roadmap 阶段二+四: 依赖验证 + 结构化反馈
-            # 失败时把结构化报告并入下轮 feedback_map[rid],让 LLM 看到具体 issue。
-            if project_context is not None and not overall_passed:
-                try:
-                    round_feedback = project_context.generate_round_feedback(
-                        requirement_id=rid,
-                        round_index=round_idx,
-                        blueprint=blueprint,
-                    )
-                    extra_feedback = round_feedback.build_feedback_prompt(max_issues=10)
-                    if extra_feedback:
-                        prev = feedback_map.get(rid, "")
-                        feedback_map[rid] = (
-                            (prev + "\n\n" if prev else "")
-                            + "## 自动验证报告(roadmap 阶段二/四)\n"
-                            + extra_feedback
-                        )
-                except Exception as exc:  # noqa: BLE001
-                    observer.ctx.logger.warning(
-                        f"[ProjectContext] generate_round_feedback failed: {exc}"
-                    )
 
             return RequirementResult(
                 rid=rid,
@@ -1566,14 +1543,6 @@ async def run_execution(
             if contract_text:
                 contextual_notes = contract_text + "\n\n" + contextual_notes if contextual_notes else contract_text
                 observer.on_architecture_complete(len(architecture_contract.get("api_endpoints", [])))
-            # roadmap 阶段三: 注册架构契约,使 ContractValidator 可用
-            if project_context is not None:
-                try:
-                    project_context.register_contract(architecture_contract)
-                except Exception as exc:  # noqa: BLE001
-                    observer.ctx.logger.warning(
-                        f"[ProjectContext] register_contract failed: {exc}"
-                    )
 
     # Generate unified code skeleton for shared modules
     # Include scaffold files for Agent to create
@@ -1768,7 +1737,6 @@ async def run_execution(
                         serve_url=serve_url,
                         http_server_available=http_server_available,
                         observer=observer,
-                        project_context=project_context,
                     )
                 else:
                     observer.ctx.logger.info(
@@ -1809,7 +1777,6 @@ async def run_execution(
                             serve_url=serve_url,
                             http_server_available=http_server_available,
                             observer=observer,
-                            project_context=project_context,
                         )
                         batch_results.append(result)
 
@@ -2307,17 +2274,6 @@ async def run_execution(
                         from ._code_context import register_generated_files
                         register_generated_files(project_memory, files_list, rid)
 
-                    # roadmap 阶段一: 文件注册到 EnhancedProjectContext (含 import/export metadata)
-                    if project_context is not None and files_list:
-                        try:
-                            project_context.register_files_batch(
-                                files_list, created_by=f"{rid}@round-{round_idx}",
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            observer.ctx.logger.warning(
-                                f"[ProjectContext] register_files_batch failed: {exc}"
-                            )
-
                     # Execute setup commands
                     setup_commands = impl.get("setup_commands", [])
                     if setup_commands:
@@ -2434,17 +2390,6 @@ async def run_execution(
                     if project_memory and files_list:
                         from ._code_context import register_generated_files
                         register_generated_files(project_memory, files_list, rid)
-
-                    # roadmap 阶段一: 文件注册到 EnhancedProjectContext (含 import/export metadata)
-                    if project_context is not None and files_list:
-                        try:
-                            project_context.register_files_batch(
-                                files_list, created_by=f"{rid}@round-{round_idx}",
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            observer.ctx.logger.warning(
-                                f"[ProjectContext] register_files_batch failed: {exc}"
-                            )
 
                     # Code validation
                     if local_files_dict and not skip_code_validation:
