@@ -27,12 +27,14 @@ def two_tenants_with_skills(db):
         username='u1', email='u1@x.com', password='pw',
     )
     TenantUser.objects.create(tenant=t1, user=u1, role='owner')
-    # Platform skill (no tenant) — visible to all.
+    # Platform skill (no tenant) — visible to all. Phase B: must set
+    # is_public=True; the data migration 0024 does this for existing rows.
     SkillRelease.objects.create(
         name='platform-skill', version='2026-05-14-001',
         oss_key='skills/platform-skill/2026-05-14-001.tar.gz',
         hivecore_type=SkillRelease.HivecoreType.KNOWLEDGE,
         tier=SkillRelease.Tier.PRODUCTION, is_current=True,
+        is_public=True,
         description_short='Platform-provided.',
         est_cost_cny=Decimal('0.0100'),
     )
@@ -77,6 +79,7 @@ def test_catalog_only_returns_current_versions(two_tenants_with_skills):
         oss_key='skills/platform-skill/2026-04-01-old.tar.gz',
         hivecore_type=SkillRelease.HivecoreType.KNOWLEDGE,
         tier=SkillRelease.Tier.PRODUCTION, is_current=False,
+        is_public=True,
     )
     client = APIClient()
     client.force_authenticate(user=u1)
@@ -122,6 +125,7 @@ def test_catalog_search_filters_name_and_description(two_tenants_with_skills):
         oss_key='skills/other-skill/2026-05-15-001.tar.gz',
         hivecore_type=SkillRelease.HivecoreType.WORKFLOW,
         tier=SkillRelease.Tier.PRODUCTION, is_current=True,
+        is_public=True,
         description_short='Streaming patterns for FastAPI.',
     )
     client = APIClient()
