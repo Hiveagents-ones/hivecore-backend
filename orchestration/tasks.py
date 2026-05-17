@@ -3619,3 +3619,56 @@ def bill_running_ecs_containers(self) -> dict:
         )
 
     return {"billed": billed, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# Phase B Track C: skill quality evaluation (Section 6.4)
+# ---------------------------------------------------------------------------
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=60, time_limit=120, soft_time_limit=100)
+def evaluate_skill_release_task(self, skill_release_id: int):
+    """Run LLM-as-judge quality evaluation and promote tier if passing.
+
+    Idempotent: skips if SkillRelease.tier is no longer experimental.
+    """
+    import logging
+    from django.utils import timezone
+    from execution.models import SkillRelease
+    from orchestration.composer.skill_judge import run_quality_judge_sync
+
+    logger = logging.getLogger(__name__)
+
+    try:
+        rel = SkillRelease.objects.get(id=skill_release_id)
+    except SkillRelease.DoesNotExist:
+        logger.warning('[evaluate-skill] %s not found, skipping', skill_release_id)
+        return
+
+    if rel.tier != SkillRelease.Tier.EXPERIMENTAL:
+        logger.info(
+            '[evaluate-skill] %s already %s, skip', rel.name, rel.tier,
+        )
+        return
+
+    try:
+        score, reason = run_quality_judge_sync(rel)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('[evaluate-skill] judge errored on %s: %s', rel.name, exc)
+        raise self.retry(exc=exc)
+
+    rel.quality_score = score
+    rel.evaluated_at = timezone.now()
+    if score >= 0.6:
+        rel.evaluation_failure = ''
+        rel.save(update_fields=['quality_score', 'evaluated_at', 'evaluation_failure'])
+        rel.promote(to_tier=SkillRelease.Tier.BETA)
+        logger.info(
+            '[evaluate-skill] %s promoted to beta (score=%.2f)', rel.name, score,
+        )
+    else:
+        rel.evaluation_failure = reason
+        rel.save(update_fields=['quality_score', 'evaluated_at', 'evaluation_failure'])
+        logger.info(
+            '[evaluate-skill] %s failed: score=%.2f reason=%s',
+            rel.name, score, reason,
+        )
