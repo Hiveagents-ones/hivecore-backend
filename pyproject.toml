@@ -85,3 +85,8 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.dynamic]
 version = {attr = "agentscope._version.__version__"}
+
+[tool.pytest.ini_options]
+markers = [
+    "real_api: integration test hitting real DashScope/Anthropic API (slow, costs $)",
+]
