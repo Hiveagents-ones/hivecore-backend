@@ -1594,3 +1594,56 @@ class PushSubscription(models.Model):
 
     def __str__(self):
         return f'PushSubscription(user={self.user_id}, endpoint={self.endpoint[:40]}...)'
+
+
+class SkillCreatorSession(models.Model):
+    """Multi-turn dialogue session for the conversational Skill Wizard.
+
+    Roadmap 阶段 2 G5: 用户通过对话(澄清需求 → 上传材料 → 生成 draft →
+    触发测试 → 入库)创建 skill。
+    """
+
+    class Status(models.TextChoices):
+        IN_PROGRESS = 'in_progress', 'In Progress'
+        DRAFT_READY = 'draft_ready', 'Draft Ready'
+        TESTING = 'testing', 'Testing'
+        TEST_DONE = 'test_done', 'Test Done'
+        PUBLISHED = 'published', 'Published'
+        ABANDONED = 'abandoned', 'Abandoned'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+        related_name='skill_creator_sessions',
+    )
+    tenant = models.ForeignKey(
+        'tenants.Tenant', null=True, blank=True, on_delete=models.SET_NULL,
+    )
+    status = models.CharField(
+        max_length=16, choices=Status.choices,
+        default=Status.IN_PROGRESS, db_index=True,
+    )
+    history = models.JSONField(
+        default=list,
+        help_text='Turn-by-turn log: [{role: user|assistant, content: ..., action?: ...}].',
+    )
+    materials = models.JSONField(
+        default=list,
+        help_text='Uploaded materials: [{filename, oss_key, parsed: bool, ...}].',
+    )
+    draft_metadata = models.JSONField(
+        default=dict,
+        help_text='Accumulating skill metadata: name / description_short / hivecore_type / for_templates.',
+    )
+    draft_skill_md_body = models.TextField(blank=True, default='')
+    published_skill_release = models.ForeignKey(
+        SkillRelease, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='source_session',
+    )
+    test_run_summary = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['user', 'status'])]

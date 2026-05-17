@@ -35,6 +35,7 @@ from .views_push_subscriptions import PushSubscriptionViewSet
 from .views_skill_creator import SkillCreatorViewSet
 from .views_skill_grants import ProjectSkillGrantViewSet
 from .views_skill_proposal import SkillProposalViewSet
+from .views_skill_wizard import SkillCreatorSessionViewSet
 from .views_skills import SkillCatalogViewSet
 
 router = DefaultRouter()
@@ -82,6 +83,13 @@ router.register(
     r"push-subscriptions",
     PushSubscriptionViewSet,
     basename="push-subscription",
+)
+
+# Skill Wizard sessions (Roadmap 阶段 2 G5 API 套 1)
+router.register(
+    r"skill-creator/sessions",
+    SkillCreatorSessionViewSet,
+    basename="skill-creator-session",
 )
 
 urlpatterns = [
