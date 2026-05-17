@@ -8728,11 +8728,28 @@ class ContainerOrchestrator:
             # auto-create branch.  ``created_skills`` is just names;
             # ``failed_create_skills`` keeps the per-spec failure
             # reason so the UI/log readers can debug.
+            #
+            # Phase B (Task 16): for SEMANTIC_DUPLICATE entries we also
+            # carry ``similar_to`` / ``judge_reason`` / ``suggestion``
+            # back to the R4 LLM tool loop so it can decide whether to
+            # switch source=catalog or rename in the next iteration.
             "created_skills": list(
                 getattr(self, "_created_skills_for_round", []) or []
             ),
             "failed_create_skills": [
-                {'name': f['name'], 'reason': f.get('reason', '')}
+                {
+                    'name': f['name'],
+                    'reason': f.get('reason', ''),
+                    **(
+                        {
+                            'similar_to': f.get('similar_to', {}),
+                            'judge_reason': f.get('judge_reason', ''),
+                            'suggestion': f.get('suggestion', ''),
+                        }
+                        if f.get('reason') == 'SEMANTIC_DUPLICATE'
+                        else {}
+                    ),
+                }
                 for f in (
                     getattr(self, "_failed_create_skills_for_round", []) or []
                 )
@@ -9860,6 +9877,23 @@ class ContainerOrchestrator:
                         len(create_result['created']),
                         len(create_result['failed']),
                     )
+                    # Phase B: surface SEMANTIC_DUPLICATE rejections so
+                    # the R4 LLM can adjust the plan in the next
+                    # iteration (use catalog hit or rename the spec).
+                    semantic_dups = [
+                        f for f in create_result.get('failed', [])
+                        if f.get('reason') == 'SEMANTIC_DUPLICATE'
+                    ]
+                    if semantic_dups:
+                        logger.info(
+                            "[P-G.5] R4 SEMANTIC_DUPLICATE x%d: %s",
+                            len(semantic_dups),
+                            ", ".join(
+                                f"{d['name']}->"
+                                f"{(d.get('similar_to') or {}).get('name')}"
+                                for d in semantic_dups
+                            ),
+                        )
                 except Exception:
                     logger.exception(
                         "[P-G.5] trigger_skill_creation crashed; "

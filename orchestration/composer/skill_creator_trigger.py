@@ -211,20 +211,70 @@ async def trigger_skill_creation(
                     info["requested_by_agents"],
                 )
             except Exception as register_exc:
-                # 409 (duplicate) handled the same as any other failure
-                # at this point — the LLM-rename loop is at R4, not here.
-                logger.warning(
-                    "[skill-creator] register failed for %s: %r",
-                    name,
-                    register_exc,
-                )
-                failed.append(
-                    {
-                        "name": name,
-                        "reason": f"register: {register_exc!r}",
-                        "requested_by_agents": info["requested_by_agents"],
-                    }
-                )
+                # 409 has two flavors after Phase B:
+                #   * P-G.5 P1 plain name collision (legacy behavior)
+                #   * SEMANTIC_DUPLICATE — view-side dedup gate fired
+                #     (cosine + LLM-judge), payload carries similar_to /
+                #     judge_reason / suggestion so R4 LLM can adjust the
+                #     plan (rename, or switch source to ``catalog``).
+                resp_obj = getattr(register_exc, "response", None)
+                status_code = getattr(resp_obj, "status_code", None)
+                body: dict = {}
+                if resp_obj is not None:
+                    try:
+                        body = resp_obj.json()
+                    except Exception:
+                        body = {}
+
+                if (
+                    status_code == 409
+                    and body.get("code") == "SEMANTIC_DUPLICATE"
+                ):
+                    similar_to = body.get("similar_to", {}) or {}
+                    failed.append(
+                        {
+                            "name": name,
+                            "reason": "SEMANTIC_DUPLICATE",
+                            "similar_to": similar_to,
+                            "judge_reason": body.get("judge_reason", ""),
+                            "suggestion": body.get("suggestion", ""),
+                            "requested_by_agents": info["requested_by_agents"],
+                        }
+                    )
+                    logger.info(
+                        "[skill-creator] %s rejected: SEMANTIC_DUPLICATE "
+                        "similar_to=%s",
+                        name,
+                        similar_to.get("name"),
+                    )
+                elif status_code == 409:
+                    # Plain name collision (P-G.5 P1) — distinct path so the
+                    # R4 LLM can tell the two apart in the next iteration.
+                    failed.append(
+                        {
+                            "name": name,
+                            "reason": "name collision",
+                            "detail": body,
+                            "requested_by_agents": info["requested_by_agents"],
+                        }
+                    )
+                    logger.info(
+                        "[skill-creator] %s rejected: name collision",
+                        name,
+                    )
+                else:
+                    logger.warning(
+                        "[skill-creator] register failed for %s: %r",
+                        name,
+                        register_exc,
+                    )
+                    failed.append(
+                        {
+                            "name": name,
+                            "reason": f"register: {register_exc!r}",
+                            "requested_by_agents": info["requested_by_agents"],
+                        }
+                    )
         except Exception as creator_exc:
             logger.exception("[skill-creator] failed for %s", name)
             failed.append(

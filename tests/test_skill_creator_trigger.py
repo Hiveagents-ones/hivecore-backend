@@ -163,3 +163,117 @@ async def test_trigger_requires_creator_kwarg():
             specs=[{'name': 'x', 'reason': 'y', 'requested_by_agent': 'a'}],
             creator=None,
         )
+
+
+@pytest.mark.asyncio
+async def test_trigger_propagates_semantic_duplicate():
+    """Phase B Task 16: 409 with code=SEMANTIC_DUPLICATE surfaces the dedup
+    verdict payload (``similar_to`` / ``judge_reason`` / ``suggestion``) into
+    the ``failed`` entry so the R4 LLM can adjust the plan."""
+    from orchestration.composer.skill_creator_trigger import trigger_skill_creation
+
+    api_client = MagicMock()
+    from httpx import HTTPStatusError, Request, Response
+    fake_req = Request('POST', 'http://x/api/v1/skills/')
+    err_body = {
+        'error': 'duplicate_or_similar',
+        'code': 'SEMANTIC_DUPLICATE',
+        'similar_to': {
+            'name': 'django-rest-best-practices',
+            'version': 'v1',
+        },
+        'judge_reason': 'overlap',
+        'suggestion': 'use existing skill via source=catalog',
+    }
+    err_resp = Response(409, json=err_body, request=fake_req)
+    api_client.post.side_effect = HTTPStatusError(
+        'conflict', request=fake_req, response=err_resp,
+    )
+
+    fake_creator = MagicMock()
+    import os
+    import tempfile
+    workdir = tempfile.mkdtemp()
+    bundle_dir = os.path.join(workdir, 'django-rest-fancy')
+    os.makedirs(bundle_dir, exist_ok=True)
+    with open(os.path.join(bundle_dir, 'SKILL.md'), 'w') as f:
+        f.write('# x')
+    fake_creator.create_bundle.return_value = bundle_dir
+
+    with patch(
+        'orchestration.composer.skill_creator_trigger._upload_to_oss'
+    ) as mock_upload:
+        mock_upload.return_value = (
+            'skills/django-rest-fancy/v1.tar.gz', 'a' * 64,
+        )
+        results = await trigger_skill_creation(
+            api_client=api_client,
+            specs=[
+                {
+                    'name': 'django-rest-fancy',
+                    'reason': 'building Django REST API',
+                    'requested_by_agent': 'Agent-1',
+                },
+            ],
+            creator=fake_creator,
+            workdir_factory=lambda: workdir,
+        )
+
+    assert results['created'] == []
+    assert len(results['failed']) == 1
+    failed = results['failed'][0]
+    assert failed['name'] == 'django-rest-fancy'
+    assert failed['reason'] == 'SEMANTIC_DUPLICATE'
+    assert failed['similar_to']['name'] == 'django-rest-best-practices'
+    assert failed['judge_reason'] == 'overlap'
+    assert failed['suggestion'] == 'use existing skill via source=catalog'
+    assert failed['requested_by_agents'] == ['Agent-1']
+
+
+@pytest.mark.asyncio
+async def test_trigger_plain_name_collision_is_distinct_from_semantic():
+    """Phase B Task 16: a 409 without ``code=SEMANTIC_DUPLICATE`` keeps the
+    legacy P-G.5 P1 'name collision' shape so the R4 LLM can tell the two
+    error flavors apart."""
+    from orchestration.composer.skill_creator_trigger import trigger_skill_creation
+
+    api_client = MagicMock()
+    from httpx import HTTPStatusError, Request, Response
+    fake_req = Request('POST', 'http://x/api/v1/skills/')
+    # Legacy 409 — no ``code`` field (plain name collision).
+    err_resp = Response(
+        409, json={'name': ['already exists']}, request=fake_req,
+    )
+    api_client.post.side_effect = HTTPStatusError(
+        'conflict', request=fake_req, response=err_resp,
+    )
+
+    fake_creator = MagicMock()
+    import os
+    import tempfile
+    workdir = tempfile.mkdtemp()
+    bundle_dir = os.path.join(workdir, 'dup')
+    os.makedirs(bundle_dir, exist_ok=True)
+    with open(os.path.join(bundle_dir, 'SKILL.md'), 'w') as f:
+        f.write('# x')
+    fake_creator.create_bundle.return_value = bundle_dir
+
+    with patch(
+        'orchestration.composer.skill_creator_trigger._upload_to_oss'
+    ) as mock_upload:
+        mock_upload.return_value = ('skills/dup/v1.tar.gz', 'a' * 64)
+        results = await trigger_skill_creation(
+            api_client=api_client,
+            specs=[
+                {'name': 'dup', 'reason': '...', 'requested_by_agent': 'a'},
+            ],
+            creator=fake_creator,
+            workdir_factory=lambda: workdir,
+        )
+
+    assert results['created'] == []
+    assert len(results['failed']) == 1
+    failed = results['failed'][0]
+    assert failed['name'] == 'dup'
+    assert failed['reason'] == 'name collision'
+    assert 'similar_to' not in failed
