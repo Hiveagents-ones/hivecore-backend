@@ -1092,9 +1092,6 @@ async def _launch_orchestrator_eci(
     if backend_auth_token:
         env_pairs.append(("BACKEND_AUTH_TOKEN", backend_auth_token))
 
-    # Keep container alive after execution for debugging
-    env_pairs.append(("KEEP_ALIVE", "1"))
-
     # Composer feature flag passthrough (skills-first migration phase 0-2).
     # Without this, ECI containers don't inherit the staging/rollout flag
     # set in /etc/hivecore-celery-extra.env on the celery host.
