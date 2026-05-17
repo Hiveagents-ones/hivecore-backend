@@ -54,10 +54,13 @@ def candidate_skills_for_dedup(new_skill_metadata: dict) -> QuerySet:
     )
     new_tpls = list(new_skill_metadata.get('for_templates') or [])
     if new_tpls:
-        qs = qs.filter(
-            Q(for_templates=[])
-            | Q(for_templates__overlap=new_tpls),
-        )
+        # for_templates is a JSONField; __overlap is not supported on JSONField.
+        # Match either: existing is universal ([]) OR existing contains any of new_tpls.
+        # Use OR-reduced __contains: jsonb @> [single-item-jsonb] checks inclusion.
+        contains_q = Q(for_templates=[])
+        for t in new_tpls:
+            contains_q |= Q(for_templates__contains=[t])
+        qs = qs.filter(contains_q)
     return qs
 
 
