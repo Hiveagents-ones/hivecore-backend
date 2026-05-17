@@ -274,6 +274,22 @@ if not VECTOR_DATABASE_URL:
         "VECTOR_DATABASE_URL not configured. Metaso agent knowledge bases will be disabled."
     )
 
+# ---------------------------------------------------------------------------
+# Phase B Track C feature flags (skill dedup + quality evaluation)
+# ---------------------------------------------------------------------------
+
+SKILL_DEDUP_ENABLED = os.environ.get('SKILL_DEDUP_ENABLED', 'true').lower() != 'false'
+"""When False, skip the semantic dedup pipeline in views_skill_creator
+(falls back to P-G.5 P1 name-uniqueness only). Switch to roll back
+fast without code revert."""
+
+SKILL_EVALUATION_ENABLED = (
+    os.environ.get('SKILL_EVALUATION_ENABLED', 'true').lower() != 'false'
+)
+"""When False, do not enqueue evaluate_skill_release_task on create.
+SkillRelease stays in experimental tier indefinitely; operator can
+promote manually."""
+
 # SiliconFlow Embedding Model for Agent Profile vectorization
 SILICONFLOW_EMBEDDING_MODEL = os.environ.get(
     'SILICONFLOW_EMBEDDING_MODEL',

@@ -32,6 +32,7 @@ class SkillCreateSerializer(serializers.ModelSerializer):
             'name', 'version', 'oss_key', 'sha256',
             'hivecore_type', 'hivecore_tier',
             'description_short', 'for_templates',
+            'is_public',
         ]
 
     def validate_name(self, value):
