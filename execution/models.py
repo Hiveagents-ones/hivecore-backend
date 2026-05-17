@@ -1338,6 +1338,23 @@ class SkillRelease(models.Model):
                   'instead of `description` for UI-facing text - keeps '
                   'sidecar init token cost bounded.',
     )
+    is_public = models.BooleanField(
+        default=False,
+        db_index=True,
+        help_text='True = in public pool (cross-tenant visible + participates in dedup), '
+                  'False = private (only author tenant visible, skips dedup). '
+                  'Container LLM auto-create defaults True; Creator Platform upload defaults False.',
+    )
+    quality_score = models.FloatField(
+        null=True, blank=True,
+        help_text='LLM-as-judge overall score (0-1). NULL = not evaluated yet. '
+                  'Threshold for experimental → beta promote is 0.6 (Phase B D9).',
+    )
+    evaluated_at = models.DateTimeField(null=True, blank=True)
+    evaluation_failure = models.TextField(
+        blank=True, default='',
+        help_text='LLM-judge rejection reason. Empty string = not evaluated or passed.',
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
