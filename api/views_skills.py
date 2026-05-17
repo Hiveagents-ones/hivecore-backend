@@ -47,31 +47,27 @@ class SkillCatalogViewSet(viewsets.ReadOnlyModelViewSet):
     pagination_class = SkillCatalogPagination
 
     def get_queryset(self):
-        # Tenant resolution: see ``api/_tenant_utils.py`` for the two-step
-        # lookup (``request.tenant`` → ``user.tenant_profile.tenant``).
-        # The reverse ``related_name='tenant_profile'`` lives at
-        # ``tenants/models.py:201``.
         tenant = resolve_tenant(self.request)
+        # Phase B §3.3: only beta + production are LLM-visible.
+        # experimental = evaluating; retired = withdrawn.
         qs = SkillRelease.objects.filter(
             is_current=True,
-        ).exclude(tier=SkillRelease.Tier.RETIRED)
+            tier__in=[
+                SkillRelease.Tier.BETA,
+                SkillRelease.Tier.PRODUCTION,
+            ],
+        )
         if tenant is not None:
+            # Public pool (is_public=True) + tenant's own private skills.
             qs = qs.filter(
-                Q(created_by_tenant__isnull=True)
+                Q(is_public=True)
                 | Q(created_by_tenant=tenant),
             )
         else:
-            qs = qs.filter(created_by_tenant__isnull=True)
-        # Optional ``?name=a&name=b&name=c`` filter, used by the
-        # ECI-side ``skill_proposal_builder`` (Phase A.1) to resolve a
-        # set of suggested-skill names in one HTTP call without
-        # importing Django ORM. ``getlist`` is DRF's standard
-        # multi-value query-param accessor.
+            qs = qs.filter(is_public=True)
         names = self.request.query_params.getlist('name')
         if names:
             qs = qs.filter(name__in=names)
-        # P-G.5: search-by-text (matches name OR description_short).
-        # Used by R4 LLM lookup_skills tool to discover relevant skills.
         search = self.request.query_params.get('search')
         if search:
             qs = qs.filter(
