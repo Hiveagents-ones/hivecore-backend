@@ -93,15 +93,24 @@ class SkillCreatorSessionViewSet(viewsets.ModelViewSet):
                 {'error': 'draft not ready'},
                 status=status.HTTP_409_CONFLICT,
             )
-        # Defer to skill_scenario_test (Task 12); for now, mark TESTING
+
         session.status = session.Status.TESTING
         session.save(update_fields=['status'])
-        # TODO Task 12: dispatch run_multi_scenario_test
+
+        from orchestration.tasks import run_skill_test_task
+        try:
+            run_skill_test_task.delay(str(session.id))
+        except Exception as exc:  # noqa: BLE001 — broker outages must not 500 here
+            logger.warning(
+                '[skill-wizard] could not enqueue test task: %s', exc,
+            )
+            # Fall back: keep status TESTING; user can poll test-report.
+
         return Response(
             {
                 'session_id': str(session.id),
                 'status': session.status,
-                'message': 'Test queued (Task 12 implementation will dispatch)',
+                'message': 'test queued',
             },
             status=status.HTTP_202_ACCEPTED,
         )

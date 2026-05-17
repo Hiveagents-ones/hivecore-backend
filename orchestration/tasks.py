@@ -3669,3 +3669,96 @@ def evaluate_skill_release_task(self, skill_release_id: int):
             '[evaluate-skill] %s failed: score=%.2f reason=%s',
             rel.name, score, reason,
         )
+
+
+@shared_task(
+    bind=True,
+    max_retries=2,
+    default_retry_delay=120,
+    time_limit=600,
+    soft_time_limit=500,
+)
+def run_skill_test_task(self, session_id: str, scenario_count: int = 3):
+    """Run multi-scenario test for a SkillCreatorSession's draft (G2).
+
+    Steps:
+        1. Resolves the session's draft → creates a temp SkillRelease
+           (or reuses if already published).
+        2. Auto-generates ``scenario_count`` scenarios via LLM.
+        3. Runs multi-scenario test (3 attempts each).
+        4. Writes aggregated report to ``session.test_run_summary``.
+        5. Transitions ``session.status`` to ``TEST_DONE``.
+
+    Args:
+        session_id (`str`):
+            UUID of the :class:`SkillCreatorSession` to test.
+        scenario_count (`int`, optional):
+            Number of scenarios to auto-generate (defaults to 3).
+    """
+    from execution.models import SkillCreatorSession, SkillRelease
+    from orchestration._coupling_estimator import _llm_client_and_model
+    from orchestration.composer.skill_scenario_test import (
+        auto_generate_scenarios_for_skill,
+        run_multi_scenario_test,
+    )
+
+    try:
+        session = SkillCreatorSession.objects.get(id=session_id)
+    except SkillCreatorSession.DoesNotExist:
+        logger.warning('[run-skill-test] session %s not found', session_id)
+        return
+
+    if session.status not in (
+        SkillCreatorSession.Status.TESTING,
+        SkillCreatorSession.Status.DRAFT_READY,
+    ):
+        logger.info(
+            '[run-skill-test] session %s in status %s — skip',
+            session_id, session.status,
+        )
+        return
+
+    # Create a draft SkillRelease for testing (experimental tier)
+    md = session.draft_metadata or {}
+    skill_name = md.get('name')
+    if not skill_name or not session.draft_skill_md_body:
+        logger.warning('[run-skill-test] session %s draft incomplete', session_id)
+        return
+
+    rel, _ = SkillRelease.objects.get_or_create(
+        name=skill_name,
+        version=f'wizard-{str(session_id)[:8]}',
+        defaults={
+            'oss_key': f'skills/{skill_name}/wizard-{str(session_id)[:8]}.tar.gz',
+            'hivecore_type': md.get('hivecore_type', 'knowledge'),
+            'hivecore_tier': 'workshop',
+            'for_templates': md.get('for_templates') or [],
+            'description': session.draft_skill_md_body,
+            'description_short': md.get('description_short', ''),
+            'is_current': False,  # not published yet
+            'is_public': False,
+            'tier': 'experimental',
+            'author_user': session.user,
+            'created_by_tenant': session.tenant,
+        },
+    )
+
+    try:
+        client, model = _llm_client_and_model()
+        scenarios = auto_generate_scenarios_for_skill(
+            rel, llm_client=client, llm_model=model, count=scenario_count,
+        )
+        report = run_multi_scenario_test(
+            skill_release=rel, scenarios=scenarios,
+            llm_client=client, llm_model=model,
+        )
+        session.test_run_summary = report
+        session.status = SkillCreatorSession.Status.TEST_DONE
+        session.save(update_fields=['test_run_summary', 'status'])
+        logger.info(
+            '[run-skill-test] %s done, pass_rate=%.2f',
+            session_id, report.get('pass_rate', 0),
+        )
+    except Exception as exc:
+        logger.exception('[run-skill-test] failed for %s', session_id)
+        raise self.retry(exc=exc)
