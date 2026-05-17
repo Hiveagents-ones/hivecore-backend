@@ -1,3 +1,6 @@
+import os
+from unittest.mock import patch
+
 import pytest
 from execution.models import SkillRelease
 
@@ -28,3 +31,18 @@ def test_platform_skills_marked_public_after_migration():
         pytest.skip('No platform skills present in this DB.')
     for skill in platform_skills:
         assert skill.is_public, f"{skill.name} platform skill should have is_public=True"
+
+
+def test_agent_embedding_config_falls_back_to_dashscope_env():
+    """When LLMConfig row is missing api_key, env fallback should look for
+    DASHSCOPE_EMBED_MODEL (Phase B D4)."""
+    with patch.dict(os.environ, {
+        'API_KEY': 'dummy-key',
+        'DASHSCOPE_EMBED_MODEL': 'text-embedding-v4',
+    }, clear=False):
+        with patch('agentscope.scripts._llm_config.get_embedding_config') as mock_cfg:
+            mock_cfg.return_value = {}
+            from execution.services.agent_embedding import _get_embedding_config
+            cfg = _get_embedding_config()
+            assert cfg['model'] == 'text-embedding-v4'
+            assert 'dashscope' in cfg['base_url'] or cfg['base_url'].endswith('/v1')
