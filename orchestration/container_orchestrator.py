@@ -6764,6 +6764,14 @@ class ContainerOrchestrator:
                     success=round_result.get("success", False),
                 )
 
+                # TODO(adoption-hook): call
+                # ``orchestration.composer.skill_adoption.write_adoption_records``
+                # here once a clean ``{agent_id: [skill_name, ...]}`` mapping
+                # for the just-completed round is exposed. The helper exists
+                # and is unit-tested (G3, Roadmap §3.3); the call site is
+                # deferred to a future ECI update so we don't fabricate the
+                # mapping shape here.
+
                 acceptance = round_result.get("acceptance", {})
                 score = acceptance.get("score", 0)
                 status = acceptance.get("status", "skipped")

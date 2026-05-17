@@ -31,6 +31,7 @@ from .views import (
     UserAssistantMemoryView,
     UserAssistantView,
 )
+from .views_creator_dashboard import CreatorDashboardViewSet
 from .views_push_subscriptions import PushSubscriptionViewSet
 from .views_skill_assembly import SkillAssemblyViewSet
 from .views_skill_creator import SkillCreatorViewSet
@@ -163,5 +164,26 @@ urlpatterns += [
         "projects/<int:pk>/confirm-skills/",
         SkillAssemblyViewSet.as_view({"post": "confirm"}),
         name="project-confirm-skills",
+    ),
+]
+
+# Creator Dashboard API 套 3 (Roadmap §3.3 创作者仪表盘).
+# Flat /me/ paths instead of router-registered since these are
+# user-scoped, not resource-scoped, and don't need DRF detail routes.
+urlpatterns += [
+    path(
+        "me/authored-skills/",
+        CreatorDashboardViewSet.as_view({"get": "authored_skills"}),
+        name="me-authored-skills",
+    ),
+    path(
+        "me/skill-adoption-curve/",
+        CreatorDashboardViewSet.as_view({"get": "adoption_curve"}),
+        name="me-skill-adoption-curve",
+    ),
+    path(
+        "me/skill-failure-modes/",
+        CreatorDashboardViewSet.as_view({"get": "failure_modes"}),
+        name="me-skill-failure-modes",
     ),
 ]

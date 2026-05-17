@@ -3762,3 +3762,68 @@ def run_skill_test_task(self, session_id: str, scenario_count: int = 3):
     except Exception as exc:
         logger.exception('[run-skill-test] failed for %s', session_id)
         raise self.retry(exc=exc)
+
+
+@shared_task(bind=True, time_limit=1800, soft_time_limit=1600)
+def daily_skill_evaluation_task(self, target_date: str | None = None):
+    """Daily rollup of skill adoption records into ``SkillDailyMetric``.
+
+    Roadmap §3.3 G3 cold-start D4. Aggregates the previous day's
+    :class:`execution.models.SkillAdoptionRecord` rows per skill into
+    :class:`execution.models.SkillDailyMetric` so the creator dashboard +
+    Library API can answer "how was this skill used yesterday" without
+    hitting the raw adoption table.
+
+    Args:
+        target_date (`str | None`, optional):
+            ISO date (``YYYY-MM-DD``) to aggregate. Defaults to *yesterday*
+            in the worker's local timezone.
+
+    Returns:
+        `dict`:
+            ``{'date': <iso>, 'skills_processed': <int>}``.
+
+    # TODO(daily-judge): call the LLM batch judge here to populate
+    # ``llm_quality_score`` + ``common_failure_modes`` once that judge
+    # exists. For now we just aggregate invocation/helpful counts.
+    """
+    from datetime import date, timedelta
+
+    from execution.models import SkillAdoptionRecord, SkillDailyMetric
+
+    if target_date is None:
+        target = date.today() - timedelta(days=1)
+    else:
+        target = date.fromisoformat(target_date)
+
+    adoption_by_skill: dict[int, list] = {}
+    for rec in SkillAdoptionRecord.objects.filter(
+        recorded_at__date=target,
+    ).select_related('skill_release').iterator():
+        adoption_by_skill.setdefault(rec.skill_release_id, []).append(rec)
+
+    if not adoption_by_skill:
+        logger.info(
+            '[daily-skill-eval] no adoption records for %s', target,
+        )
+        return {'date': target.isoformat(), 'skills_processed': 0}
+
+    processed = 0
+    for skill_id, records in adoption_by_skill.items():
+        invocation_count = sum(r.invocation_count for r in records)
+        helpful_count = sum(1 for r in records if r.was_helpful)
+        SkillDailyMetric.objects.update_or_create(
+            skill_release_id=skill_id, date=target,
+            defaults={
+                'invocation_count': invocation_count,
+                'helpful_count': helpful_count,
+                # 'llm_quality_score' / 'common_failure_modes' are left
+                # untouched here — TODO(daily-judge) above.
+            },
+        )
+        processed += 1
+
+    logger.info(
+        '[daily-skill-eval] %s: processed %d skills', target, processed,
+    )
+    return {'date': target.isoformat(), 'skills_processed': processed}

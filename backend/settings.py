@@ -602,6 +602,12 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'tenants.tasks.send_expiry_reminders',
         'schedule': crontab(hour=9, minute=0),
     },
+    # Roll up yesterday's SkillAdoptionRecord into SkillDailyMetric
+    # (Roadmap §3.3 G3 cold-start D4)
+    'daily-skill-evaluation': {
+        'task': 'orchestration.tasks.daily_skill_evaluation_task',
+        'schedule': crontab(hour=3, minute=0),  # 03:00 daily
+    },
 }
 
 # Execution settings
