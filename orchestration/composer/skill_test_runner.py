@@ -1,13 +1,18 @@
 """SkillTestRunner — execute a SkillTestScenario inside a skill-test ECI.
 
 Roadmap 阶段 2 G1: precision execution environment for skill testing.
-Current implementation: synchronous in-process stub. Real ECI launch
-deferred (TODO(eci-launch) — requires multi_container coordination).
+Phase 1 (default): synchronous LLM-emulate path.
+Phase 2 (flag-gated): real ECI launch + callback poll.
+Set ``SKILL_TEST_USE_REAL_ECI=1`` to enable the Phase 2 path.
 """
 from __future__ import annotations
 
 import logging
+import os
+import time
 from typing import TYPE_CHECKING
+
+from django.utils import timezone
 
 if TYPE_CHECKING:
     from execution.models import SkillTestRun, SkillTestScenario  # noqa: F401
@@ -15,7 +20,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-# ECI spec used when the real launch path is wired (TODO(eci-launch))
+# ECI spec used when the real launch path is wired (Phase 2)
 SKILL_TEST_ECI_SPEC = {
     "cpu": "1",
     "memory": "2Gi",
@@ -23,9 +28,24 @@ SKILL_TEST_ECI_SPEC = {
     "env": {"SKILL_TEST_MODE": "true"},
 }
 
+# Monkeypatchable in tests to avoid real sleep delays.
+_REAL_ECI_POLL_SECONDS = 5
+
+_REAL_ECI_TIMEOUT_SECONDS = int(os.environ.get(
+    'SKILL_TEST_REAL_ECI_TIMEOUT_SECONDS', '300',
+))
+
 
 def run_skill_test_sync(scenario, attempt: int):
     """Run one (scenario, attempt) combination synchronously.
+
+    When ``SKILL_TEST_USE_REAL_ECI=1`` is set, launches a one-shot ECI
+    ContainerGroup that runs the real ``claude --print`` against the
+    mounted skill bundle and polls for the result callback (up to
+    ``SKILL_TEST_REAL_ECI_TIMEOUT_SECONDS``, default 300 s).
+
+    When the flag is unset (default / Phase 1), uses the LLM-emulate path
+    unchanged.
 
     Args:
         scenario (`SkillTestScenario`):
@@ -35,10 +55,9 @@ def run_skill_test_sync(scenario, attempt: int):
 
     Returns:
         `SkillTestRun`:
-            The persisted run row, either COMPLETED with stub output or
+            The persisted run row, either COMPLETED with output or
             FAILED with an error message.
     """
-    from django.utils import timezone
     from execution.models import SkillRelease, SkillTestRun
 
     rel: SkillRelease = scenario.skill_release
@@ -51,32 +70,111 @@ def run_skill_test_sync(scenario, attempt: int):
     )
 
     try:
-        # Phase 1 (now): LLM-emulated execution. The skill's SKILL.md body
-        # is used as a system prompt; the scenario prompt is the user
-        # message. The LLM's response is what a real ECI-mounted skill
-        # would have produced. This gives the downstream judge LLM
-        # meaningful output to evaluate without a full ECI roundtrip.
-        #
-        # TODO(eci-launch): upgrade to real ECI execution for fidelity.
-        # 1. fetch_skill_bundle(rel.name) → tar.gz to temp / ephemeral OSS path
-        # 2. launch ECI with SKILL_TEST_ECI_SPEC (cpu=1, mem=2Gi, lifetime=600s)
-        # 3. ECI runs ``claude --print "<scenario.prompt>"`` with the mounted skill
-        # 4. POST /api/v1/skill-test-runs/<run.id>/result/ with {output, error}
-        output = _run_skill_via_llm(rel=rel, scenario=scenario)
-        run.output = output
-        run.status = SkillTestRun.Status.COMPLETED
-        run.completed_at = timezone.now()
-        run.save(update_fields=['output', 'status', 'completed_at'])
+        if os.environ.get('SKILL_TEST_USE_REAL_ECI') == '1':
+            # Phase 2: real ECI launch + poll for callback.
+            _run_via_real_eci(run, rel)
+        else:
+            # Phase 1 (default): LLM-emulate execution.
+            output = _run_skill_via_llm(rel=rel, scenario=scenario)
+            run.output = output
+            run.status = SkillTestRun.Status.COMPLETED
+            run.completed_at = timezone.now()
+            run.save(update_fields=['output', 'status', 'completed_at'])
     except Exception as exc:  # noqa: BLE001 — runner must always persist state
         logger.warning(
             '[skill-test] run failed for %s/%s: %s',
             rel.name, scenario.scenario_name, exc,
         )
+        run.refresh_from_db()  # in case the real-eci branch already saved
+        if run.status == SkillTestRun.Status.RUNNING:
+            run.status = SkillTestRun.Status.FAILED
+            run.error = str(exc)[:2000]
+            run.completed_at = timezone.now()
+            run.save(update_fields=['status', 'error', 'completed_at'])
+    return run
+
+
+def _run_via_real_eci(run, rel) -> None:
+    """Phase 2 path: launch a one-shot ECI test container, poll for the
+    result POST callback. Mutates ``run`` in place via DB save.
+
+    Args:
+        run (`SkillTestRun`):
+            The run row to finalize (already RUNNING in the DB).
+        rel (`SkillRelease`):
+            The skill release being tested.
+    """
+    from django.conf import settings as _dj_settings
+    from api._skill_test_run_auth import mint_token
+    from orchestration._oss_signing import sign_get_url
+    from orchestration.skill_test_eci_launcher import (
+        build_and_launch_skill_test_eci,
+    )
+    from execution.models import SkillTestRun
+
+    # 1. Sign OSS bundle URL (30-min window — enough for ECI cold start + run)
+    try:
+        signed_url = sign_get_url(rel.oss_key, expires_seconds=1800)
+    except Exception as exc:
         run.status = SkillTestRun.Status.FAILED
-        run.error = str(exc)[:2000]
+        run.error = f'[runner-error] OSS sign failed: {exc}'[:2000]
         run.completed_at = timezone.now()
         run.save(update_fields=['status', 'error', 'completed_at'])
-    return run
+        return
+
+    # 2. Mint one-shot HMAC token for the container's callback POST.
+    token = mint_token(
+        run_id=str(run.id),
+        ttl_seconds=_REAL_ECI_TIMEOUT_SECONDS + 60,
+    )
+
+    # 3. Launch ECI ContainerGroup.
+    backend_url = (
+        getattr(_dj_settings, 'BACKEND_PUBLIC_URL', '')
+        or 'https://testapi.yisuitec.com'
+    )
+    cg_id = build_and_launch_skill_test_eci(
+        run=run,
+        signed_skill_url=signed_url,
+        backend_token=token,
+        backend_url=backend_url,
+    )
+    if cg_id is None:
+        run.status = SkillTestRun.Status.FAILED
+        run.error = '[runner-error] ECI launch failed'
+        run.completed_at = timezone.now()
+        run.save(update_fields=['status', 'error', 'completed_at'])
+        return
+
+    logger.info(
+        '[skill-test] run=%s polling for ECI callback (cg=%s)',
+        run.id, cg_id,
+    )
+
+    # 4. Poll for the result callback (result endpoint finalises the row).
+    timeout_secs = int(os.environ.get(
+        'SKILL_TEST_REAL_ECI_TIMEOUT_SECONDS', str(_REAL_ECI_TIMEOUT_SECONDS),
+    ))
+    deadline = time.time() + timeout_secs
+    while time.time() < deadline:
+        time.sleep(_REAL_ECI_POLL_SECONDS)
+        latest = SkillTestRun.objects.filter(pk=run.pk).only('status').first()
+        if latest is None:
+            break
+        if latest.status != SkillTestRun.Status.RUNNING:
+            # Result endpoint already finalised the row.
+            run.refresh_from_db()
+            return
+
+    # Timeout — mark FAILED. ECI auto-cleans with restart_policy='Never'.
+    run.refresh_from_db()
+    if run.status == SkillTestRun.Status.RUNNING:
+        run.status = SkillTestRun.Status.FAILED
+        run.error = (
+            f'[runner-error] ECI timed out after {timeout_secs}s'
+        )
+        run.completed_at = timezone.now()
+        run.save(update_fields=['status', 'error', 'completed_at'])
 
 
 def _run_skill_via_llm(*, rel, scenario) -> str:
