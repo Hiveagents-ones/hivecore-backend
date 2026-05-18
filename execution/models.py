@@ -1716,8 +1716,10 @@ class SkillAdoptionRecord(models.Model):
     """Per-round audit of which skills loaded onto which agents (G3).
 
     Written at agent-init time when the composer pushes a skill into a
-    sidecar; the ``was_helpful`` column stays NULL until the daily LLM
-    judge batch evaluates the round's transcript.
+    sidecar. ``invocation_count`` starts at 0 (placeholder); the agent's
+    Stop hook posts the real count via /api/v1/skill-invocations/ before
+    round close. ``was_helpful`` stays NULL until the daily LLM judge
+    batch evaluates the round's transcript.
     """
 
     skill_release = models.ForeignKey(
@@ -1736,7 +1738,10 @@ class SkillAdoptionRecord(models.Model):
     )
     invocation_count = models.PositiveIntegerField(
         default=0,
-        help_text='Times agent referenced this skill (simplified: =1 on load).',
+        help_text=(
+            'Times agent referenced this skill. 0 = placeholder written at '
+            'round assembly; Stop hook accumulates the real count before round end.'
+        ),
     )
     recorded_at = models.DateTimeField(auto_now_add=True, db_index=True)
 
