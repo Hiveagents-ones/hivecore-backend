@@ -180,3 +180,21 @@ except Exception as exc:  # noqa: BLE001
 | #1 eci-launch | Phase 1: 已完成 / Phase 2: 1-2 天 | ✅ **Phase 1 已完成**(LLM emulate); Phase 2 真 ECI launch 留作 fidelity 增强 |
 
 **所有 3 个 TODO 的 functional 升级已完成**,roadmap 阶段 2 后端完成度从 ~85% 提升到 **~95%**。剩余 5% = TODO #1 Phase 2 真 ECI(本 followup 保留,作为非阻塞性 fidelity 增强)。
+
+---
+
+## 2026-05-18 update — invocation tracking infrastructure (partial)
+
+A follow-on push delivered the **invocation tracking** half end-to-end on the backend side, gated behind a future image rebuild:
+
+- `POST /api/v1/skill-invocations/` endpoint live (commit `7cf91b33`); accepts HMAC-bearer + accumulates `SkillAdoptionRecord.invocation_count` (T4+T5).
+- `SkillAdoptionRecord.invocation_count` semantics shifted to **placeholder=0** with `unique_together` added (`4a12468f`, `131e5487`, migration `0031`). Real counts now arrive via the endpoint, not via the assembly write.
+- Orchestrator writes per-agent `skill_invocation_meta.json` into the shared agent-home volume after `prepare_agent_home` finishes (`e6157da4`). The file carries `{token, url, project_id, round_seq, agent_id, skill_names}`.
+- Stop hook + transcript parser shipped to `deploy/orchestrator/agent-config/hooks/` (`c600287`) — the files are in the container image's code-bundle but **NOT registered** in `settings.json` yet. Registering requires a 12-line edit to `deploy/orchestrator/start.sh` (was prepared at `fd397b1`, then reverted at `691a94a` to avoid the image-rebuild risk window).
+
+**Net effect**:
+- Skill mount path (existing, since P-G.5) keeps working unchanged.
+- `SkillAdoptionRecord` rows now record `invocation_count=0` placeholders at assembly time.
+- Future image rebuild needs to (a) re-apply the start.sh hook-binding change and (b) push a fresh staging bundle. After that, the Stop hook starts firing and invocation counts populate.
+
+Plan + spec for this work: `docs/superpowers/plans/2026-05-18-skill-bundle-mount-and-invocation-tracking.md` (see two Revision sections at the top).
