@@ -81,7 +81,7 @@ def write_adoption_records(
                 project_id=project_id,
                 round_seq=round_seq,
                 agent_runtime_id=agent_id,
-                invocation_count=1,
+                invocation_count=0,   # placeholder; Stop hook accumulates real counts
             ))
 
     if records:

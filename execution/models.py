@@ -1741,6 +1741,9 @@ class SkillAdoptionRecord(models.Model):
     recorded_at = models.DateTimeField(auto_now_add=True, db_index=True)
 
     class Meta:
+        unique_together = [(
+            'project', 'round_seq', 'agent_runtime_id', 'skill_release',
+        )]
         indexes = [
             models.Index(fields=['skill_release', 'recorded_at']),
             models.Index(fields=['project', 'round_seq']),
