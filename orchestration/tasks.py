@@ -1039,26 +1039,14 @@ async def _launch_orchestrator_eci(
         )
         if (_is_oss_url or _is_bare_key) and cloud_provider == "aliyun":
             try:
-                import oss2
-
-                ak = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
-                sk = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
-                bucket_name = os.environ.get(
-                    "OSS_BUCKET_NAME", "pro-hive",
-                )
-                # Use internal endpoint for ECI → OSS traffic
-                endpoint = (
-                    "https://oss-cn-hangzhou-internal.aliyuncs.com"
-                )
-                auth = oss2.Auth(ak, sk)
-                bucket = oss2.Bucket(auth, endpoint, bucket_name)
+                from orchestration._oss_signing import sign_get_url
                 # Extract object key: bare key as-is, URL after .com/
                 key = (
                     code_bundle_url
                     if _is_bare_key
                     else code_bundle_url.split(".com/", 1)[-1]
                 )
-                signed_url = bucket.sign_url("GET", key, 7200)
+                signed_url = sign_get_url(key, expires_seconds=7200)
                 logger.info("Code bundle signed URL generated (%s)", key)
             except Exception as exc:
                 logger.warning(
