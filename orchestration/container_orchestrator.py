@@ -3955,6 +3955,10 @@ class ContainerOrchestrator:
         self._created_skills_for_round: list[str] = []
         self._failed_create_skills_for_round: list[dict] = []
         self._round_seq: int = 0
+        # Roadmap §3.3 G3 adoption-hook: per-round {agent_id: [skill_name, ...]}
+        # populated by ``_split_skill_sources`` consumer; consumed by the
+        # adoption-record writer at round end.
+        self._round_skill_assignments: dict[str, list[str]] = {}
 
     def _accumulate_usage(
         self, usage: dict, model: str = "",
@@ -6764,13 +6768,30 @@ class ContainerOrchestrator:
                     success=round_result.get("success", False),
                 )
 
-                # TODO(adoption-hook): call
-                # ``orchestration.composer.skill_adoption.write_adoption_records``
-                # here once a clean ``{agent_id: [skill_name, ...]}`` mapping
-                # for the just-completed round is exposed. The helper exists
-                # and is unit-tested (G3, Roadmap §3.3); the call site is
-                # deferred to a future ECI update so we don't fabricate the
-                # mapping shape here.
+                # Roadmap §3.3 G3 adoption-hook: write SkillAdoptionRecord rows
+                # for the just-completed round. Source mapping is
+                # ``self._round_skill_assignments`` populated after R4 LLM's
+                # ``_split_skill_sources`` (catalog + create unions per agent).
+                try:
+                    if self._round_skill_assignments and self.project_id:
+                        from orchestration.composer.skill_adoption import (
+                            write_adoption_records,
+                        )
+                        written = write_adoption_records(
+                            project_id=int(self.project_id),
+                            round_seq=round_num,
+                            agent_skill_assignments=self._round_skill_assignments,
+                        )
+                        if written:
+                            logger.info(
+                                "[skill-adoption] round %d wrote %d records",
+                                round_num, written,
+                            )
+                except Exception as adoption_exc:  # noqa: BLE001
+                    logger.warning(
+                        "[skill-adoption] round %d failed: %s",
+                        round_num, adoption_exc,
+                    )
 
                 acceptance = round_result.get("acceptance", {})
                 score = acceptance.get("score", 0)
@@ -9988,6 +10009,24 @@ class ContainerOrchestrator:
             self._failed_create_skills_for_round = list(
                 create_result['failed']
             )
+            # Roadmap §3.3 G3 adoption-hook: assemble per-agent mapping.
+            # ``catalog_by_agent`` already has {agent_id: [catalog_skill_name, ...]};
+            # auto-created skills are appended to each agent that requested them
+            # (the create spec's ``requested_by_agents`` list).
+            agent_skill_assignments: dict[str, list[str]] = {
+                aid: list(names) for aid, names in catalog_by_agent.items()
+            }
+            for spec in create_specs:
+                spec_name = spec.get('name')
+                if not spec_name or spec_name not in newly_created_names:
+                    continue
+                for aid in (spec.get('requested_by_agents') or []):
+                    agent_skill_assignments.setdefault(aid, []).append(spec_name)
+            # dedup per agent
+            self._round_skill_assignments = {
+                aid: sorted(set(names))
+                for aid, names in agent_skill_assignments.items()
+            }
             logger.info(
                 "[P-G.5] decision: via=%s final=%s rejected=%s "
                 "created=%s failed_create=%s",
