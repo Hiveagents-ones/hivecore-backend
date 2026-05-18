@@ -10074,6 +10074,44 @@ class ContainerOrchestrator:
                             _aid,
                         )
 
+                # T7': write per-agent skill_invocation_meta.json so the Stop hook
+                # can authenticate its callback POST to /api/v1/skill-invocations/.
+                # Skipped silently per-agent on failure — the hook is a tracking
+                # nicety, not on the round-success critical path.
+                try:
+                    from django.conf import settings as _dj_settings
+                    from orchestration.composer.skill_invocation_meta import (
+                        write_skill_invocation_meta,
+                    )
+                    _backend_url = (
+                        getattr(_dj_settings, "BACKEND_PUBLIC_URL", "")
+                        or "https://testapi.yisuitec.com"
+                    )
+                    for _cfg in agent_configs:
+                        _aid = _cfg.get("agent_id")
+                        if not _aid:
+                            continue
+                        try:
+                            write_skill_invocation_meta(
+                                home_root=self._agent_home_dir(_aid),
+                                project_id=str(self.project_id or ""),
+                                round_seq=int(self._round_seq or 0),
+                                agent_id=_aid,
+                                skill_names=list(self._approved_skills),
+                                backend_url=_backend_url,
+                            )
+                        except Exception:
+                            logger.exception(
+                                "[%s] skill_invocation_meta write failed; "
+                                "Stop hook callbacks will be no-ops for this agent",
+                                _aid,
+                            )
+                except Exception:
+                    logger.exception(
+                        "[skill-invocation-meta] setup failed; "
+                        "Stop hook callbacks disabled for this round"
+                    )
+
         # --- Init delivery repos from consensus (after consensus writes
         # project_spec.json, before scaffold/agents need the repos) ---
         if self._use_delivery_repo:
