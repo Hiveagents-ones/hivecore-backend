@@ -38,6 +38,7 @@ from .views_skill_creator import SkillCreatorViewSet
 from .views_skill_grants import ProjectSkillGrantViewSet
 from .views_skill_proposal import SkillProposalViewSet
 from .views_skill_wizard import SkillCreatorSessionViewSet
+from .views_skill_invocations import SkillInvocationView
 from .views_skills import SkillCatalogViewSet
 
 router = DefaultRouter()
@@ -185,5 +186,15 @@ urlpatterns += [
         "me/skill-failure-modes/",
         CreatorDashboardViewSet.as_view({"get": "failure_modes"}),
         name="me-skill-failure-modes",
+    ),
+]
+
+# Skill invocation reporting (P-G.5 Phase 2): sidecar Stop hook → backend.
+# Authenticates with a one-shot HMAC token issued at round start.
+urlpatterns += [
+    path(
+        "skill-invocations/",
+        SkillInvocationView.as_view(),
+        name="skill-invocations",
     ),
 ]
