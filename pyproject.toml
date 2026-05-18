@@ -87,6 +87,7 @@ build-backend = "setuptools.build_meta"
 version = {attr = "agentscope._version.__version__"}
 
 [tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "backend.settings_test"
 markers = [
     "real_api: integration test hitting real DashScope/Anthropic API (slow, costs $)",
 ]
