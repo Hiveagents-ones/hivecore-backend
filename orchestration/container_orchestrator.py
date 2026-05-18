@@ -17752,11 +17752,13 @@ class ContainerOrchestrator:
             url = f"http://localhost:{port}/"
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    "curl", "-sf", "--max-time", "5", url,
+                    "curl", "-s", "-o", "/dev/null",
+                    "-w", "%{http_code}",
+                    "--max-time", "5", url,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                _, _ = await asyncio.wait_for(
+                _out, _ = await asyncio.wait_for(
                     proc.communicate(), timeout=10,
                 )
                 if proc.returncode != 0:
@@ -19845,6 +19847,18 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
             svc_data, dict,
         ) else {}
         actual_ports = _listening_ports()
+
+        def _socket_probe(port: int) -> bool:
+            import socket as _s
+            sock = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
+            sock.settimeout(0.5)
+            try:
+                return sock.connect_ex(("127.0.0.1", port)) == 0
+            except OSError:
+                return False
+            finally:
+                sock.close()
+
         for svc_name, svc in services.items():
             if not isinstance(svc, dict):
                 continue
@@ -19854,11 +19868,14 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
                 continue
             if expected in actual_ports:
                 continue
-            # Expected port not listening → find what IS listening
-            # in the agent's expected range (3000-9999, skip 48xxx)
+            if _socket_probe(expected):
+                actual_ports.setdefault(expected, [])
+                continue
             candidates = [
                 p for p in actual_ports
-                if 3000 <= p <= 9999 and not (48000 <= p <= 48999)
+                if 3000 <= p <= 9999
+                and not (48000 <= p <= 48999)
+                and _socket_probe(p)
             ]
             wrong_port = candidates[0] if candidates else None
             for aid in agents:

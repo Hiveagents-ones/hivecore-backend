@@ -877,11 +877,31 @@ def _parse_api_validation_stats(api_report: str) -> dict:
 
     if not api_report:
         return {"total": 0, "errors_404_500": 0, "status_codes": {}}
-    # Match "→ 200", "status 503", "HTTP/1.1 200", " 404 Not Found"
-    pattern = re.compile(
-        r"(?:→|status[:\s]+|HTTP/\d\.\d\s+|\s)(\d{3})(?:\b|\s)",
-    )
-    codes = [int(m) for m in pattern.findall(api_report)]
+    patterns = [
+        r"API:\s*[A-Z]+\s+\S+\s*(?:→|->|=>)\s*(\d{3})",
+        r"(?:→|->|=>)\s*\[?(\d{3})\]?",
+        r"HTTP/\d(?:\.\d)?\s+(\d{3})",
+        r"(?:status|状态码|返回)[:：\s]+\[?(\d{3})\]?",
+        r"\|\s*(\d{3})\s*\|",
+        r"\b(\d{3})\s+(?:OK|Not Found|Unauthorized|Forbidden|"
+        r"Bad Request|Internal Server Error|Created|"
+        r"No Content|Accepted)\b",
+    ]
+    claimed_spans: list[tuple[int, int]] = []
+    codes: list[int] = []
+    for pat in patterns:
+        for m in re.finditer(pat, api_report):
+            start, end = m.span(1)
+            if any(s <= start < e for s, e in claimed_spans):
+                continue
+            try:
+                c = int(m.group(1))
+            except ValueError:
+                continue
+            if not 100 <= c <= 599:
+                continue
+            codes.append(c)
+            claimed_spans.append((start, end))
     if not codes:
         return {"total": 0, "errors_404_500": 0, "status_codes": {}}
     total = len(codes)
@@ -3637,7 +3657,23 @@ const {{ chromium }} = require('playwright');
             "2. 通过/失败统计\n"
             "3. 发现的问题及具体错误信息\n"
             "4. 修复建议\n\n"
-            "技术术语和代码可以保留英文。\n"
+            "技术术语和代码可以保留英文。\n\n"
+            "## 状态码清单（强制末尾，被自动解析）\n\n"
+            "报告**末尾必须**附一段名为 `### 状态码清单` 的小节,"
+            "逐行列出你测过的每一个端点,使用以下格式 (验收会用正则抓):\n"
+            "```\n"
+            "API: <METHOD> <path> → <status>\n"
+            "```\n"
+            "例如:\n"
+            "```\n"
+            "### 状态码清单\n"
+            "API: GET /api/health → 200\n"
+            "API: POST /api/auth/login → 401\n"
+            "API: GET /api/courses → 200\n"
+            "API: GET /api/missing → 404\n"
+            "```\n"
+            "未提供该清单 = api_validation 统计为 0,"
+            "会被验收识别为信号缺失。\n"
         )
 
         from claude_runner import ClaudeRunner
@@ -3838,8 +3874,7 @@ const {{ chromium }} = require('playwright');
         from claude_runner import ClaudeRunner
         runner = ClaudeRunner(sse=self.sse)
         mcp_json = self._build_cli_mcp_config(phase="ux-validation")
-        result = await runner.run(
-            prompt,
+        _kw = dict(
             cwd=self.workspace.repo_dir,
             model=cli_config.get("model", ""),
             max_turns=30, idle_timeout=180,
@@ -3850,9 +3885,12 @@ const {{ chromium }} = require('playwright');
             disable_thinking=cli_config.get("disable_thinking", False),
             disallowed_tools=["mcp__playwright__browser_install"],
         )
-        self._ux_validation_usage = result.usage
-        # v113-B: stash tool_history for diagnostic cap in _post_process
+        result = await runner.run(prompt, **_kw)
+        if getattr(result, "turn_count", 0) == 0:
+            logger.warning("[ux-validation] 0-turn empty, retrying once")
+            result = await runner.run(prompt, **_kw)
         self._ux_tool_history = getattr(result, "tool_history", []) or []
+        self._ux_validation_usage = result.usage
         return result.text
 
     # ------------------------------------------------------------------
