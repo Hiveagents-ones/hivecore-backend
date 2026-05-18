@@ -44,7 +44,14 @@ def mint_token(
     Returns:
         `str`:
             ``base64url(payload).base64url(signature)`` — opaque bearer.
+
+    Raises:
+        ValueError:
+            ``ttl_seconds`` is not strictly positive (would mint an
+            already-expired token).
     """
+    if ttl_seconds <= 0:
+        raise ValueError('ttl_seconds must be positive')
     payload = {
         'project_id': str(project_id),
         'round_seq': int(round_seq),
@@ -81,10 +88,9 @@ def verify_token(token: str) -> dict[str, Any]:
     """
     if not token or not isinstance(token, str):
         raise TokenInvalid('empty or non-string token')
-    try:
-        payload_b64, sig_b64 = token.split('.', 1)
-    except ValueError as exc:
-        raise TokenInvalid('malformed token') from exc
+    if token.count('.') != 1:
+        raise TokenInvalid('malformed token')
+    payload_b64, sig_b64 = token.split('.')
 
     def _pad(s: str) -> bytes:
         return (s + '=' * (-len(s) % 4)).encode('ascii')

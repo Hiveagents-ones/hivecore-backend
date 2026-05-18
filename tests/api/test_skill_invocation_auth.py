@@ -79,3 +79,22 @@ def test_mint_accepts_int_project_id_and_stringifies():
     )
     payload = verify_token(token)
     assert payload['project_id'] == '42'  # str-coerced
+
+
+@pytest.mark.django_db
+def test_verify_rejects_multi_dot_token():
+    """A token with extra dots must be rejected explicitly as malformed,
+    not silently sliced via split(maxsplit=1) and then bounced by HMAC."""
+    from api._skill_invocation_auth import verify_token, TokenInvalid
+    with pytest.raises(TokenInvalid, match='malformed'):
+        verify_token('a.b.c.d')
+
+
+@pytest.mark.django_db
+def test_mint_rejects_nonpositive_ttl():
+    """ttl_seconds <= 0 would mint an already-expired token; reject up front."""
+    from api._skill_invocation_auth import mint_token
+    with pytest.raises(ValueError, match='ttl_seconds'):
+        mint_token(project_id='p', round_seq=1, agent_id='a', ttl_seconds=0)
+    with pytest.raises(ValueError, match='ttl_seconds'):
+        mint_token(project_id='p', round_seq=1, agent_id='a', ttl_seconds=-5)
