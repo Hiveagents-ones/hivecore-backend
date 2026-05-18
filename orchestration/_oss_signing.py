@@ -25,7 +25,14 @@ def _get_oss_bucket():
         "OSS_INTERNAL_ENDPOINT",
         "https://oss-cn-hangzhou-internal.aliyuncs.com",
     )
-    bucket_name = os.environ.get("OSS_BUCKET_NAME", "pro-hive")
+    # ``OSS_BUCKET_NAME`` is the historical name used in tasks.py; staging
+    # .env uses the shorter ``OSS_BUCKET``.  Accept either, falling back to
+    # the production default only when both are unset.
+    bucket_name = (
+        os.environ.get("OSS_BUCKET_NAME")
+        or os.environ.get("OSS_BUCKET")
+        or "pro-hive"
+    )
     auth = oss2.Auth(access_id, access_secret)
     return oss2.Bucket(auth, endpoint, bucket_name)
 
@@ -49,9 +56,9 @@ def sign_get_url(oss_key: str, *, expires_seconds: int = 3600) -> str:
 
     Raises:
         `ValueError`:
-            If ``oss_key`` is empty.
+            If ``oss_key`` is empty or whitespace-only.
     """
-    if not oss_key:
+    if not oss_key or not oss_key.strip():
         raise ValueError("oss_key must be a non-empty string")
     bucket = _get_oss_bucket()
     return bucket.sign_url("GET", oss_key, expires_seconds)

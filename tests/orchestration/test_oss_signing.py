@@ -33,3 +33,27 @@ def test_sign_get_url_raises_on_empty_key():
     from orchestration._oss_signing import sign_get_url
     with pytest.raises(ValueError, match='oss_key'):
         sign_get_url('', expires_seconds=3600)
+
+
+def test_sign_get_url_raises_on_whitespace_key():
+    from orchestration._oss_signing import sign_get_url
+    with pytest.raises(ValueError, match='oss_key'):
+        sign_get_url('   ', expires_seconds=3600)
+
+
+def test_sign_get_url_propagates_oss2_error_on_bad_creds(monkeypatch):
+    """When the underlying oss2 client raises (e.g. malformed creds, network
+    error during construction), the helper must let the exception propagate
+    rather than swallow it.  The caller (tasks.py) has its own try/except
+    fallback that depends on seeing the original exception.
+    """
+    from orchestration import _oss_signing
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError('simulated oss2 failure (bad creds)')
+
+    monkeypatch.delenv('ALIBABA_CLOUD_ACCESS_KEY_ID', raising=False)
+    monkeypatch.delenv('ALIBABA_CLOUD_ACCESS_KEY_SECRET', raising=False)
+    monkeypatch.setattr(_oss_signing, '_get_oss_bucket', _boom)
+    with pytest.raises(RuntimeError, match='simulated oss2 failure'):
+        _oss_signing.sign_get_url('some/key.tar.gz', expires_seconds=60)
