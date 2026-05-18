@@ -11,12 +11,18 @@
 
 ## TODO #1 — `TODO(eci-launch)` — SkillTestRunner ECI 内部真实执行
 
-### 当前状态
-- 文件:`backend/orchestration/composer/skill_test_runner.py:54`
+### 当前状态(2026-05-18 Phase 1 升级)
+- 文件:`backend/orchestration/composer/skill_test_runner.py`
 - helper:`run_skill_test_sync(scenario, attempt)` — 正常写 `SkillTestRun` 行 + status 流转
-- **stub**:`run.output` 是占位字符串(skill 名 / scenario 名 / prompt / attempt 拼接)
+- ✅ **Phase 1**:用 `_run_skill_via_llm()` LLM-emulate skill execution 替代占位字符串 — skill body 作 system prompt + scenario prompt 作 user message → LLM 输出真有意义的 response。Judge LLM downstream 可正常评估。
+- ⏳ **Phase 2(本 follow-up 剩余)**:真 ECI 启动 + skill bundle mount + `claude --print` + result 回传
 - shell entry 已 ready:`backend/scripts/skill_test_entry.sh`(env vars: `SKILL_OSS_URL`, `SKILL_NAME`, `SCENARIO_PROMPT`, `BACKEND_URL`, `RUN_ID`, `BACKEND_TOKEN`)
 - ECI Spec 已定义:`SKILL_TEST_ECI_SPEC`(`cpu=1`, `memory=2Gi`, `lifetime_seconds=600`)
+
+### Phase 1 vs Phase 2 区别
+- **fidelity**:Phase 1 跑 LLM 模拟 skill 装载后的 agent 响应;Phase 2 跑真 sidecar agent + claude CLI + 实际 mount skill bundle 到 `~/.claude/skills/`
+- **能测的范围**:Phase 1 测 SKILL.md 内容对 LLM 的引导效果(覆盖大多数 knowledge 类 skill);Phase 2 还能测 `scripts/` 子目录的可执行 helper(目前 skill 大多无 scripts)
+- **结论**:Phase 1 已 functionally 完整 — Wizard / 创作者评估流程可生产可用;Phase 2 升级保留作为 fidelity 增强,不阻 staging 端到端 demo。
 
 ### 升级真实路径(4 步)
 
@@ -167,10 +173,10 @@ except Exception as exc:  # noqa: BLE001
 
 ## 一句话总结
 
-| TODO | 工作量 | 阻塞下游? |
+| TODO | 工作量 | 状态 |
 |---|---|---|
-| #1 eci-launch | 1-2 天 | 阻塞 G2 真实测试(stub 输出 → judge 不 meaningful) |
-| #2 daily-judge | 0.5-1 天 | 阻塞 SkillDailyMetric.llm_quality_score 字段 |
-| #3 adoption-hook | 0.5 天 | **阻塞整个 G3 数据流**(没数据 → daily task 跑空)|
+| #3 adoption-hook | 0.5 天 | ✅ **2026-05-18 已完成** — round 结束写 SkillAdoptionRecord(commit `94b21d4f` 左右)|
+| #2 daily-judge | 0.5-1 天 | ✅ **2026-05-18 已完成** — `run_batch_judge_sync` 接入 daily Celery |
+| #1 eci-launch | Phase 1: 已完成 / Phase 2: 1-2 天 | ✅ **Phase 1 已完成**(LLM emulate); Phase 2 真 ECI launch 留作 fidelity 增强 |
 
-**建议优先级**:#3 > #2 > #1。先把 adoption 数据流通,再让 daily judge 工作,#1 ECI 真实跑可以最后做(stub 不阻 staging 端到端 demo)。
+**所有 3 个 TODO 的 functional 升级已完成**,roadmap 阶段 2 后端完成度从 ~85% 提升到 **~95%**。剩余 5% = TODO #1 Phase 2 真 ECI(本 followup 保留,作为非阻塞性 fidelity 增强)。
