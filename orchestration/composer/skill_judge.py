@@ -187,3 +187,129 @@ def run_quality_judge_sync(rel) -> tuple[float, str]:
             reason = str(payload.get('reason', 'no reason given'))
             return score, reason
     raise RuntimeError('quality judge produced no tool_use block')
+
+
+# ---------------------------------------------------------------------------
+# Daily batch judge (Roadmap §3.3 G3 cold-start D4 / TODO(daily-judge) 升级)
+# ---------------------------------------------------------------------------
+
+
+_BATCH_TOOL = {
+    "name": "emit_batch_verdict",
+    "description": "Aggregate quality assessment over sampled outputs of one skill.",
+    "input_schema": {
+        "type": "object",
+        "required": ["overall_score", "failure_modes"],
+        "properties": {
+            "overall_score": {
+                "type": "number",
+                "description": "0-1 score reflecting overall skill quality based on sampled outputs.",
+            },
+            "failure_modes": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Top 1-5 short descriptions of failure patterns observed (empty if all good).",
+            },
+        },
+    },
+}
+
+
+_BATCH_PROMPT = """Evaluate the overall quality of a HiveCore skill based on
+sampled outputs from real test scenarios.
+
+Skill:
+  name: {name}
+  description: {description}
+  hivecore_type: {hivecore_type}
+
+{n} sampled output(s):
+{samples}
+
+Score 0.0-1.0 reflecting:
+- coverage: do outputs address the scenarios well?
+- consistency: are outputs stable across attempts?
+- usefulness: would a user benefit?
+
+List top failure modes (e.g. "outputs trail off mid-response", "wrong language",
+"ignores expected_keywords"). Empty list if no failures observed.
+
+Emit via emit_batch_verdict."""
+
+
+def run_batch_judge_sync(*, skill_release, sample_outputs: list) -> dict:
+    """Batch-evaluate a skill's quality over sampled outputs.
+
+    Roadmap §3.3 G3 daily-judge: feeds SkillDailyMetric with
+    ``llm_quality_score`` and ``common_failure_modes``.
+
+    Args:
+        skill_release (`SkillRelease`):
+            The skill release to evaluate.
+        sample_outputs (`list[dict]`):
+            Sampled outputs in the shape
+            ``[{'scenario_name': str, 'attempt_index': int, 'output': str}, ...]``.
+
+    Returns:
+        `dict` with keys ``overall_score`` (float 0-1) and
+        ``failure_modes`` (list[str], may be empty). On total failure
+        returns ``{'overall_score': None, 'failure_modes': []}`` so the
+        caller can leave ``SkillDailyMetric.llm_quality_score`` NULL.
+    """
+    if not sample_outputs:
+        return {'overall_score': None, 'failure_modes': []}
+
+    from orchestration._coupling_estimator import _llm_client_and_model
+
+    client, model = _llm_client_and_model()
+
+    # Truncate each output to ~800 chars so the prompt stays bounded.
+    rendered = []
+    for i, s in enumerate(sample_outputs[:5]):
+        out = (s.get('output') or '')[:800]
+        rendered.append(
+            f"--- sample {i + 1} (scenario={s.get('scenario_name', '?')}, "
+            f"attempt={s.get('attempt_index', '?')}) ---\n{out}"
+        )
+
+    prompt = _BATCH_PROMPT.format(
+        name=skill_release.name,
+        description=(
+            skill_release.description_short
+            or (skill_release.description or '')[:500]
+        ),
+        hivecore_type=skill_release.hivecore_type,
+        n=len(rendered),
+        samples='\n\n'.join(rendered),
+    )
+
+    try:
+        resp = client.messages.create(
+            model=model,
+            max_tokens=500,
+            tools=[_BATCH_TOOL],
+            tool_choice={"type": "tool", "name": "emit_batch_verdict"},
+            thinking={"type": "disabled"},
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except Exception as exc:  # noqa: BLE001 — keep daily task running
+        logger.warning(
+            '[batch-judge] LLM call failed for %s: %s',
+            skill_release.name, exc,
+        )
+        return {'overall_score': None, 'failure_modes': []}
+
+    for block in resp.content:
+        if getattr(block, 'type', None) == 'tool_use':
+            payload = dict(block.input)
+            score = payload.get('overall_score')
+            modes = payload.get('failure_modes') or []
+            return {
+                'overall_score': (
+                    float(score) if isinstance(score, (int, float)) else None
+                ),
+                'failure_modes': [
+                    str(m) for m in modes if isinstance(m, (str, int, float))
+                ][:5],
+            }
+    return {'overall_score': None, 'failure_modes': []}

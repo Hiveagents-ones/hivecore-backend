@@ -3812,14 +3812,55 @@ def daily_skill_evaluation_task(self, target_date: str | None = None):
     for skill_id, records in adoption_by_skill.items():
         invocation_count = sum(r.invocation_count for r in records)
         helpful_count = sum(1 for r in records if r.was_helpful)
+        # Roadmap §3.3 G3 daily-judge: pull recent SkillTestRun outputs
+        # (max 5) for this skill and run the batch judge to populate
+        # ``llm_quality_score`` + ``common_failure_modes``. If no test
+        # runs exist yet, leave score NULL.
+        defaults = {
+            'invocation_count': invocation_count,
+            'helpful_count': helpful_count,
+        }
+        try:
+            from datetime import timedelta as _td
+            from execution.models import SkillTestRun
+            from orchestration.composer.skill_judge import run_batch_judge_sync
+
+            sample_runs = list(
+                SkillTestRun.objects
+                .filter(
+                    scenario__skill_release_id=skill_id,
+                    status=SkillTestRun.Status.COMPLETED,
+                    completed_at__gte=target - _td(days=7),
+                )
+                .select_related('scenario')
+                .order_by('-completed_at')[:5]
+            )
+            if sample_runs:
+                samples = [
+                    {
+                        'scenario_name': r.scenario.scenario_name,
+                        'attempt_index': r.attempt_index,
+                        'output': r.output or '',
+                    }
+                    for r in sample_runs
+                ]
+                rel = sample_runs[0].scenario.skill_release
+                verdict = run_batch_judge_sync(
+                    skill_release=rel, sample_outputs=samples,
+                )
+                if verdict.get('overall_score') is not None:
+                    defaults['llm_quality_score'] = verdict['overall_score']
+                if verdict.get('failure_modes'):
+                    defaults['common_failure_modes'] = verdict['failure_modes']
+        except Exception as judge_exc:  # noqa: BLE001 — keep aggregation moving
+            logger.warning(
+                '[daily-skill-eval] batch judge failed for skill_id=%s: %s',
+                skill_id, judge_exc,
+            )
+
         SkillDailyMetric.objects.update_or_create(
             skill_release_id=skill_id, date=target,
-            defaults={
-                'invocation_count': invocation_count,
-                'helpful_count': helpful_count,
-                # 'llm_quality_score' / 'common_failure_modes' are left
-                # untouched here — TODO(daily-judge) above.
-            },
+            defaults=defaults,
         )
         processed += 1
 
