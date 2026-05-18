@@ -997,6 +997,19 @@ async def _launch_orchestrator_eci(
     centrifugo_url = os.environ.get("CENTRIFUGO_URL", "")
     centrifugo_key = os.environ.get("CENTRIFUGO_API_KEY", "")
 
+    # Channel prefix MUST be passed to the ECI container so that
+    # ``observability.centrifugo.make_channel`` produces the same channel
+    # names on both ends — orchestrator publishes to
+    # ``staging.execution:<id>`` and the backend relay subscribes the
+    # same channel. Without this, the orchestrator falls back to an
+    # empty prefix (Django settings cannot be loaded inside the ECI
+    # container), publishes to ``execution:<id>``, and the relay never
+    # receives anything.
+    from django.conf import settings as _dj_settings
+    centrifugo_channel_prefix = getattr(
+        _dj_settings, "CENTRIFUGO_CHANNEL_PREFIX", "",
+    )
+
     cloud_provider = os.environ.get("CLOUD_PROVIDER", "aws")
 
     env_pairs: list[tuple[str, str]] = [
@@ -1007,6 +1020,7 @@ async def _launch_orchestrator_eci(
         ("ORCHESTRATOR_CONFIG_B64", config_b64),
         ("CENTRIFUGO_URL", centrifugo_url),
         ("CENTRIFUGO_API_KEY", centrifugo_key),
+        ("CENTRIFUGO_CHANNEL_PREFIX", centrifugo_channel_prefix),
         ("METASO_API_KEY", os.environ.get("METASO_API_KEY", "")),
         ("SMITHERY_API_KEY", os.environ.get("SMITHERY_API_KEY", "")),
         ("KEEP_ALIVE", os.environ.get("KEEP_ALIVE", "")),
@@ -1704,6 +1718,16 @@ async def _launch_orchestrator_container(
     if centrifugo_key:
         env_overrides.append(
             {"name": "CENTRIFUGO_API_KEY", "value": centrifugo_key}
+        )
+    # Pass channel prefix so non-prod environments get isolated
+    # Centrifugo namespaces (e.g. ``staging.execution:<id>``).
+    from django.conf import settings as _dj_settings
+    _centrifugo_prefix = getattr(
+        _dj_settings, "CENTRIFUGO_CHANNEL_PREFIX", "",
+    )
+    if _centrifugo_prefix:
+        env_overrides.append(
+            {"name": "CENTRIFUGO_CHANNEL_PREFIX", "value": _centrifugo_prefix}
         )
 
     try:
