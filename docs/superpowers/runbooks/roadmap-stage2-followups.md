@@ -198,3 +198,22 @@ A follow-on push delivered the **invocation tracking** half end-to-end on the ba
 - Future image rebuild needs to (a) re-apply the start.sh hook-binding change and (b) push a fresh staging bundle. After that, the Stop hook starts firing and invocation counts populate.
 
 Plan + spec for this work: `docs/superpowers/plans/2026-05-18-skill-bundle-mount-and-invocation-tracking.md` (see two Revision sections at the top).
+
+---
+
+## 2026-05-18 follow-on — skill-test ECI Phase 2 (TODO(eci-launch))
+
+Closed the `TODO(eci-launch)` Phase 2 marker on the backend side (no image rebuild needed):
+
+- `api/_skill_test_run_auth.py` — per-`run_id`-scoped HMAC bearer (`b0ad3e9f`)
+- `api/views_skill_test_runs.py` — `POST /api/v1/skill-test-runs/<run_id>/result/` accepts the ephemeral container's callback, idempotent (`b0ad3e9f`)
+- `orchestration/skill_test_eci_launcher.py` — `build_and_launch_skill_test_eci(...)` creates a one-shot ECI ContainerGroup with **inline command override** (no image-baked script dependency) (`5c86df11`)
+- `orchestration/composer/skill_test_runner.py` — `SKILL_TEST_USE_REAL_ECI=1` flag gates real-ECI vs LLM-emulate path. Default off, so today's behavior is unchanged. (`5c86df11`)
+- Obsolete stub-era test removed (`566fb732`)
+
+**Net effect** (deployed to staging at `e6157da4..566fb732`):
+- All new modules import on staging; new endpoint `/api/v1/skill-test-runs/<run_id>/result/` returns 401 unauthenticated as expected.
+- `SKILL_TEST_USE_REAL_ECI` flag stays unset → Skill Wizard `trigger_test` continues using LLM emulate. To activate real ECI testing: set the flag in `/etc/hivecore-celery-extra.env` on staging ECS, restart celery, then trigger a wizard test.
+- Phase 2 fully ready in code; activation is a config flip.
+
+Earlier ⚠️ on TODO(eci-launch) Phase 2 → ✅ closed (code-side). Stage 2 backend feature completeness now genuinely ~95% (Stop hook activation is the remaining 5%, locked behind image rebuild).
