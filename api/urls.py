@@ -39,6 +39,7 @@ from .views_skill_grants import ProjectSkillGrantViewSet
 from .views_skill_proposal import SkillProposalViewSet
 from .views_skill_wizard import SkillCreatorSessionViewSet
 from .views_skill_invocations import SkillInvocationView
+from .views_skill_test_runs import SkillTestRunResultView
 from .views_skills import SkillCatalogViewSet
 
 router = DefaultRouter()
@@ -196,5 +197,16 @@ urlpatterns += [
         "skill-invocations/",
         SkillInvocationView.as_view(),
         name="skill-invocations",
+    ),
+]
+
+# Skill-test ECI result callback (Phase 2 G2): short-lived container POSTs
+# run output here after ``claude --print`` finishes. Token is HMAC-bound to
+# a single SkillTestRun.id. SkillTestRun.id is BigAutoField (int).
+urlpatterns += [
+    path(
+        "skill-test-runs/<int:run_id>/result/",
+        SkillTestRunResultView.as_view(),
+        name="skill-test-run-result",
     ),
 ]
