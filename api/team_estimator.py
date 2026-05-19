@@ -106,7 +106,8 @@ def _persona_catalog_for_prompt() -> list[dict[str, Any]]:
             }
             for p in PersonaProfile.objects.filter(is_active=True).order_by("persona_id")
         ]
-    except Exception:
+    except Exception as exc:
+        logger.warning("[team_estimator] _persona_catalog_for_prompt failed: %s", exc)
         return []
 
 
@@ -119,7 +120,8 @@ def _valid_persona_ids() -> set[str]:
                 "persona_id", flat=True,
             )
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning("[team_estimator] _valid_persona_ids failed: %s", exc)
         return set()
 
 
@@ -239,6 +241,11 @@ def estimate_team(requirements: list[dict[str, Any]]) -> dict[str, Any]:
             if isinstance(roles, list):
                 logger.info("[team_estimator] returned %d role(s)", len(roles))
                 valid_ids = _valid_persona_ids()
+                if not valid_ids:
+                    logger.warning(
+                        "[team_estimator] persona DB empty/unavailable; "
+                        "persona_candidates will be empty lists"
+                    )
                 fallback = "pragmatic-shipper"
                 for role in roles:
                     raw = role.get("persona_candidates") or []
