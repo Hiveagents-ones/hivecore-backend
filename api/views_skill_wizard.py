@@ -16,6 +16,7 @@ from api.serializers_skill_wizard import (
     SkillCreatorTurnSerializer,
 )
 from execution.models import SkillCreatorSession
+from orchestration.tasks import unified_skill_pipeline  # for test patching
 
 logger = logging.getLogger(__name__)
 
@@ -85,8 +86,18 @@ class SkillCreatorSessionViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK,
         )
 
-    @action(detail=True, methods=['post'], url_path='test')
-    def trigger_test(self, request, id=None):
+    @action(detail=True, methods=['post'], url_path='preview')
+    def preview(self, request, id=None):
+        """Enqueue unified_skill_pipeline for this session.
+
+        Body:
+            { "reuse_feedback": bool, "mode": "create"|"evaluate" (optional) }
+
+        Returns 202 with:
+            { task_id, centrifugo_channel, centrifugo_token }
+        """
+        from observability.centrifugo import mint_subscription_token
+
         session = self.get_object()
         if not session.draft_skill_md_body:
             return Response(
@@ -94,23 +105,31 @@ class SkillCreatorSessionViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_409_CONFLICT,
             )
 
+        mode = request.data.get('mode', 'create')
+        reuse_feedback = bool(request.data.get('reuse_feedback', False))
+        channel = f'wizard-preview:{session.id}'
+
+        async_result = unified_skill_pipeline.apply_async(kwargs={
+            'mode': mode,
+            'session_id': str(session.id),
+            'tenant_id': str(session.tenant_id),
+            'reason': (session.draft_metadata or {}).get(
+                'description_hint', '',
+            ),
+            'centrifugo_channel': channel,
+            'reuse_feedback': reuse_feedback,
+        })
+
         session.status = session.Status.TESTING
         session.save(update_fields=['status'])
 
-        from orchestration.tasks import run_skill_test_task
-        try:
-            run_skill_test_task.delay(str(session.id))
-        except Exception as exc:  # noqa: BLE001 — broker outages must not 500 here
-            logger.warning(
-                '[skill-wizard] could not enqueue test task: %s', exc,
-            )
-            # Fall back: keep status TESTING; user can poll test-report.
-
         return Response(
             {
-                'session_id': str(session.id),
-                'status': session.status,
-                'message': 'test queued',
+                'task_id': async_result.id,
+                'centrifugo_channel': channel,
+                'centrifugo_token': mint_subscription_token(
+                    channel, user_id=str(request.user.id),
+                ),
             },
             status=status.HTTP_202_ACCEPTED,
         )
