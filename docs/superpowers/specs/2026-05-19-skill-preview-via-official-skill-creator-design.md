@@ -313,8 +313,30 @@ if benchmark["pass_rate"] >= 0.6 and skill.tier == "experimental":
 2. 部署 preview-build worker service (新 service)
 3. 后端 endpoint 切换到调 new task
 4. 验证 1 个 staging round (mode=create + mode=evaluate)
-5. 删除自创 diff-eval 代码
-6. 30 天后删除老 wizard 代码
+5. 删除自创 diff-eval 代码（已完成 — Tasks 21-22）
+6. 30 天后删除老 wizard 代码 — **延期到 follow-up**
+
+## Deferred to Follow-Up (Not in This Plan)
+
+实施过程中发现：原计划 Task 23 想删除 `SkillsCreator` class + `material_parser` 模块。
+但 ECI R4 仍依赖 `trigger_skill_creation` 调用 `SkillsCreator.create_bundle`
+来生成 skill bundle，**新的 HTTP 评估流水线运行在 legacy 创建之上**，不是
+取代 — 这是 staging E2E (Task 20) 验证通过的混合架构。
+
+完全替代 legacy R4 创建需要一个独立的迁移：
+- 让 `unified_skill_pipeline` 在 mode=create-from-spec 时不仅评估，还要先创建 bundle
+- 或新增 endpoint `/skills/{name}/create-and-eval/`，接受 spec (name + reason + agent)
+  让 worker 一次跑完 create + eval + preview
+- 完成后 ECI R4 改成只 POST 一次，不再调用 `trigger_skill_creation`
+- 那时 `creator.py` + `material_parser.py` + 相关测试可以真正删除
+
+这是一个独立的 brainstorm + plan 周期。当前留下来：
+- `orchestration/composer/skill_creator/creator.py` (SkillsCreator class)
+- `orchestration/composer/skill_creator/material_parser.py`
+- `tests/test_skill_creator.py`
+- `tests/test_material_parser.py`
+- `tests/composer/test_skills_creator_publish.py`
+- `tests/composer/test_pg_e2e_dryrun.py`
 
 ## Related Memories
 
