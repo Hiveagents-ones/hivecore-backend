@@ -107,6 +107,7 @@ async def trigger_skill_creation(
     specs: list[dict],
     creator: Any | None = None,
     workdir_factory: Callable[[], str] | None = None,
+    eval_tools: dict[str, Callable] | None = None,
 ) -> dict:
     """Create and register each skill spec, dedup by name (P3).
 
@@ -269,6 +270,7 @@ async def trigger_skill_creation(
                             name=name,
                             metadata=metadata,
                             meta_context=_meta_ctx,
+                            eval_tools=eval_tools or {},
                         )
                     )
                 except Exception as eval_exc:  # noqa: BLE001
@@ -416,6 +418,15 @@ _JUDGE_TOOL = {
                                 "this scenario."
                             ),
                         },
+                        "real_output": {
+                            "type": "string",
+                            "description": (
+                                "Optional. If you called probe_with_agent "
+                                "for this scenario, paste the agent's "
+                                "actual response here. Leave empty if not "
+                                "probed."
+                            ),
+                        },
                     },
                     "required": [
                         "scenario_name", "prompt", "expected_keywords",
@@ -461,27 +472,81 @@ _JUDGE_TOOL = {
     },
 }
 
+_PROBE_TOOL = {
+    "name": "probe_with_agent",
+    "description": (
+        "Send a scenario prompt to a real agent (the same agent that "
+        "just had this skill installed) and get back its actual textual "
+        "response. Use this BEFORE emit_skill_judgement so each "
+        "scenario's evidence can include real_output (what the agent "
+        "actually produced) alongside your sample_output (what you "
+        "predicted). Call this at most once per scenario — the agent "
+        "takes 10-120s per probe. Skip probing for scenarios that "
+        "obviously don't need verification (e.g. the SKILL.md is empty "
+        "and the verdict is already 'fail')."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "scenario_name": {
+                "type": "string",
+                "description": "Must match the scenario_name you plan "
+                                "to emit later, so probe results can be "
+                                "joined back.",
+            },
+            "scenario_prompt": {
+                "type": "string",
+                "description": "The scenario prompt to send to the "
+                                "agent. Same text you'd put in the "
+                                "scenario.prompt field.",
+            },
+        },
+        "required": ["scenario_name", "scenario_prompt"],
+    },
+}
+
+
 _JUDGE_SYSTEM = (
-    "You are an evaluator of HiveCore skills. Given a SKILL.md, produce a "
-    "complete evidence-bearing verdict:\n"
+    "You are an evaluator of HiveCore skills. Your job is to produce an "
+    "evidence-bearing verdict on a freshly-generated SKILL.md.\n"
     "\n"
-    "  (a) 3-5 scenarios. For each scenario also include a sample_output: "
-    "      what an agent that loaded this skill would actually emit (real "
-    "      code, real commands, real explanations — 100-400 chars). And a "
-    "      verdict (pass/weak/fail) — be honest about whether this exact "
-    "      SKILL.md would actually help.\n"
-    "  (b) quality_score (0..1) — overall usefulness, clarity, specificity.\n"
-    "  (c) pass_rate (0..1) — derive from your per-scenario verdicts: "
-    "      pass=1.0, weak=0.5, fail=0.0, averaged across all scenarios.\n"
-    "  (d) failure_modes — concrete weaknesses found in SKILL.md.\n"
-    "  (e) preview_md — markdown an end user reads to decide whether to "
-    "      use this skill (include 1-2 sample_output snippets so they can "
-    "      see real evidence, not just promises).\n"
+    "WORKFLOW (multi-turn):\n"
+    "  1. Read the SKILL.md provided in the user message.\n"
+    "  2. (OPTIONAL) Call probe_with_agent to ask the real agent — the "
+    "     same agent that just had this skill installed — to actually "
+    "     perform 1-3 representative scenarios. The response is the "
+    "     agent's real output. Use this to gather actual evidence, not "
+    "     just your imagination.\n"
+    "  3. Finally, call emit_skill_judgement with your full verdict.\n"
     "\n"
-    "Be honest. A bad SKILL.md should get a low score, failure_modes that "
-    "say exactly what's missing, and sample_outputs that show the agent "
-    "would actually fail (don't pretend the skill works). Output ONLY via "
-    "emit_skill_judgement."
+    "When you call emit_skill_judgement, every scenario MUST have:\n"
+    "  - scenario_name, prompt, expected_keywords (planning fields).\n"
+    "  - sample_output: 100-400 chars of plausible output as if you "
+    "    were the agent. Be concrete: show actual code / commands / "
+    "    explanations.\n"
+    "  - verdict: pass / weak / fail — honest assessment of whether "
+    "    THIS exact SKILL.md enables the scenario.\n"
+    "  - real_output (optional): the actual output you got back from "
+    "    probe_with_agent for this scenario. Leave empty string if you "
+    "    didn't probe.\n"
+    "\n"
+    "Other top-level fields:\n"
+    "  - quality_score (0..1): overall usefulness, clarity, specificity.\n"
+    "  - pass_rate is DERIVED downstream from your verdicts — you can "
+    "    emit a self-estimated value but the system overrides with "
+    "    pass=1.0, weak=0.5, fail=0.0 averaged.\n"
+    "  - failure_modes: concrete weaknesses in SKILL.md (empty array "
+    "    if pristine).\n"
+    "  - preview_md: markdown an end user reads to decide whether to "
+    "    use this skill. Include 1-2 real_output or sample_output "
+    "    snippets so they see actual evidence.\n"
+    "\n"
+    "Be honest. A bad SKILL.md gets low score + explicit failure_modes "
+    "+ sample_outputs that show the agent would fail. Do NOT call "
+    "probe_with_agent more than 3 times per evaluation — it's "
+    "expensive and the agent runs in real time.\n"
+    "\n"
+    "End the evaluation by calling emit_skill_judgement exactly once."
 )
 
 
@@ -510,6 +575,20 @@ def _read_skill_md(bundle_dir: str) -> str:
 # end-users actually see.
 
 
+async def _call_eval_tool(fn: Callable, tool_input: dict):
+    """Invoke an eval tool callable, supporting both sync and async impls.
+
+    Tools dispatched from the evaluator agent are usually async (they
+    talk to other ECI containers via httpx). But sync callables are
+    fine too — wrap them in ``asyncio.to_thread``. ``tool_input`` is
+    spread as keyword arguments so tool signatures match the JSON
+    schema field names directly.
+    """
+    if asyncio.iscoroutinefunction(fn):
+        return await fn(**tool_input)
+    return await asyncio.to_thread(lambda: fn(**tool_input))
+
+
 async def _run_post_create_evaluation(
     *,
     api_client,
@@ -518,23 +597,31 @@ async def _run_post_create_evaluation(
     name: str,
     metadata: "Any",
     meta_context: dict,
+    eval_tools: dict[str, Callable] | None = None,
 ) -> None:
     """Run the in-ECI evaluation pipeline on a freshly-created skill.
 
-    Steps:
-      1. LLM judge: emit scenarios + quality_score + pass_rate +
-         failure_modes + preview_md (one tool_use call).
-      2. PATCH ``/api/v1/skills/by-name/<name>/evaluation/`` so the
-         backend stamps the SkillRelease with the same metadata and
-         auto-promotes from experimental to beta when gates pass.
+    LLM-as-evaluator-agent: multi-turn tool loop. The LLM decides
+    whether to probe a real agent for each scenario (using the
+    ``probe_with_agent`` tool injected via ``eval_tools``) before
+    emitting its final verdict via ``emit_skill_judgement``.
 
-    Note: the ``_meta/creation_log.md`` file was already packed into
-    the tarball uploaded to OSS by ``SkillsCreator.create_bundle``.
-    The remaining ``_meta/`` files (scenarios.json, quality_score.json,
-    test_report.md, preview/*.md) live only in the DB columns we PATCH
-    below — re-packing the tarball post-upload would require
-    download/modify/reupload and is deferred. Catalog UI reads from
-    SkillRelease fields directly.
+    Pipeline:
+      1. Build the user prompt (SKILL.md + context).
+      2. Multi-turn loop:
+         - LLM picks a tool (probe_with_agent or emit_skill_judgement).
+         - We dispatch the tool and append the result to messages.
+         - Loop until LLM emits emit_skill_judgement (or max turns).
+      3. PATCH /api/v1/skills/by-name/<name>/evaluation/ with the
+         final verdict — backend auto-promotes experimental -> beta
+         when gates pass.
+
+    ``eval_tools`` is a dict mapping tool name to an async callable.
+    Currently recognised:
+      * ``probe_with_agent(scenario_prompt: str) -> str``
+        Pushes the scenario to a real agent via a2a and returns its
+        textual response. The closure captures orchestrator state so
+        the evaluator never imports orchestrator-internals.
 
     Failure is logged but never raised — evaluation is post-hoc and
     the skill itself is already registered and usable.
@@ -554,30 +641,141 @@ async def _run_post_create_evaluation(
         "=== SKILL.md ===\n"
         f"{skill_md}\n"
         "=== end ===\n"
+        "\n"
+        "Now perform the evaluation. Decide if probing the agent helps "
+        "(call probe_with_agent for 1-3 critical scenarios at most). "
+        "Then call emit_skill_judgement with your final verdict, "
+        "including any real_output you collected."
     )
 
-    try:
-        resp = await asyncio.to_thread(
-            creator.client.messages.create,
-            model=creator.model,
-            max_tokens=2500,
-            tools=[_JUDGE_TOOL],
-            tool_choice={"type": "tool", "name": "emit_skill_judgement"},
-            thinking={"type": "disabled"},
-            system=_JUDGE_SYSTEM,
-            messages=[{"role": "user", "content": prompt}],
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[post-eval] judge LLM call failed for %s: %s", name, exc)
-        return
+    eval_tools = eval_tools or {}
+    has_probe = "probe_with_agent" in eval_tools
 
+    # Build the tool set offered to the LLM. emit_skill_judgement is
+    # always available; probe_with_agent only when the orchestrator
+    # supplies a dispatcher.
+    offered_tools: list[dict] = [_JUDGE_TOOL]
+    if has_probe:
+        offered_tools = [_PROBE_TOOL, _JUDGE_TOOL]
+
+    messages: list[dict] = [{"role": "user", "content": prompt}]
     judgement: dict | None = None
-    for block in getattr(resp, "content", []) or []:
-        if getattr(block, "type", None) == "tool_use":
-            judgement = dict(getattr(block, "input", {}) or {})
+    max_turns = 8
+
+    for turn in range(max_turns):
+        try:
+            resp = await asyncio.to_thread(
+                creator.client.messages.create,
+                model=creator.model,
+                max_tokens=2500,
+                tools=offered_tools,
+                # No tool_choice — let the LLM decide which tool (and
+                # when to stop probing and emit the verdict).
+                thinking={"type": "disabled"},
+                system=_JUDGE_SYSTEM,
+                messages=messages,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[post-eval] judge LLM call failed for %s (turn %d): %s",
+                name, turn, exc,
+            )
+            return
+
+        # Collect all tool_use blocks from this assistant turn so
+        # parallel probe calls can dispatch in one round-trip.
+        tool_uses: list = []
+        for block in getattr(resp, "content", []) or []:
+            if getattr(block, "type", None) == "tool_use":
+                tool_uses.append(block)
+        if not tool_uses:
+            logger.warning(
+                "[post-eval] %s turn %d: assistant emitted no tool_use; "
+                "stop_reason=%s",
+                name, turn, getattr(resp, "stop_reason", "?"),
+            )
+            return
+
+        # Check for terminal emit_skill_judgement first.
+        terminal = next(
+            (b for b in tool_uses if b.name == "emit_skill_judgement"),
+            None,
+        )
+        if terminal is not None:
+            judgement = dict(getattr(terminal, "input", {}) or {})
+            logger.info(
+                "[post-eval] %s: verdict emitted at turn %d (after "
+                "%d non-terminal tool calls)",
+                name, turn,
+                sum(1 for b in tool_uses if b.name != "emit_skill_judgement"),
+            )
             break
+
+        # Otherwise dispatch each tool call and feed the results back.
+        # Spec contract: append the assistant's tool_use turn verbatim
+        # to messages, then send a single user message containing
+        # tool_result blocks for every dispatched tool.
+        messages.append({
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": b.id,
+                    "name": b.name,
+                    "input": getattr(b, "input", {}),
+                }
+                for b in tool_uses
+            ],
+        })
+
+        tool_results: list[dict] = []
+        for b in tool_uses:
+            tool_fn = eval_tools.get(b.name)
+            if tool_fn is None:
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": b.id,
+                    "content": f"(tool {b.name!r} not available)",
+                    "is_error": True,
+                })
+                continue
+            try:
+                tool_input = getattr(b, "input", {}) or {}
+                tool_out = await _call_eval_tool(tool_fn, tool_input)
+                # Cap tool output size so it doesn't blow context.
+                if isinstance(tool_out, str) and len(tool_out) > 6000:
+                    tool_out = tool_out[:6000] + "\n...[truncated]"
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": b.id,
+                    "content": tool_out
+                    if isinstance(tool_out, str)
+                    else str(tool_out),
+                })
+                logger.info(
+                    "[post-eval] %s turn %d: %s ok (len=%d)",
+                    name, turn, b.name,
+                    len(tool_out) if isinstance(tool_out, str) else -1,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[post-eval] %s turn %d: %s raised %s",
+                    name, turn, b.name, exc,
+                )
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": b.id,
+                    "content": f"(tool error: {exc})",
+                    "is_error": True,
+                })
+
+        messages.append({"role": "user", "content": tool_results})
+
     if judgement is None:
-        logger.warning("[post-eval] judge returned no tool_use for %s", name)
+        logger.warning(
+            "[post-eval] %s: hit max_turns (%d) without emit_skill_judgement",
+            name, max_turns,
+        )
         return
 
     try:

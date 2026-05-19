@@ -9896,10 +9896,50 @@ class ContainerOrchestrator:
                     skills_creator = SkillsCreator(
                         client=_creator_client, model=_creator_model,
                     )
+                    # Build evaluator tool dispatcher so the in-LLM
+                    # multi-turn evaluator agent can probe real agents +
+                    # capture artifacts. Closures bind ``self`` so the
+                    # dispatcher can reach ``self.executor`` /
+                    # ``self._agent_instances`` / ``self._invoke_agent_for_plan``.
+                    _orch_self = self
+                    async def _eval_probe_with_agent(
+                        scenario_name: str,
+                        scenario_prompt: str,
+                    ) -> str:
+                        """Probe a real agent with a scenario and return its text.
+
+                        Signature matches the ``probe_with_agent`` tool's
+                        JSON schema (scenario_name + scenario_prompt) so
+                        the dispatcher can splat tool_input straight in.
+                        """
+                        if not _orch_self._agent_instances:
+                            return "(no agents available to probe)"
+                        agent_id = next(iter(_orch_self._agent_instances))
+                        try:
+                            return await _orch_self._invoke_agent_for_plan(
+                                agent_id=agent_id,
+                                planner_prompt=(
+                                    f"EVALUATION PROBE — scenario: "
+                                    f"{scenario_name}\n\n"
+                                    "Execute the following scenario using "
+                                    "the most recently installed skill if "
+                                    "relevant, and return a concise textual "
+                                    "answer (no edit/write/bash):\n\n"
+                                    + scenario_prompt
+                                ),
+                                timeout=120.0,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            return f"(probe failed: {exc})"
+
+                    _eval_tools = {
+                        "probe_with_agent": _eval_probe_with_agent,
+                    }
                     create_result = await trigger_skill_creation(
                         api_client=self.api_client,
                         specs=create_specs,
                         creator=skills_creator,
+                        eval_tools=_eval_tools,
                     )
                     logger.info(
                         "[P-G.5] create result: %d created, %d failed",
