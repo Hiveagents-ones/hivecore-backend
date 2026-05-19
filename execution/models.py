@@ -1838,15 +1838,23 @@ class SkillDailyMetric(models.Model):
 
 
 class PersonaProfile(models.Model):
-    """跨领域的 agent 行为风格档案 (P-G aspect 装配阶段 2 真接通).
+    """Cross-domain agent behavioral persona profile.
 
-    Persona = 思考方式 / 决策倾向 / 工作哲学,与领域 (前端/后端/设计...)
-    正交,通过 Claude Code 官方 subagent 机制加载 (~/.claude/agents/<id>.md
-    + claude --agent <id>)。
+    A persona captures a way of thinking, decision-making preferences, and
+    work philosophy (e.g. "evidence-driven", "pragmatic-shipper"). Personas
+    are orthogonal to domain (frontend / backend / design / etc.) and are
+    loaded into ECI sidecar containers as Claude Code subagents via the
+    official mechanism (``~/.claude/agents/<persona_id>.md`` + the
+    ``claude --agent <persona_id>`` CLI flag).
 
-    与 SkillRelease 平行但独立 —— persona 语义上不是 "可复用技术",
-    不需要 bundle / OSS / scripts/references 子目录,只需 markdown
-    prompt body。
+    PersonaProfile is intentionally separate from ``SkillRelease``: a
+    persona is not a "reusable technique" with bundle / OSS / scripts /
+    references — it is plain markdown prompt body. Storing them together
+    would conflate two distinct concepts in the UX layer too.
+
+    The ``persona_id`` is the primary key and matches the basename written
+    into ``~/.claude/agents/<id>.md`` inside sidecar containers. It is
+    also the value stored in ``api.TeamMember.persona``.
     """
 
     persona_id = models.CharField(
@@ -1879,8 +1887,13 @@ class PersonaProfile(models.Model):
             ('experimental', 'experimental'),
             ('retired', 'retired'),
         ],
+        help_text='Lifecycle stage: production/beta/experimental/retired.',
     )
-    is_active = models.BooleanField(default=True)
+    is_active = models.BooleanField(
+        default=True,
+        help_text='Set to False to hide this persona from the assembly UI '
+                  'without deleting it.',
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
