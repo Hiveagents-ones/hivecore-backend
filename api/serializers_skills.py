@@ -12,8 +12,13 @@ from execution.models import SkillRelease
 class SkillCatalogSerializer(serializers.ModelSerializer):
     """Read-only serializer for the skill catalog endpoint.
 
-    Exposes only fields safe + useful for the proposal UI. Hides OSS
-    keys, sha256, and other operational fields.
+    Exposes fields useful for both the proposal UI and the R4 LLM's
+    catalog-vs-create decision. Hides OSS keys, sha256, and other
+    operational fields.
+
+    ``quality_score`` / ``preview_md`` / ``test_run_summary`` /
+    ``scenarios_dump`` are surfaced so R4 LLM can prefer high-quality
+    experimental skills over creating yet another duplicate.
     """
 
     is_platform = serializers.SerializerMethodField()
@@ -25,6 +30,11 @@ class SkillCatalogSerializer(serializers.ModelSerializer):
             'hivecore_type', 'hivecore_tier',
             'description_short', 'est_cost_cny',
             'for_templates', 'is_platform',
+            # Phase 2 stage-2 redesign: surface evaluation metadata so
+            # consumers (UI, R4 LLM) can pick based on quality.
+            'quality_score', 'preview_md',
+            'test_run_summary', 'scenarios_dump',
+            'evaluated_at',
         ]
         read_only_fields = fields
 

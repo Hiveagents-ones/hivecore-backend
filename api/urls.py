@@ -110,6 +110,14 @@ urlpatterns = [
         SkillCreatorViewSet.as_view({"get": "list", "post": "create"}),
         name="skill-create",
     ),
+    # PATCH attaches evaluation metadata to an existing release.
+    # Used by the in-container post-create evaluation pipeline to
+    # write test_run_summary / quality_score / preview_md / etc.
+    path(
+        "skills/by-name/<str:name>/evaluation/",
+        SkillCreatorViewSet.as_view({"patch": "attach_evaluation"}),
+        name="skill-attach-evaluation",
+    ),
     path("", include(router.urls)),
     # Project context endpoint (for agent prompts)
     path("projects/<int:project_id>/context/", ProjectContextView.as_view(), name="project-context"),

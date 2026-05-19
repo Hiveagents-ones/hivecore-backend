@@ -521,10 +521,21 @@ def install_skill_bundle(
         with tarfile.open(fileobj=buf, mode="r:gz") as tar:
             # Guard against path traversal: reject absolute paths and any
             # member whose path component is "..".
-            safe = [
-                m for m in tar.getmembers()
-                if not (m.name.startswith("/") or ".." in m.name.split("/"))
-            ]
+            # Also scrub ``_meta/`` — that subtree holds audit / preview /
+            # test-report files for catalog UI; agents must NOT see it
+            # at runtime or it pollutes Claude's context window with
+            # provenance metadata.
+            safe = []
+            for m in tar.getmembers():
+                if m.name.startswith("/") or ".." in m.name.split("/"):
+                    continue
+                # Strip top-level "_meta/" subtree (pack_skill_bundle
+                # writes paths relative to the bundle root, so "_meta"
+                # is always the first segment).
+                parts = m.name.replace("\\", "/").split("/")
+                if "_meta" in parts:
+                    continue
+                safe.append(m)
             # filter="data" is the strictest built-in filter — Python
             # 3.12+ only. The ECI orchestrator image ships Python 3.11,
             # so we fall back to extractall without filter (the manual

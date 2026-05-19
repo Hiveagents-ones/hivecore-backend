@@ -193,11 +193,23 @@ async def trigger_skill_creation(
                 Material(filename="requirements.md", content=info["reason"]),
             ]
             # creator.create_bundle is sync — wrap in thread.
+            # Pass meta_context so creator writes _meta/creation_log.md
+            # capturing where this auto-created skill came from.
+            import os as _os
+            _meta_ctx = {
+                "trigger": "round-r4",
+                "reason": info["reason"],
+                "requested_by_agents": info["requested_by_agents"],
+                "round_id": _os.environ.get("EXECUTION_ROUND_ID", ""),
+                "project_id": _os.environ.get("PROJECT_ID", ""),
+                "llm_model": getattr(creator, "model", ""),
+            }
             bundle_dir = await asyncio.to_thread(
                 creator.create_bundle,
                 materials=materials,
                 metadata=metadata,
                 output_root=workdir,
+                meta_context=_meta_ctx,
             )
             oss_key, sha256 = await asyncio.to_thread(
                 _upload_to_oss, bundle_dir, name, version,
@@ -239,6 +251,32 @@ async def trigger_skill_creation(
                     version,
                     info["requested_by_agents"],
                 )
+                # Phase 2 stage-2 redesign: async post-create evaluation.
+                # Read SKILL.md NOW (before workdir cleanup) and pass
+                # the content to the evaluator — workdir is removed in
+                # the ``finally`` block below, so the async task can no
+                # longer touch it.
+                try:
+                    skill_md_for_eval = _read_skill_md(bundle_dir)
+                except Exception:  # noqa: BLE001
+                    skill_md_for_eval = ""
+                try:
+                    asyncio.create_task(
+                        _run_post_create_evaluation(
+                            api_client=api_client,
+                            creator=creator,
+                            skill_md=skill_md_for_eval,
+                            name=name,
+                            metadata=metadata,
+                            meta_context=_meta_ctx,
+                        )
+                    )
+                except Exception as eval_exc:  # noqa: BLE001
+                    logger.warning(
+                        "[skill-creator] could not schedule post-create "
+                        "evaluation for %s: %s",
+                        name, eval_exc,
+                    )
             except Exception as register_exc:
                 # 409 has two flavors after Phase B:
                 #   * P-G.5 P1 plain name collision (legacy behavior)
@@ -321,3 +359,209 @@ async def trigger_skill_creation(
             shutil.rmtree(workdir, ignore_errors=True)
 
     return {"created": created, "failed": failed}
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 stage-2 redesign: post-create evaluation pipeline (in-ECI)
+# ---------------------------------------------------------------------------
+
+
+_JUDGE_TOOL = {
+    "name": "emit_skill_judgement",
+    "description": (
+        "Score how usable a freshly-generated SKILL.md is. "
+        "Output a JSON verdict — never plain prose."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "scenarios": {
+                "type": "array",
+                "description": (
+                    "3-5 representative scenarios this skill should help "
+                    "with. Each {scenario_name, prompt, expected_keywords}."
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "scenario_name": {"type": "string"},
+                        "prompt": {"type": "string"},
+                        "expected_keywords": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
+                    "required": [
+                        "scenario_name", "prompt", "expected_keywords",
+                    ],
+                },
+            },
+            "quality_score": {
+                "type": "number",
+                "description": (
+                    "0.0..1.0 — overall judgement of usefulness, "
+                    "clarity, and specificity of the SKILL.md."
+                ),
+            },
+            "pass_rate": {
+                "type": "number",
+                "description": (
+                    "0.0..1.0 — fraction of scenarios this SKILL.md is "
+                    "likely to help an agent complete successfully."
+                ),
+            },
+            "failure_modes": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Concrete weaknesses found while reading the SKILL.md. "
+                    "Empty array if none. Each item < 200 chars."
+                ),
+            },
+            "preview_md": {
+                "type": "string",
+                "description": (
+                    "Markdown preview shown to catalog users + R4 LLM. "
+                    "Includes: 1-paragraph 'what this does', 2-3 example "
+                    "invocations, 'when to use / when not to use'."
+                ),
+            },
+        },
+        "required": [
+            "scenarios", "quality_score", "pass_rate",
+            "failure_modes", "preview_md",
+        ],
+    },
+}
+
+_JUDGE_SYSTEM = (
+    "You are an evaluator of HiveCore skills. Given a SKILL.md, you must "
+    "produce: (a) 3-5 representative scenarios that the skill should "
+    "help with; (b) a quality_score (0..1); (c) an estimated pass_rate "
+    "(0..1) — how often the skill would help an agent complete those "
+    "scenarios; (d) failure_modes — concrete weaknesses; (e) a "
+    "preview_md — markdown an end user reads to decide whether to use "
+    "this skill. Be honest. A bad SKILL.md should get a low score and "
+    "explicit failure_modes. Output ONLY via emit_skill_judgement."
+)
+
+
+def _read_skill_md(bundle_dir: str) -> str:
+    """Return the SKILL.md body, truncated to keep judge prompt bounded."""
+    import os as _os
+    path = _os.path.join(bundle_dir, "SKILL.md")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            body = fh.read()
+    except Exception:
+        return ""
+    if len(body) > 4000:
+        body = body[:4000] + "\n...[truncated]"
+    return body
+
+
+# NOTE: rendering test_report.md + writing _meta/scenarios.json /
+# quality_score.json / preview/preview.md into the bundle tarball is
+# intentionally deferred. The workdir is cleaned up before the async
+# evaluator runs, so we'd have to download/modify/re-upload the
+# tarball — significant complexity for a bundle audit feature that
+# the catalog UI doesn't currently consume (it reads the DB fields
+# directly). The DB columns ``preview_md`` / ``scenarios_dump`` /
+# ``test_run_summary`` / ``quality_score`` carry all the metadata
+# end-users actually see.
+
+
+async def _run_post_create_evaluation(
+    *,
+    api_client,
+    creator: "Any",
+    skill_md: str,
+    name: str,
+    metadata: "Any",
+    meta_context: dict,
+) -> None:
+    """Run the in-ECI evaluation pipeline on a freshly-created skill.
+
+    Steps:
+      1. LLM judge: emit scenarios + quality_score + pass_rate +
+         failure_modes + preview_md (one tool_use call).
+      2. PATCH ``/api/v1/skills/by-name/<name>/evaluation/`` so the
+         backend stamps the SkillRelease with the same metadata and
+         auto-promotes from experimental to beta when gates pass.
+
+    Note: the ``_meta/creation_log.md`` file was already packed into
+    the tarball uploaded to OSS by ``SkillsCreator.create_bundle``.
+    The remaining ``_meta/`` files (scenarios.json, quality_score.json,
+    test_report.md, preview/*.md) live only in the DB columns we PATCH
+    below — re-packing the tarball post-upload would require
+    download/modify/reupload and is deferred. Catalog UI reads from
+    SkillRelease fields directly.
+
+    Failure is logged but never raised — evaluation is post-hoc and
+    the skill itself is already registered and usable.
+    """
+    if not skill_md:
+        logger.warning(
+            "[post-eval] skill_md empty for %s; skipping evaluation",
+            name,
+        )
+        return
+
+    prompt = (
+        f"Skill name: {name}\n"
+        f"HiveCore type: {getattr(metadata, 'hivecore_type', '?')}\n"
+        f"HiveCore tier: {getattr(metadata, 'hivecore_tier', '?')}\n"
+        f"Trigger context: {meta_context.get('reason', '')}\n\n"
+        "=== SKILL.md ===\n"
+        f"{skill_md}\n"
+        "=== end ===\n"
+    )
+
+    try:
+        resp = await asyncio.to_thread(
+            creator.client.messages.create,
+            model=creator.model,
+            max_tokens=2500,
+            tools=[_JUDGE_TOOL],
+            tool_choice={"type": "tool", "name": "emit_skill_judgement"},
+            thinking={"type": "disabled"},
+            system=_JUDGE_SYSTEM,
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[post-eval] judge LLM call failed for %s: %s", name, exc)
+        return
+
+    judgement: dict | None = None
+    for block in getattr(resp, "content", []) or []:
+        if getattr(block, "type", None) == "tool_use":
+            judgement = dict(getattr(block, "input", {}) or {})
+            break
+    if judgement is None:
+        logger.warning("[post-eval] judge returned no tool_use for %s", name)
+        return
+
+    try:
+        patch_body = {
+            "test_run_summary": {
+                "pass_rate": judgement.get("pass_rate"),
+                "failure_modes": judgement.get("failure_modes") or [],
+                "scenarios_evaluated": len(judgement.get("scenarios") or []),
+            },
+            "scenarios_dump": judgement.get("scenarios") or [],
+            "quality_score": judgement.get("quality_score"),
+            "preview_md": judgement.get("preview_md") or "",
+        }
+        await asyncio.to_thread(
+            api_client.patch,
+            f"/api/v1/skills/by-name/{name}/evaluation/",
+            patch_body,
+        )
+        logger.info(
+            "[post-eval] %s: quality=%.2f pass_rate=%.2f patched",
+            name,
+            judgement.get("quality_score") or 0,
+            judgement.get("pass_rate") or 0,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[post-eval] PATCH evaluation failed for %s: %s", name, exc)

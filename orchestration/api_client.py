@@ -405,6 +405,18 @@ class HiveCoreAPIClient:
         resp.raise_for_status()
         return resp.json()
 
+    def patch(self, path: str, body: dict | None = None) -> Any:
+        """Synchronous PATCH returning parsed JSON.
+
+        Used by the post-create evaluation pipeline to attach
+        ``test_run_summary`` / ``quality_score`` / ``preview_md`` /
+        ``scenarios_dump`` to an existing SkillRelease row.
+        """
+        client = self._get_sync_http()
+        resp = client.patch(path, json=body or {})
+        resp.raise_for_status()
+        return resp.json()
+
     def get(self, path: str, params: dict | None = None) -> Any:
         """Synchronous GET returning parsed JSON.
 

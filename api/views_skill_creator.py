@@ -183,3 +183,75 @@ class SkillCreatorViewSet(viewsets.GenericViewSet):
              'is_public': rel.is_public},
             status=status.HTTP_201_CREATED,
         )
+
+    def attach_evaluation(self, request, name=None, *args, **kwargs):
+        """PATCH /api/v1/skills/by-name/<name>/evaluation/
+
+        Attach post-create evaluation metadata to the current
+        SkillRelease for ``name``. Body accepts any subset of:
+
+        * ``test_run_summary`` (dict): aggregated test report.
+        * ``scenarios_dump`` (list): scenarios fed into the test.
+        * ``quality_score`` (float 0-1): LLM judge overall score.
+        * ``preview_md`` (str): markdown preview shown to catalog UI.
+        * ``promote_to`` ('beta' | 'production'): if test_run_summary's
+          ``pass_rate`` and ``quality_score`` cross the gate, promote
+          the release tier so the catalog filter exposes it.
+
+        Used by the in-container post-create evaluation pipeline (see
+        ``orchestration.composer.skill_creator_trigger``).
+        """
+        rel = (
+            SkillRelease.objects
+            .filter(name=name, is_current=True)
+            .order_by('-created_at')
+            .first()
+        )
+        if rel is None:
+            return Response(
+                {'error': f'no current release for name={name!r}'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        body = request.data or {}
+        updates: dict = {}
+        for k in ('test_run_summary', 'scenarios_dump',
+                  'quality_score', 'preview_md'):
+            if k in body:
+                updates[k] = body[k]
+        if updates:
+            from django.utils import timezone
+            for k, v in updates.items():
+                setattr(rel, k, v)
+            rel.evaluated_at = timezone.now()
+            rel.save(update_fields=list(updates.keys()) + ['evaluated_at'])
+
+        # Auto-promote: experimental -> beta when both gates pass.
+        promote_to = body.get('promote_to')
+        if (
+            rel.tier == SkillRelease.Tier.EXPERIMENTAL
+            and (rel.quality_score or 0) >= 0.6
+            and isinstance(rel.test_run_summary, dict)
+            and (rel.test_run_summary.get('pass_rate') or 0) >= 0.6
+            and promote_to in (None, SkillRelease.Tier.BETA)
+        ):
+            rel.tier = SkillRelease.Tier.BETA
+            rel.is_public = True
+            rel.save(update_fields=['tier', 'is_public'])
+            logger.info(
+                '[skill-creator] promoted %s@%s experimental -> beta '
+                '(quality=%.2f pass_rate=%.2f)',
+                rel.name, rel.version,
+                rel.quality_score or 0,
+                (rel.test_run_summary or {}).get('pass_rate') or 0,
+            )
+
+        return Response(
+            {
+                'id': rel.id,
+                'name': rel.name,
+                'tier': rel.tier,
+                'quality_score': rel.quality_score,
+                'evaluated_at': rel.evaluated_at,
+            },
+            status=status.HTTP_200_OK,
+        )

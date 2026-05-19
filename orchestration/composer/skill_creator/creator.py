@@ -323,6 +323,7 @@ class SkillsCreator:
         materials: list[Material],
         metadata: CreatorMetadata,
         output_root: str,
+        meta_context: dict | None = None,
     ) -> str:
         """Generate the skill bundle directory.
 
@@ -335,6 +336,13 @@ class SkillsCreator:
                 Parent directory where the ``{name}/`` bundle dir is
                 written.  Caller is responsible for creating /
                 cleaning it.
+            meta_context (`dict | None`):
+                Optional context written into ``_meta/creation_log.md``
+                for self-contained audit. Recognised keys:
+                ``trigger`` (``wizard`` / ``round-r4`` / ...), ``reason``,
+                ``requested_by_agents`` (list[str]), ``round_id``,
+                ``project_id``, ``llm_model``. Anything else is rendered
+                as a bullet under "Extra context".
 
         Returns:
             `str`:
@@ -383,7 +391,106 @@ class SkillsCreator:
             getattr(resp.usage, "output_tokens", 0),
         )
 
-        return self._write_bundle(bundle_data, metadata, output_root)
+        bundle_dir = self._write_bundle(bundle_data, metadata, output_root)
+        # Phase 2: write `_meta/creation_log.md` for self-contained audit.
+        try:
+            self._write_meta_creation_log(
+                bundle_dir=bundle_dir,
+                metadata=metadata,
+                description=bundle_data.get("description", ""),
+                materials_count=len(materials),
+                elapsed_s=elapsed,
+                usage_in=getattr(resp.usage, "input_tokens", 0),
+                usage_out=getattr(resp.usage, "output_tokens", 0),
+                meta_context=meta_context or {},
+            )
+        except Exception as exc:  # noqa: BLE001 — meta is audit, never abort create
+            logger.warning(
+                "[skills-creator] _meta/creation_log write failed for %s: %s",
+                metadata.name, exc,
+            )
+        return bundle_dir
+
+    def _write_meta_creation_log(
+        self,
+        *,
+        bundle_dir: str,
+        metadata: CreatorMetadata,
+        description: str,
+        materials_count: int,
+        elapsed_s: float,
+        usage_in: int,
+        usage_out: int,
+        meta_context: dict,
+    ) -> None:
+        """Write ``_meta/creation_log.md`` recording how this skill was authored.
+
+        Called by ``create_bundle``. The ``_meta/`` directory is part of
+        the bundle (gets packed into the tar.gz and uploaded to OSS) but
+        is filtered out at install time so the LLM-facing runtime view
+        only sees SKILL.md + references/ + scripts/ + templates/.
+        """
+        import datetime as _dt
+        meta_dir = Path(bundle_dir) / "_meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+
+        trigger = meta_context.get("trigger", "unknown")
+        reason = meta_context.get("reason", "")
+        agents = meta_context.get("requested_by_agents") or []
+        round_id = meta_context.get("round_id", "")
+        project_id = meta_context.get("project_id", "")
+        llm_model = meta_context.get("llm_model") or self.model
+
+        lines = [
+            f"# Creation log — `{metadata.name}`",
+            "",
+            f"- **Created at**: {_dt.datetime.utcnow().isoformat()}Z",
+            f"- **Trigger**: `{trigger}`",
+            f"- **HiveCore type**: `{metadata.hivecore_type}`",
+            f"- **HiveCore tier**: `{metadata.hivecore_tier}`",
+            f"- **LLM model**: `{llm_model}`",
+            f"- **LLM elapsed**: {elapsed_s:.1f}s "
+            f"(in={usage_in}, out={usage_out})",
+            f"- **Materials count**: {materials_count}",
+            "",
+            "## Description",
+            "",
+            description.strip() or "_(no description supplied)_",
+            "",
+        ]
+        if reason:
+            lines += ["## Reason given by caller", "", reason.strip(), ""]
+        if agents:
+            lines += [
+                "## Requested by agents",
+                "",
+                *(f"- `{a}`" for a in agents),
+                "",
+            ]
+        if round_id or project_id:
+            lines += [
+                "## Round context",
+                "",
+                f"- round_id: `{round_id}`" if round_id else "",
+                f"- project_id: `{project_id}`" if project_id else "",
+                "",
+            ]
+        extras = {
+            k: v for k, v in meta_context.items()
+            if k not in {
+                "trigger", "reason", "requested_by_agents",
+                "round_id", "project_id", "llm_model",
+            }
+        }
+        if extras:
+            lines += ["## Extra context", ""]
+            for k, v in extras.items():
+                lines.append(f"- **{k}**: `{v}`")
+            lines.append("")
+        (meta_dir / "creation_log.md").write_text(
+            "\n".join(l for l in lines if l is not None),
+            encoding="utf-8",
+        )
 
     # ------------------------------------------------------------------
     # Bundle writing (no LLM here — purely deterministic)

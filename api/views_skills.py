@@ -50,23 +50,27 @@ class SkillCatalogViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         tenant = resolve_tenant(self.request)
-        # Phase B §3.3: only beta + production are LLM-visible.
-        # experimental = evaluating; retired = withdrawn.
-        qs = SkillRelease.objects.filter(
-            is_current=True,
-            tier__in=[
-                SkillRelease.Tier.BETA,
-                SkillRelease.Tier.PRODUCTION,
-            ],
-        )
+        # Phase B §3.3 + stage-2 redesign:
+        #   * Public catalog: only beta + production are visible
+        #     across tenants (vetted skills).
+        #   * Same-tenant: also expose ``experimental`` so the R4 LLM
+        #     can reuse a skill the same project just auto-created in
+        #     a prior round (otherwise the catalog appears empty and
+        #     the LLM creates yet another near-duplicate).
+        #   * ``retired`` is always hidden.
+        public_tiers = [
+            SkillRelease.Tier.BETA,
+            SkillRelease.Tier.PRODUCTION,
+        ]
+        all_active_tiers = public_tiers + [SkillRelease.Tier.EXPERIMENTAL]
+        qs = SkillRelease.objects.filter(is_current=True)
         if tenant is not None:
-            # Public pool (is_public=True) + tenant's own private skills.
             qs = qs.filter(
-                Q(is_public=True)
-                | Q(created_by_tenant=tenant),
+                Q(is_public=True, tier__in=public_tiers)
+                | Q(created_by_tenant=tenant, tier__in=all_active_tiers),
             )
         else:
-            qs = qs.filter(is_public=True)
+            qs = qs.filter(is_public=True, tier__in=public_tiers)
         names = self.request.query_params.getlist('name')
         if names:
             qs = qs.filter(name__in=names)
