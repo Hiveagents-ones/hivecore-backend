@@ -86,8 +86,31 @@ class SkillCreatorSessionViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK,
         )
 
-    @action(detail=True, methods=['post'], url_path='preview')
+    @action(detail=True, methods=['post', 'get'], url_path='preview')
     def preview(self, request, id=None):
+        """GET: poll preview status from DB. POST: enqueue unified_skill_pipeline."""
+        if request.method == 'GET':
+            return self._preview_status(request)
+        return self._preview_enqueue(request)
+
+    def _preview_status(self, request):
+        """Return current preview state read directly from DB.
+
+        Returns:
+            200 with { status, preview_html_url, benchmark, eval_log }
+        """
+        session = self.get_object()
+        latest_stage = 'pending'
+        if session.eval_log:
+            latest_stage = session.eval_log[-1].get('stage', 'pending')
+        return Response({
+            'status': latest_stage,
+            'preview_html_url': session.preview_html_url,
+            'benchmark': session.benchmark or {},
+            'eval_log': session.eval_log or [],
+        }, status=status.HTTP_200_OK)
+
+    def _preview_enqueue(self, request):
         """Enqueue unified_skill_pipeline for this session.
 
         Body:
