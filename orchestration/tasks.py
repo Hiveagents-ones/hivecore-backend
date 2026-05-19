@@ -978,6 +978,46 @@ def _get_acr_temp_token() -> dict | None:
         return None
 
 
+def _build_persona_env_pairs(
+    agent_personas: list[tuple[str, str]],
+) -> dict[str, dict[str, str]]:
+    """Resolve per-agent persona env vars for ECI sidecar containers.
+
+    Each ``(agent_runtime_id, persona_id)`` tuple becomes a mapping of
+    two env entries the sidecar's ``start.sh`` reads:
+
+        AGENT_PERSONA_ID   — kept verbatim (used by claude_runner to gate
+                             the ``--agent active-persona`` CLI flag).
+        AGENT_PERSONA_BODY — markdown body resolved via
+                             :func:`orchestration.persona_registry.resolve_persona`,
+                             written to ``~/.claude/agents/active-persona.md``.
+
+    Unknown persona_ids (not in PersonaProfile + not in legacy dict)
+    resolve to an empty body — the sidecar then skips writing the file
+    and Claude falls back to its default system prompt.
+
+    Args:
+        agent_personas (`list[tuple[str, str]]`):
+            ``(agent_runtime_id, persona_id)`` pairs. ``runtime_id`` is
+            the unique ``AGENT_ID`` env value (e.g. ``Agent-12-1-abc123``).
+
+    Returns:
+        `dict[str, dict[str, str]]`:
+            ``{runtime_id: {AGENT_PERSONA_ID: <id>, AGENT_PERSONA_BODY: <body>}}``.
+            Caller merges each per-agent dict into that agent's container env.
+    """
+    from orchestration.persona_registry import resolve_persona
+
+    out: dict[str, dict[str, str]] = {}
+    for runtime_id, persona_id in agent_personas:
+        body = resolve_persona(persona_id) if persona_id else ''
+        out[runtime_id] = {
+            'AGENT_PERSONA_ID': persona_id or '',
+            'AGENT_PERSONA_BODY': body,
+        }
+    return out
+
+
 async def _launch_orchestrator_eci(
     config: dict, execution_round_id: str, tenant_id: str,
 ):
@@ -1217,6 +1257,24 @@ async def _launch_orchestrator_eci(
             for tm in config.get("team_members", [])
             if tm.get("agent_id")
         ]
+    # P-G aspect 装配阶段 2: resolve each agent's persona body so
+    # multi_container._build_agent_container can inject AGENT_PERSONA_ID
+    # + AGENT_PERSONA_BODY env vars. The body is needed at env-injection
+    # time (sidecar can't query Django DB).
+    try:
+        _persona_env_map = _build_persona_env_pairs([
+            (cfg.get("agent_id", ""), cfg.get("persona", ""))
+            for cfg in agent_configs_list
+        ])
+        for cfg in agent_configs_list:
+            _aid = cfg.get("agent_id", "")
+            _envs = _persona_env_map.get(_aid, {})
+            cfg["persona_body"] = _envs.get("AGENT_PERSONA_BODY", "")
+    except Exception:
+        logger.exception("[persona] failed to resolve persona bodies; agents launch without persona")
+        for cfg in agent_configs_list:
+            cfg.setdefault("persona_body", "")
+
     use_sidecar = bool(agent_configs_list) and config.get(
         "use_sidecar_agents", True,
     )
