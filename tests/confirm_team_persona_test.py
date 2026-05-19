@@ -116,3 +116,26 @@ def test_confirm_team_handles_empty_candidates_list():
         )
     assert resp.status_code == 200, resp.content
     assert project.team_members.get().persona == ""
+
+
+@pytest.mark.django_db
+def test_confirm_team_handles_malformed_candidate_missing_key():
+    """persona_candidates[0] is a dict but missing persona_id → TeamMember.persona = ''."""
+    project, conv, req = _make_project_with_requirement()
+    project.team_plan = [{
+        "name": "X",
+        "brief": "...",
+        "assigned_requirement_ids": [str(req.id)],
+        "persona_candidates": [{"brief": "no id here"}],
+    }]
+    project.save(update_fields=["team_plan"])
+    client = APIClient()
+    client.force_authenticate(user=None)
+    with _bypass_tenant_filter():
+        resp = client.post(
+            f"/api/v1/projects/{project.id}/confirm-team/",
+            {"conversation_id": str(conv.id)},
+            format="json",
+        )
+    assert resp.status_code == 200
+    assert project.team_members.get().persona == ""

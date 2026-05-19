@@ -495,10 +495,10 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                 # per-role candidates. Empty when role lacks candidates
                 # (legacy team_plan rows pre-dating this feature) or when
                 # candidates list is empty.
-                _candidates = role.get("persona_candidates") or []
+                candidates = role.get("persona_candidates") or []
                 role_persona = (
-                    _candidates[0]["persona_id"]
-                    if _candidates and isinstance(_candidates[0], dict)
+                    (candidates[0].get("persona_id") or "")
+                    if candidates and isinstance(candidates[0], dict)
                     else ""
                 )
 
