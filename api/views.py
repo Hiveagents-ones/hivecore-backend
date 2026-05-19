@@ -1595,19 +1595,16 @@ class TeamMemberViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         member = self.get_object()
         persona_id = request.data.get('persona', '')
         if not isinstance(persona_id, str):
-            return Response(
-                {'error': 'persona must be a string'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise BusinessError(4990004, params={"field": "persona"})
         if persona_id:
             from execution.models import PersonaProfile
             valid = PersonaProfile.objects.filter(
                 persona_id=persona_id, is_active=True,
             ).exists()
             if not valid:
-                return Response(
-                    {'error': f'unknown or inactive persona: {persona_id!r}'},
-                    status=status.HTTP_400_BAD_REQUEST,
+                raise BusinessError(
+                    4990004,
+                    params={"field": "persona", "value": persona_id},
                 )
         member.persona = persona_id
         member.save(update_fields=['persona'])

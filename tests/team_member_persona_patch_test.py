@@ -18,6 +18,8 @@ def _make_member():
         name="通用工程师",
         agent_no=f"Agent-patch-{project.id}",
         template="code-frontend",
+        duty="通用工程",
+        detail="通用工程师",
     )
     member = TeamMember.objects.create(
         project=project, agent=agent, role="通用工程师",
