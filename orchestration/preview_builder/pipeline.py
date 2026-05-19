@@ -237,4 +237,8 @@ def run_pipeline(
         )
         return {'status': 'error', 'error': str(exc)}
     finally:
-        cleanup_workspace(ws)
+        # Skip cleanup when PREVIEW_DEBUG_KEEP_WORKSPACE=1 for troubleshooting
+        if not os.environ.get('PREVIEW_DEBUG_KEEP_WORKSPACE'):
+            cleanup_workspace(ws)
+        else:
+            logger.info('PREVIEW_DEBUG_KEEP_WORKSPACE set — keeping ws: %s', ws)

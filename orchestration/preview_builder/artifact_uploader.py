@@ -135,7 +135,9 @@ def upload_file(
     """
     sha = _sha1_of_file(local_path)[:12]
     ext = _EXTENSION_BY_KIND.get(artifact_kind, '.bin')
-    key = f"{tenant_id}/{skill_name}/{artifact_kind}-{sha}{ext}"
+    # Strip empty tenant_id prefix to avoid leading-slash in OSS key
+    prefix = f"{tenant_id}/" if tenant_id else ""
+    key = f"{prefix}{skill_name}/{artifact_kind}-{sha}{ext}"
 
     # Content-addressed: same content same key → skip put if exists
     if not _oss_exists(key):
