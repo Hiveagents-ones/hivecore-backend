@@ -379,7 +379,11 @@ _JUDGE_TOOL = {
                 "type": "array",
                 "description": (
                     "3-5 representative scenarios this skill should help "
-                    "with. Each {scenario_name, prompt, expected_keywords}."
+                    "with. Each scenario is fully self-contained: prompt, "
+                    "expected_keywords, AND a sample_output simulating "
+                    "what an agent loaded with this skill would actually "
+                    "produce — this gives end users concrete evidence "
+                    "they can read instead of just trusting a score."
                 ),
                 "items": {
                     "type": "object",
@@ -390,9 +394,32 @@ _JUDGE_TOOL = {
                             "type": "array",
                             "items": {"type": "string"},
                         },
+                        "sample_output": {
+                            "type": "string",
+                            "description": (
+                                "Simulate the agent's response if this "
+                                "skill were loaded: 100-400 chars of "
+                                "plausible output (code snippets, "
+                                "explanation, or commands). Be concrete: "
+                                "show actual file content, not 'the "
+                                "agent would help with X'."
+                            ),
+                        },
+                        "verdict": {
+                            "type": "string",
+                            "enum": ["pass", "weak", "fail"],
+                            "description": (
+                                "Per-scenario assessment. 'pass' = SKILL.md "
+                                "clearly enables this scenario; 'weak' = "
+                                "agent might get partial help; 'fail' = "
+                                "SKILL.md gives no useful guidance for "
+                                "this scenario."
+                            ),
+                        },
                     },
                     "required": [
                         "scenario_name", "prompt", "expected_keywords",
+                        "sample_output", "verdict",
                     ],
                 },
             },
@@ -435,14 +462,26 @@ _JUDGE_TOOL = {
 }
 
 _JUDGE_SYSTEM = (
-    "You are an evaluator of HiveCore skills. Given a SKILL.md, you must "
-    "produce: (a) 3-5 representative scenarios that the skill should "
-    "help with; (b) a quality_score (0..1); (c) an estimated pass_rate "
-    "(0..1) — how often the skill would help an agent complete those "
-    "scenarios; (d) failure_modes — concrete weaknesses; (e) a "
-    "preview_md — markdown an end user reads to decide whether to use "
-    "this skill. Be honest. A bad SKILL.md should get a low score and "
-    "explicit failure_modes. Output ONLY via emit_skill_judgement."
+    "You are an evaluator of HiveCore skills. Given a SKILL.md, produce a "
+    "complete evidence-bearing verdict:\n"
+    "\n"
+    "  (a) 3-5 scenarios. For each scenario also include a sample_output: "
+    "      what an agent that loaded this skill would actually emit (real "
+    "      code, real commands, real explanations — 100-400 chars). And a "
+    "      verdict (pass/weak/fail) — be honest about whether this exact "
+    "      SKILL.md would actually help.\n"
+    "  (b) quality_score (0..1) — overall usefulness, clarity, specificity.\n"
+    "  (c) pass_rate (0..1) — derive from your per-scenario verdicts: "
+    "      pass=1.0, weak=0.5, fail=0.0, averaged across all scenarios.\n"
+    "  (d) failure_modes — concrete weaknesses found in SKILL.md.\n"
+    "  (e) preview_md — markdown an end user reads to decide whether to "
+    "      use this skill (include 1-2 sample_output snippets so they can "
+    "      see real evidence, not just promises).\n"
+    "\n"
+    "Be honest. A bad SKILL.md should get a low score, failure_modes that "
+    "say exactly what's missing, and sample_outputs that show the agent "
+    "would actually fail (don't pretend the skill works). Output ONLY via "
+    "emit_skill_judgement."
 )
 
 
@@ -542,13 +581,42 @@ async def _run_post_create_evaluation(
         return
 
     try:
+        # Re-derive pass_rate from per-scenario verdicts so the LLM
+        # can't fudge a high pass_rate while admitting individual
+        # scenarios fail. pass=1.0, weak=0.5, fail=0.0.
+        _scenarios = judgement.get("scenarios") or []
+        _verdict_weights = {"pass": 1.0, "weak": 0.5, "fail": 0.0}
+        _verdicts_clean = [
+            _verdict_weights[v] for v in (
+                (s.get("verdict") or "").lower() for s in _scenarios
+            )
+            if v in _verdict_weights
+        ]
+        if _verdicts_clean:
+            derived_pass_rate = sum(_verdicts_clean) / len(_verdicts_clean)
+        else:
+            derived_pass_rate = judgement.get("pass_rate") or 0.0
+
+        # Pull per-scenario evidence (sample_output / verdict) into a
+        # top-level evidence list so catalog consumers can render it
+        # without re-parsing scenarios_dump.
+        _evidence = [
+            {
+                "scenario_name": s.get("scenario_name", ""),
+                "verdict": s.get("verdict", ""),
+                "sample_output": s.get("sample_output", ""),
+            }
+            for s in _scenarios
+        ]
         patch_body = {
             "test_run_summary": {
-                "pass_rate": judgement.get("pass_rate"),
+                "pass_rate": derived_pass_rate,
+                "llm_reported_pass_rate": judgement.get("pass_rate"),
                 "failure_modes": judgement.get("failure_modes") or [],
-                "scenarios_evaluated": len(judgement.get("scenarios") or []),
+                "scenarios_evaluated": len(_scenarios),
+                "evidence": _evidence,
             },
-            "scenarios_dump": judgement.get("scenarios") or [],
+            "scenarios_dump": _scenarios,
             "quality_score": judgement.get("quality_score"),
             "preview_md": judgement.get("preview_md") or "",
         }
