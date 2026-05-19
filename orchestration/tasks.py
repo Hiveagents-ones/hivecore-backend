@@ -1021,6 +1021,16 @@ async def _launch_orchestrator_eci(
         ("CENTRIFUGO_URL", centrifugo_url),
         ("CENTRIFUGO_API_KEY", centrifugo_key),
         ("CENTRIFUGO_CHANNEL_PREFIX", centrifugo_channel_prefix),
+        # AGENT_LLM_* — required by orchestration/_coupling_estimator
+        # inside the ECI container (used by trigger_skill_creation,
+        # critic-in-sidecar, etc.). Without these the orchestrator
+        # silently degrades: skill creation crashes -> _approved_skills
+        # stays empty -> agents launch as bare shells with no skill
+        # mount, and stage-2's "skills-on-demand" never engages.
+        ("AGENT_LLM_PROVIDER", os.environ.get("AGENT_LLM_PROVIDER", "")),
+        ("AGENT_LLM_API_KEY", os.environ.get("AGENT_LLM_API_KEY", "")),
+        ("AGENT_LLM_BASE_URL", os.environ.get("AGENT_LLM_BASE_URL", "")),
+        ("AGENT_LLM_MODEL", os.environ.get("AGENT_LLM_MODEL", "")),
         ("METASO_API_KEY", os.environ.get("METASO_API_KEY", "")),
         ("SMITHERY_API_KEY", os.environ.get("SMITHERY_API_KEY", "")),
         ("KEEP_ALIVE", os.environ.get("KEEP_ALIVE", "")),
