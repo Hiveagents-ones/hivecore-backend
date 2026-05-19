@@ -1681,6 +1681,24 @@ class SkillCreatorSession(models.Model):
         related_name='source_session',
     )
     test_run_summary = models.JSONField(default=dict)
+    # P-G.5 Stage 3 — official skill-creator pipeline outputs
+    preview_html_url = models.TextField(
+        blank=True, default='',
+        help_text='Signed OSS URL to the eval-viewer HTML for this session.',
+    )
+    benchmark = models.JSONField(
+        default=dict, blank=True,
+        help_text='benchmark.json content from skill-creator run.',
+    )
+    eval_log = models.JSONField(
+        default=list, blank=True,
+        help_text='SSE events history for audit + page-refresh recovery.',
+    )
+    workspace_oss_prefix = models.CharField(
+        max_length=256, blank=True, default='',
+        help_text='OSS prefix under hive-preview-cache for this session '
+                  '(e.g., tenant-1/skill-foo/sessions/abc/).',
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
