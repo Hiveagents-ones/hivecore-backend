@@ -43,8 +43,29 @@ TEAM_ESTIMATE_TOOL = {
                             "items": {"type": "string"},
                             "description": "该角色负责的需求 ID 列表(从输入的 requirements 中选)",
                         },
+                        "persona_candidates": {
+                            "type": "array",
+                            "description": (
+                                "本角色推荐的 3 个 persona 候选,按相关度降序。"
+                                "persona_id 必须来自用户消息中提供的 \"候选 Persona 库\"。"
+                            ),
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "persona_id": {"type": "string"},
+                                    "brief": {"type": "string"},
+                                    "why_relevant": {
+                                        "type": "string",
+                                        "description": "一句话:为什么这个 persona 适合此角色 + 当前需求语境。",
+                                    },
+                                },
+                                "required": ["persona_id", "brief", "why_relevant"],
+                            },
+                            "minItems": 3,
+                            "maxItems": 3,
+                        },
                     },
-                    "required": ["name", "brief", "assigned_requirement_ids"],
+                    "required": ["name", "brief", "assigned_requirement_ids", "persona_candidates"],
                 },
             },
         },
@@ -70,6 +91,36 @@ TEAM_ESTIMATE_PROMPT_TEMPLATE = """你是项目经理。根据以下需求列表
 # Per-call LLM timeout (seconds). Estimator failures should not block the
 # main requirement-confirmation flow, so timeout aggressively.
 _LLM_TIMEOUT = 60
+
+
+def _persona_catalog_for_prompt() -> list[dict[str, Any]]:
+    """Return active PersonaProfile rows as [{persona_id, name, brief, tags}] for LLM input."""
+    try:
+        from execution.models import PersonaProfile
+        return [
+            {
+                "persona_id": p.persona_id,
+                "name": p.name,
+                "brief": p.description_short,
+                "tags": p.tags or [],
+            }
+            for p in PersonaProfile.objects.filter(is_active=True).order_by("persona_id")
+        ]
+    except Exception:
+        return []
+
+
+def _valid_persona_ids() -> set[str]:
+    """Set of persona_id strings the LLM is allowed to emit."""
+    try:
+        from execution.models import PersonaProfile
+        return set(
+            PersonaProfile.objects.filter(is_active=True).values_list(
+                "persona_id", flat=True,
+            )
+        )
+    except Exception:
+        return set()
 
 
 def _build_client(purpose: str = "suggest_agents") -> tuple[Any, str]:
@@ -153,6 +204,20 @@ def estimate_team(requirements: list[dict[str, Any]]) -> dict[str, Any]:
     prompt = TEAM_ESTIMATE_PROMPT_TEMPLATE.format(
         requirements_text=_format_requirements_text(requirements),
     )
+    catalog = _persona_catalog_for_prompt()
+    if catalog:
+        prompt += "\n\n## 候选 Persona 库\n\n"
+        prompt += (
+            "以下是当前可选的 persona (跨领域行为风格,与具体职业正交)。"
+            "为每个角色挑 3 个最适合当前需求语境的 persona,把 persona_id "
+            "原样填回 persona_candidates。**不要发明新的 persona_id**。\n\n"
+        )
+        for entry in catalog:
+            tag_str = ", ".join(entry["tags"]) if entry["tags"] else "-"
+            prompt += (
+                f"- `{entry['persona_id']}` ({entry['name']}): "
+                f"{entry['brief']}  [tags: {tag_str}]\n"
+            )
 
     try:
         msg = client.messages.create(
@@ -173,6 +238,22 @@ def estimate_team(requirements: list[dict[str, Any]]) -> dict[str, Any]:
             roles = tool_input.get("roles", [])
             if isinstance(roles, list):
                 logger.info("[team_estimator] returned %d role(s)", len(roles))
+                valid_ids = _valid_persona_ids()
+                fallback = "pragmatic-shipper"
+                for role in roles:
+                    raw = role.get("persona_candidates") or []
+                    filtered = [
+                        c for c in raw
+                        if isinstance(c, dict) and c.get("persona_id") in valid_ids
+                    ]
+                    if fallback in valid_ids:
+                        while len(filtered) < 3:
+                            filtered.append({
+                                "persona_id": fallback,
+                                "brief": "务实交付 (fallback)",
+                                "why_relevant": "保底候选 — LLM 推的 persona 中有无效 id",
+                            })
+                    role["persona_candidates"] = filtered
                 return {"roles": roles, "error": ""}
             return {"roles": [], "error": "tool_use input.roles not a list"}
 
