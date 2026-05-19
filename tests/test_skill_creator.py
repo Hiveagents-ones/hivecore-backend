@@ -298,6 +298,51 @@ class TestLLMContract:
                 output_root=str(tmp_path),
             )
 
+    def test_retries_once_when_tool_use_corrupt_then_succeeds(
+        self, tmp_path, sample_metadata, sample_materials,
+    ):
+        """First call returns XML-residue garbage; second returns clean
+        payload — should recover and write the bundle."""
+        client = MagicMock()
+        bad = _stub_tool_response({
+            "description": "Use when X </arg_value><arg_key>skill_md_body</arg_key><arg_value>real body",
+            "skill_md_body": "",
+        })
+        good = _stub_tool_response({
+            "description": "Use when X happens.",
+            "skill_md_body": "## Header\nclean body content",
+        })
+        client.messages.create.side_effect = [bad, good]
+        creator = SkillsCreator(client=client, model="qwen3.5-plus")
+        bundle_dir = creator.create_bundle(
+            materials=sample_materials,
+            metadata=sample_metadata,
+            output_root=str(tmp_path),
+        )
+        assert client.messages.create.call_count == 2
+        skill_md = Path(bundle_dir, "SKILL.md").read_text()
+        assert "clean body content" in skill_md
+        assert "<arg_key>" not in skill_md
+
+    def test_raises_after_two_corrupt_attempts(
+        self, tmp_path, sample_metadata, sample_materials,
+    ):
+        """Both attempts corrupt → raise with a clear reason."""
+        client = MagicMock()
+        bad = _stub_tool_response({
+            "description": "ok",
+            "skill_md_body": "",
+        })
+        client.messages.create.side_effect = [bad, bad]
+        creator = SkillsCreator(client=client, model="qwen3.5-plus")
+        with pytest.raises(RuntimeError, match="corrupt after retry"):
+            creator.create_bundle(
+                materials=sample_materials,
+                metadata=sample_metadata,
+                output_root=str(tmp_path),
+            )
+        assert client.messages.create.call_count == 2
+
 
 # ---------------------------------------------------------------------------
 # Filename safety — must not escape bundle dir

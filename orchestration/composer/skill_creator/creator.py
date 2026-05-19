@@ -68,6 +68,27 @@ class CreatorMetadata:
 # ---------------------------------------------------------------------------
 
 
+def _looks_corrupt(bundle_data: dict[str, Any]) -> str | None:
+    """Return a short reason string if ``bundle_data`` looks malformed.
+
+    Some OpenAI-compatible adapters (notably GLM-4.x and a few qwen
+    variants) serialize tool_use input as XML and fail to deserialize,
+    leaking ``</arg_value><arg_key>foo</arg_key><arg_value>`` literals
+    into the string fields and dropping the actual body.
+
+    Returns ``None`` when the payload looks plausible.
+    """
+    desc = (bundle_data.get("description") or "").strip()
+    body = (bundle_data.get("skill_md_body") or "").strip()
+    if "<arg_key>" in desc or "<arg_value>" in desc:
+        return f"xml-residue in description: {desc[:120]!r}"
+    if "<arg_key>" in body or "<arg_value>" in body:
+        return "xml-residue in skill_md_body"
+    if not body:
+        return f"empty skill_md_body (description_len={len(desc)})"
+    return None
+
+
 _TOOL: dict[str, Any] = {
     "name": "emit_skill_bundle",
     "description": (
@@ -358,30 +379,63 @@ class SkillsCreator:
             self.model, metadata.name, len(materials),
         )
 
-        t0 = time.time()
-        resp = self.client.messages.create(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            tools=[_TOOL],
-            tool_choice={"type": "tool", "name": "emit_skill_bundle"},
-            # v121-B SDK bug — qwen models hang when thinking is on and
-            # tool_choice is set.  See memory: v121_b_sdk_thinking_bug.md.
-            thinking={"type": "disabled"},
-            system=_SYSTEM,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        elapsed = time.time() - t0
-
+        # GLM/qwen OpenAI-compatible adapters intermittently mangle
+        # tool_use serialization (XML residue leaks into string fields,
+        # body comes back empty). One-shot retry recovers most of these
+        # before raising — see ``_looks_corrupt`` below.
         bundle_data: dict[str, Any] | None = None
-        for block in resp.content:
-            if getattr(block, "type", None) == "tool_use":
-                bundle_data = dict(block.input)
+        elapsed = 0.0
+        resp = None
+        last_corruption: str = ""
+        for attempt in range(2):
+            t0 = time.time()
+            resp = self.client.messages.create(
+                model=self.model,
+                max_tokens=self.max_tokens,
+                tools=[_TOOL],
+                tool_choice={"type": "tool", "name": "emit_skill_bundle"},
+                # v121-B SDK bug — qwen models hang when thinking is on and
+                # tool_choice is set.  See memory: v121_b_sdk_thinking_bug.md.
+                thinking={"type": "disabled"},
+                system=_SYSTEM,
+                messages=[{"role": "user", "content": prompt}],
+            )
+            elapsed = time.time() - t0
+
+            bundle_data = None
+            for block in resp.content:
+                if getattr(block, "type", None) == "tool_use":
+                    bundle_data = dict(block.input)
+                    break
+            if bundle_data is None:
+                last_corruption = (
+                    "no tool_use block; content_types="
+                    f"{[type(b).__name__ for b in resp.content]}"
+                )
+                logger.warning(
+                    "[skills-creator] %s attempt %d: %s",
+                    metadata.name, attempt, last_corruption,
+                )
+                continue
+            corrupt = _looks_corrupt(bundle_data)
+            if corrupt is None:
                 break
+            last_corruption = corrupt
+            logger.warning(
+                "[skills-creator] %s attempt %d: corrupt tool_use (%s); "
+                "retrying",
+                metadata.name, attempt, corrupt,
+            )
+        else:
+            # Both attempts produced corrupt output.
+            raise RuntimeError(
+                f"LLM tool_use payload corrupt after retry for "
+                f"{metadata.name!r}: {last_corruption}"
+            )
 
         if bundle_data is None:
             raise RuntimeError(
-                f"LLM did not return tool_use block: "
-                f"content_types={[type(b).__name__ for b in resp.content]}"
+                f"LLM did not return tool_use block: {last_corruption}"
             )
 
         logger.info(
