@@ -491,6 +491,17 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                 role_brief = role.get("brief", "")
                 assigned_req_ids = role.get("assigned_requirement_ids", [])
 
+                # P-G 装配阶段 2: pull top1 persona from team_estimator's
+                # per-role candidates. Empty when role lacks candidates
+                # (legacy team_plan rows pre-dating this feature) or when
+                # candidates list is empty.
+                _candidates = role.get("persona_candidates") or []
+                role_persona = (
+                    _candidates[0]["persona_id"]
+                    if _candidates and isinstance(_candidates[0], dict)
+                    else ""
+                )
+
                 agent = Agent.objects.create(
                     name=role_name,
                     agent_no=agent_no,
@@ -523,6 +534,7 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     project=project,
                     agent=agent,
                     role=role_name,
+                    persona=role_persona,
                     status=TeamMember.MemberStatus.AWAIT,
                 )
                 team_members.append(tm)
