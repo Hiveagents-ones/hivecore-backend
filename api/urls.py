@@ -40,6 +40,7 @@ from .views_skill_proposal import SkillProposalViewSet
 from .views_skill_wizard import SkillCreatorSessionViewSet
 from .views_skill_invocations import SkillInvocationView
 from .views_skill_test_runs import SkillTestRunResultView
+from .views_personas import PersonaProfileViewSet
 from .views_skills import SkillCatalogViewSet
 from .views_skills_preview import SkillEvalAndPreviewView
 
@@ -79,6 +80,9 @@ router.register(r"tickets", TicketViewSet, basename="ticket")
 
 # Notifications
 router.register(r"notifications", NotificationViewSet, basename="notification")
+
+# Persona catalog (Phase B Task 3)
+router.register(r"personas", PersonaProfileViewSet, basename="persona")
 
 # Skill catalog (P-G.4)
 router.register(r"skills", SkillCatalogViewSet, basename="skill-catalog")
