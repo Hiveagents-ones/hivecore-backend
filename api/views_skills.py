@@ -78,6 +78,55 @@ class SkillCatalogViewSet(viewsets.ReadOnlyModelViewSet):
             )
         return qs.order_by('name')
 
+    @action(detail=False, methods=['get'], url_path=r'by-name/(?P<name>[^/.]+)/bundle')
+    def bundle(self, request, name=None):
+        """Stream the tar.gz bundle of the current SkillRelease named ``name``.
+
+        Used by the ECI orchestrator container's ``install_skill_bundle``
+        helper to fetch a skill bundle over HTTP — the container has no
+        Django ORM access, so it can't resolve the OSS key on its own.
+
+        Args:
+            request: DRF request (auth required).
+            name (`str`): Skill name to resolve.
+
+        Returns:
+            `HttpResponse`:
+                ``application/gzip`` body containing the tar.gz bytes.
+                404 if no current release for that name in the tenant's
+                visible catalog.
+        """
+        from django.http import HttpResponse
+        from backend.cloud_storage import download_object
+
+        tenant = resolve_tenant(self.request)
+        rel = (
+            self.get_queryset()
+            .filter(name=name)
+            .first()
+        )
+        if rel is None:
+            return Response(
+                {'error': f'no current release for name={name!r}'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if not rel.oss_key:
+            return Response(
+                {'error': 'skill has no oss_key'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        blob = download_object(rel.oss_key)
+        if blob is None:
+            return Response(
+                {'error': 'oss download failed'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        resp = HttpResponse(blob, content_type='application/gzip')
+        resp['Content-Length'] = str(len(blob))
+        resp['X-Skill-Sha256'] = rel.sha256 or ''
+        resp['X-Skill-Version'] = rel.version or ''
+        return resp
+
     @action(detail=True, methods=['get'], url_path='usage-stats')
     def usage_stats(self, request, pk=None):
         """Skill usage statistics over a rolling window.

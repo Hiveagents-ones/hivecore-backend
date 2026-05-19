@@ -430,6 +430,48 @@ def fetch_skill_bundle(
     return blob
 
 
+def _fetch_skill_bundle_via_http(*, name: str) -> bytes | None:
+    """HTTP fallback for fetching a skill bundle from inside the ECI
+    orchestrator container (which has no Django ORM).
+
+    Calls ``GET {BACKEND_API_URL}/skills/by-name/{name}/bundle/`` using
+    the ``BACKEND_AUTH_TOKEN`` env var. The backend resolves the
+    current SkillRelease and streams the tar.gz body. Returns the raw
+    bytes on success, ``None`` on any failure (no token, network error,
+    404, etc.).
+    """
+    import os
+
+    base = os.environ.get("BACKEND_API_URL", "")
+    token = os.environ.get("BACKEND_AUTH_TOKEN", "")
+    if not base or not token:
+        logger.warning(
+            "[skill-registry] HTTP fetch fallback: missing "
+            "BACKEND_API_URL or BACKEND_AUTH_TOKEN",
+        )
+        return None
+    url = base.rstrip("/") + f"/skills/by-name/{name}/bundle/"
+    try:
+        import httpx
+        resp = httpx.get(
+            url,
+            headers={"Authorization": f"Token {token}"},
+            timeout=30,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[skill-registry] HTTP fetch %s failed: %s", name, exc,
+        )
+        return None
+    if resp.status_code != 200:
+        logger.warning(
+            "[skill-registry] HTTP fetch %s: status=%s",
+            name, resp.status_code,
+        )
+        return None
+    return resp.content
+
+
 def install_skill_bundle(
     *, name: str, dest_dir: str, tier: str = "production",
 ) -> bool:
@@ -451,7 +493,15 @@ def install_skill_bundle(
             or tarball extraction raised (corrupt archive, disk full,
             etc.).
     """
-    blob = fetch_skill_bundle(name, tier=tier)
+    # Dual-mode resolution: in a Django context (backend Celery worker)
+    # we use ORM + OSS direct; in an ECI orchestrator container (no
+    # Django, no backend module) we fall back to the backend HTTP API
+    # via the env-provided BACKEND_API_URL + BACKEND_AUTH_TOKEN.
+    try:
+        from execution.models import SkillRelease  # noqa: F401 (probe only)
+        blob = fetch_skill_bundle(name, tier=tier)
+    except ModuleNotFoundError:
+        blob = _fetch_skill_bundle_via_http(name=name)
     if blob is None:
         return False
 
