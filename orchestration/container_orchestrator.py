@@ -9939,44 +9939,53 @@ class ContainerOrchestrator:
                     skills_creator = SkillsCreator(
                         client=_creator_client, model=_creator_model,
                     )
-                    # Build evaluator tool dispatcher so the in-LLM
-                    # multi-turn evaluator agent can probe real agents +
-                    # capture artifacts. Closures bind ``self`` so the
-                    # dispatcher can reach ``self.executor`` /
-                    # ``self._agent_instances`` / ``self._invoke_agent_for_plan``.
-                    _orch_self = self
-                    async def _eval_probe_with_agent(
+                    # Build diff-based evaluator tool dispatchers. Both
+                    # probes run as stateless raw LLM calls against the
+                    # skills-creator client (qwen3.5-plus on dashscope —
+                    # see SKILLS_CREATOR_LLM_*), so they don't depend on
+                    # sidecar agent readiness and don't compete with R5
+                    # for the agent's time. The only difference between
+                    # the two tools is the system prompt: probe_baseline
+                    # injects a generic "senior engineer" persona;
+                    # probe_with_skill prepends the SKILL.md body. The
+                    # diff captures the skill's true contribution
+                    # (RED-GREEN-REFACTOR per superpowers writing-skills).
+                    #
+                    # SKILL.md content for each per-spec evaluation is
+                    # passed via a contextvar set inside
+                    # _run_post_create_evaluation right before dispatch.
+                    from orchestration.composer.skill_creator_trigger \
+                        import (
+                            _current_eval_skill_md, _run_eval_probe,
+                        )
+
+                    async def _eval_probe_baseline(
                         scenario_name: str,
                         scenario_prompt: str,
                     ) -> str:
-                        """Probe a real agent with a scenario and return its text.
+                        """Baseline: fresh-context LLM, no skill loaded."""
+                        return await _run_eval_probe(
+                            client=_creator_client,
+                            model=_creator_model,
+                            scenario_prompt=scenario_prompt,
+                            skill_md=None,
+                        )
 
-                        Signature matches the ``probe_with_agent`` tool's
-                        JSON schema (scenario_name + scenario_prompt) so
-                        the dispatcher can splat tool_input straight in.
-                        """
-                        if not _orch_self._agent_instances:
-                            return "(no agents available to probe)"
-                        agent_id = next(iter(_orch_self._agent_instances))
-                        try:
-                            return await _orch_self._invoke_agent_for_plan(
-                                agent_id=agent_id,
-                                planner_prompt=(
-                                    f"EVALUATION PROBE — scenario: "
-                                    f"{scenario_name}\n\n"
-                                    "Execute the following scenario using "
-                                    "the most recently installed skill if "
-                                    "relevant, and return a concise textual "
-                                    "answer (no edit/write/bash):\n\n"
-                                    + scenario_prompt
-                                ),
-                                timeout=120.0,
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            return f"(probe failed: {exc})"
+                    async def _eval_probe_with_skill(
+                        scenario_name: str,
+                        scenario_prompt: str,
+                    ) -> str:
+                        """With-skill: fresh LLM with SKILL.md injected."""
+                        return await _run_eval_probe(
+                            client=_creator_client,
+                            model=_creator_model,
+                            scenario_prompt=scenario_prompt,
+                            skill_md=_current_eval_skill_md.get(""),
+                        )
 
                     _eval_tools = {
-                        "probe_with_agent": _eval_probe_with_agent,
+                        "probe_baseline": _eval_probe_baseline,
+                        "probe_with_skill": _eval_probe_with_skill,
                     }
                     create_result = await trigger_skill_creation(
                         api_client=self.api_client,

@@ -14,12 +14,113 @@ in the ECI container and talks to backend over HTTP via the
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import shutil
 import tempfile
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
+
+
+# Set per-skill by ``_run_post_create_evaluation`` before dispatching
+# probe tools. Read by ``container_orchestrator``'s probe_with_skill
+# closure so it can inject SKILL.md into the system prompt without
+# closing over the wrong skill (multiple skills are evaluated in
+# sequence per round).
+_current_eval_skill_md: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "_current_eval_skill_md", default="",
+)
+
+
+_PROBE_BASELINE_SYSTEM = (
+    "You are a senior software engineer. Answer the user's scenario "
+    "prompt concisely with concrete code/commands when relevant. "
+    "Do not invent or reference any 'skill'. Respond as you normally "
+    "would based on your general knowledge."
+)
+
+
+def _build_probe_with_skill_system(skill_md: str) -> str:
+    """Compose the system prompt for ``probe_with_skill`` calls.
+
+    Embeds the SKILL.md body so the probed LLM treats it as in-scope
+    knowledge for the scenario response. The senior-engineer framing
+    mirrors ``_PROBE_BASELINE_SYSTEM`` so the only meaningful
+    difference between the two probes is the skill content itself.
+    """
+    skill_md = skill_md or ""
+    return (
+        "You are a senior software engineer. You have been given the "
+        "following skill reference that you should consult and apply "
+        "when answering the user's scenario prompt. Apply the skill's "
+        "guidance, patterns, and warnings if relevant.\n"
+        "\n"
+        "=== SKILL.md ===\n"
+        f"{skill_md}\n"
+        "=== end SKILL.md ===\n"
+        "\n"
+        "Now answer the user's scenario prompt concisely. Reference "
+        "the skill's guidance where it applies."
+    )
+
+
+async def _run_eval_probe(
+    *,
+    client: Any,
+    model: str,
+    scenario_prompt: str,
+    skill_md: str | None,
+) -> str:
+    """Run a single fresh-context probe LLM call and return its text.
+
+    Used by both ``probe_baseline`` (``skill_md=None``) and
+    ``probe_with_skill`` (``skill_md=<bundle SKILL.md>``). Stateless:
+    each call is a single turn against the skills-creator client so
+    no sidecar agent dependency, no conversation history, no
+    coordination with R5. Returns the concatenated text content blocks
+    from the response.
+
+    Args:
+        client: An Anthropic-compatible client (``client.messages.create``).
+        model (`str`): Model id, e.g. ``qwen3.5-plus``.
+        scenario_prompt (`str`): The scenario text to probe with.
+        skill_md (`str | None`): If non-empty, injected into the system
+            prompt; otherwise this is a baseline probe.
+
+    Returns:
+        `str`:
+            Concatenated text content of the response, capped at
+            6000 chars to keep judge context bounded. Empty string
+            when the response has no text block. Errors are caught
+            and returned as ``"(probe error: ...)"`` so the judge
+            loop can continue.
+    """
+    if skill_md:
+        system_prompt = _build_probe_with_skill_system(skill_md)
+    else:
+        system_prompt = _PROBE_BASELINE_SYSTEM
+    try:
+        resp = await asyncio.to_thread(
+            client.messages.create,
+            model=model,
+            max_tokens=1024,
+            thinking={"type": "disabled"},
+            system=system_prompt,
+            messages=[{"role": "user", "content": scenario_prompt}],
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[eval-probe] LLM call failed: %s", exc)
+        return f"(probe error: {exc})"
+
+    chunks: list[str] = []
+    for block in getattr(resp, "content", []) or []:
+        if getattr(block, "type", None) == "text":
+            chunks.append(getattr(block, "text", "") or "")
+    out = "".join(chunks).strip()
+    if len(out) > 6000:
+        out = out[:6000] + "\n...[truncated]"
+    return out
 
 
 def _upload_to_oss(bundle_dir: str, name: str, version: str) -> tuple[str, str]:
@@ -388,8 +489,10 @@ async def trigger_skill_creation(
 _JUDGE_TOOL = {
     "name": "emit_skill_judgement",
     "description": (
-        "Score how usable a freshly-generated SKILL.md is. "
-        "Output a JSON verdict — never plain prose."
+        "Score how usable a freshly-generated SKILL.md is, based on "
+        "diff between baseline (no skill) and with-skill outputs you "
+        "gathered via probe_baseline / probe_with_skill. Output a JSON "
+        "verdict — never plain prose."
     ),
     "input_schema": {
         "type": "object",
@@ -397,12 +500,10 @@ _JUDGE_TOOL = {
             "scenarios": {
                 "type": "array",
                 "description": (
-                    "3-5 representative scenarios this skill should help "
-                    "with. Each scenario is fully self-contained: prompt, "
-                    "expected_keywords, AND a sample_output simulating "
-                    "what an agent loaded with this skill would actually "
-                    "produce — this gives end users concrete evidence "
-                    "they can read instead of just trusting a score."
+                    "1-3 representative scenarios this skill should help "
+                    "with. For each one, you SHOULD have called both "
+                    "probe_baseline and probe_with_skill so you have "
+                    "concrete evidence of what the skill changed."
                 ),
                 "items": {
                     "type": "object",
@@ -413,41 +514,54 @@ _JUDGE_TOOL = {
                             "type": "array",
                             "items": {"type": "string"},
                         },
-                        "sample_output": {
+                        "baseline_output": {
                             "type": "string",
                             "description": (
-                                "Simulate the agent's response if this "
-                                "skill were loaded: 100-400 chars of "
-                                "plausible output (code snippets, "
-                                "explanation, or commands). Be concrete: "
-                                "show actual file content, not 'the "
-                                "agent would help with X'."
+                                "What probe_baseline returned for this "
+                                "scenario (an LLM with no skill loaded). "
+                                "Paste the response you got back. Leave "
+                                "empty only if SKILL.md was so empty you "
+                                "skipped probing."
+                            ),
+                        },
+                        "with_skill_output": {
+                            "type": "string",
+                            "description": (
+                                "What probe_with_skill returned for this "
+                                "scenario (same LLM but with SKILL.md "
+                                "injected into the system prompt). Paste "
+                                "the response you got back."
+                            ),
+                        },
+                        "diff_justification": {
+                            "type": "string",
+                            "description": (
+                                "1-2 sentences describing what the skill "
+                                "actually changed — concrete specifics, "
+                                "not 'it's better'. E.g. 'baseline used "
+                                "marked but missed DOMPurify; with-skill "
+                                "version sanitized the HTML'."
                             ),
                         },
                         "verdict": {
                             "type": "string",
                             "enum": ["pass", "weak", "fail"],
                             "description": (
-                                "Per-scenario assessment. 'pass' = SKILL.md "
-                                "clearly enables this scenario; 'weak' = "
-                                "agent might get partial help; 'fail' = "
-                                "SKILL.md gives no useful guidance for "
-                                "this scenario."
-                            ),
-                        },
-                        "real_output": {
-                            "type": "string",
-                            "description": (
-                                "Optional. If you called probe_with_agent "
-                                "for this scenario, paste the agent's "
-                                "actual response here. Leave empty if not "
-                                "probed."
+                                "Diff-based assessment: "
+                                "'pass' = skill clearly taught the LLM "
+                                "something it didn't already do; "
+                                "'weak' = skill made small improvements "
+                                "or was largely redundant (LLM already "
+                                "handled it); "
+                                "'fail' = skill made no difference or "
+                                "made the output worse."
                             ),
                         },
                     },
                     "required": [
                         "scenario_name", "prompt", "expected_keywords",
-                        "sample_output", "verdict",
+                        "baseline_output", "with_skill_output",
+                        "diff_justification", "verdict",
                     ],
                 },
             },
@@ -461,24 +575,26 @@ _JUDGE_TOOL = {
             "pass_rate": {
                 "type": "number",
                 "description": (
-                    "0.0..1.0 — fraction of scenarios this SKILL.md is "
-                    "likely to help an agent complete successfully."
+                    "0.0..1.0 — fraction of scenarios where the skill "
+                    "demonstrably improved over baseline."
                 ),
             },
             "failure_modes": {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "Concrete weaknesses found while reading the SKILL.md. "
-                    "Empty array if none. Each item < 200 chars."
+                    "Concrete weaknesses found while reading the SKILL.md "
+                    "or in the diff. Empty array if none. Each item "
+                    "< 200 chars."
                 ),
             },
             "preview_md": {
                 "type": "string",
                 "description": (
                     "Markdown preview shown to catalog users + R4 LLM. "
-                    "Includes: 1-paragraph 'what this does', 2-3 example "
-                    "invocations, 'when to use / when not to use'."
+                    "Includes: 1-paragraph 'what this does', 1-2 example "
+                    "diffs (baseline vs with-skill snippets), 'when to "
+                    "use / when not to use'."
                 ),
             },
         },
@@ -489,33 +605,57 @@ _JUDGE_TOOL = {
     },
 }
 
-_PROBE_TOOL = {
-    "name": "probe_with_agent",
+_PROBE_BASELINE_TOOL = {
+    "name": "probe_baseline",
     "description": (
-        "Send a scenario prompt to a real agent (the same agent that "
-        "just had this skill installed) and get back its actual textual "
-        "response. Use this BEFORE emit_skill_judgement so each "
-        "scenario's evidence can include real_output (what the agent "
-        "actually produced) alongside your sample_output (what you "
-        "predicted). Call this at most once per scenario — the agent "
-        "takes 10-120s per probe. Skip probing for scenarios that "
-        "obviously don't need verification (e.g. the SKILL.md is empty "
-        "and the verdict is already 'fail')."
+        "Ask a fresh-context LLM peer (no skill loaded, just a senior "
+        "engineer persona) to handle this scenario. Returns its raw "
+        "textual response — the BASELINE. Call this BEFORE "
+        "probe_with_skill for the same scenario so you can diff the "
+        "two outputs. Max 3 calls per evaluation. Skip when SKILL.md "
+        "is empty/placeholder (baseline + with-skill will be "
+        "indistinguishable)."
     ),
     "input_schema": {
         "type": "object",
         "properties": {
             "scenario_name": {
                 "type": "string",
-                "description": "Must match the scenario_name you plan "
-                                "to emit later, so probe results can be "
-                                "joined back.",
+                "description": "Must match the scenario_name you'll "
+                                "emit later, so results can be joined.",
             },
             "scenario_prompt": {
                 "type": "string",
-                "description": "The scenario prompt to send to the "
-                                "agent. Same text you'd put in the "
-                                "scenario.prompt field.",
+                "description": "The scenario prompt. Use the same exact "
+                                "prompt for probe_with_skill so the "
+                                "diff is meaningful.",
+            },
+        },
+        "required": ["scenario_name", "scenario_prompt"],
+    },
+}
+
+_PROBE_WITH_SKILL_TOOL = {
+    "name": "probe_with_skill",
+    "description": (
+        "Ask the same fresh-context LLM but with the SKILL.md injected "
+        "into its system prompt to handle this scenario. Returns its "
+        "raw textual response. Use the same scenario_prompt as the "
+        "matching probe_baseline call so the diff isolates the skill's "
+        "effect."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "scenario_name": {
+                "type": "string",
+                "description": "Must match probe_baseline's "
+                                "scenario_name for the same scenario.",
+            },
+            "scenario_prompt": {
+                "type": "string",
+                "description": "The scenario prompt (identical to "
+                                "probe_baseline's so the diff is fair).",
             },
         },
         "required": ["scenario_name", "scenario_prompt"],
@@ -524,55 +664,61 @@ _PROBE_TOOL = {
 
 
 _JUDGE_SYSTEM = (
-    "You are an evaluator of HiveCore skills. Your job is to produce an "
-    "evidence-bearing verdict on a freshly-generated SKILL.md.\n"
+    "You are an evaluator of HiveCore skills using "
+    "RED-GREEN-REFACTOR test-driven thinking adapted to skills: a "
+    "skill that adds no value is no skill at all.\n"
     "\n"
     "WORKFLOW (multi-turn):\n"
     "  1. Read the SKILL.md provided in the user message.\n"
-    "  2. (OPTIONAL) Call probe_with_agent to ask the real agent — the "
-    "     same agent that just had this skill installed — to actually "
-    "     perform 1-3 representative scenarios. The response is the "
-    "     agent's real output. Use this to gather actual evidence, not "
-    "     just your imagination.\n"
-    "  3. Finally, call emit_skill_judgement with your full verdict.\n"
+    "  2. For each of 1-3 representative scenarios:\n"
+    "       a. Call probe_baseline(scenario_name, scenario_prompt) — "
+    "          fresh LLM with no skill loaded. This is the RED phase: "
+    "          baseline behavior without the skill.\n"
+    "       b. Call probe_with_skill(scenario_name, scenario_prompt) — "
+    "          same LLM but with SKILL.md injected into the system "
+    "          prompt. This is the GREEN phase: behavior with the "
+    "          skill loaded.\n"
+    "       c. Diff the two outputs. Did the skill teach the LLM "
+    "          something it didn't already do?\n"
+    "  3. Call emit_skill_judgement once with your full verdict.\n"
     "\n"
-    "When you call emit_skill_judgement, every scenario MUST have:\n"
-    "  - scenario_name, prompt, expected_keywords (planning fields).\n"
-    "  - sample_output: 100-400 chars of plausible output as if you "
-    "    were the agent. Be concrete: show actual code / commands / "
-    "    explanations.\n"
-    "  - verdict: pass / weak / fail — honest assessment of whether "
-    "    THIS exact SKILL.md enables the scenario.\n"
-    "  - real_output (optional): the actual output you got back from "
-    "    probe_with_agent for this scenario. Leave empty string if you "
-    "    didn't probe.\n"
+    "Each scenario in emit_skill_judgement MUST contain:\n"
+    "  - scenario_name, prompt, expected_keywords (planning).\n"
+    "  - baseline_output: paste the probe_baseline response.\n"
+    "  - with_skill_output: paste the probe_with_skill response.\n"
+    "  - diff_justification: 1-2 sentences naming concrete differences.\n"
+    "  - verdict — DIFF-BASED, not absolute quality:\n"
+    "      pass = with-skill output clearly improved over baseline "
+    "             (added safety, added detail, fixed a bug, etc.).\n"
+    "      weak = improvement small or skill was largely redundant "
+    "             (LLM already handled it without the skill).\n"
+    "      fail = no measurable difference, or skill made things "
+    "             worse / contradicted itself.\n"
     "\n"
-    "Other top-level fields:\n"
-    "  - quality_score (0..1): overall usefulness, clarity, specificity.\n"
-    "  - pass_rate is DERIVED downstream from your verdicts — you can "
-    "    emit a self-estimated value but the system overrides with "
-    "    pass=1.0, weak=0.5, fail=0.0 averaged.\n"
-    "  - failure_modes: concrete weaknesses in SKILL.md (empty array "
-    "    if pristine).\n"
-    "  - preview_md: markdown an end user reads to decide whether to "
-    "    use this skill. Include 1-2 real_output or sample_output "
-    "    snippets so they see actual evidence.\n"
-    "\n"
-    "Be honest. A bad SKILL.md gets low score + explicit failure_modes "
-    "+ sample_outputs that show the agent would fail.\n"
+    "Top-level fields:\n"
+    "  - quality_score (0..1): how well-written the SKILL.md is — "
+    "    clarity, specificity, structure. Independent of diff results.\n"
+    "  - pass_rate is DERIVED downstream from verdicts "
+    "    (pass=1.0, weak=0.3, fail=0.0 averaged). You may emit a "
+    "    self-estimated value but the system overrides.\n"
+    "  - failure_modes: concrete weaknesses (in SKILL.md or in the "
+    "    skill's actual effect on outputs). Empty array if pristine.\n"
+    "  - preview_md: markdown a catalog user reads. Include at least "
+    "    one short diff snippet so they see what the skill changes.\n"
     "\n"
     "PROBE POLICY:\n"
-    "  - If SKILL.md is clearly empty / placeholder / nonsensical: skip "
-    "    probing, emit a 'fail' verdict directly. Probing dead skills "
-    "    wastes the agent's time.\n"
-    "  - If SKILL.md has actual content (descriptions, code blocks, "
-    "    instructions): you SHOULD probe at least one representative "
-    "    scenario before emitting the final verdict. The agent's real "
-    "    response gives users much higher-confidence evidence than your "
-    "    sample_output prediction.\n"
-    "  - Maximum 3 probe calls per evaluation. Each probe takes 10-120s.\n"
+    "  - SKILL.md empty / placeholder / nonsensical: skip probing, "
+    "    emit a 'fail' verdict directly with empty output fields.\n"
+    "  - SKILL.md has real content: you SHOULD probe at least one "
+    "    scenario (baseline AND with-skill) before emitting verdict. "
+    "    Self-reported diffs without evidence get downweighted.\n"
+    "  - Maximum 3 baseline probes + 3 with-skill probes per "
+    "    evaluation. Each call is a few seconds.\n"
     "\n"
-    "End the evaluation by calling emit_skill_judgement exactly once."
+    "Be honest about weak/redundant skills. A skill that just "
+    "rephrases what the LLM already knows is weak, not pass.\n"
+    "\n"
+    "End by calling emit_skill_judgement exactly once."
 )
 
 
@@ -659,6 +805,13 @@ async def _run_post_create_evaluation(
         )
         return
 
+    # Make this skill's SKILL.md visible to the orchestrator's
+    # probe_with_skill closure (which reads from this contextvar).
+    # Each ``_run_post_create_evaluation`` invocation runs as its own
+    # asyncio.Task with an isolated copy of context, so concurrent
+    # evals for different skills can't see each other's value.
+    _current_eval_skill_md.set(skill_md)
+
     prompt = (
         f"Skill name: {name}\n"
         f"HiveCore type: {getattr(metadata, 'hivecore_type', '?')}\n"
@@ -668,21 +821,28 @@ async def _run_post_create_evaluation(
         f"{skill_md}\n"
         "=== end ===\n"
         "\n"
-        "Now perform the evaluation. Decide if probing the agent helps "
-        "(call probe_with_agent for 1-3 critical scenarios at most). "
-        "Then call emit_skill_judgement with your final verdict, "
-        "including any real_output you collected."
+        "Now perform the diff-based evaluation: for 1-3 representative "
+        "scenarios, call probe_baseline first, then probe_with_skill "
+        "with the same prompt, then compare. Finally call "
+        "emit_skill_judgement with one scenario block per probed pair."
     )
 
     eval_tools = eval_tools or {}
-    has_probe = "probe_with_agent" in eval_tools
+    # Both probe tools must be available to offer the diff workflow;
+    # if either is missing we degrade to judge-only (LLM must emit
+    # verdict on SKILL.md alone with empty baseline/with-skill fields).
+    has_probes = (
+        "probe_baseline" in eval_tools
+        and "probe_with_skill" in eval_tools
+    )
 
-    # Build the tool set offered to the LLM. emit_skill_judgement is
-    # always available; probe_with_agent only when the orchestrator
-    # supplies a dispatcher.
     offered_tools: list[dict] = [_JUDGE_TOOL]
-    if has_probe:
-        offered_tools = [_PROBE_TOOL, _JUDGE_TOOL]
+    if has_probes:
+        offered_tools = [
+            _PROBE_BASELINE_TOOL,
+            _PROBE_WITH_SKILL_TOOL,
+            _JUDGE_TOOL,
+        ]
 
     messages: list[dict] = [{"role": "user", "content": prompt}]
     judgement: dict | None = None
@@ -807,9 +967,12 @@ async def _run_post_create_evaluation(
     try:
         # Re-derive pass_rate from per-scenario verdicts so the LLM
         # can't fudge a high pass_rate while admitting individual
-        # scenarios fail. pass=1.0, weak=0.5, fail=0.0.
+        # scenarios fail. Weights reflect the diff-based meaning of
+        # the verdict: weak ≈ "skill redundant" leans negative, so 0.3
+        # (not 0.5) — a skill that doesn't change LLM behavior should
+        # not auto-promote.
         _scenarios = judgement.get("scenarios") or []
-        _verdict_weights = {"pass": 1.0, "weak": 0.5, "fail": 0.0}
+        _verdict_weights = {"pass": 1.0, "weak": 0.3, "fail": 0.0}
         _verdicts_clean = [
             _verdict_weights[v] for v in (
                 (s.get("verdict") or "").lower() for s in _scenarios
@@ -821,14 +984,19 @@ async def _run_post_create_evaluation(
         else:
             derived_pass_rate = judgement.get("pass_rate") or 0.0
 
-        # Pull per-scenario evidence (sample_output / verdict) into a
-        # top-level evidence list so catalog consumers can render it
-        # without re-parsing scenarios_dump.
+        # Pull per-scenario evidence into a top-level evidence list so
+        # catalog consumers can render the diff without re-parsing
+        # scenarios_dump. Backward-compat: also surface ``sample_output``
+        # as an alias to ``with_skill_output`` (the field name some
+        # downstream renderers grew up reading).
         _evidence = [
             {
                 "scenario_name": s.get("scenario_name", ""),
                 "verdict": s.get("verdict", ""),
-                "sample_output": s.get("sample_output", ""),
+                "baseline_output": s.get("baseline_output", ""),
+                "with_skill_output": s.get("with_skill_output", ""),
+                "diff_justification": s.get("diff_justification", ""),
+                "sample_output": s.get("with_skill_output", ""),
             }
             for s in _scenarios
         ]
