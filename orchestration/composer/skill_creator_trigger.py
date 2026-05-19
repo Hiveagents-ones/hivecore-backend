@@ -46,14 +46,43 @@ def _upload_to_oss(bundle_dir: str, name: str, version: str) -> tuple[str, str]:
     Raises:
         RuntimeError: When ``upload_skill_bundle`` returns False.
     """
-    from orchestration.composer.skill_registry import (
-        pack_skill_bundle,
-        upload_skill_bundle,
-    )
+    # ``pack_skill_bundle`` is pure stdlib (tarfile+gzip) — safe to call
+    # from ECI. The Django/backend imports at the top of skill_registry
+    # are now deferred to function bodies, so importing this symbol does
+    # not pull in ORM or backend.cloud_storage.
+    from orchestration.composer.skill_registry import pack_skill_bundle
     blob, sha = pack_skill_bundle(bundle_dir)
     oss_key = f"skills/{name}/{version}.tar.gz"
-    if not upload_skill_bundle(blob=blob, oss_key=oss_key):
-        raise RuntimeError(f"OSS upload failed for {oss_key}")
+
+    # Inline OSS upload using oss2 directly. Avoids
+    # ``backend.cloud_storage.upload_object`` which lives in the Django
+    # app and isn't on the ECI container's sys.path. The credentials
+    # come from env vars the orchestrator already receives from the
+    # ECI launch (ALIBABA_CLOUD_ACCESS_KEY_ID / ..._SECRET /
+    # OSS_BUCKET[_NAME] / OSS_ENDPOINT).
+    import os
+    import oss2
+
+    access_id = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
+    access_secret = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
+    bucket_name = (
+        os.environ.get("OSS_BUCKET_NAME")
+        or os.environ.get("OSS_BUCKET")
+        or "pro-hive"
+    )
+    endpoint = os.environ.get(
+        "OSS_ENDPOINT",
+        "https://oss-cn-hangzhou-internal.aliyuncs.com",
+    )
+    if not access_id or not access_secret:
+        raise RuntimeError(
+            "skill_creator_trigger._upload_to_oss: missing "
+            "ALIBABA_CLOUD_ACCESS_KEY_ID/SECRET in container env"
+        )
+    auth = oss2.Auth(access_id, access_secret)
+    bucket = oss2.Bucket(auth, endpoint, bucket_name)
+    headers = {"Content-Type": "application/gzip"}
+    bucket.put_object(oss_key, blob, headers=headers)
     return oss_key, sha
 
 

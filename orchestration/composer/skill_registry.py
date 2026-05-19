@@ -18,9 +18,15 @@ from pathlib import Path
 import logging
 from typing import Iterable
 
-from django.db import transaction
-
-from backend.cloud_storage import download_object, upload_object
+# Django / backend imports are intentionally deferred to function bodies
+# below. ``orchestration.composer.skill_registry`` is imported from the
+# ECI orchestrator container (which has no Django app and no
+# ``backend.*`` package), and module-level imports of either would
+# break that import chain. The Django-only functions
+# (``register_skill_release``, ``fetch_skill_bundle``) still raise on
+# ECI when invoked — the design contract is that ECI calls only the
+# pure-helper subset (``pack_skill_bundle`` etc.) and goes through the
+# backend HTTP API for ORM-touching operations.
 
 logger = logging.getLogger(__name__)
 
@@ -253,6 +259,7 @@ def upload_skill_bundle(*, blob: bytes, oss_key: str) -> bool:
             True on successful upload. The ``upload_object`` helper
             returns True/False per its own contract.
     """
+    from backend.cloud_storage import upload_object  # lazy: backend-only
     return upload_object(oss_key, blob)
 
 
@@ -317,6 +324,11 @@ def register_skill_release(
         ValueError: ``sha256_hex`` is not a valid 64-character hex string.
         RuntimeError: OSS upload returned False.
     """
+    # Lazy backend imports: this function is Django-only — calling it
+    # from ECI raises here, which is the intended contract (use the
+    # HTTP API instead).
+    from django.db import transaction
+    from backend.cloud_storage import upload_object
     from execution.models import SkillRelease
 
     if len(sha256_hex) != 64 or not all(c in "0123456789abcdefABCDEF" for c in sha256_hex):
@@ -388,6 +400,7 @@ def fetch_skill_bundle(
         )
         return None
 
+    from backend.cloud_storage import download_object  # lazy: backend-only
     blob = download_object(rel.oss_key)
     if blob is None:
         logger.warning(
