@@ -289,16 +289,23 @@ if benchmark["pass_rate"] >= 0.6 and skill.tier == "experimental":
   iframe 打开看到 eval-viewer 工作
 - 回归测：删除自创代码后 ECI auto-create 仍工作 (R4 触发 HTTP 而非内部函数)
 
-## Open Questions
+## Decisions (resolved 2026-05-19)
 
-1. 官方 skill-creator 的 `scripts/run_loop.py` (description optimization) 是否
-   要包进 worker？倾向**不包**，作为单独触发流程。
-2. Claude Code 在 worker 进程内的 LLM 走什么 model？倾向同
-   `SKILLS_CREATOR_LLM_MODEL` (qwen3.5-plus on dashscope)。
-3. 镜像里的 Playwright/LibreOffice/pandoc 全装 → 镜像 ~1.5GB。是否分层 / 按需
-   加？倾向**全装一次到位**，避免后续动态安装的稳定性问题。
-4. wizard feedback.json 怎么 loop 回改进 SKILL.md？倾向 wizard 提供 "再迭代一轮"
-   按钮，重启 unified_skill_pipeline 让 agent 读上一轮 feedback.json。
+1. **不包** `scripts/run_loop.py` (description optimization) 进 worker。这是
+   独立场景 (用户已发布 skill 后手动优化 description 触发率)，未来作为单独
+   endpoint + 单独 Celery task 触发，不混入主 pipeline。
+2. Claude Code 在 worker 进程内的 LLM 用 `SKILLS_CREATOR_LLM_*` env vars
+   (默认 qwen3.5-plus on dashscope)，跟现有 skill_creator_trigger 一致。
+   Worker container 启动时把 `SKILLS_CREATOR_LLM_API_KEY` /
+   `SKILLS_CREATOR_LLM_BASE_URL` / `SKILLS_CREATOR_LLM_MODEL` 注入到 Claude
+   Code 子进程环境。
+3. **全装一次到位**：Playwright + Chromium + LibreOffice + pandoc + matplotlib
+   + Python/Node 都打进基础镜像 (~1.5GB)。避免运行时动态安装的稳定性问题
+   和首次冷启动延迟。
+4. Wizard feedback loop 路径：wizard UI 提供 "再迭代一轮" 按钮，POST 同一个
+   `/preview/` endpoint 时 body 加 `{"reuse_feedback": true}`，worker 在
+   prompt 里告诉 agent "上一轮 feedback 在 workspace/feedback.json,请读取
+   并改进 SKILL.md 后重跑 eval"。
 
 ## Migration Order
 
