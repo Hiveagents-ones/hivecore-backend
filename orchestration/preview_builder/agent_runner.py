@@ -182,13 +182,16 @@ def run_agent(
     Raises:
         AgentRunError: On non-zero exit (after stage events are flushed).
     """
-    # Claude Code CLI: feed prompt via stdin to avoid argv length limits
+    # Claude Code CLI: non-interactive (-p/--print) mode.
+    # Prompt is fed via stdin; workdir is set as subprocess cwd.
+    # --add-dir grants tool access to the workspace directory.
+    # No --timeout flag exists; deadline is enforced by the read loop below.
     cmd = [
-        'claude-code',
-        '--workdir', workdir,
-        '--stdin-prompt',
-        '--allow', 'bash,write,read,task,playwright',
-        '--timeout', str(timeout),
+        'claude',
+        '--print',
+        '--add-dir', workdir,
+        '--allowed-tools', 'Bash,Write,Read,Task',
+        '--dangerously-skip-permissions',
     ]
     logger.info('starting agent: %s', shlex.join(cmd))
 
