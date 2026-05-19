@@ -41,6 +41,7 @@ from .views_skill_wizard import SkillCreatorSessionViewSet
 from .views_skill_invocations import SkillInvocationView
 from .views_skill_test_runs import SkillTestRunResultView
 from .views_skills import SkillCatalogViewSet
+from .views_skills_preview import SkillEvalAndPreviewView
 
 router = DefaultRouter()
 # Core resources
@@ -216,5 +217,15 @@ urlpatterns += [
         "skill-test-runs/<int:run_id>/result/",
         SkillTestRunResultView.as_view(),
         name="skill-test-run-result",
+    ),
+]
+
+# ECI orchestrator entry point — fire-and-forget eval+preview pipeline
+# (Phase D Task 16). Called by R4 stage after auto-skill creation.
+urlpatterns += [
+    path(
+        "skills/<str:name>/eval-and-preview/",
+        SkillEvalAndPreviewView.as_view(),
+        name="skill-eval-and-preview",
     ),
 ]
