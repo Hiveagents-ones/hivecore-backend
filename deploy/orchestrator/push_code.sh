@@ -313,12 +313,17 @@ SIZE=$(ls -lh "/tmp/$BUNDLE" | awk '{print $5}')
 echo "Bundle: /tmp/$BUNDLE ($SIZE)"
 
 # ── Upload to OSS
-echo "Uploading to OSS..."
-aliyun oss cp "/tmp/$BUNDLE" "oss://pro-hive/code-bundles/$BUNDLE" \
-    --endpoint oss-cn-hangzhou.aliyuncs.com --force 2>&1 | tail -2
+# Bucket is overridable so staging can push to test-hives without touching
+# the production pro-hive bucket. Defaults preserve historical prod behavior.
+BUNDLE_OSS_BUCKET="${BUNDLE_OSS_BUCKET:-pro-hive}"
+BUNDLE_OSS_ENDPOINT_PUBLIC="${BUNDLE_OSS_ENDPOINT_PUBLIC:-oss-cn-hangzhou.aliyuncs.com}"
+BUNDLE_OSS_ENDPOINT_INTERNAL="${BUNDLE_OSS_ENDPOINT_INTERNAL:-oss-cn-hangzhou-internal.aliyuncs.com}"
+echo "Uploading to OSS bucket: $BUNDLE_OSS_BUCKET ..."
+aliyun oss cp "/tmp/$BUNDLE" "oss://${BUNDLE_OSS_BUCKET}/code-bundles/$BUNDLE" \
+    --endpoint "$BUNDLE_OSS_ENDPOINT_PUBLIC" --force 2>&1 | tail -2
 
 # ── Generate internal URL for ECI
-INTERNAL_URL="https://pro-hive.oss-cn-hangzhou-internal.aliyuncs.com/code-bundles/$BUNDLE"
+INTERNAL_URL="https://${BUNDLE_OSS_BUCKET}.${BUNDLE_OSS_ENDPOINT_INTERNAL}/code-bundles/$BUNDLE"
 echo ""
 echo "=== Done ==="
 echo "Bundle URL (internal): $INTERNAL_URL"
