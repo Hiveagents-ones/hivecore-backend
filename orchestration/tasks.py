@@ -3911,3 +3911,71 @@ def daily_skill_evaluation_task(self, target_date: str | None = None):
         '[daily-skill-eval] %s: processed %d skills', target, processed,
     )
     return {'date': target.isoformat(), 'skills_processed': processed}
+
+
+# ---------------------------------------------------------------------------
+# unified_skill_pipeline (P-G.5 Stage 3) — runs the official skill-creator
+# skill via a Claude Code subprocess in the preview-build worker.
+# ---------------------------------------------------------------------------
+
+
+# Re-exported for patching from tests (orchestration.tasks.run_preview_pipeline)
+def run_preview_pipeline(*args, **kwargs):
+    """Thin shim — defers import so the worker doesn't load OSS/subprocess
+    dependencies at module import time."""
+    from orchestration.preview_builder.pipeline import run_pipeline
+    return run_pipeline(*args, **kwargs)
+
+
+@shared_task(
+    bind=True,
+    name='orchestration.unified_skill_pipeline',
+    queue='preview-build',
+    autoretry_for=(),  # no auto retry — too expensive to retry blindly
+    time_limit=900,
+    soft_time_limit=850,
+)
+def unified_skill_pipeline(
+    self,
+    *,
+    mode: str,
+    skill_release_id: str | None = None,
+    session_id: str | None = None,
+    tenant_id: str,
+    reason: str = '',
+    centrifugo_channel: str | None = None,
+    reuse_feedback: bool = False,
+) -> dict:
+    """Run one preview/eval pipeline. See preview_builder.pipeline.
+
+    Args:
+        mode (`str`):
+            Pipeline mode — ``'create'``, ``'evaluate'``, or ``'reuse'``.
+        skill_release_id (`str | None`, optional):
+            Target SkillRelease UUID. Required for ``evaluate`` / ``reuse``.
+        session_id (`str | None`, optional):
+            SkillCreatorSession UUID. Required for ``create``.
+        tenant_id (`str`):
+            Tenant identifier threaded through to the pipeline.
+        reason (`str`, optional):
+            Human-readable reason for this run (logged, not acted on).
+        centrifugo_channel (`str | None`, optional):
+            SSE channel name for real-time progress events.
+        reuse_feedback (`bool`, optional):
+            When ``True``, reuse the last-session feedback instead of
+            regenerating it from scratch.
+
+    Returns:
+        `dict`:
+            Result dict from ``run_pipeline`` (contains at minimum
+            ``status`` and ``preview_html_url``).
+    """
+    return run_preview_pipeline(
+        mode=mode,
+        skill_release_id=skill_release_id,
+        session_id=session_id,
+        tenant_id=tenant_id,
+        reason=reason,
+        centrifugo_channel=centrifugo_channel,
+        reuse_feedback=reuse_feedback,
+    )

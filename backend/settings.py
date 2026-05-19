@@ -516,6 +516,8 @@ CELERY_TASK_ROUTES = {
     'orchestration.tasks.check_stale_executions': {'queue': f'{_QUEUE_PREFIX}chat'},
     # Execution tasks use dedicated prefork worker to avoid gevent+asyncio conflict
     'orchestration.tasks.execute_project_a2a': {'queue': f'{_QUEUE_PREFIX}execution'},
+    # Preview-build worker — skill-creator Claude Code subprocess (threads pool)
+    'orchestration.unified_skill_pipeline': {'queue': 'preview-build'},
 }
 
 # Periodic tasks (Celery Beat)
