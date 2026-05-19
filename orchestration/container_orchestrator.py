@@ -9884,15 +9884,58 @@ class ContainerOrchestrator:
             if create_specs:
                 try:
                     # Build a sync Anthropic-compatible client for
-                    # SkillsCreator using the orchestrator-scoped
-                    # credentials helper (mirrors chat_service).
-                    from orchestration._coupling_estimator import (
-                        _llm_client_and_model,
-                    )
+                    # SkillsCreator. Prefer SKILLS_CREATOR_LLM_* env
+                    # overrides when set — staging found GLM-4.7 (the
+                    # default AGENT_LLM_MODEL on bigmodel.cn) frequently
+                    # mangles tool_use serialization, so we pin to a
+                    # known-clean native-tool-use endpoint (e.g.
+                    # qwen3.5-plus on dashscope) for skill creation +
+                    # evaluation specifically, without disturbing the
+                    # rest of the orchestrator's LLM usage.
+                    import os as _os
                     from orchestration.composer.skill_creator.creator import (
                         SkillsCreator,
                     )
-                    _creator_client, _creator_model = _llm_client_and_model()
+                    from anthropic import Anthropic as _Anthropic
+
+                    _override_api_key = _os.environ.get(
+                        "SKILLS_CREATOR_LLM_API_KEY", "",
+                    ).strip()
+                    _override_base = _os.environ.get(
+                        "SKILLS_CREATOR_LLM_BASE_URL", "",
+                    ).strip()
+                    _override_model = _os.environ.get(
+                        "SKILLS_CREATOR_LLM_MODEL", "",
+                    ).strip()
+                    _override_provider = _os.environ.get(
+                        "SKILLS_CREATOR_LLM_PROVIDER", "",
+                    ).strip()
+
+                    if _override_api_key and _override_base and _override_model:
+                        if _override_provider == "minimax":
+                            _creator_client = _Anthropic(
+                                auth_token=_override_api_key,
+                                base_url=_override_base,
+                            )
+                        else:
+                            _creator_client = _Anthropic(
+                                api_key=_override_api_key,
+                                base_url=_override_base,
+                            )
+                        _creator_model = _override_model
+                        logger.info(
+                            "[skills-creator] using override LLM: "
+                            "provider=%s model=%s base=%s",
+                            _override_provider or "(unset)",
+                            _creator_model, _override_base,
+                        )
+                    else:
+                        from orchestration._coupling_estimator import (
+                            _llm_client_and_model,
+                        )
+                        _creator_client, _creator_model = (
+                            _llm_client_and_model()
+                        )
                     skills_creator = SkillsCreator(
                         client=_creator_client, model=_creator_model,
                     )

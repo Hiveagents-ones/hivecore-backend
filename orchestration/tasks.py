@@ -1031,6 +1031,27 @@ async def _launch_orchestrator_eci(
         ("AGENT_LLM_API_KEY", os.environ.get("AGENT_LLM_API_KEY", "")),
         ("AGENT_LLM_BASE_URL", os.environ.get("AGENT_LLM_BASE_URL", "")),
         ("AGENT_LLM_MODEL", os.environ.get("AGENT_LLM_MODEL", "")),
+        # SKILLS_CREATOR_LLM_* — optional override for skill creation +
+        # post-eval. GLM-4.7 (the typical AGENT_LLM_MODEL) mangles tool
+        # input serialization, so staging pins this to qwen3.5-plus on
+        # dashscope which has clean native tool-use. Leave unset to fall
+        # back to AGENT_LLM_*.
+        (
+            "SKILLS_CREATOR_LLM_PROVIDER",
+            os.environ.get("SKILLS_CREATOR_LLM_PROVIDER", ""),
+        ),
+        (
+            "SKILLS_CREATOR_LLM_API_KEY",
+            os.environ.get("SKILLS_CREATOR_LLM_API_KEY", ""),
+        ),
+        (
+            "SKILLS_CREATOR_LLM_BASE_URL",
+            os.environ.get("SKILLS_CREATOR_LLM_BASE_URL", ""),
+        ),
+        (
+            "SKILLS_CREATOR_LLM_MODEL",
+            os.environ.get("SKILLS_CREATOR_LLM_MODEL", ""),
+        ),
         ("METASO_API_KEY", os.environ.get("METASO_API_KEY", "")),
         ("SMITHERY_API_KEY", os.environ.get("SMITHERY_API_KEY", "")),
         ("KEEP_ALIVE", os.environ.get("KEEP_ALIVE", "")),
