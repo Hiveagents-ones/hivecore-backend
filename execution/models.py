@@ -1835,3 +1835,59 @@ class SkillDailyMetric(models.Model):
     class Meta:
         unique_together = [('skill_release', 'date')]
         indexes = [models.Index(fields=['date', 'skill_release'])]
+
+
+class PersonaProfile(models.Model):
+    """跨领域的 agent 行为风格档案 (P-G aspect 装配阶段 2 真接通).
+
+    Persona = 思考方式 / 决策倾向 / 工作哲学,与领域 (前端/后端/设计...)
+    正交,通过 Claude Code 官方 subagent 机制加载 (~/.claude/agents/<id>.md
+    + claude --agent <id>)。
+
+    与 SkillRelease 平行但独立 —— persona 语义上不是 "可复用技术",
+    不需要 bundle / OSS / scripts/references 子目录,只需 markdown
+    prompt body。
+    """
+
+    persona_id = models.CharField(
+        max_length=64, primary_key=True,
+        help_text='Stable id like "evidence-driven" — used in '
+                  'TeamMember.persona + Claude --agent flag.',
+    )
+    name = models.CharField(
+        max_length=128,
+        help_text='Human-readable name (e.g. "证据驱动型").',
+    )
+    description_short = models.CharField(
+        max_length=256,
+        help_text='One-line summary shown in 装配 UI candidates.',
+    )
+    body_markdown = models.TextField(
+        help_text='Full persona prompt body. Loaded by Claude CLI as '
+                  'a subagent (--agent <persona_id>).',
+    )
+    tags = models.JSONField(
+        default=list, blank=True,
+        help_text='Tags like ["defensive","backend-friendly",'
+                  '"production"] for filtering / estimator hints.',
+    )
+    tier = models.CharField(
+        max_length=16, default='production',
+        choices=[
+            ('production', 'production'),
+            ('beta', 'beta'),
+            ('experimental', 'experimental'),
+            ('retired', 'retired'),
+        ],
+    )
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['persona_id']
+        verbose_name = 'Persona Profile'
+        verbose_name_plural = 'Persona Profiles'
+
+    def __str__(self) -> str:
+        return f'{self.persona_id} ({self.name})'
