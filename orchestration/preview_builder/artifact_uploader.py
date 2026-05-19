@@ -41,13 +41,34 @@ def _bucket_name() -> str:
     return name
 
 
+def _oss_key_id() -> str:
+    """Return OSS access key ID, accepting either naming convention."""
+    val = os.environ.get('OSS_ACCESS_KEY_ID') or os.environ.get(
+        'ALIBABA_CLOUD_ACCESS_KEY_ID',
+    )
+    if not val:
+        raise KeyError(
+            'OSS_ACCESS_KEY_ID (or ALIBABA_CLOUD_ACCESS_KEY_ID) not set',
+        )
+    return val
+
+
+def _oss_key_secret() -> str:
+    """Return OSS access key secret, accepting either naming convention."""
+    val = os.environ.get('OSS_ACCESS_KEY_SECRET') or os.environ.get(
+        'ALIBABA_CLOUD_ACCESS_KEY_SECRET',
+    )
+    if not val:
+        raise KeyError(
+            'OSS_ACCESS_KEY_SECRET (or ALIBABA_CLOUD_ACCESS_KEY_SECRET) not set',
+        )
+    return val
+
+
 def _oss_put(key: str, local_path: str) -> None:
     """Upload local_path to bucket/key. Raises on failure."""
     import oss2
-    auth = oss2.Auth(
-        os.environ['OSS_ACCESS_KEY_ID'],
-        os.environ['OSS_ACCESS_KEY_SECRET'],
-    )
+    auth = oss2.Auth(_oss_key_id(), _oss_key_secret())
     bucket = oss2.Bucket(
         auth,
         os.environ.get('OSS_ENDPOINT', 'oss-cn-hangzhou.aliyuncs.com'),
@@ -59,10 +80,7 @@ def _oss_put(key: str, local_path: str) -> None:
 def _oss_exists(key: str) -> bool:
     """Return True if key already exists in bucket."""
     import oss2
-    auth = oss2.Auth(
-        os.environ['OSS_ACCESS_KEY_ID'],
-        os.environ['OSS_ACCESS_KEY_SECRET'],
-    )
+    auth = oss2.Auth(_oss_key_id(), _oss_key_secret())
     bucket = oss2.Bucket(
         auth,
         os.environ.get('OSS_ENDPOINT', 'oss-cn-hangzhou.aliyuncs.com'),
@@ -76,10 +94,7 @@ def _oss_sign(
 ) -> tuple[str, datetime.datetime]:
     """Sign a GET URL for the key. Returns (url, expires_at_utc)."""
     import oss2
-    auth = oss2.Auth(
-        os.environ['OSS_ACCESS_KEY_ID'],
-        os.environ['OSS_ACCESS_KEY_SECRET'],
-    )
+    auth = oss2.Auth(_oss_key_id(), _oss_key_secret())
     bucket = oss2.Bucket(
         auth,
         os.environ.get('OSS_ENDPOINT', 'oss-cn-hangzhou.aliyuncs.com'),
