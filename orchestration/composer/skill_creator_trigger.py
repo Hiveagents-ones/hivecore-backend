@@ -101,6 +101,13 @@ def _make_version_string() -> str:
     return f"{today}-{int(time.time()) % 1000:03d}"
 
 
+# Module-level strong references for async post-eval tasks. asyncio
+# only weak-refs ``create_task`` results via the loop's _ready queue,
+# so a fire-and-forget task can be GC'd before it runs — see
+# ``trigger_skill_creation`` callsite for the discard hook.
+_PENDING_POST_EVAL_TASKS: "set[asyncio.Task]" = set()
+
+
 async def trigger_skill_creation(
     *,
     api_client,
@@ -262,7 +269,13 @@ async def trigger_skill_creation(
                 except Exception:  # noqa: BLE001
                     skill_md_for_eval = ""
                 try:
-                    asyncio.create_task(
+                    # asyncio.create_task only holds a weak ref via the
+                    # event loop's _ready queue — once R5 starts and the
+                    # loop fills with other tasks, the fire-and-forget
+                    # eval coroutine can get garbage-collected before it
+                    # runs (Python 3.10+ known foot-gun). Park the task in
+                    # a module-level set and pop on completion.
+                    _eval_task = asyncio.create_task(
                         _run_post_create_evaluation(
                             api_client=api_client,
                             creator=creator,
@@ -272,6 +285,10 @@ async def trigger_skill_creation(
                             meta_context=_meta_ctx,
                             eval_tools=eval_tools or {},
                         )
+                    )
+                    _PENDING_POST_EVAL_TASKS.add(_eval_task)
+                    _eval_task.add_done_callback(
+                        _PENDING_POST_EVAL_TASKS.discard,
                     )
                 except Exception as eval_exc:  # noqa: BLE001
                     logger.warning(
