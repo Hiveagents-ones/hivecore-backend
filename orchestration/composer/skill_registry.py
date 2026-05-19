@@ -450,12 +450,18 @@ def _fetch_skill_bundle_via_http(*, name: str) -> bytes | None:
             "BACKEND_API_URL or BACKEND_AUTH_TOKEN",
         )
         return None
-    url = base.rstrip("/") + f"/skills/by-name/{name}/bundle/"
+    # base may or may not already include /api/v1. Normalize: strip
+    # trailing slash, ensure /api/v1 prefix on the bundle path.
+    base = base.rstrip("/")
+    if base.endswith("/api/v1"):
+        url = f"{base}/skills/by-name/{name}/bundle/"
+    else:
+        url = f"{base}/api/v1/skills/by-name/{name}/bundle/"
     try:
         import httpx
         resp = httpx.get(
             url,
-            headers={"Authorization": f"Token {token}"},
+            headers={"Authorization": f"Bearer {token}"},
             timeout=30,
         )
     except Exception as exc:  # noqa: BLE001
