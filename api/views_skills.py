@@ -99,10 +99,15 @@ class SkillCatalogViewSet(viewsets.ReadOnlyModelViewSet):
         from django.http import HttpResponse
         from backend.cloud_storage import download_object
 
-        tenant = resolve_tenant(self.request)
+        # Wider lookup than the catalog UI: a freshly-created
+        # experimental skill needs to be installable on the very same
+        # round that created it. We only require is_current; the
+        # catalog UI's stricter tier filter (beta/production) does not
+        # apply here.
         rel = (
-            self.get_queryset()
-            .filter(name=name)
+            SkillRelease.objects
+            .filter(name=name, is_current=True)
+            .order_by('-created_at')
             .first()
         )
         if rel is None:
