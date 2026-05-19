@@ -1252,7 +1252,11 @@ async def _launch_orchestrator_eci(
                 # P-G.1: persona — user-selected during 装配阶段,injected
                 # as AGENT_PERSONA env into sidecar.  Empty string when
                 # legacy V1 team_member (no persona field).
-                "persona": tm.get("persona", ""),
+                # Note: _collect_team_members stores the short persona_id
+                # under "persona_id" and the resolved body under "persona".
+                # Use persona_id here so _build_persona_env_pairs can
+                # resolve the body (it expects the short id, not body text).
+                "persona": tm.get("persona_id", "") or tm.get("persona", ""),
             }
             for tm in config.get("team_members", [])
             if tm.get("agent_id")
