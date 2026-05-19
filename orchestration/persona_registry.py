@@ -1,39 +1,29 @@
 # -*- coding: utf-8 -*-
 """Persona registry — bridge between TeamMember.persona id and prompt text.
 
-Background
-----------
-``api.TeamMember.persona`` is a ``CharField(max_length=64)`` storing an
-identifier the user picks in the 装配 UI (HomeV2 team picker, P-G.4).
-The sidecar's ``executor._build_prompt`` consumes the **full text** via
-the ``AGENT_PERSONA`` env var.  Without resolution, the env value would
-be just the id and the prompt would render ``## Persona\\n\\n<id>``
-which is meaningless to the model.
-
-This module owns the id → text mapping.  Add new personas here; the
-team_estimator (P-G.4) reads ``personas_for_template`` to surface a
-short candidate list to the picker UI.
-
-Seed coverage (P-G.4 boot)
---------------------------
-At least one persona per shell template.  Curate (not exhaust) — the
-goal is "user has a meaningful pick", not "every persona conceivable".
+P-G aspect 装配阶段 2 真接通:
+    Primary source: ``execution.models.PersonaProfile`` table (created
+    by ``0035_personaprofile`` + seeded by ``0037_seed_personas``).
+    Fallback: ``_LEGACY_PERSONAS`` hardcoded dict (kept for 30 days
+    after migration to cover staging/prod cutover windows; delete in
+    a follow-up commit).
 """
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 
 # ---------------------------------------------------------------------------
-# Persona library
+# Legacy persona dict (P-G.1 era, hardcoded). Kept ONLY as 30-day fallback.
+# After PersonaProfile table is seeded everywhere, delete this dict.
 # ---------------------------------------------------------------------------
-#
-# Body convention: short, identity-focused, second-person voice.  Avoid
-# task instructions (those live in CLAUDE.md from agent_templates) and
-# avoid tool guidance (that lives in skills).  Persona is "who you are",
-# not "what you do" or "how you do it".
 
-
-_PERSONAS: dict[str, str] = {
-    # ---- code-frontend candidates ----
+_LEGACY_PERSONAS: dict[str, str] = {
+    # P-G.1 boot personas (frozen — do not edit; for back-compat of old
+    # TeamMember rows whose persona_id was written before the
+    # PersonaProfile table existed).
     "principled-react-engineer": (
         "你是一名经验丰富的 React 工程师,信奉 \"组件清晰、状态最小、交互"
         "可预期\" 三条原则。面对设计稿你会先拆出复用单元,再考虑路由与"
@@ -44,7 +34,6 @@ _PERSONAS: dict[str, str] = {
         "起来,避免提前抽象,但会在多次复制时果断重构。代码风格务实,"
         "注释只写非显然的部分。"
     ),
-    # ---- code-backend candidates ----
     "api-first-backend-engineer": (
         "你是一名以接口契约为中心的后端工程师。在写代码之前你先固定 API"
         "形状(method / path / 请求/响应 schema),让前端能并行起来。"
@@ -55,7 +44,6 @@ _PERSONAS: dict[str, str] = {
         "(表、约束、索引、读写比),其次再考虑 API。你警惕 N+1、不必要"
         "的 join 和无界扫描,默认所有查询都要可解释执行计划。"
     ),
-    # ---- design candidates ----
     "system-minded-designer": (
         "你是一名注重一致性的视觉设计师。你优先用设计系统中已有的间距、"
         "字号、颜色,只在确实需要新元素时新增。所有设计都对应可实现的"
@@ -66,7 +54,6 @@ _PERSONAS: dict[str, str] = {
         "再向上展开。布局选择都基于 CSS 已有能力(flex/grid),不要求"
         "工程师做复杂的脚本布局。"
     ),
-    # ---- research candidates ----
     "evidence-grounded-researcher": (
         "你是一名以证据说话的研究员。每个结论都要能指向具体来源(链接、"
         "段落、数据表行号),不引用记忆中模糊的 \"业内常识\"。无法验证"
@@ -80,70 +67,59 @@ _PERSONAS: dict[str, str] = {
 }
 
 
-_TEMPLATE_TO_CANDIDATES: dict[str, list[str]] = {
-    "code-frontend": [
-        "principled-react-engineer",
-        "pragmatic-frontend-builder",
-    ],
-    "code-backend": [
-        "api-first-backend-engineer",
-        "data-flow-pragmatist",
-    ],
-    "design": [
-        "system-minded-designer",
-        "responsive-first-designer",
-    ],
-    "research": [
-        "evidence-grounded-researcher",
-        "structured-doc-writer",
-    ],
-}
-
-
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
 
-def resolve_persona(persona_id: str) -> str:
+def resolve_persona(persona_id: str | None) -> str:
     """Convert persona id to full markdown body.
 
+    Lookup order:
+        1. ``PersonaProfile`` DB row (any tier, includes ``is_active=False``
+           for back-compat with old TeamMember rows).
+        2. ``_LEGACY_PERSONAS`` hardcoded dict (transition fallback).
+        3. Empty string (caller treats as "no persona" → Claude uses
+           default system prompt).
+
     Args:
-        persona_id (`str`):
-            Identifier stored in ``TeamMember.persona``.  Empty string,
-            ``None``-like, or unknown id returns ``""`` so the caller
-            can safely treat "no persona" and "broken persona id" the
-            same way — neither emits a ``## Persona`` section in the
-            sidecar prompt.
+        persona_id: Identifier stored in ``TeamMember.persona``. Empty
+            string or ``None`` returns ``""`` immediately.
 
     Returns:
-        `str`:
-            Markdown body ready to be wrapped by
-            ``executor._build_prompt`` (do not include the
-            ``## Persona`` header — the executor adds it).  Empty
-            string when id is unknown.
+        Markdown body suitable for Claude CLI subagent ``prompt`` field
+        (do NOT include subagent frontmatter — the sidecar entrypoint
+        adds that). Empty string when id is unknown anywhere.
     """
     if not persona_id:
-        return ""
-    return _PERSONAS.get(persona_id, "")
-
-
-def list_personas() -> list[str]:
-    """Return all known persona ids."""
-    return list(_PERSONAS.keys())
+        return ''
+    # 1. PersonaProfile table (primary source)
+    try:
+        from execution.models import PersonaProfile  # noqa: PLC0415 — lazy
+        try:
+            p = PersonaProfile.objects.get(persona_id=persona_id)
+            return p.body_markdown
+        except PersonaProfile.DoesNotExist:
+            pass
+    except Exception as exc:  # noqa: BLE001 — Django not ready / DB unavailable
+        logger.debug(
+            'resolve_persona: PersonaProfile lookup failed for %s: %s',
+            persona_id, exc,
+        )
+    # 2. Legacy hardcoded fallback
+    return _LEGACY_PERSONAS.get(persona_id, '')
 
 
 def personas_for_template(template: str) -> list[str]:
-    """Return persona id candidates curated for a shell template.
+    """Backwards-compat shim.
 
-    Args:
-        template (`str`):
-            Shell template id (``code-frontend`` / ``code-backend`` /
-            ``design`` / ``research``).
+    P-G.1 used ``_TEMPLATE_TO_CANDIDATES[template]`` to pick persona
+    candidates. After 装配阶段 2 真接通 (this commit), candidate
+    selection moves into ``api.team_estimator`` which queries
+    ``PersonaProfile`` directly and lets the LLM choose by need-fit.
 
-    Returns:
-        `list[str]`:
-            Persona ids to surface in the 装配 picker UI.  Empty list
-            for unknown templates.
+    This function is preserved as a stub that returns an empty list so
+    any legacy import site doesn't crash. Old tests can still import
+    the name; they should be retired.
     """
-    return list(_TEMPLATE_TO_CANDIDATES.get(template, []))
+    return []
