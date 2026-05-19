@@ -517,20 +517,24 @@ _JUDGE_TOOL = {
                         "baseline_output": {
                             "type": "string",
                             "description": (
-                                "What probe_baseline returned for this "
-                                "scenario (an LLM with no skill loaded). "
-                                "Paste the response you got back. Leave "
-                                "empty only if SKILL.md was so empty you "
-                                "skipped probing."
+                                "150-400 char EXCERPT (not full text) of "
+                                "what probe_baseline returned — pick the "
+                                "most relevant snippet that shows what "
+                                "the LLM did without the skill. Quoting "
+                                "the entire 2-4k char response wastes "
+                                "verdict tokens; the full text is "
+                                "already in the conversation log."
                             ),
                         },
                         "with_skill_output": {
                             "type": "string",
                             "description": (
-                                "What probe_with_skill returned for this "
-                                "scenario (same LLM but with SKILL.md "
-                                "injected into the system prompt). Paste "
-                                "the response you got back."
+                                "150-400 char EXCERPT of what "
+                                "probe_with_skill returned — pick the "
+                                "snippet that contrasts most clearly "
+                                "with baseline_output, so the diff is "
+                                "evidence-bearing. Do not paste the "
+                                "full response."
                             ),
                         },
                         "diff_justification": {
@@ -684,8 +688,11 @@ _JUDGE_SYSTEM = (
     "\n"
     "Each scenario in emit_skill_judgement MUST contain:\n"
     "  - scenario_name, prompt, expected_keywords (planning).\n"
-    "  - baseline_output: paste the probe_baseline response.\n"
-    "  - with_skill_output: paste the probe_with_skill response.\n"
+    "  - baseline_output: 150-400 char EXCERPT of probe_baseline's "
+    "    return (NOT the full 2-4k char response — pick the snippet "
+    "    that best shows what the LLM did without the skill).\n"
+    "  - with_skill_output: 150-400 char EXCERPT of probe_with_skill's "
+    "    return that contrasts most clearly with the baseline excerpt.\n"
     "  - diff_justification: 1-2 sentences naming concrete differences.\n"
     "  - verdict — DIFF-BASED, not absolute quality:\n"
     "      pass = with-skill output clearly improved over baseline "
@@ -853,7 +860,12 @@ async def _run_post_create_evaluation(
             resp = await asyncio.to_thread(
                 creator.client.messages.create,
                 model=creator.model,
-                max_tokens=2500,
+                # 8000 leaves headroom for emit_skill_judgement to
+                # include short baseline/with-skill excerpts per
+                # scenario (3-6k accumulated context from probes is
+                # typical; the verdict body itself is small once
+                # excerpts are kept to ~300 chars each).
+                max_tokens=8000,
                 tools=offered_tools,
                 # No tool_choice — let the LLM decide which tool (and
                 # when to stop probing and emit the verdict).
