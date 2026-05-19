@@ -95,13 +95,13 @@ def resolve_persona(persona_id: str | None) -> str:
         return ''
     # 1. PersonaProfile table (primary source)
     try:
-        from execution.models import PersonaProfile  # noqa: PLC0415 — lazy
+        from execution.models import PersonaProfile
         try:
             p = PersonaProfile.objects.get(persona_id=persona_id)
             return p.body_markdown
         except PersonaProfile.DoesNotExist:
             pass
-    except Exception as exc:  # noqa: BLE001 — Django not ready / DB unavailable
+    except Exception as exc:  # Django not ready / DB unavailable
         logger.debug(
             'resolve_persona: PersonaProfile lookup failed for %s: %s',
             persona_id, exc,
