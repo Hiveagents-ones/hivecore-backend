@@ -525,11 +525,17 @@ def install_skill_bundle(
                 m for m in tar.getmembers()
                 if not (m.name.startswith("/") or ".." in m.name.split("/"))
             ]
-            # filter="data" is the strictest built-in filter (Python 3.12+):
-            # sanitizes mode bits, refuses absolute paths and "..", refuses
-            # symlinks pointing outside the destination.  Belt-and-suspenders
-            # on top of the manual pre-filter above.
-            tar.extractall(path=target, members=safe, filter="data")
+            # filter="data" is the strictest built-in filter — Python
+            # 3.12+ only. The ECI orchestrator image ships Python 3.11,
+            # so we fall back to extractall without filter (the manual
+            # ``safe`` pre-filter above already rejects path traversal
+            # and absolute paths). On 3.12+ we use filter="data" for
+            # belt-and-suspenders sanitization.
+            import sys as _sys
+            if _sys.version_info >= (3, 12):
+                tar.extractall(path=target, members=safe, filter="data")
+            else:
+                tar.extractall(path=target, members=safe)
     except Exception as exc:
         logger.error(
             "[skill-registry] install_skill_bundle: extract failed for %s: %s",
