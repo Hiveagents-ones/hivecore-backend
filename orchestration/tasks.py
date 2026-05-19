@@ -3317,7 +3317,7 @@ def _collect_team_members(project) -> list[dict]:
                 # Empty string when user has not chosen one in 装配 UI yet,
                 # or when the registry no longer ships the id.
                 "persona": _persona_text,
-                "persona_id": _persona_id,  # kept for audit/debug only
+                "persona_id": _persona_id,  # used by _launch_orchestrator_eci to inject AGENT_PERSONA_ID/_BODY
                 "source_type": agent.source_type or "predefined",
                 "tags": agent.tags or [],
                 "domains": agent.domains or [],
