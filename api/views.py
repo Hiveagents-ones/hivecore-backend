@@ -1582,6 +1582,40 @@ class TeamMemberViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
         return Response(response_data, status=status.HTTP_201_CREATED)
 
+    @action(detail=True, methods=['patch'], url_path='persona')
+    def persona(self, request, pk=None):
+        """PATCH /api/v1/team-members/{id}/persona/
+
+        Body: ``{"persona": "<persona_id>" or ""}``
+
+        Empty string clears the field (agent runs without persona, Claude
+        CLI uses default system prompt). Non-empty must match an active
+        PersonaProfile row.
+        """
+        member = self.get_object()
+        persona_id = request.data.get('persona', '')
+        if not isinstance(persona_id, str):
+            return Response(
+                {'error': 'persona must be a string'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if persona_id:
+            from execution.models import PersonaProfile
+            valid = PersonaProfile.objects.filter(
+                persona_id=persona_id, is_active=True,
+            ).exists()
+            if not valid:
+                return Response(
+                    {'error': f'unknown or inactive persona: {persona_id!r}'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        member.persona = persona_id
+        member.save(update_fields=['persona'])
+        return Response(
+            {'id': member.id, 'persona': member.persona},
+            status=status.HTTP_200_OK,
+        )
+
 
 @extend_schema_view(
     list=extend_schema(summary="任务列表", tags=["任务"]),
