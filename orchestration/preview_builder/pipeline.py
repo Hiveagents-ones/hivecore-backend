@@ -176,8 +176,20 @@ def run_pipeline(
             log_path=os.path.join(ws, 'agent.log'),
         )
 
-        # Collect artifacts the agent wrote
+        # Collect artifacts the agent wrote.
+        # The skill-creator skill may place benchmark.json inside an
+        # iteration-N/ subdirectory; fall back to the most recent one.
         benchmark_path = os.path.join(ws, 'benchmark.json')
+        if not os.path.isfile(benchmark_path):
+            import glob as _glob
+            candidates = sorted(
+                _glob.glob(os.path.join(ws, 'iteration-*/benchmark.json')),
+            )
+            if candidates:
+                benchmark_path = candidates[-1]
+                logger.info(
+                    'benchmark.json not at root; using %s', benchmark_path,
+                )
         review_path = os.path.join(ws, 'review.html')
         if not os.path.isfile(benchmark_path):
             raise RuntimeError('agent did not produce benchmark.json')
