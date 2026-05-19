@@ -9883,110 +9883,116 @@ class ContainerOrchestrator:
             create_result: dict = {'created': [], 'failed': []}
             if create_specs:
                 try:
-                    # Build a sync Anthropic-compatible client for
-                    # SkillsCreator. Prefer SKILLS_CREATOR_LLM_* env
-                    # overrides when set — staging found GLM-4.7 (the
-                    # default AGENT_LLM_MODEL on bigmodel.cn) frequently
-                    # mangles tool_use serialization, so we pin to a
-                    # known-clean native-tool-use endpoint (e.g.
-                    # qwen3.5-plus on dashscope) for skill creation +
-                    # evaluation specifically, without disturbing the
-                    # rest of the orchestrator's LLM usage.
                     import os as _os
-                    from orchestration.composer.skill_creator.creator import (
-                        SkillsCreator,
-                    )
-                    from anthropic import Anthropic as _Anthropic
+                    if _os.environ.get('LEGACY_R4_DIFF_EVAL', '1') == '1':
+                        # Build a sync Anthropic-compatible client for
+                        # SkillsCreator. Prefer SKILLS_CREATOR_LLM_* env
+                        # overrides when set — staging found GLM-4.7 (the
+                        # default AGENT_LLM_MODEL on bigmodel.cn) frequently
+                        # mangles tool_use serialization, so we pin to a
+                        # known-clean native-tool-use endpoint (e.g.
+                        # qwen3.5-plus on dashscope) for skill creation +
+                        # evaluation specifically, without disturbing the
+                        # rest of the orchestrator's LLM usage.
+                        from orchestration.composer.skill_creator.creator import (
+                            SkillsCreator,
+                        )
+                        from anthropic import Anthropic as _Anthropic
 
-                    _override_api_key = _os.environ.get(
-                        "SKILLS_CREATOR_LLM_API_KEY", "",
-                    ).strip()
-                    _override_base = _os.environ.get(
-                        "SKILLS_CREATOR_LLM_BASE_URL", "",
-                    ).strip()
-                    _override_model = _os.environ.get(
-                        "SKILLS_CREATOR_LLM_MODEL", "",
-                    ).strip()
-                    _override_provider = _os.environ.get(
-                        "SKILLS_CREATOR_LLM_PROVIDER", "",
-                    ).strip()
+                        _override_api_key = _os.environ.get(
+                            "SKILLS_CREATOR_LLM_API_KEY", "",
+                        ).strip()
+                        _override_base = _os.environ.get(
+                            "SKILLS_CREATOR_LLM_BASE_URL", "",
+                        ).strip()
+                        _override_model = _os.environ.get(
+                            "SKILLS_CREATOR_LLM_MODEL", "",
+                        ).strip()
+                        _override_provider = _os.environ.get(
+                            "SKILLS_CREATOR_LLM_PROVIDER", "",
+                        ).strip()
 
-                    if _override_api_key and _override_base and _override_model:
-                        if _override_provider == "minimax":
-                            _creator_client = _Anthropic(
-                                auth_token=_override_api_key,
-                                base_url=_override_base,
+                        if _override_api_key and _override_base and _override_model:
+                            if _override_provider == "minimax":
+                                _creator_client = _Anthropic(
+                                    auth_token=_override_api_key,
+                                    base_url=_override_base,
+                                )
+                            else:
+                                _creator_client = _Anthropic(
+                                    api_key=_override_api_key,
+                                    base_url=_override_base,
+                                )
+                            _creator_model = _override_model
+                            logger.info(
+                                "[skills-creator] using override LLM: "
+                                "provider=%s model=%s base=%s",
+                                _override_provider or "(unset)",
+                                _creator_model, _override_base,
                             )
                         else:
-                            _creator_client = _Anthropic(
-                                api_key=_override_api_key,
-                                base_url=_override_base,
+                            from orchestration._coupling_estimator import (
+                                _llm_client_and_model,
                             )
-                        _creator_model = _override_model
-                        logger.info(
-                            "[skills-creator] using override LLM: "
-                            "provider=%s model=%s base=%s",
-                            _override_provider or "(unset)",
-                            _creator_model, _override_base,
+                            _creator_client, _creator_model = (
+                                _llm_client_and_model()
+                            )
+                        skills_creator = SkillsCreator(
+                            client=_creator_client, model=_creator_model,
                         )
+                        # Build diff-based evaluator tool dispatchers. Both
+                        # probes run as stateless raw LLM calls against the
+                        # skills-creator client (qwen3.5-plus on dashscope —
+                        # see SKILLS_CREATOR_LLM_*), so they don't depend on
+                        # sidecar agent readiness and don't compete with R5
+                        # for the agent's time. The only difference between
+                        # the two tools is the system prompt: probe_baseline
+                        # injects a generic "senior engineer" persona;
+                        # probe_with_skill prepends the SKILL.md body. The
+                        # diff captures the skill's true contribution
+                        # (RED-GREEN-REFACTOR per superpowers writing-skills).
+                        #
+                        # SKILL.md content for each per-spec evaluation is
+                        # passed via a contextvar set inside
+                        # _run_post_create_evaluation right before dispatch.
+                        from orchestration.composer.skill_creator_trigger \
+                            import (
+                                _current_eval_skill_md, _run_eval_probe,
+                            )
+
+                        async def _eval_probe_baseline(
+                            scenario_name: str,
+                            scenario_prompt: str,
+                        ) -> str:
+                            """Baseline: fresh-context LLM, no skill loaded."""
+                            return await _run_eval_probe(
+                                client=_creator_client,
+                                model=_creator_model,
+                                scenario_prompt=scenario_prompt,
+                                skill_md=None,
+                            )
+
+                        async def _eval_probe_with_skill(
+                            scenario_name: str,
+                            scenario_prompt: str,
+                        ) -> str:
+                            """With-skill: fresh LLM with SKILL.md injected."""
+                            return await _run_eval_probe(
+                                client=_creator_client,
+                                model=_creator_model,
+                                scenario_prompt=scenario_prompt,
+                                skill_md=_current_eval_skill_md.get(""),
+                            )
+
+                        _eval_tools = {
+                            "probe_baseline": _eval_probe_baseline,
+                            "probe_with_skill": _eval_probe_with_skill,
+                        }
                     else:
-                        from orchestration._coupling_estimator import (
-                            _llm_client_and_model,
-                        )
-                        _creator_client, _creator_model = (
-                            _llm_client_and_model()
-                        )
-                    skills_creator = SkillsCreator(
-                        client=_creator_client, model=_creator_model,
-                    )
-                    # Build diff-based evaluator tool dispatchers. Both
-                    # probes run as stateless raw LLM calls against the
-                    # skills-creator client (qwen3.5-plus on dashscope —
-                    # see SKILLS_CREATOR_LLM_*), so they don't depend on
-                    # sidecar agent readiness and don't compete with R5
-                    # for the agent's time. The only difference between
-                    # the two tools is the system prompt: probe_baseline
-                    # injects a generic "senior engineer" persona;
-                    # probe_with_skill prepends the SKILL.md body. The
-                    # diff captures the skill's true contribution
-                    # (RED-GREEN-REFACTOR per superpowers writing-skills).
-                    #
-                    # SKILL.md content for each per-spec evaluation is
-                    # passed via a contextvar set inside
-                    # _run_post_create_evaluation right before dispatch.
-                    from orchestration.composer.skill_creator_trigger \
-                        import (
-                            _current_eval_skill_md, _run_eval_probe,
-                        )
-
-                    async def _eval_probe_baseline(
-                        scenario_name: str,
-                        scenario_prompt: str,
-                    ) -> str:
-                        """Baseline: fresh-context LLM, no skill loaded."""
-                        return await _run_eval_probe(
-                            client=_creator_client,
-                            model=_creator_model,
-                            scenario_prompt=scenario_prompt,
-                            skill_md=None,
-                        )
-
-                    async def _eval_probe_with_skill(
-                        scenario_name: str,
-                        scenario_prompt: str,
-                    ) -> str:
-                        """With-skill: fresh LLM with SKILL.md injected."""
-                        return await _run_eval_probe(
-                            client=_creator_client,
-                            model=_creator_model,
-                            scenario_prompt=scenario_prompt,
-                            skill_md=_current_eval_skill_md.get(""),
-                        )
-
-                    _eval_tools = {
-                        "probe_baseline": _eval_probe_baseline,
-                        "probe_with_skill": _eval_probe_with_skill,
-                    }
+                        # P-G.5 Stage 3: legacy in-process diff-eval disabled,
+                        # the new HTTP path below handles eval+preview.
+                        skills_creator = None
+                        _eval_tools = {}
                     create_result = await trigger_skill_creation(
                         api_client=self.api_client,
                         specs=create_specs,
@@ -9997,6 +10003,16 @@ class ContainerOrchestrator:
                         "[P-G.5] create result: %d created, %d failed",
                         len(create_result['created']),
                         len(create_result['failed']),
+                    )
+                    # P-G.5 Stage 3: enqueue official skill-creator pipeline
+                    # for each created skill (fire-and-forget HTTP POST).
+                    # Runs in addition to legacy in-process diff-eval until
+                    # LEGACY_R4_DIFF_EVAL is set to '0' in env.
+                    await _fire_eval_and_preview_for_created_skills(
+                        api_client=self.api_client,
+                        create_result=create_result,
+                        round_id=str(getattr(self, 'execution_round_id', '') or ''),
+                        reason='R4 auto-create',
                     )
                     # Phase B: surface SEMANTIC_DUPLICATE rejections so
                     # the R4 LLM can adjust the plan in the next
@@ -22584,6 +22600,40 @@ async def _preview_keepalive_if_needed(
         logger.info("[PreviewKeepAlive] Preview proxy stopped")
 
     logger.info("[PreviewKeepAlive] Exiting keepalive")
+
+
+async def _fire_eval_and_preview_for_created_skills(
+    *,
+    api_client,
+    create_result: dict,
+    round_id: str,
+    reason: str,
+) -> None:
+    """For each newly-created skill, fire-and-forget POST to
+    /skills/{name}/eval-and-preview/ to enqueue the official
+    skill-creator pipeline. Errors logged but never raised — eval+preview
+    is post-hoc and the round must proceed regardless."""
+    for created in create_result.get('created', []):
+        name = created.get('name')
+        if not name:
+            continue
+        try:
+            await asyncio.to_thread(
+                api_client.post,
+                f'/api/v1/skills/{name}/eval-and-preview/',
+                {
+                    'reason': reason,
+                    'round_id': round_id,
+                },
+            )
+            logger.info(
+                '[P-G.5] enqueued eval-and-preview for %s', name,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                '[P-G.5] eval-and-preview enqueue failed for %s: %s',
+                name, exc,
+            )
 
 
 if __name__ == "__main__":
