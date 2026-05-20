@@ -150,5 +150,40 @@ def apply_action_to_session(session, action: dict) -> None:
         }
     if action.get('skill_md_body'):
         session.draft_skill_md_body = action['skill_md_body']
+        # LLM frequently emits the SKILL.md draft without echoing the
+        # name back in draft_update. Extract a slug from the H1 as
+        # fallback so the publish action doesn't KeyError on md['name'].
+        # Explicit draft_update.name always wins.
+        if not (session.draft_metadata or {}).get('name'):
+            slug = _slug_from_markdown_h1(action['skill_md_body'])
+            if slug:
+                session.draft_metadata = {
+                    **(session.draft_metadata or {}),
+                    'name': slug,
+                }
         if session.status == session.Status.IN_PROGRESS:
             session.status = session.Status.DRAFT_READY
+
+
+def _slug_from_markdown_h1(md: str) -> str:
+    """Extract slug from the first H1 heading in a markdown string.
+
+    Args:
+        md (`str`):
+            Markdown body. Empty / None → empty string.
+
+    Returns:
+        `str`:
+            kebab-case slug, lowercased; empty if no H1 line found.
+            Non-alphanumeric runs collapse to a single hyphen.
+            CJK characters are preserved (SkillRelease.name is utf-8).
+    """
+    if not md:
+        return ''
+    import re
+    m = re.search(r'^# +(.+?)\s*$', md, re.MULTILINE)
+    if not m:
+        return ''
+    title = m.group(1).strip().lower()
+    slug = re.sub(r'[^\w一-鿿]+', '-', title).strip('-')
+    return slug

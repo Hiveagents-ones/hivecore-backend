@@ -57,3 +57,72 @@ def test_apply_action_to_session_records_history_and_draft():
     assert session.draft_metadata['name'] == 'translation-helper'
     assert session.draft_skill_md_body.startswith('# Translation')
     assert session.status == session.Status.DRAFT_READY
+
+
+def test_apply_action_extracts_name_from_h1_when_llm_omits():
+    """LLM forgets to set draft_update.name but writes SKILL.md with H1
+    — apply_action_to_session should auto-extract the H1 as slug name
+    so publish doesn't KeyError on md['name'] later.
+    """
+    from execution.models import SkillCreatorSession
+    from orchestration.composer.skill_creator_dialogue import (
+        apply_action_to_session,
+    )
+
+    session = SkillCreatorSession()
+    session.history = []
+    session.draft_metadata = {}
+    session.draft_skill_md_body = ''
+
+    apply_action_to_session(session, {
+        'action': 'generate_draft',
+        'message': 'ok',
+        'draft_update': None,
+        'skill_md_body': '# CSV to JSONL Data Cleaner\n\nbody...',
+    })
+
+    assert session.draft_metadata['name'] == 'csv-to-jsonl-data-cleaner'
+
+
+def test_apply_action_does_not_override_existing_name():
+    """If draft_metadata already has a name, H1 fallback must NOT overwrite."""
+    from execution.models import SkillCreatorSession
+    from orchestration.composer.skill_creator_dialogue import (
+        apply_action_to_session,
+    )
+
+    session = SkillCreatorSession()
+    session.history = []
+    session.draft_metadata = {'name': 'explicit-name'}
+    session.draft_skill_md_body = ''
+
+    apply_action_to_session(session, {
+        'action': 'generate_draft',
+        'message': 'ok',
+        'draft_update': None,
+        'skill_md_body': '# Different Title\n\nbody.',
+    })
+
+    assert session.draft_metadata['name'] == 'explicit-name'
+
+
+def test_apply_action_no_h1_leaves_name_empty():
+    """SKILL.md without H1 → name stays absent, publish surfaces clear error."""
+    from execution.models import SkillCreatorSession
+    from orchestration.composer.skill_creator_dialogue import (
+        apply_action_to_session,
+    )
+
+    session = SkillCreatorSession()
+    session.history = []
+    session.draft_metadata = {}
+    session.draft_skill_md_body = ''
+
+    apply_action_to_session(session, {
+        'action': 'generate_draft',
+        'message': 'ok',
+        'draft_update': None,
+        'skill_md_body': 'No heading just text.',
+    })
+
+    assert 'name' not in (session.draft_metadata or {})
