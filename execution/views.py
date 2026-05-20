@@ -1906,6 +1906,48 @@ def _ingest_observability_jsonl(
 
         records.append(TimelineEvent(**kwargs))
 
+        # Dual-write: ingest into REST snapshot tables so RoundTable history
+        # views (after round completes) can replay the conversation/thinking
+        # streams without relying on SSE-only Centrifugo retention.
+        try:
+            from observability.pubsub import (
+                _save_agent_thinking,
+                _save_agent_collaboration,
+                _save_agent_task_item,
+            )
+            if sse_type == "agent_thinking":
+                _save_agent_thinking(
+                    project_id=int(project_id),
+                    agent_name=data.get("agent_name", ""),
+                    content=data.get("thinking_content", "") or message,
+                    event_type=data.get("thinking_type", "reasoning"),
+                )
+            elif sse_type == "collaboration_message":
+                _save_agent_collaboration(
+                    project_id=int(project_id),
+                    agent_name=data.get("sender_agent_id", "")
+                    or data.get("agent_name", ""),
+                    content=data.get("content", "") or message,
+                    event_type=data.get("msg_type", "broadcast"),
+                )
+            elif sse_type in ("task_board_updated", "task_board"):
+                for t in (data.get("tasks") or []):
+                    _save_agent_task_item(
+                        project_id=int(project_id),
+                        agent_name=data.get("agent_name", ""),
+                        task_content=t.get("description", "")
+                        if isinstance(t, dict) else str(t),
+                        phase=(t.get("status") if isinstance(t, dict) else "pending"),
+                        progress_percent=100 if (
+                            isinstance(t, dict)
+                            and t.get("status") == "completed"
+                        ) else 0,
+                    )
+        except Exception:
+            # Snapshot dual-write is best-effort; TimelineEvent is the
+            # source of truth and already enqueued above.
+            pass
+
     if not records:
         return 0
 
