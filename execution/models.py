@@ -1395,6 +1395,17 @@ class SkillRelease(models.Model):
                   'evaluate this release. Lets the catalog show "what '
                   'we tested" without joining SkillTestScenario.',
     )
+    price_credits = models.IntegerField(
+        default=0,
+        help_text='Per-invocation sale price in tenant credits, set by '
+                  'the creator at publish time. Separate from est_cost_cny '
+                  '(platform cost estimate). 0 means free.',
+    )
+    tags = models.JSONField(
+        default=list, blank=True,
+        help_text='Up to 8 user-assigned tags (≤32 chars each). Length '
+                  'validated by publish serializer, not at DB level.',
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
