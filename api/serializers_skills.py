@@ -44,6 +44,8 @@ class SkillCatalogSerializer(serializers.ModelSerializer):
             'evaluated_at',
             'preview_html_url',
             'benchmark',
+            # 波 1 Task 5
+            'price_credits', 'tags', 'is_public',
         ]
         read_only_fields = fields
 
