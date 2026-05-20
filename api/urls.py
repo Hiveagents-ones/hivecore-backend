@@ -147,6 +147,11 @@ urlpatterns += [
         SkillProposalViewSet.as_view({"post": "decide"}),
         name="round-skill-proposal-decide",
     ),
+    path(
+        "rounds/<uuid:round_id>/skill-proposals/decide-batch/",
+        SkillProposalViewSet.as_view({"post": "decide_batch"}),
+        name="round-skill-proposal-decide-batch",
+    ),
 ]
 
 # Project skill-grant listing (P-G.4 Phase A.1).
