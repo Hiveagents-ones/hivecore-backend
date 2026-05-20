@@ -30,69 +30,99 @@
 
 ## 3. 数据模型变更
 
-### 3.1 波 1 — `SkillRelease` 加 3 字段
+### 3.1 波 1 — `SkillRelease` 加 2 字段(不是 3)
+
+> **Audit 修正**:`visibility` 字段不加。`SkillRelease.is_public`
+> (`execution/models.py:1341`)已经存在且语义完全等价
+> (注释明确写"Creator Platform upload defaults False")。
+> 前端 enum `public / private` 直接映射 `is_public=true / false`。
+> 这样省一次 migration + 避免双源真相。
 
 ```python
 # execution/models.py SkillRelease 末尾追加
 price_credits = models.IntegerField(
     default=0,
-    help_text='Per-invocation cost in tenant credits. 0 means free.',
+    help_text='Per-invocation sale price in tenant credits, set by the '
+              'creator at publish time. Separate from est_cost_cny which '
+              'is the platform-side cost estimate. 0 means free.',
 )
-visibility = models.CharField(
-    max_length=16,
-    choices=[('public', 'public'), ('private', 'private')],
-    default='private',
-    help_text='Catalog visibility for this release.',
-)
-tags = ArrayField(
-    models.CharField(max_length=32),
-    size=8,
-    default=list,
-    blank=True,
-    help_text='Up to 8 user-assigned tags (≤32 chars each).',
+tags = models.JSONField(
+    default=list, blank=True,
+    help_text='Up to 8 user-assigned tags (≤32 chars each). Validated '
+              'in the publish serializer (DRF), not at DB level.',
 )
 ```
+
+**字段关系澄清**:
+- `price_credits`(新增):创作者在 SkillReportPage 设的"积分/次调用"售价
+- `est_cost_cny`(已存在,`models.py:1326`):平台估算的成本(CNY)
+- `royalty_percent`(已存在,`models.py:1319`):作者抽成比例(0-100)
+- 三者并存:`price_credits` 是 user-facing sale price,`est_cost_cny` 是
+  平台运营参考,`royalty_percent × credits_earned` 是给作者的实际收益
 
 **为什么不进 `draft_metadata`**:发布后字段需要稳定可查询(catalog filter /
 dashboard groupby),JSON 嵌套字段索引代价高。`draft_metadata` 继续只放草稿期
 临时编辑值,`publish` 时 copy 进 `SkillRelease`。
 
-**Migration 数据补丁**:已存在的 release 默认置为 `visibility='public'`(保留
-现在的可见性),`price_credits=0`,`tags=[]`。`is_public` 字段同步对齐
-(`is_public=True ⇔ visibility='public'`)。
+**Migration 数据补丁**:已存在 release `price_credits=0`,`tags=[]`。
+**`is_public` 不改**——已存在 release 各自的 `is_public` 值保留,前端公开范围
+按现状继续。已存在的"public default"语义通过 `is_public` 的现状自然保留。
 
-### 3.2 波 2 — 新增 `SkillUsageMetric`
+### 3.2 波 2 — 扩展 `SkillDailyMetric`(不是新建模型)
 
+> **Audit 修正**:重大幻觉修正。`SkillDailyMetric`(`models.py:1816`)+
+> `daily_skill_evaluation_task`(`orchestration/tasks.py:3873`)+ Celery beat
+> `daily-skill-evaluation`(`settings.py:609`,03:00 daily)**全部已存在**。
+> 数据源链路是 `SkillAdoptionRecord` → `SkillDailyMetric`,我原设计的
+> `SkillProposal` 作为源头是错的(proposal 反映创建意图,adoption 反映实际调用)。
+> 正确做法:**扩展现有模型 + 扩展现有 task**,不新建。
+
+**现状 `SkillDailyMetric` 字段**:
 ```python
-# execution/models.py 新增
-class SkillUsageMetric(models.Model):
-    """Daily usage rollup per skill release.
-
-    Populated by ``aggregate_skill_metrics`` Celery beat task (runs at
-    UTC 00:10). Source: ``SkillProposal`` (round-scoped) +
-    ``ExecutionRound.completed_at`` (success/failure outcome).
-    """
-
-    skill_release = models.ForeignKey(
-        SkillRelease, on_delete=models.CASCADE,
-        related_name='usage_metrics',
-    )
-    date = models.DateField(db_index=True)
-    call_count = models.IntegerField(default=0)
-    success_count = models.IntegerField(default=0)
-    credits_earned = models.IntegerField(default=0)
-    unique_users = models.IntegerField(default=0)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        unique_together = ('skill_release', 'date')
-        indexes = [models.Index(fields=['date'])]
+skill_release = FK
+date = DateField
+invocation_count = IntegerField(default=0)   # ← 已有,等于 "call_count"
+helpful_count = IntegerField(default=0)       # ← 已有,等于 "success_count"
+llm_quality_score = FloatField(null=True)
+common_failure_modes = JSONField(default=list)
 ```
 
-**为什么按 `SkillRelease` 聚合而不按 `name`**:同一 name 多 version;用户切版本
-时旧版的指标要保留可查。dashboard 计算时按 `name` group_by 二次聚合(每个
-creator 同名 skill 算同一条线)。
+**本期 migration 加 2 字段**:
+```python
+credits_earned = models.PositiveIntegerField(
+    default=0,
+    help_text='Sum of price_credits × invocation_count for the day. '
+              'Author income before royalty cut.',
+)
+unique_users = models.PositiveIntegerField(
+    default=0,
+    help_text='Distinct end-users (Project.owner_id) who invoked this '
+              'skill on this date.',
+)
+```
+
+**数据来源链路**:
+```
+SkillAdoptionRecord(per-round, written at agent init + Stop-hook update)
+    ↓ Celery beat daily-skill-evaluation @ 03:00
+    ↓ daily_skill_evaluation_task(orchestration/tasks.py:3873)
+SkillDailyMetric(daily rollup, 1 row per (skill, date))
+    ↓ GET /skill-creator/dashboard/ 聚合 last 7d
+    ↓ GET /skills/?mine=true&with_metrics=true 聚合 last 30d
+Dashboard 卡 + skill 列表
+```
+
+**`unique_users` 计算**:`SkillAdoptionRecord.project.owner_id` 去重
+(`SkillAdoptionRecord` 关联 project 不直接关联 user,通过 `Project.owner_id`
+代理)。
+
+**`credits_earned` 计算**:`Σ(skill_release.price_credits × invocation_count)`,
+**已存在 release 因 `price_credits=0`,所以 credits_earned=0**——这与历史数据
+不冲突。
+
+**`daily_skill_evaluation_task` 扩展**:在 line 3924 附近的 `defaults` dict
+加 `credits_earned` + `unique_users` 两个键,不动现有 invocation/helpful 聚合
+逻辑。
 
 ---
 
@@ -158,19 +188,21 @@ Request(向后兼容,新字段都有默认):
   "version": "v1",
   "is_public": false,
   "price_credits": 150,
-  "visibility": "private",
   "tags": ["数据清洗", "Python"]
 }
 ```
 
-校验新增:
-- `price_credits ≥ 0`,integer
-- `visibility ∈ {public, private}`
-- `is_public` 和 `visibility` 必须一致(`is_public=true ⇔ visibility='public'`);
-  传矛盾的 → 400 `{error: 'is_public/visibility mismatch'}`
-- `tags` 数组长度 ≤ 8,每条 ≤ 32 字符,去重后存
+> **Audit 修正**:去掉 `visibility` 字段——直接复用现有 `is_public`。前端 enum
+> `public/private` 由前端层面映射成 `is_public=true/false`,后端 API 不引入
+> 第二个字段。
 
-Response 201 现有 SkillRelease 序列化 + 新增 3 字段。
+校验新增:
+- `price_credits ≥ 0`,integer,≤ 100000(防误操作)
+- `is_public`:bool,沿用现有字段
+- `tags`:数组长度 ≤ 8,每条 ≤ 32 字符,去重后存。**DRF serializer 校验**
+  (不在 DB level constraint)
+
+Response 201 现有 SkillRelease 序列化 + 新增 2 字段(`price_credits` / `tags`)。
 
 ### 4.2 波 2 后端 — 2 新 + 1 扩展 + 1 SSE
 
@@ -193,9 +225,13 @@ Response 200:
 
 实现:聚合查
 ```python
-SkillUsageMetric.objects.filter(
+SkillDailyMetric.objects.filter(
     skill_release__created_by_tenant=tenant,
     date__gte=today - timedelta(days=7),
+).aggregate(
+    total_calls=Sum('invocation_count'),
+    total_users=Sum('unique_users'),
+    total_income=Sum('credits_earned'),
 )
 ```
 - `total_calls` / `total_users` / `total_income` = 当前周窗口累加
@@ -205,13 +241,18 @@ SkillUsageMetric.objects.filter(
   is_current=True, tier__in=[beta, production]).count()`
 - `promotion_count` = 在线 skill 中 `lifecycle='promotion'` 的个数
   (lifecycle 派生规则见 §4.2 `?with_metrics=true`:30 天累计
-  `call_count < settings.PROMOTION_CALL_THRESHOLD`,默认 1000)。
+  `invocation_count < settings.PROMOTION_CALL_THRESHOLD`,默认 1000)。
   promotion ⊆ online,所以 `promotion_count ≤ online_count`
-- `pending_income` = `credits_earned` 中尚未结算的(`SkillUsageMetric` 上加
-  `is_settled` 字段?——MVP 简化:`pending_income` 直接返 0,等结算流程做了再接)
+- `pending_income` = `Σ(daily.credits_earned × release.royalty_percent / 100)`
+  for 当前 tenant's releases。`royalty_percent`(`models.py:1319`)已存在,
+  默认 0,所以历史 release 计算结果天然是 0。新发布的 release 由创作者自己
+  设 royalty(本期 publish API 暂不暴露,沿用 default=0)。
+  **MVP 简化**:`pending_income` 字段名暂定语义为"作者抽成应得",未来接入
+  结算流程后改为"未结算部分"。
 
-> 注:settlement(结算)流程目前不在范围内,`pending_income` 第一版固定返 0。
-> 这是已知简化,留 TODO 在代码注释。
+> **Audit 修正**:`pending_income` 不再硬返 0,而是按现有 `royalty_percent`
+> 真实计算(default=0 时算出来也是 0,语义自然)。结算流程做了之后再改语义为
+> "未结算 = pending - 已结算"。
 
 #### `GET /api/v1/skills/?mine=true&with_metrics=true` 🟡 (扩展 SkillCatalogViewSet)
 
@@ -224,20 +265,26 @@ Response item 新增字段:
 ```json
 {
   "id": 42, "name": "...", "version": "v1.0.0",
-  "price_credits": 150, "visibility": "public", "tags": ["..."],
+  "price_credits": 150, "is_public": true, "tags": ["..."],
   "metrics": {
     "call_count": 142, "success_count": 140, "success_rate": 98.5,
-    "credits_earned": 0, "first_call_at": "2026-05-12T..."
+    "credits_earned": 0, "unique_users": 12,
+    "first_call_at": "2026-05-12T..."
   },
   "lifecycle": "promotion"
 }
 ```
 
+字段对齐说明:`call_count` 是 30 天 `SkillDailyMetric.invocation_count` 累加;
+`success_count` 是 `helpful_count` 累加;`success_rate = success_count / call_count`
+百分比(call_count=0 时返 `null`);`first_call_at` 是最早 `SkillAdoptionRecord.recorded_at`。
+
 `lifecycle` 派生规则:
 - `metrics.call_count < settings.PROMOTION_CALL_THRESHOLD` → `"promotion"`
 - 否则 → `"online"`
 
-性能:`with_metrics=true` 时 prefetch `usage_metrics` 30 天窗口,避免 N+1。
+性能:`with_metrics=true` 时 prefetch `daily_metrics` 30 天窗口
+(related_name `daily_metrics`,model line 1821),避免 N+1。
 
 #### `POST /api/v1/rounds/<uuid>/skill-proposals/decide-batch/` 🆕
 
@@ -260,9 +307,14 @@ Response 200(整体不阻断):
 
 #### SSE 事件 `skill_proposals_pending` 🆕
 
+> **Audit 修正**:channel 命名修正 + 前端订阅状态明示。
+
 Pub 时机:R4 `skill_proposal_builder` 写入 `SkillProposal(status='pending')` 后
 立刻 pub(可能多条一起)。
-Channel:现有 `round:<round_id>` channel(前端 RoundTableMeeting 已订阅)。
+Channel:`execution:<round_id>` namespace(`observability/centrifugo.make_channel`
+统一构造,带环境前缀如 `staging.execution:<round_id>`)。注意:**前端
+`RoundTableMeeting.tsx` 当前没有任何 channel 订阅**(grep 0 命中),需要
+新加 `useEffect` + `subscribeToChannel(makeChannel('execution', roundId))`。
 Payload:
 ```json
 {
@@ -274,6 +326,12 @@ Payload:
 ```
 前端动作:拿到事件 → `GET /rounds/<id>/skill-proposals/?status=pending` 拉详情
 → 打开 modal。
+
+后端 pub 实现位置:在 `orchestration/composer/skill_proposal_builder.py`
+(或同等位置——P-G.4 Task 中提案落库的地方)的 `SkillProposal.objects.create`
+之后,调 `observability.pubsub.publish_to_round(round_id, payload)`(若该函数
+不存在则新增 wrapper,内部用 `_publish_to_centrifugo(make_channel('execution',
+round_id), payload)`)。
 
 ---
 
@@ -324,7 +382,10 @@ Payload:
 
 ```
 /creatorPlatform (CreatorPlatform.tsx)
-    ↓ POST /sessions/  (返 session.id,存入 sessionStorage)
+    ↓ 入口先 GET /skill-creator/sessions/?status=in_progress(取最新)
+    ↓   有 → 复用现有 session.id(回填 history + materials)
+    ↓   无 → POST /sessions/  创建新会话
+    ↓ session.id 存入 sessionStorage(刷新页面后再从查询恢复,双保险)
     ↓ POST /sessions/<id>/turn/  (每发一条消息;返 assistant_message + status)
     ↓ 拖文件 → presigned-upload → PUT OSS → confirm-upload
     ↓ turn response.status == 'draft_ready' → 同步 navigate(无需轮询)
@@ -421,46 +482,68 @@ export async function publishSession(id: string, params: PublishParams): Promise
 
 ## 9. Migration / 兼容性
 
-### 9.1 SkillRelease 新字段 migration
+### 9.1 SkillRelease 新字段 migration(波 1)
 
 ```python
-# execution/migrations/00XX_skillrelease_pricing_visibility_tags.py
+# execution/migrations/00XX_skillrelease_price_tags.py
 operations = [
     migrations.AddField('SkillRelease', 'price_credits',
         models.IntegerField(default=0)),
-    migrations.AddField('SkillRelease', 'visibility',
-        models.CharField(max_length=16, default='public',  # 注意默认 public
-                         choices=[('public','public'),('private','private')])),
     migrations.AddField('SkillRelease', 'tags',
-        ArrayField(models.CharField(max_length=32), size=8, default=list)),
-    migrations.RunPython(_backfill_visibility_from_is_public, _reverse_noop),
+        models.JSONField(default=list, blank=True)),
 ]
-
-def _backfill_visibility_from_is_public(apps, schema_editor):
-    """Align visibility with the existing is_public flag.
-
-    Pre-existing releases were created when only is_public existed; we
-    preserve their effective visibility:
-      is_public=True  → visibility='public'  (no change, that's the default)
-      is_public=False → visibility='private'
-    New rows (post-migration) default to private and must opt into public
-    explicitly via the publish API.
-    """
-    SkillRelease = apps.get_model('execution', 'SkillRelease')
-    SkillRelease.objects.filter(is_public=False).update(visibility='private')
 ```
 
-> **关键**:`AddField.default='public'` 与"新建 release 默认 private"看似矛盾。
-> 解法是 migration 完成后立刻把字段默认改成 `private`(在新 schema 中) ——
-> 但 Django migration AddField 的 default 只用于 backfill。新建走
-> serializer 默认(`default='private'`,见 §4.1)。
+> **Audit 修正**:不加 `visibility` —— `is_public` 已存在,直接复用。没有
+> data backfill RunPython 步骤——`is_public` 字段保留各 release 现状,
+> 历史数据"已公开的继续公开,未公开的继续不公开"。
 
-### 9.2 SkillUsageMetric 初始化
+### 9.2 SkillDailyMetric 字段扩展(波 2)
 
-新建后台表为空。Celery beat `aggregate_skill_metrics` 第一次跑时从历史
-`SkillProposal.decided_at` 回溯 30 天聚合(一次性 bootstrap)。后续每日增量。
-波 2 上线前用 management command `python manage.py bootstrap_skill_metrics`
-手动跑一次确保 dashboard 第一天有数据。
+```python
+# execution/migrations/00XX_skilldailymetric_credits_unique_users.py
+operations = [
+    migrations.AddField('SkillDailyMetric', 'credits_earned',
+        models.PositiveIntegerField(default=0)),
+    migrations.AddField('SkillDailyMetric', 'unique_users',
+        models.PositiveIntegerField(default=0)),
+    migrations.RunPython(_backfill_unique_users, migrations.RunPython.noop),
+]
+
+def _backfill_unique_users(apps, schema_editor):
+    """Backfill unique_users for existing daily metrics.
+
+    Walks SkillAdoptionRecord by (skill_release, date) and counts
+    distinct Project.owner_id. credits_earned stays 0 for historical rows
+    because price_credits=0 by default — no backfill needed.
+    """
+    from django.db.models import Count
+    SkillAdoptionRecord = apps.get_model('execution', 'SkillAdoptionRecord')
+    SkillDailyMetric = apps.get_model('execution', 'SkillDailyMetric')
+    for metric in SkillDailyMetric.objects.iterator():
+        uniq = (
+            SkillAdoptionRecord.objects
+            .filter(
+                skill_release=metric.skill_release,
+                recorded_at__date=metric.date,
+            )
+            .values_list('project__owner_id', flat=True)
+            .distinct()
+            .count()
+        )
+        SkillDailyMetric.objects.filter(pk=metric.pk).update(unique_users=uniq)
+```
+
+**已有 daily aggregator(`orchestration/tasks.py:3873`)同步扩展**:在 `defaults`
+dict(line 3924)加 `credits_earned` + `unique_users`。不动 schedule、不新加
+Celery beat。
+
+### 9.3 dashboard 上线前 bootstrap
+
+波 2 上线后第一天 dashboard 数据来自波 2 migration 的 unique_users backfill +
+之后每天 03:00 的增量聚合。**不需要单独的 bootstrap management command**——
+RunPython 已经把历史 SkillDailyMetric 行补好 unique_users(credits_earned 因
+历史 price_credits=0 天然为 0)。
 
 ### 9.3 部署顺序
 
@@ -495,13 +578,35 @@ def _backfill_visibility_from_is_public(apps, schema_editor):
 ## 11. Open Questions(已答完)
 
 1. ✅ 范围切片:2 波
-2. ✅ publish 三字段归属:全 SkillRelease
-3. ✅ visibility MVP 范围:public/private
-4. ✅ Metric 数据源:SkillUsageMetric + Celery beat
+2. ✅ publish 字段归属:**全 SkillRelease(2 个新字段,不是 3 个)**
+   ——audit 修正:`visibility` 重复 `is_public`,删
+3. ✅ visibility MVP 范围:public/private(通过 `is_public` 实现,**不引入
+   `visibility` 字段**)
+4. ✅ Metric 数据源:**扩展现有 `SkillDailyMetric` + `daily_skill_evaluation_task`**
+   ——audit 修正:不新建 `SkillUsageMetric`(已存在)
 5. ✅ Materials 上传链路:OSS presigned PUT
-6. ✅ Modal 触发:SSE 事件 skill_proposals_pending
+6. ✅ Modal 触发:SSE 事件 skill_proposals_pending,channel **`execution:<round_id>`**
+   ——audit 修正:不是 `round:<round_id>`
 7. ✅ 趋势字段:真算 WoW
 8. ✅ decide-batch:后端加
 9. ✅ 测试范围:包测试(unit + integration + staging probe)
-10. ✅ Migration 默认值:已存在 release 默认 public(保留可见性);新建走
-    serializer 默认 private
+10. ✅ Migration 默认值:**`is_public` 保留各 release 现状,不强行 backfill**
+    ——audit 修正:不需要"已存在 release 默认 public",`is_public` 字段已经
+    携带正确的历史值
+
+---
+
+## 12. Audit log(2026-05-20 self-review)
+
+修正了 4 个 spec 缺陷:
+
+| ID | 修正内容 |
+|---|---|
+| A | 删除 `visibility` 字段——复用现有 `is_public`(`models.py:1341`) |
+| B | 用 `SkillDailyMetric`(`models.py:1816`)扩展 2 字段,而不是新建 `SkillUsageMetric`;沿用 `daily_skill_evaluation_task`(`tasks.py:3873`)+ 现有 Celery beat |
+| C | Channel 命名从虚构的 `round:` 改为实际的 `execution:`(`pubsub.py:131` make_channel);明示前端 RoundTableMeeting 当前无订阅,需要新加 |
+| D | `pending_income` 不再硬返 0,改为 `Σ(credits_earned × royalty_percent / 100)`,使用现有 `royalty_percent` 字段(`models.py:1319`,default=0)|
+| E | 加 §3.1 字段关系澄清(`price_credits` vs `est_cost_cny` vs `royalty_percent`) |
+| F | §6 流程图明示 CreatorPlatform 入口先 GET `?status=in_progress` 复用 session |
+| G | §3.2 明示 `unique_users` 通过 `Project.owner_id` 去重计算 |
+| H | §6 流程图明示用 `SkillCreatorSessionViewSet.list()` + query filter,不需新 endpoint |
