@@ -214,9 +214,16 @@ import apiClient from '@/api/client';
 describe('useRoundTableData', () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it('fetches 5 endpoints in parallel and returns shape', async () => {
+  it('fetches round detail first then 5 project-scoped endpoints', async () => {
     (apiClient.get as any).mockImplementation((url: string) => {
       const map: Record<string, unknown> = {
+        '/execution/rounds/round-uuid/': {
+          data: {
+            id: 'round-uuid', status: 'running', round_number: 1,
+            started_at: '2026-05-20T00:00:00Z', completed_at: null,
+            project: 42, project_name: 'demo',
+          },
+        },
         '/team-members/?project=42': { data: { results: [{ id: 1, role: 'frontend' }] } },
         '/agent-thinkings/?project=42': { data: { results: [] } },
         '/agent-collaborations/?project=42&ordering=-created_at&page_size=50': { data: { results: [] } },
@@ -226,16 +233,27 @@ describe('useRoundTableData', () => {
       return Promise.resolve(map[url] ?? { data: { results: [] } });
     });
 
-    const { result } = renderHook(() => useRoundTableData('42', 'round-uuid'));
+    const { result } = renderHook(() => useRoundTableData('round-uuid'));
     await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.round?.roundNumber).toBe(1);
+    expect(result.current.round?.project).toBe(42);
     expect(result.current.teamMembers).toHaveLength(1);
     expect(result.current.teamMembers[0].role).toBe('frontend');
   });
 
-  it('skips fetch when projectId is null', async () => {
-    const { result } = renderHook(() => useRoundTableData(null, 'round-uuid'));
+  it('skips fetch when roundId is null', async () => {
+    const { result } = renderHook(() => useRoundTableData(null));
     await waitFor(() => expect(result.current.loading).toBe(false));
     expect(apiClient.get).not.toHaveBeenCalled();
+  });
+
+  it('surfaces error when round has no project', async () => {
+    (apiClient.get as any).mockResolvedValue({
+      data: { id: 'r', round_number: 1, status: 'running', project: null },
+    });
+    const { result } = renderHook(() => useRoundTableData('r'));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.error).toContain('project');
   });
 });
 ```
@@ -301,9 +319,20 @@ export interface ProjectDecision {
   createdAt: string;
 }
 
+export interface ExecutionRoundLite {
+  id: string;
+  status: string;
+  roundNumber: number;
+  startedAt: string | null;
+  completedAt: string | null;
+  project: number;
+  projectName?: string;
+}
+
 export interface RoundTableData {
   loading: boolean;
   error: string | null;
+  round: ExecutionRoundLite | null;
   teamMembers: TeamMember[];
   thinkings: AgentThinking[];
   collaborations: AgentCollaboration[];
@@ -315,19 +344,17 @@ export interface RoundTableData {
 /**
  * Fetch all data needed by RoundTableMeeting in parallel.
  *
+ * Audit-fix: receives only `roundId` and chains:
+ *   1. GET /execution/rounds/<roundId>/ → extract round.project (int pk)
+ *   2. Use project id to fan out the 5 project-scoped endpoints
+ *
  * Args:
- *   projectId: number-string from URL/state; null → no-op (loading stays false)
- *   roundId: round UUID; currently unused for fetch (all endpoints are
- *     project-scoped), reserved for SSE subscription in the caller.
+ *   roundId: round UUID; null → no-op (loading false, empty arrays).
  */
-export function useRoundTableData(
-  projectId: string | null,
-  // roundId reserved for future per-round endpoints; not used in fetch URLs
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  _roundId: string | null,
-): RoundTableData {
-  const [loading, setLoading] = useState<boolean>(!!projectId);
+export function useRoundTableData(roundId: string | null): RoundTableData {
+  const [loading, setLoading] = useState<boolean>(!!roundId);
   const [error, setError] = useState<string | null>(null);
+  const [round, setRound] = useState<ExecutionRoundLite | null>(null);
   const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
   const [thinkings, setThinkings] = useState<AgentThinking[]>([]);
   const [collaborations, setCollaborations] = useState<AgentCollaboration[]>([]);
@@ -335,13 +362,22 @@ export function useRoundTableData(
   const [decisions, setDecisions] = useState<ProjectDecision[]>([]);
 
   const fetchAll = async () => {
-    if (!projectId) {
+    if (!roundId) {
       setLoading(false);
       return;
     }
     setLoading(true);
     setError(null);
     try {
+      // Step 1: fetch round detail to extract projectId
+      const roundResp = await apiClient.get(`/execution/rounds/${roundId}/`);
+      const roundData = keysToCamelCase<ExecutionRoundLite & { project: number }>(roundResp.data);
+      setRound(roundData);
+      const projectId = roundData.project;
+      if (!projectId) {
+        throw new Error('round has no project');
+      }
+      // Step 2: parallel fetch all project-scoped endpoints
       const [tm, th, co, ti, dc] = await Promise.all([
         apiClient.get(`/team-members/?project=${projectId}`),
         apiClient.get(`/agent-thinkings/?project=${projectId}`),
@@ -368,10 +404,10 @@ export function useRoundTableData(
   useEffect(() => {
     fetchAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId]);
+  }, [roundId]);
 
   return {
-    loading, error,
+    loading, error, round,
     teamMembers, thinkings, collaborations, taskItems, decisions,
     refresh: fetchAll,
   };
@@ -410,11 +446,13 @@ git commit -m "feat(round-table): useRoundTableData hook (5 parallel fetches)"
 
 在 component 顶部:
 ```typescript
-const { roundId } = ...; // from useParams (already)
-const projectId = searchParams.get('projectId'); // new — URL must carry
-                                                 // ?projectId=<id> when entering
-const data = useRoundTableData(projectId, roundId || null);
+const { roundId } = useParams<{ roundId: string }>();  // already
+const data = useRoundTableData(roundId || null);  // hook chains round → project
+// projectId 通过 data.round?.project 暴露给需要它的 child 组件
 ```
+
+> **Audit-fix**: URL 不再需要 `?projectId=`,hook 内部从 `GET /execution/rounds/<id>/`
+> 拿 `round.project` 字段反查。
 
 Replace the hardcoded `agentList.map(...)` JSX block with:
 ```typescript
@@ -486,37 +524,17 @@ git commit -m "feat(round-table): wire sidebar agent list to team-members API"
 **Files:**
 - Modify: `frontend/src/pages/RoundTableMeeting/RoundTableMeeting.tsx`
 
-- [ ] **Step 4.1: 加 ExecutionRound 拉取**
+- [ ] **Step 4.1: round 数据已在 Task 2 hook 内拉取**
 
-需要 `ExecutionRound.round_number` 字段。前端缺这个 wrapper,现挂在
-`useRoundTableData` 上扩展。Edit `useRoundTableData.ts`:
-```typescript
-// Add to interface:
-export interface ExecutionRoundLite {
-  id: string;
-  status: string;
-  roundNumber: number;
-  startedAt: string;
-}
+Task 2 修订后,`useRoundTableData` 内部已经 `GET /execution/rounds/<roundId>/`
+拿到 `round` 对象(含 `roundNumber + status + startedAt + project`)。Task 4
+只需消费 `data.round`,无需再次扩展 hook。
 
-// Add to hook state:
-const [round, setRound] = useState<ExecutionRoundLite | null>(null);
+- [ ] **Step 4.2: (已确认)endpoint 存在**
 
-// In fetchAll, add to Promise.all (handle null roundId):
-const rdReq = _roundId
-  ? apiClient.get(`/rounds/${_roundId}/`).catch(() => null)
-  : Promise.resolve(null);
-// ... await rdReq → setRound(keysToCamelCase(...))
-```
-
-- [ ] **Step 4.2: 验证 `/rounds/<id>/` endpoint 存在**
-
-```bash
-grep -n "rounds.*router\|^router.register.*round" \
-  /Users/prayer/yiju/yisui-staging/backend/api/urls.py | head
-```
-若 endpoint 不存在,**STOP + 报告给 controller**(可能要后端补 ViewSet)。
-预期存在(execution module 应有 ExecutionRound DRF route)。
+`ExecutionRoundViewSet` 在 `execution/views.py:48`,挂载在
+`/api/v1/execution/rounds/` (`execution/urls.py:32`)。返回字段含
+`round_number / status / started_at / project / project_name`。
 
 - [ ] **Step 4.3: 替换顶部硬编码**
 
@@ -557,47 +575,82 @@ git commit -m "feat(round-table): wire header status to round + team members"
 
 - [ ] **Step 5.1: Hook 加 SSE 增量更新**
 
-Edit `useRoundTableData.ts`. Add a separate useEffect for SSE subscription:
+**SSE 实时流采用独立的 `liveStream` state**(不混入 REST snapshot)。
+背景:`agent_thinking` event 不含数字 `agent_id`,只有 `agent_name`
+字符串;`collaboration_message` event 用字符串 `sender_agent_id`(如
+`Agent-665-1-1132f8`)。这与 REST API 的 integer agent FK 类型不匹配。
+本期前端 **分两路渲染**:REST 列表显示已落库消息,SSE 实时流显示
+"正在发生"的浮窗,不强行合并。
+
+Edit `useRoundTableData.ts`. Add separate state + useEffect:
 ```typescript
 import { getRealtimeClient, makeChannel, subscribeToChannel } from '@/api/realtime';
 
-// Inside the hook function, after the initial-fetch useEffect, add:
+// New types for SSE streams (matching backend SSE event shape, NOT REST schema):
+export interface LiveThinking {
+  agentName: string;      // string, may match teamMember.role best-effort
+  content: string;
+  thinkingType: string;   // 'reasoning' | 'planning' | 'task_received'
+  ts: string;             // ISO
+}
+export interface LiveCollab {
+  senderAgentId: string;  // string runtime id
+  senderRole: string;
+  msgType: string;
+  content: string;
+  targetAgentId: string | null;
+  targetRole: string | null;
+  ts: string;
+}
+
+// Inside the hook (in addition to existing REST state):
+const [liveThinkings, setLiveThinkings] = useState<LiveThinking[]>([]);
+const [liveCollabs, setLiveCollabs] = useState<LiveCollab[]>([]);
+
+// After the initial-fetch useEffect:
 useEffect(() => {
-  if (!_roundId) return;
+  if (!roundId) return;
   let cleanup: (() => void) | undefined;
   (async () => {
     try {
       const client = await getRealtimeClient();
-      // Naked round_id channel (波 3 Task 1 unified)
+      // Naked round_id channel (波 3 Task 1 unified — no `round-` prefix)
       const sub = await subscribeToChannel(
         client,
-        makeChannel('execution', _roundId),
+        makeChannel('execution', roundId),
         (msg: Record<string, unknown>) => {
           const t = msg.type as string;
           if (t === 'agent_thinking') {
-            const entry: AgentThinking = {
-              id: Date.now(),
-              agentId: 0,  // 后端不一定带 agent_id;UI 可按 agent_name 找
+            const entry: LiveThinking = {
+              agentName: (msg.agent_name as string) || 'unknown',
               content: (msg.thinking_content as string) || '',
-              createdAt: new Date().toISOString(),
+              thinkingType: (msg.thinking_type as string) || 'reasoning',
+              ts: new Date().toISOString(),
             };
-            setThinkings((prev) => [...prev.slice(-49), entry]);
+            setLiveThinkings((prev) => [...prev.slice(-49), entry]);
           } else if (t === 'collaboration_message') {
-            const entry: AgentCollaboration = {
-              id: Date.now(),
-              agentId: 0,
-              direction: 'received',
-              fromAgentId: null,
-              toAgentId: null,
+            const entry: LiveCollab = {
+              senderAgentId: (msg.sender_agent_id as string) || '',
+              senderRole: (msg.sender_role as string) || '',
+              msgType: (msg.msg_type as string) || '',
               content: (msg.content as string) || '',
-              createdAt: new Date().toISOString(),
+              targetAgentId: (msg.target_agent_id as string) || null,
+              targetRole: (msg.target_role as string) || null,
+              ts: new Date().toISOString(),
             };
-            setCollaborations((prev) => [...prev.slice(-49), entry]);
-          } else if (t === 'task_board_update') {
+            setLiveCollabs((prev) => [...prev.slice(-49), entry]);
+          } else if (t === 'task_board_updated') {  // ← 正确事件名(audit 修正)
             // Re-fetch task-items (cheap, small list)
-            apiClient.get(`/agent-task-items/?project=${projectId}`).then((r) => {
-              setTaskItems(keysToCamelCase(r.data.results || r.data));
-            }).catch(() => {});
+            if (round?.project) {
+              apiClient.get(`/agent-task-items/?project=${round.project}`)
+                .then((r) => setTaskItems(keysToCamelCase(r.data.results || r.data)))
+                .catch(() => {});
+            }
+          } else if (t === 'round_completed') {
+            // Optional: refresh round detail to flip status
+            apiClient.get(`/execution/rounds/${roundId}/`)
+              .then((r) => setRound(keysToCamelCase(r.data)))
+              .catch(() => {});
           }
         },
       );
@@ -607,8 +660,10 @@ useEffect(() => {
     }
   })();
   return () => cleanup?.();
-}, [_roundId, projectId]);
+}, [roundId, round?.project]);
 ```
+
+Add `liveThinkings` + `liveCollabs` to the returned `RoundTableData` interface.
 
 - [ ] **Step 5.2: 替换中间硬编码消息流**
 
@@ -811,24 +866,58 @@ STAGING_TOKEN=<...> pytest tests/staging/probe_dashboard_and_decide.py -v
 
 # 风险 / 已知未做
 
-1. **`ExecutionRound` DRF endpoint 可能不存在或字段不全**:Task 4 假设 `GET
-   /rounds/<id>/` 返回 `round_number + status + started_at`。如不存在,
-   Task 4 退化为只显示 `team_members` 在线计数,先不显示 round_number。
-2. **`agent_id` 关联 thinking/collaboration 到 sidebar 卡片**:Task 5 简化
-   渲染时 `agent_id=0` 占位,导致"哪个 agent 在 think"在 UI 上不清。完整
-   关联留给后续 polish。
-3. **CSS 视觉一致性**:本 plan 用 utility CSS 类名补丁,可能与原 mock 视觉
-   不完全对齐。视觉 polish 留给设计 iteration。
-4. **SSE 事件类型穷尽**:Task 5 只处理 `agent_thinking` /
-   `collaboration_message` / `task_board_update`。其他 event 类型
-   (`tool_call`, `tool_called`, ...)留给后续。
-5. **决策(ProjectDecision)只展示 count**:Task 6 只在顶部 banner 显示数量,
-   完整决策面板留给后续。
-6. **`projectId` 来自 query param `?projectId=`**:URL 里要带,否则页面降级
-   显示空。理想做法是从 `/rounds/<id>/` 拿 project_id;但避免依赖未确认的
-   endpoint,本期用 query param 兜底。
-7. **波 3 不动 CapabilityPurchaseModal**:它在波 2 已接真接口,本期只
-   同步 channel 命名(Task 1)+ 验证回归。
+> **2026-05-20 排查更新**:plan 写完后立刻 grep 验证了所有 7 项风险;3 项
+> 需要 plan 修订(已应用到本 plan 上文 task),3 项确认 OK,1 项保持原状。
+> 完整 audit 见下表 + "Audit 修订点"小节。
+
+## 排查结果总表
+
+| # | 风险 | 实际情况 | 修订 |
+|---|---|---|---|
+| 1 | `GET /rounds/<id>/` 存在? | ✅ 存在,但**URL 是 `/execution/rounds/<uuid>/`** 不是 `/rounds/<uuid>/`。返回 `id, project, project_name, round_number, status, started_at, completed_at, duration_seconds, total_tokens, ...` 字段齐全 | Task 4 endpoint 改 |
+| 2 | SSE event 字段含 `agent_id`? | ⚠️ 否。`agent_thinking` event 只有 `{execution_round_id, agent_name, thinking_content, thinking_type}`,**没有数字 agent_id**;`collaboration_message` event 用 `sender_agent_id`(字符串如 `Agent-664-1-56de46`),与 REST API 返回的 integer FK 类型不匹配 | Task 5 改:SSE 关联用 `agent_name` 字符串匹配 sidebar,best-effort |
+| 3 | CSS 视觉一致性 | 设计 polish 范畴 | 不修;留给后续设计 iteration |
+| 4 | SSE event 类型穷尽? | 实际 event_type:`execution_progress`、`agent_thinking`、`collaboration_message`、`tool_call`/`tool_called`、`task_board_updated`(不是 `task_board_update`!)、`round_completed`、`topology_update`、`artifact_created`、`filetree_updated`、`design_status_change`/`design_completed` | Task 5 改 event 名 |
+| 5 | `/decisions/` endpoint? | ✅ 存在 `ProjectDecisionViewSet` 在 `router.register(r"decisions", ...)` (`api/urls.py:72`) | 无修订 |
+| 6 | `projectId` 来源 | ✅ 从 `GET /execution/rounds/<uuid>/` 的 `project` 字段(integer pk)反查。**不需要 query param `?projectId=`** | Task 3 + 入口路径改:URL 只需 `/round/<roundId>` |
+| 7 | CapabilityPurchaseModal channel | 唯一带 `round-` 前缀的 pub 在 `notifications.py:163`,Task 1 已覆盖修复 | 无新发现 |
+
+## Audit 修订点(已应用到上文 task)
+
+**Task 3 修订** — 不再需要 `?projectId=` query param:
+- `RoundTableMeeting.tsx` 进入页面后,**先调 `GET /execution/rounds/<roundId>/`** 拿 `round.project`(integer)
+- 再用这个 projectId 调其余 4 个 endpoint
+- `useRoundTableData` 签名改为只接收 `roundId`,内部链式拿 projectId
+- 入口路由 URL 简化为 `/round/<roundId>`
+
+**Task 4 修订** — endpoint URL:
+- 改为 `apiClient.get(\`/execution/rounds/\${roundId}/\`)`
+- 返回字段使用 `round_number / status / started_at / project`(已确认存在)
+
+**Task 5 修订** — SSE event 字段:
+- `agent_thinking` event:用 `data.agent_name`(字符串)关联 sidebar agent,
+  通过 `teamMembers.find(m => m.agent.name === data.agent_name || m.role === data.agent_name)` best-effort 匹配。匹配不上时显示"匿名 agent"
+- `collaboration_message` event:用 `data.sender_agent_id`(字符串 Agent-X-Y-Z)
+  显示发件人;匹配不到 sidebar 卡片时,以 `sender_role` 替代
+- event_type 名修正:`task_board_update` → `task_board_updated`
+
+## 不再做的(原 plan 列了但 audit 后确认不需要)
+
+- **风险 6** 的 query param 兜底 → 通过反查实现,不依赖 URL 参数
+- **风险 1** 的"endpoint 不存在则降级" → 已确认存在
+
+## 仍保留的设计权衡(不修)
+
+- **SSE 关联 sidebar best-effort**:`agent_thinking` 没有 `agent_id`,只能用
+  字符串匹配。这是 backend 设计层面的限制(`publish_thinking_event` 函数签名
+  有 `agent_id` 参数但实际没放进 SSE data dict,可能是 backend 后续要改的
+  小 bug)。本期前端 graceful 处理。
+- **AgentCollaboration REST 用 FK,SSE 用 string id**:数据流的两种表示
+  不统一。本期前端分两路渲染(REST 初始 snapshot + SSE 增量浮窗),不强行
+  合并到同一列表。
+- **CSS 视觉**:本期只做数据接线,设计 polish 单独 iteration。
+- **波 3 不动 CapabilityPurchaseModal**:它在波 2 已接真接口,本期只
+  同步 channel 命名(Task 1)+ 验证回归。
 
 ---
 
