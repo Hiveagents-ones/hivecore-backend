@@ -1842,6 +1842,16 @@ class SkillDailyMetric(models.Model):
         default=list,
         help_text='Top failure descriptions from LLM batch judge.',
     )
+    credits_earned = models.PositiveIntegerField(
+        default=0,
+        help_text='Sum of price_credits × invocation_count for the day. '
+                  'Author income before royalty cut.',
+    )
+    unique_users = models.PositiveIntegerField(
+        default=0,
+        help_text='Distinct end-users (Project.tenant_id) who invoked this '
+                  'skill on this date.',
+    )
 
     class Meta:
         unique_together = [('skill_release', 'date')]
