@@ -666,6 +666,18 @@ async def _execute_a2a_async(
     project.latest_execution_round_id = str(execution_round.id)
     project.save(update_fields=["status", "phase", "latest_execution_round_id"])
 
+    # Flip every TeamMember from Await → Working so the RoundTable sidebar
+    # shows active state instead of staying gray. Final status is restored
+    # in _update_execution_round when the container callback fires.
+    try:
+        from api.models import TeamMember as _TM
+        _TM.objects.filter(
+            project_id=project.id,
+            status=_TM.MemberStatus.AWAIT,
+        ).update(status=_TM.MemberStatus.WORKING)
+    except Exception as _exc:
+        logger.debug("[round-start] TeamMember status flip failed: %s", _exc)
+
     sse = SSEBridge(
         execution_round_id=execution_round_id,
         tenant_id=tenant_id,
@@ -2303,6 +2315,40 @@ def _update_execution_round(execution_round, result: dict) -> None:
     execution_round.summary = result.get("summary", "")
     execution_round.completed_at = timezone.now()
     execution_round.execution_phase = "completed"
+
+    # Flip TeamMember.status from Working → Complete/Error so the
+    # RoundTable sidebar reflects the final outcome instead of staying
+    # stuck on Working forever.
+    try:
+        from api.models import TeamMember as _TM
+        terminal_status = (
+            _TM.MemberStatus.COMPLETE
+            if result.get("success")
+            else _TM.MemberStatus.ERROR
+        )
+        _TM.objects.filter(
+            project_id=execution_round.project_id,
+        ).exclude(
+            status=_TM.MemberStatus.AWAIT,  # never-started members stay Await
+        ).update(status=terminal_status)
+    except Exception as _exc:
+        logger.debug("[round-end] TeamMember status flip failed: %s", _exc)
+
+    # SSE: tell any connected RoundTable clients the round is done.
+    try:
+        from observability.pubsub import publish_round_completed as _prc
+        _prc(
+            execution_round_id=str(execution_round.id),
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else "",
+            round_number=getattr(execution_round, "round_number", 1),
+            status="completed" if result.get("success") else "failed",
+            total_requirements=getattr(execution_round, "total_requirements", 0),
+            passed_requirements=getattr(execution_round, "passed_requirements", 0),
+            failed_requirements=getattr(execution_round, "failed_requirements", 0),
+            summary=result.get("summary", "") or "",
+        )
+    except Exception as _exc:
+        logger.debug("[round-end] publish_round_completed failed: %s", _exc)
 
     total_rounds = result.get("total_rounds", 1)
     execution_round.total_inner_rounds = total_rounds
