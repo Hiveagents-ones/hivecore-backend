@@ -5,10 +5,46 @@ API 套 1: user-scoped conversational sessions for creating skills.
 from __future__ import annotations
 
 import logging
+import uuid as _uuid
+from datetime import datetime, timedelta, timezone
 
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
+
+_ALLOWED_MIMES = {
+    'text/x-python',
+    'text/javascript',
+    'text/markdown',
+    'text/plain',
+}
+_MAX_BYTES = 5 * 1024 * 1024  # 5 MB
+
+
+def _sign_oss_put(oss_key: str, expires_seconds: int = 600) -> tuple[str, str]:
+    """Return (signed_put_url, iso_expires_at) for an OSS PUT.
+
+    Wraps the existing OSS signing helper; isolated as a module-level
+    function so tests can patch it cleanly.
+
+    Args:
+        oss_key (`str`):
+            OSS object key (path under bucket).
+        expires_seconds (`int`, optional):
+            URL validity window in seconds.
+
+    Returns:
+        `tuple[str, str]`:
+            ``(url, expires_at_iso)``.
+    """
+    from orchestration._oss_signing import _get_oss_bucket
+
+    bucket = _get_oss_bucket()
+    url = bucket.sign_url('PUT', oss_key, expires_seconds, slash_safe=True)
+    expires_at = (
+        datetime.now(timezone.utc) + timedelta(seconds=expires_seconds)
+    ).isoformat()
+    return url, expires_at
 
 from api.serializers_skill_wizard import (
     SkillCreatorPublishSerializer,
@@ -218,4 +254,58 @@ class SkillCreatorSessionViewSet(viewsets.ModelViewSet):
                 'tier': rel.tier,
             },
             status=status.HTTP_201_CREATED,
+        )
+
+    @action(detail=True, methods=['post'], url_path='materials/presigned-upload')
+    def materials_presigned_upload(self, request, id=None):
+        """Issue an OSS presigned PUT URL for material upload.
+
+        Returns 200 ``{upload_url, oss_key, expires_at}`` on success.
+        Caller then PUTs file bytes to ``upload_url`` and calls
+        ``materials/confirm-upload/`` to register the file.
+
+        Raises:
+            - 409 if session is in a terminal status (published / abandoned)
+            - 413 if ``size_bytes`` exceeds 5 MB
+            - 415 if ``mime_type`` is not in the allowed set
+        """
+        session = self.get_object()
+        if session.status in (
+            session.Status.PUBLISHED,
+            session.Status.ABANDONED,
+        ):
+            return Response(
+                {'error': 'session is terminal', 'current_status': session.status},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        filename = request.data.get('filename', '')
+        size_bytes = int(request.data.get('size_bytes', 0))
+        mime_type = request.data.get('mime_type', '')
+
+        if not filename or size_bytes <= 0:
+            return Response(
+                {'error': 'filename + size_bytes required'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if size_bytes > _MAX_BYTES:
+            return Response(
+                {'error': 'too large', 'max_bytes': _MAX_BYTES},
+                status=413,
+            )
+        if mime_type not in _ALLOWED_MIMES:
+            return Response(
+                {'error': 'unsupported mime', 'allowed': sorted(_ALLOWED_MIMES)},
+                status=415,
+            )
+
+        safe_name = filename.replace('/', '_').replace('\\', '_')
+        oss_key = (
+            f'skill-creator/{session.id}/materials/'
+            f'{_uuid.uuid4().hex[:12]}-{safe_name}'
+        )
+        url, expires_at = _sign_oss_put(oss_key)
+        return Response(
+            {'upload_url': url, 'oss_key': oss_key, 'expires_at': expires_at},
+            status=status.HTTP_200_OK,
         )
