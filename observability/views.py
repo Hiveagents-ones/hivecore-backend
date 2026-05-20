@@ -363,6 +363,24 @@ class IngestTimelineView(APIView):
             metadata=data.get('metadata', {}),
         )
 
+        # Dual-write: snapshot tables (AgentThinking / AgentCollaboration /
+        # AgentTaskItem) so the RoundTable REST view doesn't have to read
+        # raw TimelineEvent. This is the SAME write that
+        # `_ingest_observability_jsonl` does at round-end, but here it
+        # runs per-event so live state stays current during the round.
+        try:
+            self._dual_write_snapshot(
+                event_type=event.event_type,
+                project_id_str=data.get('project_id', ''),
+                agent_id=data.get('agent_id', ''),
+                message=friendly_message or raw_message,
+                metadata=data.get('metadata', {}),
+            )
+        except Exception as exc:
+            logger.debug(
+                "[IngestTimeline] snapshot dual-write failed: %s", exc,
+            )
+
         # Publish SSE event
         self._publish_sse(tenant, 'timeline', {
             'event_type': event.event_type,
@@ -371,6 +389,73 @@ class IngestTimelineView(APIView):
         })
 
         return Response({'status': 'ok', 'id': str(event.id)}, status=status.HTTP_201_CREATED)
+
+    def _dual_write_snapshot(
+        self,
+        event_type: str,
+        project_id_str: str,
+        agent_id: str,
+        message: str,
+        metadata: dict,
+    ) -> None:
+        """Route TimelineEvent into AgentThinking / AgentCollaboration /
+        AgentTaskItem based on event_type."""
+        if not project_id_str or not agent_id:
+            return
+        try:
+            project_id = int(project_id_str)
+        except (TypeError, ValueError):
+            return
+
+        from observability.pubsub import (
+            _save_agent_thinking,
+            _save_agent_collaboration,
+            _save_agent_task_item,
+        )
+
+        if event_type in ("agent_thinking", "thinking"):
+            content = (
+                metadata.get("thinking_content")
+                or metadata.get("content")
+                or message
+            )
+            _save_agent_thinking(
+                project_id=project_id,
+                agent_name=agent_id,
+                content=content or "",
+                event_type=metadata.get("thinking_type", "reasoning"),
+            )
+        elif event_type in ("collaboration_message", "artifact_shared"):
+            content = metadata.get("content") or message or ""
+            _save_agent_collaboration(
+                project_id=project_id,
+                agent_name=metadata.get("sender_agent_id") or agent_id,
+                content=content,
+                event_type=metadata.get("msg_type", "broadcast"),
+            )
+        elif event_type in ("task_board", "task_board_updated"):
+            tasks = metadata.get("tasks") or []
+            for t in tasks:
+                if not isinstance(t, dict):
+                    continue
+                _save_agent_task_item(
+                    project_id=project_id,
+                    agent_name=agent_id,
+                    task_content=t.get("description", ""),
+                    phase=t.get("status", "pending"),
+                    progress_percent=100 if t.get("status") == "completed" else 0,
+                )
+        elif event_type in ("agent_start", "agent_started"):
+            # Treat the agent-start "task" as a thinking-style first message
+            # so the agent card has at least one entry before real thoughts arrive.
+            task = metadata.get("task") or message
+            if task:
+                _save_agent_thinking(
+                    project_id=project_id,
+                    agent_name=agent_id,
+                    content=str(task)[:2000],
+                    event_type="task_received",
+                )
 
     def _publish_sse(self, tenant, event_type, data):
         try:
