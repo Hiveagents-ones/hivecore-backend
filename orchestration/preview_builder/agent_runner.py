@@ -193,18 +193,28 @@ def run_agent(
         '--allowed-tools', 'Bash,Write,Read,Task',
         '--dangerously-skip-permissions',
     ]
-    logger.info('starting agent: %s', shlex.join(cmd))
 
     env = os.environ.copy()
-    # Make Claude Code use our LLM provider/credentials (resolved at
-    # service start by the celery-preview-build .env).
-    for k in (
-        'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL',
-        'SKILLS_CREATOR_LLM_API_KEY', 'SKILLS_CREATOR_LLM_BASE_URL',
-        'SKILLS_CREATOR_LLM_MODEL', 'SKILLS_CREATOR_LLM_PROVIDER',
-    ):
-        if k in os.environ:
-            env[k] = os.environ[k]
+    # Claude CLI reads ANTHROPIC_API_KEY + ANTHROPIC_BASE_URL only (standard
+    # Anthropic SDK env). SKILLS_CREATOR_LLM_* is the HiveCore override knob
+    # — when set, override the canonical Anthropic vars so the claude
+    # subprocess actually hits the override provider (e.g. dashscope
+    # qwen3.5-plus) instead of the worker process default (e.g. bigmodel
+    # GLM, which mangles tool_use serialization).
+    _override_key = os.environ.get('SKILLS_CREATOR_LLM_API_KEY', '').strip()
+    _override_base = os.environ.get('SKILLS_CREATOR_LLM_BASE_URL', '').strip()
+    _override_model = os.environ.get('SKILLS_CREATOR_LLM_MODEL', '').strip()
+    if _override_key and _override_base:
+        env['ANTHROPIC_API_KEY'] = _override_key
+        env['ANTHROPIC_BASE_URL'] = _override_base
+        logger.info(
+            '[preview-build] using SKILLS_CREATOR_LLM override: base=%s model=%s',
+            _override_base, _override_model or '(default)',
+        )
+    if _override_model:
+        cmd.extend(['--model', _override_model])
+
+    logger.info('starting agent: %s', shlex.join(cmd))
 
     log_fh = open(log_path, 'wb') if log_path else None
     deadline = time.monotonic() + timeout
