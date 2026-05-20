@@ -25,10 +25,18 @@ class SkillCatalogSerializer(serializers.ModelSerializer):
     that auto-refreshes the signed URL when it is expired or about to
     expire (5-minute buffer).  The refresh mutates ``obj`` and persists
     the new URL + expiry to the database as a side-effect.
+
+    ``metrics`` and ``lifecycle`` are injected only when the viewset passes
+    ``context['with_metrics'] = True`` (i.e. ``?with_metrics=true``).  When
+    not requested the fields are stripped from the response entirely via
+    :meth:`to_representation` — so the serialized payload is leaner on the
+    common catalog-browse path.
     """
 
     is_platform = serializers.SerializerMethodField()
     preview_html_url = serializers.SerializerMethodField()
+    metrics = serializers.SerializerMethodField()
+    lifecycle = serializers.SerializerMethodField()
 
     class Meta:
         model = SkillRelease
@@ -46,6 +54,8 @@ class SkillCatalogSerializer(serializers.ModelSerializer):
             'benchmark',
             # 波 1 Task 5
             'price_credits', 'tags', 'is_public',
+            # 波 2 Task 4 — injected only when ?with_metrics=true
+            'metrics', 'lifecycle',
         ]
         read_only_fields = fields
 
@@ -57,6 +67,113 @@ class SkillCatalogSerializer(serializers.ModelSerializer):
         definition shared with the proposal builder.
         """
         return obj.is_platform
+
+    def get_metrics(self, obj: SkillRelease):
+        """Return 30-day aggregated metrics dict when context['with_metrics'].
+
+        Returns ``None`` when not requested; the field is then stripped from
+        the payload by :meth:`to_representation`.
+
+        Args:
+            obj (`SkillRelease`):
+                The skill release being serialized.
+
+        Returns:
+            `dict | None`:
+                Aggregated metrics, or ``None`` when not requested.
+        """
+        if not self.context.get('with_metrics'):
+            return None
+        from datetime import date, timedelta
+
+        from django.db.models import Sum
+
+        from execution.models import SkillAdoptionRecord, SkillDailyMetric
+
+        start = date.today() - timedelta(days=30)
+        agg = SkillDailyMetric.objects.filter(
+            skill_release=obj, date__gte=start,
+        ).aggregate(
+            inv=Sum('invocation_count'),
+            help_=Sum('helpful_count'),
+            credits=Sum('credits_earned'),
+            users=Sum('unique_users'),
+        )
+        inv = agg['inv'] or 0
+        helpful = agg['help_'] or 0
+        first_call = (
+            SkillAdoptionRecord.objects
+            .filter(skill_release=obj)
+            .order_by('recorded_at')
+            .values_list('recorded_at', flat=True)
+            .first()
+        )
+        return {
+            'call_count': inv,
+            'success_count': helpful,
+            'success_rate': round(helpful / inv * 100, 1) if inv else None,
+            'credits_earned': agg['credits'] or 0,
+            'unique_users': agg['users'] or 0,
+            'first_call_at': first_call.isoformat() if first_call else None,
+        }
+
+    def get_lifecycle(self, obj: SkillRelease):
+        """Return lifecycle label when context['with_metrics'].
+
+        ``'promotion'`` while 30-day invocation_count is below
+        ``settings.PROMOTION_CALL_THRESHOLD`` (default 1000); ``'online'``
+        once threshold is reached.
+
+        Args:
+            obj (`SkillRelease`):
+                The skill release being serialized.
+
+        Returns:
+            `str | None`:
+                ``'promotion'`` or ``'online'``, or ``None`` when not
+                requested.
+        """
+        if not self.context.get('with_metrics'):
+            return None
+        from datetime import date, timedelta
+
+        from django.conf import settings
+        from django.db.models import Sum
+
+        from execution.models import SkillDailyMetric
+
+        threshold = getattr(settings, 'PROMOTION_CALL_THRESHOLD', 1000)
+        start = date.today() - timedelta(days=30)
+        inv = (
+            SkillDailyMetric.objects.filter(
+                skill_release=obj, date__gte=start,
+            ).aggregate(s=Sum('invocation_count'))['s']
+            or 0
+        )
+        return 'promotion' if inv < threshold else 'online'
+
+    def to_representation(self, instance):
+        """Strip metrics/lifecycle from payload when not requested.
+
+        Keeps the wire format lean on the common catalog-browse path
+        (``?with_metrics`` absent): the fields are declared on the Meta
+        so they stay in ``read_only_fields``, but they are popped before
+        the dict is returned when the context flag is falsy.
+
+        Args:
+            instance (`SkillRelease`):
+                The model instance being serialized.
+
+        Returns:
+            `dict`:
+                Serialized representation, with ``metrics`` and
+                ``lifecycle`` omitted unless requested.
+        """
+        data = super().to_representation(instance)
+        if not self.context.get('with_metrics'):
+            data.pop('metrics', None)
+            data.pop('lifecycle', None)
+        return data
 
     def get_preview_html_url(self, obj: SkillRelease) -> str:
         """Return signed preview HTML URL, refreshing when expired.

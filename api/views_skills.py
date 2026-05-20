@@ -48,6 +48,24 @@ class SkillCatalogViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
     pagination_class = SkillCatalogPagination
 
+    def get_serializer_context(self):
+        """Inject ``with_metrics`` flag from query param.
+
+        When ``?with_metrics=true`` is present the serializer will
+        include aggregated ``metrics`` dict and ``lifecycle`` label for
+        each skill.  Omitting the param (or any other value) keeps the
+        response lean.
+
+        Returns:
+            `dict`:
+                Context dict with ``with_metrics`` (`bool`) added.
+        """
+        ctx = super().get_serializer_context()
+        ctx['with_metrics'] = (
+            self.request.query_params.get('with_metrics', '').lower() == 'true'
+        )
+        return ctx
+
     def get_queryset(self):
         tenant = resolve_tenant(self.request)
         # Phase B §3.3 + stage-2 redesign:
