@@ -4,7 +4,7 @@ Called by :class:`api.views_skill_proposal.SkillProposalViewSet.create`
 after a new ``SkillProposal`` is persisted. Performs three best-effort
 side-effects in order — each failure is logged but does NOT propagate:
 
-1. Centrifugo SSE publish to ``execution:round-<round_id>`` channel
+1. Centrifugo SSE publish to ``execution:<round_id>`` channel (naked round_id)
 2. Web Push to every ``PushSubscription`` owned by the round's owner
 3. SMS via the Tencent stub (currently a no-op TODO)
 
