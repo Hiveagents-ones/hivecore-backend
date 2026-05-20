@@ -80,6 +80,13 @@ class SkillCatalogViewSet(viewsets.ReadOnlyModelViewSet):
                 Q(name__icontains=search)
                 | Q(description_short__icontains=search)
             )
+        # 波 1: ?mine=true 限定自己 tenant 创建的 skill
+        if self.request.query_params.get('mine', '').lower() == 'true':
+            mine_tenant = resolve_tenant(self.request)
+            if mine_tenant is not None:
+                qs = qs.filter(created_by_tenant=mine_tenant)
+            else:
+                qs = qs.none()
         return qs.order_by('name')
 
     @action(detail=False, methods=['get'], url_path=r'by-name/(?P<name>[^/.]+)/bundle')
