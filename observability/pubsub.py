@@ -910,15 +910,42 @@ def _save_agent_thinking(
                     break
 
         if team_member:
-            # 更新或创建 AgentThinking
-            thinking, created = AgentThinking.objects.update_or_create(
+            # Append a new AgentThinking row so the RoundTable can show a
+            # timeline of thoughts instead of just the latest one.
+            # Cap at 100 rows per (agent, project) to bound DB growth:
+            # drop the oldest before insert if at-or-above the limit.
+            MAX_PER_AGENT = 100
+            existing_count = AgentThinking.objects.filter(
                 agent=team_member.agent,
                 project_id=project_id,
-                defaults={'content': content[:2000]},  # 限制长度
+            ).count()
+            if existing_count >= MAX_PER_AGENT:
+                ids_to_drop = list(
+                    AgentThinking.objects.filter(
+                        agent=team_member.agent,
+                        project_id=project_id,
+                    ).order_by('created_at').values_list('id', flat=True)[
+                        :existing_count - MAX_PER_AGENT + 1
+                    ]
+                )
+                AgentThinking.objects.filter(id__in=ids_to_drop).delete()
+            # De-duplicate consecutive duplicates (best-effort) so backfill
+            # of repeated identical TimelineEvent rows doesn't blow up the
+            # snapshot. Compare against the most recent row.
+            last = AgentThinking.objects.filter(
+                agent=team_member.agent,
+                project_id=project_id,
+            ).order_by('-created_at').first()
+            content_clipped = content[:2000]
+            if last is not None and last.content == content_clipped:
+                return  # same as last entry — skip
+            AgentThinking.objects.create(
+                agent=team_member.agent,
+                project_id=project_id,
+                content=content_clipped,
             )
             logger.debug(
-                "[Observability] %s AgentThinking for agent %s: %s",
-                "Created" if created else "Updated",
+                "[Observability] Created AgentThinking for agent %s: %s",
                 agent_name,
                 content[:100],
             )
