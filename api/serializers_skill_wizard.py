@@ -24,6 +24,12 @@ class SkillCreatorTurnSerializer(serializers.Serializer):
 
 
 class SkillCreatorPublishSerializer(serializers.Serializer):
+    """Serializer for SkillCreatorSession publish request.
+
+    Accepts the publish payload (version, is_public, price_credits, tags)
+    from the Skill Wizard / Creator Platform. Validates field ranges and
+    strips/dedupes tags before passing to the publish action.
+    """
     version = serializers.CharField(max_length=64, default='v1')
     is_public = serializers.BooleanField(default=False)
     price_credits = serializers.IntegerField(
@@ -36,7 +42,19 @@ class SkillCreatorPublishSerializer(serializers.Serializer):
     )
 
     def validate_tags(self, value):
-        """Strip + dedupe tags, preserving order."""
+        """Strip whitespace, deduplicate, preserve order.
+
+        Empty strings (after strip) are silently dropped.
+
+        Args:
+            value (`list[str]`):
+                Tag list from request body.
+
+        Returns:
+            `list[str]`:
+                Cleaned tags (≤8 items, ≤32 chars each — already enforced by
+                ListField + child CharField).
+        """
         seen = set()
         out = []
         for tag in value:
