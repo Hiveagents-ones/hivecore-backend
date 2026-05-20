@@ -46,6 +46,26 @@ def _sign_oss_put(oss_key: str, expires_seconds: int = 600) -> tuple[str, str]:
     ).isoformat()
     return url, expires_at
 
+def _head_oss_object(oss_key: str) -> dict:
+    """HEAD an OSS object; return ``{exists: bool, size: int | None}``.
+
+    Args:
+        oss_key (`str`):
+            OSS object key.
+
+    Returns:
+        `dict`:
+            ``{exists: True, size: int}`` or ``{exists: False}``.
+    """
+    from orchestration._oss_signing import _get_oss_bucket
+    bucket = _get_oss_bucket()
+    try:
+        meta = bucket.head_object(oss_key)
+        return {'exists': True, 'size': meta.content_length}
+    except Exception:  # noqa: BLE001 — OSS NotFound / network errors
+        return {'exists': False}
+
+
 from api.serializers_skill_wizard import (
     SkillCreatorPublishSerializer,
     SkillCreatorSessionSerializer,
@@ -309,3 +329,45 @@ class SkillCreatorSessionViewSet(viewsets.ModelViewSet):
             {'upload_url': url, 'oss_key': oss_key, 'expires_at': expires_at},
             status=status.HTTP_200_OK,
         )
+
+    @action(detail=True, methods=['post'], url_path='materials/confirm-upload')
+    def materials_confirm_upload(self, request, id=None):
+        """Verify the OSS object exists, then append to session.materials.
+
+        Returns 200 with the full materials JSON array (after append).
+        """
+        session = self.get_object()
+        filename = request.data.get('filename', '')
+        oss_key = request.data.get('oss_key', '')
+        size_bytes = int(request.data.get('size_bytes', 0))
+        mime_type = request.data.get('mime_type', '')
+
+        if not (filename and oss_key and size_bytes > 0 and mime_type):
+            return Response(
+                {'error': 'filename, oss_key, size_bytes, mime_type required'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        head = _head_oss_object(oss_key)
+        if not head.get('exists'):
+            return Response(
+                {'error': 'oss object missing'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        if head.get('size') is not None and head['size'] != size_bytes:
+            return Response(
+                {'error': 'size mismatch', 'actual': head['size']},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        materials = list(session.materials or [])
+        materials.append({
+            'filename': filename,
+            'oss_key': oss_key,
+            'size_bytes': size_bytes,
+            'mime_type': mime_type,
+            'uploaded_at': datetime.now(timezone.utc).isoformat(),
+        })
+        session.materials = materials
+        session.save(update_fields=['materials', 'updated_at'])
+        return Response(materials, status=status.HTTP_200_OK)

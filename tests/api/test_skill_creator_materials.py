@@ -83,3 +83,58 @@ def test_presigned_upload_rejects_terminal_session(authed_client):
             format='json',
         )
     assert resp.status_code == 409
+
+
+@pytest.mark.django_db
+def test_confirm_upload_appends_to_materials(authed_client, in_progress_session):
+    client, _ = authed_client
+    with patch(
+        'api.views_skill_wizard._head_oss_object',
+        return_value={'size': 4096, 'exists': True},
+    ):
+        resp = client.post(
+            f'/api/v1/skill-creator/sessions/{in_progress_session.id}/materials/confirm-upload/',
+            {'filename': 'data.py', 'oss_key': 'skill-creator/x/data.py',
+             'size_bytes': 4096, 'mime_type': 'text/x-python'},
+            format='json',
+        )
+    assert resp.status_code == 200
+    assert len(resp.data) == 1
+    assert resp.data[0]['filename'] == 'data.py'
+    assert resp.data[0]['oss_key'] == 'skill-creator/x/data.py'
+    in_progress_session.refresh_from_db()
+    assert len(in_progress_session.materials) == 1
+
+
+@pytest.mark.django_db
+def test_confirm_upload_409_when_oss_object_missing(authed_client, in_progress_session):
+    client, _ = authed_client
+    with patch(
+        'api.views_skill_wizard._head_oss_object',
+        return_value={'exists': False},
+    ):
+        resp = client.post(
+            f'/api/v1/skill-creator/sessions/{in_progress_session.id}/materials/confirm-upload/',
+            {'filename': 'data.py', 'oss_key': 'skill-creator/x/data.py',
+             'size_bytes': 4096, 'mime_type': 'text/x-python'},
+            format='json',
+        )
+    assert resp.status_code == 409
+    assert 'oss object missing' in resp.data['error'].lower()
+
+
+@pytest.mark.django_db
+def test_confirm_upload_409_when_size_mismatch(authed_client, in_progress_session):
+    client, _ = authed_client
+    with patch(
+        'api.views_skill_wizard._head_oss_object',
+        return_value={'exists': True, 'size': 1},
+    ):
+        resp = client.post(
+            f'/api/v1/skill-creator/sessions/{in_progress_session.id}/materials/confirm-upload/',
+            {'filename': 'data.py', 'oss_key': 'skill-creator/x/data.py',
+             'size_bytes': 4096, 'mime_type': 'text/x-python'},
+            format='json',
+        )
+    assert resp.status_code == 409
+    assert 'size mismatch' in resp.data['error'].lower()
