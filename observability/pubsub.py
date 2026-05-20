@@ -669,6 +669,7 @@ def publish_thinking_event(
                 event_type='agent_thinking',
                 data={
                     'execution_round_id': execution_round_id,
+                    'agent_id': agent_id or agent_name,
                     'agent_name': agent_name,
                     'thinking_content': thinking_content[:2000],
                     'thinking_type': thinking_type,
