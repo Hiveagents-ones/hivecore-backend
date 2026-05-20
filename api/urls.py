@@ -201,6 +201,11 @@ urlpatterns += [
         CreatorDashboardViewSet.as_view({"get": "failure_modes"}),
         name="me-skill-failure-modes",
     ),
+    path(
+        "me/dashboard-stats/",
+        CreatorDashboardViewSet.as_view({"get": "dashboard_stats"}),
+        name="me-dashboard-stats",
+    ),
 ]
 
 # Skill invocation reporting (P-G.5 Phase 2): sidecar Stop hook → backend.

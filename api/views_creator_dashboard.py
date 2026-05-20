@@ -210,3 +210,99 @@ class CreatorDashboardViewSet(viewsets.GenericViewSet):
             )[:10]
         ]
         return Response({'failure_modes': failure_modes})
+
+    @action(detail=False, methods=['get'], url_path='dashboard-stats')
+    def dashboard_stats(self, request):
+        """Aggregate 4-card creator dashboard summary.
+
+        Returns last-7d totals + WoW trend % vs prev 7d, plus
+        online_count / promotion_count / pending_income.
+
+        Returns:
+            `Response`:
+                ``{total_calls, total_calls_trend_pct, online_count,
+                promotion_count, total_users, total_users_trend_pct,
+                total_income, pending_income, as_of}``
+        """
+        from datetime import datetime
+        from decimal import Decimal
+
+        from django.conf import settings
+        from django.db.models import Sum
+
+        promotion_threshold = getattr(
+            settings, 'PROMOTION_CALL_THRESHOLD', 1000,
+        )
+        today = date.today()
+        cur_start = today - timedelta(days=7)
+        prev_start = today - timedelta(days=14)
+        prev_end = today - timedelta(days=7)
+
+        my_releases = SkillRelease.objects.filter(author_user=request.user)
+        release_ids = list(my_releases.values_list('id', flat=True))
+
+        def _agg(start_date, end_date):
+            if not release_ids:
+                return {'inv': 0, 'users': 0, 'income': 0}
+            row = SkillDailyMetric.objects.filter(
+                skill_release_id__in=release_ids,
+                date__gte=start_date, date__lt=end_date,
+            ).aggregate(
+                inv=Sum('invocation_count'),
+                users=Sum('unique_users'),
+                income=Sum('credits_earned'),
+            )
+            return {
+                'inv': row['inv'] or 0,
+                'users': row['users'] or 0,
+                'income': row['income'] or 0,
+            }
+
+        cur = _agg(cur_start, today + timedelta(days=1))
+        prev = _agg(prev_start, prev_end)
+
+        def _trend(c, p):
+            if p == 0:
+                return None
+            return round((c - p) / p * 100, 1)
+
+        # online + promotion
+        online_q = my_releases.filter(
+            is_current=True,
+            tier__in=[SkillRelease.Tier.BETA, SkillRelease.Tier.PRODUCTION],
+        )
+        online_count = online_q.count()
+        promotion_count = 0
+        if online_count:
+            month_start = today - timedelta(days=30)
+            for rel in online_q:
+                tot = SkillDailyMetric.objects.filter(
+                    skill_release=rel, date__gte=month_start,
+                ).aggregate(s=Sum('invocation_count'))['s'] or 0
+                if tot < promotion_threshold:
+                    promotion_count += 1
+
+        # pending_income = Σ(credits_earned × royalty_percent / 100)
+        # across last 7d. Royalty default 0 → contributes 0.
+        pending_income = 0
+        if release_ids:
+            for rel in my_releases:
+                rel_inc = SkillDailyMetric.objects.filter(
+                    skill_release=rel,
+                    date__gte=cur_start, date__lt=today + timedelta(days=1),
+                ).aggregate(s=Sum('credits_earned'))['s'] or 0
+                pending_income += int(
+                    rel_inc * (rel.royalty_percent or Decimal('0')) / 100,
+                )
+
+        return Response({
+            'total_calls': cur['inv'],
+            'total_calls_trend_pct': _trend(cur['inv'], prev['inv']),
+            'online_count': online_count,
+            'promotion_count': promotion_count,
+            'total_users': cur['users'],
+            'total_users_trend_pct': _trend(cur['users'], prev['users']),
+            'total_income': cur['income'],
+            'pending_income': pending_income,
+            'as_of': datetime.combine(today, datetime.min.time()).isoformat() + 'Z',
+        })
