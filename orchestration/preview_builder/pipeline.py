@@ -89,8 +89,13 @@ def _persist_final(
         ])
         _maybe_promote(obj, benchmark)
     else:
-        # session
-        obj.save(update_fields=['preview_html_url', 'benchmark'])
+        # session — flip status `testing` → `test_done` so the publish
+        # action stops rejecting with 409. Without this, the wizard
+        # path stalls forever after preview pipeline completes.
+        obj.status = obj.Status.TEST_DONE
+        obj.save(update_fields=[
+            'preview_html_url', 'benchmark', 'status',
+        ])
 
 
 def _maybe_promote(skill_release, benchmark: dict) -> None:

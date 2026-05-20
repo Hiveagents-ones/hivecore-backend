@@ -6,6 +6,53 @@ from unittest.mock import patch, MagicMock
 
 
 @pytest.mark.django_db
+def test_pipeline_create_mode_flips_session_status_to_test_done(tmp_path):
+    """Wave-1 hotfix: SkillCreatorSession path must transition status
+    `testing` → `test_done` after pipeline completes (was missed in
+    pipeline.py:_persist_final). Otherwise publish stays 409 forever.
+    """
+    from django.contrib.auth import get_user_model
+    from execution.models import SkillCreatorSession
+    from orchestration.preview_builder.pipeline import run_pipeline
+
+    User = get_user_model()
+    user = User.objects.create_user(username='persist-status-test', password='x')
+    sess = SkillCreatorSession.objects.create(
+        user=user,
+        status=SkillCreatorSession.Status.TESTING,
+        draft_metadata={'name': 'hotfix-target'},
+        draft_skill_md_body='# hotfix-target\n\nbody.',
+    )
+
+    def fake_run_agent(*, workdir, **kw):
+        with open(os.path.join(workdir, 'benchmark.json'), 'w') as f:
+            json.dump({'pass_rate': 0.9}, f)
+        with open(os.path.join(workdir, 'review.html'), 'w') as f:
+            f.write('<html>x</html>')
+        return 0
+
+    with patch(
+        'orchestration.preview_builder.pipeline.run_agent',
+        side_effect=fake_run_agent,
+    ), patch(
+        'orchestration.preview_builder.pipeline.upload_file',
+        return_value={'oss_key': 'k', 'url': 'u', 'url_expires_at': None},
+    ):
+        run_pipeline(
+            mode='create',
+            session_id=str(sess.id),
+            tenant_id='t',
+            reason='',
+            centrifugo_channel=None,
+        )
+
+    sess.refresh_from_db()
+    assert sess.status == SkillCreatorSession.Status.TEST_DONE
+    assert sess.preview_html_url == 'u'
+    assert sess.benchmark == {'pass_rate': 0.9}
+
+
+@pytest.mark.django_db
 def test_pipeline_evaluate_mode_writes_skillrelease(tmp_path):
     """E2E with mocked agent: pipeline must persist preview_html_url +
     benchmark to the SkillRelease row."""
