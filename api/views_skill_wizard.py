@@ -204,6 +204,8 @@ class SkillCreatorSessionViewSet(viewsets.ModelViewSet):
             tier='experimental',
             author_user=request.user,
             created_by_tenant=getattr(request, 'tenant', None),
+            price_credits=s.validated_data['price_credits'],
+            tags=s.validated_data['tags'],
         )
         session.published_skill_release = rel
         session.status = session.Status.PUBLISHED

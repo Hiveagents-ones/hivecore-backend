@@ -26,3 +26,22 @@ class SkillCreatorTurnSerializer(serializers.Serializer):
 class SkillCreatorPublishSerializer(serializers.Serializer):
     version = serializers.CharField(max_length=64, default='v1')
     is_public = serializers.BooleanField(default=False)
+    price_credits = serializers.IntegerField(
+        min_value=0, max_value=100000, default=0,
+    )
+    tags = serializers.ListField(
+        child=serializers.CharField(max_length=32),
+        max_length=8,
+        default=list,
+    )
+
+    def validate_tags(self, value):
+        """Strip + dedupe tags, preserving order."""
+        seen = set()
+        out = []
+        for tag in value:
+            t = tag.strip()
+            if t and t not in seen:
+                seen.add(t)
+                out.append(t)
+        return out
