@@ -479,6 +479,17 @@ def publish_collaboration_event(
                     'execution_round_id': execution_round_id,
                 },
             )
+
+            # Dual-write: REST snapshot table (AgentCollaboration) so the
+            # RoundTable history view doesn't lose messages when user reloads.
+            # event_type=='broadcast' so _save_agent_collaboration picks
+            # direction='received' (the default semantic for incoming messages).
+            _save_agent_collaboration(
+                project_id=execution_round.project_id,
+                agent_name=sender_agent_id,
+                content=content,
+                event_type=msg_type,
+            )
     except Exception as e:
         logger.debug("[Observability] Failed to store collaboration event: %s", e)
 
@@ -663,6 +674,15 @@ def publish_thinking_event(
                 thinking_type,
             )
 
+            # Dual-write: REST snapshot table (AgentThinking) for page-refresh
+            # recovery. SSE-only would lose history when user reloads.
+            _save_agent_thinking(
+                project_id=execution_round.project_id,
+                agent_name=agent_name,
+                content=thinking_content,
+                event_type=thinking_type,
+            )
+
             # 推送到 Redis 以便 SSE 实时发送到前端
             publish_event(
                 tenant_id=tenant_id,
@@ -766,6 +786,19 @@ def publish_task_board_event(
                 agent_name,
                 len(tasks),
             )
+
+            # Dual-write: REST snapshot table (AgentTaskItem) so the
+            # RoundTable task panel doesn't lose tasks when user reloads.
+            # Each in-progress / pending task becomes a row; completed
+            # ones flip is_checked=True via the helper's own logic.
+            for t in tasks:
+                _save_agent_task_item(
+                    project_id=int(project_id),
+                    agent_name=agent_name,
+                    task_content=t.get('description', ''),
+                    phase=t.get('status', 'pending'),
+                    progress_percent=100 if t.get('status') == 'completed' else 0,
+                )
     except Exception as e:
         logger.debug("[Observability] Failed to save task_board to DB: %s", e)
 
