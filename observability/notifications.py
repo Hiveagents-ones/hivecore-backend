@@ -160,7 +160,7 @@ def notify_proposal_ready(proposal) -> None:
         client = get_centrifugo_client()
         if client is not None:
             client.publish(
-                make_channel('execution', f'round-{round_obj.id}'),
+                make_channel('execution', str(round_obj.id)),
                 payload,
             )
     except Exception:

@@ -49,7 +49,7 @@ def proposal_ctx(db):
 
 @pytest.mark.django_db
 def test_notify_publishes_sse_event(proposal_ctx):
-    """A new proposal must trigger a Centrifugo publish on execution:round-<id>."""
+    """A new proposal must trigger a Centrifugo publish on execution:<id> (naked round_id)."""
     _, sp = proposal_ctx
     with patch(
         'observability.notifications.get_centrifugo_client',
@@ -60,10 +60,11 @@ def test_notify_publishes_sse_event(proposal_ctx):
         notify_proposal_ready(sp)
         mock_client.publish.assert_called_once()
         channel, payload = mock_client.publish.call_args.args
-        # The channel always carries the `round-<id>` suffix (prefix is
+        # The channel carries the naked round_id (prefix is
         # environment-dependent via CENTRIFUGO_CHANNEL_PREFIX, but the
-        # suffix is locked by make_channel('execution', f'round-{id}')).
-        assert f'round-{sp.round_id}' in channel
+        # suffix is locked by make_channel('execution', str(round_obj.id))).
+        assert str(sp.round_id) in channel
+        assert 'round-' not in channel
         assert payload['event'] == 'skill_proposal_ready'
         assert payload['proposal_id'] == sp.id
 
@@ -91,6 +92,23 @@ def test_notify_sends_webpush_to_subscribed_users(proposal_ctx):
         payload_arg = mock_push.call_args.args[1]
         assert payload_arg['event'] == 'skill_proposal_ready'
         assert payload_arg['proposal_id'] == sp.id
+
+
+@pytest.mark.django_db
+def test_notify_proposal_ready_publishes_to_naked_round_id_channel(proposal_ctx):
+    """Wave 3 channel naming unify: must publish to execution:<id>, NOT execution:round-<id>."""
+    _, sp = proposal_ctx
+    with patch(
+        'observability.notifications.get_centrifugo_client',
+    ) as mock_get_client:
+        mock_client = MagicMock()
+        mock_get_client.return_value = mock_client
+        from observability.notifications import notify_proposal_ready
+        notify_proposal_ready(sp)
+        mock_client.publish.assert_called_once()
+        channel, payload = mock_client.publish.call_args.args
+        # Channel should NOT contain 'round-' prefix (only bare id)
+        assert 'round-' not in channel, f"channel still has round- prefix: {channel}"
 
 
 @pytest.mark.django_db
