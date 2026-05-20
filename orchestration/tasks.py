@@ -3904,7 +3904,7 @@ def daily_skill_evaluation_task(self, target_date: str | None = None):
     adoption_by_skill: dict[int, list] = {}
     for rec in SkillAdoptionRecord.objects.filter(
         recorded_at__date=target,
-    ).select_related('skill_release').iterator():
+    ).select_related('skill_release', 'project').iterator():
         adoption_by_skill.setdefault(rec.skill_release_id, []).append(rec)
 
     if not adoption_by_skill:
@@ -3917,6 +3917,21 @@ def daily_skill_evaluation_task(self, target_date: str | None = None):
     for skill_id, records in adoption_by_skill.items():
         invocation_count = sum(r.invocation_count for r in records)
         helpful_count = sum(1 for r in records if r.was_helpful)
+
+        # Wave 2 Task 2: credits_earned + unique_users
+        # credits_earned = price_credits (from SkillRelease) × Σ invocation_count
+        # skill_release is already select-related on every record in this group.
+        skill = records[0].skill_release
+        credits_earned = (skill.price_credits or 0) * invocation_count
+
+        # unique_users = distinct Project.tenant_id across records for this day.
+        # Uses tenant_id (FK _id accessor) to match the Wave 2 Task 1 backfill
+        # which also used project.tenant_id (api.Project has no owner FK).
+        unique_tenant_ids = {
+            r.project.tenant_id for r in records if r.project_id
+        }
+        unique_users = len(unique_tenant_ids)
+
         # Roadmap §3.3 G3 daily-judge: pull recent SkillTestRun outputs
         # (max 5) for this skill and run the batch judge to populate
         # ``llm_quality_score`` + ``common_failure_modes``. If no test
@@ -3924,6 +3939,8 @@ def daily_skill_evaluation_task(self, target_date: str | None = None):
         defaults = {
             'invocation_count': invocation_count,
             'helpful_count': helpful_count,
+            'credits_earned': credits_earned,
+            'unique_users': unique_users,
         }
         try:
             from datetime import timedelta as _td
