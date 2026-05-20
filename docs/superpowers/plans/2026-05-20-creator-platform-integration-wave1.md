@@ -1715,8 +1715,14 @@ git commit -m "feat(creator-platform): Loading subscribes to centrifugo preview 
 
 - [ ] **Step 10.1: 阅读现状**
 
-现状:JSX 写死(skillName 默认 "高级数据处理节点 …",代码片段 fileContents 写死,
-tags 写死)。
+现状(2026-05-20 拉取后):427 行,JSX 数据写死,**已引入 `StepBar`**:
+```typescript
+import StepBar from "@/pages/CreatorPlatform/components/StepBar/StepBar";
+// …
+<StepBar activeStep={3} />
+```
+本 Task 替换组件时**必须保留 StepBar import + 渲染**(在 main 上方 absolutely
+positioned)。
 
 - [ ] **Step 10.2: 改写组件**
 
@@ -1730,6 +1736,7 @@ import {
   UsergroupDeleteOutlined, CheckCircleOutlined, HistoryOutlined,
 } from "@ant-design/icons";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import StepBar from "@/pages/CreatorPlatform/components/StepBar/StepBar";
 import styles from "./SkillReportPage.module.css";
 import {
   getSession, getTestReport, publishSession,
@@ -1832,6 +1839,9 @@ const SkillReportPage: React.FC = () => {
           </Tag>
         </div>
       </header>
+
+      {/* StepBar — 新版引入,activeStep=3 表示当前在"详情评估"步 */}
+      <StepBar activeStep={3} />
 
       <main className={styles.contentGrid}>
         {/* 基础信息 */}
@@ -1995,6 +2005,11 @@ git commit -m "feat(creator-platform): wire SkillReportPage to test-report + pub
 > dashboard + metrics。
 
 - [ ] **Step 11.1: 改写 fetchData 用真接口**
+
+> **2026-05-20 备注**:现状 SkillManagementPage 已加 "创建新 Skill" 按钮跳转
+> `navigate("/CreatorPlatform")`(注意大写 C — App.tsx 注册路径是小写
+> `/creatorPlatform`,React Router v6 默认大小写不敏感所以能跑;**实施时改成
+> 小写以保持一致**,顺手修 bug)。
 
 把 `SkillManagementPage.tsx` 的 `fetchData` (line 55-117)整段替换:
 ```typescript
