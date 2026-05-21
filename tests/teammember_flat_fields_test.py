@@ -65,14 +65,16 @@ def test_teammember_flat_fields_persist_on_create():
 
 
 @pytest.mark.django_db
-def test_confirm_team_shadow_writes_flat_fields(bypass_tenant_filter):
-    """confirm_team populates Agent FK *and* the new flat fields."""
+def test_confirm_team_writes_flat_fields(bypass_tenant_filter):
+    """Phase 3 transition: confirm_team still creates Agent row for
+    backward compat with profile_json readers (Phase 4 will migrate
+    those), but TeamMember now carries the runtime data on its own
+    flat fields."""
     project = Project.objects.create(name="P-conf-1")
     conv = Conversation.objects.create(project=project)
     project.main_conversation = conv
     project.save(update_fields=["main_conversation"])
     Requirement.objects.create(conversation=conv, content="x")
-    # team_plan drives confirm_team — single role keeps the test compact.
     project.team_plan = [
         {
             "name": "后端工程师",
@@ -90,15 +92,67 @@ def test_confirm_team_shadow_writes_flat_fields(bypass_tenant_filter):
     members = list(TeamMember.objects.filter(project=project))
     assert len(members) == 1
     tm = members[0]
-    # FK still wired (Phase 1 doesn't drop it)
+    # FK kept during Phase 3 (backward compat); will be null-able after Phase 4
     assert tm.agent_id is not None
-    # AND flat fields populated from the freshly created Agent
-    assert tm.agent_no == tm.agent.agent_no
+    # Flat fields fully populated
+    assert tm.agent_no.startswith(f"Agent-{project.id}-")
     assert tm.agent_name == "后端工程师"
     assert tm.duty == "负责所有后端接口"
-    # template is auto-inferred by _infer_template_from_name; must
-    # at minimum mirror whatever Agent.template settled on.
-    assert tm.template == (tm.agent.template or "")
+    assert tm.template  # _infer_template_from_name returned something
+
+
+@pytest.mark.django_db
+def test_team_member_agent_fk_is_nullable():
+    """Phase 3: a TeamMember can persist with agent=None.
+
+    Phase 4 will rewire the 8+ ``Agent.profile_json`` readers
+    (executor / orchestrator / agent_loader / agent_sync /
+    agent_embedding / hive_toolkit) so confirm_team can finally stop
+    creating Agent rows. This test pins the schema half of Phase 3
+    so the FK relaxation is locked in.
+    """
+    project = Project.objects.create(name="P-nullable-1")
+    tm = TeamMember.objects.create(
+        project=project,
+        agent=None,
+        role="future-runtime-only-role",
+        agent_no="Agent-X-1-future",
+        agent_name="Future Role",
+        duty="Runs without an Agent row",
+        template="frontend-developer",
+    )
+    tm.refresh_from_db()
+    assert tm.agent_id is None
+    assert tm.agent_no == "Agent-X-1-future"
+
+
+@pytest.mark.django_db
+def test_unique_constraint_blocks_duplicate_agent_no_per_project():
+    """Phase 3: the new partial unique constraint replaces the old FK-based
+    unique_together. Same agent_no within a project is disallowed; empty
+    agent_no is allowed multiple times (legacy rows)."""
+    from django.db import IntegrityError
+    project = Project.objects.create(name="P-uc-1")
+    TeamMember.objects.create(
+        project=project, agent=None, role="r", agent_no="Agent-1-1-a",
+    )
+    with pytest.raises(IntegrityError):
+        TeamMember.objects.create(
+            project=project, agent=None, role="r2", agent_no="Agent-1-1-a",
+        )
+
+
+@pytest.mark.django_db
+def test_unique_constraint_allows_multiple_blank_agent_no():
+    """Empty agent_no rows can coexist (no implicit collision during
+    pre-Phase-1 legacy rows that may still carry agent_no='')."""
+    project = Project.objects.create(name="P-uc-2")
+    a1 = Agent.objects.create(name="A1", agent_no="X1", duty="d", detail="d")
+    a2 = Agent.objects.create(name="A2", agent_no="X2", duty="d", detail="d")
+    TeamMember.objects.create(project=project, agent=a1, role="r1")
+    TeamMember.objects.create(project=project, agent=a2, role="r2")
+    # Both rows have agent_no='' (didn't set it); constraint must NOT fire.
+    assert TeamMember.objects.filter(project=project, agent_no="").count() == 2
 
 
 @pytest.mark.django_db

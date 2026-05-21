@@ -486,6 +486,11 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     else ""
                 )
 
+                # Phase 3 transition: still create the Agent row so 8+
+                # downstream readers of ``agent.profile_json`` keep working
+                # (agent_embedding / agent_sync / agent_loader /
+                # orchestration.tasks). Phase 4 will migrate those readers
+                # onto TeamMember and only then can we skip Agent.create.
                 agent = Agent.objects.create(
                     name=role_name,
                     agent_no=agent_no,
@@ -511,11 +516,9 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     tenant=tenant,
                     template=_infer_template_from_name(role_name),
                 )
-
-                # Persona-as-subagent Phase 1: shadow-write Agent fields
-                # onto TeamMember so consumers can transition off the FK
-                # without a data-loss window. Phase 2 will sweep the
-                # `tm.agent.X` callers; Phase 3 will drop the FK.
+                # TeamMember owns the runtime data via flat fields. The
+                # Agent FK is kept transitional, set to NULL once Phase 4
+                # finishes the profile_json migration.
                 tm = TeamMember.objects.create(
                     project=project,
                     agent=agent,

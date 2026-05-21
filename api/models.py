@@ -647,7 +647,14 @@ class TeamMember(models.Model):
         Project, on_delete=models.CASCADE, related_name="team_members"
     )
     agent = models.ForeignKey(
-        Agent, on_delete=models.CASCADE, related_name="assignments"
+        Agent, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="assignments",
+        help_text=(
+            "Legacy FK kept during Phase 3 transition. New rows skip the "
+            "Agent table entirely — runtime data lives in the flat "
+            "agent_no/agent_name/duty/template fields below. Existing rows "
+            "retain their FK so old admin/audit queries keep working."
+        ),
     )
     role = models.CharField(max_length=100, blank=True, verbose_name="Role in project")
     status = models.CharField(
@@ -720,8 +727,17 @@ class TeamMember(models.Model):
     class Meta:
         verbose_name = "Team Member"
         verbose_name_plural = "Team Members"
-        unique_together = ["project", "agent"]
         ordering = ["joined_at"]
+        constraints = [
+            # New natural key once the Agent FK is gone: a project may not
+            # carry the same agent_no twice. Conditional so legacy rows
+            # with empty agent_no (pre-Phase 1 backfill) don't collide.
+            models.UniqueConstraint(
+                fields=["project", "agent_no"],
+                condition=~models.Q(agent_no=""),
+                name="teammember_unique_project_agent_no",
+            ),
+        ]
 
     def __str__(self):
         no = self.agent_no or (self.agent.agent_no if self.agent_id else f"TM#{self.pk}")
