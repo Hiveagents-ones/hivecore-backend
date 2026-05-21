@@ -399,8 +399,13 @@ class IngestTimelineView(APIView):
         metadata: dict,
     ) -> None:
         """Route TimelineEvent into AgentThinking / AgentCollaboration /
-        AgentTaskItem based on event_type."""
-        if not project_id_str or not agent_id:
+        AgentTaskItem based on event_type.
+
+        ``agent_id`` may legitimately be empty for collaboration-style events
+        (the sender ID lives in ``metadata.sender_agent_id`` instead) — the
+        per-branch logic handles that. Only ``project_id_str`` is mandatory.
+        """
+        if not project_id_str:
             return
         try:
             project_id = int(project_id_str)
@@ -415,6 +420,9 @@ class IngestTimelineView(APIView):
         )
 
         if event_type in ("agent_thinking", "thinking"):
+            agent_name = agent_id or metadata.get("agent_name") or ""
+            if not agent_name:
+                return
             content = (
                 metadata.get("thinking_content")
                 or metadata.get("content")
@@ -422,26 +430,32 @@ class IngestTimelineView(APIView):
             )
             _save_agent_thinking(
                 project_id=project_id,
-                agent_name=agent_id,
+                agent_name=agent_name,
                 content=content or "",
                 event_type=metadata.get("thinking_type", "reasoning"),
             )
         elif event_type in ("collaboration_message", "artifact_shared"):
+            sender = metadata.get("sender_agent_id") or agent_id
+            if not sender:
+                return
             content = metadata.get("content") or message or ""
             _save_agent_collaboration(
                 project_id=project_id,
-                agent_name=metadata.get("sender_agent_id") or agent_id,
+                agent_name=sender,
                 content=content,
                 event_type=metadata.get("msg_type", "broadcast"),
             )
         elif event_type in ("task_board", "task_board_updated"):
             tasks = metadata.get("tasks") or []
+            agent_name = agent_id or metadata.get("agent_name") or ""
+            if not agent_name:
+                return
             for t in tasks:
                 if not isinstance(t, dict):
                     continue
                 _save_agent_task_item(
                     project_id=project_id,
-                    agent_name=agent_id,
+                    agent_name=agent_name,
                     task_content=t.get("description", ""),
                     phase=t.get("status", "pending"),
                     progress_percent=100 if t.get("status") == "completed" else 0,
@@ -449,11 +463,14 @@ class IngestTimelineView(APIView):
         elif event_type in ("agent_start", "agent_started"):
             # Treat the agent-start "task" as a thinking-style first message
             # so the agent card has at least one entry before real thoughts arrive.
+            agent_name = agent_id or metadata.get("agent_name") or ""
+            if not agent_name:
+                return
             task = metadata.get("task") or message
             if task:
                 _save_agent_thinking(
                     project_id=project_id,
-                    agent_name=agent_id,
+                    agent_name=agent_name,
                     content=str(task)[:2000],
                     event_type="task_received",
                 )

@@ -91,11 +91,21 @@ class Command(BaseCommand):
             except (TypeError, ValueError):
                 skipped += 1
                 continue
+
+            md = ev.metadata or {}
+
+            # For collaboration_message / artifact_shared, sender lives in
+            # metadata.sender_agent_id — staging history has agentscope_agent_id
+            # blank for 2849/2849 rows. Fall back before skipping.
+            if not agent_id and ev.event_type in (
+                "collaboration_message", "artifact_shared",
+            ):
+                agent_id = md.get("sender_agent_id") or ""
+            if not agent_id:
+                agent_id = md.get("agent_name") or ""
             if not agent_id:
                 skipped += 1
                 continue
-
-            md = ev.metadata or {}
             try:
                 if ev.event_type in ("agent_thinking", "thinking"):
                     _save_agent_thinking(
