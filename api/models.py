@@ -889,6 +889,12 @@ class AgentThinking(models.Model):
 class AgentTaskItem(models.Model):
     """Agent task board items for the detail panel."""
 
+    class Status(models.TextChoices):
+        WAITING = "waiting", "Waiting"
+        WORKING = "working", "Working"
+        DONE = "done", "Done"
+        ERROR = "error", "Error"
+
     # Phase 8: nullable so Phase-5 TeamMembers (agent_id=None) can still
     # have task items dual-written. ``project`` + ``agent_no`` (added
     # below) is the new natural locator.
@@ -910,6 +916,20 @@ class AgentTaskItem(models.Model):
     category = models.CharField(max_length=100, verbose_name="Task category (e.g., A. 项目启动)")
     content = models.TextField(verbose_name="Task item content")
     is_checked = models.BooleanField(default=False, verbose_name="Is checked")
+    # WorkSpace gantt + WorkDetail subtask progress fields.
+    # ``status`` is the precise phase; ``is_checked`` is kept for
+    # backwards-compat and is auto-flipped when status becomes DONE.
+    status = models.CharField(
+        max_length=20, choices=Status.choices, default=Status.WAITING,
+        db_index=True, verbose_name="Task lifecycle status",
+    )
+    progress = models.IntegerField(
+        default=0, verbose_name="Subtask progress (0-100)",
+    )
+    duration_minutes = models.IntegerField(
+        null=True, blank=True, verbose_name="Estimated/elapsed duration in minutes",
+    )
+    started_at = models.DateTimeField(null=True, blank=True)
     order = models.IntegerField(default=0, verbose_name="Display order")
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -952,6 +972,12 @@ class AgentCollaboration(models.Model):
     to_agent = models.ForeignKey(
         Agent, on_delete=models.SET_NULL, null=True, blank=True,
         related_name="received_collaborations", verbose_name="To agent (for sent)"
+    )
+    # WorkSpace Mailbox shows mails by title; the runtime can pass a
+    # title explicitly, otherwise pubsub derives one from content head.
+    title = models.CharField(
+        max_length=200, blank=True, default="",
+        verbose_name="Mail subject for inbox/outbox display",
     )
     content = models.TextField(verbose_name="Message content")
     created_at = models.DateTimeField(auto_now_add=True)

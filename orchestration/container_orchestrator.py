@@ -16065,10 +16065,18 @@ class ContainerOrchestrator:
                 desc = (st.get("description") or "").strip()
                 if not desc:
                     continue
-                tasks_payload.append({
+                # Forward optional fields the planner may have produced
+                # (duration / progress). Missing fields fall through to
+                # pubsub defaults — the dual-write helper treats them
+                # as None and derives sensible values.
+                payload = {
                     "description": desc[:500],
                     "status": "pending",
-                })
+                }
+                est_minutes = st.get("estimated_duration_minutes") or st.get("duration_minutes")
+                if isinstance(est_minutes, (int, float)) and est_minutes > 0:
+                    payload["duration_minutes"] = int(est_minutes)
+                tasks_payload.append(payload)
 
             if not tasks_payload:
                 continue

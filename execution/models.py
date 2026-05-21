@@ -96,6 +96,17 @@ class ExecutionRound(TenantModelMixin):
     passed_requirements = models.IntegerField(default=0, help_text='Number of passed requirements')
     failed_requirements = models.IntegerField(default=0, help_text='Number of failed requirements')
 
+    # WorkSpace WorkDetail "预计耗时/预计费用" — written by Manager when
+    # the TaskGraph is materialized; updated as tasks complete/fail so
+    # the UI can show drift.
+    estimated_duration_ms = models.BigIntegerField(
+        default=0, help_text='Estimated total runtime in milliseconds',
+    )
+    estimated_cost_usd = models.DecimalField(
+        max_digits=10, decimal_places=6, default=0,
+        help_text='Estimated total cost in USD (sum of per-agent estimates)',
+    )
+
     # ============ 用户验收 ============
     USER_ACCEPTANCE_CHOICES = [
         ('pending', 'Pending'),

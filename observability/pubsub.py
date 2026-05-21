@@ -788,16 +788,24 @@ def publish_task_board_event(
             )
 
             # Dual-write: REST snapshot table (AgentTaskItem) so the
-            # RoundTable task panel doesn't lose tasks when user reloads.
-            # Each in-progress / pending task becomes a row; completed
-            # ones flip is_checked=True via the helper's own logic.
+            # RoundTable task panel + WorkSpace gantt don't lose tasks
+            # when user reloads. Each task becomes a row; status /
+            # progress / duration come straight from the runtime payload
+            # when present, so the timeline can render mid-flight states.
             for t in tasks:
+                raw_status = (t.get('status') or 'pending').lower()
+                progress = t.get('progress')
+                if progress is None:
+                    progress = 100 if raw_status == 'completed' else (
+                        50 if raw_status in ('in_progress', 'running') else 0
+                    )
                 _save_agent_task_item(
                     project_id=int(project_id),
                     agent_name=agent_name,
                     task_content=t.get('description', ''),
-                    phase=t.get('status', 'pending'),
-                    progress_percent=100 if t.get('status') == 'completed' else 0,
+                    phase=raw_status,
+                    progress_percent=int(progress),
+                    duration_minutes=t.get('duration_minutes'),
                 )
     except Exception as e:
         logger.debug("[Observability] Failed to save task_board to DB: %s", e)
@@ -967,26 +975,64 @@ def _save_agent_thinking(
         logger.debug("[Observability] Failed to save AgentThinking: %s", e)
 
 
+_PHASE_TO_TASK_STATUS = {
+    'completed': 'done',
+    'finished': 'done',
+    'done': 'done',
+    'failed': 'error',
+    'error': 'error',
+    'errored': 'error',
+    'running': 'working',
+    'executing': 'working',
+    'in_progress': 'working',
+    'working': 'working',
+    'started': 'working',
+}
+
+
+def _derive_task_status(phase: str | None, progress_percent: int) -> str:
+    """Map (phase, progress) to AgentTaskItem.Status.
+
+    phase wins when it maps cleanly; otherwise we fall back to progress.
+    """
+    if phase:
+        mapped = _PHASE_TO_TASK_STATUS.get(phase.lower())
+        if mapped:
+            return mapped
+    if progress_percent >= 100:
+        return 'done'
+    if progress_percent > 0:
+        return 'working'
+    return 'waiting'
+
+
 def _save_agent_task_item(
     project_id: int,
     agent_name: str,
     task_content: str,
     phase: str,
     progress_percent: int,
+    *,
+    status: str | None = None,
+    duration_minutes: int | None = None,
 ) -> None:
-    """Save agent task item to database for task board display.
+    """Save / upsert agent task item for the task board + WorkSpace gantt.
 
     Args:
         project_id: Project ID.
         agent_name: Agent name or agent_no.
         task_content: Current task description.
-        phase: Current execution phase.
-        progress_percent: Progress percentage.
+        phase: Current execution phase (used to derive ``status`` when
+            ``status`` is not given).
+        progress_percent: Progress percentage 0-100.
+        status: Explicit lifecycle status; overrides phase mapping.
+        duration_minutes: Estimated or elapsed duration in minutes.
     """
     if not task_content:
         return
 
     try:
+        from django.utils import timezone
         from django.db.models import Q
         from api.models import AgentTaskItem, TeamMember
 
@@ -1014,45 +1060,82 @@ def _save_agent_task_item(
                     team_member = tm
                     break
 
-        if team_member:
-            # Phase 8: project + agent_no is the new natural key. ``agent``
-            # FK may be NULL for Phase-5 TeamMembers; fall back to the
-            # flat agent_no when locating existing rows / next order.
-            tm_agent_no = team_member.agent_no or (
-                team_member.agent.agent_no if team_member.agent_id else ""
-            )
-            existing = AgentTaskItem.objects.filter(
-                project_id=project_id,
-                content=task_content[:500],
-            ).filter(
-                Q(agent=team_member.agent) if team_member.agent_id
-                else Q(agent_no=tm_agent_no, agent__isnull=True)
-            ).first()
+        if not team_member:
+            return
 
-            if not existing:
-                max_order = AgentTaskItem.objects.filter(
-                    project_id=project_id,
-                ).filter(
-                    Q(agent=team_member.agent) if team_member.agent_id
-                    else Q(agent_no=tm_agent_no, agent__isnull=True)
-                ).order_by('-order').values_list('order', flat=True).first() or 0
+        # Phase 8: project + agent_no is the new natural key. ``agent``
+        # FK may be NULL for Phase-5 TeamMembers; fall back to the
+        # flat agent_no when locating existing rows / next order.
+        tm_agent_no = team_member.agent_no or (
+            team_member.agent.agent_no if team_member.agent_id else ""
+        )
+        owner_filter = (
+            Q(agent=team_member.agent) if team_member.agent_id
+            else Q(agent_no=tm_agent_no, agent__isnull=True)
+        )
 
-                AgentTaskItem.objects.create(
-                    agent=team_member.agent,  # may be None — column now nullable
-                    agent_no=tm_agent_no,
-                    project_id=project_id,
-                    category=phase or 'executing',
-                    content=task_content[:500],
-                    is_checked=progress_percent >= 100,
-                    order=max_order + 1,
-                )
-                logger.debug(
-                    "[Observability] Created AgentTaskItem for agent %s: %s",
-                    agent_name,
-                    task_content[:100],
-                )
+        resolved_status = status or _derive_task_status(phase, progress_percent)
+        resolved_progress = max(0, min(100, int(progress_percent or 0)))
+
+        existing = AgentTaskItem.objects.filter(
+            project_id=project_id,
+            content=task_content[:500],
+        ).filter(owner_filter).first()
+
+        if existing:
+            existing.status = resolved_status
+            existing.progress = resolved_progress
+            existing.is_checked = resolved_status == 'done'
+            if duration_minutes is not None:
+                existing.duration_minutes = duration_minutes
+            if existing.started_at is None and resolved_status in ('working', 'done', 'error'):
+                existing.started_at = timezone.now()
+            existing.save(update_fields=[
+                'status', 'progress', 'is_checked', 'duration_minutes', 'started_at',
+            ])
+            return
+
+        max_order = AgentTaskItem.objects.filter(
+            project_id=project_id,
+        ).filter(owner_filter).order_by('-order').values_list('order', flat=True).first() or 0
+
+        AgentTaskItem.objects.create(
+            agent=team_member.agent,  # may be None — column now nullable
+            agent_no=tm_agent_no,
+            project_id=project_id,
+            category=phase or 'executing',
+            content=task_content[:500],
+            is_checked=resolved_status == 'done',
+            status=resolved_status,
+            progress=resolved_progress,
+            duration_minutes=duration_minutes,
+            started_at=timezone.now() if resolved_status in ('working', 'done', 'error') else None,
+            order=max_order + 1,
+        )
+        logger.debug(
+            "[Observability] Created AgentTaskItem for agent %s: %s",
+            agent_name,
+            task_content[:100],
+        )
     except Exception as e:
         logger.debug("[Observability] Failed to save AgentTaskItem: %s", e)
+
+
+_TITLE_PHASE_PREFIX_RE = re.compile(r'^\[[^\]]+\]\s*')
+
+
+def _derive_collab_title(content: str, max_len: int = 60) -> str:
+    """Best-effort short title from collaboration body.
+
+    Strips a leading "[R1]" / "[consensus_r3]" phase tag so the title
+    surface as the actual subject, then takes the first newline-separated
+    line clipped to ``max_len`` chars.
+    """
+    if not content:
+        return ""
+    stripped = _TITLE_PHASE_PREFIX_RE.sub('', content.strip(), count=1)
+    head = stripped.splitlines()[0] if stripped else ""
+    return head[:max_len].strip()
 
 
 def _save_agent_collaboration(
@@ -1060,6 +1143,8 @@ def _save_agent_collaboration(
     agent_name: str,
     content: str,
     event_type: str,
+    *,
+    title: str | None = None,
 ) -> None:
     """Save agent collaboration to database for collaboration history display.
 
@@ -1068,6 +1153,7 @@ def _save_agent_collaboration(
         agent_name: Agent name or agent_no.
         content: Collaboration message content.
         event_type: Event type (agent_started, agent_completed, agent_error).
+        title: Explicit mail-style subject; falls back to a slice of content.
     """
     if not content:
         return
@@ -1108,6 +1194,7 @@ def _save_agent_collaboration(
             tm_agent_no = team_member.agent_no or (
                 team_member.agent.agent_no if team_member.agent_id else ""
             )
+            resolved_title = (title or _derive_collab_title(content))[:200]
             AgentCollaboration.objects.create(
                 agent=team_member.agent,
                 agent_no=tm_agent_no,
@@ -1115,6 +1202,7 @@ def _save_agent_collaboration(
                 direction=direction,
                 from_agent=None,  # System message
                 to_agent=None,
+                title=resolved_title,
                 content=content[:1000],
             )
             logger.debug(

@@ -453,12 +453,20 @@ class IngestTimelineView(APIView):
             for t in tasks:
                 if not isinstance(t, dict):
                     continue
+                raw_status = (t.get("status") or "pending").lower()
+                progress = t.get("progress")
+                if progress is None:
+                    progress = (
+                        100 if raw_status == "completed"
+                        else 50 if raw_status in ("in_progress", "running") else 0
+                    )
                 _save_agent_task_item(
                     project_id=project_id,
                     agent_name=agent_name,
                     task_content=t.get("description", ""),
-                    phase=t.get("status", "pending"),
-                    progress_percent=100 if t.get("status") == "completed" else 0,
+                    phase=raw_status,
+                    progress_percent=int(progress),
+                    duration_minutes=t.get("duration_minutes"),
                 )
         elif event_type in ("agent_start", "agent_started"):
             # Treat the agent-start "task" as a thinking-style first message
