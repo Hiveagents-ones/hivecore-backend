@@ -328,68 +328,52 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
     def team(self, request, pk=None):
         """Get all team members for a specific project.
 
-        Auto-initializes team from available agents if project has no members.
+        Returns an empty list when the project has no TeamMembers — the
+        caller should send the project through the team-estimator +
+        ``confirm_team`` flow to seed members. Auto-seeding from
+        ``Agent.objects.all()[:6]`` used to live here but it was an
+        unscoped fallback that pulled the first 6 rows across all
+        tenants, so staging projects ended up with 5/6 agents owned by
+        other tenants (see proj#134 audit). The persona-as-subagent
+        direction makes per-project Agent rows obsolete entirely; until
+        that migration lands, an empty round-table page is still better
+        than cross-tenant leakage.
         """
         project = self.get_object()
-
-        # Auto-initialize team if empty
-        if not project.team_members.exists():
-            self._init_team_members(project)
-
         members = project.team_members.all()
         serializer = TeamMemberSerializer(members, many=True)
         return Response(serializer.data)
 
-    def _init_team_members(self, project):
-        """Initialize team members from available agents."""
-        agents = Agent.objects.all()[:6]
-        for agent in agents:
-            TeamMember.objects.create(
-                project=project,
-                agent=agent,
-                role=agent.duty or agent.name,
-                status='Await',
-                time_spent='0mins',
-                cost=0,
-                progress=0,
-                progress_total=100,
-            )
-        project.member_count = project.team_members.count()
-        project.save(update_fields=['member_count'])
-
     @extend_schema(
-        summary="初始化项目团队",
-        description="若项目尚无团队成员，则从可用 Agent 中创建默认团队成员。",
+        summary="初始化项目团队(已弃用)",
+        description=(
+            "历史接口。从 Agent 表自动 seed 团队的逻辑会跨 tenant 拉数据,"
+            "已撤回(详见 proj#134 审计)。请改走 team-estimator + "
+            "confirm_team 流程。空团队会返回 200 + 空列表;已有团队照旧。"
+        ),
         tags=["项目"],
+        deprecated=True,
         responses={200: TeamMemberSerializer(many=True)},
     )
     @action(detail=True, methods=["post"])
     def init_team(self, request, pk=None):
-        """Initialize team members for a project if not already present.
+        """Deprecated no-op.
 
-        This creates default team members from available agents.
-        Useful for projects created before the auto-team feature.
+        Returns the project's current TeamMembers (possibly empty) without
+        seeding anything. Auto-seed from ``Agent.objects.all()[:6]`` was
+        removed because it pulled cross-tenant rows; persona-as-subagent
+        will replace per-project Agent instances entirely.
         """
         project = self.get_object()
-
-        # Check if project already has team members
-        if project.team_members.exists():
-            members = project.team_members.all()
-            serializer = TeamMemberSerializer(members, many=True)
-            return Response({
-                "message": "Team already initialized",
-                "members": serializer.data,
-            })
-
-        # Initialize team using helper method
-        self._init_team_members(project)
-
         members = project.team_members.all()
         serializer = TeamMemberSerializer(members, many=True)
         return Response({
-            "message": f"Team initialized with {members.count()} members",
+            "message": (
+                "init_team is deprecated; use the team-estimator + "
+                "confirm_team flow. Returning current team as-is."
+            ),
             "members": serializer.data,
-        }, status=status.HTTP_201_CREATED)
+        })
 
     @extend_schema(
         summary="确认团队",
