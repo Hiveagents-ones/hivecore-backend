@@ -20546,6 +20546,27 @@ def _read_startup_manifest() -> dict | None:
     except (FileNotFoundError, json.JSONDecodeError):
         pass
 
+    # 4. Per-repo manifests under /workspace/delivery/<repo>/.
+    # Multi-repo projects (frontend + backend split) write the manifest
+    # inside each repo's root, not at /workspace/delivery/ itself.
+    # Without this glob, _preview_keepalive_if_needed falsely reports
+    # "No startup manifest, skipping" and the container drops into the
+    # Standby loop instead of the PreviewKeepAlive consumer — leaving
+    # the PreviewSession stuck on status=building.
+    for fpath in sorted(
+        _glob.glob("/workspace/delivery/*/startup_manifest.json"),
+    ):
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                data = json.loads(f.read())
+            if found_manifest is None:
+                found_manifest = data
+            for svc in data.get("services", []):
+                if svc not in all_services:
+                    all_services.append(svc)
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            continue
+
     if found_manifest is None:
         return None
 

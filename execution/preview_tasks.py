@@ -471,15 +471,25 @@ def _build_caddyfile_body() -> str:
         # Skip legacy sessions without services
         if not services:
             if session.exposed_port:
-                # Legacy single-port session
+                # Legacy single-port session.
+                # ``header_up Host {upstream_hostport}`` rewrites the
+                # Host header to the internal IP:port form so vite 5.4+
+                # preview, Next.js, and any framework that validates
+                # Host against allowedHosts won't 403 the proxied
+                # request.  Without this, only the modern non-legacy
+                # branch (which already had the directive) worked.
                 lines.append(
                     f"    @p{prefix}legacy "
                     f"host p{prefix}.ones.yisuitec.com",
                 )
                 lines.append(f"    handle @p{prefix}legacy {{")
                 lines.append(
-                    f"        reverse_proxy {ip}:{session.exposed_port}",
+                    f"        reverse_proxy {ip}:{session.exposed_port} {{",
                 )
+                lines.append(
+                    "            header_up Host {upstream_hostport}",
+                )
+                lines.append("        }")
                 lines.append("    }")
                 lines.append("")
                 session_count += 1
