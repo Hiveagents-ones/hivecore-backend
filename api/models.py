@@ -860,8 +860,14 @@ class Task(models.Model):
 class AgentThinking(models.Model):
     """Agent thinking process for the detail panel."""
 
+    # Phase 8: nullable for Phase-5 TM compatibility.
     agent = models.ForeignKey(
-        Agent, on_delete=models.CASCADE, related_name="thinkings"
+        Agent, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="thinkings"
+    )
+    agent_no = models.CharField(
+        max_length=64, blank=True, default="", db_index=True,
+        help_text="Runtime agent_no copied from TeamMember.agent_no.",
     )
     project = models.ForeignKey(
         Project, on_delete=models.CASCADE, related_name="agent_thinkings"
@@ -876,14 +882,27 @@ class AgentThinking(models.Model):
         ordering = ["-created_at"]
 
     def __str__(self):
-        return f"{self.agent.agent_no} thinking in {self.project.name}"
+        no = self.agent_no or (self.agent.agent_no if self.agent_id else f"AT#{self.pk}")
+        return f"{no} thinking in {self.project.name}"
 
 
 class AgentTaskItem(models.Model):
     """Agent task board items for the detail panel."""
 
+    # Phase 8: nullable so Phase-5 TeamMembers (agent_id=None) can still
+    # have task items dual-written. ``project`` + ``agent_no`` (added
+    # below) is the new natural locator.
     agent = models.ForeignKey(
-        Agent, on_delete=models.CASCADE, related_name="task_items"
+        Agent, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="task_items",
+    )
+    agent_no = models.CharField(
+        max_length=64, blank=True, default="", db_index=True,
+        help_text=(
+            "Runtime agent_no copied from TeamMember.agent_no so consumers "
+            "can find the task item without joining through the Agent FK "
+            "(which is null for Phase-5 rows)."
+        ),
     )
     project = models.ForeignKey(
         Project, on_delete=models.CASCADE, related_name="agent_task_items"
@@ -900,7 +919,8 @@ class AgentTaskItem(models.Model):
         ordering = ["category", "order"]
 
     def __str__(self):
-        return f"{self.agent.agent_no}: {self.content[:30]}..."
+        no = self.agent_no or (self.agent.agent_no if self.agent_id else f"AT#{self.pk}")
+        return f"{no}: {self.content[:30]}..."
 
 
 class AgentCollaboration(models.Model):
@@ -910,8 +930,14 @@ class AgentCollaboration(models.Model):
         RECEIVED = "received", "Received"
         SENT = "sent", "Sent"
 
+    # Phase 8: nullable for Phase-5 TM compatibility.
     agent = models.ForeignKey(
-        Agent, on_delete=models.CASCADE, related_name="collaborations"
+        Agent, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="collaborations"
+    )
+    agent_no = models.CharField(
+        max_length=64, blank=True, default="", db_index=True,
+        help_text="Runtime agent_no copied from TeamMember.agent_no.",
     )
     project = models.ForeignKey(
         Project, on_delete=models.CASCADE, related_name="agent_collaborations"
@@ -936,7 +962,8 @@ class AgentCollaboration(models.Model):
         ordering = ["created_at"]
 
     def __str__(self):
-        return f"{self.agent.agent_no} {self.direction}: {self.content[:30]}..."
+        no = self.agent_no or (self.agent.agent_no if self.agent_id else f"AC#{self.pk}")
+        return f"{no} {self.direction}: {self.content[:30]}..."
 
 
 class Folder(models.Model):

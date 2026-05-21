@@ -932,15 +932,23 @@ def _save_agent_thinking(
             # De-duplicate consecutive duplicates (best-effort) so backfill
             # of repeated identical TimelineEvent rows doesn't blow up the
             # snapshot. Compare against the most recent row.
+            # Phase 8: agent FK nullable; use agent_no as the natural
+            # per-agent locator for Phase-5 rows.
+            tm_agent_no = team_member.agent_no or (
+                team_member.agent.agent_no if team_member.agent_id else ""
+            )
             last = AgentThinking.objects.filter(
-                agent=team_member.agent,
                 project_id=project_id,
+            ).filter(
+                Q(agent=team_member.agent) if team_member.agent_id
+                else Q(agent_no=tm_agent_no, agent__isnull=True)
             ).order_by('-created_at').first()
             content_clipped = content[:2000]
             if last is not None and last.content == content_clipped:
                 return  # same as last entry — skip
             AgentThinking.objects.create(
                 agent=team_member.agent,
+                agent_no=tm_agent_no,
                 project_id=project_id,
                 content=content_clipped,
             )
@@ -1007,22 +1015,31 @@ def _save_agent_task_item(
                     break
 
         if team_member:
-            # 检查是否已存在相同内容的任务项
+            # Phase 8: project + agent_no is the new natural key. ``agent``
+            # FK may be NULL for Phase-5 TeamMembers; fall back to the
+            # flat agent_no when locating existing rows / next order.
+            tm_agent_no = team_member.agent_no or (
+                team_member.agent.agent_no if team_member.agent_id else ""
+            )
             existing = AgentTaskItem.objects.filter(
-                agent=team_member.agent,
                 project_id=project_id,
                 content=task_content[:500],
+            ).filter(
+                Q(agent=team_member.agent) if team_member.agent_id
+                else Q(agent_no=tm_agent_no, agent__isnull=True)
             ).first()
 
             if not existing:
-                # 获取当前最大 order
                 max_order = AgentTaskItem.objects.filter(
-                    agent=team_member.agent,
                     project_id=project_id,
+                ).filter(
+                    Q(agent=team_member.agent) if team_member.agent_id
+                    else Q(agent_no=tm_agent_no, agent__isnull=True)
                 ).order_by('-order').values_list('order', flat=True).first() or 0
 
                 AgentTaskItem.objects.create(
-                    agent=team_member.agent,
+                    agent=team_member.agent,  # may be None — column now nullable
+                    agent_no=tm_agent_no,
                     project_id=project_id,
                     category=phase or 'executing',
                     content=task_content[:500],
@@ -1087,9 +1104,13 @@ def _save_agent_collaboration(
             # 根据事件类型确定方向
             direction = 'sent' if event_type == 'agent_completed' else 'received'
 
-            # 创建协作记录
+            # Phase 8: agent FK is nullable; mirror agent_no for Phase-5 TMs.
+            tm_agent_no = team_member.agent_no or (
+                team_member.agent.agent_no if team_member.agent_id else ""
+            )
             AgentCollaboration.objects.create(
                 agent=team_member.agent,
+                agent_no=tm_agent_no,
                 project_id=project_id,
                 direction=direction,
                 from_agent=None,  # System message
