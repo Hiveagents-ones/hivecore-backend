@@ -902,10 +902,10 @@ def _save_agent_thinking(
         if not team_member:
             # 尝试模糊匹配
             for tm in TeamMember.objects.select_related('agent').filter(project_id=project_id):
-                if (agent_name.lower() in tm.agent.name.lower() or
-                    tm.agent.name.lower() in agent_name.lower() or
-                    agent_name.lower() in tm.agent.agent_no.lower() or
-                    tm.agent.agent_no.lower() in agent_name.lower()):
+                if (agent_name.lower() in tm.agent_name.lower() or
+                    tm.agent_name.lower() in agent_name.lower() or
+                    agent_name.lower() in tm.agent_no.lower() or
+                    tm.agent_no.lower() in agent_name.lower()):
                     team_member = tm
                     break
 
@@ -999,10 +999,10 @@ def _save_agent_task_item(
         if not team_member:
             # 尝试模糊匹配
             for tm in TeamMember.objects.select_related('agent').filter(project_id=project_id):
-                if (agent_name.lower() in tm.agent.name.lower() or
-                    tm.agent.name.lower() in agent_name.lower() or
-                    agent_name.lower() in tm.agent.agent_no.lower() or
-                    tm.agent.agent_no.lower() in agent_name.lower()):
+                if (agent_name.lower() in tm.agent_name.lower() or
+                    tm.agent_name.lower() in agent_name.lower() or
+                    agent_name.lower() in tm.agent_no.lower() or
+                    tm.agent_no.lower() in agent_name.lower()):
                     team_member = tm
                     break
 
@@ -1076,10 +1076,10 @@ def _save_agent_collaboration(
         if not team_member:
             # 尝试模糊匹配
             for tm in TeamMember.objects.select_related('agent').filter(project_id=project_id):
-                if (agent_name.lower() in tm.agent.name.lower() or
-                    tm.agent.name.lower() in agent_name.lower() or
-                    agent_name.lower() in tm.agent.agent_no.lower() or
-                    tm.agent.agent_no.lower() in agent_name.lower()):
+                if (agent_name.lower() in tm.agent_name.lower() or
+                    tm.agent_name.lower() in agent_name.lower() or
+                    agent_name.lower() in tm.agent_no.lower() or
+                    tm.agent_no.lower() in agent_name.lower()):
                     team_member = tm
                     break
 

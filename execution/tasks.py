@@ -647,11 +647,11 @@ def _patch_task_graph_agent_nos(
     # prefix → list of (agent_no, agent_name) — multiple team members may share prefix
     prefix_map: dict[str, list[tuple[str, str]]] = {}
     for tm in members:
-        if tm.agent and tm.agent.agent_no:
-            prefix = tm.agent.agent_no.split('_')[0]
+        if tm.agent_no:
+            prefix = tm.agent_no.split('_')[0]
             if prefix not in prefix_map:
                 prefix_map[prefix] = []
-            prefix_map[prefix].append((tm.agent.agent_no, tm.agent.name))
+            prefix_map[prefix].append((tm.agent_no, tm.agent_name))
 
     # Track which agent_nos are already assigned (avoid duplicates)
     assigned_nos: set[str] = set()
@@ -662,8 +662,7 @@ def _patch_task_graph_agent_nos(
 
         # Skip if already has a valid agent_no that matches a TeamMember
         if existing_no and any(
-            existing_no == tm.agent.agent_no
-            for tm in members if tm.agent
+            existing_no == tm.agent_no for tm in members if tm.agent_no
         ):
             assigned_nos.add(existing_no)
             continue
@@ -721,21 +720,21 @@ def _update_team_member_db_status(
         ).select_related('agent')
 
         for tm in members:
-            if not tm.agent:
+            if not tm.agent_no:
                 continue
             # Match by agent_no exact, agent_no contains, name match, or role match
             if (
-                tm.agent.agent_no == agent_id or
-                agent_id in (tm.agent.agent_no or '') or
-                (tm.agent.agent_no or '') in agent_id or
-                tm.agent.name == agent_name or
+                tm.agent_no == agent_id or
+                agent_id in tm.agent_no or
+                tm.agent_no in agent_id or
+                tm.agent_name == agent_name or
                 tm.role == agent_name
             ):
                 tm.status = new_status
                 tm.save(update_fields=['status'])
                 logger.info(
                     f"[_update_team_member_db_status] "
-                    f"project={project_id}, agent={tm.agent.agent_no} -> {new_status}"
+                    f"project={project_id}, agent={tm.agent_no} -> {new_status}"
                 )
                 return
 

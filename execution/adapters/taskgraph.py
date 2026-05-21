@@ -495,7 +495,7 @@ class TaskGraphAdapter:
                 profile = AgentSelectionAdapter.build_agent_profile_from_backend(tm.agent)
                 agent_profiles.append((tm, profile))
                 logger.debug(
-                    f"[TaskGraphAdapter] Team member: {tm.agent.name} ({tm.agent.agent_no})"
+                    f"[TaskGraphAdapter] Team member: {tm.agent_name} ({tm.agent_no})"
                 )
             except Exception as e:
                 logger.warning(f"[TaskGraphAdapter] Failed to build profile for {tm.agent.id}: {e}")
