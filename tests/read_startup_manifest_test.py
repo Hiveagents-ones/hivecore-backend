@@ -120,6 +120,23 @@ class TestReadStartupManifest:
         names = sorted(s["name"] for s in m["services"])
         assert names == ["api", "legacy"]
 
+    def test_single_repo_layout_directly_under_workspace(self, fake_workspace):
+        # Project 714 shape: /workspace/<repo>/startup_manifest.json
+        # (no /workspace/delivery/ wrapper at all).
+        _write(
+            str(fake_workspace / "frontend" / "startup_manifest.json"),
+            {
+                "project_type": "frontend",
+                "services": [{"name": "weather", "port": 3000}],
+            },
+        )
+        m = _read_manifest()
+        assert m is not None, (
+            "single-repo layout under /workspace/<repo>/ must be picked up — "
+            "this was the 714 regression"
+        )
+        assert m["services"] == [{"name": "weather", "port": 3000}]
+
     def test_per_repo_manifest_with_broken_json_does_not_block(self, fake_workspace):
         # One broken manifest must not prevent the other from loading.
         good_path = fake_workspace / "delivery" / "frontend" / "startup_manifest.json"

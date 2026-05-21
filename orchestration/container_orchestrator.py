@@ -20546,26 +20546,38 @@ def _read_startup_manifest() -> dict | None:
     except (FileNotFoundError, json.JSONDecodeError):
         pass
 
-    # 4. Per-repo manifests under /workspace/delivery/<repo>/.
-    # Multi-repo projects (frontend + backend split) write the manifest
-    # inside each repo's root, not at /workspace/delivery/ itself.
+    # 4. Per-repo manifests at any depth under /workspace/.
+    # Observed layouts in production:
+    #   - /workspace/delivery/<repo>/startup_manifest.json
+    #     (multi-repo projects with the delivery clone — project 731)
+    #   - /workspace/<repo>/startup_manifest.json
+    #     (single-repo projects checked out directly — project 714)
     # Without this glob, _preview_keepalive_if_needed falsely reports
     # "No startup manifest, skipping" and the container drops into the
     # Standby loop instead of the PreviewKeepAlive consumer — leaving
     # the PreviewSession stuck on status=building.
-    for fpath in sorted(
-        _glob.glob("/workspace/delivery/*/startup_manifest.json"),
-    ):
-        try:
-            with open(fpath, "r", encoding="utf-8") as f:
-                data = json.loads(f.read())
-            if found_manifest is None:
-                found_manifest = data
-            for svc in data.get("services", []):
-                if svc not in all_services:
-                    all_services.append(svc)
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
-            continue
+    # We probe one and two levels deep; node_modules / .git / _logs
+    # do not contain startup_manifest.json, so spurious hits are nil.
+    extra_globs = [
+        "/workspace/*/startup_manifest.json",
+        "/workspace/*/*/startup_manifest.json",
+    ]
+    seen_paths = {legacy_path, delivery_manifest}
+    for pattern in extra_globs:
+        for fpath in sorted(_glob.glob(pattern)):
+            if fpath in seen_paths:
+                continue
+            seen_paths.add(fpath)
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    data = json.loads(f.read())
+                if found_manifest is None:
+                    found_manifest = data
+                for svc in data.get("services", []):
+                    if svc not in all_services:
+                        all_services.append(svc)
+            except (FileNotFoundError, json.JSONDecodeError, OSError):
+                continue
 
     if found_manifest is None:
         return None
