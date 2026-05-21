@@ -580,12 +580,13 @@ def _sync_team_members_from_taskgraph(
     if not taskgraph_agents:
         return
 
-    # Get existing team members' agent_nos
-    existing_agent_nos = set(
-        TeamMember.objects.filter(project_id=project_id)
-        .select_related('agent')
-        .values_list('agent__agent_no', flat=True)
-    )
+    # Phase 5: read flat agent_no off TeamMember; FK fallback handles
+    # rows backfilled by 0057 that may carry agent_no='' transiently.
+    existing_agent_nos = set()
+    for tm in TeamMember.objects.filter(project_id=project_id).select_related('agent'):
+        no = tm.agent_no or (tm.agent.agent_no if tm.agent_id else '')
+        if no:
+            existing_agent_nos.add(no)
 
     synced = 0
     for tg_agent in taskgraph_agents:
@@ -594,20 +595,21 @@ def _sync_team_members_from_taskgraph(
         if agent_no in existing_agent_nos:
             continue
 
-        # Exact match only — no prefix/fuzzy matching
-        backend_agent = Agent.objects.filter(agent_no=agent_no).first()
-        if not backend_agent:
-            logger.info(
-                f"[_sync_team_members] No Agent with agent_no={agent_no}, "
-                f"skipping (will not create spurious TeamMember)"
-            )
-            continue
-
+        # Phase 5: no longer require an Agent row to attach. The taskgraph
+        # may emit an agent_no that wasn't in confirm_team's team_plan
+        # (LLM hallucinated a new role); create a runtime-only TeamMember
+        # with the flat fields populated from the taskgraph entry.
+        backend_agent = Agent.objects.filter(agent_no=agent_no).first()  # legacy catalog
         TeamMember.objects.create(
             project_id=project_id,
-            agent=backend_agent,
+            agent=backend_agent,  # may be None — runtime-only TM
             role=tg_agent['agent_name'],
             status='Await',
+            agent_no=agent_no,
+            agent_name=tg_agent['agent_name'],
+            duty=(backend_agent.duty if backend_agent else '') or tg_agent['agent_name'],
+            template=(backend_agent.template if backend_agent else '') or '',
+            source_type='metaso',
         )
         synced += 1
         existing_agent_nos.add(agent_no)

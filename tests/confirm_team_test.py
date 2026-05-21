@@ -81,7 +81,7 @@ def test_confirm_team_creates_agents_from_team_plan():
     assert resp.status_code == 200, resp.content
     project.refresh_from_db()
     assert project.team_members.count() == 2
-    names = sorted(tm.agent.name for tm in project.team_members.all())
+    names = sorted(tm.agent_name for tm in project.team_members.all())
     assert names == ["前端工程师", "后端工程师"]
 
 
@@ -104,8 +104,8 @@ def test_confirm_team_falls_back_to_generic_role_when_team_plan_empty():
     project.refresh_from_db()
     assert project.team_members.count() == 1
     only = project.team_members.first()
-    assert only.agent.name == "通用工程师"
-    assigned = only.agent.profile_json.get("assigned_requirements", [])
+    assert only.agent_name == "通用工程师"
+    assigned = only.profile_json.get("assigned_requirements", [])
     assert sorted(assigned) == sorted([str(req1.id), str(req2.id)])
 
 

@@ -486,20 +486,34 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     else ""
                 )
 
-                # Phase 3 transition: still create the Agent row so 8+
-                # downstream readers of ``agent.profile_json`` keep working
-                # (agent_embedding / agent_sync / agent_loader /
-                # orchestration.tasks). Phase 4 will migrate those readers
-                # onto TeamMember and only then can we skip Agent.create.
-                agent = Agent.objects.create(
-                    name=role_name,
+                # Phase 5: no per-project Agent row. All runtime data
+                # (agent_no / agent_name / duty / template /
+                # runtime_agent_id / source_type / knowledge_collection /
+                # tags / domains / profile_json) lives on TeamMember
+                # directly. The agent FK stays NULL — production round
+                # paths (observability / orchestration / agent_sync /
+                # consensus) were migrated in Phase 1-4 to read off the
+                # flat fields. Admin/CLI paths that still take an Agent
+                # param (agent_loader.load_agent / agent_embedding /
+                # hive_toolkit) get None for new projects; Phase 6 will
+                # migrate their signatures.
+                template = _infer_template_from_name(role_name)
+                tm = TeamMember.objects.create(
+                    project=project,
+                    agent=None,
+                    role=role_name,
+                    persona=role_persona,
+                    status=TeamMember.MemberStatus.AWAIT,
                     agent_no=agent_no,
+                    agent_name=role_name,
                     duty=role_brief,
-                    detail=role_brief,
-                    source_type=Agent.SourceType.METASO,
+                    template=template,
                     runtime_agent_id=runtime_id,
+                    source_type="metaso",
                     knowledge_collection=runtime_id.replace("-", "_"),
                     knowledge_initialized=False,
+                    tags=[],
+                    domains=[],
                     profile_json={
                         "tags": [],
                         "domains": [],
@@ -511,34 +525,6 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                         "skills_search_queries": [],
                         "skill_ids": [],
                     },
-                    tags=[],
-                    domains=[],
-                    tenant=tenant,
-                    template=_infer_template_from_name(role_name),
-                )
-                # TeamMember owns the runtime data via flat fields.
-                # Phase 4: also write profile_json / runtime_agent_id /
-                # source_type / knowledge_collection / tags / domains so
-                # the 8 downstream services can stop joining through the
-                # Agent FK. The FK is kept transitional until those
-                # services finish migrating.
-                tm = TeamMember.objects.create(
-                    project=project,
-                    agent=agent,
-                    role=role_name,
-                    persona=role_persona,
-                    status=TeamMember.MemberStatus.AWAIT,
-                    agent_no=agent.agent_no,
-                    agent_name=agent.name,
-                    duty=agent.duty,
-                    template=agent.template or "",
-                    runtime_agent_id=agent.runtime_agent_id or "",
-                    source_type=agent.source_type or "metaso",
-                    knowledge_collection=agent.knowledge_collection or "",
-                    knowledge_initialized=bool(agent.knowledge_initialized),
-                    tags=list(agent.tags or []),
-                    domains=list(agent.domains or []),
-                    profile_json=dict(agent.profile_json or {}),
                 )
                 team_members.append(tm)
 

@@ -66,10 +66,7 @@ def test_teammember_flat_fields_persist_on_create():
 
 @pytest.mark.django_db
 def test_confirm_team_writes_flat_fields(bypass_tenant_filter):
-    """Phase 3 transition: confirm_team still creates Agent row for
-    backward compat with profile_json readers (Phase 4 will migrate
-    those), but TeamMember now carries the runtime data on its own
-    flat fields."""
+    """Phase 5: confirm_team writes TeamMember directly, no Agent row."""
     project = Project.objects.create(name="P-conf-1")
     conv = Conversation.objects.create(project=project)
     project.main_conversation = conv
@@ -85,20 +82,28 @@ def test_confirm_team_writes_flat_fields(bypass_tenant_filter):
     ]
     project.save(update_fields=["team_plan"])
 
+    before_agents = Agent.objects.count()
     client = APIClient()
     resp = client.post(f"/api/v1/projects/{project.id}/confirm-team/")
     assert resp.status_code == 200, resp.content
+    # Phase 5: no Agent rows added
+    assert Agent.objects.count() == before_agents
 
     members = list(TeamMember.objects.filter(project=project))
     assert len(members) == 1
     tm = members[0]
-    # FK kept during Phase 3 (backward compat); will be null-able after Phase 4
-    assert tm.agent_id is not None
+    # FK is null — runtime data lives entirely on TeamMember
+    assert tm.agent_id is None
     # Flat fields fully populated
     assert tm.agent_no.startswith(f"Agent-{project.id}-")
     assert tm.agent_name == "后端工程师"
     assert tm.duty == "负责所有后端接口"
     assert tm.template  # _infer_template_from_name returned something
+    # Phase 4 fields also populated
+    assert tm.runtime_agent_id.startswith("metaso_")
+    assert tm.source_type == "metaso"
+    assert tm.knowledge_collection.startswith("metaso_")
+    assert "assigned_requirements" in tm.profile_json
 
 
 @pytest.mark.django_db
