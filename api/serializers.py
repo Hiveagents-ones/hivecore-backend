@@ -199,19 +199,35 @@ class ConversationListSerializer(serializers.ModelSerializer):
 class TeamMemberSerializer(serializers.ModelSerializer):
     """Serializer for TeamMember model.
 
-    Persona-as-subagent Phase 1: the legacy nested ``agent`` block is
-    kept for backward compatibility with existing frontend code that
-    reads ``member.agent.agent_no`` / ``.name`` / ``.duty``. New flat
-    fields (``agent_no``, ``agent_name``, ``duty``, ``template``) live
-    on TeamMember itself and are populated by ``confirm_team`` alongside
-    the Agent row. Once Phase 2 migrates the frontend / backend reads,
-    Phase 3 drops the FK and the nested block.
+    Persona-as-subagent Phase 5+: the legacy nested ``agent`` block is
+    synthesized from TeamMember flat fields when the Agent FK is null
+    (the new default since confirm_team stopped creating Agent rows).
+    Consumers that still read ``member.agent.agent_no`` / ``.name`` /
+    ``.duty`` (e.g. bundled container_orchestrator's profile builder
+    in older bundles) keep working without a code change. Frontend
+    + new backend code should read the flat fields directly.
     """
 
-    agent = AgentListSerializer(read_only=True)
+    agent = serializers.SerializerMethodField()
     agent_id = serializers.PrimaryKeyRelatedField(
-        queryset=Agent.objects.all(), source="agent", write_only=True
+        queryset=Agent.objects.all(), source="agent", write_only=True,
+        required=False, allow_null=True,
     )
+
+    def get_agent(self, obj):
+        """Emit a nested agent block. Synthesized from flat fields when
+        the FK is null so legacy consumers keep working."""
+        if obj.agent_id is not None and obj.agent is not None:
+            return AgentListSerializer(obj.agent).data
+        # Phase 5: FK is null → build a synthetic block from flat fields.
+        return {
+            "id": None,
+            "name": obj.agent_name or obj.role or "",
+            "agent_no": obj.agent_no or "",
+            "duty": obj.duty or "",
+            "avatar": "",
+            "cost_per_min": "0.00",
+        }
     project_id = serializers.PrimaryKeyRelatedField(
         queryset=Project.objects.all(), source="project", write_only=True
     )
