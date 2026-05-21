@@ -35,6 +35,9 @@ def fake_orch():
     orch._publish_round4_task_items = (
         ContainerOrchestrator._publish_round4_task_items.__get__(orch)
     )
+    orch._publish_consensus_collab = (
+        ContainerOrchestrator._publish_consensus_collab.__get__(orch)
+    )
     return orch
 
 
@@ -178,3 +181,133 @@ async def test_publish_tasks_noop_on_empty_input(fake_orch):
     await fake_orch._publish_round4_task_items(None)
     await fake_orch._publish_round4_task_items({})
     assert fake_orch.api_client.ingest_timeline_event.await_count == 0
+
+
+# ── _publish_consensus_collab(R1/R2/R3 collaboration ingest)──────
+
+
+@pytest.mark.asyncio
+async def test_publish_collab_emits_r1_with_phase_tag(fake_orch):
+    await fake_orch._publish_consensus_collab(
+        phase="consensus_r1",
+        msg_type="consensus_round1",
+        round_index=1,
+        sender_agent_id="Agent-42-1-aaa",
+        sender_role="BackendAgent",
+        content="建议用 Express + PostgreSQL 做后端,前端 React。",
+    )
+
+    calls = fake_orch.api_client.ingest_timeline_event.await_args_list
+    assert len(calls) == 1
+    c = calls[0]
+    assert c.kwargs["event_type"] == "collaboration_message"
+    assert c.kwargs["project_id"] == "42"
+    assert c.kwargs["agent_id"] == "Agent-42-1-aaa"
+    md = c.kwargs["metadata"]
+    assert md["phase"] == "consensus_r1"
+    assert md["msg_type"] == "consensus_round1"
+    assert md["round_index"] == 1
+    assert md["sender_agent_id"] == "Agent-42-1-aaa"
+    assert md["sender_role"] == "BackendAgent"
+    assert md["execution_round_id"] == "round-uuid-7"
+    assert "Express" in md["content"]
+
+
+@pytest.mark.asyncio
+async def test_publish_collab_emits_r2_for_manager(fake_orch):
+    await fake_orch._publish_consensus_collab(
+        phase="consensus_r2",
+        msg_type="consensus_manager",
+        round_index=2,
+        sender_agent_id="manager",
+        sender_role="Manager",
+        content='{"has_conflicts": false, "consensus": {"repos": []}}',
+    )
+
+    c = fake_orch.api_client.ingest_timeline_event.await_args_list[0]
+    md = c.kwargs["metadata"]
+    assert md["phase"] == "consensus_r2"
+    assert md["sender_agent_id"] == "manager"
+    assert md["round_index"] == 2
+
+
+@pytest.mark.asyncio
+async def test_publish_collab_emits_r3_final_for_manager(fake_orch):
+    await fake_orch._publish_consensus_collab(
+        phase="consensus_r3_final",
+        msg_type="consensus_final",
+        round_index=3,
+        sender_agent_id="manager",
+        sender_role="Manager",
+        content='{"repos": [{"name": "frontend"}]}',
+    )
+
+    c = fake_orch.api_client.ingest_timeline_event.await_args_list[0]
+    assert c.kwargs["metadata"]["phase"] == "consensus_r3_final"
+    assert c.kwargs["metadata"]["msg_type"] == "consensus_final"
+
+
+@pytest.mark.asyncio
+async def test_publish_collab_truncates_long_content(fake_orch):
+    long_text = "x" * 20000
+    await fake_orch._publish_consensus_collab(
+        phase="consensus_r1",
+        msg_type="consensus_round1",
+        round_index=1,
+        sender_agent_id="a",
+        sender_role="r",
+        content=long_text,
+    )
+    c = fake_orch.api_client.ingest_timeline_event.await_args_list[0]
+    assert len(c.kwargs["message"]) <= 500
+    assert len(c.kwargs["metadata"]["content"]) <= 8000
+
+
+@pytest.mark.asyncio
+async def test_publish_collab_skipped_when_no_content(fake_orch):
+    await fake_orch._publish_consensus_collab(
+        phase="consensus_r1",
+        msg_type="consensus_round1",
+        round_index=1,
+        sender_agent_id="a",
+        sender_role="r",
+        content="",
+    )
+    assert fake_orch.api_client.ingest_timeline_event.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_publish_collab_skipped_when_no_project_id(fake_orch):
+    fake_orch.project_id = ""
+    await fake_orch._publish_consensus_collab(
+        phase="consensus_r1",
+        msg_type="consensus_round1",
+        round_index=1,
+        sender_agent_id="a",
+        sender_role="r",
+        content="hello",
+    )
+    assert fake_orch.api_client.ingest_timeline_event.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_publish_collab_swallows_ingest_failures(fake_orch):
+    # Helper must never raise — the consensus loop survives ingest errors.
+    fake_orch.api_client.ingest_timeline_event = AsyncMock(
+        side_effect=RuntimeError("ingest down"),
+    )
+    fake_orch._publish_consensus_collab = (
+        __import__(
+            "orchestration.container_orchestrator",
+            fromlist=["ContainerOrchestrator"],
+        ).ContainerOrchestrator._publish_consensus_collab.__get__(fake_orch)
+    )
+    # Should not raise.
+    await fake_orch._publish_consensus_collab(
+        phase="consensus_r1",
+        msg_type="consensus_round1",
+        round_index=1,
+        sender_agent_id="a",
+        sender_role="r",
+        content="hello",
+    )

@@ -12944,6 +12944,14 @@ class ContainerOrchestrator:
                     msg_type="consensus_round1",
                     content=text[:500],
                 )
+                await self._publish_consensus_collab(
+                    phase="consensus_r1",
+                    msg_type="consensus_round1",
+                    round_index=1,
+                    sender_agent_id=aid,
+                    sender_role=role,
+                    content=text,
+                )
             return aid, role, text
 
         # Round 1 with retry — LLM calls may fail transiently (429,
@@ -13376,6 +13384,17 @@ class ContainerOrchestrator:
                     manager_data, ensure_ascii=False,
                 )[:500] if manager_data else "",
             )
+            if manager_data:
+                await self._publish_consensus_collab(
+                    phase="consensus_r2",
+                    msg_type="consensus_manager",
+                    round_index=2,
+                    sender_agent_id="manager",
+                    sender_role="Manager",
+                    content=json.dumps(
+                        manager_data, ensure_ascii=False,
+                    ),
+                )
 
             if not manager_data:
                 logger.warning(
@@ -13434,6 +13453,14 @@ class ContainerOrchestrator:
                         msg_type="consensus_round3",
                         content=text[:500],
                     )
+                    await self._publish_consensus_collab(
+                        phase="consensus_r3",
+                        msg_type="consensus_round3",
+                        round_index=3,
+                        sender_agent_id=aid,
+                        sender_role=role,
+                        content=text,
+                    )
                 return aid, role, text
 
             round3_results = await asyncio.gather(
@@ -13465,6 +13492,17 @@ class ContainerOrchestrator:
                     final_data, ensure_ascii=False,
                 )[:500] if final_data else "",
             )
+            if final_data:
+                await self._publish_consensus_collab(
+                    phase="consensus_r3_final",
+                    msg_type="consensus_final",
+                    round_index=3,
+                    sender_agent_id="manager",
+                    sender_role="Manager",
+                    content=json.dumps(
+                        final_data, ensure_ascii=False,
+                    ),
+                )
 
             consensus = None
             if final_data:
@@ -13509,6 +13547,17 @@ class ContainerOrchestrator:
                     consensus, ensure_ascii=False,
                 )[:500] if consensus else "",
             )
+            if consensus:
+                await self._publish_consensus_collab(
+                    phase="consensus_r3_final",
+                    msg_type="consensus_final",
+                    round_index=3,
+                    sender_agent_id="manager",
+                    sender_role="Manager",
+                    content=json.dumps(
+                        consensus, ensure_ascii=False,
+                    ),
+                )
 
         # ── Unified null-consensus retry ──────────────────────────
         # Both has_conflicts paths converge here.  If consensus is
@@ -15788,6 +15837,78 @@ class ContainerOrchestrator:
             )
 
         return consensus, agent_plans_data or None
+
+    async def _publish_consensus_collab(
+        self,
+        *,
+        phase: str,
+        msg_type: str,
+        round_index: int,
+        sender_agent_id: str,
+        sender_role: str,
+        content: str,
+    ) -> None:
+        """Persist one round-table collaboration message.
+
+        Routes through ``IngestTimelineView`` so the message lands in
+        ``TimelineEvent`` (metadata.phase keeps the consensus stage tag)
+        and is forwarded by ``_dual_write_snapshot`` to
+        ``AgentCollaboration`` for the per-agent round-table card.
+
+        R1 / R2 / R3 三阶段在 SSE 推送旁调用本 helper, 让 round 结束后
+        前端仍能从 ``/api/v1/observability/timeline/?event_type=
+        collaboration_message`` 按 metadata.phase 回放讨论内容. SSE 是
+        transient(无 backfill), 本路径才是历史录像.
+
+        Failures are swallowed — the consensus loop must keep running
+        even if ingest is unreachable.
+
+        Args:
+            phase (`str`):
+                Round-table phase tag. One of ``consensus_r1`` /
+                ``consensus_r2`` / ``consensus_r3`` /
+                ``consensus_r3_final``.
+            msg_type (`str`):
+                Message subtype mirroring SSE ``on_collaboration`` —
+                ``consensus_round1`` / ``consensus_manager`` /
+                ``consensus_round3`` / ``consensus_final``.
+            round_index (`int`):
+                Logical round index 1..3 used for client-side
+                grouping.
+            sender_agent_id (`str`):
+                Agent runtime id or the literal ``"manager"`` for
+                Manager synthesis turns.
+            sender_role (`str`):
+                Human-readable role label (e.g. ``"BackendAgent"`` /
+                ``"Manager"``).
+            content (`str`):
+                Full LLM response text. Stored in ``metadata.content``
+                (truncated to 8000 chars) plus ``message`` (truncated
+                to 500).
+        """
+        if not self.project_id or not content:
+            return
+        try:
+            await self.api_client.ingest_timeline_event(
+                event_type="collaboration_message",
+                project_id=str(self.project_id),
+                agent_id=sender_agent_id,
+                message=content[:500],
+                metadata={
+                    "sender_agent_id": sender_agent_id,
+                    "sender_role": sender_role,
+                    "content": content[:8000],
+                    "msg_type": msg_type,
+                    "phase": phase,
+                    "round_index": round_index,
+                    "execution_round_id": self.execution_round_id,
+                },
+            )
+        except Exception:
+            logger.debug(
+                "[Consensus] collab ingest failed phase=%s sender=%s",
+                phase, sender_agent_id, exc_info=True,
+            )
 
     async def _publish_consensus_decisions(self, consensus: dict | None) -> None:
         """Push the R3 consensus dict into Django ProjectDecision rows.
