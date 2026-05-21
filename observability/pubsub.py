@@ -1105,6 +1105,107 @@ def _save_agent_collaboration(
         logger.debug("[Observability] Failed to save AgentCollaboration: %s", e)
 
 
+def _save_project_decision(
+    project_id: int,
+    category: str,
+    key: str,
+    value: str,
+    description: str = "",
+    made_by_agent_name: str = "",
+    round_index: int = 0,
+    execution_round_id: str | None = None,
+) -> None:
+    """Persist a ProjectDecision row produced by the round-table R2/R3 consensus.
+
+    Idempotent: if an active decision with the same (project, category, key)
+    already exists with the same value, the call is a no-op; if the value
+    changed, the existing row is superseded and a new active row is created.
+
+    Args:
+        project_id (`int`):
+            Django Project pk.
+        category (`str`):
+            One of ProjectDecision.Category choices
+            (tech_stack / architecture / file_structure / api_design /
+            component / constraint / dependency / tooling). Invalid values
+            are dropped via the broad except.
+        key (`str`):
+            Decision key (e.g. ``repo:frontend``).
+        value (`str`):
+            Decision value (e.g. ``Vue 3``).
+        description (`str`, optional):
+            Human-readable rationale.
+        made_by_agent_name (`str`, optional):
+            Agent name string; used for FK lookup and preserved as text.
+        round_index (`int`, optional):
+            R1/R2/R3/R4 sub-round index when the decision was emitted.
+        execution_round_id (`str | None`, optional):
+            ExecutionRound UUID for FK link.
+    """
+    if not category or not key or not value:
+        return
+
+    try:
+        from api.models import Agent, ProjectDecision
+        from execution.models import ExecutionRound
+
+        agent = None
+        if made_by_agent_name:
+            agent = Agent.objects.filter(name=made_by_agent_name).first()
+
+        execution_round = None
+        if execution_round_id:
+            try:
+                execution_round = ExecutionRound.objects.filter(
+                    id=execution_round_id
+                ).first()
+            except (ValueError, TypeError):
+                pass
+
+        key_clipped = str(key)[:200]
+        value_clipped = str(value)
+        existing = ProjectDecision.objects.filter(
+            project_id=project_id,
+            category=category,
+            key=key_clipped,
+            is_active=True,
+        ).first()
+
+        if existing and existing.value == value_clipped:
+            return
+
+        # Drop the old active flag BEFORE inserting the new row — the
+        # UniqueConstraint (project, category, key) is filtered on
+        # ``is_active=True`` and would otherwise reject the insert.
+        if existing:
+            existing.is_active = False
+            existing.save(update_fields=["is_active", "updated_at"])
+
+        new_decision = ProjectDecision.objects.create(
+            project_id=project_id,
+            execution_round=execution_round,
+            category=category,
+            key=key_clipped,
+            value=value_clipped,
+            description=description or "",
+            made_by_agent=agent,
+            made_by_agent_name=made_by_agent_name or "",
+            round_index=round_index,
+        )
+        if existing:
+            existing.superseded_by = new_decision
+            existing.save(update_fields=["superseded_by", "updated_at"])
+
+        logger.debug(
+            "[Observability] Created ProjectDecision %s:%s = %s",
+            category,
+            key_clipped,
+            value_clipped[:50],
+        )
+    except Exception as e:
+        logger.debug("[Observability] Failed to save ProjectDecision: %s", e)
+
+
 def publish_round_completed(
     execution_round_id: str,
     tenant_id: str,

@@ -411,6 +411,7 @@ class IngestTimelineView(APIView):
             _save_agent_thinking,
             _save_agent_collaboration,
             _save_agent_task_item,
+            _save_project_decision,
         )
 
         if event_type in ("agent_thinking", "thinking"):
@@ -456,6 +457,22 @@ class IngestTimelineView(APIView):
                     content=str(task)[:2000],
                     event_type="task_received",
                 )
+        elif event_type == "decision":
+            # R2/R3 圆桌共识产出的决策。metadata 形状:
+            #   {category, key, value, description?, round_index?,
+            #    execution_round_id?, made_by_agent_name?}
+            _save_project_decision(
+                project_id=project_id,
+                category=metadata.get("category", ""),
+                key=metadata.get("key", ""),
+                value=metadata.get("value", "") or message or "",
+                description=metadata.get("description", ""),
+                made_by_agent_name=(
+                    metadata.get("made_by_agent_name") or agent_id
+                ),
+                round_index=int(metadata.get("round_index", 0) or 0),
+                execution_round_id=metadata.get("execution_round_id"),
+            )
 
     def _publish_sse(self, tenant, event_type, data):
         try:
