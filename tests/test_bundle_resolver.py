@@ -15,6 +15,11 @@ class BundleResolverTest(TestCase):
     """Priority: per-round pin → production current → env → empty."""
 
     def setUp(self):
+        # Migration 0018_bundle_release seeds 'v125.0' (production,
+        # is_current=True) and 'v119.3' (beta, is_current=False). Tests
+        # construct their own fixtures, so wipe the seed first to avoid
+        # version / partial-unique collisions.
+        BundleRelease.objects.all().delete()
         self.tenant = Tenant.objects.create(name='t-bundle-test')
         self.project = Project.objects.create(
             tenant=self.tenant, name='p', description='',
@@ -85,12 +90,44 @@ class BundleResolverTest(TestCase):
             'v119.3', BundleRelease.Tier.BETA, is_current=False,
         )
         with patch.dict(os.environ, {'CODE_BUNDLE_URL': 'https://env.tar.gz'}):
+            os.environ.pop('BUNDLE_DEFAULT_TIER', None)
             url = resolve_bundle_url(str(self.er.id))
         self.assertEqual(url, 'https://env.tar.gz')
+
+    def test_env_default_tier_beta_picks_beta_current(self):
+        # Staging deploy: BUNDLE_DEFAULT_TIER=beta lets the resolver
+        # pick up beta-tier current bundle without a per-round pin.
+        beta = self._make_release(
+            'vBeta-abc', BundleRelease.Tier.BETA, is_current=True,
+        )
+        # A production-current bundle also exists; resolver must prefer
+        # the env-selected tier (beta) over hardcoded production.
+        self._make_release(
+            'v125.0', BundleRelease.Tier.PRODUCTION, is_current=True,
+        )
+        with patch.dict(os.environ, {'BUNDLE_DEFAULT_TIER': 'beta'}):
+            url = resolve_bundle_url(str(self.er.id))
+        self.assertEqual(url, beta.url)
+
+    def test_env_default_tier_blank_falls_back_to_production(self):
+        # Empty env var means "no override" — keep production default.
+        prod = self._make_release(
+            'v125.0', BundleRelease.Tier.PRODUCTION, is_current=True,
+        )
+        self._make_release(
+            'vBeta-xyz', BundleRelease.Tier.BETA, is_current=True,
+        )
+        with patch.dict(os.environ, {'BUNDLE_DEFAULT_TIER': ''}):
+            url = resolve_bundle_url(str(self.er.id))
+        self.assertEqual(url, prod.url)
 
 
 class BundleReleasePromoteTest(TestCase):
     """BundleRelease.promote() atomically demotes existing current row."""
+
+    def setUp(self):
+        # Wipe migration 0018 seed (see BundleResolverTest.setUp).
+        BundleRelease.objects.all().delete()
 
     def test_promote_demotes_existing_current(self):
         old = BundleRelease.objects.create(
