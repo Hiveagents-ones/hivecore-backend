@@ -379,10 +379,15 @@ class AgentTaskItemSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "agent",
+            "agent_no",
             "project",
             "category",
             "content",
             "is_checked",
+            "status",
+            "progress",
+            "duration_minutes",
+            "started_at",
             "order",
             "created_at",
         ]
@@ -400,12 +405,14 @@ class AgentCollaborationSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "agent",
+            "agent_no",
             "project",
             "direction",
             "from_agent",
             "from_agent_detail",
             "to_agent",
             "to_agent_detail",
+            "title",
             "content",
             "created_at",
         ]

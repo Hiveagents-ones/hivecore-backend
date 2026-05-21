@@ -104,6 +104,9 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
             'user_accepted_at',
             # Delivery manifest
             'delivery_manifest',
+            # WorkSpace WorkDetail stats — Manager 写入的预估
+            'estimated_duration_ms',
+            'estimated_cost_usd',
             'created_at',
             'updated_at',
         ]
