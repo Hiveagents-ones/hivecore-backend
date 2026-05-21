@@ -13965,6 +13965,17 @@ class ContainerOrchestrator:
                 "Consensus: failed to write spec files: %s", exc,
             )
 
+        # P0-A: persist consensus decisions (R3 output) so the Manager
+        # card stops showing "(暂无决策)". Failures are swallowed by the
+        # helper — never block the R4 phase that follows.
+        try:
+            await self._publish_consensus_decisions(consensus)
+        except Exception:
+            logger.warning(
+                "Failed to publish consensus decisions",
+                exc_info=True,
+            )
+
         # ── Round 4: Agent detailed plans (tool_use) ────────────
         self.sse.on_progress(
             phase="consensus",
@@ -15765,7 +15776,206 @@ class ContainerOrchestrator:
             len(agent_plans_data),
         )
 
+        # P0-B: persist R4 per-agent task plans into AgentTaskItem so
+        # the Manager 待办移交 card and sidebar agent task lists fill
+        # in immediately. Failures swallowed by the helper.
+        try:
+            await self._publish_round4_task_items(agent_plans_data)
+        except Exception:
+            logger.warning(
+                "Failed to publish R4 task items",
+                exc_info=True,
+            )
+
         return consensus, agent_plans_data or None
+
+    async def _publish_consensus_decisions(self, consensus: dict | None) -> None:
+        """Push the R3 consensus dict into Django ProjectDecision rows.
+
+        Each ``repos[]`` entry becomes one ARCHITECTURE decision (the
+        framework choice per repo), each ``api_contracts[]`` entry one
+        API_DESIGN decision, and top-level ``tech_stack``/``shared_env``
+        keys flatten to TECH_STACK / DEPENDENCY decisions.
+
+        Events flow through ``IngestTimelineView`` →
+        ``_dual_write_snapshot`` → ``_save_project_decision``, which
+        handles agent FK lookup, supersession on value change, and the
+        UniqueConstraint(project, category, key, is_active=True).
+
+        Args:
+            consensus (`dict | None`):
+                R2/R3 manager output. Expected keys: ``repos`` (list of
+                ``{name, framework, agents, ...}``), ``api_contracts``
+                (list of ``{path, method, description}``),
+                ``tech_stack`` (dict), ``shared_env`` (dict).
+        """
+        if not consensus or not isinstance(consensus, dict):
+            return
+        if not self.project_id:
+            return
+
+        round_index = 3  # decisions persisted at the end of R3
+
+        decisions: list[dict] = []
+
+        for repo in consensus.get("repos", []) or []:
+            if not isinstance(repo, dict):
+                continue
+            name = (repo.get("name") or "").strip()
+            framework = (repo.get("framework") or "").strip()
+            if not name or not framework:
+                continue
+            decisions.append({
+                "category": "architecture",
+                "key": f"repo:{name}",
+                "value": framework,
+                "description": (repo.get("description") or "")[:500],
+            })
+
+        for contract in consensus.get("api_contracts", []) or []:
+            if not isinstance(contract, dict):
+                continue
+            path = (contract.get("path") or "").strip()
+            method = contract.get("method") or contract.get("methods") or ""
+            if isinstance(method, list):
+                method = ",".join(str(m) for m in method)
+            method = str(method).strip()
+            if not path or not method:
+                continue
+            decisions.append({
+                "category": "api_design",
+                "key": path[:200],
+                "value": method,
+                "description": (contract.get("description") or "")[:500],
+            })
+
+        tech_stack = consensus.get("tech_stack") or {}
+        if isinstance(tech_stack, dict):
+            for k, v in tech_stack.items():
+                if not v:
+                    continue
+                decisions.append({
+                    "category": "tech_stack",
+                    "key": str(k)[:200],
+                    "value": str(v)[:500],
+                    "description": "",
+                })
+
+        shared_env = consensus.get("shared_env") or {}
+        if isinstance(shared_env, dict):
+            for k, v in shared_env.items():
+                if not v:
+                    continue
+                decisions.append({
+                    "category": "dependency",
+                    "key": str(k)[:200],
+                    "value": str(v)[:500],
+                    "description": "",
+                })
+
+        if not decisions:
+            return
+
+        logger.info(
+            "[P0-A] publishing %d consensus decisions (round_id=%s)",
+            len(decisions),
+            self.execution_round_id,
+        )
+
+        for d in decisions:
+            try:
+                await self.api_client.ingest_timeline_event(
+                    event_type="decision",
+                    project_id=str(self.project_id),
+                    agent_id="manager",
+                    message=f"{d['category']}:{d['key']} = {d['value'][:80]}",
+                    metadata={
+                        "category": d["category"],
+                        "key": d["key"],
+                        "value": d["value"],
+                        "description": d["description"],
+                        "round_index": round_index,
+                        "execution_round_id": self.execution_round_id,
+                        "made_by_agent_name": "manager",
+                    },
+                )
+            except Exception:
+                logger.debug(
+                    "[P0-A] one decision ingest failed; continuing",
+                    exc_info=True,
+                )
+
+    async def _publish_round4_task_items(
+        self, agent_plans_data: dict | None,
+    ) -> None:
+        """Push each agent's R4 ``subtasks`` into AgentTaskItem rows.
+
+        Routed through ``IngestTimelineView`` with
+        ``event_type='task_board_updated'`` so the existing dual-write
+        snapshot path resolves agent → TeamMember via the same fuzzy
+        lookup used by collaboration / thinking events.
+
+        Args:
+            agent_plans_data (`dict | None`):
+                ``{agent_id: plan_dict}`` from R4. Each plan dict has
+                ``subtasks`` shaped per ``_make_submit_plan_tool``:
+                ``{id, description, parent_requirements, files,
+                depends_on}``.
+        """
+        if not agent_plans_data:
+            return
+        if not self.project_id:
+            return
+
+        for agent_id, plan in (agent_plans_data or {}).items():
+            if not isinstance(plan, dict):
+                continue
+            subtasks = plan.get("subtasks") or []
+            if not subtasks:
+                continue
+
+            # Coerce into the shape _dual_write_snapshot expects for
+            # task_board_updated: metadata.tasks = [{description,
+            # status}, ...].
+            tasks_payload = []
+            for st in subtasks:
+                if not isinstance(st, dict):
+                    continue
+                desc = (st.get("description") or "").strip()
+                if not desc:
+                    continue
+                tasks_payload.append({
+                    "description": desc[:500],
+                    "status": "pending",
+                })
+
+            if not tasks_payload:
+                continue
+
+            logger.info(
+                "[P0-B] publishing %d R4 tasks for agent=%s (round_id=%s)",
+                len(tasks_payload), agent_id, self.execution_round_id,
+            )
+
+            try:
+                await self.api_client.ingest_timeline_event(
+                    event_type="task_board_updated",
+                    project_id=str(self.project_id),
+                    agent_id=str(agent_id),
+                    message=(
+                        f"R4 plan: {len(tasks_payload)} tasks for {agent_id}"
+                    ),
+                    metadata={
+                        "tasks": tasks_payload,
+                        "execution_round_id": self.execution_round_id,
+                        "round_index": 4,
+                    },
+                )
+            except Exception:
+                logger.debug(
+                    "[P0-B] one agent's task ingest failed; continuing",
+                    exc_info=True,
+                )
 
     def _enhance_scaffold_prompt_with_spec(
         self,

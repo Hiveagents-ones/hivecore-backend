@@ -493,3 +493,54 @@ class HiveCoreAPIClient:
                 "Failed to send finalize callback",
                 exc_info=True,
             )
+
+    async def ingest_timeline_event(
+        self,
+        *,
+        event_type: str,
+        project_id: str,
+        agent_id: str = "",
+        message: str = "",
+        metadata: dict | None = None,
+        node_id: str = "",
+    ) -> None:
+        """Send a TimelineEvent to Django's ingest endpoint.
+
+        Round-table R3 / R4 consumers use this to push consensus
+        decisions and per-agent task plans back into the Django
+        snapshot tables (ProjectDecision / AgentTaskItem) via
+        ``IngestTimelineView._dual_write_snapshot``.
+
+        Failures are logged but never raised — the orchestration loop
+        must keep running even if the side-channel write fails.
+
+        Args:
+            event_type: TimelineEvent type tag (e.g. ``decision``,
+                ``task_board_updated``).
+            project_id: Django Project pk as string.
+            agent_id: Optional agent identifier; per-event branch may
+                fall back to ``metadata`` fields when blank.
+            message: Short human-readable summary stored on
+                ``TimelineEvent.message``.
+            metadata: Payload dict, schema depends on ``event_type``.
+            node_id: Optional task graph node id.
+        """
+        body = {
+            "event_type": event_type,
+            "project_id": project_id,
+            "agent_id": agent_id,
+            "node_id": node_id,
+            "message": (message or "")[:500],
+            "metadata": metadata or {},
+        }
+        try:
+            await self._post(
+                "/api/v1/observability/ingest/timeline/",
+                body,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to ingest timeline event type=%s",
+                event_type,
+                exc_info=True,
+            )
