@@ -3155,15 +3155,34 @@ async def _build_graph_and_configs(
 
 
 def _build_db_agent_map(project) -> dict:
-    """Build agent_no -> Agent lookup from project TeamMembers."""
-    from api.models import Agent
+    """Build agent_no -> profile-dict lookup from project TeamMembers.
 
-    result: dict[str, Agent] = {}
+    Phase 4 migration: source from TeamMember flat fields rather than
+    joining through the (now-nullable) Agent FK. Each entry mirrors
+    the Agent attributes that ``_build_agent_config`` reads —
+    ``id`` / ``name`` / ``duty`` / ``template`` / ``source_type`` /
+    ``tags`` / ``domains`` / ``profile_json`` — so the consumer doesn't
+    care whether the source row is an Agent or a TeamMember.
+    """
+    result: dict[str, dict] = {}
     try:
         for tm in project.team_members.select_related("agent").all():
-            agent = tm.agent
-            if agent and agent.agent_no:
-                result[agent.agent_no] = agent
+            # FK fallback for rows that bypassed confirm_team's shadow
+            # write (legacy / tests / scripts).
+            a = tm.agent
+            key = tm.agent_no or (a.agent_no if a else "") or ""
+            if not key:
+                continue
+            result[key] = {
+                "id": tm.agent_id,  # legacy field; may be None post-Phase-5
+                "name": tm.agent_name or (a.name if a else "") or "",
+                "duty": tm.duty or (a.duty if a else "") or "",
+                "template": tm.template or (getattr(a, "template", "") if a else "") or "",
+                "source_type": tm.source_type or (a.source_type if a else "") or "",
+                "tags": list(tm.tags or (a.tags if a else None) or []),
+                "domains": list(tm.domains or (a.domains if a else None) or []),
+                "profile_json": dict(tm.profile_json or (a.profile_json if a else None) or {}),
+            }
     except Exception as e:
         logger.warning("Failed to build DB agent map: %s", e)
     return result
@@ -3187,26 +3206,29 @@ def _build_agent_config(
     db_agent = db_agent_map.get(agent_id)
     candidate = candidate_map.get(agent_id)
 
-    # --- From DB Agent (authoritative for Metaso agents) ---
+    # --- From TeamMember-derived profile dict (Phase 4) ---
     if db_agent:
-        profile = db_agent.profile_json or {}
-        config["db_agent_id"] = db_agent.id
-        config["source_type"] = db_agent.source_type or "predefined"
-        config["tags"] = db_agent.tags or []
-        config["domains"] = db_agent.domains or []
-        config["role"] = db_agent.duty or _agent_id_to_role(agent_id)
-        config["template"] = getattr(db_agent, "template", "")
+        # ``db_agent`` is now a dict built by _build_db_agent_map from
+        # TeamMember flat fields. Same field names as the legacy Agent
+        # attributes, just dict access.
+        profile = db_agent.get("profile_json") or {}
+        config["db_agent_id"] = db_agent.get("id")
+        config["source_type"] = db_agent.get("source_type") or "predefined"
+        config["tags"] = db_agent.get("tags") or []
+        config["domains"] = db_agent.get("domains") or []
+        config["role"] = db_agent.get("duty") or _agent_id_to_role(agent_id)
+        config["template"] = db_agent.get("template") or ""
 
         # Metaso agents: use their LLM-generated system_prompt
         metaso_prompt = profile.get("system_prompt", "")
-        if db_agent.source_type == "metaso" and metaso_prompt:
+        if db_agent.get("source_type") == "metaso" and metaso_prompt:
             search_query = profile.get("search_query", "")
             if search_query:
                 config["search_query"] = search_query
             config["system_prompt"] = metaso_prompt
             logger.info(
-                "Agent config for '%s': using Metaso profile from DB agent %d (%s)",
-                agent_id, db_agent.id, db_agent.name,
+                "Agent config for '%s': using Metaso profile from TM %s (%s)",
+                agent_id, db_agent.get("id"), db_agent.get("name"),
             )
             return config
 
@@ -3340,8 +3362,11 @@ def _collect_team_members(project) -> list[dict]:
     result = []
     try:
         for tm in project.team_members.select_related("agent").all():
-            agent = tm.agent
-            if not agent:
+            # Phase 4: read flat fields off TeamMember; fall through to
+            # the Agent FK for legacy rows that pre-date confirm_team's
+            # shadow-write (and for tests / scripts that bypass
+            # confirm_team and create TeamMember directly).
+            if not tm.agent_no and not tm.agent_id:
                 continue
             # P-G.1: TeamMember.persona is a short id (max 64 chars);
             # resolve to full markdown text here so multi_container's
@@ -3353,25 +3378,41 @@ def _collect_team_members(project) -> list[dict]:
             _persona_id = getattr(tm, "persona", "") or ""
             _persona_text = resolve_persona(_persona_id)
 
+            # FK fallback: pull from tm.agent.X when the flat field is
+            # empty (legacy rows / direct ORM creates).
+            a = tm.agent  # may be None
+            _agent_no = tm.agent_no or (a.agent_no if a else "") or ""
+            _agent_name = tm.agent_name or (a.name if a else "") or ""
+            _duty = tm.duty or (a.duty if a else "") or ""
+            _template = tm.template or (getattr(a, "template", "") if a else "") or ""
+            _source_type = tm.source_type or (a.source_type if a else "") or "predefined"
+            _tags = list(tm.tags or (a.tags if a else None) or [])
+            _domains = list(tm.domains or (a.domains if a else None) or [])
+            _profile_json = dict(tm.profile_json or (a.profile_json if a else None) or {})
+
             entry = {
-                "agent_id": agent.agent_no or str(agent.id),
-                "db_agent_id": agent.id,
-                "name": agent.name,
-                "role": tm.role or agent.duty or "",
-                "template": getattr(agent, "template", ""),
+                "agent_id": _agent_no or str(tm.agent_id or tm.id),
+                "db_agent_id": tm.agent_id,  # may be None post-Phase-5
+                "name": _agent_name,
+                "role": tm.role or _duty,
+                "template": _template,
                 # P-G.1: persona text (resolved from id via persona_registry).
                 # Empty string when user has not chosen one in 装配 UI yet,
                 # or when the registry no longer ships the id.
                 "persona": _persona_text,
                 "persona_id": _persona_id,  # used by _launch_orchestrator_eci to inject AGENT_PERSONA_ID/_BODY
-                "source_type": agent.source_type or "predefined",
-                "tags": agent.tags or [],
-                "domains": agent.domains or [],
+                "source_type": _source_type,
+                "tags": _tags,
+                "domains": _domains,
             }
-            if agent.source_type == "metaso" and agent.profile_json:
-                entry["profile"] = agent.profile_json
-            if agent.base_skills_md:
-                entry["base_skills_md"] = agent.base_skills_md
+            if _source_type == "metaso" and _profile_json:
+                entry["profile"] = _profile_json
+            # ``base_skills_md`` lives only on the Agent model right now;
+            # honor it when the FK is still populated. Phase 5 will mirror
+            # it onto TeamMember or move the data to the persona registry.
+            base_skills_md = getattr(tm.agent, "base_skills_md", "") if tm.agent_id else ""
+            if base_skills_md:
+                entry["base_skills_md"] = base_skills_md
             result.append(entry)
     except Exception as e:
         logger.warning("Failed to collect team members: %s", e)

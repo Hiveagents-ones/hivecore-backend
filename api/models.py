@@ -724,6 +724,57 @@ class TeamMember(models.Model):
         ),
     )
 
+    # --- Persona-as-subagent Phase 4 (profile_json migration) ---------
+    # These flatten the *remaining* Agent fields that 8 downstream
+    # services (agent_embedding / agent_sync / agent_loader /
+    # orchestration.tasks / hive_toolkit) still read off the FK.
+    # Once Phase 4 finishes migrating those services, confirm_team can
+    # finally stop creating per-project Agent rows.
+    runtime_agent_id = models.CharField(
+        max_length=100, blank=True, default="",
+        db_index=True,
+        verbose_name="Runtime agent ID (flat)",
+        help_text="Mirrors Agent.runtime_agent_id (e.g. 'metaso_abc123').",
+    )
+    source_type = models.CharField(
+        max_length=20, blank=True, default="metaso",
+        verbose_name="Agent source type (flat)",
+        help_text=(
+            "Mirrors Agent.source_type — predefined / metaso / custom. "
+            "Per-project rows created by confirm_team are 'metaso'."
+        ),
+    )
+    knowledge_collection = models.CharField(
+        max_length=100, blank=True, default="",
+        verbose_name="Knowledge collection (flat)",
+        help_text="Mirrors Agent.knowledge_collection (pgvector namespace).",
+    )
+    knowledge_initialized = models.BooleanField(
+        default=False,
+        verbose_name="Knowledge collection initialized (flat)",
+        help_text="Mirrors Agent.knowledge_initialized.",
+    )
+    tags = models.JSONField(
+        default=list, blank=True,
+        verbose_name="Agent tags (flat)",
+        help_text="Mirrors Agent.tags (list of capability tags).",
+    )
+    domains = models.JSONField(
+        default=list, blank=True,
+        verbose_name="Agent domains (flat)",
+        help_text="Mirrors Agent.domains (list of domain labels).",
+    )
+    profile_json = models.JSONField(
+        default=dict, blank=True,
+        verbose_name="Agent profile JSON (flat)",
+        help_text=(
+            "Mirrors Agent.profile_json — system_prompt / "
+            "assigned_requirements / mcp_configs / skills_search_queries"
+            " / skill_ids / search_query. Read by 8+ services after "
+            "Phase 4."
+        ),
+    )
+
     class Meta:
         verbose_name = "Team Member"
         verbose_name_plural = "Team Members"

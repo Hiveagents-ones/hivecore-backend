@@ -516,9 +516,12 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     tenant=tenant,
                     template=_infer_template_from_name(role_name),
                 )
-                # TeamMember owns the runtime data via flat fields. The
-                # Agent FK is kept transitional, set to NULL once Phase 4
-                # finishes the profile_json migration.
+                # TeamMember owns the runtime data via flat fields.
+                # Phase 4: also write profile_json / runtime_agent_id /
+                # source_type / knowledge_collection / tags / domains so
+                # the 8 downstream services can stop joining through the
+                # Agent FK. The FK is kept transitional until those
+                # services finish migrating.
                 tm = TeamMember.objects.create(
                     project=project,
                     agent=agent,
@@ -529,6 +532,13 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     agent_name=agent.name,
                     duty=agent.duty,
                     template=agent.template or "",
+                    runtime_agent_id=agent.runtime_agent_id or "",
+                    source_type=agent.source_type or "metaso",
+                    knowledge_collection=agent.knowledge_collection or "",
+                    knowledge_initialized=bool(agent.knowledge_initialized),
+                    tags=list(agent.tags or []),
+                    domains=list(agent.domains or []),
+                    profile_json=dict(agent.profile_json or {}),
                 )
                 team_members.append(tm)
 
