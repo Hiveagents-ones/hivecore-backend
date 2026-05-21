@@ -683,6 +683,40 @@ class TeamMember(models.Model):
         ),
     )
 
+    # --- Persona-as-subagent Phase 1 (shadow write) -------------------
+    # Flat copies of fields currently sourced from ``self.agent``.
+    # Goal: kill per-project ``Agent`` rows by giving ``TeamMember`` all
+    # the runtime data it needs. Filled by ``confirm_team`` alongside
+    # the legacy ``Agent.objects.create`` until Phase 2 migrates the
+    # ~50 ``tm.agent.X`` read sites and Phase 3 drops the FK.
+    agent_no = models.CharField(
+        max_length=64, blank=True, default="",
+        verbose_name="Agent runtime id (flat)",
+        help_text=(
+            "Runtime identifier e.g. 'Agent-134-1-a9f9b6'. Mirrors "
+            "Agent.agent_no during shadow-write so consumers can stop "
+            "joining through the FK."
+        ),
+    )
+    agent_name = models.CharField(
+        max_length=100, blank=True, default="",
+        verbose_name="Agent display name (flat)",
+        help_text="Mirrors Agent.name during shadow-write.",
+    )
+    duty = models.CharField(
+        max_length=200, blank=True, default="",
+        verbose_name="Agent duty (flat)",
+        help_text="Mirrors Agent.duty during shadow-write.",
+    )
+    template = models.CharField(
+        max_length=64, blank=True, default="",
+        verbose_name="Agent template (flat)",
+        help_text=(
+            "Mirrors Agent.template — used by orchestrator to pick "
+            "deployable repo bucket / system prompt category."
+        ),
+    )
+
     class Meta:
         verbose_name = "Team Member"
         verbose_name_plural = "Team Members"
@@ -690,7 +724,8 @@ class TeamMember(models.Model):
         ordering = ["joined_at"]
 
     def __str__(self):
-        return f"{self.agent.agent_no} in {self.project.name}"
+        no = self.agent_no or (self.agent.agent_no if self.agent_id else f"TM#{self.pk}")
+        return f"{no} in {self.project.name}"
 
 
 class Task(models.Model):

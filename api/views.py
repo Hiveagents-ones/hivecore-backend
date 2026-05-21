@@ -512,14 +512,20 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     template=_infer_template_from_name(role_name),
                 )
 
-                # NOTE: TeamMember has no `template` or `order` field
-                # (verified api/models.py:637). Template lives on Agent.
+                # Persona-as-subagent Phase 1: shadow-write Agent fields
+                # onto TeamMember so consumers can transition off the FK
+                # without a data-loss window. Phase 2 will sweep the
+                # `tm.agent.X` callers; Phase 3 will drop the FK.
                 tm = TeamMember.objects.create(
                     project=project,
                     agent=agent,
                     role=role_name,
                     persona=role_persona,
                     status=TeamMember.MemberStatus.AWAIT,
+                    agent_no=agent.agent_no,
+                    agent_name=agent.name,
+                    duty=agent.duty,
+                    template=agent.template or "",
                 )
                 team_members.append(tm)
 

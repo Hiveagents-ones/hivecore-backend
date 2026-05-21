@@ -197,7 +197,16 @@ class ConversationListSerializer(serializers.ModelSerializer):
 
 
 class TeamMemberSerializer(serializers.ModelSerializer):
-    """Serializer for TeamMember model."""
+    """Serializer for TeamMember model.
+
+    Persona-as-subagent Phase 1: the legacy nested ``agent`` block is
+    kept for backward compatibility with existing frontend code that
+    reads ``member.agent.agent_no`` / ``.name`` / ``.duty``. New flat
+    fields (``agent_no``, ``agent_name``, ``duty``, ``template``) live
+    on TeamMember itself and are populated by ``confirm_team`` alongside
+    the Agent row. Once Phase 2 migrates the frontend / backend reads,
+    Phase 3 drops the FK and the nested block.
+    """
 
     agent = AgentListSerializer(read_only=True)
     agent_id = serializers.PrimaryKeyRelatedField(
@@ -215,12 +224,18 @@ class TeamMemberSerializer(serializers.ModelSerializer):
             "agent",
             "agent_id",
             "role",
+            "persona",
             "status",
             "time_spent",
             "cost",
             "progress",
             "progress_total",
             "joined_at",
+            # Phase 1 flat fields (shadow-write of the Agent FK)
+            "agent_no",
+            "agent_name",
+            "duty",
+            "template",
         ]
         read_only_fields = ["id", "joined_at"]
 
