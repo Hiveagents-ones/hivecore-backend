@@ -107,6 +107,59 @@ def test_confirm_team_writes_flat_fields(bypass_tenant_filter):
 
 
 @pytest.mark.django_db
+def test_base_skills_md_writes_to_teammember_not_agent():
+    """Phase 6: _writeback_agent_skills writes to TeamMember, not Agent."""
+    from orchestration.tasks import _writeback_agent_skills
+    from execution.models import ExecutionRound
+    from tenants.models import Tenant
+
+    tenant = Tenant.objects.create(name="t-skill-1")
+    project = Project.objects.create(name="P-skill-1", tenant=tenant)
+    er = ExecutionRound.objects.create(
+        tenant=tenant, project=project,
+        round_number=1, requirement_text="x",
+    )
+    # Phase 5-style TeamMember: no Agent FK.
+    tm = TeamMember.objects.create(
+        project=project, agent=None, role="r",
+        agent_no="Agent-skill-1", agent_name="Skill Worker",
+    )
+    assert tm.base_skills_md == ""
+
+    _writeback_agent_skills(
+        {"agent_skills": {"Agent-skill-1": "# Updated SKILL\nstep 1\n"}},
+        er,
+    )
+
+    tm.refresh_from_db()
+    assert "Updated SKILL" in tm.base_skills_md
+    # Agent table untouched (no row with this agent_no in any case)
+    assert Agent.objects.filter(agent_no="Agent-skill-1").count() == 0
+
+
+@pytest.mark.django_db
+def test_base_skills_md_writeback_skips_unknown_agent_no():
+    """Unknown agent_no is logged and skipped, not raised."""
+    from orchestration.tasks import _writeback_agent_skills
+    from execution.models import ExecutionRound
+    from tenants.models import Tenant
+
+    tenant = Tenant.objects.create(name="t-skill-2")
+    project = Project.objects.create(name="P-skill-2", tenant=tenant)
+    er = ExecutionRound.objects.create(
+        tenant=tenant, project=project,
+        round_number=1, requirement_text="x",
+    )
+    # No TeamMembers — should silently no-op.
+    _writeback_agent_skills(
+        {"agent_skills": {"Agent-ghost-1": "# Skill"}},
+        er,
+    )
+    # Sanity: function ran without error and DB is empty for that project
+    assert TeamMember.objects.filter(project=project).count() == 0
+
+
+@pytest.mark.django_db
 def test_team_member_agent_fk_is_nullable():
     """Phase 3: a TeamMember can persist with agent=None.
 

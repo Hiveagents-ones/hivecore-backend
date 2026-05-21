@@ -774,6 +774,21 @@ class TeamMember(models.Model):
             "Phase 4."
         ),
     )
+    # --- Persona-as-subagent Phase 6 ---------------------------------
+    # base_skills_md is the only Agent field _collect_team_members still
+    # consulted via the FK after Phase 4. It's enriched at end-of-round
+    # by tasks._maybe_writeback_skill_md so the *next* round picks up
+    # the agent's accumulated SKILL.md. Moving it onto TeamMember
+    # closes the last per-project Agent dependency.
+    base_skills_md = models.TextField(
+        blank=True, default="",
+        verbose_name="Accumulated SKILL.md (flat)",
+        help_text=(
+            "Mirrors Agent.base_skills_md — enriched skill markdown "
+            "carried forward across rounds. Written by "
+            "tasks._maybe_writeback_skill_md after a round completes."
+        ),
+    )
 
     class Meta:
         verbose_name = "Team Member"

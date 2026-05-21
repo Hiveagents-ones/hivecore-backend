@@ -2498,44 +2498,73 @@ def _update_execution_round(execution_round, result: dict) -> None:
             except Exception as exc:
                 logger.warning("Failed to trigger preview_decision_task: %s", exc)
 
-        # ── Writeback enriched SKILL.md to Agent.base_skills_md ──
-        _writeback_agent_skills(result)
+        # ── Writeback enriched SKILL.md to TeamMember.base_skills_md ──
+        _writeback_agent_skills(result, execution_round)
 
 
-def _writeback_agent_skills(result: dict) -> None:
-    """Write enriched SKILL.md back to Agent.base_skills_md on success.
+def _writeback_agent_skills(result: dict, execution_round) -> None:
+    """Write enriched SKILL.md back to TeamMember.base_skills_md on success.
 
     Called only when acceptance status is "passed". Each agent's SKILL.md
     is collected by the container and included in the result dict.
 
+    Phase 6: writes to TeamMember directly (project-scoped lookup by
+    agent_no), no longer touches the Agent table. The optional embedding
+    refresh still runs when a legacy Agent FK exists, so catalog-backed
+    rows keep their vector index up to date — new per-project rows
+    (FK=None) just skip the embed step.
+
     Args:
         result: Container execution result dict.
+        execution_round: ExecutionRound whose project owns the team.
     """
     agent_skills = result.get("agent_skills", {})
     if not agent_skills:
         return
 
-    from api.models import Agent
+    from api.models import TeamMember
+
+    project_id = execution_round.project_id
+    members = list(
+        TeamMember.objects.filter(project_id=project_id)
+        .select_related("agent")
+    )
 
     for agent_no, skill_md in agent_skills.items():
+        tm = next(
+            (m for m in members if (m.agent_no or "") == agent_no), None,
+        )
+        if tm is None:
+            logger.debug(
+                "TeamMember %s not found in project %s for skill writeback",
+                agent_no, project_id,
+            )
+            continue
         try:
-            agent = Agent.objects.get(agent_no=agent_no)
-            agent.base_skills_md = skill_md
-            agent.save(update_fields=["base_skills_md", "updated_at"])
+            tm.base_skills_md = skill_md
+            tm.save(update_fields=["base_skills_md"])
             logger.info(
-                "Wrote back SKILL.md to Agent %s (%d chars)",
+                "Wrote back SKILL.md to TeamMember %s (%d chars)",
                 agent_no, len(skill_md),
             )
-            # Re-embed so vector index reflects accumulated knowledge
-            try:
-                from execution.services.agent_embedding import trigger_embed_agent
-                trigger_embed_agent(agent)
-            except Exception as embed_exc:
-                logger.debug("Re-embed after writeback failed: %s", embed_exc)
-        except Agent.DoesNotExist:
-            logger.debug("Agent %s not found for skill writeback", agent_no)
+            # Re-embed the legacy Agent row when one still exists so the
+            # catalog vector index reflects accumulated knowledge.
+            # Per-project rows (tm.agent_id None) skip — they aren't
+            # part of the similarity-search corpus.
+            if tm.agent_id:
+                try:
+                    from execution.services.agent_embedding import (
+                        trigger_embed_agent,
+                    )
+                    trigger_embed_agent(tm.agent)
+                except Exception as embed_exc:
+                    logger.debug(
+                        "Re-embed after writeback failed: %s", embed_exc,
+                    )
         except Exception as exc:
-            logger.warning("Failed to writeback SKILL.md for %s: %s", agent_no, exc)
+            logger.warning(
+                "Failed to writeback SKILL.md for %s: %s", agent_no, exc,
+            )
 
 
 def _update_requirement_statuses(execution_round, acceptance: dict) -> None:
@@ -3407,10 +3436,13 @@ def _collect_team_members(project) -> list[dict]:
             }
             if _source_type == "metaso" and _profile_json:
                 entry["profile"] = _profile_json
-            # ``base_skills_md`` lives only on the Agent model right now;
-            # honor it when the FK is still populated. Phase 5 will mirror
-            # it onto TeamMember or move the data to the persona registry.
-            base_skills_md = getattr(tm.agent, "base_skills_md", "") if tm.agent_id else ""
+            # Phase 6: base_skills_md mirrored onto TeamMember. Fall
+            # back to the FK only for legacy rows where 0062 backfill
+            # was a no-op (e.g. tm.base_skills_md was already set).
+            base_skills_md = (
+                tm.base_skills_md
+                or (getattr(tm.agent, "base_skills_md", "") if tm.agent_id else "")
+            )
             if base_skills_md:
                 entry["base_skills_md"] = base_skills_md
             result.append(entry)
