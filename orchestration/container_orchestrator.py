@@ -2558,10 +2558,20 @@ class _A2AExecutor:
         # we cache so the complete-side dual write can locate the row.
         self._board_task_descriptions: dict[str, str] = {}
         self._board_task_started_at: dict[str, str] = {}
+        # Per-task agent_id (board_tid → agent_id used by the dual-write
+        # call site).  Needed by the orchestrator-exit flush to send the
+        # right ``agent_id`` for tasks that were still in_progress when
+        # the orchestrator shuts down.
+        self._board_task_agent: dict[str, str] = {}
+        # Board tasks we have already emitted a complete (or fail)
+        # dual-write for.  Anything in ``_board_task_descriptions``
+        # that's *not* in here is still in_progress and needs the
+        # orchestrator-exit signal.
+        self._board_task_completed: set[str] = set()
         # Optional hook injected by ContainerOrchestrator to write
         # AgentTaskItem rows on each artifact.  Signature:
         #   await fn(*, agent_id, description, status, started_at,
-        #            completed_at, duration_minutes)
+        #            completed_at, duration_minutes, task_uid)
         self._on_board_task_status_change = None
 
     async def execute_node(
@@ -3099,6 +3109,9 @@ class _A2AExecutor:
                                 self._board_task_descriptions[board_tid] = description
                                 if started_at:
                                     self._board_task_started_at[board_tid] = started_at
+                                self._board_task_agent[board_tid] = (
+                                    agent_id or agent_role
+                                )
                             logger.info(
                                 "[%s] RECV %s started_at=%s",
                                 agent_role, art_id, started_at,
@@ -3141,6 +3154,10 @@ class _A2AExecutor:
                             output["task_results"].append(data)
                             if board_tid:
                                 _seen_task_ids.add(board_tid)
+                                # Mark this task as completed so the
+                                # exit-time flush doesn't double-emit
+                                # a cancel signal for it.
+                                self._board_task_completed.add(board_tid)
 
                             # Dual-write completion so WorkSpace gantt
                             # can freeze the bar at the right end.
@@ -15986,6 +16003,54 @@ class ContainerOrchestrator:
                 agent_id, exc_info=True,
             )
 
+    async def _flush_pending_task_status(self) -> None:
+        """Active "end of round" signal for tasks left in_progress.
+
+        Runs in the ContainerOrchestrator's run() ``finally`` block:
+        any board task we received a ``board-task-start-*`` artifact for
+        but never a matching completion is reported as ``error`` with
+        ``completed_at=now``, so the WorkSpace gantt can close the bar
+        instead of leaving it growing forever.
+
+        This is a *signal-on-shutdown* design rather than a backend
+        sweep — the orchestrator knows exactly which tasks it saw start
+        and is the right authority to declare them terminated when it
+        exits.  (SIGKILL paths still need a separate safety net, but
+        normal failure / cancellation / completion all flow through
+        here.)
+        """
+        if not hasattr(self, "executor") or self.executor is None:
+            return
+        descriptions = getattr(self.executor, "_board_task_descriptions", {})
+        completed = getattr(self.executor, "_board_task_completed", set())
+        agents = getattr(self.executor, "_board_task_agent", {})
+        started = getattr(self.executor, "_board_task_started_at", {})
+        unfinished = [tid for tid in descriptions if tid not in completed]
+        if not unfinished:
+            return
+        logger.info(
+            "[flush] orchestrator exiting with %d unfinished task(s); "
+            "emitting cancel-on-exit signal",
+            len(unfinished),
+        )
+        from datetime import datetime, timezone
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for tid in unfinished:
+            try:
+                await self._dual_write_board_task_status(
+                    agent_id=agents.get(tid, "") or "",
+                    description=descriptions[tid],
+                    status="failed",
+                    started_at=started.get(tid),
+                    completed_at=now_iso,
+                    task_uid=tid,
+                )
+            except Exception:
+                logger.warning(
+                    "[flush] failed to emit cancel signal for %s",
+                    tid, exc_info=True,
+                )
+
     async def _publish_consensus_collab(
         self,
         *,
@@ -21758,7 +21823,19 @@ async def main() -> int:
 
     config = _load_config()
     orchestrator = ContainerOrchestrator(config)
-    result = await orchestrator.run()
+    try:
+        result = await orchestrator.run()
+    finally:
+        # End-of-life signal: any task still in_progress when the
+        # orchestrator exits gets a cancel/fail dual-write so the
+        # WorkSpace gantt doesn't show a forever-growing bar.  Runs
+        # whether run() returned normally, raised, or was cancelled.
+        try:
+            await orchestrator._flush_pending_task_status()
+        except Exception:
+            logger.warning(
+                "Exit-time task-status flush failed", exc_info=True,
+            )
 
     # OSS log upload deprecated: ECI DescribeContainerLog + local
     # /tmp/orchestrator.log are the sources of truth.
