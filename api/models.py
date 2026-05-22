@@ -913,6 +913,14 @@ class AgentTaskItem(models.Model):
     project = models.ForeignKey(
         Project, on_delete=models.CASCADE, related_name="agent_task_items"
     )
+    # Stable upsert key, sourced from sidecar's board_task_id
+    # (``<agent_id>/<subtask_id>``).  R4 plan publish + per-task start /
+    # complete artifacts all carry the same value, so the row is updated
+    # in place instead of duplicated when descriptions get augmented
+    # with runtime context.
+    task_uid = models.CharField(
+        max_length=128, blank=True, default="", db_index=True,
+    )
     category = models.CharField(max_length=100, verbose_name="Task category (e.g., A. 项目启动)")
     content = models.TextField(verbose_name="Task item content")
     is_checked = models.BooleanField(default=False, verbose_name="Is checked")

@@ -380,6 +380,7 @@ class AgentTaskItemSerializer(serializers.ModelSerializer):
             "id",
             "agent",
             "agent_no",
+            "task_uid",
             "project",
             "category",
             "content",

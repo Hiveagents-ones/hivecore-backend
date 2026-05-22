@@ -3115,6 +3115,7 @@ class _A2AExecutor:
                                         started_at=started_at,
                                         completed_at=None,
                                         duration_minutes=None,
+                                        task_uid=board_tid,
                                     )
                                 except Exception:
                                     logger.warning(
@@ -3171,6 +3172,7 @@ class _A2AExecutor:
                                             timezone.utc
                                         ).isoformat(),
                                         duration_minutes=duration_minutes,
+                                        task_uid=board_tid,
                                     )
                                 except Exception:
                                     logger.warning(
@@ -15935,6 +15937,7 @@ class ContainerOrchestrator:
         started_at: str | None = None,
         completed_at: str | None = None,
         duration_minutes: int | None = None,
+        task_uid: str | None = None,
     ) -> None:
         """Publish a per-task lifecycle update to backend ingest.
 
@@ -15964,6 +15967,8 @@ class ContainerOrchestrator:
             task_payload["completed_at"] = completed_at
         if duration_minutes is not None:
             task_payload["duration_minutes"] = duration_minutes
+        if task_uid:
+            task_payload["task_uid"] = task_uid
         try:
             await self.api_client.ingest_timeline_event(
                 event_type="task_board_updated",
@@ -16216,6 +16221,12 @@ class ContainerOrchestrator:
                     "description": desc[:500],
                     "status": "pending",
                 }
+                # Carry the subtask's stable id so the later sidecar
+                # start / complete artifacts upsert the same AgentTaskItem
+                # row (board_task_id = "<agent_id>/<subtask_id>").
+                sub_id = st.get("id") or st.get("task_id")
+                if sub_id:
+                    payload["task_uid"] = f"{agent_id}/{sub_id}"
                 est_minutes = st.get("estimated_duration_minutes") or st.get("duration_minutes")
                 if isinstance(est_minutes, (int, float)) and est_minutes > 0:
                     payload["duration_minutes"] = int(est_minutes)

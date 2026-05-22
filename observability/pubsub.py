@@ -808,6 +808,7 @@ def publish_task_board_event(
                     duration_minutes=t.get('duration_minutes'),
                     started_at=t.get('started_at'),
                     completed_at=t.get('completed_at'),
+                    task_uid=t.get('task_uid'),
                 )
     except Exception as e:
         logger.debug("[Observability] Failed to save task_board to DB: %s", e)
@@ -1019,6 +1020,7 @@ def _save_agent_task_item(
     duration_minutes: int | None = None,
     started_at: str | None = None,
     completed_at: str | None = None,
+    task_uid: str | None = None,
 ) -> None:
     """Save / upsert agent task item for the task board + WorkSpace gantt.
 
@@ -1034,6 +1036,12 @@ def _save_agent_task_item(
         started_at: ISO8601 timestamp when the task transitioned into
             working; takes precedence over the auto-set "now" fallback.
         completed_at: ISO8601 timestamp when task finished (done / error).
+        task_uid: Stable task identifier (sidecar's board_task_id, e.g.
+            ``<agent_id>/<subtask_id>``).  When supplied this becomes
+            the primary upsert key — R4 plan + start + complete artifacts
+            all reference the same row instead of creating duplicates
+            when descriptions diverge (e.g. supervisor adds runtime
+            context to the body).  Falls back to content match when blank.
     """
     if not task_content:
         return
@@ -1097,15 +1105,31 @@ def _save_agent_task_item(
         started_dt = _parse_iso(started_at)
         completed_dt = _parse_iso(completed_at)
 
-        existing = AgentTaskItem.objects.filter(
-            project_id=project_id,
-            content=task_content[:500],
-        ).filter(owner_filter).first()
+        # Stable upsert key path: task_uid (sidecar board_task_id) is the
+        # cleanest identifier — every lifecycle event for the same task
+        # references the same id, so the row updates in place instead of
+        # the old content-match approach creating duplicates whenever the
+        # description body diverges (e.g. supervisor escalations rewrap
+        # the description with runtime context).
+        existing = None
+        if task_uid:
+            existing = AgentTaskItem.objects.filter(
+                project_id=project_id, task_uid=task_uid,
+            ).filter(owner_filter).first()
+        if existing is None:
+            existing = AgentTaskItem.objects.filter(
+                project_id=project_id,
+                content=task_content[:500],
+            ).filter(owner_filter).first()
 
         if existing:
             existing.status = resolved_status
             existing.progress = resolved_progress
             existing.is_checked = resolved_status == 'done'
+            # Backfill task_uid the first time we see one for an
+            # existing (content-matched) row.
+            if task_uid and not existing.task_uid:
+                existing.task_uid = task_uid[:128]
             if duration_minutes is not None:
                 existing.duration_minutes = duration_minutes
             # started_at policy: explicit param wins; otherwise auto-stamp
@@ -1121,7 +1145,7 @@ def _save_agent_task_item(
                 existing.completed_at = timezone.now()
             existing.save(update_fields=[
                 'status', 'progress', 'is_checked', 'duration_minutes',
-                'started_at', 'completed_at',
+                'started_at', 'completed_at', 'task_uid',
             ])
             return
 
@@ -1132,6 +1156,7 @@ def _save_agent_task_item(
         AgentTaskItem.objects.create(
             agent=team_member.agent,  # may be None — column now nullable
             agent_no=tm_agent_no,
+            task_uid=(task_uid or "")[:128],
             project_id=project_id,
             category=phase or 'executing',
             content=task_content[:500],
