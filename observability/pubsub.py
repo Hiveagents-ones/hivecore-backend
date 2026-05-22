@@ -806,6 +806,8 @@ def publish_task_board_event(
                     phase=raw_status,
                     progress_percent=int(progress),
                     duration_minutes=t.get('duration_minutes'),
+                    started_at=t.get('started_at'),
+                    completed_at=t.get('completed_at'),
                 )
     except Exception as e:
         logger.debug("[Observability] Failed to save task_board to DB: %s", e)
@@ -1015,6 +1017,8 @@ def _save_agent_task_item(
     *,
     status: str | None = None,
     duration_minutes: int | None = None,
+    started_at: str | None = None,
+    completed_at: str | None = None,
 ) -> None:
     """Save / upsert agent task item for the task board + WorkSpace gantt.
 
@@ -1027,6 +1031,9 @@ def _save_agent_task_item(
         progress_percent: Progress percentage 0-100.
         status: Explicit lifecycle status; overrides phase mapping.
         duration_minutes: Estimated or elapsed duration in minutes.
+        started_at: ISO8601 timestamp when the task transitioned into
+            working; takes precedence over the auto-set "now" fallback.
+        completed_at: ISO8601 timestamp when task finished (done / error).
     """
     if not task_content:
         return
@@ -1077,6 +1084,19 @@ def _save_agent_task_item(
         resolved_status = status or _derive_task_status(phase, progress_percent)
         resolved_progress = max(0, min(100, int(progress_percent or 0)))
 
+        def _parse_iso(ts: str | None):
+            if not ts:
+                return None
+            try:
+                from datetime import datetime as _dt
+                # Accept "...Z" by translating to "+00:00" for fromisoformat.
+                return _dt.fromisoformat(ts.replace('Z', '+00:00'))
+            except (ValueError, TypeError):
+                return None
+
+        started_dt = _parse_iso(started_at)
+        completed_dt = _parse_iso(completed_at)
+
         existing = AgentTaskItem.objects.filter(
             project_id=project_id,
             content=task_content[:500],
@@ -1088,10 +1108,20 @@ def _save_agent_task_item(
             existing.is_checked = resolved_status == 'done'
             if duration_minutes is not None:
                 existing.duration_minutes = duration_minutes
-            if existing.started_at is None and resolved_status in ('working', 'done', 'error'):
+            # started_at policy: explicit param wins; otherwise auto-stamp
+            # the first time we see a non-waiting status. Never overwrite
+            # a previously-recorded start with a later "now".
+            if started_dt is not None and existing.started_at is None:
+                existing.started_at = started_dt
+            elif existing.started_at is None and resolved_status in ('working', 'done', 'error'):
                 existing.started_at = timezone.now()
+            if completed_dt is not None:
+                existing.completed_at = completed_dt
+            elif existing.completed_at is None and resolved_status in ('done', 'error'):
+                existing.completed_at = timezone.now()
             existing.save(update_fields=[
-                'status', 'progress', 'is_checked', 'duration_minutes', 'started_at',
+                'status', 'progress', 'is_checked', 'duration_minutes',
+                'started_at', 'completed_at',
             ])
             return
 
@@ -1109,7 +1139,14 @@ def _save_agent_task_item(
             status=resolved_status,
             progress=resolved_progress,
             duration_minutes=duration_minutes,
-            started_at=timezone.now() if resolved_status in ('working', 'done', 'error') else None,
+            started_at=(
+                started_dt
+                or (timezone.now() if resolved_status in ('working', 'done', 'error') else None)
+            ),
+            completed_at=(
+                completed_dt
+                or (timezone.now() if resolved_status in ('done', 'error') else None)
+            ),
             order=max_order + 1,
         )
         logger.debug(

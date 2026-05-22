@@ -930,6 +930,7 @@ class AgentTaskItem(models.Model):
         null=True, blank=True, verbose_name="Estimated/elapsed duration in minutes",
     )
     started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
     order = models.IntegerField(default=0, verbose_name="Display order")
     created_at = models.DateTimeField(auto_now_add=True)
 

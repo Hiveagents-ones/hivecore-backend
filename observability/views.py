@@ -467,6 +467,8 @@ class IngestTimelineView(APIView):
                     phase=raw_status,
                     progress_percent=int(progress),
                     duration_minutes=t.get("duration_minutes"),
+                    started_at=t.get("started_at"),
+                    completed_at=t.get("completed_at"),
                 )
         elif event_type in ("agent_start", "agent_started"):
             # Treat the agent-start "task" as a thinking-style first message

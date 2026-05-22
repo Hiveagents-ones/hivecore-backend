@@ -2553,6 +2553,16 @@ class _A2AExecutor:
         self.sse = sse
         self.execution_round_id = execution_round_id
         self._httpx_clients: dict[str, Any] = {}
+        # Board task description cache.  start artifact carries the
+        # description but the complete artifact only has board_task_id;
+        # we cache so the complete-side dual write can locate the row.
+        self._board_task_descriptions: dict[str, str] = {}
+        self._board_task_started_at: dict[str, str] = {}
+        # Optional hook injected by ContainerOrchestrator to write
+        # AgentTaskItem rows on each artifact.  Signature:
+        #   await fn(*, agent_id, description, status, started_at,
+        #            completed_at, duration_minutes)
+        self._on_board_task_status_change = None
 
     async def execute_node(
         self,
@@ -3074,7 +3084,45 @@ class _A2AExecutor:
                         art_data = _parse_artifact(artifact)
                         art_id = art_data.get("artifact_id", "")
 
-                        if art_id.startswith("board-task-"):
+                        if art_id.startswith("board-task-start-"):
+                            # New event: sidecar fires this the moment
+                            # board.start_task() flips a task to
+                            # in_progress.  Carries description +
+                            # started_at so the WorkSpace gantt can
+                            # render the bar starting at the right
+                            # absolute time.
+                            data = art_data.get("data", {})
+                            board_tid = data.get("board_task_id", "")
+                            description = data.get("description", "")
+                            started_at = data.get("started_at", "")
+                            if board_tid and description:
+                                self._board_task_descriptions[board_tid] = description
+                                if started_at:
+                                    self._board_task_started_at[board_tid] = started_at
+                            logger.info(
+                                "[%s] RECV %s started_at=%s",
+                                agent_role, art_id, started_at,
+                            )
+                            if (
+                                self._on_board_task_status_change
+                                and description
+                            ):
+                                try:
+                                    await self._on_board_task_status_change(
+                                        agent_id=agent_id or agent_role,
+                                        description=description,
+                                        status="in_progress",
+                                        started_at=started_at,
+                                        completed_at=None,
+                                        duration_minutes=None,
+                                    )
+                                except Exception:
+                                    logger.warning(
+                                        "[%s] start dual-write failed",
+                                        agent_role, exc_info=True,
+                                    )
+
+                        elif art_id.startswith("board-task-"):
                             data = art_data.get("data", {})
                             board_tid = data.get("board_task_id", "")
                             task_success = data.get("success", False)
@@ -3092,6 +3140,43 @@ class _A2AExecutor:
                             output["task_results"].append(data)
                             if board_tid:
                                 _seen_task_ids.add(board_tid)
+
+                            # Dual-write completion so WorkSpace gantt
+                            # can freeze the bar at the right end.
+                            cached_description = (
+                                self._board_task_descriptions.get(board_tid, "")
+                            )
+                            cached_started_at = (
+                                self._board_task_started_at.get(board_tid)
+                            )
+                            elapsed_seconds = data.get("elapsed_seconds") or 0
+                            duration_minutes = (
+                                int(max(1, round(elapsed_seconds / 60)))
+                                if elapsed_seconds > 0 else None
+                            )
+                            if (
+                                self._on_board_task_status_change
+                                and cached_description
+                            ):
+                                from datetime import datetime, timezone
+                                try:
+                                    await self._on_board_task_status_change(
+                                        agent_id=agent_id or agent_role,
+                                        description=cached_description,
+                                        status=(
+                                            "completed" if task_success else "failed"
+                                        ),
+                                        started_at=cached_started_at,
+                                        completed_at=datetime.now(
+                                            timezone.utc
+                                        ).isoformat(),
+                                        duration_minutes=duration_minutes,
+                                    )
+                                except Exception:
+                                    logger.warning(
+                                        "[%s] complete dual-write failed",
+                                        agent_role, exc_info=True,
+                                    )
 
                             if board_tid:
                                 if task_success and on_task_complete:
@@ -3848,6 +3933,9 @@ class ContainerOrchestrator:
             redis_url=os.environ.get("REDIS_URL", ""),
         )
         self.executor = _A2AExecutor(sse=self.sse, execution_round_id=self.execution_round_id)
+        # Wire dual-write so per-task lifecycle artifacts land in
+        # AgentTaskItem (WorkSpace gantt source).
+        self.executor._on_board_task_status_change = self._dual_write_board_task_status
 
         self._agent_instances: dict[str, Any] = {}
 
@@ -15837,6 +15925,61 @@ class ContainerOrchestrator:
             )
 
         return consensus, agent_plans_data or None
+
+    async def _dual_write_board_task_status(
+        self,
+        *,
+        agent_id: str,
+        description: str,
+        status: str,
+        started_at: str | None = None,
+        completed_at: str | None = None,
+        duration_minutes: int | None = None,
+    ) -> None:
+        """Publish a per-task lifecycle update to backend ingest.
+
+        Routes through ``IngestTimelineView`` so a single task's status
+        change (start / complete / fail) lands in ``AgentTaskItem`` with
+        precise ``started_at`` / ``completed_at`` timestamps — the
+        WorkSpace gantt's source of truth.
+
+        Args:
+            agent_id: Runtime agent id (matches TeamMember.agent_no).
+            description: Task description; used as the upsert content key.
+            status: ``in_progress`` / ``completed`` / ``failed`` (sidecar /
+                a2a vocabulary; backend maps to working / done / error).
+            started_at: ISO8601 when the task entered in_progress.
+            completed_at: ISO8601 when the task finished.
+            duration_minutes: Elapsed minutes (rounded up).
+        """
+        if not self.project_id or not description:
+            return
+        task_payload: dict = {
+            "description": description[:500],
+            "status": status,
+        }
+        if started_at:
+            task_payload["started_at"] = started_at
+        if completed_at:
+            task_payload["completed_at"] = completed_at
+        if duration_minutes is not None:
+            task_payload["duration_minutes"] = duration_minutes
+        try:
+            await self.api_client.ingest_timeline_event(
+                event_type="task_board_updated",
+                project_id=str(self.project_id),
+                agent_id=str(agent_id),
+                message=f"{status}: {description[:80]}",
+                metadata={
+                    "tasks": [task_payload],
+                    "execution_round_id": self.execution_round_id,
+                },
+            )
+        except Exception:
+            logger.warning(
+                "Failed to dual-write task status for %s",
+                agent_id, exc_info=True,
+            )
 
     async def _publish_consensus_collab(
         self,

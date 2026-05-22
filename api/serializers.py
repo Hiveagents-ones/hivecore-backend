@@ -388,6 +388,7 @@ class AgentTaskItemSerializer(serializers.ModelSerializer):
             "progress",
             "duration_minutes",
             "started_at",
+            "completed_at",
             "order",
             "created_at",
         ]
