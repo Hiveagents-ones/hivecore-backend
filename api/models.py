@@ -940,6 +940,14 @@ class AgentTaskItem(models.Model):
     started_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
     order = models.IntegerField(default=0, verbose_name="Display order")
+    # Inner round number — single round_id can have multiple inner
+    # rounds (Round 1 = 首轮, Round N>1 = 增量轮 / fix round). Each row
+    # is tagged with the inner round it was produced in. Default=1 lets
+    # legacy rows fall back to "首轮" until they get a real tag.
+    inner_round_number = models.IntegerField(
+        default=1, db_index=True,
+        verbose_name="Inner round number (1=首轮, 2+=增量轮)",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -989,6 +997,14 @@ class AgentCollaboration(models.Model):
         verbose_name="Mail subject for inbox/outbox display",
     )
     content = models.TextField(verbose_name="Message content")
+    # Inner round (1 = 首轮, 2+ = 增量轮) — same semantics as
+    # ``AgentTaskItem.inner_round_number``. Lets the V2 RoundTable
+    # sidebar filter collab history by round when displaying past
+    # consensus messages.
+    inner_round_number = models.IntegerField(
+        default=1, db_index=True,
+        verbose_name="Inner round number (1=首轮, 2+=增量轮)",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

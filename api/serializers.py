@@ -391,6 +391,7 @@ class AgentTaskItemSerializer(serializers.ModelSerializer):
             "started_at",
             "completed_at",
             "order",
+            "inner_round_number",
             "created_at",
         ]
         read_only_fields = ["id", "created_at"]
@@ -416,6 +417,7 @@ class AgentCollaborationSerializer(serializers.ModelSerializer):
             "to_agent_detail",
             "title",
             "content",
+            "inner_round_number",
             "created_at",
         ]
         read_only_fields = ["id", "created_at"]

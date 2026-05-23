@@ -2021,6 +2021,15 @@ class ContainerSSEBridge:
                         "current_agent": current_agent,
                         "current_task": message[:255] if message else "",
                         "progress_percent": progress_percent,
+                        # ``_current_round`` is maintained by
+                        # ``_execute_single_round`` / ``_execute_fix_round``
+                        # at every outer iteration. Pass it along so the
+                        # backend can write ``ExecutionProgress.current_inner_round``,
+                        # which the V2 RoundTable sidebar uses to highlight
+                        # the latest round.
+                        "inner_round_number": getattr(
+                            self, "_current_round", 1,
+                        ),
                     },
                 )
             except Exception:
@@ -8467,6 +8476,27 @@ class ContainerOrchestrator:
                 "Fix round: no consensus plans, using original "
                 "agent assignments",
             )
+            # Single non-MCP agent fallback: when only one agent is alive,
+            # any node missing ``assigned_agent_ids`` is unambiguously
+            # owned by that agent. Before this fallback, single-agent
+            # fix rounds collapsed because the failed nodes inherited
+            # from acceptance feedback often carry no agent assignment
+            # → ``agent_tasks_map`` ended up empty → "no outputs
+            # collected (all agents failed)" → fix-round break, even
+            # though there was nothing inherently wrong with the run.
+            _single_agent_fallback = (
+                non_mcp_agents[0]
+                if len(non_mcp_agents) == 1
+                else None
+            )
+
+            def _resolve_aids(raw_aids: list[str]) -> list[str]:
+                if raw_aids:
+                    return raw_aids
+                if _single_agent_fallback:
+                    return [_single_agent_fallback]
+                return []
+
             for node in nodes:
                 nid = node.get("node_id", "")
                 req_text = node.get("requirement", "")
@@ -8476,7 +8506,7 @@ class ContainerOrchestrator:
                         or req_text.get("notes")
                         or str(req_text)
                     )
-                agent_ids = (
+                agent_ids = _resolve_aids(
                     node.get("assigned_agent_ids")
                     or node.get("agent_ids")
                     or []
@@ -8493,7 +8523,7 @@ class ContainerOrchestrator:
 
             for node in work_nodes:
                 nid = node.get("node_id", "")
-                aids = (
+                aids = _resolve_aids(
                     node.get("assigned_agent_ids")
                     or node.get("agent_ids")
                     or []
@@ -16102,6 +16132,7 @@ class ContainerOrchestrator:
                 metadata={
                     "tasks": [task_payload],
                     "execution_round_id": self.execution_round_id,
+                    "inner_round_number": getattr(self, "_current_round", 1),
                 },
             )
         except Exception:
@@ -16222,6 +16253,7 @@ class ContainerOrchestrator:
                     "phase": phase,
                     "round_index": round_index,
                     "execution_round_id": self.execution_round_id,
+                    "inner_round_number": getattr(self, "_current_round", 1),
                 },
             )
         except Exception:
@@ -16424,6 +16456,7 @@ class ContainerOrchestrator:
                         "tasks": tasks_payload,
                         "execution_round_id": self.execution_round_id,
                         "round_index": 4,
+                        "inner_round_number": getattr(self, "_current_round", 1),
                     },
                 )
             except Exception:

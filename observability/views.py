@@ -447,12 +447,16 @@ class IngestTimelineView(APIView):
                 agent_name=sender,
                 content=content,
                 event_type=metadata.get("msg_type", "broadcast"),
+                inner_round_number=int(
+                    metadata.get("inner_round_number") or 1
+                ),
             )
         elif event_type in ("task_board", "task_board_updated"):
             tasks = metadata.get("tasks") or []
             agent_name = agent_id or metadata.get("agent_name") or ""
             if not agent_name:
                 return
+            inner_round = int(metadata.get("inner_round_number") or 1)
             for t in tasks:
                 if not isinstance(t, dict):
                     continue
@@ -473,6 +477,7 @@ class IngestTimelineView(APIView):
                     started_at=t.get("started_at"),
                     completed_at=t.get("completed_at"),
                     task_uid=t.get("task_uid"),
+                    inner_round_number=inner_round,
                 )
         elif event_type in ("agent_start", "agent_started"):
             # Treat the agent-start "task" as a thinking-style first message
@@ -537,6 +542,7 @@ class IngestTimelineView(APIView):
                 current_agent=metadata.get("current_agent") or "",
                 current_task=metadata.get("current_task") or "",
                 progress_percent=metadata.get("progress_percent"),
+                inner_round_number=metadata.get("inner_round_number"),
             )
 
     def _publish_sse(self, tenant, event_type, data):

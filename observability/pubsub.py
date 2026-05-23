@@ -1021,6 +1021,7 @@ def _save_agent_task_item(
     started_at: str | None = None,
     completed_at: str | None = None,
     task_uid: str | None = None,
+    inner_round_number: int = 1,
 ) -> None:
     """Save / upsert agent task item for the task board + WorkSpace gantt.
 
@@ -1173,6 +1174,12 @@ def _save_agent_task_item(
                 or (timezone.now() if resolved_status in ('done', 'error') else None)
             ),
             order=max_order + 1,
+            # Inner-round tag is sticky to the round that *created* the
+            # row. Subsequent updates (start → complete) hit the upsert
+            # branch above and intentionally don't touch this — same
+            # task_uid across rounds means "logical continuation of the
+            # original task"; the row stays under its origin round.
+            inner_round_number=max(1, int(inner_round_number)),
         )
         logger.debug(
             "[Observability] Created AgentTaskItem for agent %s: %s",
@@ -1207,6 +1214,7 @@ def _save_agent_collaboration(
     event_type: str,
     *,
     title: str | None = None,
+    inner_round_number: int = 1,
 ) -> None:
     """Save agent collaboration to database for collaboration history display.
 
@@ -1266,6 +1274,7 @@ def _save_agent_collaboration(
                 to_agent=None,
                 title=resolved_title,
                 content=content[:1000],
+                inner_round_number=max(1, int(inner_round_number)),
             )
             logger.debug(
                 "[Observability] Created AgentCollaboration for agent %s: %s",
@@ -1894,6 +1903,7 @@ def _save_execution_phase(
     current_agent: str = "",
     current_task: str = "",
     progress_percent: int | None = None,
+    inner_round_number: int | None = None,
 ) -> None:
     """Update ExecutionProgress.current_phase for a round.
 
@@ -1916,6 +1926,12 @@ def _save_execution_phase(
             ``current_task`` (capped at 255 chars by the model field).
         progress_percent (`int | None`, optional):
             0-100 progress percent. Only written when not None and >= 0.
+        inner_round_number (`int | None`, optional):
+            Current inner round (1=首轮, 2+=增量轮). Persisted to
+            ``ExecutionProgress.current_inner_round`` so the V2 RoundTable
+            sidebar can highlight the latest round; also bumps
+            ``ExecutionRound.current_inner_round`` for REST consumers
+            that don't go through ExecutionProgress.
     """
     if not execution_round_id or not phase:
         return
@@ -1943,6 +1959,19 @@ def _save_execution_phase(
             if isinstance(progress_percent, int) and progress_percent >= 0:
                 progress.progress_percent = min(100, progress_percent)
                 update_fields.append("progress_percent")
+            if (
+                isinstance(inner_round_number, int)
+                and inner_round_number >= 1
+                and inner_round_number != progress.current_inner_round
+            ):
+                progress.current_inner_round = inner_round_number
+                update_fields.append("current_inner_round")
+                # Mirror onto ExecutionRound so REST consumers that
+                # only fetch the round (not the nested progress) still
+                # see the latest round.
+                if er.current_inner_round != inner_round_number:
+                    er.current_inner_round = inner_round_number
+                    er.save(update_fields=["current_inner_round"])
             progress.save(update_fields=update_fields)
     except Exception:
         logger.exception(
