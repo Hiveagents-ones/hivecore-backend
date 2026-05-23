@@ -1729,3 +1729,147 @@ def publish_design_completed(
     )
 
 
+# ─── Topology snapshot persistence ─────────────────────────────────
+#
+# ContainerOrchestrator computes the complete topology (5-stage
+# pipeline + requirements + edges + progress) inside its own process
+# and broadcasts it via SSE. The new orchestrator does NOT write the
+# legacy ``ExecutionRound.task_graph_state`` field that the prior REST
+# topology view derived its output from. As a result, rounds executed
+# by ContainerOrchestrator have an empty ``/topology/`` response even
+# though the SSE stream carries the full graph.
+#
+# To fix this, the orchestrator also POSTs the snapshot to
+# ``IngestTimelineView`` with ``event_type='topology_init'``. This
+# helper persists the payload under ``ExecutionProgress.topology_state
+# ['snapshot']``; ``ExecutionTopologyView`` then prefers that key over
+# the legacy derivation path.
+
+
+def _save_topology_snapshot(
+    *,
+    execution_round_id: str | None,
+    snapshot: dict[str, Any],
+) -> None:
+    """Persist a topology snapshot under ExecutionProgress.topology_state.
+
+    Args:
+        execution_round_id (`str | None`):
+            UUID string of the ExecutionRound that owns this topology.
+            No-op when empty (the orchestrator should always pass it,
+            but we don't want a malformed event to crash the ingest).
+        snapshot (`dict[str, Any]`):
+            Full TopologyResponse-shaped dict — pipeline, requirements,
+            edges, progress. Stored verbatim so REST consumers do not
+            need to re-derive anything.
+    """
+    if not execution_round_id or not snapshot:
+        return
+    from django.db import transaction
+    from execution.models import ExecutionRound, ExecutionProgress
+
+    try:
+        with transaction.atomic():
+            try:
+                er = ExecutionRound.objects.select_for_update().get(
+                    pk=execution_round_id,
+                )
+            except ExecutionRound.DoesNotExist:
+                logger.warning(
+                    "[topology_init] round %s not found",
+                    execution_round_id,
+                )
+                return
+            progress, _ = ExecutionProgress.objects.get_or_create(
+                execution_round=er,
+            )
+            ts = progress.topology_state or {}
+            ts["snapshot"] = snapshot
+            progress.topology_state = ts
+            progress.save(update_fields=["topology_state"])
+    except Exception:
+        logger.exception(
+            "[topology_init] failed to persist snapshot for round %s",
+            execution_round_id,
+        )
+
+
+def _apply_topology_update(
+    *,
+    execution_round_id: str | None,
+    update: dict[str, Any],
+    progress: dict[str, Any] | None = None,
+) -> None:
+    """Apply an incremental topology update to the persisted snapshot.
+
+    ``update`` matches the SSE ``topology_update`` event shape:
+    ``{node_id, status, started_at?, completed_at?}``. The helper
+    locates the node within the cached snapshot's pipeline and patches
+    it in place so subsequent REST reads reflect live state without
+    waiting for a re-init.
+
+    Args:
+        execution_round_id (`str | None`):
+            UUID string of the ExecutionRound; no-op when blank.
+        update (`dict[str, Any]`):
+            Single node patch — ``node_id`` is the lookup key.
+        progress (`dict[str, Any] | None`, optional):
+            Optional updated progress block (``completed_nodes``,
+            ``total_nodes``, ``percent``). Overwrites the snapshot's
+            ``progress`` when present.
+    """
+    node_id = (update or {}).get("node_id")
+    if not execution_round_id or not node_id:
+        return
+    new_status = update.get("status")
+    started_at = update.get("started_at")
+    completed_at = update.get("completed_at")
+
+    from django.db import transaction
+    from execution.models import ExecutionRound, ExecutionProgress
+
+    try:
+        with transaction.atomic():
+            try:
+                er = ExecutionRound.objects.select_for_update().get(
+                    pk=execution_round_id,
+                )
+            except ExecutionRound.DoesNotExist:
+                return
+            try:
+                prog = er.progress
+            except ExecutionProgress.DoesNotExist:
+                return
+            ts = prog.topology_state or {}
+            snapshot = ts.get("snapshot")
+            if not snapshot:
+                # No init yet — nothing to patch. The next topology_init
+                # event will pick up the freshest state anyway.
+                return
+            pipeline = snapshot.get("pipeline") or []
+            patched = False
+            for stage in pipeline:
+                for n in stage.get("nodes", []):
+                    if n.get("id") == node_id:
+                        if new_status:
+                            n["status"] = new_status
+                        if started_at:
+                            n["started_at"] = started_at
+                        if completed_at:
+                            n["completed_at"] = completed_at
+                        patched = True
+                        break
+                if patched:
+                    break
+            if progress:
+                snapshot["progress"] = progress
+            ts["snapshot"] = snapshot
+            prog.topology_state = ts
+            prog.save(update_fields=["topology_state"])
+    except Exception:
+        logger.exception(
+            "[topology_update] failed to patch node %s of round %s",
+            node_id, execution_round_id,
+        )
+
+

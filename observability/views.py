@@ -417,6 +417,8 @@ class IngestTimelineView(APIView):
             _save_agent_collaboration,
             _save_agent_task_item,
             _save_project_decision,
+            _save_topology_snapshot,
+            _apply_topology_update,
         )
 
         if event_type in ("agent_thinking", "thinking"):
@@ -500,6 +502,27 @@ class IngestTimelineView(APIView):
                 ),
                 round_index=int(metadata.get("round_index", 0) or 0),
                 execution_round_id=metadata.get("execution_round_id"),
+            )
+        elif event_type == "topology_init":
+            # ContainerOrchestrator pushes its built topology snapshot
+            # (pipeline + requirements + edges + progress) here so the
+            # REST endpoint can serve it without rebuilding from the
+            # legacy ``task_graph_state`` field (which the new orchestrator
+            # never populates). Stored under
+            # ``ExecutionProgress.topology_state['snapshot']``;
+            # ``ExecutionTopologyView`` prefers this when present.
+            _save_topology_snapshot(
+                execution_round_id=metadata.get("execution_round_id"),
+                snapshot=metadata.get("snapshot") or {},
+            )
+        elif event_type == "topology_update":
+            # Incremental node state update — apply to the cached snapshot
+            # in-place so subsequent REST reads reflect the latest status
+            # without waiting for a full re-init.
+            _apply_topology_update(
+                execution_round_id=metadata.get("execution_round_id"),
+                update=metadata.get("update") or {},
+                progress=metadata.get("progress"),
             )
 
     def _publish_sse(self, tenant, event_type, data):

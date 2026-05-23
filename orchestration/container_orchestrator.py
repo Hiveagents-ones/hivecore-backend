@@ -2365,7 +2365,7 @@ class ContainerSSEBridge:
         self._total_nodes = len(exec_nodes) + 4
         self._completed_nodes = len(done) + fixed_done
 
-        self._publish("topology_init", {
+        topology_payload = {
             "execution_round_id": self.execution_round_id,
             "round_number": round_number,
             "max_rounds": max_rounds,
@@ -2386,7 +2386,23 @@ class ContainerSSEBridge:
                     if self._total_nodes else 0
                 ),
             },
-        })
+        }
+        self._publish("topology_init", topology_payload)
+        # Dual-write to backend so ``ExecutionTopologyView`` can serve
+        # this snapshot to consumers that didn't get the SSE event
+        # (post-round REST reads, replay after page refresh).
+        # ContainerOrchestrator runs in its own process, so we schedule
+        # the async ingest as a fire-and-forget task.
+        try:
+            self._schedule_topology_dual_write(
+                "topology_init",
+                {"snapshot": topology_payload},
+            )
+        except Exception:
+            logger.warning(
+                "Failed to schedule topology_init dual-write",
+                exc_info=True,
+            )
 
     def on_topology_update(
         self, node_id: str, status: str, **kwargs: Any,
@@ -2411,15 +2427,29 @@ class ContainerSSEBridge:
         clamped = min(self._completed_nodes, total)
         percent = int(clamped / total * 100)
 
+        progress_block = {
+            "completed_nodes": clamped,
+            "total_nodes": self._total_nodes,
+            "percent": percent,
+        }
         self._publish("topology_update", {
             "execution_round_id": self.execution_round_id,
             "updates": [update],
-            "progress": {
-                "completed_nodes": clamped,
-                "total_nodes": self._total_nodes,
-                "percent": percent,
-            },
+            "progress": progress_block,
         })
+        # Persist the incremental patch to ExecutionProgress.topology_state
+        # so REST consumers see live status without waiting for the next
+        # topology_init.
+        try:
+            self._schedule_topology_dual_write(
+                "topology_update",
+                {"update": update, "progress": progress_block},
+            )
+        except Exception:
+            logger.warning(
+                "Failed to schedule topology_update dual-write",
+                exc_info=True,
+            )
 
     def on_execution_started(self) -> None:
         """Emit execution_started event at the beginning of orchestration."""
@@ -2470,6 +2500,49 @@ class ContainerSSEBridge:
                 "report_s3_key": acceptance.get("report_s3_key", ""),
             },
         })
+
+    def _schedule_topology_dual_write(
+        self,
+        event_type: str,
+        metadata: dict[str, Any],
+    ) -> None:
+        """Fire-and-forget POST of a topology event to backend ingest.
+
+        ``on_topology_init`` / ``on_topology_update`` are sync callbacks
+        invoked from inside the asyncio orchestrator loop. The ingest
+        client is async, so we schedule it as a task rather than blocking
+        the publish path. Failures are swallowed (logged inside
+        ``api_client.ingest_timeline_event``) so the SSE stream stays
+        healthy even when the side-channel write fails.
+
+        Args:
+            event_type (`str`):
+                ``topology_init`` or ``topology_update``.
+            metadata (`dict[str, Any]`):
+                Payload as expected by
+                ``IngestTimelineView._dual_write_snapshot`` —
+                ``{snapshot: {...}}`` for init,
+                ``{update: {...}, progress: {...}}`` for update.
+        """
+        if not self.project_id or not self.execution_round_id:
+            return
+        payload = dict(metadata)
+        payload["execution_round_id"] = self.execution_round_id
+        try:
+            loop = asyncio.get_event_loop()
+        except RuntimeError:
+            return
+        if not loop.is_running():
+            return
+        asyncio.create_task(
+            self.api_client.ingest_timeline_event(
+                event_type=event_type,
+                project_id=str(self.project_id),
+                agent_id="",
+                message="",
+                metadata=payload,
+            )
+        )
 
     def on_execution_completed(self) -> None:
         """Emit execution_completed terminal event."""

@@ -2500,6 +2500,23 @@ class ExecutionTopologyView(APIView):
         except ExecutionProgress.DoesNotExist:
             topo_state = {}
 
+        # ContainerOrchestrator rounds write a complete topology snapshot
+        # via IngestTimelineView (event_type=topology_init / topology_update).
+        # When present, return it as-is — the snapshot is already in the
+        # response shape consumers expect, and bypasses the legacy
+        # ``task_graph_state`` derivation that ContainerOrchestrator never
+        # populates.
+        snapshot = topo_state.get('snapshot')
+        if isinstance(snapshot, dict) and snapshot.get('pipeline'):
+            response = dict(snapshot)
+            # Override metadata fields with current DB state so a stale
+            # snapshot doesn't misreport round-level status.
+            response['execution_round_id'] = str(er.id)
+            response['round_number'] = er.round_number
+            response['max_rounds'] = (er.options or {}).get('max_rounds', 99)
+            response['status'] = er.status
+            return Response(response)
+
         node_states = topo_state.get('nodes', {})
 
         # If DB has no topology_state, try Redis history (container orchestrator path)
