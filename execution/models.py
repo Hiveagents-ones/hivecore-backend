@@ -889,17 +889,21 @@ class PreviewSession(TenantModelMixin):
 
     @property
     def preview_url(self) -> str:
-        """Generate preview URL served via ones.yisuitec.com.
+        """Generate preview URL served via the configured wildcard domain.
 
-        Returns the wildcard subdomain URL.  The ECS-side Caddy
-        reverse proxies requests to this subdomain based on the
-        container_ip / frontend_port / backend_port stored here.
+        Returns the wildcard subdomain URL.  The ECS-side Caddy reverse
+        proxies requests to this subdomain based on the container_ip /
+        frontend_port / backend_port stored here. The base domain comes
+        from ``settings.PREVIEW_DOMAIN`` so staging and production can
+        each serve their own previews.
 
         Returns:
             Wildcard subdomain URL, or empty string if not ready.
         """
         if self.status == "running" and self.round_prefix:
-            return f"https://p{self.round_prefix}.ones.yisuitec.com/"
+            from django.conf import settings
+            domain = getattr(settings, "PREVIEW_DOMAIN", "ones.yisuitec.com")
+            return f"https://p{self.round_prefix}.{domain}/"
         return ""
 
     @property

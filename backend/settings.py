@@ -303,6 +303,13 @@ SILICONFLOW_EMBEDDING_MODEL = os.environ.get(
     os.environ.get('SILICONFLOW_EMBED_MODEL', 'BAAI/bge-large-zh-v1.5'),
 )
 
+# Wildcard subdomain Caddy reverse-proxies to ECI container previews.
+# Production: ones.yisuitec.com (matches existing prod Caddy + cert).
+# Staging: previewtest.yisuitec.com (set via env in staging/.env).
+# Used by ``PreviewSession.preview_url`` and the Caddyfile generator in
+# ``execution.preview_tasks``. A single env var keeps the two in sync.
+PREVIEW_DOMAIN = os.environ.get('PREVIEW_DOMAIN', 'ones.yisuitec.com').strip()
+
 
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
