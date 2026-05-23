@@ -1104,14 +1104,16 @@ class PreviewService(models.Model):
 
     @property
     def url(self) -> str:
-        """Public URL for this service via ones.yisuitec.com."""
+        """Public URL for this service via ``settings.PREVIEW_DOMAIN``."""
         prefix = self.session.round_prefix
         if not prefix:
             return ""
+        from django.conf import settings
+        domain = getattr(settings, "PREVIEW_DOMAIN", "ones.yisuitec.com")
         # Primary frontend → bare subdomain
         if self.is_primary and self.service_type == "frontend":
-            return f"https://p{prefix}.ones.yisuitec.com/"
-        return f"https://{self.slug}-p{prefix}.ones.yisuitec.com/"
+            return f"https://p{prefix}.{domain}/"
+        return f"https://{self.slug}-p{prefix}.{domain}/"
 
     def to_dict(self) -> dict:
         """Serialize for the frontend Delivery page."""
