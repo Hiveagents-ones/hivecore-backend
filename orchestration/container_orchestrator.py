@@ -21099,14 +21099,40 @@ async def _agent_hint_relay(orchestrator: "ContainerOrchestrator") -> None:
                 logger.info(
                     "[HintRelay] → %s: %s", agent_id, hint[:100],
                 )
-                await orchestrator.executor.execute_board(
-                    agent_url=agent_url,
-                    agent_role=getattr(inst, "role", "developer"),
-                    agent_id=agent_id,
-                    context=f"[External Hint] {hint}",
+                # Insert the hint as a normal pending task right after the
+                # agent's current task — sidecar's sequential board loop
+                # picks it up next, no second a2a stream is opened.
+                # Previously used ``execute_board(context=hint)`` which
+                # spawned a parallel ``_execute_board`` coroutine in
+                # sidecar (same bug postmortem'd for Supervisor).
+                try:
+                    board = await orchestrator.executor.get_agent_taskboard(
+                        agent_url=agent_url,
+                    )
+                except Exception:
+                    board = None
+                after_id = None
+                if isinstance(board, dict):
+                    after_id = board.get("current_task_id") or None
+                import uuid as _uuid
+                hint_task = {
+                    "task_id": (
+                        f"external-hint-{_uuid.uuid4().hex[:8]}"
+                    ),
+                    "description": (
+                        "📨 External Hint — 请优先处理：\n\n"
+                        f"{hint}\n\n"
+                        "处理完成后继续你原本的 task 队列。"
+                    ),
+                    "status": "pending",
+                }
+                await orchestrator.executor.insert_tasks_to_agent(
+                    agent_url=agent_url, tasks=[hint_task],
+                    after_task_id=after_id,
                 )
                 logger.info(
-                    "[HintRelay] ✓ %s hint delivered", agent_id,
+                    "[HintRelay] ✓ %s hint inserted (after=%s)",
+                    agent_id, after_id or "<end>",
                 )
             except Exception as exc:
                 logger.warning(
@@ -21183,83 +21209,15 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
     cooldown_sec = int(os.environ.get("SUPERVISOR_COOLDOWN_SEC", "120"))
 
     sent_hints: dict[tuple[str, str], float] = {}
-    # v106 T1c — track repeat count per (agent, drift_key).  After
-    # this many consecutive notifications without resolution, escalate
-    # from fire-and-forget hint to a real task inserted at the front of
-    # the agent's taskboard so it cannot be ignored.
+    # Track repeat count per (agent, drift_key). On repeat we strengthen
+    # the wording (mild → strong). The hard-block "ESC" tier still lives
+    # in ``_escalate_post_verify`` for port_* drifts that survive multiple
+    # taskboard insertions.
     drift_counts: dict[tuple[str, str], int] = {}
     escalation_threshold = int(
         os.environ.get("SUPERVISOR_ESCALATION_COUNT", "3"),
     )
     escalated: set[tuple[str, str]] = set()
-    hint_queues: dict[str, asyncio.Queue] = {}
-    workers: dict[str, asyncio.Task] = {}
-
-    async def _agent_worker(agent_id: str) -> None:
-        q = hint_queues[agent_id]
-        while True:
-            item = await q.get()
-            if item is None:
-                break
-            # v110.1: queue items are (drift_key, hint) tuples;
-            # tolerate bare strings for backward compat.
-            if isinstance(item, tuple) and len(item) == 2:
-                drift_key, hint = item
-            else:
-                drift_key, hint = "", item
-            inst = orchestrator._agent_instances.get(agent_id)
-            if not inst:
-                continue
-            try:
-                agent_url = (
-                    getattr(inst, "a2a_url", "")
-                    or getattr(inst, "url", "")
-                )
-                if not agent_url:
-                    continue
-                logger.info(
-                    "[Supervisor] → %s: %s", agent_id, hint[:100],
-                )
-                await orchestrator.executor.execute_board(
-                    agent_url=agent_url,
-                    agent_role=getattr(inst, "role", "developer"),
-                    agent_id=agent_id,
-                    context=f"[Supervisor] {hint}",
-                )
-                logger.info("[Supervisor] ✓ %s", agent_id)
-                # v110.1 post-verify for port_* drift keys
-                if drift_key.startswith("port_"):
-                    try:
-                        expected_port = int(drift_key.split("_", 1)[1])
-                    except ValueError:
-                        continue
-                    # v110.1: 15s gives Node/Django cold-restart enough time to
-                    # rebind before we conclude agent lied (5s was too tight).
-                    await asyncio.sleep(15)
-                    actual_ports = _listening_ports()
-                    if expected_port not in actual_ports:
-                        logger.warning(
-                            "[Supervisor post-verify] %s claimed fix "
-                            "for %s but port %d still not listening — "
-                            "clearing escalated/sent_hints so next "
-                            "detection can re-fire immediately",
-                            agent_id, drift_key, expected_port,
-                        )
-                        # v110.1: leave drift_counts as-is (already >=
-                        # threshold) so next detection IMMEDIATELY
-                        # re-escalates instead of re-climbing from 0.
-                        escalated.discard((agent_id, drift_key))
-                        sent_hints.pop((agent_id, drift_key), None)
-                    else:
-                        logger.info(
-                            "[Supervisor post-verify] ✓ %s port %d "
-                            "actually listening",
-                            agent_id, expected_port,
-                        )
-            except Exception as exc:
-                logger.warning(
-                    "[Supervisor] %s failed: %s", agent_id, exc,
-                )
 
     async def _escalate_post_verify(
         agent_id: str, drift_key: str,
@@ -21345,16 +21303,35 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
             # Success resets ESC counter
             drift_counts.pop((agent_id, drift_key, "esc_count"), None)
 
-    async def _escalate_to_task(
-        agent_id: str, drift_key: str, hint: str,
+    async def _send_supervisor_task(
+        agent_id: str, drift_key: str, hint: str, *, strong: bool,
     ) -> None:
-        """v106 T1c — inject a real task immediately after the agent's
-        current task so they cannot ignore the Supervisor warning.
+        """Deliver a Supervisor warning as a regular taskboard task.
 
-        The taskboard API supports only ``after_task_id``; we query the
-        board for ``current_task_id`` and insert there.  If nothing is
-        running the task appends at the end, which is still stronger
-        than a fire-and-forget hint.
+        Previously the first ``escalation_threshold-1`` hits used
+        ``execute_board(context=hint)`` as a "fire-and-forget" notification.
+        That call opened a second a2a streaming session to the same agent;
+        the sidecar treated it as a board-processing request and spawned a
+        parallel ``_execute_board`` coroutine, which then picked the next
+        pending task — root cause of the observed task parallelism on
+        single-agent rounds. See ``round 2ca50e7f`` postmortem.
+
+        The fix is to always use the same path the previous escalation tier
+        already used: insert a normal pending task right after the agent's
+        current task. Sidecar's sequential board loop picks it up next, no
+        new stream is opened, no parallel coroutines. The "strong" flag just
+        switches the wording.
+
+        Args:
+            agent_id: Target agent.
+            drift_key: ``port_<n>`` or ``boundary_<repo>``; used as upsert
+                key so repeated detections of the same drift overwrite the
+                pending task instead of pushing duplicates.
+            hint: Human-readable drift description.
+            strong: ``True`` once ``escalation_threshold`` hits accumulate
+                — switches the description prefix from "⚠️ Supervisor 提示"
+                to "⛔ Supervisor escalation" so the agent treats it as
+                must-fix-first.
         """
         inst = orchestrator._agent_instances.get(agent_id)
         if not inst:
@@ -21375,14 +21352,22 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
         if isinstance(board, dict):
             after_id = board.get("current_task_id") or None
         task_id = f"supervisor-{drift_key}"
-        task = {
-            "task_id": task_id,
-            "description": (
-                "⛔ Supervisor escalation — 之前的警告已重复多次仍未修复。"
+        if strong:
+            description = (
+                "⛔ Supervisor escalation — 之前的提示已重复多次仍未修复。"
                 "请在做任何其他事情之前处理这个问题：\n\n"
                 f"{hint}\n\n"
                 "修复完成后继续你原本的 task 队列。"
-            ),
+            )
+        else:
+            description = (
+                "⚠️ Supervisor 检测到偏差，请在当前任务完成后优先处理：\n\n"
+                f"{hint}\n\n"
+                "处理完成后继续你原本的 task 队列。"
+            )
+        task = {
+            "task_id": task_id,
+            "description": description,
             "status": "pending",
         }
         try:
@@ -21390,18 +21375,24 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
                 agent_url=agent_url, tasks=[task],
                 after_task_id=after_id,
             )
-            logger.warning(
-                "[Supervisor] ESCALATED %s for %s (after=%s)",
-                drift_key, agent_id, after_id or "<end>",
-            )
-            # v110.1: follow up 60s later to verify agent actually fixed it
-            if drift_key.startswith("port_"):
+            if strong:
+                logger.warning(
+                    "[Supervisor] ESCALATED %s for %s (after=%s)",
+                    drift_key, agent_id, after_id or "<end>",
+                )
+            else:
+                logger.info(
+                    "[Supervisor] HINT %s → %s (after=%s)",
+                    drift_key, agent_id, after_id or "<end>",
+                )
+            # v110.1: follow up later to verify agent actually fixed it
+            if strong and drift_key.startswith("port_"):
                 asyncio.create_task(
                     _escalate_post_verify(agent_id, drift_key),
                 )
         except Exception as exc:
             logger.warning(
-                "[Supervisor] escalation insert failed for %s: %s",
+                "[Supervisor] insert failed for %s: %s",
                 agent_id, exc,
             )
 
@@ -21414,24 +21405,20 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
         sent_hints[(agent_id, drift_key)] = now
         key = (agent_id, drift_key)
         drift_counts[key] = drift_counts.get(key, 0) + 1
-        # v106 T1c — escalate once per (agent, drift_key) after N repeats
-        if (
+        # Strong wording is reserved for port_* drifts that keep repeating;
+        # everything else (and the first few hits of port_*) uses the
+        # mild "hint" variant. Both go through the same insertion path,
+        # so neither opens a new a2a stream.
+        is_strong = (
             drift_counts[key] >= escalation_threshold
             and drift_key.startswith("port_")
             and key not in escalated
-        ):
+        )
+        if is_strong:
             escalated.add(key)
-            await _escalate_to_task(agent_id, drift_key, hint)
-            return
-        if agent_id not in hint_queues:
-            hint_queues[agent_id] = asyncio.Queue()
-            workers[agent_id] = asyncio.create_task(
-                _agent_worker(agent_id)
-            )
-            logger.info(
-                "[Supervisor] Spawned worker for %s", agent_id,
-            )
-        await hint_queues[agent_id].put((drift_key, hint))
+        await _send_supervisor_task(
+            agent_id, drift_key, hint, strong=is_strong,
+        )
 
     def _listening_ports() -> dict[int, list[int]]:
         """Return {port: [pid, ...]} of actual TCP listeners.
@@ -21645,11 +21632,10 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
     except Exception:
         logger.exception("[Supervisor] Fatal error")
     finally:
-        for q in hint_queues.values():
-            try:
-                q.put_nowait(None)
-            except Exception:
-                pass
+        # No worker queues to drain — hints are delivered synchronously
+        # via insert_tasks_to_agent now, so there is no background state
+        # that needs explicit shutdown.
+        return
 
 
 def _upload_log_to_oss(log_file: str, round_id: str) -> None:
