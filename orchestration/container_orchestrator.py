@@ -1991,6 +1991,12 @@ class ContainerSSEBridge:
         """Emit a progress event.
 
         Signature matches ``SSEBridge.on_progress()``.
+
+        Also schedules a dual-write so ``ExecutionProgress.current_phase``
+        in the backend DB tracks the latest ``phase``. Consumers that
+        refresh the round detail after the SSE buffer expires (page
+        reload, V2 RoundTable initial paint) get the right stage label
+        without depending on the transient Centrifugo stream.
         """
         self._publish("execution_progress", {
             "execution_round_id": self.execution_round_id,
@@ -2003,6 +2009,25 @@ class ContainerSSEBridge:
             "message": message,
             **kwargs,
         })
+        # Persist phase + summary so REST consumers see the latest stage
+        # even before the next SSE event arrives. Only meaningful when
+        # the caller supplied a phase tag.
+        if phase:
+            try:
+                self._schedule_topology_dual_write(
+                    "execution_progress",
+                    {
+                        "phase": phase,
+                        "current_agent": current_agent,
+                        "current_task": message[:255] if message else "",
+                        "progress_percent": progress_percent,
+                    },
+                )
+            except Exception:
+                logger.debug(
+                    "Failed to schedule execution_progress dual-write",
+                    exc_info=True,
+                )
 
     def on_agent_status(
         self,
@@ -12954,7 +12979,7 @@ class ContainerOrchestrator:
 
         # ── Round 1: Open discussion ──────────────────────────────
         self.sse.on_progress(
-            phase="consensus",
+            phase="consensus_r1",
             message="团队圆桌讨论 (Round 1: 开放讨论)...",
         )
 
@@ -13395,7 +13420,7 @@ class ContainerOrchestrator:
 
         # ── Round 2: Manager synthesis ────────────────────────────
         self.sse.on_progress(
-            phase="consensus",
+            phase="consensus_r2",
             message="团队圆桌讨论 (Round 2: Manager 综合分歧)...",
         )
 
@@ -13597,7 +13622,7 @@ class ContainerOrchestrator:
         # has_conflicts key) so the existing guard naturally skips R3.
         if manager_data.get("has_conflicts"):
             self.sse.on_progress(
-                phase="consensus",
+                phase="consensus_r3",
                 message="团队圆桌讨论 (Round 3: 分歧解决)...",
             )
 
@@ -14216,7 +14241,7 @@ class ContainerOrchestrator:
 
         # ── Round 4: Agent detailed plans (tool_use) ────────────
         self.sse.on_progress(
-            phase="consensus",
+            phase="consensus_r4",
             message="团队圆桌讨论 (Round 4: 制定执行计划)...",
         )
 
@@ -15063,7 +15088,7 @@ class ContainerOrchestrator:
                     len(file_conflicts), len(agent_plans_data),
                 )
                 self.sse.on_progress(
-                    phase="consensus",
+                    phase="consensus_r5_5",
                     message="团队圆桌讨论 (Round 5.5: 分工确认)...",
                 )
 
@@ -15661,7 +15686,7 @@ class ContainerOrchestrator:
         # precise subtask-to-subtask edges.
         if len(agent_plans_data) >= 2:
             self.sse.on_progress(
-                phase="consensus",
+                phase="consensus_r5",
                 message="团队圆桌讨论 (Round 5: 声明细粒度依赖)...",
             )
 

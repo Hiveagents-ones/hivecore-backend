@@ -419,6 +419,7 @@ class IngestTimelineView(APIView):
             _save_project_decision,
             _save_topology_snapshot,
             _apply_topology_update,
+            _save_execution_phase,
         )
 
         if event_type in ("agent_thinking", "thinking"):
@@ -523,6 +524,19 @@ class IngestTimelineView(APIView):
                 execution_round_id=metadata.get("execution_round_id"),
                 update=metadata.get("update") or {},
                 progress=metadata.get("progress"),
+            )
+        elif event_type == "execution_progress":
+            # ContainerOrchestrator emits on_progress(phase=...) at every
+            # round-table phase transition (consensus_r1...r5) and execution
+            # phase change (executing / merging / uploading / acceptance).
+            # Persist the latest phase so the V2 RoundTable page can show
+            # the right stage without depending on the transient SSE buffer.
+            _save_execution_phase(
+                execution_round_id=metadata.get("execution_round_id"),
+                phase=metadata.get("phase") or "",
+                current_agent=metadata.get("current_agent") or "",
+                current_task=metadata.get("current_task") or "",
+                progress_percent=metadata.get("progress_percent"),
             )
 
     def _publish_sse(self, tenant, event_type, data):

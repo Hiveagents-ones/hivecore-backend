@@ -1873,3 +1873,81 @@ def _apply_topology_update(
         )
 
 
+# ─── Execution phase persistence ───────────────────────────────────
+#
+# ContainerOrchestrator emits ``on_progress(phase=...)`` at every
+# round-table milestone (``consensus_r1``..``consensus_r5_5``) and
+# execution-phase change (``executing`` / ``merging`` / ``uploading`` /
+# ``acceptance`` ...). The SSE stream is transient — by the time a
+# user lands on the V2 RoundTable page, the consensus phases may have
+# already streamed by. Persisting the latest phase to
+# ``ExecutionProgress.current_phase`` keeps the REST snapshot in sync
+# so consumers can read it directly instead of deriving from indirect
+# signals (decisions count, taskItems count) which break on rounds
+# that skip a stage.
+
+
+def _save_execution_phase(
+    *,
+    execution_round_id: str | None,
+    phase: str,
+    current_agent: str = "",
+    current_task: str = "",
+    progress_percent: int | None = None,
+) -> None:
+    """Update ExecutionProgress.current_phase for a round.
+
+    Mirrors ``ExecutionProgress.update_phase`` plus optional
+    ``progress_percent`` write, but is callable from the observability
+    ingest layer without needing to fetch the round / model directly
+    in views.
+
+    Args:
+        execution_round_id (`str | None`):
+            UUID string; no-op when blank or the round doesn't exist.
+        phase (`str`):
+            Phase tag (e.g. ``consensus_r1``, ``executing``). No-op when
+            empty.
+        current_agent (`str`, optional):
+            Human-readable agent label; written to
+            ``ExecutionProgress.current_agent``.
+        current_task (`str`, optional):
+            Short message describing the current activity; written to
+            ``current_task`` (capped at 255 chars by the model field).
+        progress_percent (`int | None`, optional):
+            0-100 progress percent. Only written when not None and >= 0.
+    """
+    if not execution_round_id or not phase:
+        return
+    from django.db import transaction
+    from execution.models import ExecutionRound, ExecutionProgress
+
+    try:
+        with transaction.atomic():
+            er = ExecutionRound.objects.filter(
+                pk=execution_round_id,
+            ).first()
+            if er is None:
+                return
+            progress, _ = ExecutionProgress.objects.get_or_create(
+                execution_round=er,
+            )
+            update_fields = ["current_phase", "updated_at"]
+            progress.current_phase = phase[:50]
+            if current_agent:
+                progress.current_agent = current_agent[:100]
+                update_fields.append("current_agent")
+            if current_task:
+                progress.current_task = current_task[:255]
+                update_fields.append("current_task")
+            if isinstance(progress_percent, int) and progress_percent >= 0:
+                progress.progress_percent = min(100, progress_percent)
+                update_fields.append("progress_percent")
+            progress.save(update_fields=update_fields)
+    except Exception:
+        logger.exception(
+            "[execution_progress] failed to save phase=%s for round %s",
+            phase, execution_round_id,
+        )
+
+
