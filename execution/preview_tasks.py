@@ -469,7 +469,7 @@ def _build_caddyfile_body() -> str:
                 session_count += 1
             continue
 
-        # Primary subdomain: p{prefix}.ones.yisuitec.com
+        # Primary subdomain: p{prefix}.{PREVIEW_DOMAIN}
         #
         # /api/* is proxied straight to the backend port (skipping the
         # frontend's Vite-level dev proxy, which we've seen drift off
@@ -477,7 +477,14 @@ def _build_caddyfile_body() -> str:
         # else goes to the aggregate exposed_port — that either fronts
         # the frontend directly or the container-internal Caddy which
         # serves the built app from a clean delivery clone.
-        if primary_frontend and session.exposed_port:
+        #
+        # Emit this block whenever the session has an exposed_port,
+        # even if no PreviewService is tagged ``frontend`` or
+        # ``is_primary`` — the frontend's "访问网站" button always
+        # links to the primary subdomain, so omitting this block lands
+        # users on the 404 fallback ("Preview not found or expired")
+        # even when the container is healthy.
+        if session.exposed_port:
             matcher = f"@p{prefix}primary"
             lines.append(
                 f"    {matcher} host p{prefix}.{domain}",
