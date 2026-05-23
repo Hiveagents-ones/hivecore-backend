@@ -2526,16 +2526,19 @@ class ContainerSSEBridge:
         """
         if not self.project_id or not self.execution_round_id:
             return
+        api_client = getattr(self, "api_client", None)
+        if api_client is None:
+            return
         payload = dict(metadata)
         payload["execution_round_id"] = self.execution_round_id
         try:
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             return
         if not loop.is_running():
             return
         asyncio.create_task(
-            self.api_client.ingest_timeline_event(
+            api_client.ingest_timeline_event(
                 event_type=event_type,
                 project_id=str(self.project_id),
                 agent_id="",
@@ -4061,6 +4064,12 @@ class ContainerOrchestrator:
             base_url=backend_url,
             auth_token=auth_token,
         ) if backend_url else None
+        # Topology events also need to land in the backend ingest endpoint
+        # so ExecutionTopologyView can serve them post-round. SSEBridge owns
+        # ``on_topology_init`` / ``on_topology_update`` and uses this
+        # client to dual-write the snapshot. Set it AFTER api_client is
+        # initialized.
+        self.sse.api_client = self.api_client
 
         # --- TaskBoard: project-level task board visible to all agents ---
         from hivecore_core.ones.task_board import (
