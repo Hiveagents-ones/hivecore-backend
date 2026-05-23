@@ -2012,7 +2012,13 @@ class ContainerSSEBridge:
         # Persist phase + summary so REST consumers see the latest stage
         # even before the next SSE event arrives. Only meaningful when
         # the caller supplied a phase tag.
-        if phase:
+        #
+        # ``usage_update`` is a piggyback signal emitted on every LLM
+        # response to refresh cumulative token/cost counters — it is
+        # NOT a stage transition. Writing it to ``current_phase`` clobbers
+        # the real stage (consensus_r* / executing / ...) and breaks the
+        # V2 RoundTable 5-stage indicator. Skip the dual-write for it.
+        if phase and phase != "usage_update":
             try:
                 self._schedule_topology_dual_write(
                     "execution_progress",
