@@ -2050,10 +2050,27 @@ class ContainerSSEBridge:
         agent_role: str,
         state: str,
         message: str = "",
+        phase: str = "",
+        inner_round: int = 0,
     ) -> None:
         """Emit agent status event.
 
         Maps A2A TaskState values to frontend-compatible event types.
+
+        Args:
+            node_id (`str`):
+                The graph node ID for this agent.
+            agent_role (`str`):
+                The agent role name.
+            state (`str`):
+                Task state: "working", "completed", or "failed".
+            message (`str`, optional):
+                Status message, may carry typed prefixes such as
+                ``[role] [thinking]…`` or ``[role] [tool_call]…``.
+            phase (`str`, optional):
+                Acceptance phase tag (e.g. ``"acceptance_code"``).
+            inner_round (`int`, optional):
+                Inner round number within the acceptance phase.
         """
         resolved = self._resolve_name(agent_role)
 
@@ -2064,6 +2081,8 @@ class ContainerSSEBridge:
                 "agent_name": resolved,
                 "node_id": node_id,
                 "task": message[:500] if message else "",
+                "phase": phase,
+                "inner_round_number": inner_round,
             })
 
         if state == "working" and message:
@@ -2084,6 +2103,8 @@ class ContainerSSEBridge:
                     "agent_name": resolved,
                     "delta": delta[:2000],
                     "node_id": node_id,
+                    "phase": phase,
+                    "inner_round_number": inner_round,
                 })
             elif body.startswith("[tool_call]"):
                 payload = body[len("[tool_call]"):]
@@ -2096,6 +2117,8 @@ class ContainerSSEBridge:
                     "subtype": "tool_call",
                     "success": True,
                     "node_id": node_id,
+                    "phase": phase,
+                    "inner_round_number": inner_round,
                 })
             elif body.startswith("[tool_result]"):
                 marker = body[len("[tool_result]"):]
@@ -2107,6 +2130,8 @@ class ContainerSSEBridge:
                     "subtype": "tool_result",
                     "success": marker != "x",
                     "node_id": node_id,
+                    "phase": phase,
+                    "inner_round_number": inner_round,
                 })
             else:
                 # Untyped working message (e.g. "Starting...", board status)
@@ -2116,6 +2141,8 @@ class ContainerSSEBridge:
                     "thinking_content": message[:2000],
                     "thinking_type": "reasoning",
                     "node_id": node_id,
+                    "phase": phase,
+                    "inner_round_number": inner_round,
                 })
         elif state == "completed":
             self._publish("agent_completed", {
@@ -2123,6 +2150,8 @@ class ContainerSSEBridge:
                 "agent_name": resolved,
                 "node_id": node_id,
                 "output": message[:500],
+                "phase": phase,
+                "inner_round_number": inner_round,
             })
         elif state == "failed":
             # Use "agent_error" to match frontend expectation (not "agent_failed")
@@ -2131,6 +2160,8 @@ class ContainerSSEBridge:
                 "agent_name": resolved,
                 "node_id": node_id,
                 "error": message[:500],
+                "phase": phase,
+                "inner_round_number": inner_round,
             })
 
     def on_agent_artifact(
@@ -2182,23 +2213,45 @@ class ContainerSSEBridge:
         node_id: str,
         agent_role: str,
         tool_name: str,
-        tool_desc: str,
+        desc: str,
         *,
         subtype: str = "tool_call",
         success: bool = True,
+        phase: str = "",
+        inner_round: int = 0,
     ) -> None:
         """Emit a tool_called event.
 
         Matches ``SSEBridge.on_tool_event()`` signature.
+
+        Args:
+            node_id (`str`):
+                The graph node ID for this agent.
+            agent_role (`str`):
+                The agent role name.
+            tool_name (`str`):
+                Name of the tool being called or returning a result.
+            desc (`str`):
+                Human-readable description of the tool invocation.
+            subtype (`str`, optional):
+                Event subtype: ``"tool_call"`` or ``"tool_result"``.
+            success (`bool`, optional):
+                Whether the tool call succeeded.
+            phase (`str`, optional):
+                Acceptance phase tag (e.g. ``"acceptance_ux"``).
+            inner_round (`int`, optional):
+                Inner round number within the acceptance phase.
         """
         self._publish("tool_called", {
             "execution_round_id": self.execution_round_id,
             "tool_name": tool_name,
             "agent_name": self._resolve_name(agent_role),
-            "description": tool_desc,
+            "description": desc,
             "subtype": subtype,
             "success": success,
             "node_id": node_id,
+            "phase": phase,
+            "inner_round_number": inner_round,
         })
 
     def on_topology_init(
