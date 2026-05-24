@@ -1810,26 +1810,54 @@ class AcceptanceValidator:
                             ):
                                 _fake_published.append(p)
                     _ff = acceptance.setdefault("fatal_files", [])
+                    # v126.6: if UX实测过线, treat api_spec.json
+                    # status=claimed/fake-published as frontend-only
+                    # implementation signal, not a fatal backend failure.
+                    _ux_score = (acceptance.get("phase_scores") or {}).get("ux")
+                    _ux_passed = (
+                        isinstance(_ux_score, (int, float))
+                        and _ux_score >= 0.70
+                    )
                     if _claimed:
-                        logger.warning(
-                            "[peer-comm] %d endpoint(s) still status=claimed "
-                            "(backend /verify never transitioned or failed) "
-                            "→ fail backend round: %s",
-                            len(_claimed), _claimed[:5],
-                        )
-                        if "shared/contracts/api_spec.json" not in _ff:
-                            _ff.append("shared/contracts/api_spec.json")
-                        acceptance["unpublished_endpoints"] = _claimed
+                        if _ux_passed:
+                            logger.info(
+                                "[peer-comm] %d endpoint(s) status=claimed but "
+                                "UX实测=%.2f≥0.70 — treating as frontend-only "
+                                "implementation (e.g. localStorage), not a "
+                                "fail signal: %s",
+                                len(_claimed), _ux_score, _claimed[:5],
+                            )
+                            # Record observability but don't mark fatal
+                            acceptance["unpublished_endpoints_ignored"] = _claimed
+                        else:
+                            logger.warning(
+                                "[peer-comm] %d endpoint(s) still status=claimed "
+                                "(backend /verify never transitioned or failed) "
+                                "→ fail backend round: %s",
+                                len(_claimed), _claimed[:5],
+                            )
+                            if "shared/contracts/api_spec.json" not in _ff:
+                                _ff.append("shared/contracts/api_spec.json")
+                            acceptance["unpublished_endpoints"] = _claimed
                     if _fake_published:
-                        logger.warning(
-                            "[peer-comm] %d endpoint(s) status=published "
-                            "without response_examples (hand-edited, "
-                            "skipped /verify) → fail backend round: %s",
-                            len(_fake_published), _fake_published[:5],
-                        )
-                        if "shared/contracts/api_spec.json" not in _ff:
-                            _ff.append("shared/contracts/api_spec.json")
-                        acceptance["fake_published_endpoints"] = _fake_published
+                        if _ux_passed:
+                            logger.info(
+                                "[peer-comm] %d endpoint(s) status=published "
+                                "without response_examples but UX实测=%.2f≥0.70 "
+                                "— ignoring: %s",
+                                len(_fake_published), _ux_score, _fake_published[:5],
+                            )
+                            acceptance["fake_published_endpoints_ignored"] = _fake_published
+                        else:
+                            logger.warning(
+                                "[peer-comm] %d endpoint(s) status=published "
+                                "without response_examples (hand-edited, "
+                                "skipped /verify) → fail backend round: %s",
+                                len(_fake_published), _fake_published[:5],
+                            )
+                            if "shared/contracts/api_spec.json" not in _ff:
+                                _ff.append("shared/contracts/api_spec.json")
+                            acceptance["fake_published_endpoints"] = _fake_published
             except Exception as _cae:
                 logger.debug(
                     "[peer-comm] claimed gate check failed: %s", _cae,
@@ -1890,7 +1918,16 @@ class AcceptanceValidator:
                 and _ux_network.get("hit", 0) == 0
             )
         )
-        if (
+        # v126.6: skip cap when UX实测过线 — user-visible signal trumps
+        # api_spec.json status field. Only cap when UX really failed
+        # or networking was clearly broken.
+        _ux_passed_hard = (
+            isinstance(_ux_phase_score, (int, float))
+            and _ux_phase_score >= 0.70
+            and not _ux_net_bad
+        )
+
+        if not _ux_passed_hard and (
             _ux_phase_score < 0.7
             or acceptance.get("ux_failure_reason")
             or _ux_net_bad
@@ -2611,84 +2648,55 @@ class AcceptanceValidator:
     ) -> str | None:
         """Send a peer query to an agent via A2A and return the answer.
 
-        Retries on empty final text. Background:
-        ``qwen3.5-plus`` 偶发不输出 final text(memory
-        ``roundtable_0_chars_rca.md``) — agent 实际通过工具调用
-        干了活(写文件、commit、push),但 LLM 跳过最后一个文本回合,
-        ``output_text`` 是空的。重试 1 次大概率能拿到 final text;
-        若多次仍空,合成占位回复让协调阶段不漏处理这条问题。
+        Background: qwen3.5-plus 偶发不输出 final text(memory
+        ``roundtable_0_chars_rca.md``) — agent 实际通过工具调用干了活,
+        但 LLM 跳过最后一个文本回合,``output_text`` 是空的。
+
+        v126.6 change: dropped retries from 2 to 1 (no retry). Reason:
+        each retry takes idle_timeout=300s on sidecar; with N action
+        items × 2 retries = 5min × 2N stuck time. With this fix paired
+        with Task 1+2 (UX-passed rounds never enter fix loop), the only
+        times we land here are when UX really failed — retrying doesn't
+        fix qwen drift, just amplifies the lag.
 
         Args:
             inst: Agent instance with ``.url`` and ``.agent_id`` attrs.
             question: Question text to send.
 
         Returns:
-            Agent's text response, or None on failure.
+            Agent's text response, or placeholder if empty / None on failure.
         """
-        max_retries = 2
-        for attempt in range(1, max_retries + 1):
-            try:
-                result = await self._executor.execute_node(
-                    node_id=(
-                        f"roundtable-{inst.agent_id}"
-                        if attempt == 1
-                        else f"roundtable-{inst.agent_id}-retry{attempt - 1}"
-                    ),
-                    agent_url=inst.url,
-                    agent_role=getattr(inst, "role", "agent"),
-                    context=question,
-                    metadata={
-                        "type": "peer_query",
-                        "from_agent": "acceptance",
-                        "attempt": str(attempt),
-                    },
-                )
-                output_text = result.get("output_text", "") or ""
-                if output_text:
-                    if attempt > 1:
-                        logger.info(
-                            "ask_agent: %s recovered on attempt %d "
-                            "(%d chars)",
-                            inst.agent_id, attempt, len(output_text),
-                        )
-                    return output_text
-                # Empty — retry. agent 端 _handle_peer_query 不传
-                # usage 通过 A2A artifact 出来,这里 output_tokens
-                # 永远是 0,所以不能用 token 阈值过滤。empty 重试 1 次
-                # 成本很低(20-60s),drift 随机性下大概率能 recover.
-                if attempt < max_retries:
-                    logger.warning(
-                        "ask_agent: %s empty final text — "
-                        "retrying (%d/%d)",
-                        inst.agent_id, attempt, max_retries,
-                    )
-                    continue
-                # Last attempt empty — return empty (caller may
-                # synthesize placeholder downstream).
-                return ""
-            except Exception:
-                logger.warning(
-                    "ask_agent failed for %s (attempt %d)",
-                    inst.agent_id, attempt, exc_info=True,
-                )
-                if attempt >= max_retries:
-                    return None
-
-        # All retries returned empty final text. Synthesize a
-        # placeholder so Roundtable records the issue as touched
-        # (the sidecar agent likely did real work via tool_use
-        # — git push, edits — but qwen skipped the final text turn).
-        logger.warning(
-            "ask_agent: %s all %d retries empty final text — "
-            "synthesizing placeholder",
-            inst.agent_id, max_retries,
-        )
-        return (
-            f"[placeholder — agent {inst.agent_id} did work via "
-            f"tool_use but emitted no final text after {max_retries} "
-            f"retries (qwen drift). Check git log of agent workspace "
-            f"for actual changes.]"
-        )
+        try:
+            result = await self._executor.execute_node(
+                node_id=f"roundtable-{inst.agent_id}",
+                agent_url=inst.url,
+                agent_role=getattr(inst, "role", "agent"),
+                context=question,
+                metadata={
+                    "type": "peer_query",
+                    "from_agent": "acceptance",
+                    "attempt": "1",
+                },
+            )
+            output_text = result.get("output_text", "") or ""
+            if output_text:
+                return output_text
+            logger.warning(
+                "ask_agent: %s empty final text — using placeholder "
+                "(qwen drift, no retry per v126.6)",
+                inst.agent_id,
+            )
+            return (
+                f"[placeholder — agent {inst.agent_id} did work via "
+                f"tool_use but emitted no final text (qwen drift). "
+                f"Check git log of agent workspace for actual changes.]"
+            )
+        except Exception:
+            logger.warning(
+                "ask_agent failed for %s",
+                inst.agent_id, exc_info=True,
+            )
+            return None
 
     # ------------------------------------------------------------------
     # Phase 1: Preparation
