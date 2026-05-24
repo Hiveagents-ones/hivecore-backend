@@ -4,11 +4,15 @@ HiveCore API Views
 ViewSets and API views for the HiveCore system.
 """
 
+import logging
+
 from drf_spectacular.utils import extend_schema, extend_schema_view
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
+
+logger = logging.getLogger(__name__)
 
 from core._exceptions import BusinessError
 from tenants.mixins import TenantQuerySetMixin, ProjectTenantQuerySetMixin
@@ -446,22 +450,57 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         roles = [r for r in roles if isinstance(r, dict) and r.get("name")]
 
         if not roles:
-            # CRITICAL: the reverse-FK accessor for Conversation -> Project is
-            # `conversations` (plural), NOT `conversation_set`. Verified in
-            # api/models.py:399 (Conversation.project related_name="conversations").
-            # Requirement has no `requirement_id` field; use `id` (DB PK) and
-            # stringify so downstream consumers (which expect string IDs from
-            # team_estimator's tool schema) see a uniform shape.
-            all_req_ids = [
-                str(rid) for rid in Requirement.objects
+            # team_plan empty — either chat_stream never finished (e.g. user
+            # submitted requirements via `extract_requirements` API instead
+            # of chat-stream), or the in-stream estimator failed. Run the
+            # LLM team estimator inline so multi-agent projects don't
+            # silently degrade to a single "通用工程师" role.
+            #
+            # CRITICAL: the reverse-FK accessor for Conversation -> Project
+            # is `conversations` (plural), NOT `conversation_set`. Requirement
+            # has no `requirement_id` field; use `id` (DB PK).
+            req_objs = list(
+                Requirement.objects
                 .filter(conversation__in=project.conversations.all())
-                .values_list('id', flat=True)
+                .values('id', 'content')
+            )
+            estimator_input = [
+                {'id': str(r['id']), 'content': r['content']}
+                for r in req_objs if r['content']
             ]
-            roles = [{
-                "name": "通用工程师",
-                "brief": "负责完成所有需求",
-                "assigned_requirement_ids": all_req_ids,
-            }]
+
+            if estimator_input:
+                try:
+                    from api.team_estimator import estimate_team
+                    estimate = estimate_team(estimator_input)
+                    inline_roles = estimate.get('roles', []) or []
+                except Exception as exc:
+                    logger.warning(
+                        "[confirm_team] inline estimate_team failed: %s",
+                        exc,
+                    )
+                    inline_roles = []
+                inline_roles = [
+                    r for r in inline_roles
+                    if isinstance(r, dict) and r.get("name")
+                ]
+                if inline_roles:
+                    roles = inline_roles
+                    # Persist so a later /confirm_team retry doesn't re-call
+                    # the LLM and so downstream readers (e.g. WorkSpace
+                    # team-plan display) see the same shape.
+                    project.team_plan = roles
+                    project.save(update_fields=['team_plan', 'updated_at'])
+
+            if not roles:
+                # estimator gave nothing — keep the historical single-agent
+                # safety net so confirm_team still succeeds.
+                all_req_ids = [str(r['id']) for r in req_objs]
+                roles = [{
+                    "name": "通用工程师",
+                    "brief": "负责完成所有需求",
+                    "assigned_requirement_ids": all_req_ids,
+                }]
 
         team_members = []
 
