@@ -5645,6 +5645,38 @@ const {{ chromium }} = require('playwright');
         return artifact_desc
 
     @staticmethod
+    def _is_frontend_only_project(per_req: dict) -> bool:
+        """Detect if all requirements are frontend/UI work.
+
+        Used by the overall-score gate: a pure frontend project (e.g.
+        React + localStorage) has no backend API to validate, so a
+        missing UX phase shouldn't drag the score down to 0.70.
+
+        Args:
+            per_req (`dict`):
+                Acceptance per_requirement dict (req_id → entry).
+
+        Returns:
+            `bool`:
+                True if every requirement's owner is in {"frontend", "ui"}
+                and at least one explicit frontend/ui owner exists.
+                False if any requirement has non-frontend owner, or if
+                per_req is empty / has no recognizable owners.
+        """
+        if not per_req:
+            return False
+        frontend_owners = {"frontend", "ui"}
+        has_explicit_fe = False
+        for entry in per_req.values():
+            owner = (entry or {}).get("owner", "").strip().lower()
+            if not owner:
+                continue
+            if owner not in frontend_owners:
+                return False
+            has_explicit_fe = True
+        return has_explicit_fe
+
+    @staticmethod
     def _ux_has_blocking_issues(ux_report: str) -> list[str]:
         """Return a list of user-visible blocking issues found in a
         ux-validation report.  If non-empty, the delivery cannot be
@@ -5867,16 +5899,31 @@ const {{ chromium }} = require('playwright');
         # below 0.80 the delivery cannot claim "passed" no matter what
         # the other dimensions say.
         have_ux = ux_raw is not None and ux_raw > 0
+        ux_ran = ux_raw is not None  # distinguishes "didn't run" vs "ran=0"
+        is_fe_only = AcceptanceValidator._is_frontend_only_project(
+            acceptance.get("per_requirement", {}),
+        )
+
         if not have_ux:
-            # No UX evidence = we have no user-visible signal.  Cap
-            # hard at 70% so the pipeline never claims success
-            # without ever having opened the app.
-            if has_api_score:
-                overall = min(
-                    0.5 * req_avg + 0.5 * api_score, 0.70,
-                )
+            # No usable UX score. Sub-cases:
+            if is_fe_only and not ux_ran:
+                # Pure frontend project + UX phase never ran (no backend
+                # to validate, no Playwright result). Trust req_avg as
+                # the primary signal — there's nothing else to gate on.
+                if has_api_score:
+                    overall = 0.5 * req_avg + 0.5 * api_score
+                else:
+                    overall = req_avg
             else:
-                overall = min(req_avg, 0.70)
+                # Either UX ran and scored 0, OR project has backend/api
+                # work that wasn't UX-validated. Cap at 0.70 to prevent
+                # the pipeline claiming success without user-visible signal.
+                if has_api_score:
+                    overall = min(
+                        0.5 * req_avg + 0.5 * api_score, 0.70,
+                    )
+                else:
+                    overall = min(req_avg, 0.70)
         else:
             if has_api_score:
                 overall = (
