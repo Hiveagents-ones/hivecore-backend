@@ -63,12 +63,34 @@ class SSEBridge:
             project_id=self.project_id,
         )
 
+    def _publish(self, event_type: str, data: dict[str, Any]) -> None:
+        """Internal helper: publish a single SSE event via observability.pubsub.
+
+        Centralises the call so tests can mock this method to inspect payloads
+        without touching Redis / Centrifugo.
+
+        Args:
+            event_type: The SSE event type string (e.g. "agent_thinking_delta").
+            data: The event payload dict.
+        """
+        from observability.pubsub import publish_event
+
+        publish_event(
+            tenant_id=self.tenant_id,
+            event_type=event_type,
+            data=data,
+            execution_round_id=self.execution_round_id,
+            project_id=self.project_id,
+        )
+
     def on_agent_status(
         self,
         node_id: str,
         agent_role: str,
         state: str,
         message: str = "",
+        phase: str = "",
+        inner_round: int = 0,
     ) -> None:
         """Forward a TaskStatusUpdateEvent as an SSE event.
 
@@ -79,26 +101,28 @@ class SSEBridge:
             agent_role: Agent role name (e.g. "backend").
             state: A2A TaskState value (working, completed, failed, etc.).
             message: Optional status message text.
+            phase: Current execution phase (e.g. "acceptance_prep"). Forwarded
+                to every published event so the frontend can correlate events
+                to pipeline phases.
+            inner_round: Inner iteration counter within the current phase.
+                Forwarded as ``inner_round_number`` in event payloads.
         """
-        from observability.pubsub import publish_event
-
         resolved = self._resolve_name(agent_role)
 
         if state == "working":
             # Emit agent_started on first working state for this agent
             if agent_role not in self._started_agents:
                 self._started_agents.add(agent_role)
-                publish_event(
-                    tenant_id=self.tenant_id,
-                    event_type="agent_started",
-                    data={
+                self._publish(
+                    "agent_started",
+                    {
                         "execution_round_id": self.execution_round_id,
                         "agent_name": resolved,
                         "node_id": node_id,
                         "task": message[:500] if message else "",
+                        "phase": phase,
+                        "inner_round_number": inner_round,
                     },
-                    execution_round_id=self.execution_round_id,
-                    project_id=self.project_id,
                 )
 
             # Route typed message prefixes from executor
@@ -110,25 +134,23 @@ class SSEBridge:
 
                 if body.startswith("[thinking]"):
                     delta = body[len("[thinking]"):]
-                    publish_event(
-                        tenant_id=self.tenant_id,
-                        event_type="agent_thinking_delta",
-                        data={
+                    self._publish(
+                        "agent_thinking_delta",
+                        {
                             "execution_round_id": self.execution_round_id,
                             "agent_name": resolved,
                             "delta": delta[:2000],
                             "node_id": node_id,
+                            "phase": phase,
+                            "inner_round_number": inner_round,
                         },
-                        execution_round_id=self.execution_round_id,
-                        project_id=self.project_id,
                     )
                 elif body.startswith("[tool_call]"):
                     payload = body[len("[tool_call]"):]
                     tool_name, _, tool_desc = payload.partition("|")
-                    publish_event(
-                        tenant_id=self.tenant_id,
-                        event_type="tool_called",
-                        data={
+                    self._publish(
+                        "tool_called",
+                        {
                             "execution_round_id": self.execution_round_id,
                             "tool_name": tool_name,
                             "agent_name": resolved,
@@ -136,16 +158,15 @@ class SSEBridge:
                             "subtype": "tool_call",
                             "success": True,
                             "node_id": node_id,
+                            "phase": phase,
+                            "inner_round_number": inner_round,
                         },
-                        execution_round_id=self.execution_round_id,
-                        project_id=self.project_id,
                     )
                 elif body.startswith("[tool_result]"):
                     marker = body[len("[tool_result]"):]
-                    publish_event(
-                        tenant_id=self.tenant_id,
-                        event_type="tool_called",
-                        data={
+                    self._publish(
+                        "tool_called",
+                        {
                             "execution_round_id": self.execution_round_id,
                             "tool_name": "",
                             "agent_name": resolved,
@@ -153,51 +174,48 @@ class SSEBridge:
                             "subtype": "tool_result",
                             "success": marker != "x",
                             "node_id": node_id,
+                            "phase": phase,
+                            "inner_round_number": inner_round,
                         },
-                        execution_round_id=self.execution_round_id,
-                        project_id=self.project_id,
                     )
                 else:
-                    publish_event(
-                        tenant_id=self.tenant_id,
-                        event_type="agent_thinking",
-                        data={
+                    self._publish(
+                        "agent_thinking",
+                        {
                             "execution_round_id": self.execution_round_id,
                             "agent_name": resolved,
                             "thinking_content": message[:2000],
                             "thinking_type": "reasoning",
                             "node_id": node_id,
+                            "phase": phase,
+                            "inner_round_number": inner_round,
                         },
-                        execution_round_id=self.execution_round_id,
-                        project_id=self.project_id,
                     )
 
         elif state == "completed":
-            publish_event(
-                tenant_id=self.tenant_id,
-                event_type="agent_completed",
-                data={
+            self._publish(
+                "agent_completed",
+                {
                     "execution_round_id": self.execution_round_id,
                     "agent_name": resolved,
                     "node_id": node_id,
                     "output": message[:500],
+                    "phase": phase,
+                    "inner_round_number": inner_round,
                 },
-                execution_round_id=self.execution_round_id,
-                project_id=self.project_id,
             )
 
         elif state == "failed":
-            publish_event(
-                tenant_id=self.tenant_id,
-                event_type="agent_error",
-                data={
+            self._publish(
+                "agent_error",
+                {
                     "execution_round_id": self.execution_round_id,
                     "agent_name": resolved,
                     "node_id": node_id,
                     "error": message[:500],
+                    "phase": phase,
+                    "inner_round_number": inner_round,
                 },
-                execution_round_id=self.execution_round_id,
-                project_id=self.project_id,
             )
 
     def on_agent_artifact(
@@ -260,10 +278,12 @@ class SSEBridge:
         node_id: str,
         agent_role: str,
         tool_name: str,
-        tool_desc: str,
+        desc: str,
         *,
         subtype: str = "tool_call",
         success: bool = True,
+        phase: str = "",
+        inner_round: int = 0,
     ) -> None:
         """Forward a tool call/result event as an SSE event.
 
@@ -271,26 +291,26 @@ class SSEBridge:
             node_id: TaskGraph node ID.
             agent_role: Agent role name.
             tool_name: Name of the tool being called.
-            tool_desc: Human-readable description of the tool action.
+            desc: Human-readable description of the tool action.
             subtype: "tool_call" or "tool_result".
             success: Whether the tool call succeeded.
+            phase: Current execution phase forwarded into the event payload.
+            inner_round: Inner iteration counter forwarded as
+                ``inner_round_number`` in the event payload.
         """
-        from observability.pubsub import publish_event
-
-        publish_event(
-            tenant_id=self.tenant_id,
-            event_type="tool_called",
-            data={
+        self._publish(
+            "tool_called",
+            {
                 "execution_round_id": self.execution_round_id,
                 "tool_name": tool_name,
                 "agent_name": self._resolve_name(agent_role),
-                "description": tool_desc,
+                "description": desc,
                 "subtype": subtype,
                 "success": success,
                 "node_id": node_id,
+                "phase": phase,
+                "inner_round_number": inner_round,
             },
-            execution_round_id=self.execution_round_id,
-            project_id=self.project_id,
         )
 
     def _query_usage_stats(self) -> tuple[int, float, int]:
