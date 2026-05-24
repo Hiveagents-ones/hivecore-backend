@@ -14,6 +14,7 @@ with a regex-based fallback parser.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -26,6 +27,8 @@ from typing import Any, TYPE_CHECKING
 if TYPE_CHECKING:
     from .sse_bridge import SSEBridge
     from .workspace_manager import WorkspaceManager
+
+from execution.storage import upload_to_s3
 
 logger = logging.getLogger(__name__)
 
@@ -5385,6 +5388,45 @@ const {{ chromium }} = require('playwright');
                     # Extract tool_result text for scoring context
                     tr_content = block.get("content", "")
                     if isinstance(tr_content, list):
+                        # Extract image blocks for screenshot pipeline
+                        for b in tr_content:
+                            if (
+                                isinstance(b, dict)
+                                and b.get("type") == "image"
+                            ):
+                                src = b.get("source", {})
+                                if src.get("type") == "base64":
+                                    try:
+                                        data = base64.b64decode(
+                                            src.get("data", "")
+                                        )
+                                        round_id = getattr(
+                                            self.sse,
+                                            "execution_round_id",
+                                            "unknown",
+                                        )
+                                        key = _make_screenshot_key(
+                                            round_id,
+                                            self.current_inner_round,
+                                            time.time(),
+                                        )
+                                        upload_to_s3(data, key, "image/png")
+                                        self.sse._publish(
+                                            "screenshot_captured",
+                                            {
+                                                "url": key,
+                                                "phase": phase or "acceptance_ux",
+                                                "node_id": node_id,
+                                                "inner_round_number": (
+                                                    self.current_inner_round
+                                                ),
+                                                "ts": time.time(),
+                                            },
+                                        )
+                                    except Exception:
+                                        # Fire-and-forget — failures must not
+                                        # break the acceptance flow
+                                        pass
                         tr_text = "\n".join(
                             b.get("text", "")
                             for b in tr_content
