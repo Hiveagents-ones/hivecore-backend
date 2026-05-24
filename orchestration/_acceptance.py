@@ -198,6 +198,25 @@ _MOCK_INDICATORS = (
 )
 
 
+def _make_screenshot_key(round_id: str, inner_round: int, ts: float) -> str:
+    """Build the S3 key for an acceptance UX screenshot.
+
+    Args:
+        round_id (`str`):
+            Execution round UUID.
+        inner_round (`int`):
+            Current inner round (1-based).
+        ts (`float`):
+            Unix timestamp (seconds, fractional ok).
+
+    Returns:
+        `str`:
+            S3 key like ``acceptance/{round_id}/inner_{N}/screenshot_{ts_ms}.png``.
+    """
+    ts_ms = int(ts * 1000)
+    return f"acceptance/{round_id}/inner_{inner_round}/screenshot_{ts_ms}.png"
+
+
 def _analyze_ux_network(
     ux_report: str, contracts: list[dict],
 ) -> dict:
