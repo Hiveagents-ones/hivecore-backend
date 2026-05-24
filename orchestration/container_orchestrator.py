@@ -14719,6 +14719,18 @@ class ContainerOrchestrator:
                     msg_type="consensus_plan",
                     content=summary,
                 )
+                # Pair the SSE push with a persisted ingest so the
+                # RoundTable timeline still shows this plan after a
+                # page reload (transient SSE alone leaves the card
+                # blank on refresh).
+                await self._publish_consensus_collab(
+                    phase="consensus_r4",
+                    msg_type="consensus_plan",
+                    round_index=4,
+                    sender_agent_id=aid,
+                    sender_role=role,
+                    content=json.dumps(plan_data, ensure_ascii=False),
+                )
             return aid, role, plan_data
 
         plan_results = await asyncio.gather(
@@ -15109,6 +15121,14 @@ class ContainerOrchestrator:
                     sender_agent_id="manager",
                     sender_role="Manager",
                     msg_type="consensus_plan_review",
+                    content="\n".join(notes),
+                )
+                await self._publish_consensus_collab(
+                    phase="consensus_r4",
+                    msg_type="consensus_plan_review",
+                    round_index=4,
+                    sender_agent_id="manager",
+                    sender_role="Manager",
                     content="\n".join(notes),
                 )
 
@@ -17016,6 +17036,14 @@ class ContainerOrchestrator:
                 msg_type="plan_draft",
                 content="\n".join(summary_lines),
             )
+            await self._publish_consensus_collab(
+                phase="planning",
+                msg_type="plan_draft",
+                round_index=4,
+                sender_agent_id=aid,
+                sender_role=role,
+                content="\n".join(summary_lines),
+            )
 
         # If only one agent, skip negotiation round
         if len(draft_plans) <= 1:
@@ -17164,6 +17192,14 @@ class ContainerOrchestrator:
                 sender_agent_id=aid,
                 sender_role=role,
                 msg_type="plan_revision",
+                content="\n".join(summary_lines),
+            )
+            await self._publish_consensus_collab(
+                phase="planning",
+                msg_type="plan_revision",
+                round_index=4,
+                sender_agent_id=aid,
+                sender_role=role,
                 content="\n".join(summary_lines),
             )
 
