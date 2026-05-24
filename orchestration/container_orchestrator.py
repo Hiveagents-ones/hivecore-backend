@@ -1930,7 +1930,18 @@ class ContainerSSEBridge:
                 # History list for reconnection replay.
                 # Skip high-frequency events that would push out structural
                 # events (topology_init, topology_update, execution_*).
+                # Determine whether to write this event to the reconnection history list.
+                # Acceptance-stage thinking_delta / tool_called are normally high-volume
+                # and skipped, but the AcceptanceDrawer UI needs backfill to recover state
+                # after a page refresh — so we special-case node_id == 'accept-main'.
                 if event_type not in self._HISTORY_SKIP_TYPES:
+                    write_history = True
+                elif message["data"].get("node_id") == "accept-main":
+                    write_history = True
+                else:
+                    write_history = False
+
+                if write_history:
                     history_key = f"stream_events:{self.execution_round_id}"
                     pipe = client.pipeline(transaction=False)
                     pipe.rpush(history_key, payload)
