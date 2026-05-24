@@ -374,11 +374,14 @@ class AgentThinkingSerializer(serializers.ModelSerializer):
 class AgentTaskItemSerializer(serializers.ModelSerializer):
     """Serializer for AgentTaskItem model."""
 
+    agent_detail = AgentListSerializer(source="agent", read_only=True)
+
     class Meta:
         model = AgentTaskItem
         fields = [
             "id",
             "agent",
+            "agent_detail",
             "agent_no",
             "task_uid",
             "project",
