@@ -1245,6 +1245,7 @@ class AcceptanceValidator:
         agent_instances: dict[str, Any] | None = None,
         executor: Any | None = None,
         consensus: dict | None = None,
+        current_inner_round: int = 1,
     ) -> None:
         self.config = config
         self.workspace = workspace
@@ -1261,6 +1262,7 @@ class AcceptanceValidator:
         # _acceptance_roundtable's file-ownership fallback.  Defaults
         # to {} so the fallback is a no-op if caller omits it.
         self._consensus = consensus or {}
+        self.current_inner_round = current_inner_round
         self._readonly_active = False
         # v113-B: stash for diagnostic UX cap
         self._ux_validation_usage: dict = {}

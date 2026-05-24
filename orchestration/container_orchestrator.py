@@ -20404,6 +20404,7 @@ class ContainerOrchestrator:
                 agent_instances=self._agent_instances,
                 executor=self.executor,
                 consensus=consensus,
+                current_inner_round=self._current_round,
             )
             result = await validator.run(llm_config)
 
