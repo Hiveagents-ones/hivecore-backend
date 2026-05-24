@@ -38,3 +38,34 @@ async def test_prep_phase_sse_carries_acceptance_prep():
         f"Expected an on_agent_status call with phase='acceptance_prep' "
         f"and inner_round=2, got: {sse.on_agent_status.call_args_list}"
     )
+
+
+@pytest.mark.asyncio
+async def test_scoring_phase_sse_carries_acceptance_scoring():
+    sse = MagicMock()
+    av = AcceptanceValidator(
+        config={"skip_acceptance": False},
+        workspace=MagicMock(),
+        sse=sse,
+        task_board=MagicMock(global_tasks={}),
+        requirement="dummy",
+        current_inner_round=4,
+    )
+    # The method calls an LLM internally — we just need to confirm the first
+    # SSE call carries the scoring phase.
+    try:
+        await av._score_via_tool_call(
+            "validation full_text", "requirements_block", [], {},
+        )
+    except Exception:
+        pass  # We expect downstream failures; the SSE emission must come first.
+
+    scoring_calls = [
+        c for c in sse.on_agent_status.call_args_list
+        if c.kwargs.get("phase") == "acceptance_scoring"
+        and c.kwargs.get("inner_round") == 4
+    ]
+    assert scoring_calls, (
+        f"Expected an on_agent_status call with phase='acceptance_scoring' "
+        f"and inner_round=4, got: {sse.on_agent_status.call_args_list}"
+    )

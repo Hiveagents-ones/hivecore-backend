@@ -4372,6 +4372,13 @@ const {{ chromium }} = require('playwright');
                 "recommendations": ["No validation output to score"],
             }
 
+        self.sse.on_agent_status(
+            self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
+            message="正在汇总 code/api/ux 报告并出最终评分...",
+            phase="acceptance_scoring",
+            inner_round=self.current_inner_round,
+        )
+
         # ── Tool 1: Overall score (simple, reliable) ──────────
         score_tool = {
             "name": "submit_score",
