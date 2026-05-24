@@ -8,6 +8,7 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from .views import (
+    AcceptanceEventsView,
     AgentCollaborationViewSet,
     AgentTaskItemViewSet,
     AgentThinkingViewSet,
@@ -131,6 +132,17 @@ urlpatterns = [
     path("assistant/memory/", UserAssistantMemoryView.as_view(), name="user-assistant-memory"),
     # Project coupling estimator (Tier prediction before agent dispatch)
     path("intent/coupling-estimate/", CouplingEstimateView.as_view(), name="coupling-estimate"),
+]
+
+# Acceptance events backfill (AcceptanceDrawer hydration).
+# round_id is a str (UUID at runtime, but typed as str for URL matching
+# flexibility; the view does not coerce it).
+urlpatterns += [
+    path(
+        "rounds/<str:round_id>/acceptance-events/",
+        AcceptanceEventsView.as_view(),
+        name="acceptance-events",
+    ),
 ]
 
 # SkillProposal nested routes (P-G.4 Task 4).

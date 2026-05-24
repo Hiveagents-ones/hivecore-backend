@@ -4,6 +4,7 @@ HiveCore API Views
 ViewSets and API views for the HiveCore system.
 """
 
+import json
 import logging
 
 from drf_spectacular.utils import extend_schema, extend_schema_view
@@ -3650,3 +3651,58 @@ class CouplingEstimateView(APIView):
             )
 
         return Response(result)
+
+
+from observability.pubsub import _get_redis_client  # noqa: E402
+
+
+class AcceptanceEventsView(APIView):
+    """Backfill endpoint for AcceptanceDrawer.
+
+    Reads the Redis history list ``stream_events:{round_id}`` and returns
+    events whose ``data.node_id == 'accept-main'`` and ``data.inner_round_number``
+    matches the query.
+    """
+
+    def get(self, request, round_id):
+        """Return filtered acceptance events from Redis history.
+
+        Args:
+            request (`Request`):
+                DRF request; honours ``?inner_round=<int>`` query param.
+            round_id (`str`):
+                The execution round identifier (UUID or arbitrary string).
+
+        Returns:
+            `Response`:
+                JSON ``{"events": [...]}`` where each item is a parsed
+                event dict with ``data.node_id == 'accept-main'`` and
+                ``data.inner_round_number == inner_round``.
+        """
+        try:
+            inner_round = int(request.query_params.get("inner_round", "1"))
+        except (TypeError, ValueError):
+            inner_round = 1
+
+        client = _get_redis_client()
+        if client is None:
+            return Response({"events": []})
+
+        try:
+            raw = client.lrange(f"stream_events:{round_id}", 0, -1)
+        except Exception:
+            return Response({"events": []})
+
+        events = []
+        for payload in raw:
+            try:
+                msg = json.loads(payload)
+            except (TypeError, ValueError):
+                continue
+            data = msg.get("data", {}) or {}
+            if data.get("node_id") != "accept-main":
+                continue
+            if int(data.get("inner_round_number") or 1) != inner_round:
+                continue
+            events.append(msg)
+        return Response({"events": events})
