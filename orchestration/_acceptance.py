@@ -1669,6 +1669,8 @@ class AcceptanceValidator:
             self.sse.on_agent_status(
                 self._ACCEPT_NODE, self._ACCEPT_AGENT, "failed",
                 message=f"验收异常: {str(exc)[:200]}",
+                phase="acceptance_error",
+                inner_round=self.current_inner_round,
             )
             return {
                 "status": "error",
@@ -1969,11 +1971,15 @@ class AcceptanceValidator:
             self.sse.on_agent_status(
                 self._ACCEPT_NODE, self._ACCEPT_AGENT, "completed",
                 message=f"验收完成: {status} ({int(score * 100)}%)",
+                phase="acceptance_done",
+                inner_round=self.current_inner_round,
             )
         else:
             self.sse.on_agent_status(
                 self._ACCEPT_NODE, self._ACCEPT_AGENT, "failed",
                 message=f"验收失败: {status} ({int(score * 100)}%)",
+                phase="acceptance_error",
+                inner_round=self.current_inner_round,
             )
 
         logger.info(
@@ -2682,6 +2688,8 @@ class AcceptanceValidator:
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="验收准备：分析项目并搭建验证环境...",
+            phase="acceptance_prep",
+            inner_round=self.current_inner_round,
         )
 
         # v105 P4.13: reuse prep summary across rounds when present
@@ -3338,6 +3346,8 @@ const {{ chromium }} = require('playwright');
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="开始多阶段验收验证（代码审查 + API测试 + UX验证）...",
+            phase="acceptance_prep",
+            inner_round=self.current_inner_round,
         )
 
         # Inject Playwright env so Claude CLI subprocess can find it
@@ -3439,6 +3449,8 @@ const {{ chromium }} = require('playwright');
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="代码审查：分析项目结构与代码质量...",
+            phase="acceptance_code",
+            inner_round=self.current_inner_round,
         )
 
         # Load API contracts for field-naming cross-check
@@ -3541,6 +3553,8 @@ const {{ chromium }} = require('playwright');
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="API 接口测试：逐个验证端点...",
+            phase="acceptance_api",
+            inner_round=self.current_inner_round,
         )
 
         # Build service URLs section
@@ -3681,6 +3695,8 @@ const {{ chromium }} = require('playwright');
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="UX 验证：使用 Playwright 进行用户体验测试...",
+            phase="acceptance_ux",
+            inner_round=self.current_inner_round,
         )
 
         # Build service URLs section
@@ -3881,6 +3897,8 @@ const {{ chromium }} = require('playwright');
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="交叉诊断：分析 UX 问题的代码根因...",
+            phase="acceptance_ux",
+            inner_round=self.current_inner_round,
         )
 
         ux_summary = ux_report[:3000] if ux_report else ""
@@ -4044,6 +4062,7 @@ const {{ chromium }} = require('playwright');
         timeout: int = 0,
         sse_node: str = "",
         sse_agent: str = "",
+        phase: str = "",
     ) -> tuple[str, int]:
         """Run Claude Code CLI and return (full_text, return_code).
 
@@ -4055,6 +4074,7 @@ const {{ chromium }} = require('playwright');
             timeout: Hard timeout (0 = no hard timeout, use idle only).
             sse_node: SSE node identifier for status events.
             sse_agent: SSE agent name for status events.
+            phase: Acceptance phase tag forwarded to SSE events.
 
         Returns:
             Tuple of (extracted text output, process return code).
@@ -4213,7 +4233,10 @@ const {{ chromium }} = require('playwright');
                                 text_chunks.append(block["text"])
 
                     if sse_node and sse_agent:
-                        self._emit_sse(evt, text_chunks, sse_node, sse_agent)
+                        self._emit_sse(
+                            evt, text_chunks, sse_node, sse_agent,
+                            phase=phase,
+                        )
 
             await _drain_stderr()
             await proc.wait()
@@ -5277,6 +5300,7 @@ const {{ chromium }} = require('playwright');
         text_chunks: list[str],
         node_id: str,
         agent_name: str,
+        phase: str = "",
     ) -> None:
         """Parse a single stream-json event and emit SSE for observability."""
         evt_type = evt.get("type", "")
@@ -5289,6 +5313,8 @@ const {{ chromium }} = require('playwright');
                     self.sse.on_agent_status(
                         node_id, agent_name, "working",
                         message=f"[{agent_name}] [thinking]{content[:300]}",
+                        phase=phase,
+                        inner_round=self.current_inner_round,
                     )
                 return
 
@@ -5307,6 +5333,8 @@ const {{ chromium }} = require('playwright');
                                 f"[{agent_name}] [thinking]"
                                 f"{text[:300]}"
                             ),
+                            phase=phase,
+                            inner_round=self.current_inner_round,
                         )
                 elif block_type == "tool_use":
                     tool_name = block.get("name", "unknown")
@@ -5316,6 +5344,8 @@ const {{ chromium }} = require('playwright');
                         node_id, agent_name,
                         tool_name, desc,
                         subtype="tool_call",
+                        phase=phase,
+                        inner_round=self.current_inner_round,
                     )
 
         elif evt_type == "user" and evt.get("message"):
@@ -5346,6 +5376,8 @@ const {{ chromium }} = require('playwright');
                         "", f"Result: {'error' if is_error else 'ok'}",
                         subtype="tool_result",
                         success=not is_error,
+                        phase=phase,
+                        inner_round=self.current_inner_round,
                     )
 
         elif evt_type == "result":
