@@ -402,6 +402,12 @@ class ExecutionArtifactViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSe
         round_id = self.request.query_params.get('round')
         if round_id:
             qs = qs.filter(execution_round_id=round_id)
+        # Filter by file_path prefix — used by the Desk page so it can
+        # pick up acceptance reports without paging through every
+        # artifact in the round (a 7-agent round has 60+ deliverables).
+        file_path_prefix = self.request.query_params.get('file_path_prefix')
+        if file_path_prefix:
+            qs = qs.filter(file_path__startswith=file_path_prefix)
         return qs
 
     @extend_schema(tags=["交付物"], summary="交付物内容")
