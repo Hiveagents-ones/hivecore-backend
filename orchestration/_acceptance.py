@@ -2063,6 +2063,47 @@ class AcceptanceValidator:
         if report_s3_key:
             acceptance["report_s3_key"] = report_s3_key
 
+        # ── Surface the structured acceptance result over SSE ─────────
+        # ``on_agent_status`` above only emits ``agent_completed`` with
+        # the message text — the AcceptanceDrawer needs the structured
+        # score / per-requirement breakdown / status / report key to
+        # render Act 4 (scoreboard) and Act 5 (final report card).
+        # We publish a dedicated ``acceptance_completed`` event with
+        # ``node_id="accept-main"`` so ``AcceptanceEventsView`` (which
+        # filters Redis history by that node id) also includes it in
+        # the backfill response, keeping reconnects in sync.
+        try:
+            per_req_raw = acceptance.get("per_requirement", {}) or {}
+            per_req_list = []
+            for req_id, info in per_req_raw.items():
+                if isinstance(info, dict):
+                    per_req_list.append({
+                        "req_id": str(req_id),
+                        "passed": bool(info.get("passed", False)),
+                        "score": float(info.get("score", 0)),
+                        "reason": str(info.get("reason", "")),
+                    })
+            self.sse._publish(
+                "acceptance_completed",
+                {
+                    "node_id": self._ACCEPT_NODE,
+                    "phase": (
+                        "acceptance_done"
+                        if status in ("passed", "partial")
+                        else "acceptance_error"
+                    ),
+                    "inner_round_number": self.current_inner_round,
+                    "score": float(score),
+                    "status": status,
+                    "per_requirement": per_req_list,
+                    "report_s3_key": report_s3_key or "",
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to publish acceptance_completed event: %s", exc,
+            )
+
         # Aggregate usage from prep + all validation sub-phases
         total_usage: dict[str, int | float] = {}
         _usage_sources = [
@@ -5613,13 +5654,57 @@ const {{ chromium }} = require('playwright');
         )
 
         try:
-            if _upload_bytes(key, md_content.encode("utf-8"), "text/markdown; charset=utf-8"):
-                logger.info("Acceptance report uploaded: %s", key)
-                return key
-            return ""
+            if not _upload_bytes(
+                key, md_content.encode("utf-8"), "text/markdown; charset=utf-8",
+            ):
+                return ""
+            logger.info("Acceptance report uploaded: %s", key)
         except Exception as exc:
             logger.warning("Failed to upload acceptance report: %s", exc)
             return ""
+
+        # Register the report in ExecutionArtifact so Desk's
+        # ``listArtifacts({prefix: "reports/acceptance_report_"})`` can
+        # surface it. Without this row the markdown lives only in OSS and
+        # the UI shows an empty "本 round 暂无验收报告" state even when the
+        # file exists. ``file_path`` here is the project-relative path so
+        # the prefix filter matches what Desk asks for.
+        try:
+            from execution.models import ExecutionRound, ExecutionArtifact
+
+            if execution_round_id:
+                execution_round = ExecutionRound.objects.filter(
+                    id=execution_round_id,
+                ).first()
+                if execution_round is not None:
+                    relative_path = (
+                        f"reports/acceptance_report_round{round_num}_{status}.md"
+                    )
+                    ExecutionArtifact.objects.update_or_create(
+                        execution_round=execution_round,
+                        file_path=relative_path,
+                        defaults={
+                            "tenant": execution_round.tenant,
+                            "artifact_type": "document",
+                            "file_name": (
+                                f"acceptance_report_round{round_num}_{status}.md"
+                            ),
+                            "language": "markdown",
+                            "content": md_content,
+                            "size_bytes": len(md_content.encode("utf-8")),
+                            "s3_key": key,
+                        },
+                    )
+        except Exception as exc:
+            # Don't fail the whole acceptance just because the artifact
+            # row didn't register — OSS upload already succeeded so the
+            # report file itself is durable.
+            logger.warning(
+                "Acceptance report registered in OSS but ExecutionArtifact "
+                "insert failed: %s", exc,
+            )
+
+        return key
 
     # ------------------------------------------------------------------
     # Internal helpers
