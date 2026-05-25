@@ -10,8 +10,22 @@ import logging
 from drf_spectacular.utils import extend_schema, extend_schema_view
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
+
+
+class LargeListPagination(PageNumberPagination):
+    """Pagination that respects ``page_size`` query param (default 100, cap 500).
+
+    Used by list endpoints whose rows can exceed the global DRF default of 20
+    (e.g. AgentTaskItem when fix_round emits many adversarial plan-critique
+    board rows alongside the user-visible tasks).
+    """
+
+    page_size = 100
+    page_size_query_param = "page_size"
+    max_page_size = 500
 
 logger = logging.getLogger(__name__)
 
@@ -1704,6 +1718,7 @@ class AgentTaskItemViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
     queryset = AgentTaskItem.objects.all()
     serializer_class = AgentTaskItemSerializer
+    pagination_class = LargeListPagination
     filterset_fields = ["agent", "project", "category", "is_checked"]
 
 
