@@ -28,7 +28,16 @@ if TYPE_CHECKING:
     from .sse_bridge import SSEBridge
     from .workspace_manager import WorkspaceManager
 
-from execution.storage import upload_to_s3
+# ``execution.storage`` is a Django app that only exists in the ECS process,
+# NOT in the ECI orchestrator container where the bundle is unpacked.
+# A top-level import would crash module load with ModuleNotFoundError and
+# kill the entire acceptance pipeline (which is what happened in
+# round 4e89db5c-... — see [feedback_eci_bundle_deploy] for the
+# bundle-vs-image runtime gap). Resolve lazily; callers must check for None.
+try:
+    from execution.storage import upload_to_s3  # type: ignore[import-not-found]
+except ImportError:
+    upload_to_s3 = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -5459,7 +5468,8 @@ const {{ chromium }} = require('playwright');
                                             self.current_inner_round,
                                             time.time(),
                                         )
-                                        upload_to_s3(data, key, "image/png")
+                                        if upload_to_s3 is not None:
+                                            upload_to_s3(data, key, "image/png")
                                         self.sse._publish(
                                             "screenshot_captured",
                                             {
@@ -5654,57 +5664,24 @@ const {{ chromium }} = require('playwright');
         )
 
         try:
-            if not _upload_bytes(
+            if _upload_bytes(
                 key, md_content.encode("utf-8"), "text/markdown; charset=utf-8",
             ):
-                return ""
-            logger.info("Acceptance report uploaded: %s", key)
+                logger.info("Acceptance report uploaded: %s", key)
+                return key
+            return ""
         except Exception as exc:
             logger.warning("Failed to upload acceptance report: %s", exc)
             return ""
 
-        # Register the report in ExecutionArtifact so Desk's
-        # ``listArtifacts({prefix: "reports/acceptance_report_"})`` can
-        # surface it. Without this row the markdown lives only in OSS and
-        # the UI shows an empty "本 round 暂无验收报告" state even when the
-        # file exists. ``file_path`` here is the project-relative path so
-        # the prefix filter matches what Desk asks for.
-        try:
-            from execution.models import ExecutionRound, ExecutionArtifact
-
-            if execution_round_id:
-                execution_round = ExecutionRound.objects.filter(
-                    id=execution_round_id,
-                ).first()
-                if execution_round is not None:
-                    relative_path = (
-                        f"reports/acceptance_report_round{round_num}_{status}.md"
-                    )
-                    ExecutionArtifact.objects.update_or_create(
-                        execution_round=execution_round,
-                        file_path=relative_path,
-                        defaults={
-                            "tenant": execution_round.tenant,
-                            "artifact_type": "document",
-                            "file_name": (
-                                f"acceptance_report_round{round_num}_{status}.md"
-                            ),
-                            "language": "markdown",
-                            "content": md_content,
-                            "size_bytes": len(md_content.encode("utf-8")),
-                            "s3_key": key,
-                        },
-                    )
-        except Exception as exc:
-            # Don't fail the whole acceptance just because the artifact
-            # row didn't register — OSS upload already succeeded so the
-            # report file itself is durable.
-            logger.warning(
-                "Acceptance report registered in OSS but ExecutionArtifact "
-                "insert failed: %s", exc,
-            )
-
-        return key
+        # NOTE: We do NOT register an ExecutionArtifact row here. ``execution.*``
+        # is a Django app that lives in the ECS process — the ECI container
+        # this code runs inside has no Django runtime. Celery's
+        # ``orchestration.tasks._save_acceptance_report_artifact`` reads
+        # ``acceptance["report_s3_key"]`` after the round returns and creates
+        # the ExecutionArtifact row there. Desk then falls back to
+        # ``storage.get_artifact_content()`` which downloads the markdown
+        # from OSS using the stored ``s3_key``.
 
     # ------------------------------------------------------------------
     # Internal helpers
