@@ -381,7 +381,51 @@ class IngestTimelineView(APIView):
                 "[IngestTimeline] snapshot dual-write failed: %s", exc,
             )
 
-        # Publish SSE event
+        # Publish SSE event(s).
+        #
+        # Historical behavior collapsed every ingested timeline event into a
+        # single ``type=timeline`` SSE on the tenant-only channel. That meant
+        # the frontend's ``execution:{round_id}`` subscription (where
+        # useRoundTableData listens) never saw ``task_board_updated`` or
+        # ``topology_update`` events even though the ECI orchestrator dual-
+        # writes them through this endpoint on every task lifecycle step. The
+        # WorkSpace task board sat at 0/0/0 the entire round because the only
+        # SSE that could trigger ``setTaskItems`` refetch was being dropped on
+        # the floor. See ``feedback_eci_bundle_deploy`` for the broader
+        # ECS-vs-ECI runtime split.
+        execution_round_id = (
+            data.get('execution_round_id')
+            or (data.get('metadata') or {}).get('execution_round_id')
+            or ''
+        )
+        project_id = data.get('project_id') or ''
+        sse_payload = {
+            **(data.get('metadata') or {}),
+            'agent_id': event.agentscope_agent_id,
+            'node_id': event.node_id,
+            'message': event.message,
+        }
+        try:
+            from observability.pubsub import publish_event
+            # Forward as the actual event_type so the frontend handlers
+            # (task_board_updated / topology_update / decision / ...) fire on
+            # the execution-scoped channel they already listen to.
+            publish_event(
+                tenant_id=str(tenant.id),
+                event_type=event.event_type,
+                data=sse_payload,
+                project_id=project_id or None,
+                execution_round_id=execution_round_id or None,
+            )
+        except Exception as exc:
+            logger.debug(
+                "[IngestTimeline] failed to forward as %s event: %s",
+                event.event_type, exc,
+            )
+
+        # Keep the legacy generic ``timeline`` SSE for any consumer that
+        # was depending on the catch-all stream. New code should subscribe
+        # to the specific event_type emitted above.
         self._publish_sse(tenant, 'timeline', {
             'event_type': event.event_type,
             'agent_id': event.agentscope_agent_id,
