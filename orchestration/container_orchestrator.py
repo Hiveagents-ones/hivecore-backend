@@ -3274,6 +3274,19 @@ class ContainerOrchestrator:
 
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
+        # Build cli_config once and stash it in self.config so downstream
+        # consumers (v135 _reverify_after_roundtable, adversarial-loop
+        # formatter, anything else that reads self.config["cli_config"])
+        # don't silently get {} when no one bothered to pre-set it.
+        # Mirrors the local construction at _run_plan_critique_for_subtask
+        # and the legacy code path around line 17540.
+        _llm_cfg = config.get("llm_config", {}) or {}
+        _cli_cfg = dict(_llm_cfg)
+        _acc_cfg = config.get("acceptance_llm_config", {}) or {}
+        if _acc_cfg.get("anthropic_api_key"):
+            _cli_cfg.update(_acc_cfg)
+        _cli_cfg["disable_thinking"] = True
+        config["cli_config"] = _cli_cfg
         self.execution_round_id = config["execution_round_id"]
         self.tenant_id = config["tenant_id"]
         self.project_id = config.get("project_id", "")
