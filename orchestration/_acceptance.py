@@ -4930,6 +4930,44 @@ const {{ chromium }} = require('playwright');
                         chunk_data = _unwrap_tool_input(chunk_data)
                     if isinstance(chunk_data, dict):
                         chunk_results = chunk_data.get("results", []) or []
+                        # v164: type guard — DashScope qwen3.5-plus has been
+                        # observed to occasionally return results as a JSON
+                        # string instead of a list (e.g. results="[{...}]").
+                        # Without this guard `list.extend(str)` iterates the
+                        # string character-by-character, producing thousands
+                        # of single-char "results" that all fail the v117-C1
+                        # dict check and silently drop the entire chunk
+                        # (observed: project 748 R1 chunk 4 → 2551 chars
+                        # instead of 11 reqs; project 729 R1 chunk 2 → 2412
+                        # chars instead of 13 reqs).
+                        if not isinstance(chunk_results, list):
+                            self._v164_dump_bad_chunk(
+                                chunk_idx=chunk_idx,
+                                chunk_total=len(req_chunks),
+                                chunk_req_ids=chunk,
+                                chunk_data=chunk_data,
+                                chunk_response=chunk_response,
+                            )
+                            # Try one-shot recovery: if it's a string,
+                            # attempt to json.loads it as a list.
+                            if isinstance(chunk_results, str):
+                                try:
+                                    parsed = json.loads(chunk_results)
+                                    if isinstance(parsed, list):
+                                        chunk_results = parsed
+                                        logger.info(
+                                            "[v164] Chunk %d/%d recovered "
+                                            "results via json.loads(str) "
+                                            "→ %d items",
+                                            chunk_idx + 1, len(req_chunks),
+                                            len(parsed),
+                                        )
+                                    else:
+                                        chunk_results = []
+                                except (json.JSONDecodeError, ValueError):
+                                    chunk_results = []
+                            else:
+                                chunk_results = []
                         results.extend(chunk_results)
                         logger.info(
                             "[v117-D] Chunk %d/%d scored %d req(s)",
@@ -5552,6 +5590,116 @@ const {{ chromium }} = require('playwright');
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _v164_dump_bad_chunk(
+        self,
+        *,
+        chunk_idx: int,
+        chunk_total: int,
+        chunk_req_ids: list[str],
+        chunk_data: dict,
+        chunk_response,
+    ) -> None:
+        """Forensic dump when a v117-D chunk returns non-list `results`.
+
+        Writes two artifacts:
+        1) WARNING log with truncated reprs (always visible).
+        2) Best-effort OSS upload of full chunk_data + raw content blocks
+           so we can inspect exactly what DashScope returned.
+        """
+        import json as _json
+
+        # Build forensic record
+        results_val = chunk_data.get("results") if isinstance(chunk_data, dict) else None
+        record = {
+            "round_id": self.config.get("execution_round_id", ""),
+            "project_id": self.config.get("project_id", ""),
+            "tenant_id": self.config.get("tenant_id", ""),
+            "round_num": self.config.get("_current_round", 0),
+            "chunk_idx": chunk_idx,
+            "chunk_total": chunk_total,
+            "chunk_req_ids": chunk_req_ids,
+            "results_type": type(results_val).__name__,
+            "results_repr_8k": repr(results_val)[:8000],
+            "chunk_data_keys": (
+                list(chunk_data.keys()) if isinstance(chunk_data, dict) else None
+            ),
+            "raw_content_blocks": [
+                {
+                    "type": getattr(b, "type", None),
+                    "name": getattr(b, "name", None),
+                    "input_type": type(getattr(b, "input", None)).__name__,
+                    "input_repr_8k": repr(getattr(b, "input", None))[:8000],
+                }
+                for b in (getattr(chunk_response, "content", []) or [])
+            ],
+        }
+
+        # Always log a short version
+        logger.warning(
+            "[v164] v117-D chunk %d/%d returned non-list results "
+            "(type=%s, len_repr=%d, req_ids=%s); "
+            "results_preview=%s",
+            chunk_idx + 1, chunk_total,
+            type(results_val).__name__,
+            len(repr(results_val)),
+            chunk_req_ids,
+            repr(results_val)[:600],
+        )
+
+        # Best-effort OSS dump
+        try:
+            tenant_id = self.config.get("tenant_id", "")
+            project_id = self.config.get("project_id", "")
+            execution_round_id = self.config.get("execution_round_id", "")
+            round_num = self.config.get("_current_round", 0)
+            key = (
+                f"deliveries/{tenant_id}/{project_id}/"
+                f"{execution_round_id}/diagnostics/"
+                f"v164_chunk_dump_r{round_num}_c{chunk_idx + 1}.json"
+            )
+            payload = _json.dumps(
+                record, ensure_ascii=False, indent=2, default=str,
+            ).encode("utf-8")
+            self._v164_oss_put(key, payload)
+        except Exception as exc:
+            logger.warning("[v164] dump upload failed: %s", exc)
+
+    @staticmethod
+    def _v164_oss_put(key: str, data: bytes) -> bool:
+        """Minimal aliyun OSS put for v164 forensic dump.
+
+        Mirrors the fallback path in _upload_report's _upload_bytes.
+        AWS S3 path omitted — current prod is aliyun only.
+        """
+        provider = os.environ.get("CLOUD_PROVIDER", "aws")
+        try:
+            if provider == "aliyun":
+                import oss2
+                auth = oss2.Auth(
+                    os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", ""),
+                    os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", ""),
+                )
+                bucket = oss2.Bucket(
+                    auth,
+                    os.environ.get(
+                        "OSS_ENDPOINT",
+                        "https://oss-cn-hangzhou.aliyuncs.com",
+                    ),
+                    os.environ.get(
+                        "OSS_BUCKET_NAME",
+                        os.environ.get("S3_BUCKET", "pro-hive"),
+                    ),
+                )
+                bucket.put_object(
+                    key, data,
+                    headers={"Content-Type": "application/json; charset=utf-8"},
+                )
+                logger.info("[v164] forensic dump uploaded: %s", key)
+                return True
+        except Exception as exc:
+            logger.warning("[v164] OSS put failed (%s): %s", key, exc)
+        return False
 
     @staticmethod
     def _build_artifact_desc(
