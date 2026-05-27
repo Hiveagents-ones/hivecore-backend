@@ -570,7 +570,9 @@ async def _run_plan_critique_for_subtask(
     try:
         with open(_API_SPEC_PATH, "r", encoding="utf-8") as f:
             api_spec = json.load(f)
-        paths = api_spec.get("paths", {})
+        # api_spec may be serialized as a list (e.g. endpoint array) instead
+        # of an OpenAPI-style dict; tolerate without raising AttributeError.
+        paths = api_spec.get("paths", {}) if isinstance(api_spec, dict) else {}
         if isinstance(paths, dict) and paths:
             endpoints = []
             for path, methods in list(paths.items())[:10]:
