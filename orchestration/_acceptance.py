@@ -4798,6 +4798,94 @@ const {{ chromium }} = require('playwright');
                     env_issues=_v110_env_issues2,
                 )
 
+                # v165: file inventory — give acceptance LLM the real
+                # project file paths so `affected_files` references real
+                # files instead of guessing extensions.
+                # Root cause (project 748 R3, 9/95 plan-critique force_pass):
+                # acceptance LLM wrote affected_files=["...adminController.js"]
+                # but project is TypeScript (adminController.ts). Fix-round
+                # subtask locked the .js path; planner couldn't satisfy the
+                # lock without lying → 5-iter loop → force_pass with
+                # unresolved CE → fix-round agent wrote broken code →
+                # 15 reqs regressed → R3 was reverted.
+                _file_inventory_block = ""
+                try:
+                    _delivery_dir = (
+                        getattr(self.workspace, "repo_dir", None)
+                        or "/workspace/delivery"
+                    )
+                    if os.path.isdir(_delivery_dir):
+                        import subprocess
+                        _find_result = subprocess.run(
+                            [
+                                "find", _delivery_dir, "-type", "f",
+                                "(",
+                                "-name", "*.ts", "-o", "-name", "*.tsx",
+                                "-o", "-name", "*.js", "-o", "-name", "*.jsx",
+                                "-o", "-name", "*.py", "-o", "-name", "*.go",
+                                "-o", "-name", "*.java", "-o", "-name", "*.rs",
+                                "-o", "-name", "*.vue", "-o", "-name", "*.svelte",
+                                "-o", "-name", "*.html", "-o", "-name", "*.css",
+                                "-o", "-name", "*.scss", "-o", "-name", "*.json",
+                                "-o", "-name", "*.md",
+                                ")",
+                                "-not", "-path", "*/node_modules/*",
+                                "-not", "-path", "*/.git/*",
+                                "-not", "-path", "*/dist/*",
+                                "-not", "-path", "*/build/*",
+                                "-not", "-path", "*/.next/*",
+                                "-not", "-path", "*/target/*",
+                                "-not", "-path", "*/__pycache__/*",
+                            ],
+                            capture_output=True, text=True, timeout=15,
+                        )
+                        if _find_result.returncode == 0:
+                            _prefix = _delivery_dir.rstrip("/") + "/"
+                            _files = [
+                                (ln[len(_prefix):] if ln.startswith(_prefix) else ln)
+                                for ln in _find_result.stdout.splitlines()
+                                if ln.strip()
+                            ]
+                            if _files:
+                                from collections import Counter as _C
+                                _exts = _C(
+                                    os.path.splitext(f)[1] or "(noext)"
+                                    for f in _files
+                                )
+                                _ext_summary = ", ".join(
+                                    f"{e}:{n}"
+                                    for e, n in _exts.most_common(8)
+                                )
+                                _capped = _files[:300]
+                                _overflow = (
+                                    f"\n... ({len(_files) - 300} more files)"
+                                    if len(_files) > 300 else ""
+                                )
+                                _file_inventory_block = (
+                                    "\n## 项目实际文件清单 (v165)\n"
+                                    f"扩展名分布: {_ext_summary}\n"
+                                    "文件 (workspace-relative):\n"
+                                    + "\n".join(f"- {f}" for f in _capped)
+                                    + _overflow
+                                    + "\n\n"
+                                    "**affected_files 字段必须从上面这份清单选**: "
+                                    "不要凭经验猜后缀名 (如本项目是 .ts 就别"
+                                    "写 .js 路径)。如果一个 req 需要新建文件,"
+                                    "用 `<dir>/<filename.<ext>>` 格式且 ext "
+                                    "要和项目主流后缀一致 (看上面分布)。\n"
+                                )
+                                logger.info(
+                                    "[v165] acceptance file inventory injected: "
+                                    "%d files, ext=%s",
+                                    len(_files), _ext_summary,
+                                )
+                except Exception as _inv_exc:
+                    logger.warning(
+                        "[v165] file inventory build failed: %s — "
+                        "acceptance prompt will lack inventory",
+                        _inv_exc,
+                    )
+
                 _max_retries = 5
                 _base_delay = 5
                 req_data: dict | None = None
@@ -4841,6 +4929,9 @@ const {{ chromium }} = require('playwright');
                     )
                     # v109/v110: PreCheck hints same for every chunk
                     chunk_prompt += _precheck_hints
+                    # v165: file inventory (same for every chunk)
+                    if _file_inventory_block:
+                        chunk_prompt += _file_inventory_block
 
                     chunk_response = None
                     for _attempt in range(_max_retries):

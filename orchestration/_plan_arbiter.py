@@ -66,9 +66,21 @@ def arbitrate(
     ce_count = len(counterexamples or [])
 
     if iter_idx >= cap:
+        # v165: critic 在 cap 轮给出 clean (ce=0) 不应被强 force_pass —
+        # planner 已经把 critic 说服了,送给 worker 的是干净的 plan。
+        # 旧逻辑无视 critic 直接 force_pass,导致 task-2/task-3 类
+        # case 被打上 force_pass 标签,下游误以为"plan 带病"。
+        if ce_count == 0:
+            return ArbiterDecision(
+                verdict="pass",
+                reason=f"cap_clean iter={iter_idx} critic_verified",
+                iter_idx=iter_idx,
+                score_diff_axes=diff,
+                ce_count=0,
+            )
         return ArbiterDecision(
             verdict="force_pass",
-            reason=f"cap_exhausted iter={iter_idx}",
+            reason=f"cap_exhausted iter={iter_idx} ce={ce_count}",
             iter_idx=iter_idx,
             score_diff_axes=diff,
             ce_count=ce_count,
