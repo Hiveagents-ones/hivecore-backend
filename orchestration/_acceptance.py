@@ -2752,6 +2752,32 @@ class AcceptanceValidator:
     # Phase 1: Preparation
     # ------------------------------------------------------------------
 
+    def _emit_prep_step(self, title: str, desc: str) -> None:
+        """Surface one deterministic acceptance-prep step to the
+        AcceptanceDrawer's Act 1.
+
+        Routed through ``sse_bridge.on_agent_status``'s ``[tool_call]``
+        prefix handler, which publishes a ``tool_called`` event carrying
+        ``node_id=accept-main`` and ``phase=acceptance_prep``. The frontend
+        ``useAcceptanceData`` reducer turns each such event into a real
+        ``prepEvents`` entry, replacing the previously hard-coded mock
+        checklist in ``ActPrep``.
+
+        Args:
+            title (`str`):
+                Short step name shown as the prep item title.
+            desc (`str`):
+                One-line detail shown to the right of the title.
+        """
+        self.sse.on_agent_status(
+            self._ACCEPT_NODE,
+            self._ACCEPT_AGENT,
+            "working",
+            message=f"[tool_call]{title}|{desc}",
+            phase="acceptance_prep",
+            inner_round=self.current_inner_round,
+        )
+
     async def _run_prep_phase(
         self,
         cli_config: dict,
@@ -2782,6 +2808,7 @@ class AcceptanceValidator:
                 "(written_at=%s)",
                 _cached.get("written_at", "?"),
             )
+            self._emit_prep_step("复用准备结果", "上一轮验证环境可复用")
             return {
                 "success": True,
                 "summary": _cached["summary"],
@@ -2790,7 +2817,15 @@ class AcceptanceValidator:
 
         # ── Deterministic pre-steps ────────────────────────────────
         await self._auto_install_deps()
+        self._emit_prep_step("依赖安装", "项目依赖已就绪")
         playwright_status = await self._check_playwright()
+        self._emit_prep_step("Playwright 就绪", "浏览器驱动已就位")
+        if self._all_service_urls:
+            self._emit_prep_step(
+                "服务连通", f"{len(self._all_service_urls)} 个服务运行中"
+            )
+        elif self._service_url:
+            self._emit_prep_step("服务连通", "服务运行中")
 
         # ── LLM-driven prep ───────────────────────────────────────
         # Prep installs validation tools ONLY. Service startup is
