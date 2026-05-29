@@ -827,7 +827,7 @@ class SocialAccountUnbindView(APIView):
             )
 
 
-@extend_schema(tags=["认证"], summary="手机号登录", description="使用手机号和短信验证码登录或注册。新用户需提供有效邀请码，登录成功后返回 JWT 令牌和用户信息。")
+@extend_schema(tags=["认证"], summary="手机号登录", description="使用手机号和短信验证码登录或注册。邀请码为选填，若提供则会校验有效性。登录成功后返回 JWT 令牌和用户信息。")
 class PhoneLoginView(APIView):
     """Phone number + verification code login.
 
@@ -880,9 +880,9 @@ class PhoneLoginView(APIView):
         username = f'phone_{phone}'
         user_exists = User.objects.filter(username=username).exists()
 
-        # Validate invitation code only for new users
+        # Invitation code is optional; validate only if provided for new users
         invitation_code_obj = None
-        if not user_exists:
+        if not user_exists and invitation_code:
             from .models import InvitationCode
             try:
                 invitation_code_obj = InvitationCode.objects.get(code=invitation_code)
@@ -1045,7 +1045,7 @@ class SendEmailCodeView(APIView):
         return Response({'message': '验证码已发送到您的邮箱'})
 
 
-@extend_schema(tags=["认证"], summary="邮箱登录", description="使用邮箱和验证码登录或注册。新用户需提供有效邀请码，登录成功后返回 JWT 令牌和用户信息。")
+@extend_schema(tags=["认证"], summary="邮箱登录", description="使用邮箱和验证码登录或注册。邀请码为选填，若提供则会校验有效性。登录成功后返回 JWT 令牌和用户信息。")
 class EmailLoginView(APIView):
     """Email + verification code login.
 
@@ -1099,14 +1099,15 @@ class EmailLoginView(APIView):
             user = User.objects.get(email=email)
             is_new = False
         except User.DoesNotExist:
-            # Validate invitation code only for new users
-            from .models import InvitationCode
-            try:
-                invitation_code_obj = InvitationCode.objects.get(code=invitation_code)
-                if not invitation_code_obj.is_valid:
-                    raise BusinessError(4020008)
-            except InvitationCode.DoesNotExist:
-                raise BusinessError(4020007)
+            # Invitation code is optional; validate only if provided
+            if invitation_code:
+                from .models import InvitationCode
+                try:
+                    invitation_code_obj = InvitationCode.objects.get(code=invitation_code)
+                    if not invitation_code_obj.is_valid:
+                        raise BusinessError(4020008)
+                except InvitationCode.DoesNotExist:
+                    raise BusinessError(4020007)
 
             # Generate username from email prefix
             base_username = email.split('@')[0][:30]
