@@ -16,6 +16,22 @@ from rest_framework import viewsets, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.decorators import action
+from rest_framework.pagination import PageNumberPagination
+
+
+class LargeListPagination(PageNumberPagination):
+    """Pagination allowing larger page sizes via ``?page_size=``.
+
+    The DRF default ``PageNumberPagination`` ignores ``?page_size=`` unless
+    ``page_size_query_param`` is set, silently truncating to the global
+    PAGE_SIZE (20). A single execution round can produce 60+ artifacts, so
+    the delivery page's file tree / source tab would only ever show the
+    first 20 files. This class lets the client raise the page size.
+    """
+
+    page_size = 100
+    page_size_query_param = "page_size"
+    max_page_size = 500
 
 from tenants.mixins import TenantQuerySetMixin
 from observability.views import IsAuthenticatedOrAPIKey
@@ -390,6 +406,9 @@ class ExecutionArtifactViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSe
 
     queryset = ExecutionArtifact.objects.all()
     permission_classes = [IsAuthenticatedOrAPIKey]
+    # Default DRF pagination truncates to 20; a round can have 60+ artifacts.
+    # This lets the delivery page request all of them via ?page_size=.
+    pagination_class = LargeListPagination
 
     def get_serializer_class(self):
         if self.action == 'list':
