@@ -907,6 +907,43 @@ def sync_filetree_incremental(*args, **kwargs):
 
 
 @shared_task
+def delete_eci_container_delayed(container_group_id: str):
+    """Delete an ECI container group; scheduled with countdown for keep-alive."""
+    cloud_provider = os.environ.get("CLOUD_PROVIDER", "aws")
+    try:
+        if cloud_provider == "aliyun":
+            from orchestration.eci_launcher import ECIAgentLauncher
+            from alibabacloud_eci20180808.models import (
+                DeleteContainerGroupRequest,
+            )
+
+            launcher = ECIAgentLauncher()
+            del_req = DeleteContainerGroupRequest(
+                region_id=launcher.region,
+                container_group_id=container_group_id,
+            )
+            launcher.eci.delete_container_group(del_req)
+            logger.info(
+                "[delete_eci_container_delayed] Deleted ECI container: %s",
+                container_group_id,
+            )
+        else:
+            from orchestration.ecs_launcher import ECSAgentLauncher
+
+            launcher = ECSAgentLauncher()
+            launcher.stop_task(container_group_id)
+            logger.info(
+                "[delete_eci_container_delayed] Stopped ECS task: %s",
+                container_group_id,
+            )
+    except Exception as exc:
+        logger.warning(
+            "[delete_eci_container_delayed] Failed to delete %s: %s",
+            container_group_id, exc,
+        )
+
+
+@shared_task
 def cleanup_old_executions(days: int = 30):
     """Clean up old execution data.
 

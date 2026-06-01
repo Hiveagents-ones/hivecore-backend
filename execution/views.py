@@ -2163,7 +2163,26 @@ class OrchestratorCallbackView(APIView):
             # Skip delete if container is in standby (KEEP_ALIVE=1) — lets
             # POST /re-accept work on failed rounds.
             if not self._container_in_standby(ecs_context):
-                self._delete_eci_container(container_group_id)
+                import os as _os
+                try:
+                    keep_minutes = int(
+                        _os.environ.get("KEEP_FAILED_CONTAINER_MINUTES", "0")
+                    )
+                except ValueError:
+                    keep_minutes = 0
+                if keep_minutes > 0:
+                    from execution.tasks import delete_eci_container_delayed
+                    delete_eci_container_delayed.apply_async(
+                        args=[container_group_id],
+                        countdown=keep_minutes * 60,
+                    )
+                    logger.info(
+                        "[OrchestratorCallback] Scheduled delete of %s in %dm "
+                        "(KEEP_FAILED_CONTAINER_MINUTES)",
+                        container_group_id, keep_minutes,
+                    )
+                else:
+                    self._delete_eci_container(container_group_id)
             else:
                 logger.info(
                     "[OrchestratorCallback] Container %s in standby, "
