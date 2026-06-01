@@ -12046,10 +12046,22 @@ class ContainerOrchestrator:
             except Exception:
                 logger.warning("Failed to fetch requirements for AA chat")
 
-        # 3. Call LLM to produce structured proposal
-        proposal = await asyncio.to_thread(
-            self._call_aa_llm, user_content, requirements, context, llm_config,
+        # 3. Analyze via an in-container Claude Code run (ClaudeRunner) — the
+        #    same mechanism acceptance re-verify uses — instead of an in-process
+        #    forced-tool_use LLM call. Claude emits a JSON block we parse; this
+        #    sidesteps GLM-4.7's unreliable tool_use serialization.
+        proposal = await self._aa_analyze_via_claude(
+            user_content, requirements, context, llm_config,
         )
+        if not proposal:
+            # Analysis failed (Claude unavailable / unparseable). Surface an
+            # error so the front-end stops spinning — do NOT fall back to the
+            # GLM forced-tool_use path (the root cause we removed).
+            self.sse._publish("aa_chat_error", {
+                "conversation_id": conversation_id,
+                "message": "需求分析未能生成提案，请重试或换种说法。",
+            })
+            return
 
         # 4. Cache proposal in Redis (TTL 30 minutes)
         import uuid
@@ -12086,17 +12098,92 @@ class ContainerOrchestrator:
                 pass
         return context
 
-    def _call_aa_llm(
+    def _aa_skill_guidance(self) -> str:
+        """Return the AA requirement-change analysis spec + strict JSON
+        contract, injected into the in-container Claude Code prompt.
+
+        Inlined on purpose (NOT read from ``backend/skills/``): that directory
+        is the *built-in agent skill* tree — ``_install_builtin_skills`` copies
+        every SKILL.md there into every worker agent's home, so an aa_analysis
+        skill placed there would pollute all domain agents. This spec is
+        orchestrator-side (it drives the Manager-container ClaudeRunner call),
+        not an agent skill, so it lives here.
+        """
+        return (
+            "# 需求变更分析（AA）\n"
+            "你是执行中的 AA（Assistant Agent）。用户在项目执行期间发来一句补充/"
+            "修改/取消诉求；请结合当前需求列表与执行状态，判断该转成哪些需求变更，"
+            "产出结构化提案供用户确认。可用 Read/Grep 读取 cwd 下的最新代码佐证。\n\n"
+            "## 输出（必须严格遵守）\n"
+            "分析后**最后只输出一个** ```json 代码块；不要输出多个 JSON，不要在 "
+            "JSON 之后再写解释:\n"
+            "```json\n"
+            "{\n"
+            '  "explanation": "对本次变更的简要说明（中文 1-3 句）",\n'
+            '  "changes": [\n'
+            '    {\n'
+            '      "action": "create | update | cancel | keep",\n'
+            '      "requirement_id": 123,\n'
+            '      "new_content": "变更后的需求内容（create/update 必填）",\n'
+            '      "new_delivery_standards": ["验收标准1", "验收标准2"],\n'
+            '      "reason": "变更理由（cancel 必填）",\n'
+            '      "impact": "预估影响（可选）"\n'
+            '    }\n'
+            '  ]\n'
+            "}\n"
+            "```\n\n"
+            "## 规则\n"
+            "- action **只能**是 create / update / cancel / keep —— 不要用 "
+            "modify / add / remove / change 等其它词\n"
+            "- create: 新需求，requirement_id 填 null，必须有 new_content\n"
+            "- update: 改现有需求，requirement_id 填该 id，必须有 new_content\n"
+            "- cancel: 取消现有需求，requirement_id 填 id，必须有 reason\n"
+            "- keep: 不变（一般无需输出）\n"
+            "- requirement_id 必须来自给定的当前需求列表；新建一律用 null\n"
+            "- 只针对用户这次诉求做最小必要变更；无关需求不要动\n"
+            "- 禁止编造：变更要能从「用户消息 + 现有需求 + 代码」推导\n"
+        )
+
+    async def _aa_analyze_via_claude(
         self,
         user_content: str,
         requirements: list[dict],
         context: dict,
         llm_config: dict,
-    ) -> dict:
-        """Call LLM with tool_use to generate a structured requirement change proposal."""
-        import anthropic
+    ) -> dict | None:
+        """Produce a requirement-change proposal by running an in-container
+        Claude Code (``ClaudeRunner``) — the same mechanism acceptance
+        re-verify uses — and parsing the JSON block it emits.
 
-        # Build requirement list for context
+        Replaces the former in-process ``_call_aa_llm`` which forced a
+        ``tool_choice`` on the agent LLM (GLM-4.7); GLM's tool_use
+        serialization ignored the input_schema and produced malformed
+        proposals (action="modify", invented fields). Letting Claude Code
+        write a JSON block (then parsing + normalizing it) sidesteps that.
+
+        Args:
+            user_content (`str`):
+                The user's in-execution chat message.
+            requirements (`list[dict]`):
+                Current requirements (id / content / delivery_standards).
+            context (`dict`):
+                Execution context from agent taskboards (read-only reference).
+            llm_config (`dict`):
+                LLM credentials (anthropic_api_key / anthropic_base_url /
+                model).
+
+        Returns:
+            `dict | None`:
+                Parsed proposal ``{explanation, changes, version}``, or
+                ``None`` if Claude Code is unavailable or its output cannot be
+                parsed into a usable proposal.
+        """
+        try:
+            from claude_runner import ClaudeRunner
+        except ImportError:
+            logger.warning("[AA] claude_runner unavailable — cannot analyze")
+            return None
+
         req_lines = []
         for r in requirements:
             rid = r.get("id", "?")
@@ -12106,91 +12193,138 @@ class ContainerOrchestrator:
                 d.get("content", d) if isinstance(d, dict) else str(d)
                 for d in ds
             )
-            req_lines.append(f"[REQ-{rid}] {content} (验收标准: {ds_str})")
+            req_lines.append(f"- [REQ-{rid}] {content}（验收标准: {ds_str}）")
 
-        # Build agent status for context
         agent_lines = []
         for aid, info in context.get("agents", {}).items():
             role = info.get("role", aid)
             tasks = info.get("tasks", [])
-            summary = f"{role}: {len(tasks)} tasks"
-            agent_lines.append(summary)
+            agent_lines.append(f"- {role}: {len(tasks)} 个任务")
 
-        system_prompt = (
-            "你是执行中的 AA（Assistant Agent），负责分析用户的需求变更请求。\n"
-            "当前需求列表：\n" + "\n".join(req_lines) + "\n\n"
-            "当前 Agent 状态：\n" + "\n".join(agent_lines) + "\n\n"
-            "规则：\n"
-            "- action 只能是 create/update/cancel/keep\n"
-            "- cancel 必须提供 reason\n"
-            "- update 和 create 必须提供 new_content\n"
-            "- 每条变更可填写 impact 字段描述预估影响\n"
-            "- 你必须调用 requirement_changes 工具返回结构化方案\n"
+        prompt = (
+            self._aa_skill_guidance()
+            + "\n\n## 用户消息\n" + user_content
+            + "\n\n## 当前需求列表\n"
+            + ("\n".join(req_lines) if req_lines else "(无)")
+            + "\n\n## 执行上下文（只读参考）\n"
+            + ("\n".join(agent_lines) if agent_lines else "(无)")
+            + "\n\n请据此分析，并在最后只输出一个 ```json 代码块。"
         )
 
-        tool_def = {
-            "name": "requirement_changes",
-            "description": "Output the structured requirement change proposal",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "explanation": {
-                        "type": "string",
-                        "description": "Brief explanation of the proposed changes",
-                    },
-                    "changes": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "requirement_id": {"type": ["integer", "null"]},
-                                "action": {
-                                    "type": "string",
-                                    "enum": ["create", "update", "cancel", "keep"],
-                                },
-                                "current_content": {"type": "string"},
-                                "new_content": {"type": "string"},
-                                "new_delivery_standards": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                },
-                                "reason": {"type": "string"},
-                                "impact": {"type": "string"},
-                            },
-                            "required": ["action"],
-                        },
-                    },
-                },
-                "required": ["explanation", "changes"],
-            },
+        try:
+            runner = ClaudeRunner(sse=self.sse)
+            result = await runner.run(
+                prompt,
+                cwd=self.workspace.repo_dir,
+                model=llm_config.get("model", ""),
+                max_turns=12,
+                idle_timeout=180,
+                api_key=llm_config.get("anthropic_api_key", ""),
+                base_url=llm_config.get("anthropic_base_url", ""),
+                phase="aa-analysis",
+                disable_thinking=llm_config.get("disable_thinking", False),
+            )
+        except Exception:
+            logger.exception("[AA] ClaudeRunner.run failed")
+            return None
+
+        return self._parse_aa_proposal((result.text or "").strip())
+
+    @staticmethod
+    def _parse_aa_proposal(text: str) -> dict | None:
+        """Extract + normalize a requirement-change proposal from Claude text.
+
+        Accepts a ```json``` fenced block (preferred, last one wins) or a bare
+        top-level object. Normalizes each change to the schema
+        ``confirm_proposal`` expects (action ∈ create/update/cancel/keep),
+        coercing common aliases (modify→update, add→create, delete→cancel).
+
+        Args:
+            text (`str`):
+                Claude Code's final textual output.
+
+        Returns:
+            `dict | None`:
+                ``{explanation, changes, version}`` or ``None`` if no usable
+                proposal can be extracted.
+        """
+        import re as _re
+
+        if not text:
+            return None
+
+        candidate = ""
+        for block in reversed(
+            _re.findall(r"```(?:json)?\s*([\s\S]*?)```", text)
+        ):
+            if "{" in block:
+                candidate = block.strip()
+                break
+        if not candidate:
+            m = _re.search(r"\{[\s\S]*\}", text)
+            if m:
+                candidate = m.group()
+        if not candidate:
+            return None
+
+        try:
+            data = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            try:
+                from json_repair import repair_json
+                data = repair_json(candidate, return_objects=True)
+            except Exception:
+                return None
+        if not isinstance(data, dict):
+            return None
+
+        raw_changes = data.get("changes")
+        if not isinstance(raw_changes, list):
+            raw_changes = []
+
+        valid = {"create", "update", "cancel", "keep"}
+        alias = {
+            "modify": "update", "change": "update", "edit": "update",
+            "add": "create", "new": "create",
+            "remove": "cancel", "delete": "cancel", "drop": "cancel",
         }
+        changes: list[dict] = []
+        for ch in raw_changes:
+            if not isinstance(ch, dict):
+                continue
+            action = str(ch.get("action", "")).strip().lower()
+            action = alias.get(action, action)
+            if action not in valid:
+                action = "update"
+            out: dict[str, Any] = {"action": action}
+            rid = ch.get("requirement_id", ch.get("id"))
+            out["requirement_id"] = rid if isinstance(rid, int) else None
+            new_content = (
+                ch.get("new_content") or ch.get("new_value")
+                or ch.get("content") or ""
+            )
+            if new_content:
+                out["new_content"] = str(new_content)
+            nds = (
+                ch.get("new_delivery_standards")
+                or ch.get("delivery_standards")
+            )
+            if isinstance(nds, list):
+                out["new_delivery_standards"] = [str(x) for x in nds]
+            if ch.get("reason"):
+                out["reason"] = str(ch["reason"])
+            if ch.get("impact"):
+                out["impact"] = str(ch["impact"])
+            changes.append(out)
 
-        # Use model from llm config or default
-        model = llm_config.get("model", "claude-sonnet-4-20250514")
-        api_key = llm_config.get("api_key", os.environ.get("ANTHROPIC_API_KEY", ""))
-        base_url = llm_config.get("base_url")
-
-        client_kwargs: dict[str, Any] = {"api_key": api_key}
-        if base_url:
-            client_kwargs["base_url"] = base_url
-
-        client = anthropic.Anthropic(**client_kwargs)
-        response = client.messages.create(
-            model=model,
-            max_tokens=2048,
-            system=system_prompt,
-            messages=[{"role": "user", "content": user_content}],
-            tools=[tool_def],
-            tool_choice={"type": "tool", "name": "requirement_changes"},
-        )
-
-        # Extract tool_use result
-        for block in response.content:
-            if getattr(block, "type", "") == "tool_use":
-                return _unwrap_tool_input(block.input)  # type: ignore[return-value]
-
-        # Fallback: return empty proposal
-        return {"explanation": "无法生成变更方案", "changes": [], "version": 1}
+        explanation = str(data.get("explanation", "")).strip()
+        if not explanation and not changes:
+            return None
+        return {
+            "explanation": explanation or "已根据你的反馈整理需求变更。",
+            "changes": changes,
+            "version": 1,
+        }
 
     # ------------------------------------------------------------------
     # Requirement change watcher (Redis Pub/Sub)
