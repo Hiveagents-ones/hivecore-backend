@@ -880,9 +880,9 @@ class PhoneLoginView(APIView):
         username = f'phone_{phone}'
         user_exists = User.objects.filter(username=username).exists()
 
-        # Validate invitation code only for new users
+        # Validate invitation code only for new users who provided one
         invitation_code_obj = None
-        if not user_exists:
+        if not user_exists and invitation_code:
             from .models import InvitationCode
             try:
                 invitation_code_obj = InvitationCode.objects.get(code=invitation_code)
@@ -1099,14 +1099,15 @@ class EmailLoginView(APIView):
             user = User.objects.get(email=email)
             is_new = False
         except User.DoesNotExist:
-            # Validate invitation code only for new users
-            from .models import InvitationCode
-            try:
-                invitation_code_obj = InvitationCode.objects.get(code=invitation_code)
-                if not invitation_code_obj.is_valid:
-                    raise BusinessError(4020008)
-            except InvitationCode.DoesNotExist:
-                raise BusinessError(4020007)
+            # Validate invitation code only for new users who provided one
+            if invitation_code:
+                from .models import InvitationCode
+                try:
+                    invitation_code_obj = InvitationCode.objects.get(code=invitation_code)
+                    if not invitation_code_obj.is_valid:
+                        raise BusinessError(4020008)
+                except InvitationCode.DoesNotExist:
+                    raise BusinessError(4020007)
 
             # Generate username from email prefix
             base_username = email.split('@')[0][:30]
