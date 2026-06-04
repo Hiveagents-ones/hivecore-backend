@@ -1895,6 +1895,16 @@ def _apply_topology_update(
 # signals (decisions count, taskItems count) which break on rounds
 # that skip a stage.
 
+# Activity/usage event tags that ride the ``on_progress(phase=...)`` channel but
+# are NOT execution stages. ``cli_activity`` (a per-tool-call CLI heartbeat fired
+# every few seconds while an agent runs Claude Code) and ``usage_update`` (a token
+# usage tick) carry a message/usage payload only — letting them overwrite
+# ``current_phase`` clobbers the real stage (``executing`` / ``acceptance_*`` /
+# ``consensus_*``) constantly, which breaks stage display and any phase-driven UI
+# (e.g. 会议室↔办公室 auto-navigation). Their other fields are still persisted; only
+# ``current_phase`` is preserved.
+_TRANSIENT_PROGRESS_PHASES = frozenset({"cli_activity", "usage_update"})
+
 
 def _save_execution_phase(
     *,
@@ -1948,8 +1958,12 @@ def _save_execution_phase(
             progress, _ = ExecutionProgress.objects.get_or_create(
                 execution_round=er,
             )
-            update_fields = ["current_phase", "updated_at"]
-            progress.current_phase = phase[:50]
+            update_fields = ["updated_at"]
+            # Keep the last meaningful stage on current_phase; transient activity
+            # tags (cli_activity / usage_update) only update the message/usage.
+            if phase not in _TRANSIENT_PROGRESS_PHASES:
+                progress.current_phase = phase[:50]
+                update_fields.append("current_phase")
             if current_agent:
                 progress.current_agent = current_agent[:100]
                 update_fields.append("current_agent")
