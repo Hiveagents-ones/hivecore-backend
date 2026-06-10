@@ -119,6 +119,26 @@ def _build_peer_comm_settings(agent_id: str, agent_role: str) -> dict:
                     }],
                 },
                 {
+                    # image-guard — blocks PIL `Image.new(` /
+                    # `ImageDraw.Draw(` placeholder generation, points
+                    # the agent at mcp__multimodal__text_to_image.
+                    # Registered HERE (not in sidecar _hooks.py
+                    # settings.json) because this settings.local.json
+                    # wholesale-overrides settings.json hook sections.
+                    # Script ships via the code bundle: agent-config/
+                    # hooks/*.sh → bundle agent/hooks/ → /opt/agent/
+                    # hooks/ (push_code*.sh copies + chmod +x).
+                    # Self-skips test files; IMAGE_GUARD_DISABLE=1 is
+                    # the per-shell escape hatch.
+                    "matcher": "Bash|Edit|Write|NotebookEdit",
+                    "hooks": [{
+                        "type": "command",
+                        "command": (
+                            "/opt/agent/hooks/pretool-image-guard.sh"
+                        ),
+                    }],
+                },
+                {
                     # v130 — contract-check-gate (Bash only, frontend
                     # only).  Intercepts `git commit` / `git push`,
                     # runs contract-check.py, blocks the commit
