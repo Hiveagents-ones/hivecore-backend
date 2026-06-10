@@ -97,6 +97,12 @@ def _relay_until_done_sync(execution_round_id: str) -> dict:
     db_check_interval = 30
     last_db_check = time.time()
     _got_first_message = False
+    # Incremental LLM chunk billing state. Container publishes cumulative
+    # total_cost_usd (CNY, already × markup) via phase=usage_update; we
+    # deduct the delta since the last chunk to bill in real time instead
+    # of waiting for the round-end settle.
+    last_charged_cost = 0.0
+    chunk_seq = 0
 
     try:
         while True:
@@ -122,6 +128,41 @@ def _relay_until_done_sync(execution_round_id: str) -> dict:
                     if not _got_first_message:
                         _got_first_message = True
                         logger.info("Relay got first container message for %s", channel)
+
+                    # Real-time incremental LLM billing on usage_update.
+                    if (
+                        event_type == "execution_progress"
+                        and event_data.get("phase") == "usage_update"
+                    ):
+                        try:
+                            cum_cost = float(
+                                event_data.get("total_cost_usd", 0) or 0
+                            )
+                        except (TypeError, ValueError):
+                            cum_cost = 0.0
+                        delta = cum_cost - last_charged_cost
+                        # $0.001 threshold suppresses float jitter / micro-deducts
+                        if delta > 0.001:
+                            chunk_seq += 1
+                            last_charged_cost = cum_cost
+                            try:
+                                _deduct_token_chunk_sync(
+                                    execution_round_id=execution_round_id,
+                                    chunk_seq=chunk_seq,
+                                    delta_cost=delta,
+                                    cum_tokens=int(
+                                        event_data.get("total_tokens", 0) or 0
+                                    ),
+                                    cum_calls=int(
+                                        event_data.get("total_llm_calls", 0)
+                                        or 0
+                                    ),
+                                )
+                            except Exception as _dx:
+                                logger.warning(
+                                    "[token_chunk] deduct failed round=%s seq=%d: %s",
+                                    execution_round_id, chunk_seq, _dx,
+                                )
                 except Exception:
                     pass
 
@@ -875,6 +916,10 @@ async def _execute_a2a_async(
                 "task_arn": container.task_arn,
                 "container_group_id": container.task_arn,
                 "architecture": "a2a-single-container",
+                "total_vcpu": getattr(container, "total_vcpu", 4.0) or 4.0,
+                "total_memory_gb": (
+                    getattr(container, "total_memory_gb", 16.0) or 16.0
+                ),
             }
         else:
             # Aliyun: launch orchestrator via ECI
@@ -894,6 +939,8 @@ async def _execute_a2a_async(
                 "task_arn": container.container_group_id,
                 "container_group_id": container.container_group_id,
                 "architecture": container.architecture,
+                "total_vcpu": container.total_vcpu,
+                "total_memory_gb": container.total_memory_gb,
             }
 
         # ── 5. Save state and return ─────────────────────────
@@ -1420,6 +1467,13 @@ async def _launch_orchestrator_eci(
             logger.error("ECI CreateContainerGroup returned no ID")
             return None
 
+        if use_sidecar:
+            _total_vcpu = float(mc["total_vcpu"])
+            _total_memory_gb = float(mc["total_memory_gb"])
+        else:
+            _total_vcpu = 4.0
+            _total_memory_gb = 16.0
+
         instance = AgentInstance(
             agent_id="orchestrator",
             role="orchestrator",
@@ -1428,9 +1482,12 @@ async def _launch_orchestrator_eci(
                 "a2a-multi-container-eci" if use_sidecar
                 else "a2a-single-container-eci"
             ),
+            total_vcpu=_total_vcpu,
+            total_memory_gb=_total_memory_gb,
         )
         logger.info(
-            "ECI orchestrator created: %s", container_group_id,
+            "ECI orchestrator created: %s (%.1f vCPU + %.1f GB)",
+            container_group_id, _total_vcpu, _total_memory_gb,
         )
         return instance
 
@@ -2000,6 +2057,69 @@ async def _relay_redis_to_centrifugo(
         except Exception:
             pass
         logger.info("Stopped Redis→Centrifugo relay for %s", channel)
+
+
+def _deduct_token_chunk_sync(
+    *,
+    execution_round_id: str,
+    chunk_seq: int,
+    delta_cost: float,
+    cum_tokens: int,
+    cum_calls: int,
+) -> None:
+    """Deduct an incremental LLM token cost from tenant wallet (sync).
+
+    Called from ``_relay_until_done_sync`` (gevent-compatible celery
+    task) when a ``usage_update`` event arrives. Idempotent via
+    ``UsageRecord.span_id = round_{id}_chunk_{seq}``.
+    """
+    from decimal import Decimal
+
+    from django.utils import timezone
+
+    from execution.models import ExecutionRound
+    from observability.models import UsageRecord
+    from tenants.wallet import deduct_for_usage
+
+    try:
+        er = ExecutionRound.objects.select_related(
+            "tenant", "project",
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        return
+    if not er.tenant_id:
+        return
+
+    span_id = f"round_{er.id}_chunk_{chunk_seq}"
+    usage_record, created = UsageRecord.objects.get_or_create(
+        span_id=span_id,
+        defaults={
+            "tenant": er.tenant,
+            "project": er.project,
+            "timestamp": timezone.now(),
+            "agentscope_project_id": str(er.project_id or ""),
+            "agentscope_agent_id": "orchestrator",
+            "agent_name": "ClaudeCode (chunk)",
+            "model_name": "unknown",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": cum_tokens,
+            "cost_usd": delta_cost,
+            "duration_ms": 0,
+        },
+    )
+    if not created:
+        return
+    deduct_for_usage(
+        tenant=er.tenant,
+        amount=Decimal(str(delta_cost)),
+        usage_record=usage_record,
+        execution_round=er,
+        description=(
+            f"LLM round={er.id} chunk={chunk_seq} "
+            f"cum_tokens={cum_tokens} cum_calls={cum_calls}"
+        ),
+    )
 
 
 async def _deduct_token_chunk(
@@ -2684,18 +2804,23 @@ def _deduct_ecs_cost(execution_round) -> None:
     if unbilled_seconds <= 0:
         return
 
+    # Resolve actual ContainerGroup shape recorded at launch time.
+    # Falls back to single-container default for legacy rounds whose
+    # ecs_context predates the vcpu/memory_gb fields.
+    _ecs_ctx = execution_round.ecs_context or {}
+    total_vcpu = float(_ecs_ctx.get("total_vcpu") or 4.0)
+    total_memory_gb = float(_ecs_ctx.get("total_memory_gb") or 16.0)
+
     # Calculate cost
     override = getattr(django_settings, "ECS_COST_PER_HOUR_CNY", Decimal("0"))
     if override and override > 0:
-        billable_seconds = max(unbilled_seconds, 60)
-        cost_cny = float(override) * billable_seconds / 3600
+        cost_cny = float(override) * unbilled_seconds / 3600
     else:
         from agentscope.observability._pricing import calculate_ecs_cost
 
-        task_def = os.environ.get(
-            "ECS_ORCHESTRATOR_TASK_DEF", "hivecore-orchestrator"
+        cost_cny = calculate_ecs_cost(
+            unbilled_seconds, total_vcpu, total_memory_gb,
         )
-        cost_cny = calculate_ecs_cost(unbilled_seconds, task_def)
 
     if cost_cny <= 0:
         return
@@ -2711,7 +2836,9 @@ def _deduct_ecs_cost(execution_round) -> None:
             amount=cost_decimal,
             execution_round=execution_round,
             description=(
-                f"ECS container: {minutes}min, ¥{cost_decimal:.4f}"
+                f"ECI container: {minutes}min, "
+                f"{total_vcpu:.0f}vCPU+{total_memory_gb:.0f}GB, "
+                f"¥{cost_decimal:.4f}"
             ),
         )
 

@@ -140,7 +140,26 @@ def start_preview_in_container(
 
     try:
         # Load execution round
-        execution_round = ExecutionRound.objects.select_related("tenant").get(id=execution_round_id)
+        execution_round = ExecutionRound.objects.select_related("tenant", "project").get(id=execution_round_id)
+
+        # Guard: skip non-web deliverables (pure documents / static scripts).
+        # See execution._preview_guard for the deny-list rule.
+        from execution._preview_guard import project_needs_web_preview
+        project = getattr(execution_round, "project", None)
+        if not project_needs_web_preview(project):
+            logger.info(
+                "[StartPreview] Project %s (artifact_type=%r topology=%r) "
+                "does not need a web preview — stopping container.",
+                getattr(project, "id", None),
+                getattr(project, "artifact_type", ""),
+                getattr(project, "deployment_topology", ""),
+            )
+            task_arn = (execution_round.ecs_context or {}).get("task_arn")
+            if task_arn:
+                stop_ecs_container_task.delay(task_arn, "Project does not need web preview")
+                execution_round.ecs_context = None
+                execution_round.save(update_fields=["ecs_context", "updated_at"])
+            return {"status": "skipped", "reason": "project does not need web preview"}
 
         # Check if preview session already exists
         session = None
@@ -455,15 +474,25 @@ def _build_caddyfile_body() -> str:
         # Skip legacy sessions without services
         if not services:
             if session.exposed_port:
-                # Legacy single-port session
+                # Legacy single-port session.
+                # ``header_up Host {upstream_hostport}`` rewrites the
+                # Host header to the internal IP:port form so vite 5.4+
+                # preview, Next.js, and any framework that validates
+                # Host against allowedHosts won't 403 the proxied
+                # request.  Without this, only the modern non-legacy
+                # branch (which already had the directive) worked.
                 lines.append(
                     f"    @p{prefix}legacy "
                     f"host p{prefix}.{domain}",
                 )
                 lines.append(f"    handle @p{prefix}legacy {{")
                 lines.append(
-                    f"        reverse_proxy {ip}:{session.exposed_port}",
+                    f"        reverse_proxy {ip}:{session.exposed_port} {{",
                 )
+                lines.append(
+                    "            header_up Host {upstream_hostport}",
+                )
+                lines.append("        }")
                 lines.append("    }")
                 lines.append("")
                 session_count += 1

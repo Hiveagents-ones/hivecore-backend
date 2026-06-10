@@ -535,6 +535,26 @@ class ContainerPreviewReadyView(APIView):
         legacy_bp = data.get("backend_port")
         project_type = data.get("project_type", "frontend")
 
+        # project_type must be one of the values defined on PreviewSession.
+        # Earlier orchestrator bundles invented strings like "documentation"
+        # which then leaked into the DB and confused the UI.
+        _ALLOWED_PROJECT_TYPES = {"static", "frontend", "backend", "fullstack"}
+        if project_type not in _ALLOWED_PROJECT_TYPES:
+            logger.warning(
+                "[ContainerPreviewReady] Rejecting invalid project_type=%r "
+                "for round %s (allowed: %s)",
+                project_type, execution_round_id, _ALLOWED_PROJECT_TYPES,
+            )
+            return Response(
+                {
+                    "error": (
+                        f"Invalid project_type={project_type!r}. "
+                        f"Must be one of {sorted(_ALLOWED_PROJECT_TYPES)}."
+                    ),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         if not execution_round_id:
             return Response(
                 {"error": "Missing execution_round_id"},
@@ -542,12 +562,41 @@ class ContainerPreviewReadyView(APIView):
             )
 
         try:
-            execution_round = ExecutionRound.objects.get(id=execution_round_id)
+            execution_round = ExecutionRound.objects.select_related(
+                "project",
+            ).get(id=execution_round_id)
         except ExecutionRound.DoesNotExist:
             return Response(
                 {"error": "ExecutionRound not found"},
                 status=status.HTTP_404_NOT_FOUND,
             )
+
+        # Guard: pure-document / static-script projects must not get a
+        # web preview route.  We stop the ECI and return 200 OK without
+        # creating a session — the orchestrator only checks status<400.
+        from execution._preview_guard import project_needs_web_preview
+        project = getattr(execution_round, "project", None)
+        if not project_needs_web_preview(project):
+            logger.info(
+                "[ContainerPreviewReady] Skipping preview for round %s "
+                "(project=%s artifact_type=%r topology=%r)",
+                execution_round_id,
+                getattr(project, "id", None),
+                getattr(project, "artifact_type", ""),
+                getattr(project, "deployment_topology", ""),
+            )
+            task_arn = (execution_round.ecs_context or {}).get("task_arn")
+            if task_arn:
+                from execution.preview_tasks import stop_ecs_container_task
+                stop_ecs_container_task.delay(
+                    task_arn, "Project does not need web preview",
+                )
+                execution_round.ecs_context = None
+                execution_round.save(update_fields=["ecs_context", "updated_at"])
+            return Response({
+                "status": "skipped",
+                "reason": "project does not need web preview",
+            })
 
         container_ip = self._get_eci_public_ip(execution_round)
         if not container_ip:

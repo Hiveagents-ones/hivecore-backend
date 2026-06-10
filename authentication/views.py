@@ -827,7 +827,7 @@ class SocialAccountUnbindView(APIView):
             )
 
 
-@extend_schema(tags=["认证"], summary="手机号登录", description="使用手机号和短信验证码登录或注册。新用户需提供有效邀请码，登录成功后返回 JWT 令牌和用户信息。")
+@extend_schema(tags=["认证"], summary="手机号登录", description="使用手机号和短信验证码登录或注册。邀请码为选填，若提供则会校验有效性。登录成功后返回 JWT 令牌和用户信息。")
 class PhoneLoginView(APIView):
     """Phone number + verification code login.
 
@@ -1045,7 +1045,7 @@ class SendEmailCodeView(APIView):
         return Response({'message': '验证码已发送到您的邮箱'})
 
 
-@extend_schema(tags=["认证"], summary="邮箱登录", description="使用邮箱和验证码登录或注册。新用户需提供有效邀请码，登录成功后返回 JWT 令牌和用户信息。")
+@extend_schema(tags=["认证"], summary="邮箱登录", description="使用邮箱和验证码登录或注册。邀请码为选填，若提供则会校验有效性。登录成功后返回 JWT 令牌和用户信息。")
 class EmailLoginView(APIView):
     """Email + verification code login.
 

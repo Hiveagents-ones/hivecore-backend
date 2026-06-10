@@ -570,7 +570,9 @@ async def _run_plan_critique_for_subtask(
     try:
         with open(_API_SPEC_PATH, "r", encoding="utf-8") as f:
             api_spec = json.load(f)
-        paths = api_spec.get("paths", {})
+        # api_spec may be serialized as a list (e.g. endpoint array) instead
+        # of an OpenAPI-style dict; tolerate without raising AttributeError.
+        paths = api_spec.get("paths", {}) if isinstance(api_spec, dict) else {}
         if isinstance(paths, dict) and paths:
             endpoints = []
             for path, methods in list(paths.items())[:10]:
@@ -4094,6 +4096,19 @@ class ContainerOrchestrator:
 
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
+        # Build cli_config once and stash it in self.config so downstream
+        # consumers (v135 _reverify_after_roundtable, adversarial-loop
+        # formatter, anything else that reads self.config["cli_config"])
+        # don't silently get {} when no one bothered to pre-set it.
+        # Mirrors the local construction at _run_plan_critique_for_subtask
+        # and the legacy code path around line 17540.
+        _llm_cfg = config.get("llm_config", {}) or {}
+        _cli_cfg = dict(_llm_cfg)
+        _acc_cfg = config.get("acceptance_llm_config", {}) or {}
+        if _acc_cfg.get("anthropic_api_key"):
+            _cli_cfg.update(_acc_cfg)
+        _cli_cfg["disable_thinking"] = True
+        config["cli_config"] = _cli_cfg
         self.execution_round_id = config["execution_round_id"]
         self.tenant_id = config["tenant_id"]
         self.project_id = config.get("project_id", "")
@@ -19714,11 +19729,13 @@ class ContainerOrchestrator:
             url = f"http://localhost:{port}/"
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    "curl", "-sf", "--max-time", "5", url,
+                    "curl", "-s", "-o", "/dev/null",
+                    "-w", "%{http_code}",
+                    "--max-time", "5", url,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                _, _ = await asyncio.wait_for(
+                _out, _ = await asyncio.wait_for(
                     proc.communicate(), timeout=10,
                 )
                 if proc.returncode != 0:
@@ -21795,6 +21812,18 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
             svc_data, dict,
         ) else {}
         actual_ports = _listening_ports()
+
+        def _socket_probe(port: int) -> bool:
+            import socket as _s
+            sock = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
+            sock.settimeout(0.5)
+            try:
+                return sock.connect_ex(("127.0.0.1", port)) == 0
+            except OSError:
+                return False
+            finally:
+                sock.close()
+
         for svc_name, svc in services.items():
             if not isinstance(svc, dict):
                 continue
@@ -21804,11 +21833,14 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
                 continue
             if expected in actual_ports:
                 continue
-            # Expected port not listening → find what IS listening
-            # in the agent's expected range (3000-9999, skip 48xxx)
+            if _socket_probe(expected):
+                actual_ports.setdefault(expected, [])
+                continue
             candidates = [
                 p for p in actual_ports
-                if 3000 <= p <= 9999 and not (48000 <= p <= 48999)
+                if 3000 <= p <= 9999
+                and not (48000 <= p <= 48999)
+                and _socket_probe(p)
             ]
             wrong_port = candidates[0] if candidates else None
             for aid in agents:
@@ -22489,6 +22521,39 @@ def _read_startup_manifest() -> dict | None:
                 all_services.append(svc)
     except (FileNotFoundError, json.JSONDecodeError):
         pass
+
+    # 4. Per-repo manifests at any depth under /workspace/.
+    # Observed layouts in production:
+    #   - /workspace/delivery/<repo>/startup_manifest.json
+    #     (multi-repo projects with the delivery clone — project 731)
+    #   - /workspace/<repo>/startup_manifest.json
+    #     (single-repo projects checked out directly — project 714)
+    # Without this glob, _preview_keepalive_if_needed falsely reports
+    # "No startup manifest, skipping" and the container drops into the
+    # Standby loop instead of the PreviewKeepAlive consumer — leaving
+    # the PreviewSession stuck on status=building.
+    # We probe one and two levels deep; node_modules / .git / _logs
+    # do not contain startup_manifest.json, so spurious hits are nil.
+    extra_globs = [
+        "/workspace/*/startup_manifest.json",
+        "/workspace/*/*/startup_manifest.json",
+    ]
+    seen_paths = {legacy_path, delivery_manifest}
+    for pattern in extra_globs:
+        for fpath in sorted(_glob.glob(pattern)):
+            if fpath in seen_paths:
+                continue
+            seen_paths.add(fpath)
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    data = json.loads(f.read())
+                if found_manifest is None:
+                    found_manifest = data
+                for svc in data.get("services", []):
+                    if svc not in all_services:
+                        all_services.append(svc)
+            except (FileNotFoundError, json.JSONDecodeError, OSError):
+                continue
 
     if found_manifest is None:
         return None

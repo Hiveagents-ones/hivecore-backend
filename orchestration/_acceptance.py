@@ -908,11 +908,31 @@ def _parse_api_validation_stats(api_report: str) -> dict:
 
     if not api_report:
         return {"total": 0, "errors_404_500": 0, "status_codes": {}}
-    # Match "→ 200", "status 503", "HTTP/1.1 200", " 404 Not Found"
-    pattern = re.compile(
-        r"(?:→|status[:\s]+|HTTP/\d\.\d\s+|\s)(\d{3})(?:\b|\s)",
-    )
-    codes = [int(m) for m in pattern.findall(api_report)]
+    patterns = [
+        r"API:\s*[A-Z]+\s+\S+\s*(?:→|->|=>)\s*(\d{3})",
+        r"(?:→|->|=>)\s*\[?(\d{3})\]?",
+        r"HTTP/\d(?:\.\d)?\s+(\d{3})",
+        r"(?:status|状态码|返回)[:：\s]+\[?(\d{3})\]?",
+        r"\|\s*(\d{3})\s*\|",
+        r"\b(\d{3})\s+(?:OK|Not Found|Unauthorized|Forbidden|"
+        r"Bad Request|Internal Server Error|Created|"
+        r"No Content|Accepted)\b",
+    ]
+    claimed_spans: list[tuple[int, int]] = []
+    codes: list[int] = []
+    for pat in patterns:
+        for m in re.finditer(pat, api_report):
+            start, end = m.span(1)
+            if any(s <= start < e for s, e in claimed_spans):
+                continue
+            try:
+                c = int(m.group(1))
+            except ValueError:
+                continue
+            if not 100 <= c <= 599:
+                continue
+            codes.append(c)
+            claimed_spans.append((start, end))
     if not codes:
         return {"total": 0, "errors_404_500": 0, "status_codes": {}}
     total = len(codes)
@@ -3768,7 +3788,23 @@ const {{ chromium }} = require('playwright');
             "2. 通过/失败统计\n"
             "3. 发现的问题及具体错误信息\n"
             "4. 修复建议\n\n"
-            "技术术语和代码可以保留英文。\n"
+            "技术术语和代码可以保留英文。\n\n"
+            "## 状态码清单（强制末尾，被自动解析）\n\n"
+            "报告**末尾必须**附一段名为 `### 状态码清单` 的小节,"
+            "逐行列出你测过的每一个端点,使用以下格式 (验收会用正则抓):\n"
+            "```\n"
+            "API: <METHOD> <path> → <status>\n"
+            "```\n"
+            "例如:\n"
+            "```\n"
+            "### 状态码清单\n"
+            "API: GET /api/health → 200\n"
+            "API: POST /api/auth/login → 401\n"
+            "API: GET /api/courses → 200\n"
+            "API: GET /api/missing → 404\n"
+            "```\n"
+            "未提供该清单 = api_validation 统计为 0,"
+            "会被验收识别为信号缺失。\n"
         )
 
         from claude_runner import ClaudeRunner
@@ -3971,8 +4007,7 @@ const {{ chromium }} = require('playwright');
         from claude_runner import ClaudeRunner
         runner = ClaudeRunner(sse=self.sse)
         mcp_json = self._build_cli_mcp_config(phase="ux-validation")
-        result = await runner.run(
-            prompt,
+        _kw = dict(
             cwd=self.workspace.repo_dir,
             model=cli_config.get("model", ""),
             max_turns=30, idle_timeout=180,
@@ -3983,9 +4018,12 @@ const {{ chromium }} = require('playwright');
             disable_thinking=cli_config.get("disable_thinking", False),
             disallowed_tools=["mcp__playwright__browser_install"],
         )
-        self._ux_validation_usage = result.usage
-        # v113-B: stash tool_history for diagnostic cap in _post_process
+        result = await runner.run(prompt, **_kw)
+        if getattr(result, "turn_count", 0) == 0:
+            logger.warning("[ux-validation] 0-turn empty, retrying once")
+            result = await runner.run(prompt, **_kw)
         self._ux_tool_history = getattr(result, "tool_history", []) or []
+        self._ux_validation_usage = result.usage
         return result.text
 
     # ------------------------------------------------------------------
@@ -4907,6 +4945,94 @@ const {{ chromium }} = require('playwright');
                     env_issues=_v110_env_issues2,
                 )
 
+                # v165: file inventory — give acceptance LLM the real
+                # project file paths so `affected_files` references real
+                # files instead of guessing extensions.
+                # Root cause (project 748 R3, 9/95 plan-critique force_pass):
+                # acceptance LLM wrote affected_files=["...adminController.js"]
+                # but project is TypeScript (adminController.ts). Fix-round
+                # subtask locked the .js path; planner couldn't satisfy the
+                # lock without lying → 5-iter loop → force_pass with
+                # unresolved CE → fix-round agent wrote broken code →
+                # 15 reqs regressed → R3 was reverted.
+                _file_inventory_block = ""
+                try:
+                    _delivery_dir = (
+                        getattr(self.workspace, "repo_dir", None)
+                        or "/workspace/delivery"
+                    )
+                    if os.path.isdir(_delivery_dir):
+                        import subprocess
+                        _find_result = subprocess.run(
+                            [
+                                "find", _delivery_dir, "-type", "f",
+                                "(",
+                                "-name", "*.ts", "-o", "-name", "*.tsx",
+                                "-o", "-name", "*.js", "-o", "-name", "*.jsx",
+                                "-o", "-name", "*.py", "-o", "-name", "*.go",
+                                "-o", "-name", "*.java", "-o", "-name", "*.rs",
+                                "-o", "-name", "*.vue", "-o", "-name", "*.svelte",
+                                "-o", "-name", "*.html", "-o", "-name", "*.css",
+                                "-o", "-name", "*.scss", "-o", "-name", "*.json",
+                                "-o", "-name", "*.md",
+                                ")",
+                                "-not", "-path", "*/node_modules/*",
+                                "-not", "-path", "*/.git/*",
+                                "-not", "-path", "*/dist/*",
+                                "-not", "-path", "*/build/*",
+                                "-not", "-path", "*/.next/*",
+                                "-not", "-path", "*/target/*",
+                                "-not", "-path", "*/__pycache__/*",
+                            ],
+                            capture_output=True, text=True, timeout=15,
+                        )
+                        if _find_result.returncode == 0:
+                            _prefix = _delivery_dir.rstrip("/") + "/"
+                            _files = [
+                                (ln[len(_prefix):] if ln.startswith(_prefix) else ln)
+                                for ln in _find_result.stdout.splitlines()
+                                if ln.strip()
+                            ]
+                            if _files:
+                                from collections import Counter as _C
+                                _exts = _C(
+                                    os.path.splitext(f)[1] or "(noext)"
+                                    for f in _files
+                                )
+                                _ext_summary = ", ".join(
+                                    f"{e}:{n}"
+                                    for e, n in _exts.most_common(8)
+                                )
+                                _capped = _files[:300]
+                                _overflow = (
+                                    f"\n... ({len(_files) - 300} more files)"
+                                    if len(_files) > 300 else ""
+                                )
+                                _file_inventory_block = (
+                                    "\n## 项目实际文件清单 (v165)\n"
+                                    f"扩展名分布: {_ext_summary}\n"
+                                    "文件 (workspace-relative):\n"
+                                    + "\n".join(f"- {f}" for f in _capped)
+                                    + _overflow
+                                    + "\n\n"
+                                    "**affected_files 字段必须从上面这份清单选**: "
+                                    "不要凭经验猜后缀名 (如本项目是 .ts 就别"
+                                    "写 .js 路径)。如果一个 req 需要新建文件,"
+                                    "用 `<dir>/<filename.<ext>>` 格式且 ext "
+                                    "要和项目主流后缀一致 (看上面分布)。\n"
+                                )
+                                logger.info(
+                                    "[v165] acceptance file inventory injected: "
+                                    "%d files, ext=%s",
+                                    len(_files), _ext_summary,
+                                )
+                except Exception as _inv_exc:
+                    logger.warning(
+                        "[v165] file inventory build failed: %s — "
+                        "acceptance prompt will lack inventory",
+                        _inv_exc,
+                    )
+
                 _max_retries = 5
                 _base_delay = 5
                 req_data: dict | None = None
@@ -4950,6 +5076,9 @@ const {{ chromium }} = require('playwright');
                     )
                     # v109/v110: PreCheck hints same for every chunk
                     chunk_prompt += _precheck_hints
+                    # v165: file inventory (same for every chunk)
+                    if _file_inventory_block:
+                        chunk_prompt += _file_inventory_block
 
                     chunk_response = None
                     for _attempt in range(_max_retries):
@@ -5039,6 +5168,44 @@ const {{ chromium }} = require('playwright');
                         chunk_data = _unwrap_tool_input(chunk_data)
                     if isinstance(chunk_data, dict):
                         chunk_results = chunk_data.get("results", []) or []
+                        # v164: type guard — DashScope qwen3.5-plus has been
+                        # observed to occasionally return results as a JSON
+                        # string instead of a list (e.g. results="[{...}]").
+                        # Without this guard `list.extend(str)` iterates the
+                        # string character-by-character, producing thousands
+                        # of single-char "results" that all fail the v117-C1
+                        # dict check and silently drop the entire chunk
+                        # (observed: project 748 R1 chunk 4 → 2551 chars
+                        # instead of 11 reqs; project 729 R1 chunk 2 → 2412
+                        # chars instead of 13 reqs).
+                        if not isinstance(chunk_results, list):
+                            self._v164_dump_bad_chunk(
+                                chunk_idx=chunk_idx,
+                                chunk_total=len(req_chunks),
+                                chunk_req_ids=chunk,
+                                chunk_data=chunk_data,
+                                chunk_response=chunk_response,
+                            )
+                            # Try one-shot recovery: if it's a string,
+                            # attempt to json.loads it as a list.
+                            if isinstance(chunk_results, str):
+                                try:
+                                    parsed = json.loads(chunk_results)
+                                    if isinstance(parsed, list):
+                                        chunk_results = parsed
+                                        logger.info(
+                                            "[v164] Chunk %d/%d recovered "
+                                            "results via json.loads(str) "
+                                            "→ %d items",
+                                            chunk_idx + 1, len(req_chunks),
+                                            len(parsed),
+                                        )
+                                    else:
+                                        chunk_results = []
+                                except (json.JSONDecodeError, ValueError):
+                                    chunk_results = []
+                            else:
+                                chunk_results = []
                         results.extend(chunk_results)
                         logger.info(
                             "[v117-D] Chunk %d/%d scored %d req(s)",
@@ -5721,6 +5888,116 @@ const {{ chromium }} = require('playwright');
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _v164_dump_bad_chunk(
+        self,
+        *,
+        chunk_idx: int,
+        chunk_total: int,
+        chunk_req_ids: list[str],
+        chunk_data: dict,
+        chunk_response,
+    ) -> None:
+        """Forensic dump when a v117-D chunk returns non-list `results`.
+
+        Writes two artifacts:
+        1) WARNING log with truncated reprs (always visible).
+        2) Best-effort OSS upload of full chunk_data + raw content blocks
+           so we can inspect exactly what DashScope returned.
+        """
+        import json as _json
+
+        # Build forensic record
+        results_val = chunk_data.get("results") if isinstance(chunk_data, dict) else None
+        record = {
+            "round_id": self.config.get("execution_round_id", ""),
+            "project_id": self.config.get("project_id", ""),
+            "tenant_id": self.config.get("tenant_id", ""),
+            "round_num": self.config.get("_current_round", 0),
+            "chunk_idx": chunk_idx,
+            "chunk_total": chunk_total,
+            "chunk_req_ids": chunk_req_ids,
+            "results_type": type(results_val).__name__,
+            "results_repr_8k": repr(results_val)[:8000],
+            "chunk_data_keys": (
+                list(chunk_data.keys()) if isinstance(chunk_data, dict) else None
+            ),
+            "raw_content_blocks": [
+                {
+                    "type": getattr(b, "type", None),
+                    "name": getattr(b, "name", None),
+                    "input_type": type(getattr(b, "input", None)).__name__,
+                    "input_repr_8k": repr(getattr(b, "input", None))[:8000],
+                }
+                for b in (getattr(chunk_response, "content", []) or [])
+            ],
+        }
+
+        # Always log a short version
+        logger.warning(
+            "[v164] v117-D chunk %d/%d returned non-list results "
+            "(type=%s, len_repr=%d, req_ids=%s); "
+            "results_preview=%s",
+            chunk_idx + 1, chunk_total,
+            type(results_val).__name__,
+            len(repr(results_val)),
+            chunk_req_ids,
+            repr(results_val)[:600],
+        )
+
+        # Best-effort OSS dump
+        try:
+            tenant_id = self.config.get("tenant_id", "")
+            project_id = self.config.get("project_id", "")
+            execution_round_id = self.config.get("execution_round_id", "")
+            round_num = self.config.get("_current_round", 0)
+            key = (
+                f"deliveries/{tenant_id}/{project_id}/"
+                f"{execution_round_id}/diagnostics/"
+                f"v164_chunk_dump_r{round_num}_c{chunk_idx + 1}.json"
+            )
+            payload = _json.dumps(
+                record, ensure_ascii=False, indent=2, default=str,
+            ).encode("utf-8")
+            self._v164_oss_put(key, payload)
+        except Exception as exc:
+            logger.warning("[v164] dump upload failed: %s", exc)
+
+    @staticmethod
+    def _v164_oss_put(key: str, data: bytes) -> bool:
+        """Minimal aliyun OSS put for v164 forensic dump.
+
+        Mirrors the fallback path in _upload_report's _upload_bytes.
+        AWS S3 path omitted — current prod is aliyun only.
+        """
+        provider = os.environ.get("CLOUD_PROVIDER", "aws")
+        try:
+            if provider == "aliyun":
+                import oss2
+                auth = oss2.Auth(
+                    os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", ""),
+                    os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", ""),
+                )
+                bucket = oss2.Bucket(
+                    auth,
+                    os.environ.get(
+                        "OSS_ENDPOINT",
+                        "https://oss-cn-hangzhou.aliyuncs.com",
+                    ),
+                    os.environ.get(
+                        "OSS_BUCKET_NAME",
+                        os.environ.get("S3_BUCKET", "pro-hive"),
+                    ),
+                )
+                bucket.put_object(
+                    key, data,
+                    headers={"Content-Type": "application/json; charset=utf-8"},
+                )
+                logger.info("[v164] forensic dump uploaded: %s", key)
+                return True
+        except Exception as exc:
+            logger.warning("[v164] OSS put failed (%s): %s", key, exc)
+        return False
 
     @staticmethod
     def _build_artifact_desc(
