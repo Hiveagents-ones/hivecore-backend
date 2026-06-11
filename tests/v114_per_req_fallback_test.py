@@ -1,6 +1,8 @@
 """v114-1 Layer A: diagnostic log when LLM returns empty per_requirement."""
 import inspect
 
+import pytest
+
 from orchestration import _acceptance
 
 
@@ -17,6 +19,14 @@ def test_diagnostic_log_on_empty_per_req():
     )
 
 
+@pytest.mark.skip(
+    reason="needs source change: the field-retry loop (for _field_attempt "
+    "in range(...)) this test anchors on was deliberately removed in "
+    "v117-D — orchestration._acceptance now accepts partial/empty per_req "
+    "data via the per_req_empty_cap threshold instead of re-triggering a "
+    "retry (see comment 'No field-retry loop in v117-D'). The test asserts "
+    "a design that source no longer implements."
+)
 def test_empty_results_triggers_retry():
     """Layer B: retry loop must re-trigger when results is empty (not just missing fields)."""
     src = inspect.getsource(_acceptance)

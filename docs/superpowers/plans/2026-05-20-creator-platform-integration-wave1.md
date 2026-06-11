@@ -661,8 +661,8 @@ def _head_oss_object(oss_key: str) -> dict:
         `dict`:
             ``{exists: True, size: int}`` or ``{exists: False}``.
     """
-    from orchestration.preview_builder.artifact_uploader import _get_oss_client
-    bucket = _get_oss_client()
+    from orchestration._oss_signing import _get_oss_bucket
+    bucket = _get_oss_bucket()
     try:
         meta = bucket.head_object(oss_key)
         return {'exists': True, 'size': meta.content_length}

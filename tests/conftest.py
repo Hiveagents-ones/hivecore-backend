@@ -53,3 +53,29 @@ def _install_task_board_stub() -> None:
 
 
 _install_task_board_stub()
+
+
+import pytest as _pytest_for_marks  # noqa: E402
+
+
+@_pytest_for_marks.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    """Auto-tag external-dependency tests so the default run can skip them.
+
+    ``*_live.py`` files hit real LLM APIs and everything under
+    ``tests/stress/`` needs redis + celery + real APIs. Tagging them here
+    (``tryfirst`` so the marks exist before ``-m`` deselection runs) keeps the
+    markers out of the individual test files.
+
+    Args:
+        config (`pytest.Config`):
+            The active pytest config (unused, required by the hook signature).
+        items (`list[pytest.Item]`):
+            Collected test items, mutated in place to add markers.
+    """
+    for item in items:
+        path = str(item.fspath).replace("\\", "/")
+        if path.endswith("_live.py"):
+            item.add_marker(_pytest_for_marks.mark.live)
+        if "/tests/stress/" in path:
+            item.add_marker(_pytest_for_marks.mark.stress)

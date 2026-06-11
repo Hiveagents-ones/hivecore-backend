@@ -15,6 +15,24 @@ import sys
 import tempfile
 import time
 
+import pytest
+
+# These are standalone integration tests (see module docstring: run via
+# `python tests/test_self_test_integration.py`). Under pytest they require
+# external runtime that is unavailable here:
+#   - a live LLM API (hardcoded DashScope key + qwen model below) for the
+#     real _run_prep_phase call
+#   - the `claude_runner` module, which only exists in the deployed
+#     ECI/sidecar runtime, not in the backend repo
+#   - an async test runner (asyncio_mode is not enabled for these bare
+#     `async def test_*` functions, so pytest cannot drive them natively)
+# Skip at module level so collection reports them as skipped, not errored.
+pytestmark = pytest.mark.skip(
+    reason="requires external runtime: live LLM API (DashScope) + "
+    "claude_runner module + async test runner; standalone integration "
+    "script, run manually via `python tests/test_self_test_integration.py`"
+)
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------

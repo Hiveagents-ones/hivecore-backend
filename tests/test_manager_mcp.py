@@ -64,7 +64,7 @@ class TestManagerA2AClient:
         async_client = _make_async_client_mock(mock_response)
 
         with patch("httpx.AsyncClient", return_value=async_client):
-            result = asyncio.get_event_loop().run_until_complete(
+            result = asyncio.run(
                 self.client.push_task(
                     agent_id="builder-1",
                     description="Implement login page",
@@ -103,7 +103,7 @@ class TestManagerA2AClient:
         async_client = _make_async_client_mock(mock_response)
 
         with patch("httpx.AsyncClient", return_value=async_client):
-            result = asyncio.get_event_loop().run_until_complete(
+            result = asyncio.run(
                 self.client.get_board(agent_id="reviewer-1")
             )
 
@@ -119,7 +119,7 @@ class TestManagerA2AClient:
     def test_push_task_unknown_agent(self):
         """push_task raises KeyError for an unregistered agent_id."""
         with pytest.raises(KeyError, match="unknown-agent"):
-            asyncio.get_event_loop().run_until_complete(
+            asyncio.run(
                 self.client.push_task(
                     agent_id="unknown-agent",
                     description="This should fail",
@@ -136,7 +136,7 @@ class TestManagerA2AClient:
         async_client = _make_async_client_mock(mock_response)
 
         with patch("httpx.AsyncClient", return_value=async_client):
-            result = asyncio.get_event_loop().run_until_complete(
+            result = asyncio.run(
                 self.client.health_check(agent_id="builder-1")
             )
 

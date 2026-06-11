@@ -13,6 +13,7 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -28,7 +29,14 @@ from api.models import (
 
 def _create_fixtures(tenant_id: str = "test-tenant"):
     """Create minimal project + conversation + execution round fixtures."""
-    project = Project.objects.create(name="Test Project")
+    # ExecutionRound inherits TenantModelMixin (execution/models.py:10),
+    # whose `tenant` FK is NOT NULL (tenants/mixins.py). Create a Tenant
+    # so ExecutionRound.objects.create can satisfy the constraint.
+    from tenants.models import Tenant
+
+    tenant = Tenant.objects.create(name="Test Tenant", slug=tenant_id)
+
+    project = Project.objects.create(name="Test Project", tenant=tenant)
     conversation = Conversation.objects.create(project=project)
     project.main_conversation = conversation
     project.save(update_fields=["main_conversation"])
@@ -48,10 +56,10 @@ def _create_fixtures(tenant_id: str = "test-tenant"):
     from execution.models import ExecutionRound
 
     active_round = ExecutionRound.objects.create(
-        project=project, status="running",
+        project=project, status="running", tenant=tenant,
     )
 
-    return project, conversation, req1, req2, active_round
+    return project, conversation, req1, req2, active_round, tenant
 
 
 class RequirementSoftDeleteTest(TestCase):
@@ -85,22 +93,55 @@ class ChatExecEndpointTest(TestCase):
 
     def setUp(self):
         self.client = APIClient()
+        # Use a real authenticated user, not MagicMock — ConversationViewSet
+        # .get_queryset (api/views.py:651) filters with Q(created_by=user),
+        # and Django ORM cannot coerce a MagicMock into an id.
+        self.user = get_user_model().objects.create(
+            username="chat-exec-user", password="x",
+        )
         (
             self.project,
             self.conversation,
             self.req1,
             self.req2,
             self.active_round,
+            self.tenant,
         ) = _create_fixtures()
 
-    @patch("api.views._get_redis_client")
+        # settings_test.py does not enable TenantMiddleware and clears
+        # REST_FRAMEWORK, so request.tenant is never set in tests. Without it,
+        # ProjectTenantQuerySetMixin.get_queryset (tenants/mixins.py) returns
+        # .none() and ConversationViewSet.get_object() 404s before the action
+        # body runs. Emulate the middleware by injecting the fixture tenant
+        # onto the request, so the real tenant-scoped queryset resolves the
+        # fixture conversation. This does not alter the endpoint behaviour the
+        # tests assert (400/404/202, soft-delete, etc.).
+        from tenants.mixins import ProjectTenantQuerySetMixin
+
+        _orig_get_queryset = ProjectTenantQuerySetMixin.get_queryset
+        _fixture_tenant = self.tenant
+
+        def _patched_get_queryset(vs_self):
+            if getattr(vs_self.request, "tenant", None) is None:
+                vs_self.request.tenant = _fixture_tenant
+            return _orig_get_queryset(vs_self)
+
+        _patcher = patch.object(
+            ProjectTenantQuerySetMixin,
+            "get_queryset",
+            _patched_get_queryset,
+        )
+        _patcher.start()
+        self.addCleanup(_patcher.stop)
+
+    @patch("observability.pubsub._get_redis_client")
     def test_chat_exec_success(self, mock_redis_getter):
         """Should save message and push to Redis, return 202."""
         mock_redis = MagicMock()
         mock_redis_getter.return_value = mock_redis
 
         # Need to mock tenant
-        self.client.force_authenticate(user=MagicMock())
+        self.client.force_authenticate(user=self.user)
 
         response = self.client.post(
             f"/api/v1/conversations/{self.conversation.id}/chat-exec/",
@@ -120,7 +161,7 @@ class ChatExecEndpointTest(TestCase):
 
     def test_chat_exec_empty_content(self):
         """Should return 400 for empty content."""
-        self.client.force_authenticate(user=MagicMock())
+        self.client.force_authenticate(user=self.user)
         response = self.client.post(
             f"/api/v1/conversations/{self.conversation.id}/chat-exec/",
             {"content": ""},
@@ -133,7 +174,7 @@ class ChatExecEndpointTest(TestCase):
         self.active_round.status = "completed"
         self.active_round.save()
 
-        self.client.force_authenticate(user=MagicMock())
+        self.client.force_authenticate(user=self.user)
         response = self.client.post(
             f"/api/v1/conversations/{self.conversation.id}/chat-exec/",
             {"content": "test"},
@@ -147,16 +188,49 @@ class ConfirmProposalEndpointTest(TestCase):
 
     def setUp(self):
         self.client = APIClient()
+        # Use a real authenticated user, not MagicMock — ConversationViewSet
+        # .get_queryset (api/views.py:651) filters with Q(created_by=user),
+        # and Django ORM cannot coerce a MagicMock into an id.
+        self.user = get_user_model().objects.create(
+            username="chat-exec-user", password="x",
+        )
         (
             self.project,
             self.conversation,
             self.req1,
             self.req2,
             self.active_round,
+            self.tenant,
         ) = _create_fixtures()
 
-    @patch("api.views.publish_event")
-    @patch("api.views._get_redis_client")
+        # settings_test.py does not enable TenantMiddleware and clears
+        # REST_FRAMEWORK, so request.tenant is never set in tests. Without it,
+        # ProjectTenantQuerySetMixin.get_queryset (tenants/mixins.py) returns
+        # .none() and ConversationViewSet.get_object() 404s before the action
+        # body runs. Emulate the middleware by injecting the fixture tenant
+        # onto the request, so the real tenant-scoped queryset resolves the
+        # fixture conversation. This does not alter the endpoint behaviour the
+        # tests assert (400/404/202, soft-delete, etc.).
+        from tenants.mixins import ProjectTenantQuerySetMixin
+
+        _orig_get_queryset = ProjectTenantQuerySetMixin.get_queryset
+        _fixture_tenant = self.tenant
+
+        def _patched_get_queryset(vs_self):
+            if getattr(vs_self.request, "tenant", None) is None:
+                vs_self.request.tenant = _fixture_tenant
+            return _orig_get_queryset(vs_self)
+
+        _patcher = patch.object(
+            ProjectTenantQuerySetMixin,
+            "get_queryset",
+            _patched_get_queryset,
+        )
+        _patcher.start()
+        self.addCleanup(_patcher.stop)
+
+    @patch("observability.pubsub.publish_event")
+    @patch("observability.pubsub._get_redis_client")
     def test_confirm_cancel_action(self, mock_redis_getter, mock_publish):
         """Cancel action should soft-delete the requirement."""
         proposal = {
@@ -175,7 +249,7 @@ class ConfirmProposalEndpointTest(TestCase):
         mock_redis.get.return_value = json.dumps(proposal).encode()
         mock_redis_getter.return_value = mock_redis
 
-        self.client.force_authenticate(user=MagicMock())
+        self.client.force_authenticate(user=self.user)
         response = self.client.post(
             f"/api/v1/conversations/{self.conversation.id}/confirm-proposal/",
             {"proposal_id": "test-proposal-123"},
@@ -190,8 +264,8 @@ class ConfirmProposalEndpointTest(TestCase):
         self.assertIsNotNone(self.req1.cancelled_at)
         self.assertEqual(self.req1.cancelled_reason, "User decided to skip login")
 
-    @patch("api.views.publish_event")
-    @patch("api.views._get_redis_client")
+    @patch("observability.pubsub.publish_event")
+    @patch("observability.pubsub._get_redis_client")
     def test_confirm_create_action(self, mock_redis_getter, mock_publish):
         """Create action should add a new requirement."""
         proposal = {
@@ -212,7 +286,7 @@ class ConfirmProposalEndpointTest(TestCase):
         mock_redis.get.return_value = json.dumps(proposal).encode()
         mock_redis_getter.return_value = mock_redis
 
-        self.client.force_authenticate(user=MagicMock())
+        self.client.force_authenticate(user=self.user)
         response = self.client.post(
             f"/api/v1/conversations/{self.conversation.id}/confirm-proposal/",
             {"proposal_id": "test-proposal-456"},
@@ -227,14 +301,14 @@ class ConfirmProposalEndpointTest(TestCase):
         self.assertIsNotNone(new_req)
         self.assertEqual(new_req.delivery_standards.count(), 2)
 
-    @patch("api.views._get_redis_client")
+    @patch("observability.pubsub._get_redis_client")
     def test_confirm_expired_proposal(self, mock_redis_getter):
         """Should return 404 for expired proposal."""
         mock_redis = MagicMock()
         mock_redis.get.return_value = None
         mock_redis_getter.return_value = mock_redis
 
-        self.client.force_authenticate(user=MagicMock())
+        self.client.force_authenticate(user=self.user)
         response = self.client.post(
             f"/api/v1/conversations/{self.conversation.id}/confirm-proposal/",
             {"proposal_id": "expired-id"},
@@ -242,8 +316,8 @@ class ConfirmProposalEndpointTest(TestCase):
         )
         self.assertEqual(response.status_code, 404)
 
-    @patch("api.views.publish_event")
-    @patch("api.views._get_redis_client")
+    @patch("observability.pubsub.publish_event")
+    @patch("observability.pubsub._get_redis_client")
     def test_confirm_update_action(self, mock_redis_getter, mock_publish):
         """Update action should modify the requirement."""
         proposal = {
@@ -262,7 +336,7 @@ class ConfirmProposalEndpointTest(TestCase):
         mock_redis.get.return_value = json.dumps(proposal).encode()
         mock_redis_getter.return_value = mock_redis
 
-        self.client.force_authenticate(user=MagicMock())
+        self.client.force_authenticate(user=self.user)
         response = self.client.post(
             f"/api/v1/conversations/{self.conversation.id}/confirm-proposal/",
             {"proposal_id": "test-proposal-789"},

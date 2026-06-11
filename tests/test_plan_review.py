@@ -145,8 +145,14 @@ def build_review_prompt(agent_id: str, agent_info: dict) -> tuple[str, str]:
     return prompt, system
 
 
-async def test_review(agent_id: str, agent_info: dict):
-    """Call LLM for one agent's plan review."""
+async def _review(agent_id: str, agent_info: dict):
+    """Call LLM for one agent's plan review.
+
+    Manual-script helper (not a pytest test): renamed off the ``test_``
+    prefix so pytest does not try to collect it as a test and inject
+    ``agent_id``/``agent_info`` as fixtures. Requires a live anthropic
+    API; run via ``python tests/test_plan_review.py``.
+    """
     from anthropic import AsyncAnthropic
 
     client = AsyncAnthropic(
@@ -203,7 +209,7 @@ async def main():
 
     # Test Round 5.5 review
     for aid, plan in AGENT_PLANS.items():
-        result = await test_review(aid, plan)
+        result = await _review(aid, plan)
         if not result:
             print(f"--- {plan['role']}: NO RESPONSE ---\n")
             continue

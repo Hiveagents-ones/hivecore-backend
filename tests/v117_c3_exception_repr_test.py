@@ -6,8 +6,14 @@ import pytest
 
 def test_c3_log_format_contains_type_and_repr(caplog):
     """When per-requirement scoring fails, log must include exception class name and repr."""
-    caplog.set_level(logging.WARNING)
     logger = logging.getLogger("orchestration._acceptance")
+    # Be robust to global logging state other tests may leave behind in a
+    # full run (propagate/disabled/level can be polluted), so caplog reliably
+    # captures this logger's record regardless of suite ordering.
+    logger.propagate = True
+    logger.disabled = False
+    logger.setLevel(logging.WARNING)
+    caplog.set_level(logging.WARNING, logger="orchestration._acceptance")
 
     try:
         raise asyncio.CancelledError()
