@@ -42,6 +42,24 @@ def _make_orchestrator(
     obj.sse.on_progress = MagicMock()
     obj.sse.on_collaboration = MagicMock()
 
+    # Minimal workspace mock — _run_consensus reads
+    # getattr(self.workspace, "repo_dir", None) for conflict strategy.
+    # Real orchestrator sets self.workspace = WorkspaceManager(...) in
+    # __init__ (container_orchestrator.py:3284), which we bypass via
+    # object.__new__, so provide a lightweight stand-in here.
+    obj.workspace = SimpleNamespace(repo_dir=obj._shared_dir)
+
+    # _run_consensus reads self._repo_layout for v112 hard arbitration
+    # (container_orchestrator.py:14123). Real orchestrator sets it to a
+    # layout dict or None in __init__ (lines 8949/8957). None is the
+    # neutral default (no repo layout → skip hard arbitration).
+    obj._repo_layout = None
+
+    # Collab dual-write guard reads self.project_id
+    # (container_orchestrator.py:16506) and no-ops when falsy — keep the
+    # test offline by leaving it empty.
+    obj.project_id = ""
+
     # Ensure shared subdirectories exist
     for sub in ("contracts", "messages"):
         os.makedirs(os.path.join(obj._shared_dir, sub), exist_ok=True)

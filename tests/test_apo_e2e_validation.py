@@ -14,6 +14,8 @@ import os
 import time
 from pathlib import Path
 
+import pytest
+
 # ---------------------------------------------------------------------------
 # Test data: representative user utterances with expected ground truth
 # ---------------------------------------------------------------------------
@@ -98,6 +100,7 @@ def test_1_rule_based_baseline():
     return {"tag_recall": avg_recall, "domain_recall": avg_precision}
 
 
+@pytest.mark.live  # real SILICONFLOW LLM quality comparison; skipped by default
 def test_2_llm_resolver_quality():
     """Step 2: Test LLM resolver quality and compare with baseline."""
     print("\n" + "=" * 70)

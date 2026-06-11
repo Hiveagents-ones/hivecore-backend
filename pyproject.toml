@@ -62,6 +62,8 @@ dev = [
     # Development tools
     "pre-commit",
     "pytest",
+    "pytest-django",
+    "pytest-timeout",
     "sphinx-gallery",
     "furo",
     "myst_parser",
@@ -87,7 +89,19 @@ build-backend = "setuptools.build_meta"
 version = {attr = "agentscope._version.__version__"}
 
 [tool.pytest.ini_options]
+# Use the sqlite-backed test settings so tests never touch the production RDS.
 DJANGO_SETTINGS_MODULE = "backend.settings_test"
+testpaths = ["tests"]
+# This repo mixes both pytest naming conventions.
+python_files = ["test_*.py", "*_test.py"]
+# live/stress/real_api need real LLM API keys (+ redis/celery for stress),
+# so skip them by default. Run explicitly with e.g. `pytest -m live`.
+# --timeout uses the signal method (default on POSIX) so a hung test fails
+# instead of wedging the whole run; raise it for genuinely slow suites.
+addopts = "-m 'not live and not stress and not real_api' --timeout=120"
 markers = [
     "real_api: integration test hitting real DashScope/Anthropic API (slow, costs $)",
+    "live: hits real LLM APIs; needs API keys; skipped by default",
+    "stress: load/throughput tests needing redis+celery+real APIs; skipped by default",
+    "timeout: per-test timeout marker (registered to silence warnings)",
 ]

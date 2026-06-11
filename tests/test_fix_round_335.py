@@ -166,7 +166,12 @@ def build_prompt(agent_info: dict, *, with_locked_repos: bool = False) -> tuple[
     return prompt, system
 
 
-async def test_agent(agent_info: dict, *, with_locked_repos: bool = False) -> dict | None:
+async def _run_agent(agent_info: dict, *, with_locked_repos: bool = False) -> dict | None:
+    """Manual-script helper (not a pytest test): renamed off the ``test_``
+    prefix so pytest does not collect it and inject ``agent_info`` as a
+    fixture. Requires a live anthropic API; run via
+    ``python tests/test_fix_round_335.py``.
+    """
     from anthropic import AsyncAnthropic
     client = AsyncAnthropic(
         api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
@@ -232,7 +237,7 @@ async def main():
 
     for label, locked in [("WITHOUT lock", False), ("WITH lock", True)]:
         print(f"--- UI 设计师: {label} ---")
-        plan = await test_agent(ui_agent, with_locked_repos=locked)
+        plan = await _run_agent(ui_agent, with_locked_repos=locked)
         result = analyze_plan(ui_agent, plan)
 
         print(f"  Subtasks: {result['subtasks']}")

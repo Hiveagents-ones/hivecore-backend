@@ -184,8 +184,18 @@ class TestAcceptanceAgent:
         assert agent._model is not None
         assert agent._orchestrator is not None
 
-    def test_get_available_environments(self, agent):
-        """Test getting available environments description."""
+    def test_get_available_environments(self, mock_model, mock_orchestrator):
+        """Test getting available environments description.
+
+        The 'browser' environment is only listed when a playwright_mcp is
+        configured (acceptance_agent.py:801), so build an agent that has
+        one to exercise the full cli/browser/api listing.
+        """
+        agent = AcceptanceAgent(
+            model=mock_model,
+            sandbox_orchestrator=mock_orchestrator,
+            playwright_mcp=MagicMock(),
+        )
         envs = agent._get_available_environments()
         assert "cli" in envs
         assert "browser" in envs
@@ -220,10 +230,16 @@ class TestAcceptanceAgent:
 
     @pytest.mark.asyncio
     async def test_list_workspace_files(self, agent, mock_orchestrator):
-        """Test listing workspace files."""
+        """Test listing workspace files.
+
+        _list_files_via_orchestrator uses `git ls-files`
+        (acceptance_agent.py:891), which returns repo-relative paths and
+        is returned verbatim. The mock output must therefore be relative
+        paths (not absolute), matching real git ls-files behavior.
+        """
         mock_result = MagicMock()
         mock_result.success = True
-        mock_result.output = "/workspace/main.py\n/workspace/test.py\n"
+        mock_result.output = "main.py\ntest.py\n"
         mock_orchestrator.execute_command.return_value = mock_result
 
         files = await agent._list_workspace_files("/workspace")

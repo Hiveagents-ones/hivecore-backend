@@ -155,8 +155,14 @@ def build_plan_prompt(agent_info: dict) -> tuple[str, str]:
     return prompt, system_prompt
 
 
-async def test_agent_plan(agent_info: dict) -> dict | None:
-    """Call LLM for one agent's fix round plan."""
+async def _agent_plan(agent_info: dict) -> dict | None:
+    """Call LLM for one agent's fix round plan.
+
+    Manual-script helper (not a pytest test): renamed off the ``test_``
+    prefix so pytest does not collect it and inject ``agent_info`` as a
+    fixture. Requires a live anthropic API; run via
+    ``python tests/test_fix_round_plan.py``.
+    """
     from anthropic import AsyncAnthropic
 
     client = AsyncAnthropic(
@@ -204,7 +210,7 @@ async def main():
         role = agent["role"]
         template = agent["template"]
 
-        plan = await test_agent_plan(agent)
+        plan = await _agent_plan(agent)
         if not plan:
             print(f"--- {role} ({template}): NO PLAN ---\n")
             continue
