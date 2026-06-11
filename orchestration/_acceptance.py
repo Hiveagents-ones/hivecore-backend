@@ -2956,6 +2956,10 @@ class AcceptanceValidator:
                 base_url=cli_config.get("anthropic_base_url", ""),
                 phase="acceptance-prep",
                 disable_thinking=cli_config.get("disable_thinking", False),
+                sse_node=self._ACCEPT_NODE,
+                sse_agent=self._ACCEPT_AGENT,
+                sse_phase="acceptance_prep",
+                sse_inner_round=self.current_inner_round,
             )
             prep_text = result.text
             prep_rc = result.return_code
@@ -2984,6 +2988,10 @@ class AcceptanceValidator:
                     base_url=cli_config.get("anthropic_base_url", ""),
                     phase="acceptance-prep-retry",
                     disable_thinking=cli_config.get("disable_thinking", False),
+                    sse_node=self._ACCEPT_NODE,
+                    sse_agent=self._ACCEPT_AGENT,
+                    sse_phase="acceptance_prep",
+                    sse_inner_round=self.current_inner_round,
                 )
                 prep_text = result.text
                 prep_rc = result.return_code
@@ -3662,6 +3670,10 @@ const {{ chromium }} = require('playwright');
             base_url=cli_config.get("anthropic_base_url", ""),
             phase="code-validation",
             disable_thinking=cli_config.get("disable_thinking", False),
+            sse_node=self._ACCEPT_NODE,
+            sse_agent=self._ACCEPT_AGENT,
+            sse_phase="acceptance_code",
+            sse_inner_round=self.current_inner_round,
         )
         self._code_validation_usage = result.usage
         return result.text
@@ -3820,6 +3832,10 @@ const {{ chromium }} = require('playwright');
             base_url=cli_config.get("anthropic_base_url", ""),
             phase="api-validation",
             disable_thinking=cli_config.get("disable_thinking", False),
+            sse_node=self._ACCEPT_NODE,
+            sse_agent=self._ACCEPT_AGENT,
+            sse_phase="acceptance_api",
+            sse_inner_round=self.current_inner_round,
         )
         self._api_validation_usage = result.usage
         return result.text
@@ -4007,6 +4023,13 @@ const {{ chromium }} = require('playwright');
         from claude_runner import ClaudeRunner
         runner = ClaudeRunner(sse=self.sse)
         mcp_json = self._build_cli_mcp_config(phase="ux-validation")
+
+        async def _ux_raw_event(evt: dict) -> None:
+            """Screenshot extraction for every UX-runner stream event."""
+            self._capture_screenshots_from_evt(
+                evt, node_id=self._ACCEPT_NODE, phase="acceptance_ux",
+            )
+
         _kw = dict(
             cwd=self.workspace.repo_dir,
             model=cli_config.get("model", ""),
@@ -4017,6 +4040,11 @@ const {{ chromium }} = require('playwright');
             phase="ux-validation",
             disable_thinking=cli_config.get("disable_thinking", False),
             disallowed_tools=["mcp__playwright__browser_install"],
+            sse_node=self._ACCEPT_NODE,
+            sse_agent=self._ACCEPT_AGENT,
+            sse_phase="acceptance_ux",
+            sse_inner_round=self.current_inner_round,
+            on_raw_event=_ux_raw_event,
         )
         result = await runner.run(prompt, **_kw)
         if getattr(result, "turn_count", 0) == 0:
@@ -4103,6 +4131,10 @@ const {{ chromium }} = require('playwright');
             phase="cross-diagnosis",
             mcp_config=mcp_json,
             disallowed_tools=["Bash", "Write", "Edit"],
+            sse_node=self._ACCEPT_NODE,
+            sse_agent=self._ACCEPT_AGENT,
+            sse_phase="acceptance_scoring",
+            sse_inner_round=self.current_inner_round,
         )
         return result.text if result else ""
 
@@ -5583,6 +5615,132 @@ const {{ chromium }} = require('playwright');
     # SSE emission
     # ------------------------------------------------------------------
 
+    def _publish_screenshot(
+        self, key: str, node_id: str, phase: str,
+    ) -> None:
+        """Publish a ``screenshot_captured`` event (fire-and-forget).
+
+        Args:
+            key (`str`):
+                S3 object key of the uploaded screenshot.
+            node_id (`str`):
+                SSE node identifier (``accept-main``).
+            phase (`str`):
+                Event phase tag; falls back to ``acceptance_ux``.
+        """
+        try:
+            self.sse._publish(
+                "screenshot_captured",
+                {
+                    "url": key,
+                    "phase": phase or "acceptance_ux",
+                    "node_id": node_id,
+                    "inner_round_number": self.current_inner_round,
+                    "ts": time.time(),
+                },
+            )
+        except Exception:
+            pass
+
+    def _capture_screenshots_from_evt(
+        self,
+        evt: dict[str, Any],
+        *,
+        node_id: str,
+        phase: str = "acceptance_ux",
+    ) -> None:
+        """Extract & publish screenshots from a user/tool_result event.
+
+        Two channels:
+
+        1. Inline base64 ``image`` blocks — Playwright MCP sometimes
+           returns the screenshot inline in the tool result.
+        2. ``*.png`` file paths echoed in tool_result TEXT that exist on
+           disk — ``browser_take_screenshot`` usually saves to a file
+           and only mentions the path. Each path is uploaded once.
+
+        Fire-and-forget: failures must never break the validation flow.
+
+        Args:
+            evt (`dict[str, Any]`):
+                One parsed stream-json event from the CLI runner.
+            node_id (`str`):
+                SSE node identifier (``accept-main``).
+            phase (`str`, optional):
+                Event phase tag for the published events.
+        """
+        if evt.get("type") != "user" or not evt.get("message"):
+            return
+        seen = getattr(self, "_screenshot_paths_seen", None)
+        if seen is None:
+            seen = set()
+            self._screenshot_paths_seen = seen
+        round_id = getattr(self.sse, "execution_round_id", "unknown")
+        content = evt["message"].get("content", [])
+        if not isinstance(content, list):
+            return
+        for block in content:
+            if not (
+                isinstance(block, dict)
+                and block.get("type") == "tool_result"
+            ):
+                continue
+            tr_content = block.get("content", "")
+            texts: list[str] = []
+            if isinstance(tr_content, list):
+                for b in tr_content:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "image":
+                        src = b.get("source", {})
+                        if src.get("type") != "base64":
+                            continue
+                        try:
+                            data = base64.b64decode(src.get("data", ""))
+                            key = _make_screenshot_key(
+                                round_id,
+                                self.current_inner_round,
+                                time.time(),
+                            )
+                            if upload_to_s3 is not None:
+                                upload_to_s3(data, key, "image/png")
+                            self._publish_screenshot(key, node_id, phase)
+                        except Exception:
+                            pass
+                    elif b.get("type") == "text":
+                        texts.append(b.get("text", ""))
+            elif isinstance(tr_content, str):
+                texts.append(tr_content)
+
+            for txt in texts:
+                for hit in re.findall(r"[\w./~-]*/[\w.-]+\.png\b", txt):
+                    path = (
+                        hit if os.path.isabs(hit)
+                        else os.path.join(
+                            getattr(self.workspace, "repo_dir", "")
+                            or "",
+                            hit,
+                        )
+                    )
+                    if path in seen or not os.path.isfile(path):
+                        continue
+                    seen.add(path)
+                    try:
+                        with open(path, "rb") as fh:
+                            data = fh.read()
+                        if not data:
+                            continue
+                        key = _make_screenshot_key(
+                            round_id,
+                            self.current_inner_round,
+                            time.time(),
+                        )
+                        if upload_to_s3 is not None:
+                            upload_to_s3(data, key, "image/png")
+                        self._publish_screenshot(key, node_id, phase)
+                    except Exception:
+                        pass
+
     def _emit_sse(
         self,
         evt: dict[str, Any],
@@ -5639,6 +5797,12 @@ const {{ chromium }} = require('playwright');
 
         elif evt_type == "user" and evt.get("message"):
             content = evt["message"].get("content", [])
+            # Screenshot pipeline (inline base64 + on-disk png paths) —
+            # once per event; shared with the ClaudeRunner on_raw_event
+            # path via _capture_screenshots_from_evt.
+            self._capture_screenshots_from_evt(
+                evt, node_id=node_id, phase=phase,
+            )
             for block in content:
                 if (
                     isinstance(block, dict)
@@ -5648,46 +5812,6 @@ const {{ chromium }} = require('playwright');
                     # Extract tool_result text for scoring context
                     tr_content = block.get("content", "")
                     if isinstance(tr_content, list):
-                        # Extract image blocks for screenshot pipeline
-                        for b in tr_content:
-                            if (
-                                isinstance(b, dict)
-                                and b.get("type") == "image"
-                            ):
-                                src = b.get("source", {})
-                                if src.get("type") == "base64":
-                                    try:
-                                        data = base64.b64decode(
-                                            src.get("data", "")
-                                        )
-                                        round_id = getattr(
-                                            self.sse,
-                                            "execution_round_id",
-                                            "unknown",
-                                        )
-                                        key = _make_screenshot_key(
-                                            round_id,
-                                            self.current_inner_round,
-                                            time.time(),
-                                        )
-                                        if upload_to_s3 is not None:
-                                            upload_to_s3(data, key, "image/png")
-                                        self.sse._publish(
-                                            "screenshot_captured",
-                                            {
-                                                "url": key,
-                                                "phase": phase or "acceptance_ux",
-                                                "node_id": node_id,
-                                                "inner_round_number": (
-                                                    self.current_inner_round
-                                                ),
-                                                "ts": time.time(),
-                                            },
-                                        )
-                                    except Exception:
-                                        # Fire-and-forget — failures must not
-                                        # break the acceptance flow
-                                        pass
                         tr_text = "\n".join(
                             b.get("text", "")
                             for b in tr_content
