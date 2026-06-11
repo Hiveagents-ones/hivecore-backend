@@ -479,6 +479,17 @@ def publish_collaboration_event(
                     'execution_round_id': execution_round_id,
                 },
             )
+
+            # Dual-write: REST snapshot table (AgentCollaboration) so the
+            # RoundTable history view doesn't lose messages when user reloads.
+            # event_type=='broadcast' so _save_agent_collaboration picks
+            # direction='received' (the default semantic for incoming messages).
+            _save_agent_collaboration(
+                project_id=execution_round.project_id,
+                agent_name=sender_agent_id,
+                content=content,
+                event_type=msg_type,
+            )
     except Exception as e:
         logger.debug("[Observability] Failed to store collaboration event: %s", e)
 
@@ -663,12 +674,22 @@ def publish_thinking_event(
                 thinking_type,
             )
 
+            # Dual-write: REST snapshot table (AgentThinking) for page-refresh
+            # recovery. SSE-only would lose history when user reloads.
+            _save_agent_thinking(
+                project_id=execution_round.project_id,
+                agent_name=agent_name,
+                content=thinking_content,
+                event_type=thinking_type,
+            )
+
             # 推送到 Redis 以便 SSE 实时发送到前端
             publish_event(
                 tenant_id=tenant_id,
                 event_type='agent_thinking',
                 data={
                     'execution_round_id': execution_round_id,
+                    'agent_id': agent_id or agent_name,
                     'agent_name': agent_name,
                     'thinking_content': thinking_content[:2000],
                     'thinking_type': thinking_type,
@@ -765,6 +786,30 @@ def publish_task_board_event(
                 agent_name,
                 len(tasks),
             )
+
+            # Dual-write: REST snapshot table (AgentTaskItem) so the
+            # RoundTable task panel + WorkSpace gantt don't lose tasks
+            # when user reloads. Each task becomes a row; status /
+            # progress / duration come straight from the runtime payload
+            # when present, so the timeline can render mid-flight states.
+            for t in tasks:
+                raw_status = (t.get('status') or 'pending').lower()
+                progress = t.get('progress')
+                if progress is None:
+                    progress = 100 if raw_status == 'completed' else (
+                        50 if raw_status in ('in_progress', 'running') else 0
+                    )
+                _save_agent_task_item(
+                    project_id=int(project_id),
+                    agent_name=agent_name,
+                    task_content=t.get('description', ''),
+                    phase=raw_status,
+                    progress_percent=int(progress),
+                    duration_minutes=t.get('duration_minutes'),
+                    started_at=t.get('started_at'),
+                    completed_at=t.get('completed_at'),
+                    task_uid=t.get('task_uid'),
+                )
     except Exception as e:
         logger.debug("[Observability] Failed to save task_board to DB: %s", e)
 
@@ -868,23 +913,58 @@ def _save_agent_thinking(
         if not team_member:
             # 尝试模糊匹配
             for tm in TeamMember.objects.select_related('agent').filter(project_id=project_id):
-                if (agent_name.lower() in tm.agent.name.lower() or
-                    tm.agent.name.lower() in agent_name.lower() or
-                    agent_name.lower() in tm.agent.agent_no.lower() or
-                    tm.agent.agent_no.lower() in agent_name.lower()):
+                if (agent_name.lower() in tm.agent_name.lower() or
+                    tm.agent_name.lower() in agent_name.lower() or
+                    agent_name.lower() in tm.agent_no.lower() or
+                    tm.agent_no.lower() in agent_name.lower()):
                     team_member = tm
                     break
 
         if team_member:
-            # 更新或创建 AgentThinking
-            thinking, created = AgentThinking.objects.update_or_create(
+            # Append a new AgentThinking row so the RoundTable can show a
+            # timeline of thoughts instead of just the latest one.
+            # Cap at 100 rows per (agent, project) to bound DB growth:
+            # drop the oldest before insert if at-or-above the limit.
+            MAX_PER_AGENT = 100
+            existing_count = AgentThinking.objects.filter(
                 agent=team_member.agent,
                 project_id=project_id,
-                defaults={'content': content[:2000]},  # 限制长度
+            ).count()
+            if existing_count >= MAX_PER_AGENT:
+                ids_to_drop = list(
+                    AgentThinking.objects.filter(
+                        agent=team_member.agent,
+                        project_id=project_id,
+                    ).order_by('created_at').values_list('id', flat=True)[
+                        :existing_count - MAX_PER_AGENT + 1
+                    ]
+                )
+                AgentThinking.objects.filter(id__in=ids_to_drop).delete()
+            # De-duplicate consecutive duplicates (best-effort) so backfill
+            # of repeated identical TimelineEvent rows doesn't blow up the
+            # snapshot. Compare against the most recent row.
+            # Phase 8: agent FK nullable; use agent_no as the natural
+            # per-agent locator for Phase-5 rows.
+            tm_agent_no = team_member.agent_no or (
+                team_member.agent.agent_no if team_member.agent_id else ""
+            )
+            last = AgentThinking.objects.filter(
+                project_id=project_id,
+            ).filter(
+                Q(agent=team_member.agent) if team_member.agent_id
+                else Q(agent_no=tm_agent_no, agent__isnull=True)
+            ).order_by('-created_at').first()
+            content_clipped = content[:2000]
+            if last is not None and last.content == content_clipped:
+                return  # same as last entry — skip
+            AgentThinking.objects.create(
+                agent=team_member.agent,
+                agent_no=tm_agent_no,
+                project_id=project_id,
+                content=content_clipped,
             )
             logger.debug(
-                "[Observability] %s AgentThinking for agent %s: %s",
-                "Created" if created else "Updated",
+                "[Observability] Created AgentThinking for agent %s: %s",
                 agent_name,
                 content[:100],
             )
@@ -898,26 +978,77 @@ def _save_agent_thinking(
         logger.debug("[Observability] Failed to save AgentThinking: %s", e)
 
 
+_PHASE_TO_TASK_STATUS = {
+    'completed': 'done',
+    'finished': 'done',
+    'done': 'done',
+    'failed': 'error',
+    'error': 'error',
+    'errored': 'error',
+    'running': 'working',
+    'executing': 'working',
+    'in_progress': 'working',
+    'working': 'working',
+    'started': 'working',
+}
+
+
+def _derive_task_status(phase: str | None, progress_percent: int) -> str:
+    """Map (phase, progress) to AgentTaskItem.Status.
+
+    phase wins when it maps cleanly; otherwise we fall back to progress.
+    """
+    if phase:
+        mapped = _PHASE_TO_TASK_STATUS.get(phase.lower())
+        if mapped:
+            return mapped
+    if progress_percent >= 100:
+        return 'done'
+    if progress_percent > 0:
+        return 'working'
+    return 'waiting'
+
+
 def _save_agent_task_item(
     project_id: int,
     agent_name: str,
     task_content: str,
     phase: str,
     progress_percent: int,
+    *,
+    status: str | None = None,
+    duration_minutes: int | None = None,
+    started_at: str | None = None,
+    completed_at: str | None = None,
+    task_uid: str | None = None,
+    inner_round_number: int = 1,
 ) -> None:
-    """Save agent task item to database for task board display.
+    """Save / upsert agent task item for the task board + WorkSpace gantt.
 
     Args:
         project_id: Project ID.
         agent_name: Agent name or agent_no.
         task_content: Current task description.
-        phase: Current execution phase.
-        progress_percent: Progress percentage.
+        phase: Current execution phase (used to derive ``status`` when
+            ``status`` is not given).
+        progress_percent: Progress percentage 0-100.
+        status: Explicit lifecycle status; overrides phase mapping.
+        duration_minutes: Estimated or elapsed duration in minutes.
+        started_at: ISO8601 timestamp when the task transitioned into
+            working; takes precedence over the auto-set "now" fallback.
+        completed_at: ISO8601 timestamp when task finished (done / error).
+        task_uid: Stable task identifier (sidecar's board_task_id, e.g.
+            ``<agent_id>/<subtask_id>``).  When supplied this becomes
+            the primary upsert key — R4 plan + start + complete artifacts
+            all reference the same row instead of creating duplicates
+            when descriptions diverge (e.g. supervisor adds runtime
+            context to the body).  Falls back to content match when blank.
     """
     if not task_content:
         return
 
     try:
+        from django.utils import timezone
         from django.db.models import Q
         from api.models import AgentTaskItem, TeamMember
 
@@ -938,43 +1069,142 @@ def _save_agent_task_item(
         if not team_member:
             # 尝试模糊匹配
             for tm in TeamMember.objects.select_related('agent').filter(project_id=project_id):
-                if (agent_name.lower() in tm.agent.name.lower() or
-                    tm.agent.name.lower() in agent_name.lower() or
-                    agent_name.lower() in tm.agent.agent_no.lower() or
-                    tm.agent.agent_no.lower() in agent_name.lower()):
+                if (agent_name.lower() in tm.agent_name.lower() or
+                    tm.agent_name.lower() in agent_name.lower() or
+                    agent_name.lower() in tm.agent_no.lower() or
+                    tm.agent_no.lower() in agent_name.lower()):
                     team_member = tm
                     break
 
-        if team_member:
-            # 检查是否已存在相同内容的任务项
+        if not team_member:
+            return
+
+        # Phase 8: project + agent_no is the new natural key. ``agent``
+        # FK may be NULL for Phase-5 TeamMembers; fall back to the
+        # flat agent_no when locating existing rows / next order.
+        tm_agent_no = team_member.agent_no or (
+            team_member.agent.agent_no if team_member.agent_id else ""
+        )
+        owner_filter = (
+            Q(agent=team_member.agent) if team_member.agent_id
+            else Q(agent_no=tm_agent_no, agent__isnull=True)
+        )
+
+        resolved_status = status or _derive_task_status(phase, progress_percent)
+        resolved_progress = max(0, min(100, int(progress_percent or 0)))
+
+        def _parse_iso(ts: str | None):
+            if not ts:
+                return None
+            try:
+                from datetime import datetime as _dt
+                # Accept "...Z" by translating to "+00:00" for fromisoformat.
+                return _dt.fromisoformat(ts.replace('Z', '+00:00'))
+            except (ValueError, TypeError):
+                return None
+
+        started_dt = _parse_iso(started_at)
+        completed_dt = _parse_iso(completed_at)
+
+        # Stable upsert key path: task_uid (sidecar board_task_id) is the
+        # cleanest identifier — every lifecycle event for the same task
+        # references the same id, so the row updates in place instead of
+        # the old content-match approach creating duplicates whenever the
+        # description body diverges (e.g. supervisor escalations rewrap
+        # the description with runtime context).
+        existing = None
+        if task_uid:
             existing = AgentTaskItem.objects.filter(
-                agent=team_member.agent,
+                project_id=project_id, task_uid=task_uid,
+            ).filter(owner_filter).first()
+        if existing is None:
+            existing = AgentTaskItem.objects.filter(
                 project_id=project_id,
                 content=task_content[:500],
-            ).first()
+            ).filter(owner_filter).first()
 
-            if not existing:
-                # 获取当前最大 order
-                max_order = AgentTaskItem.objects.filter(
-                    agent=team_member.agent,
-                    project_id=project_id,
-                ).order_by('-order').values_list('order', flat=True).first() or 0
+        if existing:
+            existing.status = resolved_status
+            existing.progress = resolved_progress
+            existing.is_checked = resolved_status == 'done'
+            # Backfill task_uid the first time we see one for an
+            # existing (content-matched) row.
+            if task_uid and not existing.task_uid:
+                existing.task_uid = task_uid[:128]
+            if duration_minutes is not None:
+                existing.duration_minutes = duration_minutes
+            # started_at policy: explicit param wins; otherwise auto-stamp
+            # the first time we see a non-waiting status. Never overwrite
+            # a previously-recorded start with a later "now".
+            if started_dt is not None and existing.started_at is None:
+                existing.started_at = started_dt
+            elif existing.started_at is None and resolved_status in ('working', 'done', 'error'):
+                existing.started_at = timezone.now()
+            if completed_dt is not None:
+                existing.completed_at = completed_dt
+            elif existing.completed_at is None and resolved_status in ('done', 'error'):
+                existing.completed_at = timezone.now()
+            existing.save(update_fields=[
+                'status', 'progress', 'is_checked', 'duration_minutes',
+                'started_at', 'completed_at', 'task_uid',
+            ])
+            return
 
-                AgentTaskItem.objects.create(
-                    agent=team_member.agent,
-                    project_id=project_id,
-                    category=phase or 'executing',
-                    content=task_content[:500],
-                    is_checked=progress_percent >= 100,
-                    order=max_order + 1,
-                )
-                logger.debug(
-                    "[Observability] Created AgentTaskItem for agent %s: %s",
-                    agent_name,
-                    task_content[:100],
-                )
+        max_order = AgentTaskItem.objects.filter(
+            project_id=project_id,
+        ).filter(owner_filter).order_by('-order').values_list('order', flat=True).first() or 0
+
+        AgentTaskItem.objects.create(
+            agent=team_member.agent,  # may be None — column now nullable
+            agent_no=tm_agent_no,
+            task_uid=(task_uid or "")[:128],
+            project_id=project_id,
+            category=phase or 'executing',
+            content=task_content[:500],
+            is_checked=resolved_status == 'done',
+            status=resolved_status,
+            progress=resolved_progress,
+            duration_minutes=duration_minutes,
+            started_at=(
+                started_dt
+                or (timezone.now() if resolved_status in ('working', 'done', 'error') else None)
+            ),
+            completed_at=(
+                completed_dt
+                or (timezone.now() if resolved_status in ('done', 'error') else None)
+            ),
+            order=max_order + 1,
+            # Inner-round tag is sticky to the round that *created* the
+            # row. Subsequent updates (start → complete) hit the upsert
+            # branch above and intentionally don't touch this — same
+            # task_uid across rounds means "logical continuation of the
+            # original task"; the row stays under its origin round.
+            inner_round_number=max(1, int(inner_round_number)),
+        )
+        logger.debug(
+            "[Observability] Created AgentTaskItem for agent %s: %s",
+            agent_name,
+            task_content[:100],
+        )
     except Exception as e:
         logger.debug("[Observability] Failed to save AgentTaskItem: %s", e)
+
+
+_TITLE_PHASE_PREFIX_RE = re.compile(r'^\[[^\]]+\]\s*')
+
+
+def _derive_collab_title(content: str, max_len: int = 60) -> str:
+    """Best-effort short title from collaboration body.
+
+    Strips a leading "[R1]" / "[consensus_r3]" phase tag so the title
+    surface as the actual subject, then takes the first newline-separated
+    line clipped to ``max_len`` chars.
+    """
+    if not content:
+        return ""
+    stripped = _TITLE_PHASE_PREFIX_RE.sub('', content.strip(), count=1)
+    head = stripped.splitlines()[0] if stripped else ""
+    return head[:max_len].strip()
 
 
 def _save_agent_collaboration(
@@ -982,6 +1212,9 @@ def _save_agent_collaboration(
     agent_name: str,
     content: str,
     event_type: str,
+    *,
+    title: str | None = None,
+    inner_round_number: int = 1,
 ) -> None:
     """Save agent collaboration to database for collaboration history display.
 
@@ -990,6 +1223,7 @@ def _save_agent_collaboration(
         agent_name: Agent name or agent_no.
         content: Collaboration message content.
         event_type: Event type (agent_started, agent_completed, agent_error).
+        title: Explicit mail-style subject; falls back to a slice of content.
     """
     if not content:
         return
@@ -1015,10 +1249,10 @@ def _save_agent_collaboration(
         if not team_member:
             # 尝试模糊匹配
             for tm in TeamMember.objects.select_related('agent').filter(project_id=project_id):
-                if (agent_name.lower() in tm.agent.name.lower() or
-                    tm.agent.name.lower() in agent_name.lower() or
-                    agent_name.lower() in tm.agent.agent_no.lower() or
-                    tm.agent.agent_no.lower() in agent_name.lower()):
+                if (agent_name.lower() in tm.agent_name.lower() or
+                    tm.agent_name.lower() in agent_name.lower() or
+                    agent_name.lower() in tm.agent_no.lower() or
+                    tm.agent_no.lower() in agent_name.lower()):
                     team_member = tm
                     break
 
@@ -1026,14 +1260,21 @@ def _save_agent_collaboration(
             # 根据事件类型确定方向
             direction = 'sent' if event_type == 'agent_completed' else 'received'
 
-            # 创建协作记录
+            # Phase 8: agent FK is nullable; mirror agent_no for Phase-5 TMs.
+            tm_agent_no = team_member.agent_no or (
+                team_member.agent.agent_no if team_member.agent_id else ""
+            )
+            resolved_title = (title or _derive_collab_title(content))[:200]
             AgentCollaboration.objects.create(
                 agent=team_member.agent,
+                agent_no=tm_agent_no,
                 project_id=project_id,
                 direction=direction,
                 from_agent=None,  # System message
                 to_agent=None,
+                title=resolved_title,
                 content=content[:1000],
+                inner_round_number=max(1, int(inner_round_number)),
             )
             logger.debug(
                 "[Observability] Created AgentCollaboration for agent %s: %s",
@@ -1042,6 +1283,107 @@ def _save_agent_collaboration(
             )
     except Exception as e:
         logger.debug("[Observability] Failed to save AgentCollaboration: %s", e)
+
+
+def _save_project_decision(
+    project_id: int,
+    category: str,
+    key: str,
+    value: str,
+    description: str = "",
+    made_by_agent_name: str = "",
+    round_index: int = 0,
+    execution_round_id: str | None = None,
+) -> None:
+    """Persist a ProjectDecision row produced by the round-table R2/R3 consensus.
+
+    Idempotent: if an active decision with the same (project, category, key)
+    already exists with the same value, the call is a no-op; if the value
+    changed, the existing row is superseded and a new active row is created.
+
+    Args:
+        project_id (`int`):
+            Django Project pk.
+        category (`str`):
+            One of ProjectDecision.Category choices
+            (tech_stack / architecture / file_structure / api_design /
+            component / constraint / dependency / tooling). Invalid values
+            are dropped via the broad except.
+        key (`str`):
+            Decision key (e.g. ``repo:frontend``).
+        value (`str`):
+            Decision value (e.g. ``Vue 3``).
+        description (`str`, optional):
+            Human-readable rationale.
+        made_by_agent_name (`str`, optional):
+            Agent name string; used for FK lookup and preserved as text.
+        round_index (`int`, optional):
+            R1/R2/R3/R4 sub-round index when the decision was emitted.
+        execution_round_id (`str | None`, optional):
+            ExecutionRound UUID for FK link.
+    """
+    if not category or not key or not value:
+        return
+
+    try:
+        from api.models import Agent, ProjectDecision
+        from execution.models import ExecutionRound
+
+        agent = None
+        if made_by_agent_name:
+            agent = Agent.objects.filter(name=made_by_agent_name).first()
+
+        execution_round = None
+        if execution_round_id:
+            try:
+                execution_round = ExecutionRound.objects.filter(
+                    id=execution_round_id
+                ).first()
+            except (ValueError, TypeError):
+                pass
+
+        key_clipped = str(key)[:200]
+        value_clipped = str(value)
+        existing = ProjectDecision.objects.filter(
+            project_id=project_id,
+            category=category,
+            key=key_clipped,
+            is_active=True,
+        ).first()
+
+        if existing and existing.value == value_clipped:
+            return
+
+        # Drop the old active flag BEFORE inserting the new row — the
+        # UniqueConstraint (project, category, key) is filtered on
+        # ``is_active=True`` and would otherwise reject the insert.
+        if existing:
+            existing.is_active = False
+            existing.save(update_fields=["is_active", "updated_at"])
+
+        new_decision = ProjectDecision.objects.create(
+            project_id=project_id,
+            execution_round=execution_round,
+            category=category,
+            key=key_clipped,
+            value=value_clipped,
+            description=description or "",
+            made_by_agent=agent,
+            made_by_agent_name=made_by_agent_name or "",
+            round_index=round_index,
+        )
+        if existing:
+            existing.superseded_by = new_decision
+            existing.save(update_fields=["superseded_by", "updated_at"])
+
+        logger.debug(
+            "[Observability] Created ProjectDecision %s:%s = %s",
+            category,
+            key_clipped,
+            value_clipped[:50],
+        )
+    except Exception as e:
+        logger.debug("[Observability] Failed to save ProjectDecision: %s", e)
 
 
 def publish_round_completed(
@@ -1394,5 +1736,261 @@ def publish_design_completed(
         },
         project_id=project_id,
     )
+
+
+# ─── Topology snapshot persistence ─────────────────────────────────
+#
+# ContainerOrchestrator computes the complete topology (5-stage
+# pipeline + requirements + edges + progress) inside its own process
+# and broadcasts it via SSE. The new orchestrator does NOT write the
+# legacy ``ExecutionRound.task_graph_state`` field that the prior REST
+# topology view derived its output from. As a result, rounds executed
+# by ContainerOrchestrator have an empty ``/topology/`` response even
+# though the SSE stream carries the full graph.
+#
+# To fix this, the orchestrator also POSTs the snapshot to
+# ``IngestTimelineView`` with ``event_type='topology_init'``. This
+# helper persists the payload under ``ExecutionProgress.topology_state
+# ['snapshot']``; ``ExecutionTopologyView`` then prefers that key over
+# the legacy derivation path.
+
+
+def _save_topology_snapshot(
+    *,
+    execution_round_id: str | None,
+    snapshot: dict[str, Any],
+) -> None:
+    """Persist a topology snapshot under ExecutionProgress.topology_state.
+
+    Args:
+        execution_round_id (`str | None`):
+            UUID string of the ExecutionRound that owns this topology.
+            No-op when empty (the orchestrator should always pass it,
+            but we don't want a malformed event to crash the ingest).
+        snapshot (`dict[str, Any]`):
+            Full TopologyResponse-shaped dict — pipeline, requirements,
+            edges, progress. Stored verbatim so REST consumers do not
+            need to re-derive anything.
+    """
+    if not execution_round_id or not snapshot:
+        return
+    from django.db import transaction
+    from execution.models import ExecutionRound, ExecutionProgress
+
+    try:
+        with transaction.atomic():
+            try:
+                er = ExecutionRound.objects.select_for_update().get(
+                    pk=execution_round_id,
+                )
+            except ExecutionRound.DoesNotExist:
+                logger.warning(
+                    "[topology_init] round %s not found",
+                    execution_round_id,
+                )
+                return
+            progress, _ = ExecutionProgress.objects.get_or_create(
+                execution_round=er,
+            )
+            ts = progress.topology_state or {}
+            ts["snapshot"] = snapshot
+            progress.topology_state = ts
+            progress.save(update_fields=["topology_state"])
+    except Exception:
+        logger.exception(
+            "[topology_init] failed to persist snapshot for round %s",
+            execution_round_id,
+        )
+
+
+def _apply_topology_update(
+    *,
+    execution_round_id: str | None,
+    update: dict[str, Any],
+    progress: dict[str, Any] | None = None,
+) -> None:
+    """Apply an incremental topology update to the persisted snapshot.
+
+    ``update`` matches the SSE ``topology_update`` event shape:
+    ``{node_id, status, started_at?, completed_at?}``. The helper
+    locates the node within the cached snapshot's pipeline and patches
+    it in place so subsequent REST reads reflect live state without
+    waiting for a re-init.
+
+    Args:
+        execution_round_id (`str | None`):
+            UUID string of the ExecutionRound; no-op when blank.
+        update (`dict[str, Any]`):
+            Single node patch — ``node_id`` is the lookup key.
+        progress (`dict[str, Any] | None`, optional):
+            Optional updated progress block (``completed_nodes``,
+            ``total_nodes``, ``percent``). Overwrites the snapshot's
+            ``progress`` when present.
+    """
+    node_id = (update or {}).get("node_id")
+    if not execution_round_id or not node_id:
+        return
+    new_status = update.get("status")
+    started_at = update.get("started_at")
+    completed_at = update.get("completed_at")
+
+    from django.db import transaction
+    from execution.models import ExecutionRound, ExecutionProgress
+
+    try:
+        with transaction.atomic():
+            try:
+                er = ExecutionRound.objects.select_for_update().get(
+                    pk=execution_round_id,
+                )
+            except ExecutionRound.DoesNotExist:
+                return
+            try:
+                prog = er.progress
+            except ExecutionProgress.DoesNotExist:
+                return
+            ts = prog.topology_state or {}
+            snapshot = ts.get("snapshot")
+            if not snapshot:
+                # No init yet — nothing to patch. The next topology_init
+                # event will pick up the freshest state anyway.
+                return
+            pipeline = snapshot.get("pipeline") or []
+            patched = False
+            for stage in pipeline:
+                for n in stage.get("nodes", []):
+                    if n.get("id") == node_id:
+                        if new_status:
+                            n["status"] = new_status
+                        if started_at:
+                            n["started_at"] = started_at
+                        if completed_at:
+                            n["completed_at"] = completed_at
+                        patched = True
+                        break
+                if patched:
+                    break
+            if progress:
+                snapshot["progress"] = progress
+            ts["snapshot"] = snapshot
+            prog.topology_state = ts
+            prog.save(update_fields=["topology_state"])
+    except Exception:
+        logger.exception(
+            "[topology_update] failed to patch node %s of round %s",
+            node_id, execution_round_id,
+        )
+
+
+# ─── Execution phase persistence ───────────────────────────────────
+#
+# ContainerOrchestrator emits ``on_progress(phase=...)`` at every
+# round-table milestone (``consensus_r1``..``consensus_r5_5``) and
+# execution-phase change (``executing`` / ``merging`` / ``uploading`` /
+# ``acceptance`` ...). The SSE stream is transient — by the time a
+# user lands on the V2 RoundTable page, the consensus phases may have
+# already streamed by. Persisting the latest phase to
+# ``ExecutionProgress.current_phase`` keeps the REST snapshot in sync
+# so consumers can read it directly instead of deriving from indirect
+# signals (decisions count, taskItems count) which break on rounds
+# that skip a stage.
+
+# Activity/usage event tags that ride the ``on_progress(phase=...)`` channel but
+# are NOT execution stages. ``cli_activity`` (a per-tool-call CLI heartbeat fired
+# every few seconds while an agent runs Claude Code) and ``usage_update`` (a token
+# usage tick) carry a message/usage payload only — letting them overwrite
+# ``current_phase`` clobbers the real stage (``executing`` / ``acceptance_*`` /
+# ``consensus_*``) constantly, which breaks stage display and any phase-driven UI
+# (e.g. 会议室↔办公室 auto-navigation). Their other fields are still persisted; only
+# ``current_phase`` is preserved.
+_TRANSIENT_PROGRESS_PHASES = frozenset({"cli_activity", "usage_update"})
+
+
+def _save_execution_phase(
+    *,
+    execution_round_id: str | None,
+    phase: str,
+    current_agent: str = "",
+    current_task: str = "",
+    progress_percent: int | None = None,
+    inner_round_number: int | None = None,
+) -> None:
+    """Update ExecutionProgress.current_phase for a round.
+
+    Mirrors ``ExecutionProgress.update_phase`` plus optional
+    ``progress_percent`` write, but is callable from the observability
+    ingest layer without needing to fetch the round / model directly
+    in views.
+
+    Args:
+        execution_round_id (`str | None`):
+            UUID string; no-op when blank or the round doesn't exist.
+        phase (`str`):
+            Phase tag (e.g. ``consensus_r1``, ``executing``). No-op when
+            empty.
+        current_agent (`str`, optional):
+            Human-readable agent label; written to
+            ``ExecutionProgress.current_agent``.
+        current_task (`str`, optional):
+            Short message describing the current activity; written to
+            ``current_task`` (capped at 255 chars by the model field).
+        progress_percent (`int | None`, optional):
+            0-100 progress percent. Only written when not None and >= 0.
+        inner_round_number (`int | None`, optional):
+            Current inner round (1=首轮, 2+=增量轮). Persisted to
+            ``ExecutionProgress.current_inner_round`` so the V2 RoundTable
+            sidebar can highlight the latest round; also bumps
+            ``ExecutionRound.current_inner_round`` for REST consumers
+            that don't go through ExecutionProgress.
+    """
+    if not execution_round_id or not phase:
+        return
+    from django.db import transaction
+    from execution.models import ExecutionRound, ExecutionProgress
+
+    try:
+        with transaction.atomic():
+            er = ExecutionRound.objects.filter(
+                pk=execution_round_id,
+            ).first()
+            if er is None:
+                return
+            progress, _ = ExecutionProgress.objects.get_or_create(
+                execution_round=er,
+            )
+            update_fields = ["updated_at"]
+            # Keep the last meaningful stage on current_phase; transient activity
+            # tags (cli_activity / usage_update) only update the message/usage.
+            if phase not in _TRANSIENT_PROGRESS_PHASES:
+                progress.current_phase = phase[:50]
+                update_fields.append("current_phase")
+            if current_agent:
+                progress.current_agent = current_agent[:100]
+                update_fields.append("current_agent")
+            if current_task:
+                progress.current_task = current_task[:255]
+                update_fields.append("current_task")
+            if isinstance(progress_percent, int) and progress_percent >= 0:
+                progress.progress_percent = min(100, progress_percent)
+                update_fields.append("progress_percent")
+            if (
+                isinstance(inner_round_number, int)
+                and inner_round_number >= 1
+                and inner_round_number != progress.current_inner_round
+            ):
+                progress.current_inner_round = inner_round_number
+                update_fields.append("current_inner_round")
+                # Mirror onto ExecutionRound so REST consumers that
+                # only fetch the round (not the nested progress) still
+                # see the latest round.
+                if er.current_inner_round != inner_round_number:
+                    er.current_inner_round = inner_round_number
+                    er.save(update_fields=["current_inner_round"])
+            progress.save(update_fields=update_fields)
+    except Exception:
+        logger.exception(
+            "[execution_progress] failed to save phase=%s for round %s",
+            phase, execution_round_id,
+        )
 
 

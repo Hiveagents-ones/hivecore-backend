@@ -48,7 +48,7 @@ def _call_llm_simple(system_prompt: str, user_prompt: str) -> str:
         {"role": "user", "content": user_prompt},
     ]
 
-    if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
+    if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow", "dashscope"):
         from anthropic import Anthropic
 
         if provider == "minimax":

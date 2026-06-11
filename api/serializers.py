@@ -197,12 +197,37 @@ class ConversationListSerializer(serializers.ModelSerializer):
 
 
 class TeamMemberSerializer(serializers.ModelSerializer):
-    """Serializer for TeamMember model."""
+    """Serializer for TeamMember model.
 
-    agent = AgentListSerializer(read_only=True)
+    Persona-as-subagent Phase 5+: the legacy nested ``agent`` block is
+    synthesized from TeamMember flat fields when the Agent FK is null
+    (the new default since confirm_team stopped creating Agent rows).
+    Consumers that still read ``member.agent.agent_no`` / ``.name`` /
+    ``.duty`` (e.g. bundled container_orchestrator's profile builder
+    in older bundles) keep working without a code change. Frontend
+    + new backend code should read the flat fields directly.
+    """
+
+    agent = serializers.SerializerMethodField()
     agent_id = serializers.PrimaryKeyRelatedField(
-        queryset=Agent.objects.all(), source="agent", write_only=True
+        queryset=Agent.objects.all(), source="agent", write_only=True,
+        required=False, allow_null=True,
     )
+
+    def get_agent(self, obj):
+        """Emit a nested agent block. Synthesized from flat fields when
+        the FK is null so legacy consumers keep working."""
+        if obj.agent_id is not None and obj.agent is not None:
+            return AgentListSerializer(obj.agent).data
+        # Phase 5: FK is null → build a synthetic block from flat fields.
+        return {
+            "id": None,
+            "name": obj.agent_name or obj.role or "",
+            "agent_no": obj.agent_no or "",
+            "duty": obj.duty or "",
+            "avatar": "",
+            "cost_per_min": "0.00",
+        }
     project_id = serializers.PrimaryKeyRelatedField(
         queryset=Project.objects.all(), source="project", write_only=True
     )
@@ -215,12 +240,18 @@ class TeamMemberSerializer(serializers.ModelSerializer):
             "agent",
             "agent_id",
             "role",
+            "persona",
             "status",
             "time_spent",
             "cost",
             "progress",
             "progress_total",
             "joined_at",
+            # Phase 1 flat fields (shadow-write of the Agent FK)
+            "agent_no",
+            "agent_name",
+            "duty",
+            "template",
         ]
         read_only_fields = ["id", "joined_at"]
 
@@ -343,16 +374,27 @@ class AgentThinkingSerializer(serializers.ModelSerializer):
 class AgentTaskItemSerializer(serializers.ModelSerializer):
     """Serializer for AgentTaskItem model."""
 
+    agent_detail = AgentListSerializer(source="agent", read_only=True)
+
     class Meta:
         model = AgentTaskItem
         fields = [
             "id",
             "agent",
+            "agent_detail",
+            "agent_no",
+            "task_uid",
             "project",
             "category",
             "content",
             "is_checked",
+            "status",
+            "progress",
+            "duration_minutes",
+            "started_at",
+            "completed_at",
             "order",
+            "inner_round_number",
             "created_at",
         ]
         read_only_fields = ["id", "created_at"]
@@ -369,13 +411,16 @@ class AgentCollaborationSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "agent",
+            "agent_no",
             "project",
             "direction",
             "from_agent",
             "from_agent_detail",
             "to_agent",
             "to_agent_detail",
+            "title",
             "content",
+            "inner_round_number",
             "created_at",
         ]
         read_only_fields = ["id", "created_at"]

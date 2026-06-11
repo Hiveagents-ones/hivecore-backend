@@ -338,7 +338,7 @@ class DeliveryAnalyzer:
         if not api_key:
             raise RuntimeError("AGENT_LLM_API_KEY not configured")
 
-        if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
+        if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow", "dashscope"):
             from anthropic import Anthropic
 
             if provider == "minimax":
@@ -375,7 +375,7 @@ class DeliveryAnalyzer:
             expected_deliverables=expected_deliverables,
         )
 
-        if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
+        if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow", "dashscope"):
             return self._call_anthropic(client, system_prompt, user_prompt)
         else:
             return self._call_openai(client, system_prompt, user_prompt)

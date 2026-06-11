@@ -525,7 +525,7 @@ async def _stream_design_ops_toolcall(
 
         parser = IncrementalDesignParser()
 
-        if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
+        if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow", "dashscope"):
             from anthropic import Anthropic
 
             if provider == "minimax":
@@ -685,7 +685,7 @@ async def _stream_llm_text(
                     yield line
                 return
 
-            if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
+            if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow", "dashscope"):
                 from anthropic import Anthropic
 
                 if provider == "minimax":

@@ -16,15 +16,20 @@ logger = logging.getLogger(__name__)
 # Collection name for agent profile embeddings (fixed)
 AGENT_PROFILE_COLLECTION = "__agent_profiles__"
 
-# Default embedding dimensions (matches SiliconFlow BAAI/bge-large-zh-v1.5)
-DEFAULT_EMBEDDING_DIMENSIONS = 1024
+# Default embedding dimensions (matches DashScope text-embedding-v4 default)
+DEFAULT_EMBEDDING_DIMENSIONS = 2048
 
 
 def _get_embedding_config() -> dict[str, str]:
     """Get embedding configuration (DB-first, env fallback).
 
     Lookup precedence: ``LLMConfig`` row for ``agent_embedding`` →
-    ``SILICONFLOW_*`` env vars.
+    ``DASHSCOPE_*`` env vars.
+
+    Phase B (2026-05-17): default switched from SiliconFlow
+    ``BAAI/bge-large-zh-v1.5`` (1024d) to DashScope ``text-embedding-v4``
+    (2048d qwen). The ``knowledge_embeddings`` table dimension is global,
+    so this switch is atomic.
 
     Returns:
         `dict[str, str]`:
@@ -40,13 +45,13 @@ def _get_embedding_config() -> dict[str, str]:
     if not api_key:
         raise ValueError(
             "Embedding api_key not configured. "
-            "Set LLMConfig 'agent_embedding' or SILICONFLOW_API_KEY env."
+            "Set LLMConfig 'agent_embedding' or DASHSCOPE_API_KEY env."
         )
-    base_url = cfg.get("base_url") or "https://api.siliconflow.cn/v1"
+    base_url = cfg.get("base_url") or "https://dashscope.aliyuncs.com/compatible-mode/v1"
     model = (
         cfg.get("model")
-        or os.getenv("SILICONFLOW_EMBED_MODEL")
-        or "BAAI/bge-large-zh-v1.5"
+        or os.getenv("DASHSCOPE_EMBED_MODEL")
+        or "text-embedding-v4"
     )
     return {
         "api_key": api_key,

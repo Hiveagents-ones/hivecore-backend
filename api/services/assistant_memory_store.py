@@ -5,16 +5,18 @@ Provides a Django ORM-based implementation of the AAMemoryStoreProtocol interfac
 allowing AA conversation history and knowledge to be stored in PostgreSQL
 instead of local JSON files.
 
-This module implements the same interface as agentscope.ones.storage.AAMemoryStore,
-making it compatible with AASystemAgent.
+This module implements the same interface as the legacy
+agentscope.ones.storage.AAMemoryStore (now inlined locally via
+api.services._aa_memory_record.AAMemoryRecord), making it compatible with
+AASystemAgent without requiring agentscope to be installed.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-# Import AAMemoryRecord from agentscope to ensure type compatibility
-from agentscope.ones.storage import AAMemoryRecord
+# Local AAMemoryRecord — inlined to drop the agentscope runtime dependency.
+from api.services._aa_memory_record import AAMemoryRecord
 
 if TYPE_CHECKING:
     from api.models import AssistantMemoryEntry, UserAssistant

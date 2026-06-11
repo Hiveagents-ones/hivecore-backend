@@ -389,9 +389,9 @@ def persist_departments(project: Any, split_result: dict) -> list:
         # 4. Link team members by matching agent_id to agent.agent_no or str(agent.id)
         agent_ids = dept_data.get("agent_ids", [])
         if agent_ids:
-            for tm in TeamMember.objects.filter(project=project).select_related("agent"):
-                agent_no = tm.agent.agent_no or str(tm.agent.id)
-                if agent_no in agent_ids or str(tm.agent.id) in agent_ids:
+            for tm in TeamMember.objects.filter(project=project):
+                agent_no = tm.agent_no or (str(tm.agent_id) if tm.agent_id else "")
+                if agent_no in agent_ids or str(tm.agent_id) in agent_ids:
                     tm.department = dept
                     tm.save(update_fields=["department"])
 

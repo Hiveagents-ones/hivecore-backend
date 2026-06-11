@@ -421,9 +421,12 @@ def _build_caddyfile_body() -> str:
     Returns:
         The Caddyfile text (ends with newline).
     """
+    from django.conf import settings
     from django.utils import timezone
 
     from execution.models import PreviewSession
+
+    domain = getattr(settings, "PREVIEW_DOMAIN", "ones.yisuitec.com")
 
     active = PreviewSession.objects.filter(
         status="running",
@@ -480,7 +483,7 @@ def _build_caddyfile_body() -> str:
                 # branch (which already had the directive) worked.
                 lines.append(
                     f"    @p{prefix}legacy "
-                    f"host p{prefix}.ones.yisuitec.com",
+                    f"host p{prefix}.{domain}",
                 )
                 lines.append(f"    handle @p{prefix}legacy {{")
                 lines.append(
@@ -495,7 +498,7 @@ def _build_caddyfile_body() -> str:
                 session_count += 1
             continue
 
-        # Primary subdomain: p{prefix}.ones.yisuitec.com
+        # Primary subdomain: p{prefix}.{PREVIEW_DOMAIN}
         #
         # /api/* is proxied straight to the backend port (skipping the
         # frontend's Vite-level dev proxy, which we've seen drift off
@@ -503,10 +506,17 @@ def _build_caddyfile_body() -> str:
         # else goes to the aggregate exposed_port — that either fronts
         # the frontend directly or the container-internal Caddy which
         # serves the built app from a clean delivery clone.
-        if primary_frontend and session.exposed_port:
+        #
+        # Emit this block whenever the session has an exposed_port,
+        # even if no PreviewService is tagged ``frontend`` or
+        # ``is_primary`` — the frontend's "访问网站" button always
+        # links to the primary subdomain, so omitting this block lands
+        # users on the 404 fallback ("Preview not found or expired")
+        # even when the container is healthy.
+        if session.exposed_port:
             matcher = f"@p{prefix}primary"
             lines.append(
-                f"    {matcher} host p{prefix}.ones.yisuitec.com",
+                f"    {matcher} host p{prefix}.{domain}",
             )
             lines.append(f"    handle {matcher} {{")
             if primary_backend:
@@ -533,11 +543,11 @@ def _build_caddyfile_body() -> str:
             lines.append("    }")
             lines.append("")
 
-        # Per-service subdomains: {slug}-p{prefix}.ones.yisuitec.com
+        # Per-service subdomains: {slug}-p{prefix}.{PREVIEW_DOMAIN}
         for svc in services:
             slug = svc.slug
             matcher = f"@p{prefix}{slug}"
-            host = f"{slug}-p{prefix}.ones.yisuitec.com"
+            host = f"{slug}-p{prefix}.{domain}"
             lines.append(f"    {matcher} host {host}")
             lines.append(f"    handle {matcher} {{")
             if svc.service_type == "frontend":
@@ -593,6 +603,12 @@ def reload_caddy_task(self) -> dict:
     the current PreviewSession + PreviewService state, writes it
     atomically, then invokes ``systemctl reload caddy``.
 
+    Skips silently when the host has no Caddy installation (the
+    Caddyfile parent directory does not exist). This is the staging
+    case: the preview proxy is configured per environment; if the
+    env has none, falling back to a no-op is preferable to crashing
+    the signal every time a PreviewSession is upserted.
+
     Returns:
         ``{"status": ..., "reloaded": bool}``
     """
@@ -602,6 +618,15 @@ def reload_caddy_task(self) -> dict:
     caddyfile_path = os.environ.get(
         "PREVIEW_CADDYFILE_PATH", "/etc/caddy/Caddyfile",
     )
+    caddyfile_dir = os.path.dirname(caddyfile_path)
+    if caddyfile_dir and not os.path.isdir(caddyfile_dir):
+        logger.info(
+            "[ReloadCaddy] %s missing — host has no Caddy install; "
+            "skipping reload (set PREVIEW_CADDYFILE_PATH or install "
+            "Caddy to enable preview routing)",
+            caddyfile_dir,
+        )
+        return {"status": "no_caddy", "reloaded": False}
 
     try:
         body = _build_caddyfile_body()

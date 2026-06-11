@@ -14,6 +14,7 @@ with a regex-based fallback parser.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -26,6 +27,17 @@ from typing import Any, TYPE_CHECKING
 if TYPE_CHECKING:
     from .sse_bridge import SSEBridge
     from .workspace_manager import WorkspaceManager
+
+# ``execution.storage`` is a Django app that only exists in the ECS process,
+# NOT in the ECI orchestrator container where the bundle is unpacked.
+# A top-level import would crash module load with ModuleNotFoundError and
+# kill the entire acceptance pipeline (which is what happened in
+# round 4e89db5c-... — see [feedback_eci_bundle_deploy] for the
+# bundle-vs-image runtime gap). Resolve lazily; callers must check for None.
+try:
+    from execution.storage import upload_to_s3  # type: ignore[import-not-found]
+except ImportError:
+    upload_to_s3 = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +208,25 @@ _MOCK_INDICATORS = (
     "/mock/", "/__mock__/", "data:image",
     "example.com", "placeholder", "lorem",
 )
+
+
+def _make_screenshot_key(round_id: str, inner_round: int, ts: float) -> str:
+    """Build the S3 key for an acceptance UX screenshot.
+
+    Args:
+        round_id (`str`):
+            Execution round UUID.
+        inner_round (`int`):
+            Current inner round (1-based).
+        ts (`float`):
+            Unix timestamp (seconds, fractional ok).
+
+    Returns:
+        `str`:
+            S3 key like ``acceptance/{round_id}/inner_{N}/screenshot_{ts_ms}.png``.
+    """
+    ts_ms = int(ts * 1000)
+    return f"acceptance/{round_id}/inner_{inner_round}/screenshot_{ts_ms}.png"
 
 
 def _analyze_ux_network(
@@ -1265,6 +1296,7 @@ class AcceptanceValidator:
         agent_instances: dict[str, Any] | None = None,
         executor: Any | None = None,
         consensus: dict | None = None,
+        current_inner_round: int = 1,
     ) -> None:
         self.config = config
         self.workspace = workspace
@@ -1281,6 +1313,7 @@ class AcceptanceValidator:
         # _acceptance_roundtable's file-ownership fallback.  Defaults
         # to {} so the fallback is a no-op if caller omits it.
         self._consensus = consensus or {}
+        self.current_inner_round = current_inner_round
         self._readonly_active = False
         # v113-B: stash for diagnostic UX cap
         self._ux_validation_usage: dict = {}
@@ -1687,6 +1720,8 @@ class AcceptanceValidator:
             self.sse.on_agent_status(
                 self._ACCEPT_NODE, self._ACCEPT_AGENT, "failed",
                 message=f"验收异常: {str(exc)[:200]}",
+                phase="acceptance_error",
+                inner_round=self.current_inner_round,
             )
             return {
                 "status": "error",
@@ -1804,26 +1839,54 @@ class AcceptanceValidator:
                             ):
                                 _fake_published.append(p)
                     _ff = acceptance.setdefault("fatal_files", [])
+                    # v126.6: if UX实测过线, treat api_spec.json
+                    # status=claimed/fake-published as frontend-only
+                    # implementation signal, not a fatal backend failure.
+                    _ux_score = (acceptance.get("phase_scores") or {}).get("ux")
+                    _ux_passed = (
+                        isinstance(_ux_score, (int, float))
+                        and _ux_score >= 0.70
+                    )
                     if _claimed:
-                        logger.warning(
-                            "[peer-comm] %d endpoint(s) still status=claimed "
-                            "(backend /verify never transitioned or failed) "
-                            "→ fail backend round: %s",
-                            len(_claimed), _claimed[:5],
-                        )
-                        if "shared/contracts/api_spec.json" not in _ff:
-                            _ff.append("shared/contracts/api_spec.json")
-                        acceptance["unpublished_endpoints"] = _claimed
+                        if _ux_passed:
+                            logger.info(
+                                "[peer-comm] %d endpoint(s) status=claimed but "
+                                "UX实测=%.2f≥0.70 — treating as frontend-only "
+                                "implementation (e.g. localStorage), not a "
+                                "fail signal: %s",
+                                len(_claimed), _ux_score, _claimed[:5],
+                            )
+                            # Record observability but don't mark fatal
+                            acceptance["unpublished_endpoints_ignored"] = _claimed
+                        else:
+                            logger.warning(
+                                "[peer-comm] %d endpoint(s) still status=claimed "
+                                "(backend /verify never transitioned or failed) "
+                                "→ fail backend round: %s",
+                                len(_claimed), _claimed[:5],
+                            )
+                            if "shared/contracts/api_spec.json" not in _ff:
+                                _ff.append("shared/contracts/api_spec.json")
+                            acceptance["unpublished_endpoints"] = _claimed
                     if _fake_published:
-                        logger.warning(
-                            "[peer-comm] %d endpoint(s) status=published "
-                            "without response_examples (hand-edited, "
-                            "skipped /verify) → fail backend round: %s",
-                            len(_fake_published), _fake_published[:5],
-                        )
-                        if "shared/contracts/api_spec.json" not in _ff:
-                            _ff.append("shared/contracts/api_spec.json")
-                        acceptance["fake_published_endpoints"] = _fake_published
+                        if _ux_passed:
+                            logger.info(
+                                "[peer-comm] %d endpoint(s) status=published "
+                                "without response_examples but UX实测=%.2f≥0.70 "
+                                "— ignoring: %s",
+                                len(_fake_published), _ux_score, _fake_published[:5],
+                            )
+                            acceptance["fake_published_endpoints_ignored"] = _fake_published
+                        else:
+                            logger.warning(
+                                "[peer-comm] %d endpoint(s) status=published "
+                                "without response_examples (hand-edited, "
+                                "skipped /verify) → fail backend round: %s",
+                                len(_fake_published), _fake_published[:5],
+                            )
+                            if "shared/contracts/api_spec.json" not in _ff:
+                                _ff.append("shared/contracts/api_spec.json")
+                            acceptance["fake_published_endpoints"] = _fake_published
             except Exception as _cae:
                 logger.debug(
                     "[peer-comm] claimed gate check failed: %s", _cae,
@@ -1884,7 +1947,16 @@ class AcceptanceValidator:
                 and _ux_network.get("hit", 0) == 0
             )
         )
-        if (
+        # v126.6: skip cap when UX实测过线 — user-visible signal trumps
+        # api_spec.json status field. Only cap when UX really failed
+        # or networking was clearly broken.
+        _ux_passed_hard = (
+            isinstance(_ux_phase_score, (int, float))
+            and _ux_phase_score >= 0.70
+            and not _ux_net_bad
+        )
+
+        if not _ux_passed_hard and (
             _ux_phase_score < 0.7
             or acceptance.get("ux_failure_reason")
             or _ux_net_bad
@@ -1987,11 +2059,15 @@ class AcceptanceValidator:
             self.sse.on_agent_status(
                 self._ACCEPT_NODE, self._ACCEPT_AGENT, "completed",
                 message=f"验收完成: {status} ({int(score * 100)}%)",
+                phase="acceptance_done",
+                inner_round=self.current_inner_round,
             )
         else:
             self.sse.on_agent_status(
                 self._ACCEPT_NODE, self._ACCEPT_AGENT, "failed",
                 message=f"验收失败: {status} ({int(score * 100)}%)",
+                phase="acceptance_error",
+                inner_round=self.current_inner_round,
             )
 
         logger.info(
@@ -2015,6 +2091,47 @@ class AcceptanceValidator:
         )
         if report_s3_key:
             acceptance["report_s3_key"] = report_s3_key
+
+        # ── Surface the structured acceptance result over SSE ─────────
+        # ``on_agent_status`` above only emits ``agent_completed`` with
+        # the message text — the AcceptanceDrawer needs the structured
+        # score / per-requirement breakdown / status / report key to
+        # render Act 4 (scoreboard) and Act 5 (final report card).
+        # We publish a dedicated ``acceptance_completed`` event with
+        # ``node_id="accept-main"`` so ``AcceptanceEventsView`` (which
+        # filters Redis history by that node id) also includes it in
+        # the backfill response, keeping reconnects in sync.
+        try:
+            per_req_raw = acceptance.get("per_requirement", {}) or {}
+            per_req_list = []
+            for req_id, info in per_req_raw.items():
+                if isinstance(info, dict):
+                    per_req_list.append({
+                        "req_id": str(req_id),
+                        "passed": bool(info.get("passed", False)),
+                        "score": float(info.get("score", 0)),
+                        "reason": str(info.get("reason", "")),
+                    })
+            self.sse._publish(
+                "acceptance_completed",
+                {
+                    "node_id": self._ACCEPT_NODE,
+                    "phase": (
+                        "acceptance_done"
+                        if status in ("passed", "partial")
+                        else "acceptance_error"
+                    ),
+                    "inner_round_number": self.current_inner_round,
+                    "score": float(score),
+                    "status": status,
+                    "per_requirement": per_req_list,
+                    "report_s3_key": report_s3_key or "",
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to publish acceptance_completed event: %s", exc,
+            )
 
         # Aggregate usage from prep + all validation sub-phases
         total_usage: dict[str, int | float] = {}
@@ -2601,88 +2718,85 @@ class AcceptanceValidator:
     ) -> str | None:
         """Send a peer query to an agent via A2A and return the answer.
 
-        Retries on empty final text. Background:
-        ``qwen3.5-plus`` 偶发不输出 final text(memory
-        ``roundtable_0_chars_rca.md``) — agent 实际通过工具调用
-        干了活(写文件、commit、push),但 LLM 跳过最后一个文本回合,
-        ``output_text`` 是空的。重试 1 次大概率能拿到 final text;
-        若多次仍空,合成占位回复让协调阶段不漏处理这条问题。
+        Background: qwen3.5-plus 偶发不输出 final text(memory
+        ``roundtable_0_chars_rca.md``) — agent 实际通过工具调用干了活,
+        但 LLM 跳过最后一个文本回合,``output_text`` 是空的。
+
+        v126.6 change: dropped retries from 2 to 1 (no retry). Reason:
+        each retry takes idle_timeout=300s on sidecar; with N action
+        items × 2 retries = 5min × 2N stuck time. With this fix paired
+        with Task 1+2 (UX-passed rounds never enter fix loop), the only
+        times we land here are when UX really failed — retrying doesn't
+        fix qwen drift, just amplifies the lag.
 
         Args:
             inst: Agent instance with ``.url`` and ``.agent_id`` attrs.
             question: Question text to send.
 
         Returns:
-            Agent's text response, or None on failure.
+            Agent's text response, or placeholder if empty / None on failure.
         """
-        max_retries = 2
-        for attempt in range(1, max_retries + 1):
-            try:
-                result = await self._executor.execute_node(
-                    node_id=(
-                        f"roundtable-{inst.agent_id}"
-                        if attempt == 1
-                        else f"roundtable-{inst.agent_id}-retry{attempt - 1}"
-                    ),
-                    agent_url=inst.url,
-                    agent_role=getattr(inst, "role", "agent"),
-                    context=question,
-                    metadata={
-                        "type": "peer_query",
-                        "from_agent": "acceptance",
-                        "attempt": str(attempt),
-                    },
-                )
-                output_text = result.get("output_text", "") or ""
-                if output_text:
-                    if attempt > 1:
-                        logger.info(
-                            "ask_agent: %s recovered on attempt %d "
-                            "(%d chars)",
-                            inst.agent_id, attempt, len(output_text),
-                        )
-                    return output_text
-                # Empty — retry. agent 端 _handle_peer_query 不传
-                # usage 通过 A2A artifact 出来,这里 output_tokens
-                # 永远是 0,所以不能用 token 阈值过滤。empty 重试 1 次
-                # 成本很低(20-60s),drift 随机性下大概率能 recover.
-                if attempt < max_retries:
-                    logger.warning(
-                        "ask_agent: %s empty final text — "
-                        "retrying (%d/%d)",
-                        inst.agent_id, attempt, max_retries,
-                    )
-                    continue
-                # Last attempt empty — return empty (caller may
-                # synthesize placeholder downstream).
-                return ""
-            except Exception:
-                logger.warning(
-                    "ask_agent failed for %s (attempt %d)",
-                    inst.agent_id, attempt, exc_info=True,
-                )
-                if attempt >= max_retries:
-                    return None
-
-        # All retries returned empty final text. Synthesize a
-        # placeholder so Roundtable records the issue as touched
-        # (the sidecar agent likely did real work via tool_use
-        # — git push, edits — but qwen skipped the final text turn).
-        logger.warning(
-            "ask_agent: %s all %d retries empty final text — "
-            "synthesizing placeholder",
-            inst.agent_id, max_retries,
-        )
-        return (
-            f"[placeholder — agent {inst.agent_id} did work via "
-            f"tool_use but emitted no final text after {max_retries} "
-            f"retries (qwen drift). Check git log of agent workspace "
-            f"for actual changes.]"
-        )
+        try:
+            result = await self._executor.execute_node(
+                node_id=f"roundtable-{inst.agent_id}",
+                agent_url=inst.url,
+                agent_role=getattr(inst, "role", "agent"),
+                context=question,
+                metadata={
+                    "type": "peer_query",
+                    "from_agent": "acceptance",
+                    "attempt": "1",
+                },
+            )
+            output_text = result.get("output_text", "") or ""
+            if output_text:
+                return output_text
+            logger.warning(
+                "ask_agent: %s empty final text — using placeholder "
+                "(qwen drift, no retry per v126.6)",
+                inst.agent_id,
+            )
+            return (
+                f"[placeholder — agent {inst.agent_id} did work via "
+                f"tool_use but emitted no final text (qwen drift). "
+                f"Check git log of agent workspace for actual changes.]"
+            )
+        except Exception:
+            logger.warning(
+                "ask_agent failed for %s",
+                inst.agent_id, exc_info=True,
+            )
+            return None
 
     # ------------------------------------------------------------------
     # Phase 1: Preparation
     # ------------------------------------------------------------------
+
+    def _emit_prep_step(self, title: str, desc: str) -> None:
+        """Surface one deterministic acceptance-prep step to the
+        AcceptanceDrawer's Act 1.
+
+        Routed through ``sse_bridge.on_agent_status``'s ``[tool_call]``
+        prefix handler, which publishes a ``tool_called`` event carrying
+        ``node_id=accept-main`` and ``phase=acceptance_prep``. The frontend
+        ``useAcceptanceData`` reducer turns each such event into a real
+        ``prepEvents`` entry, replacing the previously hard-coded mock
+        checklist in ``ActPrep``.
+
+        Args:
+            title (`str`):
+                Short step name shown as the prep item title.
+            desc (`str`):
+                One-line detail shown to the right of the title.
+        """
+        self.sse.on_agent_status(
+            self._ACCEPT_NODE,
+            self._ACCEPT_AGENT,
+            "working",
+            message=f"[tool_call]{title}|{desc}",
+            phase="acceptance_prep",
+            inner_round=self.current_inner_round,
+        )
 
     async def _run_prep_phase(
         self,
@@ -2700,6 +2814,8 @@ class AcceptanceValidator:
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="验收准备：分析项目并搭建验证环境...",
+            phase="acceptance_prep",
+            inner_round=self.current_inner_round,
         )
 
         # v105 P4.13: reuse prep summary across rounds when present
@@ -2712,6 +2828,7 @@ class AcceptanceValidator:
                 "(written_at=%s)",
                 _cached.get("written_at", "?"),
             )
+            self._emit_prep_step("复用准备结果", "上一轮验证环境可复用")
             return {
                 "success": True,
                 "summary": _cached["summary"],
@@ -2720,7 +2837,15 @@ class AcceptanceValidator:
 
         # ── Deterministic pre-steps ────────────────────────────────
         await self._auto_install_deps()
+        self._emit_prep_step("依赖安装", "项目依赖已就绪")
         playwright_status = await self._check_playwright()
+        self._emit_prep_step("Playwright 就绪", "浏览器驱动已就位")
+        if self._all_service_urls:
+            self._emit_prep_step(
+                "服务连通", f"{len(self._all_service_urls)} 个服务运行中"
+            )
+        elif self._service_url:
+            self._emit_prep_step("服务连通", "服务运行中")
 
         # ── LLM-driven prep ───────────────────────────────────────
         # Prep installs validation tools ONLY. Service startup is
@@ -2831,6 +2956,10 @@ class AcceptanceValidator:
                 base_url=cli_config.get("anthropic_base_url", ""),
                 phase="acceptance-prep",
                 disable_thinking=cli_config.get("disable_thinking", False),
+                sse_node=self._ACCEPT_NODE,
+                sse_agent=self._ACCEPT_AGENT,
+                sse_phase="acceptance_prep",
+                sse_inner_round=self.current_inner_round,
             )
             prep_text = result.text
             prep_rc = result.return_code
@@ -2859,6 +2988,10 @@ class AcceptanceValidator:
                     base_url=cli_config.get("anthropic_base_url", ""),
                     phase="acceptance-prep-retry",
                     disable_thinking=cli_config.get("disable_thinking", False),
+                    sse_node=self._ACCEPT_NODE,
+                    sse_agent=self._ACCEPT_AGENT,
+                    sse_phase="acceptance_prep",
+                    sse_inner_round=self.current_inner_round,
                 )
                 prep_text = result.text
                 prep_rc = result.return_code
@@ -3356,6 +3489,8 @@ const {{ chromium }} = require('playwright');
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="开始多阶段验收验证（代码审查 + API测试 + UX验证）...",
+            phase="acceptance_prep",
+            inner_round=self.current_inner_round,
         )
 
         # Inject Playwright env so Claude CLI subprocess can find it
@@ -3457,6 +3592,8 @@ const {{ chromium }} = require('playwright');
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="代码审查：分析项目结构与代码质量...",
+            phase="acceptance_code",
+            inner_round=self.current_inner_round,
         )
 
         # Load API contracts for field-naming cross-check
@@ -3533,6 +3670,10 @@ const {{ chromium }} = require('playwright');
             base_url=cli_config.get("anthropic_base_url", ""),
             phase="code-validation",
             disable_thinking=cli_config.get("disable_thinking", False),
+            sse_node=self._ACCEPT_NODE,
+            sse_agent=self._ACCEPT_AGENT,
+            sse_phase="acceptance_code",
+            sse_inner_round=self.current_inner_round,
         )
         self._code_validation_usage = result.usage
         return result.text
@@ -3559,6 +3700,8 @@ const {{ chromium }} = require('playwright');
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="API 接口测试：逐个验证端点...",
+            phase="acceptance_api",
+            inner_round=self.current_inner_round,
         )
 
         # Build service URLs section
@@ -3689,6 +3832,10 @@ const {{ chromium }} = require('playwright');
             base_url=cli_config.get("anthropic_base_url", ""),
             phase="api-validation",
             disable_thinking=cli_config.get("disable_thinking", False),
+            sse_node=self._ACCEPT_NODE,
+            sse_agent=self._ACCEPT_AGENT,
+            sse_phase="acceptance_api",
+            sse_inner_round=self.current_inner_round,
         )
         self._api_validation_usage = result.usage
         return result.text
@@ -3715,6 +3862,8 @@ const {{ chromium }} = require('playwright');
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="UX 验证：使用 Playwright 进行用户体验测试...",
+            phase="acceptance_ux",
+            inner_round=self.current_inner_round,
         )
 
         # Build service URLs section
@@ -3874,6 +4023,13 @@ const {{ chromium }} = require('playwright');
         from claude_runner import ClaudeRunner
         runner = ClaudeRunner(sse=self.sse)
         mcp_json = self._build_cli_mcp_config(phase="ux-validation")
+
+        async def _ux_raw_event(evt: dict) -> None:
+            """Screenshot extraction for every UX-runner stream event."""
+            self._capture_screenshots_from_evt(
+                evt, node_id=self._ACCEPT_NODE, phase="acceptance_ux",
+            )
+
         _kw = dict(
             cwd=self.workspace.repo_dir,
             model=cli_config.get("model", ""),
@@ -3884,6 +4040,11 @@ const {{ chromium }} = require('playwright');
             phase="ux-validation",
             disable_thinking=cli_config.get("disable_thinking", False),
             disallowed_tools=["mcp__playwright__browser_install"],
+            sse_node=self._ACCEPT_NODE,
+            sse_agent=self._ACCEPT_AGENT,
+            sse_phase="acceptance_ux",
+            sse_inner_round=self.current_inner_round,
+            on_raw_event=_ux_raw_event,
         )
         result = await runner.run(prompt, **_kw)
         if getattr(result, "turn_count", 0) == 0:
@@ -3917,6 +4078,8 @@ const {{ chromium }} = require('playwright');
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="交叉诊断：分析 UX 问题的代码根因...",
+            phase="acceptance_ux",
+            inner_round=self.current_inner_round,
         )
 
         ux_summary = ux_report[:3000] if ux_report else ""
@@ -3968,6 +4131,10 @@ const {{ chromium }} = require('playwright');
             phase="cross-diagnosis",
             mcp_config=mcp_json,
             disallowed_tools=["Bash", "Write", "Edit"],
+            sse_node=self._ACCEPT_NODE,
+            sse_agent=self._ACCEPT_AGENT,
+            sse_phase="acceptance_scoring",
+            sse_inner_round=self.current_inner_round,
         )
         return result.text if result else ""
 
@@ -4080,6 +4247,7 @@ const {{ chromium }} = require('playwright');
         timeout: int = 0,
         sse_node: str = "",
         sse_agent: str = "",
+        phase: str = "",
     ) -> tuple[str, int]:
         """Run Claude Code CLI and return (full_text, return_code).
 
@@ -4091,6 +4259,7 @@ const {{ chromium }} = require('playwright');
             timeout: Hard timeout (0 = no hard timeout, use idle only).
             sse_node: SSE node identifier for status events.
             sse_agent: SSE agent name for status events.
+            phase: Acceptance phase tag forwarded to SSE events.
 
         Returns:
             Tuple of (extracted text output, process return code).
@@ -4249,7 +4418,10 @@ const {{ chromium }} = require('playwright');
                                 text_chunks.append(block["text"])
 
                     if sse_node and sse_agent:
-                        self._emit_sse(evt, text_chunks, sse_node, sse_agent)
+                        self._emit_sse(
+                            evt, text_chunks, sse_node, sse_agent,
+                            phase=phase,
+                        )
 
             await _drain_stderr()
             await proc.wait()
@@ -4384,6 +4556,13 @@ const {{ chromium }} = require('playwright');
                 "score": 0,
                 "recommendations": ["No validation output to score"],
             }
+
+        self.sse.on_agent_status(
+            self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
+            message="正在汇总 code/api/ux 报告并出最终评分...",
+            phase="acceptance_scoring",
+            inner_round=self.current_inner_round,
+        )
 
         # ── Tool 1: Overall score (simple, reliable) ──────────
         score_tool = {
@@ -5436,12 +5615,139 @@ const {{ chromium }} = require('playwright');
     # SSE emission
     # ------------------------------------------------------------------
 
+    def _publish_screenshot(
+        self, key: str, node_id: str, phase: str,
+    ) -> None:
+        """Publish a ``screenshot_captured`` event (fire-and-forget).
+
+        Args:
+            key (`str`):
+                S3 object key of the uploaded screenshot.
+            node_id (`str`):
+                SSE node identifier (``accept-main``).
+            phase (`str`):
+                Event phase tag; falls back to ``acceptance_ux``.
+        """
+        try:
+            self.sse._publish(
+                "screenshot_captured",
+                {
+                    "url": key,
+                    "phase": phase or "acceptance_ux",
+                    "node_id": node_id,
+                    "inner_round_number": self.current_inner_round,
+                    "ts": time.time(),
+                },
+            )
+        except Exception:
+            pass
+
+    def _capture_screenshots_from_evt(
+        self,
+        evt: dict[str, Any],
+        *,
+        node_id: str,
+        phase: str = "acceptance_ux",
+    ) -> None:
+        """Extract & publish screenshots from a user/tool_result event.
+
+        Two channels:
+
+        1. Inline base64 ``image`` blocks — Playwright MCP sometimes
+           returns the screenshot inline in the tool result.
+        2. ``*.png`` file paths echoed in tool_result TEXT that exist on
+           disk — ``browser_take_screenshot`` usually saves to a file
+           and only mentions the path. Each path is uploaded once.
+
+        Fire-and-forget: failures must never break the validation flow.
+
+        Args:
+            evt (`dict[str, Any]`):
+                One parsed stream-json event from the CLI runner.
+            node_id (`str`):
+                SSE node identifier (``accept-main``).
+            phase (`str`, optional):
+                Event phase tag for the published events.
+        """
+        if evt.get("type") != "user" or not evt.get("message"):
+            return
+        seen = getattr(self, "_screenshot_paths_seen", None)
+        if seen is None:
+            seen = set()
+            self._screenshot_paths_seen = seen
+        round_id = getattr(self.sse, "execution_round_id", "unknown")
+        content = evt["message"].get("content", [])
+        if not isinstance(content, list):
+            return
+        for block in content:
+            if not (
+                isinstance(block, dict)
+                and block.get("type") == "tool_result"
+            ):
+                continue
+            tr_content = block.get("content", "")
+            texts: list[str] = []
+            if isinstance(tr_content, list):
+                for b in tr_content:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "image":
+                        src = b.get("source", {})
+                        if src.get("type") != "base64":
+                            continue
+                        try:
+                            data = base64.b64decode(src.get("data", ""))
+                            key = _make_screenshot_key(
+                                round_id,
+                                self.current_inner_round,
+                                time.time(),
+                            )
+                            if upload_to_s3 is not None:
+                                upload_to_s3(data, key, "image/png")
+                            self._publish_screenshot(key, node_id, phase)
+                        except Exception:
+                            pass
+                    elif b.get("type") == "text":
+                        texts.append(b.get("text", ""))
+            elif isinstance(tr_content, str):
+                texts.append(tr_content)
+
+            for txt in texts:
+                for hit in re.findall(r"[\w./~-]*/[\w.-]+\.png\b", txt):
+                    path = (
+                        hit if os.path.isabs(hit)
+                        else os.path.join(
+                            getattr(self.workspace, "repo_dir", "")
+                            or "",
+                            hit,
+                        )
+                    )
+                    if path in seen or not os.path.isfile(path):
+                        continue
+                    seen.add(path)
+                    try:
+                        with open(path, "rb") as fh:
+                            data = fh.read()
+                        if not data:
+                            continue
+                        key = _make_screenshot_key(
+                            round_id,
+                            self.current_inner_round,
+                            time.time(),
+                        )
+                        if upload_to_s3 is not None:
+                            upload_to_s3(data, key, "image/png")
+                        self._publish_screenshot(key, node_id, phase)
+                    except Exception:
+                        pass
+
     def _emit_sse(
         self,
         evt: dict[str, Any],
         text_chunks: list[str],
         node_id: str,
         agent_name: str,
+        phase: str = "",
     ) -> None:
         """Parse a single stream-json event and emit SSE for observability."""
         evt_type = evt.get("type", "")
@@ -5454,6 +5760,8 @@ const {{ chromium }} = require('playwright');
                     self.sse.on_agent_status(
                         node_id, agent_name, "working",
                         message=f"[{agent_name}] [thinking]{content[:300]}",
+                        phase=phase,
+                        inner_round=self.current_inner_round,
                     )
                 return
 
@@ -5472,6 +5780,8 @@ const {{ chromium }} = require('playwright');
                                 f"[{agent_name}] [thinking]"
                                 f"{text[:300]}"
                             ),
+                            phase=phase,
+                            inner_round=self.current_inner_round,
                         )
                 elif block_type == "tool_use":
                     tool_name = block.get("name", "unknown")
@@ -5481,10 +5791,18 @@ const {{ chromium }} = require('playwright');
                         node_id, agent_name,
                         tool_name, desc,
                         subtype="tool_call",
+                        phase=phase,
+                        inner_round=self.current_inner_round,
                     )
 
         elif evt_type == "user" and evt.get("message"):
             content = evt["message"].get("content", [])
+            # Screenshot pipeline (inline base64 + on-disk png paths) —
+            # once per event; shared with the ClaudeRunner on_raw_event
+            # path via _capture_screenshots_from_evt.
+            self._capture_screenshots_from_evt(
+                evt, node_id=node_id, phase=phase,
+            )
             for block in content:
                 if (
                     isinstance(block, dict)
@@ -5511,6 +5829,8 @@ const {{ chromium }} = require('playwright');
                         "", f"Result: {'error' if is_error else 'ok'}",
                         subtype="tool_result",
                         success=not is_error,
+                        phase=phase,
+                        inner_round=self.current_inner_round,
                     )
 
         elif evt_type == "result":
@@ -5670,13 +5990,24 @@ const {{ chromium }} = require('playwright');
         )
 
         try:
-            if _upload_bytes(key, md_content.encode("utf-8"), "text/markdown; charset=utf-8"):
+            if _upload_bytes(
+                key, md_content.encode("utf-8"), "text/markdown; charset=utf-8",
+            ):
                 logger.info("Acceptance report uploaded: %s", key)
                 return key
             return ""
         except Exception as exc:
             logger.warning("Failed to upload acceptance report: %s", exc)
             return ""
+
+        # NOTE: We do NOT register an ExecutionArtifact row here. ``execution.*``
+        # is a Django app that lives in the ECS process — the ECI container
+        # this code runs inside has no Django runtime. Celery's
+        # ``orchestration.tasks._save_acceptance_report_artifact`` reads
+        # ``acceptance["report_s3_key"]`` after the round returns and creates
+        # the ExecutionArtifact row there. Desk then falls back to
+        # ``storage.get_artifact_content()`` which downloads the markdown
+        # from OSS using the stored ``s3_key``.
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -5818,6 +6149,38 @@ const {{ chromium }} = require('playwright');
                 + "\n"
             )
         return artifact_desc
+
+    @staticmethod
+    def _is_frontend_only_project(per_req: dict) -> bool:
+        """Detect if all requirements are frontend/UI work.
+
+        Used by the overall-score gate: a pure frontend project (e.g.
+        React + localStorage) has no backend API to validate, so a
+        missing UX phase shouldn't drag the score down to 0.70.
+
+        Args:
+            per_req (`dict`):
+                Acceptance per_requirement dict (req_id → entry).
+
+        Returns:
+            `bool`:
+                True if every requirement's owner is in {"frontend", "ui"}
+                and at least one explicit frontend/ui owner exists.
+                False if any requirement has non-frontend owner, or if
+                per_req is empty / has no recognizable owners.
+        """
+        if not per_req:
+            return False
+        frontend_owners = {"frontend", "ui"}
+        has_explicit_fe = False
+        for entry in per_req.values():
+            owner = (entry or {}).get("owner", "").strip().lower()
+            if not owner:
+                continue
+            if owner not in frontend_owners:
+                return False
+            has_explicit_fe = True
+        return has_explicit_fe
 
     @staticmethod
     def _ux_has_blocking_issues(ux_report: str) -> list[str]:
@@ -6042,16 +6405,31 @@ const {{ chromium }} = require('playwright');
         # below 0.80 the delivery cannot claim "passed" no matter what
         # the other dimensions say.
         have_ux = ux_raw is not None and ux_raw > 0
+        ux_ran = ux_raw is not None  # distinguishes "didn't run" vs "ran=0"
+        is_fe_only = AcceptanceValidator._is_frontend_only_project(
+            acceptance.get("per_requirement", {}),
+        )
+
         if not have_ux:
-            # No UX evidence = we have no user-visible signal.  Cap
-            # hard at 70% so the pipeline never claims success
-            # without ever having opened the app.
-            if has_api_score:
-                overall = min(
-                    0.5 * req_avg + 0.5 * api_score, 0.70,
-                )
+            # No usable UX score. Sub-cases:
+            if is_fe_only and not ux_ran:
+                # Pure frontend project + UX phase never ran (no backend
+                # to validate, no Playwright result). Trust req_avg as
+                # the primary signal — there's nothing else to gate on.
+                if has_api_score:
+                    overall = 0.5 * req_avg + 0.5 * api_score
+                else:
+                    overall = req_avg
             else:
-                overall = min(req_avg, 0.70)
+                # Either UX ran and scored 0, OR project has backend/api
+                # work that wasn't UX-validated. Cap at 0.70 to prevent
+                # the pipeline claiming success without user-visible signal.
+                if has_api_score:
+                    overall = min(
+                        0.5 * req_avg + 0.5 * api_score, 0.70,
+                    )
+                else:
+                    overall = min(req_avg, 0.70)
         else:
             if has_api_score:
                 overall = (

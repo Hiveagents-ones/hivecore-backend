@@ -240,3 +240,41 @@ class CentrifugoClient:
         except Exception as e:
             logger.warning("[Centrifugo] Broadcast error: %s", e)
             return False
+
+
+def mint_subscription_token(channel: str, *, user_id: str) -> str:
+    """Mint a Centrifugo JWT for the given channel.
+
+    Centrifugo's subscribe token uses HS256 with a shared secret
+    (env: CENTRIFUGO_TOKEN_SECRET). The token contains:
+        sub: user_id (so Centrifugo can authenticate),
+        channel: the channel name the user may subscribe to,
+        exp: 1 hour from now.
+
+    Args:
+        channel (`str`):
+            The Centrifugo channel name.
+        user_id (`str`):
+            The authenticated user's ID string.
+
+    Returns:
+        `str`:
+            Signed JWT string.
+    """
+    import os
+    import time
+
+    import jwt
+
+    secret = os.environ.get('CENTRIFUGO_TOKEN_SECRET', '')
+    if not secret:
+        raise RuntimeError('CENTRIFUGO_TOKEN_SECRET env not set')
+    return jwt.encode(
+        {
+            'sub': user_id,
+            'channel': channel,
+            'exp': int(time.time()) + 3600,
+        },
+        secret,
+        algorithm='HS256',
+    )

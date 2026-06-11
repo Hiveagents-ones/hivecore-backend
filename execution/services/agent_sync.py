@@ -370,28 +370,29 @@ class AgentSyncService:
         agent_configs = []
 
         for member in team_members:
+            # Phase 4: prefer TeamMember flat fields; fall back to the FK
+            # for AgentLoader / orchestrator profile builder (still take
+            # Agent until Phase 5 migrates their signatures).
             agent = member.agent
-            if not agent:
-                continue
 
             try:
                 # 使用 AgentLoader 加载 Agent 配置
                 # 对于 Metaso Agent，这会自动构建知识库
-                if build_knowledge_bases:
+                if build_knowledge_bases and agent is not None:
                     agent_config = loader.load_agent(agent)
                 else:
-                    # 不构建知识库，只获取配置
-                    profile = agent.profile_json or {}
+                    # 不构建知识库或 agent FK 空，直接从 TeamMember 取
+                    profile = member.profile_json or {}
                     agent_config = {
-                        "agent_id": agent.runtime_agent_id or str(agent.id),
-                        "db_agent_id": agent.id,
-                        "name": agent.name,
-                        "source_type": agent.source_type,
+                        "agent_id": member.runtime_agent_id or str(member.id),
+                        "db_agent_id": member.agent_id,
+                        "name": member.agent_name,
+                        "source_type": member.source_type,
                         "system_prompt": profile.get("system_prompt", ""),
-                        "tags": agent.tags or [],
-                        "domains": agent.domains or [],
-                        "knowledge_collection": agent.knowledge_collection,
-                        "knowledge_initialized": agent.knowledge_initialized,
+                        "tags": member.tags or [],
+                        "domains": member.domains or [],
+                        "knowledge_collection": member.knowledge_collection,
+                        "knowledge_initialized": member.knowledge_initialized,
                         "profile": profile,
                     }
 
@@ -400,31 +401,32 @@ class AgentSyncService:
                 agent_config["team_member_id"] = member.id
                 agent_configs.append(agent_config)
 
-                # 统计 Metaso Agent
-                if agent.source_type == Agent.SourceType.METASO:
+                # 统计 Metaso Agent (read flat field)
+                if member.source_type == Agent.SourceType.METASO:
                     metaso_count += 1
-                    if agent.knowledge_initialized:
+                    if member.knowledge_initialized:
                         knowledge_built_count += 1
 
-                # 同步到 HiveCore orchestrator
-                profile = AgentSelectionAdapter.build_agent_profile_from_backend(agent)
+                # 同步到 HiveCore orchestrator — still goes through Agent
+                # FK until Phase 5 migrates the adapter signature.
+                if agent is not None:
+                    profile = AgentSelectionAdapter.build_agent_profile_from_backend(agent)
 
-                # 如果是 Metaso Agent，需要添加额外的配置
-                if agent.source_type == Agent.SourceType.METASO:
-                    profile_dict = profile.__dict__ if hasattr(profile, '__dict__') else {}
-                    profile_dict['knowledge_collection'] = agent.knowledge_collection
-                    profile_dict['search_query'] = agent.profile_json.get('search_query', '')
+                    if member.source_type == Agent.SourceType.METASO:
+                        profile_dict = profile.__dict__ if hasattr(profile, '__dict__') else {}
+                        profile_dict['knowledge_collection'] = member.knowledge_collection
+                        profile_dict['search_query'] = (member.profile_json or {}).get('search_query', '')
 
-                orchestrator.register_candidates([profile])
+                    orchestrator.register_candidates([profile])
                 synced_count += 1
 
                 logger.info(
-                    f"[AgentSyncService] Synced agent: {agent.agent_no} - {agent.name} "
-                    f"(type={agent.source_type}, knowledge_init={agent.knowledge_initialized})"
+                    f"[AgentSyncService] Synced agent: {member.agent_no} - {member.agent_name} "
+                    f"(type={member.source_type}, knowledge_init={member.knowledge_initialized})"
                 )
 
             except Exception as e:
-                logger.error(f"[AgentSyncService] Failed to sync agent {agent.id}: {e}")
+                logger.error(f"[AgentSyncService] Failed to sync agent {member.agent_id}: {e}")
 
         result = {
             "synced_count": synced_count,
@@ -455,25 +457,24 @@ class AgentSyncService:
         """
         from execution.services.agent_loader import AgentLoader
 
-        team_members = project.team_members.select_related('agent').all()
+        team_members = project.team_members.all()
         configs = []
 
         for member in team_members:
-            agent = member.agent
-            if not agent:
-                continue
-
-            profile = agent.profile_json or {}
+            # Phase 4: read flat fields off the TeamMember row instead of
+            # joining through the (now-nullable) Agent FK. Existing rows
+            # were backfilled by migration 0060.
+            profile = member.profile_json or {}
             config = {
-                "agent_id": agent.runtime_agent_id or str(agent.id),
-                "db_agent_id": agent.id,
-                "name": agent.name,
-                "source_type": agent.source_type,
+                "agent_id": member.runtime_agent_id or str(member.id),
+                "db_agent_id": member.agent_id,  # legacy field name; may be None
+                "name": member.agent_name,
+                "source_type": member.source_type,
                 "system_prompt": profile.get("system_prompt", ""),
-                "tags": agent.tags or [],
-                "domains": agent.domains or [],
-                "knowledge_collection": agent.knowledge_collection,
-                "knowledge_initialized": agent.knowledge_initialized,
+                "tags": member.tags or [],
+                "domains": member.domains or [],
+                "knowledge_collection": member.knowledge_collection,
+                "knowledge_initialized": member.knowledge_initialized,
                 "role": member.role,
                 "team_member_id": member.id,
             }

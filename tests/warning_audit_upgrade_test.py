@@ -127,25 +127,26 @@ class TestConsensusHardStopOnMissingConfig:
                 },
             )
 
-    def test_single_node_still_returns_none(self, orch):
-        """Legitimate skip path (< 2 work nodes, non-fix round) is untouched."""
+    def test_single_node_no_longer_short_circuits(self, orch):
+        """P-G.5 方案 C: the ``len(work_nodes) < 2`` short-circuit has
+        been removed so single-node / single-agent rounds can still
+        produce a plan via _run_consensus R4. With missing config the
+        hard-stop in the config check now fires uniformly, regardless
+        of work_node count — matching the multi-agent path.
+        """
         loop = asyncio.new_event_loop()
         try:
-            spec, plans = loop.run_until_complete(
-                orch._run_consensus(
-                    [_work_nodes_2agents()[0]],
-                    _config_map_2agents(),
-                    {
-                        "anthropic_base_url": "",
-                        "anthropic_api_key": "",
-                        "model": "",
-                    },
-                ),
-            )
+            with pytest.raises(RuntimeError, match="Consensus"):
+                loop.run_until_complete(
+                    orch._run_consensus(
+                        [_work_nodes_2agents()[0]],
+                        _config_map_2agents(),
+                        {
+                            "anthropic_base_url": "",
+                            "anthropic_api_key": "",
+                            "model": "",
+                        },
+                    ),
+                )
         finally:
             loop.close()
-        # Important: the len(work_nodes) < 2 short-circuit runs BEFORE the
-        # config check, so single-node fix-skip still returns (None, None)
-        # without raising.  Hard-stop only triggers on the config branch.
-        assert spec is None
-        assert plans is None

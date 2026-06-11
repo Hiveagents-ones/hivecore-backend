@@ -880,7 +880,7 @@ class PhoneLoginView(APIView):
         username = f'phone_{phone}'
         user_exists = User.objects.filter(username=username).exists()
 
-        # Invitation code is optional; validate only if provided for new users
+        # Validate invitation code only for new users who provided one
         invitation_code_obj = None
         if not user_exists and invitation_code:
             from .models import InvitationCode
@@ -1099,7 +1099,7 @@ class EmailLoginView(APIView):
             user = User.objects.get(email=email)
             is_new = False
         except User.DoesNotExist:
-            # Invitation code is optional; validate only if provided
+            # Validate invitation code only for new users who provided one
             if invitation_code:
                 from .models import InvitationCode
                 try:

@@ -119,6 +119,26 @@ def _build_peer_comm_settings(agent_id: str, agent_role: str) -> dict:
                     }],
                 },
                 {
+                    # image-guard — blocks PIL `Image.new(` /
+                    # `ImageDraw.Draw(` placeholder generation, points
+                    # the agent at mcp__multimodal__text_to_image.
+                    # Registered HERE (not in sidecar _hooks.py
+                    # settings.json) because this settings.local.json
+                    # wholesale-overrides settings.json hook sections.
+                    # Script ships via the code bundle: agent-config/
+                    # hooks/*.sh → bundle agent/hooks/ → /opt/agent/
+                    # hooks/ (push_code*.sh copies + chmod +x).
+                    # Self-skips test files; IMAGE_GUARD_DISABLE=1 is
+                    # the per-shell escape hatch.
+                    "matcher": "Bash|Edit|Write|NotebookEdit",
+                    "hooks": [{
+                        "type": "command",
+                        "command": (
+                            "/opt/agent/hooks/pretool-image-guard.sh"
+                        ),
+                    }],
+                },
+                {
                     # v130 — contract-check-gate (Bash only, frontend
                     # only).  Intercepts `git commit` / `git push`,
                     # runs contract-check.py, blocks the commit
@@ -1548,6 +1568,16 @@ class WorkspaceManager:
         """
         files: list[dict[str, str | int]] = []
 
+        # Acceptance-process artifacts that land inside the delivery
+        # clone (validators run with cwd=repo_dir) but are NOT part of
+        # the deliverable. ``git ls-files --others`` picks them up
+        # because the project's .gitignore doesn't know about them.
+        _PROCESS_DIRS = (".playwright-mcp", ".ux-shots")
+
+        def _is_process_artifact(rel_path: str) -> bool:
+            top = rel_path.replace("\\", "/").split("/", 1)[0]
+            return top in _PROCESS_DIRS
+
         # Prefer git ls-files: only tracked + untracked-but-not-ignored
         try:
             result = subprocess.run(
@@ -1559,7 +1589,7 @@ class WorkspaceManager:
             if result.returncode == 0 and result.stdout.strip():
                 for rel in result.stdout.strip().split("\n"):
                     rel = rel.strip()
-                    if not rel:
+                    if not rel or _is_process_artifact(rel):
                         continue
                     full = os.path.join(directory, rel)
                     try:
@@ -1577,7 +1607,10 @@ class WorkspaceManager:
 
         # Fallback: os.walk skipping .git
         for root, dirs, filenames in os.walk(directory):
-            dirs[:] = [d for d in dirs if d != ".git"]
+            dirs[:] = [
+                d for d in dirs
+                if d != ".git" and d not in _PROCESS_DIRS
+            ]
             for fname in filenames:
                 full = os.path.join(root, fname)
                 rel = os.path.relpath(full, directory)
@@ -1840,8 +1873,14 @@ class WorkspaceManager:
         """
         files: list[dict[str, str | int]] = []
         for root, dirs, filenames in os.walk(self.repo_dir):
-            # Skip .git directory
-            dirs[:] = [d for d in dirs if d != ".git"]
+            # Skip .git and acceptance-process artifact dirs (see
+            # list_files: validators run with cwd=repo_dir and drop
+            # .playwright-mcp/ etc. there).
+            dirs[:] = [
+                d for d in dirs
+                if d != ".git"
+                and d not in (".playwright-mcp", ".ux-shots")
+            ]
             for fname in filenames:
                 full = os.path.join(root, fname)
                 rel = os.path.relpath(full, self.repo_dir)

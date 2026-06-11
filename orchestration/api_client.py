@@ -20,9 +20,15 @@ Usage::
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+#: Refresh endpoint for expired-but-within-grace internal service tokens.
+#: See ``authentication/backends.py`` (REFRESH_GRACE = 24h) and
+#: ``backend/urls.py`` — the path is registered WITHOUT a trailing slash.
+_TOKEN_REFRESH_PATH = "/api/v1/internal/tokens/refresh"
 
 
 class HiveCoreAPIClient:
@@ -46,6 +52,12 @@ class HiveCoreAPIClient:
         self.auth_token = auth_token
         self.timeout = timeout
         self._client: Any = None  # lazy httpx.AsyncClient
+        # Lazy sync client — only instantiated when the P-G.4 sync
+        # helpers (``post`` / ``get`` / ``decide_proposal``) run.
+        # Reused across the entire orchestrator-instance lifetime so
+        # the 24h polling loop (~8 640 GETs worst-case) amortises one
+        # TCP/TLS handshake.
+        self._sync_http: Any = None  # lazy httpx.Client
 
     async def _get_client(self) -> Any:
         """Get or create the httpx async client."""
@@ -64,10 +76,97 @@ class HiveCoreAPIClient:
         return self._client
 
     async def close(self) -> None:
-        """Close the underlying HTTP client."""
+        """Close the underlying HTTP client(s)."""
         if self._client:
             await self._client.aclose()
             self._client = None
+        if self._sync_http is not None:
+            try:
+                self._sync_http.close()
+            except Exception:
+                logger.warning(
+                    "sync httpx.Client close failed; ignoring",
+                    exc_info=True,
+                )
+            self._sync_http = None
+
+    # ------------------------------------------------------------------
+    # Token refresh on 401
+    # ------------------------------------------------------------------
+
+    def _apply_new_token(self, new_token: str) -> None:
+        """Swap the auth token on this client and both httpx instances.
+
+        Also mirrors the token into ``BACKEND_AUTH_TOKEN`` so any code that
+        re-reads the environment (e.g. ``_v115_check_and_refresh_token``,
+        container restarts) picks up the fresh value.
+
+        Args:
+            new_token (`str`):
+                The freshly issued internal service token.
+        """
+        self.auth_token = new_token
+        os.environ["BACKEND_AUTH_TOKEN"] = new_token
+        for http in (self._client, self._sync_http):
+            if http is not None:
+                http.headers["Authorization"] = f"Bearer {new_token}"
+
+    async def _refresh_token_async(self) -> bool:
+        """Exchange the (expired) token for a fresh one after a 401.
+
+        Internal tokens expire after 2h (``MAX_AGE``) but remain
+        exchangeable for 24h (``REFRESH_GRACE``) via the refresh endpoint.
+        Long rounds (fix_round loops) routinely exceed 2h, so a 401 here
+        usually means "expired", not "invalid".
+
+        Returns:
+            `bool`:
+                True when a new token was obtained and applied.
+        """
+        try:
+            client = await self._get_client()
+            resp = await client.post(_TOKEN_REFRESH_PATH)
+            if resp.status_code == 200:
+                new_token = (resp.json() or {}).get("token", "")
+                if new_token:
+                    self._apply_new_token(new_token)
+                    logger.warning(
+                        "[token-refresh] internal token refreshed after 401",
+                    )
+                    return True
+            logger.warning(
+                "[token-refresh] refresh rejected: HTTP %d %s",
+                resp.status_code, resp.text[:200],
+            )
+        except Exception as exc:
+            logger.warning("[token-refresh] refresh error: %s", exc)
+        return False
+
+    def _refresh_token_sync(self) -> bool:
+        """Synchronous twin of :meth:`_refresh_token_async`.
+
+        Returns:
+            `bool`:
+                True when a new token was obtained and applied.
+        """
+        try:
+            client = self._get_sync_http()
+            resp = client.post(_TOKEN_REFRESH_PATH)
+            if resp.status_code == 200:
+                new_token = (resp.json() or {}).get("token", "")
+                if new_token:
+                    self._apply_new_token(new_token)
+                    logger.warning(
+                        "[token-refresh] internal token refreshed after 401",
+                    )
+                    return True
+            logger.warning(
+                "[token-refresh] refresh rejected: HTTP %d %s",
+                resp.status_code, resp.text[:200],
+            )
+        except Exception as exc:
+            logger.warning("[token-refresh] refresh error: %s", exc)
+        return False
 
     # ------------------------------------------------------------------
     # Generic helpers
@@ -77,6 +176,8 @@ class HiveCoreAPIClient:
         """Send GET request and return parsed JSON."""
         client = await self._get_client()
         resp = await client.get(path, params=params)
+        if resp.status_code == 401 and await self._refresh_token_async():
+            resp = await client.get(path, params=params)
         resp.raise_for_status()
         return resp.json()
 
@@ -130,6 +231,8 @@ class HiveCoreAPIClient:
         """Send POST request and return parsed JSON."""
         client = await self._get_client()
         resp = await client.post(path, json=json_data)
+        if resp.status_code == 401 and await self._refresh_token_async():
+            resp = await client.post(path, json=json_data)
         resp.raise_for_status()
         return resp.json()
 
@@ -137,6 +240,8 @@ class HiveCoreAPIClient:
         """Send PATCH request and return parsed JSON."""
         client = await self._get_client()
         resp = await client.patch(path, json=json_data)
+        if resp.status_code == 401 and await self._refresh_token_async():
+            resp = await client.patch(path, json=json_data)
         resp.raise_for_status()
         return resp.json()
 
@@ -336,6 +441,127 @@ class HiveCoreAPIClient:
         }
 
     # ------------------------------------------------------------------
+    # Synchronous helpers (P-G.4 Task 7)
+    #
+    # These are deliberately blocking — the user-consent gate
+    # ``_wait_for_skill_approval`` is a pure-sync helper that the
+    # orchestrator wraps via ``asyncio.to_thread``. Async wrappers
+    # would force the gate to be async too, which the unit tests
+    # (MagicMock-based) intentionally avoid.
+    # ------------------------------------------------------------------
+
+    def _sync_headers(self) -> dict:
+        return {
+            "Authorization": f"Bearer {self.auth_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+    def _get_sync_http(self) -> Any:
+        """Lazy-init the shared synchronous ``httpx.Client``.
+
+        Returns:
+            `httpx.Client`:
+                Singleton for the duration of the API-client lifetime.
+                One TCP/TLS handshake amortised across all sync calls
+                (matters because the proposal poll loop can issue
+                thousands of GETs over a 24h window).
+        """
+        if self._sync_http is None:
+            import httpx
+
+            self._sync_http = httpx.Client(
+                base_url=self.base_url,
+                timeout=self.timeout,
+                headers=self._sync_headers(),
+            )
+        return self._sync_http
+
+    def post(self, path: str, body: dict | None = None) -> Any:
+        """Synchronous POST returning parsed JSON.
+
+        Args:
+            path (`str`):
+                API path relative to ``base_url``.
+            body (`dict | None`):
+                JSON-encodable body.
+
+        Returns:
+            `Any`:
+                Parsed JSON response.
+        """
+        client = self._get_sync_http()
+        resp = client.post(path, json=body or {})
+        if resp.status_code == 401 and self._refresh_token_sync():
+            resp = client.post(path, json=body or {})
+        resp.raise_for_status()
+        return resp.json()
+
+    def patch(self, path: str, body: dict | None = None) -> Any:
+        """Synchronous PATCH returning parsed JSON.
+
+        Used by the post-create evaluation pipeline to attach
+        ``test_run_summary`` / ``quality_score`` / ``preview_md`` /
+        ``scenarios_dump`` to an existing SkillRelease row.
+        """
+        client = self._get_sync_http()
+        resp = client.patch(path, json=body or {})
+        if resp.status_code == 401 and self._refresh_token_sync():
+            resp = client.patch(path, json=body or {})
+        resp.raise_for_status()
+        return resp.json()
+
+    def get(self, path: str, params: dict | None = None) -> Any:
+        """Synchronous GET returning parsed JSON.
+
+        Args:
+            path (`str`):
+                API path relative to ``base_url``.
+            params (`dict | None`):
+                Query parameters.
+
+        Returns:
+            `Any`:
+                Parsed JSON response (dict or list).
+        """
+        client = self._get_sync_http()
+        resp = client.get(path, params=params)
+        if resp.status_code == 401 and self._refresh_token_sync():
+            resp = client.get(path, params=params)
+        resp.raise_for_status()
+        return resp.json()
+
+    def decide_proposal(
+        self,
+        *,
+        round_id,
+        proposal_id,
+        final_skills: list[str],
+    ) -> Any:
+        """Auto-reject (or approve) a SkillProposal from the orchestrator.
+
+        Used by ``_wait_for_skill_approval`` on the 24h timeout path.
+
+        Args:
+            round_id:
+                UUID of the execution round.
+            proposal_id (`int`):
+                Primary key of the SkillProposal row.
+            final_skills (`list[str]`):
+                The decided skill list. ``[]`` is the canonical
+                auto-reject signal.
+
+        Returns:
+            `Any`:
+                Parsed JSON response from the ``/decide/`` endpoint.
+        """
+        return self.post(
+            f"/api/v1/rounds/{round_id}/skill-proposals/"
+            f"{proposal_id}/decide/",
+            {"final_skills": list(final_skills)},
+        )
+
+    # ------------------------------------------------------------------
     # Finalize callback
     # ------------------------------------------------------------------
 
@@ -361,5 +587,56 @@ class HiveCoreAPIClient:
         except Exception:
             logger.warning(
                 "Failed to send finalize callback",
+                exc_info=True,
+            )
+
+    async def ingest_timeline_event(
+        self,
+        *,
+        event_type: str,
+        project_id: str,
+        agent_id: str = "",
+        message: str = "",
+        metadata: dict | None = None,
+        node_id: str = "",
+    ) -> None:
+        """Send a TimelineEvent to Django's ingest endpoint.
+
+        Round-table R3 / R4 consumers use this to push consensus
+        decisions and per-agent task plans back into the Django
+        snapshot tables (ProjectDecision / AgentTaskItem) via
+        ``IngestTimelineView._dual_write_snapshot``.
+
+        Failures are logged but never raised — the orchestration loop
+        must keep running even if the side-channel write fails.
+
+        Args:
+            event_type: TimelineEvent type tag (e.g. ``decision``,
+                ``task_board_updated``).
+            project_id: Django Project pk as string.
+            agent_id: Optional agent identifier; per-event branch may
+                fall back to ``metadata`` fields when blank.
+            message: Short human-readable summary stored on
+                ``TimelineEvent.message``.
+            metadata: Payload dict, schema depends on ``event_type``.
+            node_id: Optional task graph node id.
+        """
+        body = {
+            "event_type": event_type,
+            "project_id": project_id,
+            "agent_id": agent_id,
+            "node_id": node_id,
+            "message": (message or "")[:500],
+            "metadata": metadata or {},
+        }
+        try:
+            await self._post(
+                "/api/v1/observability/ingest/timeline/",
+                body,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to ingest timeline event type=%s",
+                event_type,
                 exc_info=True,
             )

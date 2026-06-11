@@ -59,7 +59,7 @@ class AgentBody:
 @dataclass
 class SkillBase:
     skill_id: str
-    name: str
+    name: str = ""
     skill_type: str = ""  # 子类填
     slot_class: str = ""  # 子类填
 
@@ -111,6 +111,8 @@ class ToolsSkill(SkillBase):
 class GatesSkill(SkillBase):
     hard_gates: list[str] = field(default_factory=list)
     soft_gates: list[str] = field(default_factory=list)
+    # 阶段 2 G4: 钩子注册映射 { event: [{cmd / matcher / ...}] }
+    hooks: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     skill_type: str = "gates"
     slot_class: str = "gates"
 
@@ -119,6 +121,8 @@ class GatesSkill(SkillBase):
 class MemorySkill(SkillBase):
     backend: str = "context"  # context / short_term / long_term
     config: dict[str, Any] = field(default_factory=dict)
+    # 阶段 2 G4: 装配产物里的 memory_config 累积入口
+    memory_config: dict[str, Any] = field(default_factory=dict)
     skill_type: str = "memory"
     slot_class: str = "memory"
 
@@ -127,6 +131,8 @@ class MemorySkill(SkillBase):
 class CollaborationSkill(SkillBase):
     capabilities: list[str] = field(default_factory=list)
     prompt_section: str = ""
+    # 阶段 2 G4: 装配产物里的 collaboration_config 累积入口
+    collaboration_config: dict[str, Any] = field(default_factory=dict)
     skill_type: str = "collaboration"
     slot_class: str = "collaboration"
 
@@ -141,10 +147,17 @@ class Preset:
 
 @dataclass
 class AssemblyOutput:
-    """装配产物。"""
+    """装配产物。
+
+    阶段 2 G4 起新增 ``memory_config`` / ``collaboration_config`` 两个累积位；
+    ``warnings`` 字段同时容纳旧的 ``str`` 和新的 ``ConflictWarning`` 实例，调用
+    方按 ``isinstance`` 区分处理。
+    """
     claude_md: str
     skill_files: dict[str, str] = field(default_factory=dict)
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
-    hooks: dict[str, list[dict[str, str]]] = field(default_factory=dict)
+    hooks: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    memory_config: dict[str, Any] = field(default_factory=dict)
+    collaboration_config: dict[str, Any] = field(default_factory=dict)
     system_prompt: str = ""
-    warnings: list[str] = field(default_factory=list)
+    warnings: list = field(default_factory=list)

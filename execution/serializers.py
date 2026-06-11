@@ -104,6 +104,9 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
             'user_accepted_at',
             # Delivery manifest
             'delivery_manifest',
+            # WorkSpace WorkDetail stats — Manager 写入的预估
+            'estimated_duration_ms',
+            'estimated_cost_usd',
             'created_at',
             'updated_at',
         ]
@@ -418,22 +421,6 @@ class RequirementItemSerializer(serializers.Serializer):
     )
 
 
-class SuggestAgentsRequestSerializer(serializers.Serializer):
-    """Serializer for suggest-agents request."""
-
-    requirements = serializers.ListField(
-        child=RequirementItemSerializer(),
-        required=True,
-        min_length=1,
-        help_text='List of requirements to analyze',
-    )
-    stream_id = serializers.CharField(
-        required=False,
-        default='',
-        help_text='Client-generated stream ID for Centrifugo recovery',
-    )
-
-
 class AgentSuggestionSerializer(serializers.Serializer):
     """Serializer for a single agent suggestion (legacy format)."""
 
@@ -561,58 +548,6 @@ class RoleSuggestionSerializer(serializers.Serializer):
     )
 
 
-class SuggestAgentsResponseSerializer(serializers.Serializer):
-    """Serializer for suggest-agents response (enhanced format)."""
-
-    suggestions = serializers.ListField(
-        child=RoleSuggestionSerializer(),
-        help_text='List of role suggestions with Metaso and library agents',
-    )
-    reasoning = serializers.CharField(
-        allow_blank=True,
-        help_text='LLM reasoning for suggestions',
-    )
-    complexity = serializers.CharField(help_text='Project complexity assessment')
-
-
-# ============ Rank Agents Serializers ============
-
-class RankAgentsRequestSerializer(serializers.Serializer):
-    """Serializer for rank-agents request."""
-
-    role = serializers.CharField(help_text='Role/position to find candidates for')
-    tags = serializers.ListField(
-        child=serializers.CharField(),
-        required=False,
-        default=list,
-        help_text='Required tags for this role',
-    )
-    domains = serializers.ListField(
-        child=serializers.CharField(),
-        required=False,
-        default=list,
-        help_text='Required domains for this role',
-    )
-    metaso_spec = MetasoAgentSerializer(
-        required=False,
-        allow_null=True,
-        help_text='Metaso agent spec to include in ranking',
-    )
-    offset = serializers.IntegerField(
-        required=False,
-        default=0,
-        min_value=0,
-        help_text='Pagination offset',
-    )
-    limit = serializers.IntegerField(
-        required=False,
-        default=3,
-        min_value=1,
-        max_value=20,
-        help_text='Number of candidates to return',
-    )
-
-
 class RankedAgentSerializer(serializers.Serializer):
     """Serializer for a ranked agent candidate."""
 
@@ -626,19 +561,6 @@ class RankedAgentSerializer(serializers.Serializer):
     total_score = serializers.FloatField(help_text='Total combined score')
     s_base_score = serializers.FloatField(help_text='Static base score')
     requirement_fit_score = serializers.FloatField(help_text='Requirement fit score')
-
-
-class RankAgentsResponseSerializer(serializers.Serializer):
-    """Serializer for rank-agents response."""
-
-    candidates = serializers.ListField(
-        child=RankedAgentSerializer(),
-        help_text='List of ranked agent candidates',
-    )
-    has_more = serializers.BooleanField(help_text='True if more candidates available')
-    threshold_reached = serializers.BooleanField(
-        help_text='True if remaining candidates are below score threshold',
-    )
 
 
 # ============ Create Metaso Agent Serializers ============

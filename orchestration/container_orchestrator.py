@@ -898,6 +898,93 @@ def _ascii_slug(name: str) -> str:
     return ascii_part
 
 
+def _flatten_consensus_skills(consensus_result: dict) -> dict[str, list[str]]:
+    """Return agent_id → skill names derived from consensus.repos[].skills.
+
+    Reads the ``repos`` list that the Manager emits via ``submit_consensus``
+    and maps each agent_id that appears in ``repo.agents`` to the skill names
+    listed in ``repo.skills``.  An agent that appears in multiple repos
+    accumulates skills from all of them.
+
+    If the Manager omitted ``skills`` from a repo (the common case before
+    P-G.3 is fully rolled out) the repo is skipped silently.  A non-list
+    value for ``skills`` (Manager bug) emits a WARNING and is skipped.
+
+    Args:
+        consensus_result (`dict`):
+            The full consensus dict as stored in
+            ``self.config["_original_consensus"]``.  Expected shape::
+
+                {
+                    "consensus": {
+                        "repos": [
+                            {
+                                "name": "backend",
+                                "agents": ["agent_1"],
+                                "skills": ["django-orm"],   # optional
+                            },
+                            ...
+                        ],
+                    },
+                }
+
+    Returns:
+        `dict[str, list[str]]`:
+            Mapping of agent_id to list of skill names.  Returns ``{}``
+            when ``consensus_result`` is empty or contains no repos with
+            skills.
+    """
+    by_agent: dict[str, list[str]] = {}
+    repos = (consensus_result.get("consensus") or {}).get("repos") or []
+    for repo in repos:
+        skills = repo.get("skills") or []
+        if not isinstance(skills, list):
+            logger.warning(
+                "[home-prep] consensus.repos[].skills not a list: %r; skipping",
+                skills,
+            )
+            continue
+        if not skills:
+            continue
+        for aid in repo.get("agents", []):
+            by_agent.setdefault(aid, []).extend(skills)
+    return by_agent
+
+
+def _merge_skill_install_reports(
+    existing: dict | None, new: dict
+) -> dict:
+    """Merge a second-pass prepare_agent_home report into an existing one.
+
+    List fields are concatenated; int fields are summed; other fields are
+    overwritten by the new report.
+
+    Args:
+        existing (`dict | None`):
+            The baseline report from A-1.6. If None, new report is returned
+            as-is.
+        new (`dict`):
+            The second-pass report (e.g., from B.2-skills dynamic layer).
+
+    Returns:
+        `dict`:
+            Merged report with lists concatenated, ints summed, and other
+            fields overwritten by new values.
+    """
+    if not existing:
+        return new
+    merged = dict(existing)
+    for k, v in new.items():
+        existing_v = merged.get(k)
+        if isinstance(v, list) and isinstance(existing_v, list):
+            merged[k] = existing_v + v
+        elif isinstance(v, int) and isinstance(existing_v, int):
+            merged[k] = existing_v + v
+        else:
+            merged[k] = v
+    return merged
+
+
 def _sanitize_repos_for_java(repos: list[dict]) -> list[dict]:
     """If any repo's framework is Java/Kotlin/SpringBoot, ASCII-slug
     its name so the agent can derive a valid Java package path.
@@ -1845,7 +1932,18 @@ class ContainerSSEBridge:
                 # History list for reconnection replay.
                 # Skip high-frequency events that would push out structural
                 # events (topology_init, topology_update, execution_*).
+                # Determine whether to write this event to the reconnection history list.
+                # Acceptance-stage thinking_delta / tool_called are normally high-volume
+                # and skipped, but the AcceptanceDrawer UI needs backfill to recover state
+                # after a page refresh — so we special-case node_id == 'accept-main'.
                 if event_type not in self._HISTORY_SKIP_TYPES:
+                    write_history = True
+                elif message["data"].get("node_id") == "accept-main":
+                    write_history = True
+                else:
+                    write_history = False
+
+                if write_history:
                     history_key = f"stream_events:{self.execution_round_id}"
                     pipe = client.pipeline(transaction=False)
                     pipe.rpush(history_key, payload)
@@ -1906,6 +2004,12 @@ class ContainerSSEBridge:
         """Emit a progress event.
 
         Signature matches ``SSEBridge.on_progress()``.
+
+        Also schedules a dual-write so ``ExecutionProgress.current_phase``
+        in the backend DB tracks the latest ``phase``. Consumers that
+        refresh the round detail after the SSE buffer expires (page
+        reload, V2 RoundTable initial paint) get the right stage label
+        without depending on the transient Centrifugo stream.
         """
         self._publish("execution_progress", {
             "execution_round_id": self.execution_round_id,
@@ -1918,6 +2022,40 @@ class ContainerSSEBridge:
             "message": message,
             **kwargs,
         })
+        # Persist phase + summary so REST consumers see the latest stage
+        # even before the next SSE event arrives. Only meaningful when
+        # the caller supplied a phase tag.
+        #
+        # ``usage_update`` is a piggyback signal emitted on every LLM
+        # response to refresh cumulative token/cost counters — it is
+        # NOT a stage transition. Writing it to ``current_phase`` clobbers
+        # the real stage (consensus_r* / executing / ...) and breaks the
+        # V2 RoundTable 5-stage indicator. Skip the dual-write for it.
+        if phase and phase != "usage_update":
+            try:
+                self._schedule_topology_dual_write(
+                    "execution_progress",
+                    {
+                        "phase": phase,
+                        "current_agent": current_agent,
+                        "current_task": message[:255] if message else "",
+                        "progress_percent": progress_percent,
+                        # ``_current_round`` is maintained by
+                        # ``_execute_single_round`` / ``_execute_fix_round``
+                        # at every outer iteration. Pass it along so the
+                        # backend can write ``ExecutionProgress.current_inner_round``,
+                        # which the V2 RoundTable sidebar uses to highlight
+                        # the latest round.
+                        "inner_round_number": getattr(
+                            self, "_current_round", 1,
+                        ),
+                    },
+                )
+            except Exception:
+                logger.debug(
+                    "Failed to schedule execution_progress dual-write",
+                    exc_info=True,
+                )
 
     def on_agent_status(
         self,
@@ -1925,10 +2063,27 @@ class ContainerSSEBridge:
         agent_role: str,
         state: str,
         message: str = "",
+        phase: str = "",
+        inner_round: int = 0,
     ) -> None:
         """Emit agent status event.
 
         Maps A2A TaskState values to frontend-compatible event types.
+
+        Args:
+            node_id (`str`):
+                The graph node ID for this agent.
+            agent_role (`str`):
+                The agent role name.
+            state (`str`):
+                Task state: "working", "completed", or "failed".
+            message (`str`, optional):
+                Status message, may carry typed prefixes such as
+                ``[role] [thinking]…`` or ``[role] [tool_call]…``.
+            phase (`str`, optional):
+                Acceptance phase tag (e.g. ``"acceptance_code"``).
+            inner_round (`int`, optional):
+                Inner round number within the acceptance phase.
         """
         resolved = self._resolve_name(agent_role)
 
@@ -1939,6 +2094,8 @@ class ContainerSSEBridge:
                 "agent_name": resolved,
                 "node_id": node_id,
                 "task": message[:500] if message else "",
+                "phase": phase,
+                "inner_round_number": inner_round,
             })
 
         if state == "working" and message:
@@ -1959,6 +2116,8 @@ class ContainerSSEBridge:
                     "agent_name": resolved,
                     "delta": delta[:2000],
                     "node_id": node_id,
+                    "phase": phase,
+                    "inner_round_number": inner_round,
                 })
             elif body.startswith("[tool_call]"):
                 payload = body[len("[tool_call]"):]
@@ -1971,6 +2130,8 @@ class ContainerSSEBridge:
                     "subtype": "tool_call",
                     "success": True,
                     "node_id": node_id,
+                    "phase": phase,
+                    "inner_round_number": inner_round,
                 })
             elif body.startswith("[tool_result]"):
                 marker = body[len("[tool_result]"):]
@@ -1982,6 +2143,8 @@ class ContainerSSEBridge:
                     "subtype": "tool_result",
                     "success": marker != "x",
                     "node_id": node_id,
+                    "phase": phase,
+                    "inner_round_number": inner_round,
                 })
             else:
                 # Untyped working message (e.g. "Starting...", board status)
@@ -1991,6 +2154,8 @@ class ContainerSSEBridge:
                     "thinking_content": message[:2000],
                     "thinking_type": "reasoning",
                     "node_id": node_id,
+                    "phase": phase,
+                    "inner_round_number": inner_round,
                 })
         elif state == "completed":
             self._publish("agent_completed", {
@@ -1998,14 +2163,30 @@ class ContainerSSEBridge:
                 "agent_name": resolved,
                 "node_id": node_id,
                 "output": message[:500],
+                "phase": phase,
+                "inner_round_number": inner_round,
             })
         elif state == "failed":
+            # Sidecars emit state=failed with an EMPTY message on transient
+            # conditions (stream reconnects, poll races) — round 0a140b0d
+            # logged 49 such events in one run, flipping agent cards into a
+            # messageless error state in the 会议室/办公室 views. Only a
+            # failed state that carries an actual error message is worth
+            # surfacing to the UI.
+            if not (message or "").strip():
+                logger.debug(
+                    "[agent_error] suppressed empty failed-state event "
+                    "(agent=%s node=%s)", resolved, node_id,
+                )
+                return
             # Use "agent_error" to match frontend expectation (not "agent_failed")
             self._publish("agent_error", {
                 "execution_round_id": self.execution_round_id,
                 "agent_name": resolved,
                 "node_id": node_id,
                 "error": message[:500],
+                "phase": phase,
+                "inner_round_number": inner_round,
             })
 
     def on_agent_artifact(
@@ -2057,23 +2238,45 @@ class ContainerSSEBridge:
         node_id: str,
         agent_role: str,
         tool_name: str,
-        tool_desc: str,
+        desc: str,
         *,
         subtype: str = "tool_call",
         success: bool = True,
+        phase: str = "",
+        inner_round: int = 0,
     ) -> None:
         """Emit a tool_called event.
 
         Matches ``SSEBridge.on_tool_event()`` signature.
+
+        Args:
+            node_id (`str`):
+                The graph node ID for this agent.
+            agent_role (`str`):
+                The agent role name.
+            tool_name (`str`):
+                Name of the tool being called or returning a result.
+            desc (`str`):
+                Human-readable description of the tool invocation.
+            subtype (`str`, optional):
+                Event subtype: ``"tool_call"`` or ``"tool_result"``.
+            success (`bool`, optional):
+                Whether the tool call succeeded.
+            phase (`str`, optional):
+                Acceptance phase tag (e.g. ``"acceptance_ux"``).
+            inner_round (`int`, optional):
+                Inner round number within the acceptance phase.
         """
         self._publish("tool_called", {
             "execution_round_id": self.execution_round_id,
             "tool_name": tool_name,
             "agent_name": self._resolve_name(agent_role),
-            "description": tool_desc,
+            "description": desc,
             "subtype": subtype,
             "success": success,
             "node_id": node_id,
+            "phase": phase,
+            "inner_round_number": inner_round,
         })
 
     def on_topology_init(
@@ -2280,7 +2483,7 @@ class ContainerSSEBridge:
         self._total_nodes = len(exec_nodes) + 4
         self._completed_nodes = len(done) + fixed_done
 
-        self._publish("topology_init", {
+        topology_payload = {
             "execution_round_id": self.execution_round_id,
             "round_number": round_number,
             "max_rounds": max_rounds,
@@ -2301,7 +2504,23 @@ class ContainerSSEBridge:
                     if self._total_nodes else 0
                 ),
             },
-        })
+        }
+        self._publish("topology_init", topology_payload)
+        # Dual-write to backend so ``ExecutionTopologyView`` can serve
+        # this snapshot to consumers that didn't get the SSE event
+        # (post-round REST reads, replay after page refresh).
+        # ContainerOrchestrator runs in its own process, so we schedule
+        # the async ingest as a fire-and-forget task.
+        try:
+            self._schedule_topology_dual_write(
+                "topology_init",
+                {"snapshot": topology_payload},
+            )
+        except Exception:
+            logger.warning(
+                "Failed to schedule topology_init dual-write",
+                exc_info=True,
+            )
 
     def on_topology_update(
         self, node_id: str, status: str, **kwargs: Any,
@@ -2326,15 +2545,29 @@ class ContainerSSEBridge:
         clamped = min(self._completed_nodes, total)
         percent = int(clamped / total * 100)
 
+        progress_block = {
+            "completed_nodes": clamped,
+            "total_nodes": self._total_nodes,
+            "percent": percent,
+        }
         self._publish("topology_update", {
             "execution_round_id": self.execution_round_id,
             "updates": [update],
-            "progress": {
-                "completed_nodes": clamped,
-                "total_nodes": self._total_nodes,
-                "percent": percent,
-            },
+            "progress": progress_block,
         })
+        # Persist the incremental patch to ExecutionProgress.topology_state
+        # so REST consumers see live status without waiting for the next
+        # topology_init.
+        try:
+            self._schedule_topology_dual_write(
+                "topology_update",
+                {"update": update, "progress": progress_block},
+            )
+        except Exception:
+            logger.warning(
+                "Failed to schedule topology_update dual-write",
+                exc_info=True,
+            )
 
     def on_execution_started(self) -> None:
         """Emit execution_started event at the beginning of orchestration."""
@@ -2385,6 +2618,52 @@ class ContainerSSEBridge:
                 "report_s3_key": acceptance.get("report_s3_key", ""),
             },
         })
+
+    def _schedule_topology_dual_write(
+        self,
+        event_type: str,
+        metadata: dict[str, Any],
+    ) -> None:
+        """Fire-and-forget POST of a topology event to backend ingest.
+
+        ``on_topology_init`` / ``on_topology_update`` are sync callbacks
+        invoked from inside the asyncio orchestrator loop. The ingest
+        client is async, so we schedule it as a task rather than blocking
+        the publish path. Failures are swallowed (logged inside
+        ``api_client.ingest_timeline_event``) so the SSE stream stays
+        healthy even when the side-channel write fails.
+
+        Args:
+            event_type (`str`):
+                ``topology_init`` or ``topology_update``.
+            metadata (`dict[str, Any]`):
+                Payload as expected by
+                ``IngestTimelineView._dual_write_snapshot`` —
+                ``{snapshot: {...}}`` for init,
+                ``{update: {...}, progress: {...}}`` for update.
+        """
+        if not self.project_id or not self.execution_round_id:
+            return
+        api_client = getattr(self, "api_client", None)
+        if api_client is None:
+            return
+        payload = dict(metadata)
+        payload["execution_round_id"] = self.execution_round_id
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if not loop.is_running():
+            return
+        asyncio.create_task(
+            api_client.ingest_timeline_event(
+                event_type=event_type,
+                project_id=str(self.project_id),
+                agent_id="",
+                message="",
+                metadata=payload,
+            )
+        )
 
     def on_execution_completed(self) -> None:
         """Emit execution_completed terminal event."""
@@ -2468,6 +2747,32 @@ class _A2AExecutor:
         self.sse = sse
         self.execution_round_id = execution_round_id
         self._httpx_clients: dict[str, Any] = {}
+        # Board task description cache.  start artifact carries the
+        # description but the complete artifact only has board_task_id;
+        # we cache so the complete-side dual write can locate the row.
+        self._board_task_descriptions: dict[str, str] = {}
+        self._board_task_started_at: dict[str, str] = {}
+        # Per-task agent_id (board_tid → agent_id used by the dual-write
+        # call site).  Needed by the orchestrator-exit flush to send the
+        # right ``agent_id`` for tasks that were still in_progress when
+        # the orchestrator shuts down.
+        self._board_task_agent: dict[str, str] = {}
+        # Board tasks we have already emitted a complete (or fail)
+        # dual-write for.  Anything in ``_board_task_descriptions``
+        # that's *not* in here is still in_progress and needs the
+        # orchestrator-exit signal.
+        self._board_task_completed: set[str] = set()
+        # Optional hook injected by ContainerOrchestrator to write
+        # AgentTaskItem rows on each artifact.  Signature:
+        #   await fn(*, agent_id, description, status, started_at,
+        #            completed_at, duration_minutes, task_uid)
+        self._on_board_task_status_change = None
+        # Optional hook injected by ContainerOrchestrator: v117-B2 repush
+        # of pending tasks after a streaming reconnect.  Lives on the
+        # orchestrator because it reads _task_dispatch_cache and calls
+        # back into this executor.  Signature:
+        #   await fn(*, agent_id, agent_url, agent_role) -> int
+        self._repush_pending_on_reconnect = None
 
     async def execute_node(
         self,
@@ -2950,9 +3255,13 @@ class _A2AExecutor:
 
                 # v117-B2: re-push in-flight tasks before resuming stream so
                 # the agent's persistent board (v117-B1) is fully synced.
-                if _consecutive_fails > 0:
+                # The repush logic lives on ContainerOrchestrator (it owns
+                # _task_dispatch_cache); it is injected as a hook at
+                # executor construction — calling it as a method of this
+                # executor raised AttributeError on every reconnect.
+                if _consecutive_fails > 0 and self._repush_pending_on_reconnect:
                     try:
-                        await self._v117_repush_pending_on_reconnect(
+                        await self._repush_pending_on_reconnect(
                             agent_id=agent_id or agent_role,
                             agent_url=agent_url,
                             agent_role=agent_role,
@@ -2989,7 +3298,49 @@ class _A2AExecutor:
                         art_data = _parse_artifact(artifact)
                         art_id = art_data.get("artifact_id", "")
 
-                        if art_id.startswith("board-task-"):
+                        if art_id.startswith("board-task-start-"):
+                            # New event: sidecar fires this the moment
+                            # board.start_task() flips a task to
+                            # in_progress.  Carries description +
+                            # started_at so the WorkSpace gantt can
+                            # render the bar starting at the right
+                            # absolute time.
+                            data = art_data.get("data", {})
+                            board_tid = data.get("board_task_id", "")
+                            description = data.get("description", "")
+                            started_at = data.get("started_at", "")
+                            if board_tid and description:
+                                self._board_task_descriptions[board_tid] = description
+                                if started_at:
+                                    self._board_task_started_at[board_tid] = started_at
+                                self._board_task_agent[board_tid] = (
+                                    agent_id or agent_role
+                                )
+                            logger.info(
+                                "[%s] RECV %s started_at=%s",
+                                agent_role, art_id, started_at,
+                            )
+                            if (
+                                self._on_board_task_status_change
+                                and description
+                            ):
+                                try:
+                                    await self._on_board_task_status_change(
+                                        agent_id=agent_id or agent_role,
+                                        description=description,
+                                        status="in_progress",
+                                        started_at=started_at,
+                                        completed_at=None,
+                                        duration_minutes=None,
+                                        task_uid=board_tid,
+                                    )
+                                except Exception:
+                                    logger.warning(
+                                        "[%s] start dual-write failed",
+                                        agent_role, exc_info=True,
+                                    )
+
+                        elif art_id.startswith("board-task-"):
                             data = art_data.get("data", {})
                             board_tid = data.get("board_task_id", "")
                             task_success = data.get("success", False)
@@ -3007,6 +3358,48 @@ class _A2AExecutor:
                             output["task_results"].append(data)
                             if board_tid:
                                 _seen_task_ids.add(board_tid)
+                                # Mark this task as completed so the
+                                # exit-time flush doesn't double-emit
+                                # a cancel signal for it.
+                                self._board_task_completed.add(board_tid)
+
+                            # Dual-write completion so WorkSpace gantt
+                            # can freeze the bar at the right end.
+                            cached_description = (
+                                self._board_task_descriptions.get(board_tid, "")
+                            )
+                            cached_started_at = (
+                                self._board_task_started_at.get(board_tid)
+                            )
+                            elapsed_seconds = data.get("elapsed_seconds") or 0
+                            duration_minutes = (
+                                int(max(1, round(elapsed_seconds / 60)))
+                                if elapsed_seconds > 0 else None
+                            )
+                            if (
+                                self._on_board_task_status_change
+                                and cached_description
+                            ):
+                                from datetime import datetime, timezone
+                                try:
+                                    await self._on_board_task_status_change(
+                                        agent_id=agent_id or agent_role,
+                                        description=cached_description,
+                                        status=(
+                                            "completed" if task_success else "failed"
+                                        ),
+                                        started_at=cached_started_at,
+                                        completed_at=datetime.now(
+                                            timezone.utc
+                                        ).isoformat(),
+                                        duration_minutes=duration_minutes,
+                                        task_uid=board_tid,
+                                    )
+                                except Exception:
+                                    logger.warning(
+                                        "[%s] complete dual-write failed",
+                                        agent_role, exc_info=True,
+                                    )
 
                             if board_tid:
                                 if task_success and on_task_complete:
@@ -3243,6 +3636,457 @@ def _composer_skill_md_for_agent(
 
 
 # -----------------------------------------------------------------------
+# P-G.4 Task 7: user-consent pause-and-wait gate for skill install.
+#
+# Synchronous on purpose — the tests (and the in-flight ContainerOrchestrator
+# call site) wrap it via ``asyncio.to_thread`` so we don't block the loop.
+# The API client is duck-typed: any object with ``.post(path, body)``,
+# ``.get(path)`` and ``.decide_proposal(round_id=, proposal_id=, final_skills=)``
+# works. In production this is :class:`HiveCoreAPIClient`; in unit tests it's
+# a ``MagicMock``.
+# -----------------------------------------------------------------------
+
+def _wait_for_skill_approval(
+    *,
+    api_client,
+    round_id,
+    round_seq: int,
+    proposed_skills: list[dict],
+    auto_install: list[str],
+    auto_created_skills: list[dict] | None = None,
+    poll_interval_sec: float = 10.0,
+    timeout_sec: float = 24 * 3600,
+) -> dict:
+    """Submit a SkillProposal and block until user decides (or timeout).
+
+    Behaviour matrix:
+      * ``proposed_skills == []``  → return ``auto_install`` as final;
+        no POST/GET issued. (``decided_via='auto_approved_empty'``).
+        If ``auto_created_skills`` is non-empty we POST a *noop*
+        proposal first so the UI can display what was minted without
+        any approve/reject buttons.
+      * user approves              → ``auto_install`` ∪ ``user.final_skills``.
+      * user rejects (empty list)  → ``auto_install`` only; proposed
+        skills land in ``rejected_skills``.
+      * 24h timeout                → calls ``decide_proposal(final_skills=[])``
+        on the API client, then returns ``auto_install`` only.
+
+    Args:
+        api_client:
+            Duck-typed client. Must support
+            ``.post(path, body) → dict``,
+            ``.get(path) → dict`` (or list — both shapes tolerated),
+            ``.decide_proposal(round_id=, proposal_id=, final_skills=) → dict``.
+            :class:`HiveCoreAPIClient` is the production impl.
+        round_id:
+            UUID (or string) of the execution round.
+        round_seq (`int`):
+            0 for the initial round, ≥1 for fix rounds.
+        proposed_skills (`list[dict]`):
+            Skills requiring user approval. Each item must include
+            ``name``; cost/royalty metadata is optional.
+        auto_install (`list[str]`):
+            Platform + already-granted skill names; installed unconditionally.
+        auto_created_skills (`list[dict] | None`, optional):
+            P-G.5: read-only metadata about skills the orchestrator
+            auto-created via skillscreator during this round. Forwarded
+            to the SkillProposal payload for UI display; the user cannot
+            reject them (they have already been created and registered).
+            Each entry is shaped
+            ``{'name': str, 'requested_by_agents': list[str]}``.
+            Defaults to ``None`` (treated as empty list).
+        poll_interval_sec (`float`, optional):
+            Seconds between polls. Defaults to 10s. Tests use 0.01s.
+        timeout_sec (`float`, optional):
+            Hard ceiling before auto-rejecting. Defaults to 24h.
+
+    Returns:
+        `dict`:
+            Keys ``final_skills`` (list[str]), ``rejected_skills``
+            (list[str]), ``decided_via`` (one of ``auto_approved_empty``,
+            ``approved``, ``auto_approved``, ``rejected``, ``auto_rejected``,
+            ``auto_rejected_timeout``) and ``proposal_id`` (int | None).
+    """
+    import time
+
+    auto_created_skills = auto_created_skills or []
+
+    if not proposed_skills:
+        # Only created skills exist (and no catalog proposals) → POST
+        # a "noop proposal" so the UI can record auto_created_skills
+        # for display.  Best-effort: a failure here does not abort the
+        # round (the skills are already created and registered).
+        if auto_created_skills:
+            try:
+                api_client.post(
+                    f'/api/v1/rounds/{round_id}/skill-proposals/',
+                    {
+                        'round_seq': round_seq,
+                        'proposed_skills': [],
+                        'auto_created_skills': auto_created_skills,
+                    },
+                )
+            except Exception:
+                logger.warning(
+                    '[P-G.5] noop proposal POST for auto_created failed',
+                    exc_info=True,
+                )
+        return {
+            'final_skills': list(auto_install),
+            'rejected_skills': [],
+            'decided_via': 'auto_approved_empty',
+            'proposal_id': None,
+        }
+
+    create_path = f'/api/v1/rounds/{round_id}/skill-proposals/'
+    body = {
+        'round_seq': round_seq,
+        'proposed_skills': proposed_skills,
+        'auto_created_skills': auto_created_skills,
+    }
+    created = api_client.post(create_path, body)
+    proposal_id = created['id']
+
+    deadline = time.time() + timeout_sec
+    poll_path = create_path  # list endpoint shares the create URL
+    proposed_names = {item['name'] for item in proposed_skills}
+
+    def _extract_item(listing):
+        """Tolerate three GET response shapes:
+
+        * paginated dict ``{results: [...], count: ...}``
+        * bare list ``[...]``
+        * single-dict (test fakes return one object).
+        """
+        if isinstance(listing, dict):
+            if 'results' in listing:
+                return next(
+                    (it for it in listing['results']
+                     if it.get('id') == proposal_id),
+                    None,
+                )
+            if listing.get('id') == proposal_id:
+                return listing
+            return None
+        if isinstance(listing, list):
+            return next(
+                (it for it in listing if it.get('id') == proposal_id),
+                None,
+            )
+        return None
+
+    while time.time() < deadline:
+        item = _extract_item(api_client.get(poll_path))
+        status = (item or {}).get('status', 'pending')
+
+        if status in ('approved', 'auto_approved'):
+            user_choice = (item or {}).get('final_skills') or []
+            final = sorted(set(list(auto_install) + list(user_choice)))
+            rejected = sorted(proposed_names - set(user_choice))
+            return {
+                'final_skills': final,
+                'rejected_skills': rejected,
+                'decided_via': status,
+                'proposal_id': proposal_id,
+            }
+        if status in ('rejected', 'auto_rejected'):
+            return {
+                'final_skills': list(auto_install),
+                'rejected_skills': sorted(proposed_names),
+                'decided_via': status,
+                'proposal_id': proposal_id,
+            }
+        time.sleep(poll_interval_sec)
+
+    # Timeout — try to auto-reject via the API. The decide endpoint
+    # returns 409 if the proposal is already decided (race: user
+    # approved at exactly the same moment as our deadline). On any
+    # error, re-fetch and reconcile to whatever the API arbitrated so
+    # we never orphan skills the user actually approved.
+    try:
+        api_client.decide_proposal(
+            round_id=round_id, proposal_id=proposal_id, final_skills=[],
+        )
+        return {
+            'final_skills': list(auto_install),
+            'rejected_skills': sorted(proposed_names),
+            'decided_via': 'auto_rejected_timeout',
+            'proposal_id': proposal_id,
+        }
+    except Exception:
+        logger.warning(
+            "[P-G.4] decide_proposal(timeout auto-reject) failed; "
+            "reconciling with server state",
+            exc_info=True,
+        )
+        item = _extract_item(api_client.get(poll_path))
+        status = (item or {}).get('status', 'auto_rejected_timeout')
+        user_choice = (item or {}).get('final_skills') or []
+        if status in ('approved', 'auto_approved'):
+            final = sorted(set(list(auto_install) + list(user_choice)))
+            return {
+                'final_skills': final,
+                'rejected_skills': sorted(proposed_names - set(user_choice)),
+                'decided_via': status,
+                'proposal_id': proposal_id,
+            }
+        # Server rejected, stayed pending, or fetch failed — treat as
+        # the original timeout auto-reject.
+        return {
+            'final_skills': list(auto_install),
+            'rejected_skills': sorted(proposed_names),
+            'decided_via': 'auto_rejected_timeout',
+            'proposal_id': proposal_id,
+        }
+
+
+def _split_skill_sources(plans: dict) -> tuple[dict[str, list[str]], list[dict]]:
+    """Split R4 ``repos[].skills`` into ``(catalog_by_agent, create_specs)``.
+
+    Walks every agent plan's ``repos[].skills`` and routes each
+    ``{name, source, reason}`` entry into one of two streams based on
+    ``source``:
+
+      * ``"catalog"`` → goes into ``catalog_by_agent[agent_id]`` so the
+        existing Phase A :func:`build_proposal` flow can decide
+        auto-install vs user-approval.
+      * ``"create"`` → goes into ``create_specs`` for
+        :func:`trigger_skill_creation` to auto-generate via skillscreator.
+
+    Unknown ``source`` values are logged and skipped — never raised —
+    so a single R4 schema slip doesn't abort the round.
+
+    Args:
+        plans:
+            Map of ``agent_id`` → submit_plan dict (R4 LLM output).
+            Plans without a ``repos`` key or with empty skills lists
+            are tolerated and contribute nothing to either stream.
+
+    Returns:
+        `tuple[dict[str, list[str]], list[dict]]`:
+            Pair of:
+              - ``catalog_by_agent``: dict[agent_id, list[skill_name]]
+                shaped the way :func:`build_proposal` expects.
+              - ``create_specs``: list of
+                ``{name, reason, requested_by_agent}`` dicts. The same
+                agent may appear multiple times if it asked for several
+                create-skills; dedup by name is the trigger's
+                responsibility (see P-G.5 §P3 in skill_creator_trigger).
+    """
+    catalog_by_agent: dict[str, list[str]] = {}
+    create_specs: list[dict] = []
+    for agent_id, plan in (plans or {}).items():
+        for repo in (plan or {}).get('repos', []) or []:
+            for skill in (repo or {}).get('skills', []) or []:
+                name = skill.get('name')
+                source = skill.get('source')
+                if not name or not source:
+                    continue
+                if source == 'catalog':
+                    catalog_by_agent.setdefault(agent_id, []).append(name)
+                elif source == 'create':
+                    create_specs.append({
+                        'name': name,
+                        'reason': skill.get('reason', ''),
+                        'requested_by_agent': agent_id,
+                    })
+                else:
+                    logger.warning(
+                        '[P-G.5] unknown skill source %r on %s/%s, skipping',
+                        source, agent_id, name,
+                    )
+    return catalog_by_agent, create_specs
+
+
+def _run_lookup_skills(*, api_client, query: str) -> list[dict]:
+    """Execute a catalog search via HTTP, return top 50 items (P-G.5 P4).
+
+    Used by the R4 LLM tool-use loop to let the agent discover what
+    skills exist in the catalog before deciding which to suggest.
+
+    Args:
+        api_client:
+            HiveCoreAPIClient with sync .get(path).
+        query (`str`):
+            Search term (matches name + description_short server-side).
+            Empty string returns top 50 of full catalog.
+
+    Returns:
+        `list[dict]`: Each item has at minimum {name, description_short}.
+            Hard-capped at 50 entries (P-G.5 P4 decision).
+    """
+    import urllib.parse
+    safe = urllib.parse.quote(query or '', safe='')
+    path = f'/api/v1/skills/?search={safe}&page_size=50'
+    resp = api_client.get(path)
+    if isinstance(resp, dict):
+        items = resp.get('results', [])
+    elif isinstance(resp, list):
+        items = resp
+    else:
+        items = []
+    return items[:50]
+
+
+# -----------------------------------------------------------------------
+# P-G.5: shared tool schemas (consensus + single-agent paths both use)
+# -----------------------------------------------------------------------
+
+def _make_lookup_skills_tool() -> dict:
+    """Return the ``lookup_skills`` tool schema used in R4 plan loops.
+
+    Shared between the multi-agent consensus path
+    (``_run_consensus._call_agent_plan_tool``) and the single-agent
+    fast-path (``_run_planning_phase``) so both can discover catalog
+    skills before filling ``repos[].skills`` on the plan.
+    """
+    return {
+        "name": "lookup_skills",
+        "description": (
+            "查询 catalog 中的可用 skill。返回 top 50 个匹配,每项含 "
+            "{name, description_short}。先用这个工具发现你要写的代码 "
+            "可能用到的 skill,再决定每个 repo 的 skills 列表填到 "
+            "submit_plan 的 repos[].skills 里。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "搜索关键词(在 name 或 description_short 里 "
+                        "匹配)。空字符串返回 catalog 头 50 项。"
+                    ),
+                },
+            },
+            "required": ["query"],
+        },
+    }
+
+
+def _make_submit_plan_tool() -> dict:
+    """Return the ``submit_plan`` tool schema for the R4 plan tool loop.
+
+    Plan schema mirrors what consensus path emits, including the
+    ``repos[].skills`` field that lets the agent declare which skills
+    (catalog or create) each repo needs.
+    """
+    return {
+        "name": "submit_plan",
+        "description": "提交你的详细执行计划",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "subtasks": {
+                    "type": "array",
+                    "description": "子任务列表",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "description": {"type": "string"},
+                            "parent_requirements": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "对应的需求 ID 列表",
+                            },
+                            "files": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "涉及的文件路径",
+                            },
+                            "depends_on": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "依赖的子任务 ID",
+                            },
+                        },
+                        "required": [
+                            "id", "description",
+                            "parent_requirements", "files",
+                        ],
+                    },
+                },
+                "dependencies_on_others": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "agent": {"type": "string"},
+                            "what": {"type": "string"},
+                            "blocking": {"type": "boolean"},
+                        },
+                    },
+                },
+                "estimated_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "repos": {
+                    "type": "array",
+                    "description": (
+                        "你负责的每个仓库的 skill 决策。每个 repo 列出"
+                        "本次需要装的 skill 列表,每项标 source: catalog "
+                        "(从已有 catalog 选,需用户审批) 或 create "
+                        "(catalog 没合适的,容器内现造,无需审批)。可选 — "
+                        "如果不需要额外 skill,留空。"
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": (
+                                    "仓库名(对应 R2 consensus 的 repos[].name)"
+                                ),
+                            },
+                            "skills": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": {
+                                            "type": "string",
+                                            "description": (
+                                                "Skill kebab-case 名称。"
+                                                "source=catalog 时必须是 lookup_skills "
+                                                "返回过的名字;source=create 时 LLM 自定 "
+                                                "(必须是 kebab-case 且具体到使用场景)"
+                                            ),
+                                        },
+                                        "source": {
+                                            "type": "string",
+                                            "enum": ["catalog", "create"],
+                                            "description": (
+                                                "catalog: 装 catalog 已有 skill (走 "
+                                                "SkillProposal 让 user 审批);"
+                                                "create: catalog 没合适的,本轮容器内 "
+                                                "现造一个 (无需 user 审批,但用户能看)"
+                                            ),
+                                        },
+                                        "reason": {
+                                            "type": "string",
+                                            "description": (
+                                                "为什么需要这个 skill。source=create 时,"
+                                                "这段也是 skillscreator 写 SKILL.md 的 "
+                                                "specification 输入,务必详细。"
+                                            ),
+                                        },
+                                    },
+                                    "required": ["name", "source"],
+                                },
+                            },
+                        },
+                        "required": ["name"],
+                    },
+                },
+            },
+            "required": ["subtasks", "estimated_files"],
+        },
+    }
+
+
+# -----------------------------------------------------------------------
 # Main Container Orchestrator
 # -----------------------------------------------------------------------
 
@@ -3325,6 +4169,14 @@ class ContainerOrchestrator:
             redis_url=os.environ.get("REDIS_URL", ""),
         )
         self.executor = _A2AExecutor(sse=self.sse, execution_round_id=self.execution_round_id)
+        # Wire dual-write so per-task lifecycle artifacts land in
+        # AgentTaskItem (WorkSpace gantt source).
+        self.executor._on_board_task_status_change = self._dual_write_board_task_status
+        # Wire v117-B2 reconnect repush (method lives here, fires in the
+        # executor's streaming-reconnect path).
+        self.executor._repush_pending_on_reconnect = (
+            self._v117_repush_pending_on_reconnect
+        )
 
         self._agent_instances: dict[str, Any] = {}
 
@@ -3358,6 +4210,12 @@ class ContainerOrchestrator:
             base_url=backend_url,
             auth_token=auth_token,
         ) if backend_url else None
+        # Topology events also need to land in the backend ingest endpoint
+        # so ExecutionTopologyView can serve them post-round. SSEBridge owns
+        # ``on_topology_init`` / ``on_topology_update`` and uses this
+        # client to dual-write the snapshot. Set it AFTER api_client is
+        # initialized.
+        self.sse.api_client = self.api_client
 
         # --- TaskBoard: project-level task board visible to all agents ---
         from hivecore_core.ones.task_board import (
@@ -3403,6 +4261,39 @@ class ContainerOrchestrator:
         # Used by _supervisor_loop/_escalate_post_verify to skip probes during
         # the first 5min when agents are still booting (v115 saw 18x false ESC)
         self._eci_start_ts = time.time()
+
+        # Reports from prepare_agent_home keyed by agent_id (P-G.2 D8).
+        # Lifetime: per orchestrator-instance, NOT per-round. Written by
+        # Phase A-1.6 (baked baseline, before the round loop) and merged
+        # by Phase B.2-skills (after Manager consensus, dynamic skills);
+        # read by B.7b at every round completion. The orchestrator
+        # instance handles one project end-to-end, so the same snapshot
+        # appears in every round's `skill_install_report` field —
+        # intentional: operators see the project-wide skill state, not
+        # a stale-vs-fresh distinction.
+        self._skill_install_reports: dict[str, dict] = {}
+
+        # P-G.4 Task 7: outcome of the user-consent gate.
+        # ``_approved_skills`` is the final union (auto_install ∪ user's
+        # final_skills). ``_rejected_skills_for_round`` is whatever the
+        # user said no to (or what we auto-rejected on timeout).
+        # ``_round_seq`` is bumped by ``_execute_fix_round`` so fix-round
+        # proposals get a distinct sequence id.
+        #
+        # P-G.5 Task 8: outcome of the auto-create branch. Skills minted
+        # by skillscreator in this round land in
+        # ``_created_skills_for_round`` (names only); failures are
+        # captured in ``_failed_create_skills_for_round`` as
+        # ``[{name, reason}, ...]`` for the round report.
+        self._approved_skills: list[str] = []
+        self._rejected_skills_for_round: list[str] = []
+        self._created_skills_for_round: list[str] = []
+        self._failed_create_skills_for_round: list[dict] = []
+        self._round_seq: int = 0
+        # Roadmap §3.3 G3 adoption-hook: per-round {agent_id: [skill_name, ...]}
+        # populated by ``_split_skill_sources`` consumer; consumed by the
+        # adoption-record writer at round end.
+        self._round_skill_assignments: dict[str, list[str]] = {}
 
     def _accumulate_usage(
         self, usage: dict, model: str = "",
@@ -5170,135 +6061,14 @@ class ContainerOrchestrator:
     # Per-agent MCP configuration
     # ------------------------------------------------------------------
 
-    async def _start_mcp_agent(
-        self,
-        agent_port_map: dict[str, dict],
-        llm_config: dict,
-    ) -> str | None:
-        """Start the dedicated MCP Agent as a service agent.
-
-        The MCP Agent runs alongside work agents and provides dynamic MCP
-        server discovery, installation, and hot-reload for the team.  Other
-        agents communicate with it via ``ask_peer("mcp-agent", ...)``.
-
-        Args:
-            agent_port_map: Pre-computed port map (will be mutated to
-                include the MCP Agent entry).
-            llm_config: LLM config dict (api key, model, etc.).
-
-        Returns:
-            The MCP Agent's agent_id, or ``None`` if startup failed.
-        """
-        mcp_agent_id = "mcp-agent"
-        mcp_agent_role = "mcp-manager"
-
-        # Build peers: MCP Agent can see all work agents
-        peers = {
-            k: v for k, v in agent_port_map.items() if k != mcp_agent_id
-        }
-        peers_json = json.dumps(peers, ensure_ascii=False)
-
-        # MCP Agent's own MCP config: mcp_manager tools + peer-comm
-        mcp_servers: dict = {}
-
-        # mcp-manager: provides search/install/push tools
-        mcp_servers["mcp-manager"] = {
-            "command": "python3",
-            "args": ["-m", "mcp_manager.server"],
-            "env": {
-                "TEAM_PEERS": peers_json,
-                "AGENT_ID": mcp_agent_id,
-                "SMITHERY_API_KEY": os.environ.get("SMITHERY_API_KEY", ""),
-                "GITHUB_TOKEN": os.environ.get("GITHUB_TOKEN", ""),
-            },
-        }
-
-        # peer-comm: so MCP Agent can also query work agents
-        mcp_servers["peer-comm"] = {
-            "command": "python3",
-            "args": ["-m", "peer_comm.server"],
-            "env": {
-                "TEAM_PEERS": peers_json,
-                "AGENT_ID": mcp_agent_id,
-            },
-        }
-
-        mcp_config_json = json.dumps(
-            {"mcpServers": mcp_servers}, ensure_ascii=False,
-        )
-
-        system_prompt = (
-            "You are the **MCP Manager Agent** for this team. "
-            "Your sole responsibility is to help team members get the "
-            "MCP (Model Context Protocol) tool servers they need.\n\n"
-            "When a team member asks for a new capability:\n"
-            "1. Use `search_mcp_servers` to find relevant MCP servers.\n"
-            "2. Evaluate the options (prefer Smithery websocket servers "
-            "   — they need no local installation).\n"
-            "3. Use `install_mcp_for_agent` to push the config to the "
-            "   requesting agent.\n"
-            "4. Confirm what was installed and that it will be available "
-            "   for their next task.\n\n"
-            "You can also proactively check what MCPs agents have via "
-            "`list_agent_mcps` and suggest additions if you see gaps.\n\n"
-            "IMPORTANT: You do NOT write code or modify files. "
-            "You only manage MCP server configurations."
-        )
-
-        # MCP Agent uses a temp workspace (it doesn't produce code)
-        mcp_work_dir = os.path.join(
-            os.environ.get("WORKSPACE_DIR", "/workspace"),
-            "mcp-agent",
-        )
-        os.makedirs(mcp_work_dir, exist_ok=True)
-
-        if self._sidecar_mode:
-            # MCP Agent is not launched when sidecars are used: the ECI
-            # multi-container launcher pre-allocates containers in
-            # create_container_group and does not support appending a
-            # 4th container at runtime. Work agents therefore cannot
-            # use ask_peer('mcp-agent', ...) to request new MCPs — the
-            # "dynamic install protocol" prompt that depends on
-            # peers['mcp-agent'] is also suppressed (see
-            # _build_identity_prompt). Agents are limited to the
-            # MCPs baked into MCP_CONFIG env at container-group
-            # creation time (peer-comm, reflection, playwright,
-            # multimodal, mcp-metaso).
-            logger.warning(
-                "[MCP Agent] Skipped in sidecar mode — agents cannot "
-                "dynamically install new MCPs this round. Fix requires "
-                "adding mcp-agent as a 4th sidecar in ECI launcher.",
-            )
-            return None
-
-        try:
-            inst = await self.launcher.start_agent(
-                agent_id=mcp_agent_id,
-                role=mcp_agent_role,
-                system_prompt=system_prompt,
-                workspace_dir=mcp_work_dir,
-                team_peers=peers_json,
-                mcp_config=mcp_config_json,
-                **{k: v for k, v in llm_config.items()
-                   if k not in ("agent_id", "role", "system_prompt",
-                                "workspace_dir", "team_peers",
-                                "mcp_config")},
-            )
-            ready = await self.launcher.wait_for_agents([inst])
-            if ready:
-                self._agent_instances[mcp_agent_id] = ready[0]
-                logger.info(
-                    "[MCP Agent] Started with %d peers: %s",
-                    len(peers), list(peers.keys()),
-                )
-                return mcp_agent_id
-            else:
-                logger.warning("[MCP Agent] Failed to become ready")
-                return None
-
-        except Exception as exc:
-            logger.warning("[MCP Agent] Failed to start: %s", exc)
-            return None
+    # P-G.5 cleanup: ``_start_mcp_agent`` removed.
+    # - In sidecar mode it was a no-op (cannot append a 4th container
+    #   at runtime; the function logged a warning and returned ``None``).
+    # - In process mode no caller relied on its work-agent registration;
+    #   work agents reach team MCPs via container-level ``MCP_CONFIG``
+    #   and never used ``ask_peer("mcp-agent", ...)`` in observed rounds.
+    # - The mcp_manager submodule (``deploy/agent/mcp_manager/``) is kept
+    #   for the dynamic /agent/mcp-config PATCH endpoint contract.
 
     def _build_agent_mcp_config(
         self,
@@ -5961,7 +6731,7 @@ class ContainerOrchestrator:
                 logger.info("No LLM API key for enrichment, skipping")
                 return
 
-            if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow"):
+            if provider in ("zhipu-anthropic", "minimax", "anthropic", "siliconflow", "dashscope"):
                 from anthropic import Anthropic
 
                 extra_kwargs = {}
@@ -6227,6 +6997,40 @@ class ContainerOrchestrator:
         # Phase A-1.5: Built-in skills are already installed inside
         # _build_agent_skills() → _install_builtin_skills().
 
+        # Phase A-1.6 (P-G.1): Install image-baked skills baseline to
+        # each agent's home volume.  Standard Claude Code path
+        # ``skills/{name}/`` so the sidecar's CCC picks them up on
+        # next task spawn.
+        #
+        # NOTE (B.7): dynamic (registry) skills from consensus.repos[].skills
+        # are NOT available here — consensus runs inside _execute_task_graph
+        # which is called from within the round loop (after this point).  A
+        # second pass of prepare_agent_home that adds dynamic_skills fires
+        # inside _execute_task_graph right after _run_consensus sets
+        # self.config["_original_consensus"].  See Phase B.2-skills below.
+        if self._sidecar_mode and agent_configs:
+            from orchestration.agent_home_preparer import prepare_agent_home
+
+            for _cfg in agent_configs:
+                _aid = _cfg.get("agent_id")
+                if not _aid:
+                    continue
+                try:
+                    _report = prepare_agent_home(
+                        agent_id=_aid,
+                        home_root=self._agent_home_dir(_aid),
+                        # dynamic_skills omitted: baked-only baseline pass.
+                        # Dynamic layer applied in Phase B.2-skills (B.7).
+                    )
+                    # Phase A-1.6 runs once before the round loop; overwrite is safe.
+                    self._skill_install_reports[_aid] = _report
+                except Exception:
+                    logger.exception(
+                        "[%s] prepare_agent_home failed; continuing without "
+                        "baked-skill baseline",
+                        _aid,
+                    )
+
         acceptance_feedback: list[str] | None = self.config.get(
             "acceptance_feedback"
         )
@@ -6298,6 +7102,31 @@ class ContainerOrchestrator:
                     acceptance=round_result.get("acceptance", {}),
                     success=round_result.get("success", False),
                 )
+
+                # Roadmap §3.3 G3 adoption-hook: write SkillAdoptionRecord rows
+                # for the just-completed round. Source mapping is
+                # ``self._round_skill_assignments`` populated after R4 LLM's
+                # ``_split_skill_sources`` (catalog + create unions per agent).
+                try:
+                    if self._round_skill_assignments and self.project_id:
+                        from orchestration.composer.skill_adoption import (
+                            write_adoption_records,
+                        )
+                        written = write_adoption_records(
+                            project_id=int(self.project_id),
+                            round_seq=round_num,
+                            agent_skill_assignments=self._round_skill_assignments,
+                        )
+                        if written:
+                            logger.info(
+                                "[skill-adoption] round %d wrote %d records",
+                                round_num, written,
+                            )
+                except Exception as adoption_exc:  # noqa: BLE001
+                    logger.warning(
+                        "[skill-adoption] round %d failed: %s",
+                        round_num, adoption_exc,
+                    )
 
                 acceptance = round_result.get("acceptance", {})
                 score = acceptance.get("score", 0)
@@ -6922,6 +7751,16 @@ class ContainerOrchestrator:
             self.sse.on_execution_failed(str(exc))
 
         finally:
+            # B.7b followthrough: surface skill_install_report on the
+            # final_result so it lands in OSS final_result.json and is
+            # readable by the orchestrator-callback handler. Per-round
+            # injections (the 7 sites added by B.7b) only populated
+            # round_result; final_result.update(...) blocks never
+            # carried the field forward.
+            final_result["skill_install_report"] = (
+                self._build_skill_install_report()
+            )
+
             # If execution succeeded and a preview service is running,
             # keep agent processes alive so the service survives for
             # preview keepalive.  Otherwise do full cleanup.
@@ -7148,6 +7987,7 @@ class ContainerOrchestrator:
                     for o in failed
                 ],
             }
+            round_result["skill_install_report"] = self._build_skill_install_report()
             return round_result
 
         round_result["execution_ok"] = True
@@ -7193,6 +8033,7 @@ class ContainerOrchestrator:
                         f"{', '.join(merge.conflict_files[:10])}"
                     ],
                 }
+                round_result["skill_install_report"] = self._build_skill_install_report()
                 return round_result
 
         # Phase E: Acceptance
@@ -7314,6 +8155,9 @@ class ContainerOrchestrator:
             acceptance.get("status") in ("passed", "skipped")
             or score >= self.ACCEPTANCE_THRESHOLD
         )
+
+        # B.7b (D8): surface per-agent skill install diagnostics
+        round_result["skill_install_report"] = self._build_skill_install_report()
 
         return round_result
 
@@ -7744,6 +8588,27 @@ class ContainerOrchestrator:
                 "Fix round: no consensus plans, using original "
                 "agent assignments",
             )
+            # Single non-MCP agent fallback: when only one agent is alive,
+            # any node missing ``assigned_agent_ids`` is unambiguously
+            # owned by that agent. Before this fallback, single-agent
+            # fix rounds collapsed because the failed nodes inherited
+            # from acceptance feedback often carry no agent assignment
+            # → ``agent_tasks_map`` ended up empty → "no outputs
+            # collected (all agents failed)" → fix-round break, even
+            # though there was nothing inherently wrong with the run.
+            _single_agent_fallback = (
+                non_mcp_agents[0]
+                if len(non_mcp_agents) == 1
+                else None
+            )
+
+            def _resolve_aids(raw_aids: list[str]) -> list[str]:
+                if raw_aids:
+                    return raw_aids
+                if _single_agent_fallback:
+                    return [_single_agent_fallback]
+                return []
+
             for node in nodes:
                 nid = node.get("node_id", "")
                 req_text = node.get("requirement", "")
@@ -7753,7 +8618,7 @@ class ContainerOrchestrator:
                         or req_text.get("notes")
                         or str(req_text)
                     )
-                agent_ids = (
+                agent_ids = _resolve_aids(
                     node.get("assigned_agent_ids")
                     or node.get("agent_ids")
                     or []
@@ -7770,7 +8635,7 @@ class ContainerOrchestrator:
 
             for node in work_nodes:
                 nid = node.get("node_id", "")
-                aids = (
+                aids = _resolve_aids(
                     node.get("assigned_agent_ids")
                     or node.get("agent_ids")
                     or []
@@ -7903,6 +8768,7 @@ class ContainerOrchestrator:
                     len(agent_tasks_map),
                 )
                 round_result["execution_ok"] = False
+                round_result["skill_install_report"] = self._build_skill_install_report()
                 return round_result
 
         # --- Step 3: Trigger execution + wait for completion ---
@@ -8041,6 +8907,7 @@ class ContainerOrchestrator:
                     "(possible timeout or connection error)"
                 ],
             }
+            round_result["skill_install_report"] = self._build_skill_install_report()
             return round_result
         else:
             # All outputs are failures
@@ -8051,6 +8918,7 @@ class ContainerOrchestrator:
                     f"Fix round: all tasks failed"
                 ],
             }
+            round_result["skill_install_report"] = self._build_skill_install_report()
             return round_result
         service_url: str | None = None
 
@@ -8187,7 +9055,91 @@ class ContainerOrchestrator:
             or score >= self.ACCEPTANCE_THRESHOLD
         )
 
+        # B.7b (D8): surface per-agent skill install diagnostics
+        round_result["skill_install_report"] = self._build_skill_install_report()
+
         return round_result
+
+    # ------------------------------------------------------------------
+    # B.7b: skill-install report aggregation (D8 diagnosability)
+    # ------------------------------------------------------------------
+
+    def _build_skill_install_report(self) -> dict:
+        """Aggregate per-agent skill install reports into a round-level summary.
+
+        Note:
+            ``_skill_install_reports`` is populated once per orchestrator
+            instance (Phase A-1.6 + Phase B.2-skills) and lives across all
+            rounds in the same run. This method returns the same snapshot
+            on every round's completion — by design, since the orchestrator
+            runs one project end-to-end. If a future flow refreshes the
+            home volumes between rounds, it must also reset this dict.
+
+        Returns:
+            `dict` with keys:
+
+              - ``by_agent`` (dict[str, dict]): the raw per-agent reports
+                stored in ``self._skill_install_reports``.
+              - ``missing_skills_union`` (list[str]): sorted union of all
+                missing skill names across agents (no duplicates).
+              - ``failed_skills_union`` (list[str]): sorted union of all
+                failed skill names across agents (no duplicates).
+
+        If no agents have reports (e.g. non-sidecar mode), returns an
+        empty structure with empty unions — never None.
+        """
+        reports = self._skill_install_reports or {}
+        missing: set[str] = set()
+        failed: set[str] = set()
+        for _aid, _report in reports.items():
+            for sname in _report.get("missing_skills", []) or []:
+                missing.add(sname)
+            for sname in _report.get("failed_skills", []) or []:
+                failed.add(sname)
+        return {
+            "by_agent": dict(reports),
+            "missing_skills_union": sorted(missing),
+            "failed_skills_union": sorted(failed),
+            # P-G.4 Task 7 additions: surface the outcome of the
+            # user-consent gate (defensive getattr — keeps the early
+            # smoke path safe before __init__ finishes).
+            "approved_skills": list(
+                getattr(self, "_approved_skills", []) or []
+            ),
+            "rejected_skills": list(
+                getattr(self, "_rejected_skills_for_round", []) or []
+            ),
+            # P-G.5 Task 8 additions: surface the outcome of the
+            # auto-create branch.  ``created_skills`` is just names;
+            # ``failed_create_skills`` keeps the per-spec failure
+            # reason so the UI/log readers can debug.
+            #
+            # Phase B (Task 16): for SEMANTIC_DUPLICATE entries we also
+            # carry ``similar_to`` / ``judge_reason`` / ``suggestion``
+            # back to the R4 LLM tool loop so it can decide whether to
+            # switch source=catalog or rename in the next iteration.
+            "created_skills": list(
+                getattr(self, "_created_skills_for_round", []) or []
+            ),
+            "failed_create_skills": [
+                {
+                    'name': f['name'],
+                    'reason': f.get('reason', ''),
+                    **(
+                        {
+                            'similar_to': f.get('similar_to', {}),
+                            'judge_reason': f.get('judge_reason', ''),
+                            'suggestion': f.get('suggestion', ''),
+                        }
+                        if f.get('reason') == 'SEMANTIC_DUPLICATE'
+                        else {}
+                    ),
+                }
+                for f in (
+                    getattr(self, "_failed_create_skills_for_round", []) or []
+                )
+            ],
+        }
 
     async def _cleanup_round(
         self,
@@ -9183,8 +10135,16 @@ class ContainerOrchestrator:
         )
 
         # --- Phase B.2: Team Consensus + Planning (pre-scaffold) ---
+        #
+        # P-G.5 方案 C (架构对称): single-agent rounds also go through
+        # ``_run_consensus`` so R4 (submit_plan tool loop) is the single
+        # producer of ``consensus_plans``. R1/R2/R3 are skipped for
+        # single-agent because there is nothing to discuss / synthesize /
+        # resolve. The previous gate ``len(work_nodes) > 1`` excluded
+        # 1-requirement rounds — those now also pass through so they
+        # can populate ``repos[].skills`` via lookup_skills+submit_plan.
         consensus_plans = None
-        if len(work_nodes) > 1 and not self.config.get(
+        if work_nodes and not self.config.get(
             "_incremental_round",
         ):
             project_spec, consensus_plans = await self._run_consensus(
@@ -9238,6 +10198,326 @@ class ContainerOrchestrator:
                             ),
                             project_spec,
                         )
+                    )
+
+        # --- Phase B.2-skills (P-G.5): two-branch processing ---
+        # P-G.5 supersedes the P-G.4 single-branch flow. R4 LLM now
+        # emits ``repos[].skills[{name, source, reason}]``:
+        #
+        #   - ``source: catalog`` → existing Phase A flow:
+        #     :func:`build_proposal` partitions into auto-install vs
+        #     user-must-approve; user-must-approve skills go through
+        #     the consent gate (:func:`_wait_for_skill_approval`).
+        #   - ``source: create``  → new P-G.5 flow: orchestrator
+        #     auto-generates the skill via skillscreator and registers
+        #     it; no user approval (the user already triggered the
+        #     round, and "create" was R4's judgement of what's needed).
+        #
+        # Both streams' final skills get installed into agent homes
+        # before sidecar startup.
+        if self._sidecar_mode and agent_configs:
+            from orchestration.composer.skill_proposal_builder import (
+                build_proposal,
+            )
+            from orchestration.composer.skill_creator_trigger import (
+                trigger_skill_creation,
+            )
+
+            # 1. Split R4 output by source.  ``_split_skill_sources``
+            #    walks ``consensus_plans[aid].repos[].skills`` and
+            #    returns ``(catalog_by_agent, create_specs)``.
+            catalog_by_agent, create_specs = _split_skill_sources(
+                consensus_plans or {},
+            )
+            logger.info(
+                "[P-G.5] R4 skill sources: %d agents asked catalog, "
+                "%d create specs",
+                len(catalog_by_agent), len(create_specs),
+            )
+
+            # 2. === create branch (no user approval) ===
+            create_result: dict = {'created': [], 'failed': []}
+            if create_specs:
+                try:
+                    import os as _os
+                    # Build a sync Anthropic-compatible client for
+                    # SkillsCreator. Prefer SKILLS_CREATOR_LLM_* env
+                    # overrides when set — staging found GLM-4.7 (the
+                    # default AGENT_LLM_MODEL on bigmodel.cn) frequently
+                    # mangles tool_use serialization, so we pin to a
+                    # known-clean native-tool-use endpoint (e.g.
+                    # qwen3.5-plus on dashscope) for skill creation
+                    # specifically, without disturbing the rest of the
+                    # orchestrator's LLM usage.
+                    from orchestration.composer.skill_creator.creator import (
+                        SkillsCreator,
+                    )
+                    from anthropic import Anthropic as _Anthropic
+
+                    _override_api_key = _os.environ.get(
+                        "SKILLS_CREATOR_LLM_API_KEY", "",
+                    ).strip()
+                    _override_base = _os.environ.get(
+                        "SKILLS_CREATOR_LLM_BASE_URL", "",
+                    ).strip()
+                    _override_model = _os.environ.get(
+                        "SKILLS_CREATOR_LLM_MODEL", "",
+                    ).strip()
+                    _override_provider = _os.environ.get(
+                        "SKILLS_CREATOR_LLM_PROVIDER", "",
+                    ).strip()
+
+                    if _override_api_key and _override_base and _override_model:
+                        if _override_provider == "minimax":
+                            _creator_client = _Anthropic(
+                                auth_token=_override_api_key,
+                                base_url=_override_base,
+                            )
+                        else:
+                            _creator_client = _Anthropic(
+                                api_key=_override_api_key,
+                                base_url=_override_base,
+                            )
+                        _creator_model = _override_model
+                        logger.info(
+                            "[skills-creator] using override LLM: "
+                            "provider=%s model=%s base=%s",
+                            _override_provider or "(unset)",
+                            _creator_model, _override_base,
+                        )
+                    else:
+                        from orchestration._coupling_estimator import (
+                            _llm_client_and_model,
+                        )
+                        _creator_client, _creator_model = (
+                            _llm_client_and_model()
+                        )
+                    skills_creator = SkillsCreator(
+                        client=_creator_client, model=_creator_model,
+                    )
+                    create_result = await trigger_skill_creation(
+                        api_client=self.api_client,
+                        specs=create_specs,
+                        creator=skills_creator,
+                        eval_tools={},
+                    )
+                    logger.info(
+                        "[P-G.5] create result: %d created, %d failed",
+                        len(create_result['created']),
+                        len(create_result['failed']),
+                    )
+                    # P-G.5 Stage 3: enqueue official skill-creator pipeline
+                    # for each created skill (fire-and-forget HTTP POST).
+                    await _fire_eval_and_preview_for_created_skills(
+                        api_client=self.api_client,
+                        create_result=create_result,
+                        round_id=str(getattr(self, 'execution_round_id', '') or ''),
+                        reason='R4 auto-create',
+                    )
+                    # Phase B: surface SEMANTIC_DUPLICATE rejections so
+                    # the R4 LLM can adjust the plan in the next
+                    # iteration (use catalog hit or rename the spec).
+                    semantic_dups = [
+                        f for f in create_result.get('failed', [])
+                        if f.get('reason') == 'SEMANTIC_DUPLICATE'
+                    ]
+                    if semantic_dups:
+                        logger.info(
+                            "[P-G.5] R4 SEMANTIC_DUPLICATE x%d: %s",
+                            len(semantic_dups),
+                            ", ".join(
+                                f"{d['name']}->"
+                                f"{(d.get('similar_to') or {}).get('name')}"
+                                for d in semantic_dups
+                            ),
+                        )
+                except Exception:
+                    logger.exception(
+                        "[P-G.5] trigger_skill_creation crashed; "
+                        "degrading: skip create branch, keep round running",
+                    )
+                    create_result = {'created': [], 'failed': []}
+
+            newly_created_names = [
+                c['name'] for c in create_result['created']
+            ]
+
+            # 3. === catalog branch (existing Phase A flow) ===
+            # Phase A.1 hotfix (2026-05-15) reminder: project_id must be
+            # an int — ``build_proposal`` does its lookups via HTTP, not
+            # ORM, but the API expects an integer PK.
+            try:
+                _project_pk = (
+                    int(self.project_id) if self.project_id else None
+                )
+            except (TypeError, ValueError):
+                logger.warning(
+                    "[P-G.5] project_id=%r is not a valid int; "
+                    "skipping grant lookup",
+                    self.project_id,
+                )
+                _project_pk = None
+
+            try:
+                partitioned = build_proposal(
+                    api_client=self.api_client,
+                    project_id=_project_pk,
+                    suggested_by_agent=catalog_by_agent,
+                )
+            except Exception:
+                logger.exception(
+                    "[P-G.5] build_proposal failed; degrading: install "
+                    "nothing dynamic but keep the round running",
+                )
+                partitioned = {
+                    'auto_install': [],
+                    'to_propose': [],
+                    'unknown': sorted({
+                        n for names in catalog_by_agent.values()
+                        for n in names
+                    }),
+                }
+
+            if partitioned['unknown']:
+                logger.warning(
+                    "[P-G.5] catalog branch had unknown skill names: %s",
+                    partitioned['unknown'],
+                )
+
+            # 4. Pause-gate (Phase A): wait for user approval if any
+            #    catalog proposals exist.  Forward auto_created_skills
+            #    so the UI can display what was minted in this round.
+            import asyncio as _asyncio
+
+            decision = await _asyncio.to_thread(
+                _wait_for_skill_approval,
+                api_client=self.api_client,
+                round_id=self.execution_round_id,
+                round_seq=self._round_seq,
+                proposed_skills=partitioned['to_propose'],
+                auto_install=(
+                    list(partitioned['auto_install'])
+                    + list(newly_created_names)
+                ),
+                auto_created_skills=[
+                    {
+                        'name': c['name'],
+                        'requested_by_agents': c.get(
+                            'requested_by_agents', [],
+                        ),
+                    }
+                    for c in create_result['created']
+                ],
+                poll_interval_sec=10.0,
+                timeout_sec=24 * 3600,
+            )
+            self._approved_skills = decision['final_skills']
+            self._rejected_skills_for_round = decision['rejected_skills']
+            self._created_skills_for_round = list(newly_created_names)
+            self._failed_create_skills_for_round = list(
+                create_result['failed']
+            )
+            # Roadmap §3.3 G3 adoption-hook: assemble per-agent mapping.
+            # ``catalog_by_agent`` already has {agent_id: [catalog_skill_name, ...]};
+            # auto-created skills are appended to each agent that requested them
+            # (the create spec's ``requested_by_agents`` list).
+            agent_skill_assignments: dict[str, list[str]] = {
+                aid: list(names) for aid, names in catalog_by_agent.items()
+            }
+            for spec in create_specs:
+                spec_name = spec.get('name')
+                if not spec_name or spec_name not in newly_created_names:
+                    continue
+                for aid in (spec.get('requested_by_agents') or []):
+                    agent_skill_assignments.setdefault(aid, []).append(spec_name)
+            # dedup per agent
+            self._round_skill_assignments = {
+                aid: sorted(set(names))
+                for aid, names in agent_skill_assignments.items()
+            }
+            logger.info(
+                "[P-G.5] decision: via=%s final=%s rejected=%s "
+                "created=%s failed_create=%s",
+                decision['decided_via'],
+                decision['final_skills'],
+                decision['rejected_skills'],
+                newly_created_names,
+                [f['name'] for f in create_result['failed']],
+            )
+
+            # 5. Install (all approved + all created) to each agent's
+            #    home.  ``self._approved_skills`` already contains the
+            #    union of catalog-approved + newly-created (the gate
+            #    added them via ``auto_install``).
+            if self._approved_skills:
+                from orchestration.agent_home_preparer import (
+                    prepare_agent_home,
+                )
+
+                for _cfg in agent_configs:
+                    _aid = _cfg.get("agent_id")
+                    if not _aid:
+                        continue
+                    try:
+                        _report = prepare_agent_home(
+                            agent_id=_aid,
+                            home_root=self._agent_home_dir(_aid),
+                            baked_paths=[],  # skip re-baking; dynamic only
+                            dynamic_skills=list(self._approved_skills),
+                        )
+                        self._skill_install_reports[_aid] = (
+                            _merge_skill_install_reports(
+                                self._skill_install_reports.get(_aid),
+                                _report,
+                            )
+                        )
+                        logger.info(
+                            "[P-G.5] %s: installed approved skills %s",
+                            _aid, self._approved_skills,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "[%s] P-G.5 dynamic prepare_agent_home failed; "
+                            "continuing without approved skills",
+                            _aid,
+                        )
+
+                # T7': write per-agent skill_invocation_meta.json so the Stop hook
+                # can authenticate its callback POST to /api/v1/skill-invocations/.
+                # Skipped silently per-agent on failure — the hook is a tracking
+                # nicety, not on the round-success critical path.
+                try:
+                    from django.conf import settings as _dj_settings
+                    from orchestration.composer.skill_invocation_meta import (
+                        write_skill_invocation_meta,
+                    )
+                    _backend_url = (
+                        getattr(_dj_settings, "BACKEND_PUBLIC_URL", "")
+                        or "https://testapi.yisuitec.com"
+                    )
+                    for _cfg in agent_configs:
+                        _aid = _cfg.get("agent_id")
+                        if not _aid:
+                            continue
+                        try:
+                            write_skill_invocation_meta(
+                                home_root=self._agent_home_dir(_aid),
+                                project_id=str(self.project_id or ""),
+                                round_seq=int(self._round_seq or 0),
+                                agent_id=_aid,
+                                skill_names=list(self._approved_skills),
+                                backend_url=_backend_url,
+                            )
+                        except Exception:
+                            logger.exception(
+                                "[%s] skill_invocation_meta write failed; "
+                                "Stop hook callbacks will be no-ops for this agent",
+                                _aid,
+                            )
+                except Exception:
+                    logger.exception(
+                        "[skill-invocation-meta] setup failed; "
+                        "Stop hook callbacks disabled for this round"
                     )
 
         # --- Init delivery repos from consensus (after consensus writes
@@ -9302,7 +10582,10 @@ class ContainerOrchestrator:
                 pass  # Fall through to normal scaffold execution
 
         # --- Incremental round: team consensus on fix strategy ---
-        if self.config.get("_incremental_round") and len(work_nodes) > 1:
+        # P-G.5 方案 C: drop the ``> 1`` gate so fix rounds with a
+        # single work_node still flow through R4 (skills are still
+        # subject to per-round consent in B.2-skills).
+        if self.config.get("_incremental_round") and work_nodes:
             _, consensus_plans = await self._run_consensus(
                 work_nodes, config_map, llm_config,
                 acceptance_feedback=self.config.get("acceptance_feedback"),
@@ -9450,12 +10733,11 @@ class ContainerOrchestrator:
                 }
                 current_port += 1
 
-            # Pre-compute MCP Agent port (comes after all work agents).
-            # Added to agent_port_map so work agents see it in TEAM_PEERS.
-            agent_port_map["mcp-agent"] = {
-                "url": f"http://127.0.0.1:{current_port}",
-                "role": "mcp-manager",
-            }
+            # P-G.5 cleanup: previously pre-allocated a port for the
+            # dedicated MCP Agent (``mcp-agent``) and seeded TEAM_PEERS
+            # with it. That agent has been retired (``_start_mcp_agent``
+            # removed) — leaving the stale peer entry behind would make
+            # ``ask_peer("mcp-agent", ...)`` hang on a closed socket.
 
         agent_instances: list = []
         for aid in work_agent_ids:
@@ -9527,29 +10809,41 @@ class ContainerOrchestrator:
                 )
                 agent_instances.append(inst)
             else:
-                # Sidecar mode: write MCP config and TEAM_PEERS to the
-                # agent's home volume so the pre-started container can
-                # pick them up from files instead of env vars.
+                # Sidecar mode: write TEAM_PEERS to the agent's home
+                # volume so the pre-started container's peer_comm
+                # MCP server can discover its peers via
+                # ``~/.claude/team_peers.json``.
+                #
+                # P-G.5 hotfix: previously we ALSO wrote ``agent_mcp_json``
+                # into ``~/.claude/settings.json`` here. That was wrong on
+                # two counts: (a) Claude Code's ``settings.json`` schema is
+                # ``{"hooks": ..., "permissions": ..., "model": ..., ...}``,
+                # not ``{"mcpServers": ...}`` — feeding the latter caused
+                # the CLI to bail out with exit code 1 on its next launch,
+                # taking out the round; (b) the sidecar reads its MCP
+                # config from the ``AGENT_MCP_CONFIG`` env var (or from
+                # container-level ``MCP_CONFIG``), so writing here had no
+                # downstream consumer anyway. Keep the per-agent peer-comm
+                # registration via the existing env-var path; drop the
+                # settings.json write entirely.
                 agent_home = self._agent_home_dir(aid)
                 os.makedirs(agent_home, exist_ok=True)
 
-                # Write MCP settings.json
-                settings_path = os.path.join(agent_home, "settings.json")
-                with open(settings_path, "w") as f:
-                    f.write(agent_mcp_json)
-                logger.debug(
-                    "Wrote MCP settings.json for agent %s → %s",
-                    aid, settings_path,
-                )
-
                 # Write TEAM_PEERS file
                 peers_path = os.path.join(agent_home, "team_peers.json")
-                with open(peers_path, "w") as f:
-                    json.dump(peers, f, ensure_ascii=False)
-                logger.debug(
-                    "Wrote team_peers.json for agent %s → %s",
-                    aid, peers_path,
-                )
+                try:
+                    with open(peers_path, "w") as f:
+                        json.dump(peers, f, ensure_ascii=False)
+                    logger.debug(
+                        "Wrote team_peers.json for agent %s → %s",
+                        aid, peers_path,
+                    )
+                except OSError as exc:
+                    logger.warning(
+                        "Failed to write team_peers.json for agent %s "
+                        "at %s: %s — peer-comm will fall back to env var",
+                        aid, peers_path, exc,
+                    )
 
         if self._sidecar_mode:
             ready_agents = await self._start_sidecar_agents(
@@ -9563,30 +10857,13 @@ class ContainerOrchestrator:
         if not ready_agents and work_nodes:
             logger.error("No work agents became ready")
 
-        # Start the dedicated MCP Agent AFTER work agents so that the
-        # port allocation order matches the pre-computation above.
-        # Work agents can reach it via ask_peer("mcp-agent", ...).
-        logger.info(
-            "MCP Agent: dispatching _start_mcp_agent "
-            "(work_agents=%d, port_map=%s)",
-            len(ready_agents), list(agent_port_map.keys()),
-        )
-        try:
-            mcp_agent_result = await self._start_mcp_agent(
-                agent_port_map, llm_config,
-            )
-            logger.info(
-                "MCP Agent: _start_mcp_agent returned %r "
-                "(None = startup failed silently inside)",
-                mcp_agent_result,
-            )
-        except Exception:
-            # logger.exception emits the full traceback so the root
-            # cause is visible in ECI stdout — previous logger.warning
-            # with %s on exc silently ate container-level errors.
-            logger.exception(
-                "MCP Agent: _start_mcp_agent raised — continuing without"
-            )
+        # P-G.5 cleanup: previously dispatched ``_start_mcp_agent`` here.
+        # In sidecar mode that function was a documented no-op (the ECI
+        # multi-container launcher cannot append a 4th container at
+        # runtime) and returned ``None`` unconditionally; in process
+        # mode the dedicated MCP Agent was never depended on by the
+        # round (work agents fall through to container-level MCPs). The
+        # call site only produced log noise — removed.
 
         # --- Phase B.5: Planning (from consensus or standalone) ---
         enable_planning = self.config.get("enable_planning", True)
@@ -10811,10 +12088,22 @@ class ContainerOrchestrator:
             except Exception:
                 logger.warning("Failed to fetch requirements for AA chat")
 
-        # 3. Call LLM to produce structured proposal
-        proposal = await asyncio.to_thread(
-            self._call_aa_llm, user_content, requirements, context, llm_config,
+        # 3. Analyze via an in-container Claude Code run (ClaudeRunner) — the
+        #    same mechanism acceptance re-verify uses — instead of an in-process
+        #    forced-tool_use LLM call. Claude emits a JSON block we parse; this
+        #    sidesteps GLM-4.7's unreliable tool_use serialization.
+        proposal = await self._aa_analyze_via_claude(
+            user_content, requirements, context, llm_config,
         )
+        if not proposal:
+            # Analysis failed (Claude unavailable / unparseable). Surface an
+            # error so the front-end stops spinning — do NOT fall back to the
+            # GLM forced-tool_use path (the root cause we removed).
+            self.sse._publish("aa_chat_error", {
+                "conversation_id": conversation_id,
+                "message": "需求分析未能生成提案，请重试或换种说法。",
+            })
+            return
 
         # 4. Cache proposal in Redis (TTL 30 minutes)
         import uuid
@@ -10851,17 +12140,92 @@ class ContainerOrchestrator:
                 pass
         return context
 
-    def _call_aa_llm(
+    def _aa_skill_guidance(self) -> str:
+        """Return the AA requirement-change analysis spec + strict JSON
+        contract, injected into the in-container Claude Code prompt.
+
+        Inlined on purpose (NOT read from ``backend/skills/``): that directory
+        is the *built-in agent skill* tree — ``_install_builtin_skills`` copies
+        every SKILL.md there into every worker agent's home, so an aa_analysis
+        skill placed there would pollute all domain agents. This spec is
+        orchestrator-side (it drives the Manager-container ClaudeRunner call),
+        not an agent skill, so it lives here.
+        """
+        return (
+            "# 需求变更分析（AA）\n"
+            "你是执行中的 AA（Assistant Agent）。用户在项目执行期间发来一句补充/"
+            "修改/取消诉求；请结合当前需求列表与执行状态，判断该转成哪些需求变更，"
+            "产出结构化提案供用户确认。可用 Read/Grep 读取 cwd 下的最新代码佐证。\n\n"
+            "## 输出（必须严格遵守）\n"
+            "分析后**最后只输出一个** ```json 代码块；不要输出多个 JSON，不要在 "
+            "JSON 之后再写解释:\n"
+            "```json\n"
+            "{\n"
+            '  "explanation": "对本次变更的简要说明（中文 1-3 句）",\n'
+            '  "changes": [\n'
+            '    {\n'
+            '      "action": "create | update | cancel | keep",\n'
+            '      "requirement_id": 123,\n'
+            '      "new_content": "变更后的需求内容（create/update 必填）",\n'
+            '      "new_delivery_standards": ["验收标准1", "验收标准2"],\n'
+            '      "reason": "变更理由（cancel 必填）",\n'
+            '      "impact": "预估影响（可选）"\n'
+            '    }\n'
+            '  ]\n'
+            "}\n"
+            "```\n\n"
+            "## 规则\n"
+            "- action **只能**是 create / update / cancel / keep —— 不要用 "
+            "modify / add / remove / change 等其它词\n"
+            "- create: 新需求，requirement_id 填 null，必须有 new_content\n"
+            "- update: 改现有需求，requirement_id 填该 id，必须有 new_content\n"
+            "- cancel: 取消现有需求，requirement_id 填 id，必须有 reason\n"
+            "- keep: 不变（一般无需输出）\n"
+            "- requirement_id 必须来自给定的当前需求列表；新建一律用 null\n"
+            "- 只针对用户这次诉求做最小必要变更；无关需求不要动\n"
+            "- 禁止编造：变更要能从「用户消息 + 现有需求 + 代码」推导\n"
+        )
+
+    async def _aa_analyze_via_claude(
         self,
         user_content: str,
         requirements: list[dict],
         context: dict,
         llm_config: dict,
-    ) -> dict:
-        """Call LLM with tool_use to generate a structured requirement change proposal."""
-        import anthropic
+    ) -> dict | None:
+        """Produce a requirement-change proposal by running an in-container
+        Claude Code (``ClaudeRunner``) — the same mechanism acceptance
+        re-verify uses — and parsing the JSON block it emits.
 
-        # Build requirement list for context
+        Replaces the former in-process ``_call_aa_llm`` which forced a
+        ``tool_choice`` on the agent LLM (GLM-4.7); GLM's tool_use
+        serialization ignored the input_schema and produced malformed
+        proposals (action="modify", invented fields). Letting Claude Code
+        write a JSON block (then parsing + normalizing it) sidesteps that.
+
+        Args:
+            user_content (`str`):
+                The user's in-execution chat message.
+            requirements (`list[dict]`):
+                Current requirements (id / content / delivery_standards).
+            context (`dict`):
+                Execution context from agent taskboards (read-only reference).
+            llm_config (`dict`):
+                LLM credentials (anthropic_api_key / anthropic_base_url /
+                model).
+
+        Returns:
+            `dict | None`:
+                Parsed proposal ``{explanation, changes, version}``, or
+                ``None`` if Claude Code is unavailable or its output cannot be
+                parsed into a usable proposal.
+        """
+        try:
+            from claude_runner import ClaudeRunner
+        except ImportError:
+            logger.warning("[AA] claude_runner unavailable — cannot analyze")
+            return None
+
         req_lines = []
         for r in requirements:
             rid = r.get("id", "?")
@@ -10871,91 +12235,138 @@ class ContainerOrchestrator:
                 d.get("content", d) if isinstance(d, dict) else str(d)
                 for d in ds
             )
-            req_lines.append(f"[REQ-{rid}] {content} (验收标准: {ds_str})")
+            req_lines.append(f"- [REQ-{rid}] {content}（验收标准: {ds_str}）")
 
-        # Build agent status for context
         agent_lines = []
         for aid, info in context.get("agents", {}).items():
             role = info.get("role", aid)
             tasks = info.get("tasks", [])
-            summary = f"{role}: {len(tasks)} tasks"
-            agent_lines.append(summary)
+            agent_lines.append(f"- {role}: {len(tasks)} 个任务")
 
-        system_prompt = (
-            "你是执行中的 AA（Assistant Agent），负责分析用户的需求变更请求。\n"
-            "当前需求列表：\n" + "\n".join(req_lines) + "\n\n"
-            "当前 Agent 状态：\n" + "\n".join(agent_lines) + "\n\n"
-            "规则：\n"
-            "- action 只能是 create/update/cancel/keep\n"
-            "- cancel 必须提供 reason\n"
-            "- update 和 create 必须提供 new_content\n"
-            "- 每条变更可填写 impact 字段描述预估影响\n"
-            "- 你必须调用 requirement_changes 工具返回结构化方案\n"
+        prompt = (
+            self._aa_skill_guidance()
+            + "\n\n## 用户消息\n" + user_content
+            + "\n\n## 当前需求列表\n"
+            + ("\n".join(req_lines) if req_lines else "(无)")
+            + "\n\n## 执行上下文（只读参考）\n"
+            + ("\n".join(agent_lines) if agent_lines else "(无)")
+            + "\n\n请据此分析，并在最后只输出一个 ```json 代码块。"
         )
 
-        tool_def = {
-            "name": "requirement_changes",
-            "description": "Output the structured requirement change proposal",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "explanation": {
-                        "type": "string",
-                        "description": "Brief explanation of the proposed changes",
-                    },
-                    "changes": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "requirement_id": {"type": ["integer", "null"]},
-                                "action": {
-                                    "type": "string",
-                                    "enum": ["create", "update", "cancel", "keep"],
-                                },
-                                "current_content": {"type": "string"},
-                                "new_content": {"type": "string"},
-                                "new_delivery_standards": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                },
-                                "reason": {"type": "string"},
-                                "impact": {"type": "string"},
-                            },
-                            "required": ["action"],
-                        },
-                    },
-                },
-                "required": ["explanation", "changes"],
-            },
+        try:
+            runner = ClaudeRunner(sse=self.sse)
+            result = await runner.run(
+                prompt,
+                cwd=self.workspace.repo_dir,
+                model=llm_config.get("model", ""),
+                max_turns=12,
+                idle_timeout=180,
+                api_key=llm_config.get("anthropic_api_key", ""),
+                base_url=llm_config.get("anthropic_base_url", ""),
+                phase="aa-analysis",
+                disable_thinking=llm_config.get("disable_thinking", False),
+            )
+        except Exception:
+            logger.exception("[AA] ClaudeRunner.run failed")
+            return None
+
+        return self._parse_aa_proposal((result.text or "").strip())
+
+    @staticmethod
+    def _parse_aa_proposal(text: str) -> dict | None:
+        """Extract + normalize a requirement-change proposal from Claude text.
+
+        Accepts a ```json``` fenced block (preferred, last one wins) or a bare
+        top-level object. Normalizes each change to the schema
+        ``confirm_proposal`` expects (action ∈ create/update/cancel/keep),
+        coercing common aliases (modify→update, add→create, delete→cancel).
+
+        Args:
+            text (`str`):
+                Claude Code's final textual output.
+
+        Returns:
+            `dict | None`:
+                ``{explanation, changes, version}`` or ``None`` if no usable
+                proposal can be extracted.
+        """
+        import re as _re
+
+        if not text:
+            return None
+
+        candidate = ""
+        for block in reversed(
+            _re.findall(r"```(?:json)?\s*([\s\S]*?)```", text)
+        ):
+            if "{" in block:
+                candidate = block.strip()
+                break
+        if not candidate:
+            m = _re.search(r"\{[\s\S]*\}", text)
+            if m:
+                candidate = m.group()
+        if not candidate:
+            return None
+
+        try:
+            data = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            try:
+                from json_repair import repair_json
+                data = repair_json(candidate, return_objects=True)
+            except Exception:
+                return None
+        if not isinstance(data, dict):
+            return None
+
+        raw_changes = data.get("changes")
+        if not isinstance(raw_changes, list):
+            raw_changes = []
+
+        valid = {"create", "update", "cancel", "keep"}
+        alias = {
+            "modify": "update", "change": "update", "edit": "update",
+            "add": "create", "new": "create",
+            "remove": "cancel", "delete": "cancel", "drop": "cancel",
         }
+        changes: list[dict] = []
+        for ch in raw_changes:
+            if not isinstance(ch, dict):
+                continue
+            action = str(ch.get("action", "")).strip().lower()
+            action = alias.get(action, action)
+            if action not in valid:
+                action = "update"
+            out: dict[str, Any] = {"action": action}
+            rid = ch.get("requirement_id", ch.get("id"))
+            out["requirement_id"] = rid if isinstance(rid, int) else None
+            new_content = (
+                ch.get("new_content") or ch.get("new_value")
+                or ch.get("content") or ""
+            )
+            if new_content:
+                out["new_content"] = str(new_content)
+            nds = (
+                ch.get("new_delivery_standards")
+                or ch.get("delivery_standards")
+            )
+            if isinstance(nds, list):
+                out["new_delivery_standards"] = [str(x) for x in nds]
+            if ch.get("reason"):
+                out["reason"] = str(ch["reason"])
+            if ch.get("impact"):
+                out["impact"] = str(ch["impact"])
+            changes.append(out)
 
-        # Use model from llm config or default
-        model = llm_config.get("model", "claude-sonnet-4-20250514")
-        api_key = llm_config.get("api_key", os.environ.get("ANTHROPIC_API_KEY", ""))
-        base_url = llm_config.get("base_url")
-
-        client_kwargs: dict[str, Any] = {"api_key": api_key}
-        if base_url:
-            client_kwargs["base_url"] = base_url
-
-        client = anthropic.Anthropic(**client_kwargs)
-        response = client.messages.create(
-            model=model,
-            max_tokens=2048,
-            system=system_prompt,
-            messages=[{"role": "user", "content": user_content}],
-            tools=[tool_def],
-            tool_choice={"type": "tool", "name": "requirement_changes"},
-        )
-
-        # Extract tool_use result
-        for block in response.content:
-            if getattr(block, "type", "") == "tool_use":
-                return _unwrap_tool_input(block.input)  # type: ignore[return-value]
-
-        # Fallback: return empty proposal
-        return {"explanation": "无法生成变更方案", "changes": [], "version": 1}
+        explanation = str(data.get("explanation", "")).strip()
+        if not explanation and not changes:
+            return None
+        return {
+            "explanation": explanation or "已根据你的反馈整理需求变更。",
+            "changes": changes,
+            "version": 1,
+        }
 
     # ------------------------------------------------------------------
     # Requirement change watcher (Redis Pub/Sub)
@@ -11650,7 +13061,11 @@ class ContainerOrchestrator:
             ``None`` on failure.
         """
         is_fix_round = bool(acceptance_feedback)
-        if len(work_nodes) < 2 and not is_fix_round:
+        # P-G.5 方案 C: previously skipped when ``len(work_nodes) < 2`` —
+        # but a 1-requirement round still needs R4 to produce a plan
+        # (and to call ``lookup_skills`` for Phase B.2-skills). Only
+        # hard-skip when there is nothing to plan at all.
+        if not work_nodes and not is_fix_round:
             return None, None
 
         import anthropic
@@ -11792,10 +13207,17 @@ class ContainerOrchestrator:
             # Ensure every agent has an entry in agent_reqs
             agent_reqs.setdefault(aid, [])
 
-        if len(unique_agents) < 2:
-            # v106.1 F2 (single-agent branch) — even when consensus is
-            # skipped, still write services.json so the agent has a
-            # port contract.  Without it the agent falls back to
+        # P-G.5 方案 C (架构对称): single-agent rounds skip R1/R2/R3
+        # (no peer to discuss with, no Manager synthesis needed, no
+        # conflicts to resolve) but still run R4 so the plan dict —
+        # including ``repos[].skills`` — is produced via the same
+        # lookup_skills + submit_plan tool loop the multi-agent path
+        # uses. Phase B.2-skills downstream therefore reads a single,
+        # unified ``consensus_plans`` shape.
+        is_single_agent = len(unique_agents) < 2
+        if is_single_agent:
+            # v106.1 F2: still write services.json so the lone agent has
+            # a port contract.  Without it the agent falls back to
             # framework defaults which drift (vite 5173 -> 5186).
             try:
                 self._write_single_agent_services_json(unique_agents)
@@ -11803,11 +13225,37 @@ class ContainerOrchestrator:
                 logger.warning(
                     "single-agent services.json write failed: %s", exc,
                 )
-            return None, None
+            # Synthesise the bits of state R4 expects so we can fall
+            # through into the existing Round 4 code path without
+            # duplicating it. ``round1_results`` is consulted by R4's
+            # _agent_plan to build the "其他 Agent 的讨论概要" — empty
+            # list is the correct value when there is no peer.
+            round1_results: list[tuple[str, str, str]] = []
+            agent_responses = ""
+            manager_data: dict = {}
+            # ``consensus`` shape must mirror what R2 produces: a dict
+            # with at least ``repos`` + ``api_contracts`` + ``shared_env``.
+            # _auto_partition_repos derives the single-agent layout
+            # deterministically from templates (one deployable repo per
+            # template); _sanitize_repos_for_java fixes Java naming.
+            _synth_repos = _auto_partition_repos(unique_agents)
+            if _synth_repos:
+                _synth_repos = _sanitize_repos_for_java(_synth_repos)
+            consensus = {
+                "repos": _synth_repos,
+                "api_contracts": [],
+                "shared_env": {},
+                "required_flows": [],
+            }
+            logger.info(
+                "[P-G.5 C] single-agent round: synthesised consensus "
+                "with %d repo(s), skipping R1/R2/R3",
+                len(_synth_repos),
+            )
 
         # ── Round 1: Open discussion ──────────────────────────────
         self.sse.on_progress(
-            phase="consensus",
+            phase="consensus_r1",
             message="团队圆桌讨论 (Round 1: 开放讨论)...",
         )
 
@@ -11986,30 +13434,45 @@ class ContainerOrchestrator:
                     msg_type="consensus_round1",
                     content=text[:500],
                 )
+                await self._publish_consensus_collab(
+                    phase="consensus_r1",
+                    msg_type="consensus_round1",
+                    round_index=1,
+                    sender_agent_id=aid,
+                    sender_role=role,
+                    content=text,
+                )
             return aid, role, text
 
         # Round 1 with retry — LLM calls may fail transiently (429,
         # timeout, etc.).  Retry up to 2 times before giving up.
-        agent_responses = ""
-        for _r1_attempt in range(3):
-            round1_results = await asyncio.gather(
-                *[_agent_round1(info) for info in unique_agents],
-            )
-            agent_responses = "\n\n".join(
-                f"### {role} ({aid})\n{text}"
-                for aid, role, text in round1_results if text
-            )
-            if agent_responses:
-                break
-            logger.warning(
-                "Consensus Round 1: all agents empty (attempt %d/3), "
-                "retrying in 3s...", _r1_attempt + 1,
-            )
-            await asyncio.sleep(3)
+        #
+        # P-G.5 方案 C: single-agent path already initialised
+        # ``round1_results = []`` and ``agent_responses = ""`` above;
+        # skip the LLM call entirely (there is no peer to discuss
+        # with) and let the rest of the function fall through to R4.
+        if not is_single_agent:
+            agent_responses = ""
+            for _r1_attempt in range(3):
+                round1_results = await asyncio.gather(
+                    *[_agent_round1(info) for info in unique_agents],
+                )
+                agent_responses = "\n\n".join(
+                    f"### {role} ({aid})\n{text}"
+                    for aid, role, text in round1_results if text
+                )
+                if agent_responses:
+                    break
+                logger.warning(
+                    "Consensus Round 1: all agents empty "
+                    "(attempt %d/3), retrying in 3s...",
+                    _r1_attempt + 1,
+                )
+                await asyncio.sleep(3)
 
-        if not agent_responses:
-            logger.warning("Consensus: all agents returned empty after 3 attempts, skipping")
-            return None, None
+            if not agent_responses:
+                logger.warning("Consensus: all agents returned empty after 3 attempts, skipping")
+                return None, None
 
         # ── Tool schemas for Manager function calling ─────────────
         # Build agent ID enum so the LLM can only pick from real IDs.
@@ -12233,7 +13696,7 @@ class ContainerOrchestrator:
 
         # ── Round 2: Manager synthesis ────────────────────────────
         self.sse.on_progress(
-            phase="consensus",
+            phase="consensus_r2",
             message="团队圆桌讨论 (Round 2: Manager 综合分歧)...",
         )
 
@@ -12384,33 +13847,58 @@ class ContainerOrchestrator:
             "示例2中 agent-C 共享 frontend 仓库，"
             "scaffold_agent 为 agent-A，"
             "agent-C 在执行计划中声明 blocking 依赖 agent-A。\n"
+            "\n\n**关于 consensus.repos[].skills(可选字段)**\n"
+            "- 此字段为该 repo 的 agent 指定额外要安装的 skill 名"
+            "(kebab-case,如 django-orm-advanced)。\n"
+            "- **默认省略此字段**;仅当用户需求中明确提到某项 SkillRelease "
+            "注册的 skill 时填写。skill 名必须与 SkillRelease 表中"
+            "注册名完全匹配。\n"
+            "- 未在 SkillRelease 注册的名字会被记入 round 结果的 "
+            "missing_skills,不会让 round 失败,但会浪费一次查询。\n"
+            "- baked 镜像已含 ~30 个基线 skill;大多数项目无需追加。\n"
             # v108 T7: append collaborative-item instruction at end
             # (strongest attention in LLM prompt).  Empty string on
             # fresh R1 / when there are no collaborative items.
             + _collab_section
         )
-        manager_data = await _call_manager_tool(manager_prompt)
+        # P-G.5 方案 C: single-agent already initialised manager_data
+        # and consensus above; skip the Manager LLM synthesis.
+        if not is_single_agent:
+            manager_data = await _call_manager_tool(manager_prompt)
 
-        self.sse.on_collaboration(
-            sender_agent_id="manager",
-            sender_role="Manager",
-            msg_type="consensus_manager",
-            content=json.dumps(
-                manager_data, ensure_ascii=False,
-            )[:500] if manager_data else "",
-        )
-
-        if not manager_data:
-            logger.warning(
-                "Consensus: manager tool call returned nothing, "
-                "skipping",
+            self.sse.on_collaboration(
+                sender_agent_id="manager",
+                sender_role="Manager",
+                msg_type="consensus_manager",
+                content=json.dumps(
+                    manager_data, ensure_ascii=False,
+                )[:500] if manager_data else "",
             )
-            return None, None
+            if manager_data:
+                await self._publish_consensus_collab(
+                    phase="consensus_r2",
+                    msg_type="consensus_manager",
+                    round_index=2,
+                    sender_agent_id="manager",
+                    sender_role="Manager",
+                    content=json.dumps(
+                        manager_data, ensure_ascii=False,
+                    ),
+                )
+
+            if not manager_data:
+                logger.warning(
+                    "Consensus: manager tool call returned nothing, "
+                    "skipping",
+                )
+                return None, None
 
         # ── Round 3 (if conflicts): focused resolution ────────────
+        # P-G.5 方案 C: single-agent has manager_data = {} (no
+        # has_conflicts key) so the existing guard naturally skips R3.
         if manager_data.get("has_conflicts"):
             self.sse.on_progress(
-                phase="consensus",
+                phase="consensus_r3",
                 message="团队圆桌讨论 (Round 3: 分歧解决)...",
             )
 
@@ -12455,6 +13943,14 @@ class ContainerOrchestrator:
                         msg_type="consensus_round3",
                         content=text[:500],
                     )
+                    await self._publish_consensus_collab(
+                        phase="consensus_r3",
+                        msg_type="consensus_round3",
+                        round_index=3,
+                        sender_agent_id=aid,
+                        sender_role=role,
+                        content=text,
+                    )
                 return aid, role, text
 
             round3_results = await asyncio.gather(
@@ -12486,6 +13982,17 @@ class ContainerOrchestrator:
                     final_data, ensure_ascii=False,
                 )[:500] if final_data else "",
             )
+            if final_data:
+                await self._publish_consensus_collab(
+                    phase="consensus_r3_final",
+                    msg_type="consensus_final",
+                    round_index=3,
+                    sender_agent_id="manager",
+                    sender_role="Manager",
+                    content=json.dumps(
+                        final_data, ensure_ascii=False,
+                    ),
+                )
 
             consensus = None
             if final_data:
@@ -12510,7 +14017,10 @@ class ContainerOrchestrator:
                             "Consensus: extracted from final_data "
                             "top-level keys",
                         )
-        else:
+        elif not is_single_agent:
+            # P-G.5 方案 C: single-agent already initialised consensus
+            # from _auto_partition_repos; do not overwrite from a
+            # synthetic empty manager_data here.
             consensus = manager_data.get("consensus")
             # LLM may return consensus as JSON string
             if isinstance(consensus, str):
@@ -12527,11 +14037,31 @@ class ContainerOrchestrator:
                     consensus, ensure_ascii=False,
                 )[:500] if consensus else "",
             )
+            if consensus:
+                await self._publish_consensus_collab(
+                    phase="consensus_r3_final",
+                    msg_type="consensus_final",
+                    round_index=3,
+                    sender_agent_id="manager",
+                    sender_role="Manager",
+                    content=json.dumps(
+                        consensus, ensure_ascii=False,
+                    ),
+                )
 
         # ── Unified null-consensus retry ──────────────────────────
         # Both has_conflicts paths converge here.  If consensus is
         # still None/empty, retry once with explicit instruction.
-        if not consensus or not isinstance(consensus, dict) or not consensus.get("repos"):
+        # P-G.5 方案 C: skip the retry for single-agent — the
+        # synthesised consensus is authoritative.
+        if (
+            not is_single_agent
+            and (
+                not consensus
+                or not isinstance(consensus, dict)
+                or not consensus.get("repos")
+            )
+        ):
             logger.info(
                 "Consensus: null/empty consensus after Round %s, "
                 "retrying with explicit instruction",
@@ -12575,7 +14105,10 @@ class ContainerOrchestrator:
                 )
             }
 
-        if not _has_repos(consensus):
+        # P-G.5 方案 C: single-agent has a synthesised consensus dict
+        # which may carry empty ``repos`` (e.g. no deployable template);
+        # skip the multi-layer fallback that would clobber it.
+        if not is_single_agent and not _has_repos(consensus):
             # Try: manager_data.consensus (Round 2 may have it)
             r2_consensus = manager_data.get("consensus") if manager_data else None
             if _has_repos(r2_consensus):
@@ -12591,7 +14124,9 @@ class ContainerOrchestrator:
                     "top-level keys",
                 )
 
-        if not consensus or not isinstance(consensus, dict):
+        if not is_single_agent and (
+            not consensus or not isinstance(consensus, dict)
+        ):
             logger.warning(
                 "Consensus: no final consensus produced. "
                 "manager_data keys: %s, consensus type: %s",
@@ -12969,67 +14504,29 @@ class ContainerOrchestrator:
                 "Consensus: failed to write spec files: %s", exc,
             )
 
+        # P0-A: persist consensus decisions (R3 output) so the Manager
+        # card stops showing "(暂无决策)". Failures are swallowed by the
+        # helper — never block the R4 phase that follows.
+        try:
+            await self._publish_consensus_decisions(consensus)
+        except Exception:
+            logger.warning(
+                "Failed to publish consensus decisions",
+                exc_info=True,
+            )
+
         # ── Round 4: Agent detailed plans (tool_use) ────────────
         self.sse.on_progress(
-            phase="consensus",
+            phase="consensus_r4",
             message="团队圆桌讨论 (Round 4: 制定执行计划)...",
         )
 
-        _plan_tool = {
-            "name": "submit_plan",
-            "description": "提交你的详细执行计划",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "subtasks": {
-                        "type": "array",
-                        "description": "子任务列表",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": {"type": "string"},
-                                "description": {"type": "string"},
-                                "parent_requirements": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                    "description": "对应的需求 ID 列表",
-                                },
-                                "files": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                    "description": "涉及的文件路径",
-                                },
-                                "depends_on": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                    "description": "依赖的子任务 ID",
-                                },
-                            },
-                            "required": [
-                                "id", "description",
-                                "parent_requirements", "files",
-                            ],
-                        },
-                    },
-                    "dependencies_on_others": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "agent": {"type": "string"},
-                                "what": {"type": "string"},
-                                "blocking": {"type": "boolean"},
-                            },
-                        },
-                    },
-                    "estimated_files": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                    },
-                },
-                "required": ["subtasks", "estimated_files"],
-            },
-        }
+        # P-G.5: tool schemas shared with single-agent path
+        # (see ``_make_submit_plan_tool`` / ``_make_lookup_skills_tool``
+        # near the top of this module).  Both paths exhibit the same
+        # multi-turn loop: lookup_skills 0+ times, then submit_plan.
+        _plan_tool = _make_submit_plan_tool()
+        _lookup_skills_tool = _make_lookup_skills_tool()
 
         # Keep full api_contracts — they are the cross-agent
         # collaboration contract.  Only trim verbose fields.
@@ -13045,24 +14542,27 @@ class ContainerOrchestrator:
         async def _call_agent_plan_tool(
             prompt: str, system: str, *, label: str = "",
         ) -> dict | None:
-            """Call agent LLM with submit_plan tool (auto).
+            """Call agent LLM with lookup_skills + submit_plan tools.
 
-            No asyncio.wait_for timeout — complex frontend plans
-            with 20+ subtasks routinely need >120s for the LLM to
-            produce.  Timeout drops the plan silently, leaving the
-            agent with no subtasks → project missing entire frontend.
-            The underlying httpx client has its own default timeout
-            (~10min) as a safety net.
+            Multi-turn loop (max 10 iterations, P-G.5 P5):
+              - Each iteration the LLM may call lookup_skills (0+ times)
+                or submit_plan (once, ends the loop).
+              - lookup_skills tool calls are answered with catalog results
+                and we continue the loop.
+              - submit_plan tool call returns the validated dict (preserves
+                schema-validation retry logic from before P-G.5).
             """
-            max_retries = 3
+            MAX_ITERATIONS = 10
+            schema_retries_left = 3
             messages: list[dict] = [
                 {"role": "user", "content": prompt},
             ]
             logger.info(
-                "[PlanCall] %s: prompt=%d chars, starting",
+                "[PlanCall] %s: prompt=%d chars, starting tool loop",
                 label, len(prompt),
             )
-            # [v118-A] dump prompt for hang forensics — safe to keep on
+            # [v118-A] dump prompt for hang forensics — preserve from
+            # pre-P-G.5 behavior
             try:
                 import os as _os, time as _time
                 _dd = "/tmp/prompts"
@@ -13079,146 +14579,180 @@ class ContainerOrchestrator:
                 logger.warning(
                     "[v118-A] prompt dump failed: %r", _dump_exc,
                 )
-            for attempt in range(max_retries):
+
+            for iteration in range(MAX_ITERATIONS):
                 try:
                     _t0 = asyncio.get_event_loop().time()
                     resp = await client.messages.create(
                         model=model,
                         max_tokens=8192,
                         system=system,
-                        tools=[_plan_tool],
+                        tools=[_lookup_skills_tool, _plan_tool],
                         tool_choice={"type": "auto"},
                         messages=messages,
                     )
                     _elapsed = asyncio.get_event_loop().time() - _t0
                     _usage = getattr(resp, "usage", None)
                     logger.info(
-                        "[PlanCall] %s: %.1fs, in=%s out=%s",
-                        label, _elapsed,
+                        "[PlanCall] %s iter=%d: %.1fs, in=%s out=%s",
+                        label, iteration, _elapsed,
                         getattr(_usage, "input_tokens", "?"),
                         getattr(_usage, "output_tokens", "?"),
                     )
-                    schema_retry = False
-                    for block in resp.content:
-                        if block.type != "tool_use":
-                            continue
+
+                    # Collect all tool_use blocks in the assistant message.
+                    tool_uses = [
+                        b for b in resp.content if b.type == "tool_use"
+                    ]
+                    if not tool_uses:
+                        logger.warning(
+                            "[PlanCall] %s iter=%d: no tool_use, retrying",
+                            label, iteration,
+                        )
+                        messages.append({
+                            "role": "assistant", "content": list(resp.content),
+                        })
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "请使用 lookup_skills 工具查 catalog,"
+                                "然后调用 submit_plan 提交执行计划。"
+                            ),
+                        })
+                        continue
+
+                    # Persist the assistant turn (with all tool calls).
+                    messages.append({
+                        "role": "assistant",
+                        "content": list(resp.content),
+                    })
+
+                    # Process tool calls in order.
+                    tool_results: list[dict] = []
+                    submit_plan_data: dict | None = None
+                    for block in tool_uses:
                         data = block.input
                         if isinstance(data, str):
                             data = json.loads(data)
-                        unwrapped = _unwrap_tool_input(data)
-                        # Schema validation: subtasks MUST be list-of-dict.
-                        # DashScope occasionally writes prose into
-                        # `subtasks` (a string of N chars) instead of the
-                        # array-of-object the schema demands; downstream
-                        # `len(subtasks)` is then char-count and
-                        # `for st in subtasks` iterates chars, breaking
-                        # `st.get(...)` with AttributeError. Reject + retry.
-                        sts = (
-                            unwrapped.get("subtasks")
-                            if isinstance(unwrapped, dict) else None
-                        )
+                        if block.name == "lookup_skills":
+                            try:
+                                q = data.get("query", "") if isinstance(data, dict) else ""
+                                items = _run_lookup_skills(
+                                    api_client=self.api_client,
+                                    query=str(q),
+                                )
+                                tool_results.append({
+                                    "type": "tool_result",
+                                    "tool_use_id": block.id,
+                                    "content": json.dumps(
+                                        {"count": len(items), "items": items},
+                                        ensure_ascii=False,
+                                    ),
+                                })
+                            except Exception as _exc:
+                                logger.exception(
+                                    "[PlanCall] %s lookup_skills failed: %r",
+                                    label, _exc,
+                                )
+                                tool_results.append({
+                                    "type": "tool_result",
+                                    "tool_use_id": block.id,
+                                    "content": json.dumps({"error": str(_exc)}),
+                                    "is_error": True,
+                                })
+                        elif block.name == "submit_plan":
+                            submit_plan_data = (
+                                _unwrap_tool_input(data)
+                                if isinstance(data, dict) else None
+                            )
+                        else:
+                            logger.warning(
+                                "[PlanCall] %s: unknown tool %r",
+                                label, block.name,
+                            )
+
+                    # If lookup happened, send results and continue loop.
+                    if tool_results and submit_plan_data is None:
+                        messages.append({
+                            "role": "user",
+                            "content": tool_results,
+                        })
+                        continue
+
+                    # If submit_plan called, validate and return.
+                    if submit_plan_data is not None:
+                        sts = submit_plan_data.get("subtasks")
                         valid = (
                             isinstance(sts, list)
                             and all(isinstance(s, dict) for s in sts)
                             and len(sts) > 0
                         )
                         if valid:
-                            return unwrapped
-                        logger.warning(
-                            "Plan tool call [%s]: invalid subtasks schema "
-                            "on attempt %d/%d (type=%s, len=%s) — retry",
-                            label or "?", attempt + 1, max_retries,
-                            type(sts).__name__,
-                            len(sts) if hasattr(sts, "__len__") else "?",
+                            return submit_plan_data
+                        # Schema-invalid: retry within iteration budget.
+                        schema_retries_left -= 1
+                        if schema_retries_left <= 0:
+                            logger.error(
+                                "[PlanCall] %s: schema-invalid submit_plan, "
+                                "no retries left", label,
+                            )
+                            return None
+                        # Anthropic API requires every tool_use to have a
+                        # matching tool_result. Build a tool_result with
+                        # is_error=True for the invalid submit_plan, AND
+                        # include any lookup_skills tool_results collected
+                        # earlier in this iteration (combined-call case).
+                        submit_plan_block = next(
+                            (b for b in tool_uses if b.name == "submit_plan"),
+                            None,
                         )
-                        if attempt < max_retries - 1:
-                            messages.append({
-                                "role": "assistant",
-                                "content": [{
-                                    "type": "tool_use",
-                                    "id": block.id,
-                                    "name": block.name,
-                                    "input": data,
-                                }],
+                        if submit_plan_block is not None:
+                            tool_results.append({
+                                "type": "tool_result",
+                                "tool_use_id": submit_plan_block.id,
+                                "content": (
+                                    "subtasks 必须是 list-of-dict 且非空。"
+                                    "请重新调用 submit_plan,确保 subtasks "
+                                    "是非空的对象数组。"
+                                ),
+                                "is_error": True,
                             })
-                            messages.append({
-                                "role": "user",
-                                "content": [{
-                                    "type": "tool_result",
-                                    "tool_use_id": block.id,
-                                    "content": (
-                                        "schema 错误: `subtasks` 必须是 "
-                                        "array of object (每个 element 是 "
-                                        "一个 {id, description, "
-                                        "parent_requirements, files} "
-                                        "对象), 不能是字符串或其他类型。"
-                                        "请重新调用 submit_plan,严格按 "
-                                        "schema 输出。"
-                                    ),
-                                    "is_error": True,
-                                }],
-                            })
-                            schema_retry = True
-                        break  # exit block loop after first tool_use
-                    if schema_retry:
-                        continue  # next attempt
-                    # Fall through to text-fallback path: either no
-                    # tool_use was emitted, or last attempt's tool_use
-                    # was schema-invalid (return None below).
-                    text_reply = " ".join(
-                        b.text for b in resp.content
-                        if b.type == "text"
-                    )
-                    logger.warning(
-                        "Plan tool call [%s]: no tool_use on attempt "
-                        "%d/%d, text=%r",
-                        label or "?", attempt + 1, max_retries,
-                        text_reply[:500],
-                    )
-                    if attempt < max_retries - 1:
-                        messages.append({
-                            "role": "assistant",
-                            "content": text_reply[:2000],
-                        })
                         messages.append({
                             "role": "user",
-                            "content": (
-                                "你没有调用 submit_plan 工具。"
-                                "请不要用文字回答，必须调用 "
-                                "submit_plan 工具来提交你的执行计划。"
-                            ),
+                            "content": tool_results,
                         })
                         continue
-                    # Final fallback: parse text as plan
-                    if text_reply:
-                        parsed = self._parse_plan_output(text_reply)
-                        if parsed:
-                            return parsed
-                    return None
-                except Exception as exc:
-                    err_str = str(exc)
-                    retryable = (
-                        "429" in err_str
-                        or "timeout" in err_str.lower()
-                        or "TimeoutError" in type(exc).__name__
+
+                except Exception as _outer:
+                    err_str = repr(_outer)
+                    logger.exception(
+                        "[PlanCall] %s iter=%d: LLM call failed: %s",
+                        label, iteration, err_str,
                     )
-                    if retryable and attempt < max_retries - 1:
-                        wait = 2 ** attempt + 1
-                        logger.warning(
-                            "Plan tool call [%s]: %s on attempt "
-                            "%d/%d, retrying in %ds",
-                            label or "?",
-                            type(exc).__name__,
-                            attempt + 1, max_retries, wait,
+                    # Retryable transient errors get exponential backoff.
+                    # Match pre-P-G.5 semantics: 3-attempt exception budget
+                    # (MAX_ITERATIONS=10 is the happy-path tool loop, not
+                    # the exception retry budget).
+                    is_retryable = (
+                        '429' in err_str
+                        or 'timeout' in err_str.lower()
+                        or 'connection' in err_str.lower()
+                    )
+                    if is_retryable and iteration < 2:
+                        backoff_s = 2 ** iteration + 1
+                        logger.info(
+                            "[PlanCall] %s: backoff %ds before retry",
+                            label, backoff_s,
                         )
-                        await asyncio.sleep(wait)
+                        await asyncio.sleep(backoff_s)
                         continue
-                    logger.warning(
-                        "Plan tool call [%s] failed after %d "
-                        "attempts: %r",
-                        label or "?", attempt + 1, exc,
-                    )
+                    # Non-retryable or budget exhausted.
                     return None
+
+            logger.warning(
+                "[PlanCall] %s: max iterations (%d) reached without submit_plan",
+                label, MAX_ITERATIONS,
+            )
             return None
 
         # Pre-build all-requirements text for Round 4 prompt
@@ -13373,6 +14907,12 @@ class ContainerOrchestrator:
                 "- 具体列出文件路径\n"
                 "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
                 "- 声明对其他 Agent 的依赖（dependencies_on_others）\n"
+                "- 如果你的子任务需要特殊 skill 才能完成"
+                "（例如 django-orm-basics、playwright-e2e、"
+                "tailwind-tokens），在该子任务里填写 suggested_skills "
+                "字段（kebab-case 名称数组，可选）。注意：这只是建议；"
+                "skills 安装需要用户审批后才可用，"
+                "不要假定提交后立即生效。\n"
                 + _scaffold_hint +
                 "- **粒度约束**：\n"
                 "  - 第一个子任务仅限：创建项目骨架"
@@ -13418,6 +14958,18 @@ class ContainerOrchestrator:
                     sender_role=role,
                     msg_type="consensus_plan",
                     content=summary,
+                )
+                # Pair the SSE push with a persisted ingest so the
+                # RoundTable timeline still shows this plan after a
+                # page reload (transient SSE alone leaves the card
+                # blank on refresh).
+                await self._publish_consensus_collab(
+                    phase="consensus_r4",
+                    msg_type="consensus_plan",
+                    round_index=4,
+                    sender_agent_id=aid,
+                    sender_role=role,
+                    content=json.dumps(plan_data, ensure_ascii=False),
                 )
             return aid, role, plan_data
 
@@ -13565,7 +15117,12 @@ class ContainerOrchestrator:
         # ── Round 4.5a: Fast reject ────────────────────────────
         # Quick sanity check: boundary violations, interface breaks,
         # tech stack swaps.  Runs on all rounds.
-        if agent_plans_data:
+        # P-G.5 方案 C: single-agent has no peer to break contracts
+        # with, and consensus["api_contracts"] is empty — skip the
+        # cross-agent reject loop entirely. (The LLM check would only
+        # waste tokens; the code-level boundary check also no-ops
+        # because deployable_cats < 2 for a single template.)
+        if agent_plans_data and not is_single_agent:
             # Step 1: Code-level boundary check (authoritative)
             _code_issues = _fast_reject_check(
                 agent_plans_data, consensus, config_map,
@@ -13806,6 +15363,14 @@ class ContainerOrchestrator:
                     msg_type="consensus_plan_review",
                     content="\n".join(notes),
                 )
+                await self._publish_consensus_collab(
+                    phase="consensus_r4",
+                    msg_type="consensus_plan_review",
+                    round_index=4,
+                    sender_agent_id="manager",
+                    sender_role="Manager",
+                    content="\n".join(notes),
+                )
 
             # ── Round 5.5: Plan review (file conflict resolution) ──
             # When file conflicts exist and multiple agents are
@@ -13819,7 +15384,7 @@ class ContainerOrchestrator:
                     len(file_conflicts), len(agent_plans_data),
                 )
                 self.sse.on_progress(
-                    phase="consensus",
+                    phase="consensus_r5_5",
                     message="团队圆桌讨论 (Round 5.5: 分工确认)...",
                 )
 
@@ -14417,7 +15982,7 @@ class ContainerOrchestrator:
         # precise subtask-to-subtask edges.
         if len(agent_plans_data) >= 2:
             self.sse.on_progress(
-                phase="consensus",
+                phase="consensus_r5",
                 message="团队圆桌讨论 (Round 5: 声明细粒度依赖)...",
             )
 
@@ -14770,7 +16335,401 @@ class ContainerOrchestrator:
             len(agent_plans_data),
         )
 
+        # P0-B: persist R4 per-agent task plans into AgentTaskItem so
+        # the Manager 待办移交 card and sidebar agent task lists fill
+        # in immediately. Failures swallowed by the helper.
+        try:
+            await self._publish_round4_task_items(agent_plans_data)
+        except Exception:
+            logger.warning(
+                "Failed to publish R4 task items",
+                exc_info=True,
+            )
+
         return consensus, agent_plans_data or None
+
+    async def _dual_write_board_task_status(
+        self,
+        *,
+        agent_id: str,
+        description: str,
+        status: str,
+        started_at: str | None = None,
+        completed_at: str | None = None,
+        duration_minutes: int | None = None,
+        task_uid: str | None = None,
+    ) -> None:
+        """Publish a per-task lifecycle update to backend ingest.
+
+        Routes through ``IngestTimelineView`` so a single task's status
+        change (start / complete / fail) lands in ``AgentTaskItem`` with
+        precise ``started_at`` / ``completed_at`` timestamps — the
+        WorkSpace gantt's source of truth.
+
+        Args:
+            agent_id: Runtime agent id (matches TeamMember.agent_no).
+            description: Task description; used as the upsert content key.
+            status: ``in_progress`` / ``completed`` / ``failed`` (sidecar /
+                a2a vocabulary; backend maps to working / done / error).
+            started_at: ISO8601 when the task entered in_progress.
+            completed_at: ISO8601 when the task finished.
+            duration_minutes: Elapsed minutes (rounded up).
+        """
+        if not self.project_id or not description:
+            return
+        task_payload: dict = {
+            "description": description[:500],
+            "status": status,
+        }
+        if started_at:
+            task_payload["started_at"] = started_at
+        if completed_at:
+            task_payload["completed_at"] = completed_at
+        if duration_minutes is not None:
+            task_payload["duration_minutes"] = duration_minutes
+        if task_uid:
+            task_payload["task_uid"] = task_uid
+        try:
+            await self.api_client.ingest_timeline_event(
+                event_type="task_board_updated",
+                project_id=str(self.project_id),
+                agent_id=str(agent_id),
+                message=f"{status}: {description[:80]}",
+                metadata={
+                    "tasks": [task_payload],
+                    "execution_round_id": self.execution_round_id,
+                    "inner_round_number": getattr(self, "_current_round", 1),
+                },
+            )
+        except Exception:
+            logger.warning(
+                "Failed to dual-write task status for %s",
+                agent_id, exc_info=True,
+            )
+
+    async def _flush_pending_task_status(self) -> None:
+        """Active "end of round" signal for tasks left in_progress.
+
+        Runs in the ContainerOrchestrator's run() ``finally`` block:
+        any board task we received a ``board-task-start-*`` artifact for
+        but never a matching completion is reported as ``error`` with
+        ``completed_at=now``, so the WorkSpace gantt can close the bar
+        instead of leaving it growing forever.
+
+        This is a *signal-on-shutdown* design rather than a backend
+        sweep — the orchestrator knows exactly which tasks it saw start
+        and is the right authority to declare them terminated when it
+        exits.  (SIGKILL paths still need a separate safety net, but
+        normal failure / cancellation / completion all flow through
+        here.)
+        """
+        if not hasattr(self, "executor") or self.executor is None:
+            return
+        descriptions = getattr(self.executor, "_board_task_descriptions", {})
+        completed = getattr(self.executor, "_board_task_completed", set())
+        agents = getattr(self.executor, "_board_task_agent", {})
+        started = getattr(self.executor, "_board_task_started_at", {})
+        unfinished = [tid for tid in descriptions if tid not in completed]
+        if not unfinished:
+            return
+        logger.info(
+            "[flush] orchestrator exiting with %d unfinished task(s); "
+            "emitting cancel-on-exit signal",
+            len(unfinished),
+        )
+        from datetime import datetime, timezone
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for tid in unfinished:
+            try:
+                await self._dual_write_board_task_status(
+                    agent_id=agents.get(tid, "") or "",
+                    description=descriptions[tid],
+                    status="failed",
+                    started_at=started.get(tid),
+                    completed_at=now_iso,
+                    task_uid=tid,
+                )
+            except Exception:
+                logger.warning(
+                    "[flush] failed to emit cancel signal for %s",
+                    tid, exc_info=True,
+                )
+
+    async def _publish_consensus_collab(
+        self,
+        *,
+        phase: str,
+        msg_type: str,
+        round_index: int,
+        sender_agent_id: str,
+        sender_role: str,
+        content: str,
+    ) -> None:
+        """Persist one round-table collaboration message.
+
+        Routes through ``IngestTimelineView`` so the message lands in
+        ``TimelineEvent`` (metadata.phase keeps the consensus stage tag)
+        and is forwarded by ``_dual_write_snapshot`` to
+        ``AgentCollaboration`` for the per-agent round-table card.
+
+        R1 / R2 / R3 三阶段在 SSE 推送旁调用本 helper, 让 round 结束后
+        前端仍能从 ``/api/v1/observability/timeline/?event_type=
+        collaboration_message`` 按 metadata.phase 回放讨论内容. SSE 是
+        transient(无 backfill), 本路径才是历史录像.
+
+        Failures are swallowed — the consensus loop must keep running
+        even if ingest is unreachable.
+
+        Args:
+            phase (`str`):
+                Round-table phase tag. One of ``consensus_r1`` /
+                ``consensus_r2`` / ``consensus_r3`` /
+                ``consensus_r3_final``.
+            msg_type (`str`):
+                Message subtype mirroring SSE ``on_collaboration`` —
+                ``consensus_round1`` / ``consensus_manager`` /
+                ``consensus_round3`` / ``consensus_final``.
+            round_index (`int`):
+                Logical round index 1..3 used for client-side
+                grouping.
+            sender_agent_id (`str`):
+                Agent runtime id or the literal ``"manager"`` for
+                Manager synthesis turns.
+            sender_role (`str`):
+                Human-readable role label (e.g. ``"BackendAgent"`` /
+                ``"Manager"``).
+            content (`str`):
+                Full LLM response text. Stored in ``metadata.content``
+                (truncated to 8000 chars) plus ``message`` (truncated
+                to 500).
+        """
+        if not self.project_id or not content:
+            return
+        try:
+            await self.api_client.ingest_timeline_event(
+                event_type="collaboration_message",
+                project_id=str(self.project_id),
+                agent_id=sender_agent_id,
+                message=content[:500],
+                metadata={
+                    "sender_agent_id": sender_agent_id,
+                    "sender_role": sender_role,
+                    "content": content[:8000],
+                    "msg_type": msg_type,
+                    "phase": phase,
+                    "round_index": round_index,
+                    "execution_round_id": self.execution_round_id,
+                    "inner_round_number": getattr(self, "_current_round", 1),
+                },
+            )
+        except Exception:
+            logger.debug(
+                "[Consensus] collab ingest failed phase=%s sender=%s",
+                phase, sender_agent_id, exc_info=True,
+            )
+
+    async def _publish_consensus_decisions(self, consensus: dict | None) -> None:
+        """Push the R3 consensus dict into Django ProjectDecision rows.
+
+        Each ``repos[]`` entry becomes one ARCHITECTURE decision (the
+        framework choice per repo), each ``api_contracts[]`` entry one
+        API_DESIGN decision, and top-level ``tech_stack``/``shared_env``
+        keys flatten to TECH_STACK / DEPENDENCY decisions.
+
+        Events flow through ``IngestTimelineView`` →
+        ``_dual_write_snapshot`` → ``_save_project_decision``, which
+        handles agent FK lookup, supersession on value change, and the
+        UniqueConstraint(project, category, key, is_active=True).
+
+        Args:
+            consensus (`dict | None`):
+                R2/R3 manager output. Expected keys: ``repos`` (list of
+                ``{name, framework, agents, ...}``), ``api_contracts``
+                (list of ``{path, method, description}``),
+                ``tech_stack`` (dict), ``shared_env`` (dict).
+        """
+        if not consensus or not isinstance(consensus, dict):
+            return
+        if not self.project_id:
+            return
+
+        round_index = 3  # decisions persisted at the end of R3
+
+        decisions: list[dict] = []
+
+        for repo in consensus.get("repos", []) or []:
+            if not isinstance(repo, dict):
+                continue
+            name = (repo.get("name") or "").strip()
+            framework = (repo.get("framework") or "").strip()
+            if not name or not framework:
+                continue
+            decisions.append({
+                "category": "architecture",
+                "key": f"repo:{name}",
+                "value": framework,
+                "description": (repo.get("description") or "")[:500],
+            })
+
+        for contract in consensus.get("api_contracts", []) or []:
+            if not isinstance(contract, dict):
+                continue
+            path = (contract.get("path") or "").strip()
+            method = contract.get("method") or contract.get("methods") or ""
+            if isinstance(method, list):
+                method = ",".join(str(m) for m in method)
+            method = str(method).strip()
+            if not path or not method:
+                continue
+            decisions.append({
+                "category": "api_design",
+                "key": path[:200],
+                "value": method,
+                "description": (contract.get("description") or "")[:500],
+            })
+
+        tech_stack = consensus.get("tech_stack") or {}
+        if isinstance(tech_stack, dict):
+            for k, v in tech_stack.items():
+                if not v:
+                    continue
+                decisions.append({
+                    "category": "tech_stack",
+                    "key": str(k)[:200],
+                    "value": str(v)[:500],
+                    "description": "",
+                })
+
+        shared_env = consensus.get("shared_env") or {}
+        if isinstance(shared_env, dict):
+            for k, v in shared_env.items():
+                if not v:
+                    continue
+                decisions.append({
+                    "category": "dependency",
+                    "key": str(k)[:200],
+                    "value": str(v)[:500],
+                    "description": "",
+                })
+
+        if not decisions:
+            return
+
+        logger.info(
+            "[P0-A] publishing %d consensus decisions (round_id=%s)",
+            len(decisions),
+            self.execution_round_id,
+        )
+
+        for d in decisions:
+            try:
+                await self.api_client.ingest_timeline_event(
+                    event_type="decision",
+                    project_id=str(self.project_id),
+                    agent_id="manager",
+                    message=f"{d['category']}:{d['key']} = {d['value'][:80]}",
+                    metadata={
+                        "category": d["category"],
+                        "key": d["key"],
+                        "value": d["value"],
+                        "description": d["description"],
+                        "round_index": round_index,
+                        "execution_round_id": self.execution_round_id,
+                        "made_by_agent_name": "manager",
+                    },
+                )
+            except Exception:
+                logger.debug(
+                    "[P0-A] one decision ingest failed; continuing",
+                    exc_info=True,
+                )
+
+    async def _publish_round4_task_items(
+        self, agent_plans_data: dict | None,
+    ) -> None:
+        """Push each agent's R4 ``subtasks`` into AgentTaskItem rows.
+
+        Routed through ``IngestTimelineView`` with
+        ``event_type='task_board_updated'`` so the existing dual-write
+        snapshot path resolves agent → TeamMember via the same fuzzy
+        lookup used by collaboration / thinking events.
+
+        Args:
+            agent_plans_data (`dict | None`):
+                ``{agent_id: plan_dict}`` from R4. Each plan dict has
+                ``subtasks`` shaped per ``_make_submit_plan_tool``:
+                ``{id, description, parent_requirements, files,
+                depends_on}``.
+        """
+        if not agent_plans_data:
+            return
+        if not self.project_id:
+            return
+
+        for agent_id, plan in (agent_plans_data or {}).items():
+            if not isinstance(plan, dict):
+                continue
+            subtasks = plan.get("subtasks") or []
+            if not subtasks:
+                continue
+
+            # Coerce into the shape _dual_write_snapshot expects for
+            # task_board_updated: metadata.tasks = [{description,
+            # status}, ...].
+            tasks_payload = []
+            for st in subtasks:
+                if not isinstance(st, dict):
+                    continue
+                desc = (st.get("description") or "").strip()
+                if not desc:
+                    continue
+                # Forward optional fields the planner may have produced
+                # (duration / progress). Missing fields fall through to
+                # pubsub defaults — the dual-write helper treats them
+                # as None and derives sensible values.
+                payload = {
+                    "description": desc[:500],
+                    "status": "pending",
+                }
+                # Carry the subtask's stable id so the later sidecar
+                # start / complete artifacts upsert the same AgentTaskItem
+                # row (board_task_id = "<agent_id>/<subtask_id>").
+                sub_id = st.get("id") or st.get("task_id")
+                if sub_id:
+                    payload["task_uid"] = f"{agent_id}/{sub_id}"
+                est_minutes = st.get("estimated_duration_minutes") or st.get("duration_minutes")
+                if isinstance(est_minutes, (int, float)) and est_minutes > 0:
+                    payload["duration_minutes"] = int(est_minutes)
+                tasks_payload.append(payload)
+
+            if not tasks_payload:
+                continue
+
+            logger.info(
+                "[P0-B] publishing %d R4 tasks for agent=%s (round_id=%s)",
+                len(tasks_payload), agent_id, self.execution_round_id,
+            )
+
+            try:
+                await self.api_client.ingest_timeline_event(
+                    event_type="task_board_updated",
+                    project_id=str(self.project_id),
+                    agent_id=str(agent_id),
+                    message=(
+                        f"R4 plan: {len(tasks_payload)} tasks for {agent_id}"
+                    ),
+                    metadata={
+                        "tasks": tasks_payload,
+                        "execution_round_id": self.execution_round_id,
+                        "round_index": 4,
+                        "inner_round_number": getattr(self, "_current_round", 1),
+                    },
+                )
+            except Exception:
+                logger.debug(
+                    "[P0-B] one agent's task ingest failed; continuing",
+                    exc_info=True,
+                )
 
     def _enhance_scaffold_prompt_with_spec(
         self,
@@ -15062,8 +17021,14 @@ class ContainerOrchestrator:
 
         # ── Helper: JSON output format instructions ─────────────
         _output_format = (
-            '## Output Format\n\n'
-            'Output EXACTLY this JSON block:\n'
+            '## Output Format (P-G.5 unified tool-use)\n\n'
+            'You have two tools available:\n'
+            '1. `lookup_skills(query)` — discover what skills exist in '
+            'the catalog (call 0+ times with relevant keywords before '
+            'submitting the plan).\n'
+            '2. `submit_plan(...)` — submit the structured execution '
+            'plan. Call this exactly once when ready.\n\n'
+            'Plan shape (passed as `submit_plan` arguments):\n'
             '```json\n'
             '{\n'
             '  "subtasks": [\n'
@@ -15078,16 +17043,29 @@ class ContainerOrchestrator:
             '    {"agent": "agent-id", "what": "API schema", '
             '"blocking": false}\n'
             '  ],\n'
-            '  "estimated_files": ["src/models.py", "src/api.py"]\n'
+            '  "estimated_files": ["src/models.py", "src/api.py"],\n'
+            '  "repos": [\n'
+            '    {"name": "backend", "skills": [\n'
+            '      {"name": "django-orm-basics", "source": "catalog", '
+            '"reason": "..."}\n'
+            '    ]}\n'
+            '  ]\n'
             '}\n'
             '```\n\n'
             'Rules:\n'
+            '- **First call `lookup_skills`** with keywords matching '
+            'your tech stack (e.g. "django", "react", "playwright") '
+            'so you know which catalog skills can be requested.\n'
             '- Only plan what is assigned to you\n'
             '- Be specific about files you will create/modify\n'
             '- Each subtask MUST include `parent_requirements`: the list of '
             'requirement IDs (e.g. ["req-123"]) that this subtask implements. '
             'Use the exact IDs from "Your Assigned Requirements" above.\n'
             '- Declare dependencies on other agents if any\n'
+            '- In `repos[].skills`, mark `source: catalog` for skills '
+            'found via `lookup_skills` (user-approval gated) or '
+            '`source: create` for skills that should be authored this '
+            'round inside the container.\n'
             '- **Your LAST subtask MUST be self-verification** (max 10 tool calls):\n'
             '  **(1) FIRST: write startup manifest** — '
             'write `/workspace/shared/startup_{your_agent_id}.json` '
@@ -15195,56 +17173,51 @@ class ContainerOrchestrator:
                 )
             return boards, raw
 
-        # ── LLM-based planning (pure text, no tool use) ────────────
+        # ── P-G.5 方案 C revert ───────────────────────────────────
+        #
+        # The earlier P-G.5 hotfix (927f765e) added a multi-turn
+        # tool_use loop here so single-agent rounds could call
+        # ``lookup_skills`` + ``submit_plan``. Plan C deprecates that
+        # path entirely: ``_run_consensus`` now handles single-agent
+        # rounds (R1/R2/R3 skipped, R4 unchanged) and is the single
+        # producer of ``consensus_plans``. ``_run_planning_phase`` is
+        # only reached if consensus aborted before producing plans —
+        # in which case we should surface that as a deployment error,
+        # not silently spend more tokens. The closure below is a
+        # no-op stub kept so callers still get a structured failure
+        # result without taking on a second LLM call.
         async def _call_planning_llm(prompt: str) -> dict:
-            """Call LLM directly via Anthropic SDK for planning.
-
-            Returns dict with keys: success, output_text, error.
+            """Deprecated stub — kept only so the dead fallback path
+            (``elif enable_planning and ready_agents and work_nodes``)
+            returns an explicit failure shape instead of crashing.
+            See P-G.5 方案 C: ``_run_consensus`` is now the single
+            plan producer for both single- and multi-agent rounds.
             """
-            try:
-                import anthropic
+            logger.warning(
+                "[P-G.5 C] _run_planning_phase fallback was hit but "
+                "consensus_plans should have populated. Treating as "
+                "no-op; the round will continue without these plans.",
+            )
+            return {
+                "success": False,
+                "output_text": "",
+                "error": (
+                    "P-G.5 C: _run_planning_phase is deprecated; "
+                    "single-agent rounds should obtain plans via "
+                    "_run_consensus R4."
+                ),
+            }
 
-                base_url = llm_config.get("anthropic_base_url", "")
-                api_key = llm_config.get("anthropic_api_key", "")
-                model = llm_config.get("model", "")
-
-                if not base_url or not api_key or not model:
-                    return {
-                        "success": False,
-                        "output_text": "",
-                        "error": "LLM config incomplete for planning",
-                    }
-
-                client = anthropic.AsyncAnthropic(
-                    base_url=base_url, api_key=api_key,
-                )
-                response = await asyncio.wait_for(
-                    client.messages.create(
-                        model=model,
-                        max_tokens=4096,
-                        thinking={"type": "disabled"},
-                        messages=[
-                            {"role": "user", "content": prompt},
-                        ],
-                    ),
-                    timeout=60,
-                )
-                text = " ".join(
-                    b.text for b in response.content if b.type == "text"
-                )
-                return {
-                    "success": True,
-                    "output_text": text,
-                    "error": "",
-                }
-            except Exception as exc:
-                logger.warning("Planning LLM call failed: %s", exc)
-                return {
-                    "success": False,
-                    "output_text": "",
-                    "error": str(exc),
-                }
-
+        # Historical note: the body that used to live here ran a
+        # multi-turn ``lookup_skills`` + ``submit_plan`` tool loop
+        # (P-G.5 hotfix 927f765e). It has been removed because
+        # ``_run_consensus`` now runs that loop for both single- and
+        # multi-agent rounds (P-G.5 方案 C). If you reach this point in
+        # the source it means you are reading the dead fallback path —
+        # the live producer is ``_run_consensus._call_agent_plan_tool``
+        # near the R4 section. Reinstating the per-agent LLM call here
+        # would re-introduce the architectural asymmetry that this
+        # refactor removed.
         # ==============================================================
         # Round 1: Independent draft plans
         # ==============================================================
@@ -15301,6 +17274,14 @@ class ContainerOrchestrator:
                 sender_agent_id=aid,
                 sender_role=role,
                 msg_type="plan_draft",
+                content="\n".join(summary_lines),
+            )
+            await self._publish_consensus_collab(
+                phase="planning",
+                msg_type="plan_draft",
+                round_index=4,
+                sender_agent_id=aid,
+                sender_role=role,
                 content="\n".join(summary_lines),
             )
 
@@ -15451,6 +17432,14 @@ class ContainerOrchestrator:
                 sender_agent_id=aid,
                 sender_role=role,
                 msg_type="plan_revision",
+                content="\n".join(summary_lines),
+            )
+            await self._publish_consensus_collab(
+                phase="planning",
+                msg_type="plan_revision",
+                round_index=4,
+                sender_agent_id=aid,
+                sender_role=role,
                 content="\n".join(summary_lines),
             )
 
@@ -18604,6 +20593,7 @@ class ContainerOrchestrator:
                 agent_instances=self._agent_instances,
                 executor=self.executor,
                 consensus=consensus,
+                current_inner_round=self._current_round,
             )
             result = await validator.run(llm_config)
 
@@ -19452,14 +21442,40 @@ async def _agent_hint_relay(orchestrator: "ContainerOrchestrator") -> None:
                 logger.info(
                     "[HintRelay] → %s: %s", agent_id, hint[:100],
                 )
-                await orchestrator.executor.execute_board(
-                    agent_url=agent_url,
-                    agent_role=getattr(inst, "role", "developer"),
-                    agent_id=agent_id,
-                    context=f"[External Hint] {hint}",
+                # Insert the hint as a normal pending task right after the
+                # agent's current task — sidecar's sequential board loop
+                # picks it up next, no second a2a stream is opened.
+                # Previously used ``execute_board(context=hint)`` which
+                # spawned a parallel ``_execute_board`` coroutine in
+                # sidecar (same bug postmortem'd for Supervisor).
+                try:
+                    board = await orchestrator.executor.get_agent_taskboard(
+                        agent_url=agent_url,
+                    )
+                except Exception:
+                    board = None
+                after_id = None
+                if isinstance(board, dict):
+                    after_id = board.get("current_task_id") or None
+                import uuid as _uuid
+                hint_task = {
+                    "task_id": (
+                        f"external-hint-{_uuid.uuid4().hex[:8]}"
+                    ),
+                    "description": (
+                        "📨 External Hint — 请优先处理：\n\n"
+                        f"{hint}\n\n"
+                        "处理完成后继续你原本的 task 队列。"
+                    ),
+                    "status": "pending",
+                }
+                await orchestrator.executor.insert_tasks_to_agent(
+                    agent_url=agent_url, tasks=[hint_task],
+                    after_task_id=after_id,
                 )
                 logger.info(
-                    "[HintRelay] ✓ %s hint delivered", agent_id,
+                    "[HintRelay] ✓ %s hint inserted (after=%s)",
+                    agent_id, after_id or "<end>",
                 )
             except Exception as exc:
                 logger.warning(
@@ -19536,83 +21552,15 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
     cooldown_sec = int(os.environ.get("SUPERVISOR_COOLDOWN_SEC", "120"))
 
     sent_hints: dict[tuple[str, str], float] = {}
-    # v106 T1c — track repeat count per (agent, drift_key).  After
-    # this many consecutive notifications without resolution, escalate
-    # from fire-and-forget hint to a real task inserted at the front of
-    # the agent's taskboard so it cannot be ignored.
+    # Track repeat count per (agent, drift_key). On repeat we strengthen
+    # the wording (mild → strong). The hard-block "ESC" tier still lives
+    # in ``_escalate_post_verify`` for port_* drifts that survive multiple
+    # taskboard insertions.
     drift_counts: dict[tuple[str, str], int] = {}
     escalation_threshold = int(
         os.environ.get("SUPERVISOR_ESCALATION_COUNT", "3"),
     )
     escalated: set[tuple[str, str]] = set()
-    hint_queues: dict[str, asyncio.Queue] = {}
-    workers: dict[str, asyncio.Task] = {}
-
-    async def _agent_worker(agent_id: str) -> None:
-        q = hint_queues[agent_id]
-        while True:
-            item = await q.get()
-            if item is None:
-                break
-            # v110.1: queue items are (drift_key, hint) tuples;
-            # tolerate bare strings for backward compat.
-            if isinstance(item, tuple) and len(item) == 2:
-                drift_key, hint = item
-            else:
-                drift_key, hint = "", item
-            inst = orchestrator._agent_instances.get(agent_id)
-            if not inst:
-                continue
-            try:
-                agent_url = (
-                    getattr(inst, "a2a_url", "")
-                    or getattr(inst, "url", "")
-                )
-                if not agent_url:
-                    continue
-                logger.info(
-                    "[Supervisor] → %s: %s", agent_id, hint[:100],
-                )
-                await orchestrator.executor.execute_board(
-                    agent_url=agent_url,
-                    agent_role=getattr(inst, "role", "developer"),
-                    agent_id=agent_id,
-                    context=f"[Supervisor] {hint}",
-                )
-                logger.info("[Supervisor] ✓ %s", agent_id)
-                # v110.1 post-verify for port_* drift keys
-                if drift_key.startswith("port_"):
-                    try:
-                        expected_port = int(drift_key.split("_", 1)[1])
-                    except ValueError:
-                        continue
-                    # v110.1: 15s gives Node/Django cold-restart enough time to
-                    # rebind before we conclude agent lied (5s was too tight).
-                    await asyncio.sleep(15)
-                    actual_ports = _listening_ports()
-                    if expected_port not in actual_ports:
-                        logger.warning(
-                            "[Supervisor post-verify] %s claimed fix "
-                            "for %s but port %d still not listening — "
-                            "clearing escalated/sent_hints so next "
-                            "detection can re-fire immediately",
-                            agent_id, drift_key, expected_port,
-                        )
-                        # v110.1: leave drift_counts as-is (already >=
-                        # threshold) so next detection IMMEDIATELY
-                        # re-escalates instead of re-climbing from 0.
-                        escalated.discard((agent_id, drift_key))
-                        sent_hints.pop((agent_id, drift_key), None)
-                    else:
-                        logger.info(
-                            "[Supervisor post-verify] ✓ %s port %d "
-                            "actually listening",
-                            agent_id, expected_port,
-                        )
-            except Exception as exc:
-                logger.warning(
-                    "[Supervisor] %s failed: %s", agent_id, exc,
-                )
 
     async def _escalate_post_verify(
         agent_id: str, drift_key: str,
@@ -19698,16 +21646,35 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
             # Success resets ESC counter
             drift_counts.pop((agent_id, drift_key, "esc_count"), None)
 
-    async def _escalate_to_task(
-        agent_id: str, drift_key: str, hint: str,
+    async def _send_supervisor_task(
+        agent_id: str, drift_key: str, hint: str, *, strong: bool,
     ) -> None:
-        """v106 T1c — inject a real task immediately after the agent's
-        current task so they cannot ignore the Supervisor warning.
+        """Deliver a Supervisor warning as a regular taskboard task.
 
-        The taskboard API supports only ``after_task_id``; we query the
-        board for ``current_task_id`` and insert there.  If nothing is
-        running the task appends at the end, which is still stronger
-        than a fire-and-forget hint.
+        Previously the first ``escalation_threshold-1`` hits used
+        ``execute_board(context=hint)`` as a "fire-and-forget" notification.
+        That call opened a second a2a streaming session to the same agent;
+        the sidecar treated it as a board-processing request and spawned a
+        parallel ``_execute_board`` coroutine, which then picked the next
+        pending task — root cause of the observed task parallelism on
+        single-agent rounds. See ``round 2ca50e7f`` postmortem.
+
+        The fix is to always use the same path the previous escalation tier
+        already used: insert a normal pending task right after the agent's
+        current task. Sidecar's sequential board loop picks it up next, no
+        new stream is opened, no parallel coroutines. The "strong" flag just
+        switches the wording.
+
+        Args:
+            agent_id: Target agent.
+            drift_key: ``port_<n>`` or ``boundary_<repo>``; used as upsert
+                key so repeated detections of the same drift overwrite the
+                pending task instead of pushing duplicates.
+            hint: Human-readable drift description.
+            strong: ``True`` once ``escalation_threshold`` hits accumulate
+                — switches the description prefix from "⚠️ Supervisor 提示"
+                to "⛔ Supervisor escalation" so the agent treats it as
+                must-fix-first.
         """
         inst = orchestrator._agent_instances.get(agent_id)
         if not inst:
@@ -19728,14 +21695,22 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
         if isinstance(board, dict):
             after_id = board.get("current_task_id") or None
         task_id = f"supervisor-{drift_key}"
-        task = {
-            "task_id": task_id,
-            "description": (
-                "⛔ Supervisor escalation — 之前的警告已重复多次仍未修复。"
+        if strong:
+            description = (
+                "⛔ Supervisor escalation — 之前的提示已重复多次仍未修复。"
                 "请在做任何其他事情之前处理这个问题：\n\n"
                 f"{hint}\n\n"
                 "修复完成后继续你原本的 task 队列。"
-            ),
+            )
+        else:
+            description = (
+                "⚠️ Supervisor 检测到偏差，请在当前任务完成后优先处理：\n\n"
+                f"{hint}\n\n"
+                "处理完成后继续你原本的 task 队列。"
+            )
+        task = {
+            "task_id": task_id,
+            "description": description,
             "status": "pending",
         }
         try:
@@ -19743,18 +21718,24 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
                 agent_url=agent_url, tasks=[task],
                 after_task_id=after_id,
             )
-            logger.warning(
-                "[Supervisor] ESCALATED %s for %s (after=%s)",
-                drift_key, agent_id, after_id or "<end>",
-            )
-            # v110.1: follow up 60s later to verify agent actually fixed it
-            if drift_key.startswith("port_"):
+            if strong:
+                logger.warning(
+                    "[Supervisor] ESCALATED %s for %s (after=%s)",
+                    drift_key, agent_id, after_id or "<end>",
+                )
+            else:
+                logger.info(
+                    "[Supervisor] HINT %s → %s (after=%s)",
+                    drift_key, agent_id, after_id or "<end>",
+                )
+            # v110.1: follow up later to verify agent actually fixed it
+            if strong and drift_key.startswith("port_"):
                 asyncio.create_task(
                     _escalate_post_verify(agent_id, drift_key),
                 )
         except Exception as exc:
             logger.warning(
-                "[Supervisor] escalation insert failed for %s: %s",
+                "[Supervisor] insert failed for %s: %s",
                 agent_id, exc,
             )
 
@@ -19767,24 +21748,20 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
         sent_hints[(agent_id, drift_key)] = now
         key = (agent_id, drift_key)
         drift_counts[key] = drift_counts.get(key, 0) + 1
-        # v106 T1c — escalate once per (agent, drift_key) after N repeats
-        if (
+        # Strong wording is reserved for port_* drifts that keep repeating;
+        # everything else (and the first few hits of port_*) uses the
+        # mild "hint" variant. Both go through the same insertion path,
+        # so neither opens a new a2a stream.
+        is_strong = (
             drift_counts[key] >= escalation_threshold
             and drift_key.startswith("port_")
             and key not in escalated
-        ):
+        )
+        if is_strong:
             escalated.add(key)
-            await _escalate_to_task(agent_id, drift_key, hint)
-            return
-        if agent_id not in hint_queues:
-            hint_queues[agent_id] = asyncio.Queue()
-            workers[agent_id] = asyncio.create_task(
-                _agent_worker(agent_id)
-            )
-            logger.info(
-                "[Supervisor] Spawned worker for %s", agent_id,
-            )
-        await hint_queues[agent_id].put((drift_key, hint))
+        await _send_supervisor_task(
+            agent_id, drift_key, hint, strong=is_strong,
+        )
 
     def _listening_ports() -> dict[int, list[int]]:
         """Return {port: [pid, ...]} of actual TCP listeners.
@@ -20013,11 +21990,10 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
     except Exception:
         logger.exception("[Supervisor] Fatal error")
     finally:
-        for q in hint_queues.values():
-            try:
-                q.put_nowait(None)
-            except Exception:
-                pass
+        # No worker queues to drain — hints are delivered synchronously
+        # via insert_tasks_to_agent now, so there is no background state
+        # that needs explicit shutdown.
+        return
 
 
 def _upload_log_to_oss(log_file: str, round_id: str) -> None:
@@ -20273,7 +22249,19 @@ async def main() -> int:
 
     config = _load_config()
     orchestrator = ContainerOrchestrator(config)
-    result = await orchestrator.run()
+    try:
+        result = await orchestrator.run()
+    finally:
+        # End-of-life signal: any task still in_progress when the
+        # orchestrator exits gets a cancel/fail dual-write so the
+        # WorkSpace gantt doesn't show a forever-growing bar.  Runs
+        # whether run() returned normally, raised, or was cancelled.
+        try:
+            await orchestrator._flush_pending_task_status()
+        except Exception:
+            logger.warning(
+                "Exit-time task-status flush failed", exc_info=True,
+            )
 
     # OSS log upload deprecated: ECI DescribeContainerLog + local
     # /tmp/orchestrator.log are the sources of truth.
@@ -21585,6 +23573,40 @@ async def _preview_keepalive_if_needed(
         logger.info("[PreviewKeepAlive] Preview proxy stopped")
 
     logger.info("[PreviewKeepAlive] Exiting keepalive")
+
+
+async def _fire_eval_and_preview_for_created_skills(
+    *,
+    api_client,
+    create_result: dict,
+    round_id: str,
+    reason: str,
+) -> None:
+    """For each newly-created skill, fire-and-forget POST to
+    /skills/{name}/eval-and-preview/ to enqueue the official
+    skill-creator pipeline. Errors logged but never raised — eval+preview
+    is post-hoc and the round must proceed regardless."""
+    for created in create_result.get('created', []):
+        name = created.get('name')
+        if not name:
+            continue
+        try:
+            await asyncio.to_thread(
+                api_client.post,
+                f'/api/v1/skills/{name}/eval-and-preview/',
+                {
+                    'reason': reason,
+                    'round_id': round_id,
+                },
+            )
+            logger.info(
+                '[P-G.5] enqueued eval-and-preview for %s', name,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                '[P-G.5] eval-and-preview enqueue failed for %s: %s',
+                name, exc,
+            )
 
 
 if __name__ == "__main__":

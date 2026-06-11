@@ -580,12 +580,13 @@ def _sync_team_members_from_taskgraph(
     if not taskgraph_agents:
         return
 
-    # Get existing team members' agent_nos
-    existing_agent_nos = set(
-        TeamMember.objects.filter(project_id=project_id)
-        .select_related('agent')
-        .values_list('agent__agent_no', flat=True)
-    )
+    # Phase 5: read flat agent_no off TeamMember; FK fallback handles
+    # rows backfilled by 0057 that may carry agent_no='' transiently.
+    existing_agent_nos = set()
+    for tm in TeamMember.objects.filter(project_id=project_id).select_related('agent'):
+        no = tm.agent_no or (tm.agent.agent_no if tm.agent_id else '')
+        if no:
+            existing_agent_nos.add(no)
 
     synced = 0
     for tg_agent in taskgraph_agents:
@@ -594,20 +595,21 @@ def _sync_team_members_from_taskgraph(
         if agent_no in existing_agent_nos:
             continue
 
-        # Exact match only — no prefix/fuzzy matching
-        backend_agent = Agent.objects.filter(agent_no=agent_no).first()
-        if not backend_agent:
-            logger.info(
-                f"[_sync_team_members] No Agent with agent_no={agent_no}, "
-                f"skipping (will not create spurious TeamMember)"
-            )
-            continue
-
+        # Phase 5: no longer require an Agent row to attach. The taskgraph
+        # may emit an agent_no that wasn't in confirm_team's team_plan
+        # (LLM hallucinated a new role); create a runtime-only TeamMember
+        # with the flat fields populated from the taskgraph entry.
+        backend_agent = Agent.objects.filter(agent_no=agent_no).first()  # legacy catalog
         TeamMember.objects.create(
             project_id=project_id,
-            agent=backend_agent,
+            agent=backend_agent,  # may be None — runtime-only TM
             role=tg_agent['agent_name'],
             status='Await',
+            agent_no=agent_no,
+            agent_name=tg_agent['agent_name'],
+            duty=(backend_agent.duty if backend_agent else '') or tg_agent['agent_name'],
+            template=(backend_agent.template if backend_agent else '') or '',
+            source_type='metaso',
         )
         synced += 1
         existing_agent_nos.add(agent_no)
@@ -647,11 +649,11 @@ def _patch_task_graph_agent_nos(
     # prefix → list of (agent_no, agent_name) — multiple team members may share prefix
     prefix_map: dict[str, list[tuple[str, str]]] = {}
     for tm in members:
-        if tm.agent and tm.agent.agent_no:
-            prefix = tm.agent.agent_no.split('_')[0]
+        if tm.agent_no:
+            prefix = tm.agent_no.split('_')[0]
             if prefix not in prefix_map:
                 prefix_map[prefix] = []
-            prefix_map[prefix].append((tm.agent.agent_no, tm.agent.name))
+            prefix_map[prefix].append((tm.agent_no, tm.agent_name))
 
     # Track which agent_nos are already assigned (avoid duplicates)
     assigned_nos: set[str] = set()
@@ -662,8 +664,7 @@ def _patch_task_graph_agent_nos(
 
         # Skip if already has a valid agent_no that matches a TeamMember
         if existing_no and any(
-            existing_no == tm.agent.agent_no
-            for tm in members if tm.agent
+            existing_no == tm.agent_no for tm in members if tm.agent_no
         ):
             assigned_nos.add(existing_no)
             continue
@@ -721,21 +722,21 @@ def _update_team_member_db_status(
         ).select_related('agent')
 
         for tm in members:
-            if not tm.agent:
+            if not tm.agent_no:
                 continue
             # Match by agent_no exact, agent_no contains, name match, or role match
             if (
-                tm.agent.agent_no == agent_id or
-                agent_id in (tm.agent.agent_no or '') or
-                (tm.agent.agent_no or '') in agent_id or
-                tm.agent.name == agent_name or
+                tm.agent_no == agent_id or
+                agent_id in tm.agent_no or
+                tm.agent_no in agent_id or
+                tm.agent_name == agent_name or
                 tm.role == agent_name
             ):
                 tm.status = new_status
                 tm.save(update_fields=['status'])
                 logger.info(
                     f"[_update_team_member_db_status] "
-                    f"project={project_id}, agent={tm.agent.agent_no} -> {new_status}"
+                    f"project={project_id}, agent={tm.agent_no} -> {new_status}"
                 )
                 return
 
@@ -903,6 +904,43 @@ execute_project_task_v2 = _DeprecatedTask()
 def sync_filetree_incremental(*args, **kwargs):
     """[STUB] Per-Tool-Call sync removed in A2A migration."""
     logger.warning("[sync_filetree_incremental] Per-Tool-Call stub called — no-op in A2A")
+
+
+@shared_task
+def delete_eci_container_delayed(container_group_id: str):
+    """Delete an ECI container group; scheduled with countdown for keep-alive."""
+    cloud_provider = os.environ.get("CLOUD_PROVIDER", "aws")
+    try:
+        if cloud_provider == "aliyun":
+            from orchestration.eci_launcher import ECIAgentLauncher
+            from alibabacloud_eci20180808.models import (
+                DeleteContainerGroupRequest,
+            )
+
+            launcher = ECIAgentLauncher()
+            del_req = DeleteContainerGroupRequest(
+                region_id=launcher.region,
+                container_group_id=container_group_id,
+            )
+            launcher.eci.delete_container_group(del_req)
+            logger.info(
+                "[delete_eci_container_delayed] Deleted ECI container: %s",
+                container_group_id,
+            )
+        else:
+            from orchestration.ecs_launcher import ECSAgentLauncher
+
+            launcher = ECSAgentLauncher()
+            launcher.stop_task(container_group_id)
+            logger.info(
+                "[delete_eci_container_delayed] Stopped ECS task: %s",
+                container_group_id,
+            )
+    except Exception as exc:
+        logger.warning(
+            "[delete_eci_container_delayed] Failed to delete %s: %s",
+            container_group_id, exc,
+        )
 
 
 @shared_task
@@ -1559,269 +1597,4 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
     logger.info(f"[RecoverCheckpoints] Done: {result}")
     return result
 
-
-@shared_task(bind=True, time_limit=600, soft_time_limit=540)
-def suggest_agents_task(self, project_id, requirements, stream_id, user_id, tenant_id):
-    """Suggest agents for project requirements via Celery + Centrifugo.
-
-    Moves the LLM-based team planning and agent matching logic from the
-    synchronous SSE stream into an asynchronous Celery task. Progress
-    events are published to a Centrifugo channel instead of being yielded
-    as SSE chunks.
-
-    Args:
-        project_id (`int`):
-            The project to suggest agents for.
-        requirements (`list[dict]`):
-            List of requirement dicts with 'id', 'content', and optional 'tags'.
-        stream_id (`str`):
-            Client-generated UUID for the Centrifugo channel.
-        user_id (`str`):
-            The requesting user's ID.
-        tenant_id (`str`):
-            The requesting user's tenant ID.
-    """
-    import json
-    import uuid
-    from typing import Any
-
-    from observability.centrifugo import make_channel
-    channel = make_channel("suggest", str(project_id), stream_id)
-
-    def _publish(event_type: str, data: dict[str, Any]) -> None:
-        """Publish an event to the Centrifugo channel (fire-and-forget)."""
-        try:
-            from observability.centrifugo import get_centrifugo_client
-            client = get_centrifugo_client()
-            if client:
-                client.publish(channel, {'type': event_type, **data})
-            else:
-                logger.warning("[suggest_agents_task] Centrifugo client not configured, event '%s' dropped", event_type)
-        except Exception as exc:
-            logger.warning("[suggest_agents_task] Centrifugo publish failed for '%s': %s", event_type, exc)
-
-    # ------------------------------------------------------------------
-    # Load project and requirements
-    # ------------------------------------------------------------------
-    try:
-        from api.models import Project
-        project = Project.objects.get(pk=project_id)
-    except Exception as exc:
-        logger.error("[suggest_agents_task] Project %s not found: %s", project_id, exc)
-        _publish('error', {'error': f'Project not found: {project_id}', 'phase': 'init'})
-        return
-
-    if not requirements:
-        _publish('error', {'error': 'Requirements list cannot be empty', 'phase': 'init'})
-        return
-
-    # ------------------------------------------------------------------
-    # Phase 1: Build roles from requirement.role (set during chat)
-    # ------------------------------------------------------------------
-    try:
-        from execution.suggest_agents import (
-            _find_best_library_agent_for_role,
-            _compute_metaso_estimated_score,
-        )
-        from execution.suggest_agents_stream import _compute_parent_requirement_indices
-    except Exception as exc:
-        logger.error("[suggest_agents_task] Failed to import agent matching modules: %s", exc)
-        _publish('error', {'error': f'Internal error: {exc}', 'phase': 'init'})
-        return
-
-    _publish('planning_start', {
-        'totalRequirements': len(requirements),
-        'message': 'Matching agents for your team...',
-    })
-
-    # Enrich requirements with role + technologies from DB if missing
-    from api.models import Requirement as RequirementModel
-    for req in requirements:
-        if req.get('id'):
-            try:
-                db_req = RequirementModel.objects.filter(pk=req['id']).values(
-                    'role', 'type', 'content', 'technologies',
-                ).first()
-                if db_req:
-                    if not req.get('role'):
-                        req['role'] = db_req.get('role', '')
-                    if not req.get('type'):
-                        req['type'] = db_req.get('type', '')
-                    if not req.get('content'):
-                        req['content'] = db_req.get('content', '')
-                    if not req.get('technologies'):
-                        req['technologies'] = db_req.get('technologies') or []
-            except Exception:
-                pass
-
-    # Group requirements by role
-    role_groups: dict[str, list[int]] = {}  # role_name -> [req indices]
-    for i, req in enumerate(requirements):
-        role_name = req.get('role', '').strip()
-        if not role_name:
-            continue
-        if req.get('type') in ('constraint', 'preference'):
-            continue
-        role_groups.setdefault(role_name, []).append(i + 1)  # 1-based
-
-    if not role_groups:
-        logger.warning("[suggest_agents_task] No roles found in requirements, cannot build team")
-        _publish('error', {
-            'error': 'No roles assigned to requirements. Please go back and refine requirements.',
-            'phase': 'planning',
-        })
-        return
-
-    # Build roles_to_match from grouped requirements
-    roles_to_match = []
-    for role_name, req_indices in role_groups.items():
-        # Aggregate requirement content and technologies for this role
-        role_contents: list[str] = []
-        role_technologies: list[str] = []
-        for req_idx in req_indices:
-            if req_idx <= len(requirements):
-                req = requirements[req_idx - 1]  # 1-based
-                content = req.get('content', '')
-                if content:
-                    role_contents.append(content)
-                techs = req.get('technologies') or []
-                role_technologies.extend(techs)
-
-        # Build description from actual requirement content
-        if role_contents:
-            description = "；".join(c[:60] for c in role_contents[:3])
-        else:
-            description = f"负责本项目中{role_name}相关的需求"
-
-        roles_to_match.append({
-            'role': role_name,
-            'name': f"{role_name}工程师" if not role_name.endswith(('师', '员', '者', '家')) else role_name,
-            'description': description,
-            'skills': sorted(set(role_technologies)),
-            'domains': [],
-            'assigned_requirements': req_indices,
-        })
-
-    logger.info(
-        "[suggest_agents_task] Built %d roles from requirements: %s",
-        len(roles_to_match),
-        [r['role'] for r in roles_to_match],
-    )
-
-    # Send role_parsed events
-    for i, role in enumerate(roles_to_match):
-        _publish('role_parsed', {'index': i, 'role': role})
-
-    # ------------------------------------------------------------------
-    # Phase 2: Agent matching
-    # ------------------------------------------------------------------
-    total_roles = len(roles_to_match)
-    _publish('matching_start', {
-        'totalRoles': total_roles,
-        'message': 'Matching agents from library...',
-    })
-
-    suggestions: list[dict[str, Any]] = []
-
-    for i, role_spec in enumerate(roles_to_match):
-        role_name = role_spec.get('role', 'Unknown')
-        name = role_spec.get('name', role_name)
-        description = role_spec.get('description', '')
-        tags = role_spec.get('tags', role_spec.get('skills', []))
-        if not tags:
-            tags = role_spec.get('skills_search_queries', [])
-        domains = role_spec.get('domains', [])
-        assigned_requirements = role_spec.get('assigned_requirements', [])
-        priority = role_spec.get('priority', 'medium')
-        search_query = role_spec.get('search_query', '')
-
-        if not search_query:
-            search_query = f"{role_name} {' '.join(tags[:3])} best practices"
-
-        metaso_agent_id = f"metaso_{role_name.replace(' ', '_')}_{uuid.uuid4().hex[:8]}"
-        metaso_score = _compute_metaso_estimated_score({'tags': tags, 'domains': domains})
-
-        mcp_search_queries = role_spec.get('mcp_search_queries', [])
-        skills_search_queries = role_spec.get('skills_search_queries', [])
-        mcp_configs: list[dict[str, Any]] = []
-        skill_ids: list[str] = []
-
-        metaso_agent = {
-            'agent_id': metaso_agent_id,
-            'name': name,
-            'description': description,
-            'tags': tags,
-            'domains': domains,
-            'parent_domain': None,
-            'system_prompt': f'You are {name}, responsible for {description}',
-            'estimated_score': metaso_score,
-            'assigned_requirements': assigned_requirements,
-            'priority': priority,
-            'search_query': search_query,
-            'mcp_search_queries': mcp_search_queries,
-            'mcp_configs': mcp_configs,
-            'skills_search_queries': skills_search_queries,
-            'skill_ids': skill_ids,
-        }
-
-        library_agent = _find_best_library_agent_for_role(
-            role=role_name,
-            skills=tags,
-            domains=domains,
-        )
-
-        library_score = library_agent['score'] if library_agent else 0.0
-        default_is_metaso = metaso_score >= library_score
-        default_agent_id = (
-            metaso_agent_id if default_is_metaso
-            else (library_agent['agent_id'] if library_agent else metaso_agent_id)
-        )
-
-        parent_indices = _compute_parent_requirement_indices(
-            assigned_requirements,
-            requirements,
-        )
-
-        suggestion = {
-            'role': role_name,
-            'metaso_agent': metaso_agent,
-            'library_agent': library_agent,
-            'default_is_metaso': default_is_metaso,
-            'default_agent_id': default_agent_id,
-            'parent_requirement_indices': parent_indices,
-        }
-        suggestions.append(suggestion)
-
-        _publish('agent_matched', {
-            'index': i,
-            'role': role_name,
-            'metasoAgent': metaso_agent,
-            'libraryAgent': library_agent,
-            'defaultIsMetaso': default_is_metaso,
-            'defaultAgentId': default_agent_id,
-            'parentRequirementIndices': parent_indices,
-        })
-
-    # ------------------------------------------------------------------
-    # Done: persist team_plan and publish final event
-    # ------------------------------------------------------------------
-    reasoning = ''
-    complexity = 'medium'
-    project_analysis = ''
-
-    try:
-        project.team_plan = suggestions
-        project.save(update_fields=['team_plan', 'updated_at'])
-        logger.info("[suggest_agents_task] Saved team_plan for project %s", project_id)
-    except Exception as exc:
-        logger.error("[suggest_agents_task] Failed to save team_plan: %s", exc)
-
-    _publish('done', {
-        'suggestions': suggestions,
-        'reasoning': reasoning,
-        'complexity': complexity,
-        'projectAnalysis': project_analysis,
-    })
-
-    return {'status': 'ok', 'suggestions_count': len(suggestions)}
 

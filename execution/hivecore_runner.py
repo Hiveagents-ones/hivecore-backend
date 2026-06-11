@@ -496,9 +496,9 @@ def build_task_graph_from_requirement(
     team_member_name_map = {}
     try:
         from api.models import TeamMember
-        for tm in TeamMember.objects.filter(project=project).select_related('agent'):
-            if tm.agent and tm.agent.agent_no:
-                team_member_name_map[tm.agent.agent_no] = tm.agent.name
+        for tm in TeamMember.objects.filter(project=project):
+            if tm.agent_no:
+                team_member_name_map[tm.agent_no] = tm.agent_name
     except Exception:
         pass  # 映射失败不影响执行
 

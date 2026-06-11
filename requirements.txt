@@ -25,6 +25,9 @@ alibabacloud-tea-openapi>=0.3,<1.0
 # Tencent Cloud SMS
 tencentcloud-sdk-python>=3.0,<4.0
 
+# Web Push (VAPID) — P-G.4 skill-proposal notifications
+pywebpush>=2.0,<3.0
+
 # Redis (optional, for SSE pub/sub)
 redis>=5.0,<6.0
 

@@ -368,8 +368,8 @@ class Project(models.Model):
     team_plan = models.JSONField(
         default=list,
         blank=True,
-        verbose_name="Team plan from suggest-agents",
-        help_text="suggest-agents-stream 生成的团队推荐方案快照"
+        verbose_name="Team plan from team_estimator",
+        help_text="api.team_estimator 生成的角色快照: [{name, brief, assigned_requirement_ids}]"
     )
 
     created_at = models.DateTimeField(auto_now_add=True)
@@ -647,7 +647,14 @@ class TeamMember(models.Model):
         Project, on_delete=models.CASCADE, related_name="team_members"
     )
     agent = models.ForeignKey(
-        Agent, on_delete=models.CASCADE, related_name="assignments"
+        Agent, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="assignments",
+        help_text=(
+            "Legacy FK kept during Phase 3 transition. New rows skip the "
+            "Agent table entirely — runtime data lives in the flat "
+            "agent_no/agent_name/duty/template fields below. Existing rows "
+            "retain their FK so old admin/audit queries keep working."
+        ),
     )
     role = models.CharField(max_length=100, blank=True, verbose_name="Role in project")
     status = models.CharField(
@@ -666,15 +673,141 @@ class TeamMember(models.Model):
     )
     is_dept_manager = models.BooleanField(default=False, verbose_name="Is department manager")
     is_qa = models.BooleanField(default=False, verbose_name="Is QA agent")
+    # P-G.1: persona — user-selected during 装配阶段 (HomeV2 team picker).
+    # Propagated to sidecar via AGENT_PERSONA env, consumed by
+    # executor._build_prompt as "## Persona" section.  Empty string =
+    # legacy V1 record (no persona chosen).
+    persona = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        verbose_name="Persona ID",
+        help_text=(
+            "User-selected persona identifier (P-G 装配 UI). Resolved "
+            "to full markdown text by orchestration.persona_registry "
+            "and injected into the sidecar's Claude Code system prompt "
+            "via AGENT_PERSONA env."
+        ),
+    )
+
+    # --- Persona-as-subagent Phase 1 (shadow write) -------------------
+    # Flat copies of fields currently sourced from ``self.agent``.
+    # Goal: kill per-project ``Agent`` rows by giving ``TeamMember`` all
+    # the runtime data it needs. Filled by ``confirm_team`` alongside
+    # the legacy ``Agent.objects.create`` until Phase 2 migrates the
+    # ~50 ``tm.agent.X`` read sites and Phase 3 drops the FK.
+    agent_no = models.CharField(
+        max_length=64, blank=True, default="",
+        verbose_name="Agent runtime id (flat)",
+        help_text=(
+            "Runtime identifier e.g. 'Agent-134-1-a9f9b6'. Mirrors "
+            "Agent.agent_no during shadow-write so consumers can stop "
+            "joining through the FK."
+        ),
+    )
+    agent_name = models.CharField(
+        max_length=100, blank=True, default="",
+        verbose_name="Agent display name (flat)",
+        help_text="Mirrors Agent.name during shadow-write.",
+    )
+    duty = models.CharField(
+        max_length=200, blank=True, default="",
+        verbose_name="Agent duty (flat)",
+        help_text="Mirrors Agent.duty during shadow-write.",
+    )
+    template = models.CharField(
+        max_length=64, blank=True, default="",
+        verbose_name="Agent template (flat)",
+        help_text=(
+            "Mirrors Agent.template — used by orchestrator to pick "
+            "deployable repo bucket / system prompt category."
+        ),
+    )
+
+    # --- Persona-as-subagent Phase 4 (profile_json migration) ---------
+    # These flatten the *remaining* Agent fields that 8 downstream
+    # services (agent_embedding / agent_sync / agent_loader /
+    # orchestration.tasks / hive_toolkit) still read off the FK.
+    # Once Phase 4 finishes migrating those services, confirm_team can
+    # finally stop creating per-project Agent rows.
+    runtime_agent_id = models.CharField(
+        max_length=100, blank=True, default="",
+        db_index=True,
+        verbose_name="Runtime agent ID (flat)",
+        help_text="Mirrors Agent.runtime_agent_id (e.g. 'metaso_abc123').",
+    )
+    source_type = models.CharField(
+        max_length=20, blank=True, default="metaso",
+        verbose_name="Agent source type (flat)",
+        help_text=(
+            "Mirrors Agent.source_type — predefined / metaso / custom. "
+            "Per-project rows created by confirm_team are 'metaso'."
+        ),
+    )
+    knowledge_collection = models.CharField(
+        max_length=100, blank=True, default="",
+        verbose_name="Knowledge collection (flat)",
+        help_text="Mirrors Agent.knowledge_collection (pgvector namespace).",
+    )
+    knowledge_initialized = models.BooleanField(
+        default=False,
+        verbose_name="Knowledge collection initialized (flat)",
+        help_text="Mirrors Agent.knowledge_initialized.",
+    )
+    tags = models.JSONField(
+        default=list, blank=True,
+        verbose_name="Agent tags (flat)",
+        help_text="Mirrors Agent.tags (list of capability tags).",
+    )
+    domains = models.JSONField(
+        default=list, blank=True,
+        verbose_name="Agent domains (flat)",
+        help_text="Mirrors Agent.domains (list of domain labels).",
+    )
+    profile_json = models.JSONField(
+        default=dict, blank=True,
+        verbose_name="Agent profile JSON (flat)",
+        help_text=(
+            "Mirrors Agent.profile_json — system_prompt / "
+            "assigned_requirements / mcp_configs / skills_search_queries"
+            " / skill_ids / search_query. Read by 8+ services after "
+            "Phase 4."
+        ),
+    )
+    # --- Persona-as-subagent Phase 6 ---------------------------------
+    # base_skills_md is the only Agent field _collect_team_members still
+    # consulted via the FK after Phase 4. It's enriched at end-of-round
+    # by tasks._maybe_writeback_skill_md so the *next* round picks up
+    # the agent's accumulated SKILL.md. Moving it onto TeamMember
+    # closes the last per-project Agent dependency.
+    base_skills_md = models.TextField(
+        blank=True, default="",
+        verbose_name="Accumulated SKILL.md (flat)",
+        help_text=(
+            "Mirrors Agent.base_skills_md — enriched skill markdown "
+            "carried forward across rounds. Written by "
+            "tasks._maybe_writeback_skill_md after a round completes."
+        ),
+    )
 
     class Meta:
         verbose_name = "Team Member"
         verbose_name_plural = "Team Members"
-        unique_together = ["project", "agent"]
         ordering = ["joined_at"]
+        constraints = [
+            # New natural key once the Agent FK is gone: a project may not
+            # carry the same agent_no twice. Conditional so legacy rows
+            # with empty agent_no (pre-Phase 1 backfill) don't collide.
+            models.UniqueConstraint(
+                fields=["project", "agent_no"],
+                condition=~models.Q(agent_no=""),
+                name="teammember_unique_project_agent_no",
+            ),
+        ]
 
     def __str__(self):
-        return f"{self.agent.agent_no} in {self.project.name}"
+        no = self.agent_no or (self.agent.agent_no if self.agent_id else f"TM#{self.pk}")
+        return f"{no} in {self.project.name}"
 
 
 class Task(models.Model):
@@ -727,8 +860,14 @@ class Task(models.Model):
 class AgentThinking(models.Model):
     """Agent thinking process for the detail panel."""
 
+    # Phase 8: nullable for Phase-5 TM compatibility.
     agent = models.ForeignKey(
-        Agent, on_delete=models.CASCADE, related_name="thinkings"
+        Agent, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="thinkings"
+    )
+    agent_no = models.CharField(
+        max_length=64, blank=True, default="", db_index=True,
+        help_text="Runtime agent_no copied from TeamMember.agent_no.",
     )
     project = models.ForeignKey(
         Project, on_delete=models.CASCADE, related_name="agent_thinkings"
@@ -743,22 +882,72 @@ class AgentThinking(models.Model):
         ordering = ["-created_at"]
 
     def __str__(self):
-        return f"{self.agent.agent_no} thinking in {self.project.name}"
+        no = self.agent_no or (self.agent.agent_no if self.agent_id else f"AT#{self.pk}")
+        return f"{no} thinking in {self.project.name}"
 
 
 class AgentTaskItem(models.Model):
     """Agent task board items for the detail panel."""
 
+    class Status(models.TextChoices):
+        WAITING = "waiting", "Waiting"
+        WORKING = "working", "Working"
+        DONE = "done", "Done"
+        ERROR = "error", "Error"
+
+    # Phase 8: nullable so Phase-5 TeamMembers (agent_id=None) can still
+    # have task items dual-written. ``project`` + ``agent_no`` (added
+    # below) is the new natural locator.
     agent = models.ForeignKey(
-        Agent, on_delete=models.CASCADE, related_name="task_items"
+        Agent, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="task_items",
+    )
+    agent_no = models.CharField(
+        max_length=64, blank=True, default="", db_index=True,
+        help_text=(
+            "Runtime agent_no copied from TeamMember.agent_no so consumers "
+            "can find the task item without joining through the Agent FK "
+            "(which is null for Phase-5 rows)."
+        ),
     )
     project = models.ForeignKey(
         Project, on_delete=models.CASCADE, related_name="agent_task_items"
     )
+    # Stable upsert key, sourced from sidecar's board_task_id
+    # (``<agent_id>/<subtask_id>``).  R4 plan publish + per-task start /
+    # complete artifacts all carry the same value, so the row is updated
+    # in place instead of duplicated when descriptions get augmented
+    # with runtime context.
+    task_uid = models.CharField(
+        max_length=128, blank=True, default="", db_index=True,
+    )
     category = models.CharField(max_length=100, verbose_name="Task category (e.g., A. 项目启动)")
     content = models.TextField(verbose_name="Task item content")
     is_checked = models.BooleanField(default=False, verbose_name="Is checked")
+    # WorkSpace gantt + WorkDetail subtask progress fields.
+    # ``status`` is the precise phase; ``is_checked`` is kept for
+    # backwards-compat and is auto-flipped when status becomes DONE.
+    status = models.CharField(
+        max_length=20, choices=Status.choices, default=Status.WAITING,
+        db_index=True, verbose_name="Task lifecycle status",
+    )
+    progress = models.IntegerField(
+        default=0, verbose_name="Subtask progress (0-100)",
+    )
+    duration_minutes = models.IntegerField(
+        null=True, blank=True, verbose_name="Estimated/elapsed duration in minutes",
+    )
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
     order = models.IntegerField(default=0, verbose_name="Display order")
+    # Inner round number — single round_id can have multiple inner
+    # rounds (Round 1 = 首轮, Round N>1 = 增量轮 / fix round). Each row
+    # is tagged with the inner round it was produced in. Default=1 lets
+    # legacy rows fall back to "首轮" until they get a real tag.
+    inner_round_number = models.IntegerField(
+        default=1, db_index=True,
+        verbose_name="Inner round number (1=首轮, 2+=增量轮)",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -767,7 +956,8 @@ class AgentTaskItem(models.Model):
         ordering = ["category", "order"]
 
     def __str__(self):
-        return f"{self.agent.agent_no}: {self.content[:30]}..."
+        no = self.agent_no or (self.agent.agent_no if self.agent_id else f"AT#{self.pk}")
+        return f"{no}: {self.content[:30]}..."
 
 
 class AgentCollaboration(models.Model):
@@ -777,8 +967,14 @@ class AgentCollaboration(models.Model):
         RECEIVED = "received", "Received"
         SENT = "sent", "Sent"
 
+    # Phase 8: nullable for Phase-5 TM compatibility.
     agent = models.ForeignKey(
-        Agent, on_delete=models.CASCADE, related_name="collaborations"
+        Agent, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="collaborations"
+    )
+    agent_no = models.CharField(
+        max_length=64, blank=True, default="", db_index=True,
+        help_text="Runtime agent_no copied from TeamMember.agent_no.",
     )
     project = models.ForeignKey(
         Project, on_delete=models.CASCADE, related_name="agent_collaborations"
@@ -794,7 +990,21 @@ class AgentCollaboration(models.Model):
         Agent, on_delete=models.SET_NULL, null=True, blank=True,
         related_name="received_collaborations", verbose_name="To agent (for sent)"
     )
+    # WorkSpace Mailbox shows mails by title; the runtime can pass a
+    # title explicitly, otherwise pubsub derives one from content head.
+    title = models.CharField(
+        max_length=200, blank=True, default="",
+        verbose_name="Mail subject for inbox/outbox display",
+    )
     content = models.TextField(verbose_name="Message content")
+    # Inner round (1 = 首轮, 2+ = 增量轮) — same semantics as
+    # ``AgentTaskItem.inner_round_number``. Lets the V2 RoundTable
+    # sidebar filter collab history by round when displaying past
+    # consensus messages.
+    inner_round_number = models.IntegerField(
+        default=1, db_index=True,
+        verbose_name="Inner round number (1=首轮, 2+=增量轮)",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -803,7 +1013,8 @@ class AgentCollaboration(models.Model):
         ordering = ["created_at"]
 
     def __str__(self):
-        return f"{self.agent.agent_no} {self.direction}: {self.content[:30]}..."
+        no = self.agent_no or (self.agent.agent_no if self.agent_id else f"AC#{self.pk}")
+        return f"{no} {self.direction}: {self.content[:30]}..."
 
 
 class Folder(models.Model):

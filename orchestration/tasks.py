@@ -707,6 +707,18 @@ async def _execute_a2a_async(
     project.latest_execution_round_id = str(execution_round.id)
     project.save(update_fields=["status", "phase", "latest_execution_round_id"])
 
+    # Flip every TeamMember from Await → Working so the RoundTable sidebar
+    # shows active state instead of staying gray. Final status is restored
+    # in _update_execution_round when the container callback fires.
+    try:
+        from api.models import TeamMember as _TM
+        _TM.objects.filter(
+            project_id=project.id,
+            status=_TM.MemberStatus.AWAIT,
+        ).update(status=_TM.MemberStatus.WORKING)
+    except Exception as _exc:
+        logger.debug("[round-start] TeamMember status flip failed: %s", _exc)
+
     sse = SSEBridge(
         execution_round_id=execution_round_id,
         tenant_id=tenant_id,
@@ -1025,6 +1037,46 @@ def _get_acr_temp_token() -> dict | None:
         return None
 
 
+def _build_persona_env_pairs(
+    agent_personas: list[tuple[str, str]],
+) -> dict[str, dict[str, str]]:
+    """Resolve per-agent persona env vars for ECI sidecar containers.
+
+    Each ``(agent_runtime_id, persona_id)`` tuple becomes a mapping of
+    two env entries the sidecar's ``start.sh`` reads:
+
+        AGENT_PERSONA_ID   — kept verbatim (used by claude_runner to gate
+                             the ``--agent active-persona`` CLI flag).
+        AGENT_PERSONA_BODY — markdown body resolved via
+                             :func:`orchestration.persona_registry.resolve_persona`,
+                             written to ``~/.claude/agents/active-persona.md``.
+
+    Unknown persona_ids (not in PersonaProfile + not in legacy dict)
+    resolve to an empty body — the sidecar then skips writing the file
+    and Claude falls back to its default system prompt.
+
+    Args:
+        agent_personas (`list[tuple[str, str]]`):
+            ``(agent_runtime_id, persona_id)`` pairs. ``runtime_id`` is
+            the unique ``AGENT_ID`` env value (e.g. ``Agent-12-1-abc123``).
+
+    Returns:
+        `dict[str, dict[str, str]]`:
+            ``{runtime_id: {AGENT_PERSONA_ID: <id>, AGENT_PERSONA_BODY: <body>}}``.
+            Caller merges each per-agent dict into that agent's container env.
+    """
+    from orchestration.persona_registry import resolve_persona
+
+    out: dict[str, dict[str, str]] = {}
+    for runtime_id, persona_id in agent_personas:
+        body = resolve_persona(persona_id) if persona_id else ''
+        out[runtime_id] = {
+            'AGENT_PERSONA_ID': persona_id or '',
+            'AGENT_PERSONA_BODY': body,
+        }
+    return out
+
+
 async def _launch_orchestrator_eci(
     config: dict, execution_round_id: str, tenant_id: str,
 ):
@@ -1044,6 +1096,19 @@ async def _launch_orchestrator_eci(
     centrifugo_url = os.environ.get("CENTRIFUGO_URL", "")
     centrifugo_key = os.environ.get("CENTRIFUGO_API_KEY", "")
 
+    # Channel prefix MUST be passed to the ECI container so that
+    # ``observability.centrifugo.make_channel`` produces the same channel
+    # names on both ends — orchestrator publishes to
+    # ``staging.execution:<id>`` and the backend relay subscribes the
+    # same channel. Without this, the orchestrator falls back to an
+    # empty prefix (Django settings cannot be loaded inside the ECI
+    # container), publishes to ``execution:<id>``, and the relay never
+    # receives anything.
+    from django.conf import settings as _dj_settings
+    centrifugo_channel_prefix = getattr(
+        _dj_settings, "CENTRIFUGO_CHANNEL_PREFIX", "",
+    )
+
     cloud_provider = os.environ.get("CLOUD_PROVIDER", "aws")
 
     env_pairs: list[tuple[str, str]] = [
@@ -1054,6 +1119,38 @@ async def _launch_orchestrator_eci(
         ("ORCHESTRATOR_CONFIG_B64", config_b64),
         ("CENTRIFUGO_URL", centrifugo_url),
         ("CENTRIFUGO_API_KEY", centrifugo_key),
+        ("CENTRIFUGO_CHANNEL_PREFIX", centrifugo_channel_prefix),
+        # AGENT_LLM_* — required by orchestration/_coupling_estimator
+        # inside the ECI container (used by trigger_skill_creation,
+        # critic-in-sidecar, etc.). Without these the orchestrator
+        # silently degrades: skill creation crashes -> _approved_skills
+        # stays empty -> agents launch as bare shells with no skill
+        # mount, and stage-2's "skills-on-demand" never engages.
+        ("AGENT_LLM_PROVIDER", os.environ.get("AGENT_LLM_PROVIDER", "")),
+        ("AGENT_LLM_API_KEY", os.environ.get("AGENT_LLM_API_KEY", "")),
+        ("AGENT_LLM_BASE_URL", os.environ.get("AGENT_LLM_BASE_URL", "")),
+        ("AGENT_LLM_MODEL", os.environ.get("AGENT_LLM_MODEL", "")),
+        # SKILLS_CREATOR_LLM_* — optional override for skill creation +
+        # post-eval. GLM-4.7 (the typical AGENT_LLM_MODEL) mangles tool
+        # input serialization, so staging pins this to qwen3.5-plus on
+        # dashscope which has clean native tool-use. Leave unset to fall
+        # back to AGENT_LLM_*.
+        (
+            "SKILLS_CREATOR_LLM_PROVIDER",
+            os.environ.get("SKILLS_CREATOR_LLM_PROVIDER", ""),
+        ),
+        (
+            "SKILLS_CREATOR_LLM_API_KEY",
+            os.environ.get("SKILLS_CREATOR_LLM_API_KEY", ""),
+        ),
+        (
+            "SKILLS_CREATOR_LLM_BASE_URL",
+            os.environ.get("SKILLS_CREATOR_LLM_BASE_URL", ""),
+        ),
+        (
+            "SKILLS_CREATOR_LLM_MODEL",
+            os.environ.get("SKILLS_CREATOR_LLM_MODEL", ""),
+        ),
         ("METASO_API_KEY", os.environ.get("METASO_API_KEY", "")),
         ("SMITHERY_API_KEY", os.environ.get("SMITHERY_API_KEY", "")),
         ("KEEP_ALIVE", os.environ.get("KEEP_ALIVE", "")),
@@ -1086,26 +1183,14 @@ async def _launch_orchestrator_eci(
         )
         if (_is_oss_url or _is_bare_key) and cloud_provider == "aliyun":
             try:
-                import oss2
-
-                ak = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
-                sk = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
-                bucket_name = os.environ.get(
-                    "OSS_BUCKET_NAME", "pro-hive",
-                )
-                # Use internal endpoint for ECI → OSS traffic
-                endpoint = (
-                    "https://oss-cn-hangzhou-internal.aliyuncs.com"
-                )
-                auth = oss2.Auth(ak, sk)
-                bucket = oss2.Bucket(auth, endpoint, bucket_name)
+                from orchestration._oss_signing import sign_get_url
                 # Extract object key: bare key as-is, URL after .com/
                 key = (
                     code_bundle_url
                     if _is_bare_key
                     else code_bundle_url.split(".com/", 1)[-1]
                 )
-                signed_url = bucket.sign_url("GET", key, 7200)
+                signed_url = sign_get_url(key, expires_seconds=7200)
                 logger.info("Code bundle signed URL generated (%s)", key)
             except Exception as exc:
                 logger.warning(
@@ -1223,10 +1308,36 @@ async def _launch_orchestrator_eci(
                 "agent_id": tm["agent_id"],
                 "role": tm.get("role", "developer"),
                 "template": tm.get("template", ""),
+                # P-G.1: persona — user-selected during 装配阶段,injected
+                # as AGENT_PERSONA env into sidecar.  Empty string when
+                # legacy V1 team_member (no persona field).
+                # Note: _collect_team_members stores the short persona_id
+                # under "persona_id" and the resolved body under "persona".
+                # Use persona_id here so _build_persona_env_pairs can
+                # resolve the body (it expects the short id, not body text).
+                "persona": tm.get("persona_id", "") or tm.get("persona", ""),
             }
             for tm in config.get("team_members", [])
             if tm.get("agent_id")
         ]
+    # P-G aspect 装配阶段 2: resolve each agent's persona body so
+    # multi_container._build_agent_container can inject AGENT_PERSONA_ID
+    # + AGENT_PERSONA_BODY env vars. The body is needed at env-injection
+    # time (sidecar can't query Django DB).
+    try:
+        _persona_env_map = _build_persona_env_pairs([
+            (cfg.get("agent_id", ""), cfg.get("persona", ""))
+            for cfg in agent_configs_list
+        ])
+        for cfg in agent_configs_list:
+            _aid = cfg.get("agent_id", "")
+            _envs = _persona_env_map.get(_aid, {})
+            cfg["persona_body"] = _envs.get("AGENT_PERSONA_BODY", "")
+    except Exception:
+        logger.exception("[persona] failed to resolve persona bodies; agents launch without persona")
+        for cfg in agent_configs_list:
+            cfg.setdefault("persona_body", "")
+
     use_sidecar = bool(agent_configs_list) and config.get(
         "use_sidecar_agents", True,
     )
@@ -1769,6 +1880,16 @@ async def _launch_orchestrator_container(
     if centrifugo_key:
         env_overrides.append(
             {"name": "CENTRIFUGO_API_KEY", "value": centrifugo_key}
+        )
+    # Pass channel prefix so non-prod environments get isolated
+    # Centrifugo namespaces (e.g. ``staging.execution:<id>``).
+    from django.conf import settings as _dj_settings
+    _centrifugo_prefix = getattr(
+        _dj_settings, "CENTRIFUGO_CHANNEL_PREFIX", "",
+    )
+    if _centrifugo_prefix:
+        env_overrides.append(
+            {"name": "CENTRIFUGO_CHANNEL_PREFIX", "value": _centrifugo_prefix}
         )
 
     try:
@@ -2315,6 +2436,40 @@ def _update_execution_round(execution_round, result: dict) -> None:
     execution_round.completed_at = timezone.now()
     execution_round.execution_phase = "completed"
 
+    # Flip TeamMember.status from Working → Complete/Error so the
+    # RoundTable sidebar reflects the final outcome instead of staying
+    # stuck on Working forever.
+    try:
+        from api.models import TeamMember as _TM
+        terminal_status = (
+            _TM.MemberStatus.COMPLETE
+            if result.get("success")
+            else _TM.MemberStatus.ERROR
+        )
+        _TM.objects.filter(
+            project_id=execution_round.project_id,
+        ).exclude(
+            status=_TM.MemberStatus.AWAIT,  # never-started members stay Await
+        ).update(status=terminal_status)
+    except Exception as _exc:
+        logger.debug("[round-end] TeamMember status flip failed: %s", _exc)
+
+    # SSE: tell any connected RoundTable clients the round is done.
+    try:
+        from observability.pubsub import publish_round_completed as _prc
+        _prc(
+            execution_round_id=str(execution_round.id),
+            tenant_id=str(execution_round.tenant_id) if execution_round.tenant_id else "",
+            round_number=getattr(execution_round, "round_number", 1),
+            status="completed" if result.get("success") else "failed",
+            total_requirements=getattr(execution_round, "total_requirements", 0),
+            passed_requirements=getattr(execution_round, "passed_requirements", 0),
+            failed_requirements=getattr(execution_round, "failed_requirements", 0),
+            summary=result.get("summary", "") or "",
+        )
+    except Exception as _exc:
+        logger.debug("[round-end] publish_round_completed failed: %s", _exc)
+
     total_rounds = result.get("total_rounds", 1)
     execution_round.total_inner_rounds = total_rounds
 
@@ -2463,44 +2618,73 @@ def _update_execution_round(execution_round, result: dict) -> None:
             except Exception as exc:
                 logger.warning("Failed to trigger preview_decision_task: %s", exc)
 
-        # ── Writeback enriched SKILL.md to Agent.base_skills_md ──
-        _writeback_agent_skills(result)
+        # ── Writeback enriched SKILL.md to TeamMember.base_skills_md ──
+        _writeback_agent_skills(result, execution_round)
 
 
-def _writeback_agent_skills(result: dict) -> None:
-    """Write enriched SKILL.md back to Agent.base_skills_md on success.
+def _writeback_agent_skills(result: dict, execution_round) -> None:
+    """Write enriched SKILL.md back to TeamMember.base_skills_md on success.
 
     Called only when acceptance status is "passed". Each agent's SKILL.md
     is collected by the container and included in the result dict.
 
+    Phase 6: writes to TeamMember directly (project-scoped lookup by
+    agent_no), no longer touches the Agent table. The optional embedding
+    refresh still runs when a legacy Agent FK exists, so catalog-backed
+    rows keep their vector index up to date — new per-project rows
+    (FK=None) just skip the embed step.
+
     Args:
         result: Container execution result dict.
+        execution_round: ExecutionRound whose project owns the team.
     """
     agent_skills = result.get("agent_skills", {})
     if not agent_skills:
         return
 
-    from api.models import Agent
+    from api.models import TeamMember
+
+    project_id = execution_round.project_id
+    members = list(
+        TeamMember.objects.filter(project_id=project_id)
+        .select_related("agent")
+    )
 
     for agent_no, skill_md in agent_skills.items():
+        tm = next(
+            (m for m in members if (m.agent_no or "") == agent_no), None,
+        )
+        if tm is None:
+            logger.debug(
+                "TeamMember %s not found in project %s for skill writeback",
+                agent_no, project_id,
+            )
+            continue
         try:
-            agent = Agent.objects.get(agent_no=agent_no)
-            agent.base_skills_md = skill_md
-            agent.save(update_fields=["base_skills_md", "updated_at"])
+            tm.base_skills_md = skill_md
+            tm.save(update_fields=["base_skills_md"])
             logger.info(
-                "Wrote back SKILL.md to Agent %s (%d chars)",
+                "Wrote back SKILL.md to TeamMember %s (%d chars)",
                 agent_no, len(skill_md),
             )
-            # Re-embed so vector index reflects accumulated knowledge
-            try:
-                from execution.services.agent_embedding import trigger_embed_agent
-                trigger_embed_agent(agent)
-            except Exception as embed_exc:
-                logger.debug("Re-embed after writeback failed: %s", embed_exc)
-        except Agent.DoesNotExist:
-            logger.debug("Agent %s not found for skill writeback", agent_no)
+            # Re-embed the legacy Agent row when one still exists so the
+            # catalog vector index reflects accumulated knowledge.
+            # Per-project rows (tm.agent_id None) skip — they aren't
+            # part of the similarity-search corpus.
+            if tm.agent_id:
+                try:
+                    from execution.services.agent_embedding import (
+                        trigger_embed_agent,
+                    )
+                    trigger_embed_agent(tm.agent)
+                except Exception as embed_exc:
+                    logger.debug(
+                        "Re-embed after writeback failed: %s", embed_exc,
+                    )
         except Exception as exc:
-            logger.warning("Failed to writeback SKILL.md for %s: %s", agent_no, exc)
+            logger.warning(
+                "Failed to writeback SKILL.md for %s: %s", agent_no, exc,
+            )
 
 
 def _update_requirement_statuses(execution_round, acceptance: dict) -> None:
@@ -3127,15 +3311,34 @@ async def _build_graph_and_configs(
 
 
 def _build_db_agent_map(project) -> dict:
-    """Build agent_no -> Agent lookup from project TeamMembers."""
-    from api.models import Agent
+    """Build agent_no -> profile-dict lookup from project TeamMembers.
 
-    result: dict[str, Agent] = {}
+    Phase 4 migration: source from TeamMember flat fields rather than
+    joining through the (now-nullable) Agent FK. Each entry mirrors
+    the Agent attributes that ``_build_agent_config`` reads —
+    ``id`` / ``name`` / ``duty`` / ``template`` / ``source_type`` /
+    ``tags`` / ``domains`` / ``profile_json`` — so the consumer doesn't
+    care whether the source row is an Agent or a TeamMember.
+    """
+    result: dict[str, dict] = {}
     try:
         for tm in project.team_members.select_related("agent").all():
-            agent = tm.agent
-            if agent and agent.agent_no:
-                result[agent.agent_no] = agent
+            # FK fallback for rows that bypassed confirm_team's shadow
+            # write (legacy / tests / scripts).
+            a = tm.agent
+            key = tm.agent_no or (a.agent_no if a else "") or ""
+            if not key:
+                continue
+            result[key] = {
+                "id": tm.agent_id,  # legacy field; may be None post-Phase-5
+                "name": tm.agent_name or (a.name if a else "") or "",
+                "duty": tm.duty or (a.duty if a else "") or "",
+                "template": tm.template or (getattr(a, "template", "") if a else "") or "",
+                "source_type": tm.source_type or (a.source_type if a else "") or "",
+                "tags": list(tm.tags or (a.tags if a else None) or []),
+                "domains": list(tm.domains or (a.domains if a else None) or []),
+                "profile_json": dict(tm.profile_json or (a.profile_json if a else None) or {}),
+            }
     except Exception as e:
         logger.warning("Failed to build DB agent map: %s", e)
     return result
@@ -3159,26 +3362,29 @@ def _build_agent_config(
     db_agent = db_agent_map.get(agent_id)
     candidate = candidate_map.get(agent_id)
 
-    # --- From DB Agent (authoritative for Metaso agents) ---
+    # --- From TeamMember-derived profile dict (Phase 4) ---
     if db_agent:
-        profile = db_agent.profile_json or {}
-        config["db_agent_id"] = db_agent.id
-        config["source_type"] = db_agent.source_type or "predefined"
-        config["tags"] = db_agent.tags or []
-        config["domains"] = db_agent.domains or []
-        config["role"] = db_agent.duty or _agent_id_to_role(agent_id)
-        config["template"] = getattr(db_agent, "template", "")
+        # ``db_agent`` is now a dict built by _build_db_agent_map from
+        # TeamMember flat fields. Same field names as the legacy Agent
+        # attributes, just dict access.
+        profile = db_agent.get("profile_json") or {}
+        config["db_agent_id"] = db_agent.get("id")
+        config["source_type"] = db_agent.get("source_type") or "predefined"
+        config["tags"] = db_agent.get("tags") or []
+        config["domains"] = db_agent.get("domains") or []
+        config["role"] = db_agent.get("duty") or _agent_id_to_role(agent_id)
+        config["template"] = db_agent.get("template") or ""
 
         # Metaso agents: use their LLM-generated system_prompt
         metaso_prompt = profile.get("system_prompt", "")
-        if db_agent.source_type == "metaso" and metaso_prompt:
+        if db_agent.get("source_type") == "metaso" and metaso_prompt:
             search_query = profile.get("search_query", "")
             if search_query:
                 config["search_query"] = search_query
             config["system_prompt"] = metaso_prompt
             logger.info(
-                "Agent config for '%s': using Metaso profile from DB agent %d (%s)",
-                agent_id, db_agent.id, db_agent.name,
+                "Agent config for '%s': using Metaso profile from TM %s (%s)",
+                agent_id, db_agent.get("id"), db_agent.get("name"),
             )
             return config
 
@@ -3312,23 +3518,60 @@ def _collect_team_members(project) -> list[dict]:
     result = []
     try:
         for tm in project.team_members.select_related("agent").all():
-            agent = tm.agent
-            if not agent:
+            # Phase 4: read flat fields off TeamMember; fall through to
+            # the Agent FK for legacy rows that pre-date confirm_team's
+            # shadow-write (and for tests / scripts that bypass
+            # confirm_team and create TeamMember directly).
+            if not tm.agent_no and not tm.agent_id:
                 continue
+            # P-G.1: TeamMember.persona is a short id (max 64 chars);
+            # resolve to full markdown text here so multi_container's
+            # AGENT_PERSONA env carries content the sidecar can render
+            # directly (executor._build_prompt prepends "## Persona\n\n"
+            # to whatever text we set).
+            from orchestration.persona_registry import resolve_persona
+
+            _persona_id = getattr(tm, "persona", "") or ""
+            _persona_text = resolve_persona(_persona_id)
+
+            # FK fallback: pull from tm.agent.X when the flat field is
+            # empty (legacy rows / direct ORM creates).
+            a = tm.agent  # may be None
+            _agent_no = tm.agent_no or (a.agent_no if a else "") or ""
+            _agent_name = tm.agent_name or (a.name if a else "") or ""
+            _duty = tm.duty or (a.duty if a else "") or ""
+            _template = tm.template or (getattr(a, "template", "") if a else "") or ""
+            _source_type = tm.source_type or (a.source_type if a else "") or "predefined"
+            _tags = list(tm.tags or (a.tags if a else None) or [])
+            _domains = list(tm.domains or (a.domains if a else None) or [])
+            _profile_json = dict(tm.profile_json or (a.profile_json if a else None) or {})
+
             entry = {
-                "agent_id": agent.agent_no or str(agent.id),
-                "db_agent_id": agent.id,
-                "name": agent.name,
-                "role": tm.role or agent.duty or "",
-                "template": getattr(agent, "template", ""),
-                "source_type": agent.source_type or "predefined",
-                "tags": agent.tags or [],
-                "domains": agent.domains or [],
+                "agent_id": _agent_no or str(tm.agent_id or tm.id),
+                "db_agent_id": tm.agent_id,  # may be None post-Phase-5
+                "name": _agent_name,
+                "role": tm.role or _duty,
+                "template": _template,
+                # P-G.1: persona text (resolved from id via persona_registry).
+                # Empty string when user has not chosen one in 装配 UI yet,
+                # or when the registry no longer ships the id.
+                "persona": _persona_text,
+                "persona_id": _persona_id,  # used by _launch_orchestrator_eci to inject AGENT_PERSONA_ID/_BODY
+                "source_type": _source_type,
+                "tags": _tags,
+                "domains": _domains,
             }
-            if agent.source_type == "metaso" and agent.profile_json:
-                entry["profile"] = agent.profile_json
-            if agent.base_skills_md:
-                entry["base_skills_md"] = agent.base_skills_md
+            if _source_type == "metaso" and _profile_json:
+                entry["profile"] = _profile_json
+            # Phase 6: base_skills_md mirrored onto TeamMember. Fall
+            # back to the FK only for legacy rows where 0062 backfill
+            # was a no-op (e.g. tm.base_skills_md was already set).
+            base_skills_md = (
+                tm.base_skills_md
+                or (getattr(tm.agent, "base_skills_md", "") if tm.agent_id else "")
+            )
+            if base_skills_md:
+                entry["base_skills_md"] = base_skills_md
             result.append(entry)
     except Exception as e:
         logger.warning("Failed to collect team members: %s", e)
@@ -3724,3 +3967,340 @@ def bill_running_ecs_containers(self) -> dict:
         )
 
     return {"billed": billed, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# Phase B Track C: skill quality evaluation (Section 6.4)
+# ---------------------------------------------------------------------------
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=60, time_limit=120, soft_time_limit=100)
+def evaluate_skill_release_task(self, skill_release_id: int):
+    """Run LLM-as-judge quality evaluation and promote tier if passing.
+
+    Idempotent: skips if SkillRelease.tier is no longer experimental.
+    """
+    import logging
+    from django.utils import timezone
+    from execution.models import SkillRelease
+    from orchestration.composer.skill_judge import run_quality_judge_sync
+
+    logger = logging.getLogger(__name__)
+
+    try:
+        rel = SkillRelease.objects.get(id=skill_release_id)
+    except SkillRelease.DoesNotExist:
+        logger.warning('[evaluate-skill] %s not found, skipping', skill_release_id)
+        return
+
+    if rel.tier != SkillRelease.Tier.EXPERIMENTAL:
+        logger.info(
+            '[evaluate-skill] %s already %s, skip', rel.name, rel.tier,
+        )
+        return
+
+    try:
+        score, reason = run_quality_judge_sync(rel)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('[evaluate-skill] judge errored on %s: %s', rel.name, exc)
+        raise self.retry(exc=exc)
+
+    rel.quality_score = score
+    rel.evaluated_at = timezone.now()
+    if score >= 0.6:
+        rel.evaluation_failure = ''
+        rel.save(update_fields=['quality_score', 'evaluated_at', 'evaluation_failure'])
+        rel.promote(to_tier=SkillRelease.Tier.BETA)
+        logger.info(
+            '[evaluate-skill] %s promoted to beta (score=%.2f)', rel.name, score,
+        )
+    else:
+        rel.evaluation_failure = reason
+        rel.save(update_fields=['quality_score', 'evaluated_at', 'evaluation_failure'])
+        logger.info(
+            '[evaluate-skill] %s failed: score=%.2f reason=%s',
+            rel.name, score, reason,
+        )
+
+
+@shared_task(
+    bind=True,
+    max_retries=2,
+    default_retry_delay=120,
+    time_limit=600,
+    soft_time_limit=500,
+)
+def run_skill_test_task(self, session_id: str, scenario_count: int = 3):
+    """Run multi-scenario test for a SkillCreatorSession's draft (G2).
+
+    Steps:
+        1. Resolves the session's draft → creates a temp SkillRelease
+           (or reuses if already published).
+        2. Auto-generates ``scenario_count`` scenarios via LLM.
+        3. Runs multi-scenario test (3 attempts each).
+        4. Writes aggregated report to ``session.test_run_summary``.
+        5. Transitions ``session.status`` to ``TEST_DONE``.
+
+    Args:
+        session_id (`str`):
+            UUID of the :class:`SkillCreatorSession` to test.
+        scenario_count (`int`, optional):
+            Number of scenarios to auto-generate (defaults to 3).
+    """
+    from execution.models import SkillCreatorSession, SkillRelease
+    from orchestration._coupling_estimator import _llm_client_and_model
+    from orchestration.composer.skill_scenario_test import (
+        auto_generate_scenarios_for_skill,
+        run_multi_scenario_test,
+    )
+
+    try:
+        session = SkillCreatorSession.objects.get(id=session_id)
+    except SkillCreatorSession.DoesNotExist:
+        logger.warning('[run-skill-test] session %s not found', session_id)
+        return
+
+    if session.status not in (
+        SkillCreatorSession.Status.TESTING,
+        SkillCreatorSession.Status.DRAFT_READY,
+    ):
+        logger.info(
+            '[run-skill-test] session %s in status %s — skip',
+            session_id, session.status,
+        )
+        return
+
+    # Create a draft SkillRelease for testing (experimental tier)
+    md = session.draft_metadata or {}
+    skill_name = md.get('name')
+    if not skill_name or not session.draft_skill_md_body:
+        logger.warning('[run-skill-test] session %s draft incomplete', session_id)
+        return
+
+    rel, _ = SkillRelease.objects.get_or_create(
+        name=skill_name,
+        version=f'wizard-{str(session_id)[:8]}',
+        defaults={
+            'oss_key': f'skills/{skill_name}/wizard-{str(session_id)[:8]}.tar.gz',
+            'hivecore_type': md.get('hivecore_type', 'knowledge'),
+            'hivecore_tier': 'workshop',
+            'for_templates': md.get('for_templates') or [],
+            'description': session.draft_skill_md_body,
+            'description_short': md.get('description_short', ''),
+            'is_current': False,  # not published yet
+            'is_public': False,
+            'tier': 'experimental',
+            'author_user': session.user,
+            'created_by_tenant': session.tenant,
+        },
+    )
+
+    try:
+        client, model = _llm_client_and_model()
+        scenarios = auto_generate_scenarios_for_skill(
+            rel, llm_client=client, llm_model=model, count=scenario_count,
+        )
+        report = run_multi_scenario_test(
+            skill_release=rel, scenarios=scenarios,
+            llm_client=client, llm_model=model,
+        )
+        session.test_run_summary = report
+        session.status = SkillCreatorSession.Status.TEST_DONE
+        session.save(update_fields=['test_run_summary', 'status'])
+        logger.info(
+            '[run-skill-test] %s done, pass_rate=%.2f',
+            session_id, report.get('pass_rate', 0),
+        )
+    except Exception as exc:
+        logger.exception('[run-skill-test] failed for %s', session_id)
+        raise self.retry(exc=exc)
+
+
+@shared_task(bind=True, time_limit=1800, soft_time_limit=1600)
+def daily_skill_evaluation_task(self, target_date: str | None = None):
+    """Daily rollup of skill adoption records into ``SkillDailyMetric``.
+
+    Roadmap §3.3 G3 cold-start D4. Aggregates the previous day's
+    :class:`execution.models.SkillAdoptionRecord` rows per skill into
+    :class:`execution.models.SkillDailyMetric` so the creator dashboard +
+    Library API can answer "how was this skill used yesterday" without
+    hitting the raw adoption table.
+
+    Args:
+        target_date (`str | None`, optional):
+            ISO date (``YYYY-MM-DD``) to aggregate. Defaults to *yesterday*
+            in the worker's local timezone.
+
+    Returns:
+        `dict`:
+            ``{'date': <iso>, 'skills_processed': <int>}``.
+
+    # TODO(daily-judge): call the LLM batch judge here to populate
+    # ``llm_quality_score`` + ``common_failure_modes`` once that judge
+    # exists. For now we just aggregate invocation/helpful counts.
+    """
+    from datetime import date, timedelta
+
+    from execution.models import SkillAdoptionRecord, SkillDailyMetric
+
+    if target_date is None:
+        target = date.today() - timedelta(days=1)
+    else:
+        target = date.fromisoformat(target_date)
+
+    adoption_by_skill: dict[int, list] = {}
+    for rec in SkillAdoptionRecord.objects.filter(
+        recorded_at__date=target,
+    ).select_related('skill_release', 'project').iterator():
+        adoption_by_skill.setdefault(rec.skill_release_id, []).append(rec)
+
+    if not adoption_by_skill:
+        logger.info(
+            '[daily-skill-eval] no adoption records for %s', target,
+        )
+        return {'date': target.isoformat(), 'skills_processed': 0}
+
+    processed = 0
+    for skill_id, records in adoption_by_skill.items():
+        invocation_count = sum(r.invocation_count for r in records)
+        helpful_count = sum(1 for r in records if r.was_helpful)
+
+        # Wave 2 Task 2: credits_earned + unique_users
+        # credits_earned = price_credits (from SkillRelease) × Σ invocation_count
+        # skill_release is already select-related on every record in this group.
+        skill = records[0].skill_release
+        credits_earned = (skill.price_credits or 0) * invocation_count
+
+        # unique_users = distinct Project.tenant_id across records for this day.
+        # Uses tenant_id (FK _id accessor) to match the Wave 2 Task 1 backfill
+        # which also used project.tenant_id (api.Project has no owner FK).
+        unique_tenant_ids = {
+            r.project.tenant_id for r in records if r.project_id
+        }
+        unique_users = len(unique_tenant_ids)
+
+        # Roadmap §3.3 G3 daily-judge: pull recent SkillTestRun outputs
+        # (max 5) for this skill and run the batch judge to populate
+        # ``llm_quality_score`` + ``common_failure_modes``. If no test
+        # runs exist yet, leave score NULL.
+        defaults = {
+            'invocation_count': invocation_count,
+            'helpful_count': helpful_count,
+            'credits_earned': credits_earned,
+            'unique_users': unique_users,
+        }
+        try:
+            from datetime import timedelta as _td
+            from execution.models import SkillTestRun
+            from orchestration.composer.skill_judge import run_batch_judge_sync
+
+            sample_runs = list(
+                SkillTestRun.objects
+                .filter(
+                    scenario__skill_release_id=skill_id,
+                    status=SkillTestRun.Status.COMPLETED,
+                    completed_at__gte=target - _td(days=7),
+                )
+                .select_related('scenario')
+                .order_by('-completed_at')[:5]
+            )
+            if sample_runs:
+                samples = [
+                    {
+                        'scenario_name': r.scenario.scenario_name,
+                        'attempt_index': r.attempt_index,
+                        'output': r.output or '',
+                    }
+                    for r in sample_runs
+                ]
+                rel = sample_runs[0].scenario.skill_release
+                verdict = run_batch_judge_sync(
+                    skill_release=rel, sample_outputs=samples,
+                )
+                if verdict.get('overall_score') is not None:
+                    defaults['llm_quality_score'] = verdict['overall_score']
+                if verdict.get('failure_modes'):
+                    defaults['common_failure_modes'] = verdict['failure_modes']
+        except Exception as judge_exc:  # noqa: BLE001 — keep aggregation moving
+            logger.warning(
+                '[daily-skill-eval] batch judge failed for skill_id=%s: %s',
+                skill_id, judge_exc,
+            )
+
+        SkillDailyMetric.objects.update_or_create(
+            skill_release_id=skill_id, date=target,
+            defaults=defaults,
+        )
+        processed += 1
+
+    logger.info(
+        '[daily-skill-eval] %s: processed %d skills', target, processed,
+    )
+    return {'date': target.isoformat(), 'skills_processed': processed}
+
+
+# ---------------------------------------------------------------------------
+# unified_skill_pipeline (P-G.5 Stage 3) — runs the official skill-creator
+# skill via a Claude Code subprocess in the preview-build worker.
+# ---------------------------------------------------------------------------
+
+
+# Re-exported for patching from tests (orchestration.tasks.run_preview_pipeline)
+def run_preview_pipeline(*args, **kwargs):
+    """Thin shim — defers import so the worker doesn't load OSS/subprocess
+    dependencies at module import time."""
+    from orchestration.preview_builder.pipeline import run_pipeline
+    return run_pipeline(*args, **kwargs)
+
+
+@shared_task(
+    bind=True,
+    name='orchestration.unified_skill_pipeline',
+    queue='preview-build',
+    autoretry_for=(),  # no auto retry — too expensive to retry blindly
+    time_limit=900,
+    soft_time_limit=850,
+)
+def unified_skill_pipeline(
+    self,
+    *,
+    mode: str,
+    skill_release_id: str | None = None,
+    session_id: str | None = None,
+    tenant_id: str,
+    reason: str = '',
+    centrifugo_channel: str | None = None,
+    reuse_feedback: bool = False,
+) -> dict:
+    """Run one preview/eval pipeline. See preview_builder.pipeline.
+
+    Args:
+        mode (`str`):
+            Pipeline mode — ``'create'``, ``'evaluate'``, or ``'reuse'``.
+        skill_release_id (`str | None`, optional):
+            Target SkillRelease UUID. Required for ``evaluate`` / ``reuse``.
+        session_id (`str | None`, optional):
+            SkillCreatorSession UUID. Required for ``create``.
+        tenant_id (`str`):
+            Tenant identifier threaded through to the pipeline.
+        reason (`str`, optional):
+            Human-readable reason for this run (logged, not acted on).
+        centrifugo_channel (`str | None`, optional):
+            SSE channel name for real-time progress events.
+        reuse_feedback (`bool`, optional):
+            When ``True``, reuse the last-session feedback instead of
+            regenerating it from scratch.
+
+    Returns:
+        `dict`:
+            Result dict from ``run_pipeline`` (contains at minimum
+            ``status`` and ``preview_html_url``).
+    """
+    return run_preview_pipeline(
+        mode=mode,
+        skill_release_id=skill_release_id,
+        session_id=session_id,
+        tenant_id=tenant_id,
+        reason=reason,
+        centrifugo_channel=centrifugo_channel,
+        reuse_feedback=reuse_feedback,
+    )

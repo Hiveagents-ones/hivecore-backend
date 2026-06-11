@@ -16,6 +16,22 @@ from rest_framework import viewsets, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.decorators import action
+from rest_framework.pagination import PageNumberPagination
+
+
+class LargeListPagination(PageNumberPagination):
+    """Pagination allowing larger page sizes via ``?page_size=``.
+
+    The DRF default ``PageNumberPagination`` ignores ``?page_size=`` unless
+    ``page_size_query_param`` is set, silently truncating to the global
+    PAGE_SIZE (20). A single execution round can produce 60+ artifacts, so
+    the delivery page's file tree / source tab would only ever show the
+    first 20 files. This class lets the client raise the page size.
+    """
+
+    page_size = 100
+    page_size_query_param = "page_size"
+    max_page_size = 500
 
 from tenants.mixins import TenantQuerySetMixin
 from observability.views import IsAuthenticatedOrAPIKey
@@ -390,6 +406,9 @@ class ExecutionArtifactViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSe
 
     queryset = ExecutionArtifact.objects.all()
     permission_classes = [IsAuthenticatedOrAPIKey]
+    # Default DRF pagination truncates to 20; a round can have 60+ artifacts.
+    # This lets the delivery page request all of them via ?page_size=.
+    pagination_class = LargeListPagination
 
     def get_serializer_class(self):
         if self.action == 'list':
@@ -402,6 +421,12 @@ class ExecutionArtifactViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSe
         round_id = self.request.query_params.get('round')
         if round_id:
             qs = qs.filter(execution_round_id=round_id)
+        # Filter by file_path prefix — used by the Desk page so it can
+        # pick up acceptance reports without paging through every
+        # artifact in the round (a 7-agent round has 60+ deliverables).
+        file_path_prefix = self.request.query_params.get('file_path_prefix')
+        if file_path_prefix:
+            qs = qs.filter(file_path__startswith=file_path_prefix)
         return qs
 
     @extend_schema(tags=["交付物"], summary="交付物内容")
@@ -738,152 +763,6 @@ class ActiveExecutionsView(APIView):
         return Response(serializer.data)
 
 
-def _load_requirements_from_project(project):
-    """Load requirements from database via project's main_conversation.
-
-    Returns a list of dicts ``[{"id": ..., "content": ...}, ...]``
-    compatible with what ``suggest_agents_for_requirements`` expects,
-    or an empty list when the project has no persisted requirements.
-    """
-    from api.models import Requirement
-
-    conv = project.main_conversation
-    if not conv:
-        return []
-    qs = Requirement.objects.filter(
-        conversation=conv,
-        status='active',
-        type='requirement',
-    ).values('id', 'content')
-    return [{'id': str(r['id']), 'content': r['content']} for r in qs]
-
-
-@extend_schema(tags=["项目"], summary="推荐 Agent", methods=["POST"])
-class SuggestAgentsView(APIView):
-    """Suggest agents for project requirements using LLM.
-
-    POST /api/v1/projects/{id}/suggest-agents/
-    """
-
-    permission_classes = [IsAuthenticatedOrAPIKey]
-
-    def post(self, request, project_id):
-        from api.models import Project, Requirement
-        from .serializers import (
-            SuggestAgentsRequestSerializer,
-            SuggestAgentsResponseSerializer,
-        )
-        from .suggest_agents import suggest_agents_for_requirements
-
-        # Get project
-        project = get_object_or_404(Project, pk=project_id)
-        tenant = getattr(request, 'tenant', None)
-
-        # Verify tenant access
-        if tenant and project.tenant and project.tenant != tenant:
-            return Response(
-                {'error': 'Access denied'},
-                status=status.HTTP_403_FORBIDDEN
-            )
-
-        # Load requirements from database (primary source)
-        requirements = _load_requirements_from_project(project)
-
-        # Fallback to request body if database has none
-        if not requirements:
-            serializer = SuggestAgentsRequestSerializer(data=request.data)
-            if not serializer.is_valid():
-                return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-            requirements = serializer.validated_data['requirements']
-
-        if not requirements:
-            raise BusinessError(4990004, params={"field": "requirements"})
-
-        # Call LLM to suggest agents
-        try:
-            result = suggest_agents_for_requirements(requirements)
-        except ValueError as e:
-            raise BusinessError(4990004, params={"field": "requirements"}) from e
-        except RuntimeError as e:
-            raise BusinessError(5070002) from e
-
-        # Serialize response
-        response_serializer = SuggestAgentsResponseSerializer(data=result)
-        if not response_serializer.is_valid():
-            raise BusinessError(5070002)
-
-        return Response(response_serializer.validated_data, status=status.HTTP_200_OK)
-
-
-@extend_schema(tags=["项目"], summary="流式推荐 Agent", methods=["POST"])
-class SuggestAgentsStreamView(APIView):
-    """Trigger async agent suggestion via Celery + Centrifugo.
-
-    POST /api/v1/projects/{id}/suggest-agents-stream/
-
-    Returns 202 Accepted with a ``stream_id`` and ``channel`` that the
-    frontend uses to subscribe to Centrifugo for real-time progress events.
-    """
-
-    permission_classes = [IsAuthenticatedOrAPIKey]
-
-    def post(self, request, project_id):
-        from api.models import Project
-        from django.http import JsonResponse
-        from .serializers import SuggestAgentsRequestSerializer
-        from .tasks import suggest_agents_task
-
-        # Get project
-        project = get_object_or_404(Project, pk=project_id)
-        tenant = getattr(request, 'tenant', None)
-
-        # Verify tenant access
-        if tenant and project.tenant and project.tenant != tenant:
-            return Response(
-                {'error': 'Access denied'},
-                status=status.HTTP_403_FORBIDDEN,
-            )
-
-        # Load requirements from database (primary source)
-        requirements = _load_requirements_from_project(project)
-
-        # Fallback to request body if database has none
-        if not requirements:
-            serializer = SuggestAgentsRequestSerializer(data=request.data)
-            if not serializer.is_valid():
-                return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-            requirements = serializer.validated_data['requirements']
-
-        if not requirements:
-            raise BusinessError(4990004, params={"field": "requirements"})
-
-        stream_id = request.data.get('stream_id', '')
-
-        if not stream_id:
-            import uuid as _uuid
-            stream_id = str(_uuid.uuid4())
-
-        from observability.centrifugo import make_channel
-        channel = make_channel("suggest", str(project_id), stream_id)
-
-        user_id = str(request.user.pk) if request.user and request.user.is_authenticated else ''
-        tenant_id = str(tenant.pk) if tenant else ''
-
-        # Dispatch Celery task
-        suggest_agents_task.delay(
-            project_id=project_id,
-            requirements=requirements,
-            stream_id=stream_id,
-            user_id=user_id,
-            tenant_id=tenant_id,
-        )
-
-        return JsonResponse(
-            {'stream_id': stream_id, 'channel': channel},
-            status=202,
-        )
-
-
 @extend_schema(tags=["Agent 管理"], summary="批量生成 Agent 头像", methods=["POST"])
 class GenerateAvatarsView(APIView):
     """Generate avatars for agents using MiniMax image-01.
@@ -943,111 +822,6 @@ class GenerateAvatarsView(APIView):
             raise BusinessError(5070002)
 
         return Response(response_serializer.validated_data, status=status.HTTP_200_OK)
-
-
-@extend_schema(tags=["项目"], summary="Agent 排名评分", methods=["POST"])
-class RankAgentsView(APIView):
-    """Rank agents for a role based on score.
-
-    POST /api/v1/projects/{id}/rank-agents/
-    """
-
-    permission_classes = [IsAuthenticatedOrAPIKey]
-
-    def post(self, request, project_id):
-        from api.models import Project, Agent
-        from .serializers import (
-            RankAgentsRequestSerializer,
-            RankAgentsResponseSerializer,
-        )
-        from .suggest_agents import _compute_library_agent_score
-
-        # Get project
-        project = get_object_or_404(Project, pk=project_id)
-        tenant = getattr(request, 'tenant', None)
-
-        # Verify tenant access
-        if tenant and project.tenant and project.tenant != tenant:
-            return Response(
-                {'error': 'Access denied'},
-                status=status.HTTP_403_FORBIDDEN
-            )
-
-        # Validate input
-        serializer = RankAgentsRequestSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-        role = serializer.validated_data['role']
-        tags = serializer.validated_data.get('tags', [])
-        domains = serializer.validated_data.get('domains', [])
-        metaso_spec = serializer.validated_data.get('metaso_spec')
-        offset = serializer.validated_data.get('offset', 0)
-        limit = serializer.validated_data.get('limit', 3)
-
-        # Get all library agents and compute scores
-        candidates = []
-        agents = Agent.objects.all()
-
-        for agent in agents:
-            score = _compute_library_agent_score(agent, role, tags, domains)
-            if score >= 0.10:  # min_fit_threshold
-                candidates.append({
-                    'agent_id': str(agent.id),
-                    'is_metaso': False,
-                    'name': agent.name,
-                    'avatar': agent.avatar or '',
-                    'duty': agent.duty or '',
-                    'detail': agent.detail or '',
-                    'cost_per_min': float(agent.cost_per_min),
-                    'total_score': score,
-                    's_base_score': 0.5,  # Default base score
-                    'requirement_fit_score': score,
-                })
-
-        # Add Metaso agent if provided
-        if metaso_spec:
-            metaso_score = metaso_spec.get('estimated_score', 0.50)
-            candidates.append({
-                'agent_id': metaso_spec['agent_id'],
-                'is_metaso': True,
-                'name': metaso_spec['name'],
-                'avatar': '',  # Metaso agents don't have avatars yet
-                'duty': role,
-                'detail': metaso_spec['description'],
-                'cost_per_min': 0.0,  # TBD
-                'total_score': metaso_score,
-                's_base_score': 0.50,
-                'requirement_fit_score': metaso_score,
-            })
-
-        # Sort by total_score descending
-        candidates.sort(key=lambda x: x['total_score'], reverse=True)
-
-        # Apply pagination
-        total_count = len(candidates)
-        paginated = candidates[offset:offset + limit]
-        has_more = offset + limit < total_count
-
-        # Check if remaining candidates are below threshold
-        threshold_reached = False
-        if has_more and offset + limit < total_count:
-            next_candidate = candidates[offset + limit]
-            if next_candidate['total_score'] < 0.10:
-                threshold_reached = True
-
-        response_data = {
-            'candidates': paginated,
-            'has_more': has_more,
-            'threshold_reached': threshold_reached,
-        }
-
-        response_serializer = RankAgentsResponseSerializer(data=response_data)
-        if not response_serializer.is_valid():
-            raise BusinessError(5070002)
-
-        return Response(response_serializer.validated_data, status=status.HTTP_200_OK)
-
 
 def _infer_template_from_name(name: str) -> str:
     """Infer an Agent.template from the agent's display name.
@@ -2157,6 +1931,48 @@ def _ingest_observability_jsonl(
 
         records.append(TimelineEvent(**kwargs))
 
+        # Dual-write: ingest into REST snapshot tables so RoundTable history
+        # views (after round completes) can replay the conversation/thinking
+        # streams without relying on SSE-only Centrifugo retention.
+        try:
+            from observability.pubsub import (
+                _save_agent_thinking,
+                _save_agent_collaboration,
+                _save_agent_task_item,
+            )
+            if sse_type == "agent_thinking":
+                _save_agent_thinking(
+                    project_id=int(project_id),
+                    agent_name=data.get("agent_name", ""),
+                    content=data.get("thinking_content", "") or message,
+                    event_type=data.get("thinking_type", "reasoning"),
+                )
+            elif sse_type == "collaboration_message":
+                _save_agent_collaboration(
+                    project_id=int(project_id),
+                    agent_name=data.get("sender_agent_id", "")
+                    or data.get("agent_name", ""),
+                    content=data.get("content", "") or message,
+                    event_type=data.get("msg_type", "broadcast"),
+                )
+            elif sse_type in ("task_board_updated", "task_board"):
+                for t in (data.get("tasks") or []):
+                    _save_agent_task_item(
+                        project_id=int(project_id),
+                        agent_name=data.get("agent_name", ""),
+                        task_content=t.get("description", "")
+                        if isinstance(t, dict) else str(t),
+                        phase=(t.get("status") if isinstance(t, dict) else "pending"),
+                        progress_percent=100 if (
+                            isinstance(t, dict)
+                            and t.get("status") == "completed"
+                        ) else 0,
+                    )
+        except Exception:
+            # Snapshot dual-write is best-effort; TimelineEvent is the
+            # source of truth and already enqueued above.
+            pass
+
     if not records:
         return 0
 
@@ -2347,7 +2163,26 @@ class OrchestratorCallbackView(APIView):
             # Skip delete if container is in standby (KEEP_ALIVE=1) — lets
             # POST /re-accept work on failed rounds.
             if not self._container_in_standby(ecs_context):
-                self._delete_eci_container(container_group_id)
+                import os as _os
+                try:
+                    keep_minutes = int(
+                        _os.environ.get("KEEP_FAILED_CONTAINER_MINUTES", "0")
+                    )
+                except ValueError:
+                    keep_minutes = 0
+                if keep_minutes > 0:
+                    from execution.tasks import delete_eci_container_delayed
+                    delete_eci_container_delayed.apply_async(
+                        args=[container_group_id],
+                        countdown=keep_minutes * 60,
+                    )
+                    logger.info(
+                        "[OrchestratorCallback] Scheduled delete of %s in %dm "
+                        "(KEEP_FAILED_CONTAINER_MINUTES)",
+                        container_group_id, keep_minutes,
+                    )
+                else:
+                    self._delete_eci_container(container_group_id)
             else:
                 logger.info(
                     "[OrchestratorCallback] Container %s in standby, "
@@ -2708,6 +2543,23 @@ class ExecutionTopologyView(APIView):
             topo_state = (progress_obj.topology_state or {}) if progress_obj else {}
         except ExecutionProgress.DoesNotExist:
             topo_state = {}
+
+        # ContainerOrchestrator rounds write a complete topology snapshot
+        # via IngestTimelineView (event_type=topology_init / topology_update).
+        # When present, return it as-is — the snapshot is already in the
+        # response shape consumers expect, and bypasses the legacy
+        # ``task_graph_state`` derivation that ContainerOrchestrator never
+        # populates.
+        snapshot = topo_state.get('snapshot')
+        if isinstance(snapshot, dict) and snapshot.get('pipeline'):
+            response = dict(snapshot)
+            # Override metadata fields with current DB state so a stale
+            # snapshot doesn't misreport round-level status.
+            response['execution_round_id'] = str(er.id)
+            response['round_number'] = er.round_number
+            response['max_rounds'] = (er.options or {}).get('max_rounds', 99)
+            response['status'] = er.status
+            return Response(response)
 
         node_states = topo_state.get('nodes', {})
 

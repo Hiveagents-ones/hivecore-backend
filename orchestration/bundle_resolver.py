@@ -8,8 +8,13 @@ Priority order:
 
 1. **Per-round pin** — ``ExecutionRound.bundle_version`` is non-empty and
    matches a ``BundleRelease.version``. Used by fire-and-forget tests.
-2. **Current production** — ``BundleRelease.objects.filter(tier='production',
-   is_current=True)``.
+2. **Current bundle in the deploy tier** — ``BundleRelease.objects.filter(
+   tier=<deploy_tier>, is_current=True)`` where ``<deploy_tier>`` is read
+   from the ``BUNDLE_DEFAULT_TIER`` env var (defaults to ``production``).
+   Staging ECS sets ``BUNDLE_DEFAULT_TIER=beta`` so that
+   ``push_code_staging.sh --promote`` (which sets ``tier=beta,
+   is_current=True``) actually takes effect without manual per-round pins
+   or a DB-side ``tier=production`` hack.
 3. **Legacy env fallback** — ``os.environ.get('CODE_BUNDLE_URL', '')``.
    Kept temporarily so day-zero deploys with unseeded DB still work.
 4. **Empty string** — container falls back to image default.
@@ -45,6 +50,14 @@ def resolve_bundle_url(execution_round_id: str) -> str:
     # for callers that import this module before Django is ready.
     from execution.models import BundleRelease, ExecutionRound
 
+    # The tier resolver should look at for ``is_current=True``.
+    # ``BUNDLE_DEFAULT_TIER`` env var, default ``production`` so prod
+    # behavior is unchanged. Staging ECS sets it to ``beta``.
+    deploy_tier = os.environ.get(
+        'BUNDLE_DEFAULT_TIER',
+        BundleRelease.Tier.PRODUCTION,
+    ).strip() or BundleRelease.Tier.PRODUCTION
+
     # 1. Per-round pin
     try:
         er = ExecutionRound.objects.only('bundle_version').get(
@@ -53,8 +66,8 @@ def resolve_bundle_url(execution_round_id: str) -> str:
     except ExecutionRound.DoesNotExist:
         logger.warning(
             'resolve_bundle_url: round %s not found, '
-            'falling back to production tier',
-            execution_round_id,
+            'falling back to tier=%s',
+            execution_round_id, deploy_tier,
         )
         er = None
 
@@ -71,26 +84,27 @@ def resolve_bundle_url(execution_round_id: str) -> str:
         except BundleRelease.DoesNotExist:
             logger.warning(
                 'Round %s pins bundle_version=%s but no such release; '
-                'falling back to production tier',
-                execution_round_id, er.bundle_version,
+                'falling back to tier=%s',
+                execution_round_id, er.bundle_version, deploy_tier,
             )
 
-    # 2. Current production
+    # 2. Current bundle within the deploy tier
     try:
         release = (
             BundleRelease.objects
             .only('url', 'version')
-            .get(tier=BundleRelease.Tier.PRODUCTION, is_current=True)
+            .get(tier=deploy_tier, is_current=True)
         )
         logger.debug(
-            'Round %s using current production bundle %s',
-            execution_round_id, release.version,
+            'Round %s using current %s bundle %s',
+            execution_round_id, deploy_tier, release.version,
         )
         return release.url
     except BundleRelease.DoesNotExist:
         logger.warning(
-            'No current production BundleRelease registered; '
+            'No current BundleRelease registered for tier=%s; '
             'falling back to env CODE_BUNDLE_URL',
+            deploy_tier,
         )
     except Exception as exc:  # pragma: no cover — defensive
         logger.warning(

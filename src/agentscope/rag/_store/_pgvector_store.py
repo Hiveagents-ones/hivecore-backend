@@ -67,6 +67,7 @@ class PgVectorStore(VDBStoreBase):
         content TEXT NOT NULL,
         embedding vector({dimensions}) NOT NULL,
         metadata JSONB DEFAULT '{{}}',
+        tenant_id BIGINT DEFAULT NULL,
         created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
         updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
         UNIQUE (collection_name, doc_id, chunk_id)

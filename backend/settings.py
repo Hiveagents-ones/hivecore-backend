@@ -274,11 +274,41 @@ if not VECTOR_DATABASE_URL:
         "VECTOR_DATABASE_URL not configured. Metaso agent knowledge bases will be disabled."
     )
 
+# ---------------------------------------------------------------------------
+# Phase B Track C feature flags (skill dedup + quality evaluation)
+# ---------------------------------------------------------------------------
+
+SKILL_DEDUP_ENABLED = os.environ.get('SKILL_DEDUP_ENABLED', 'true').lower() != 'false'
+"""When False, skip the semantic dedup pipeline in views_skill_creator
+(falls back to P-G.5 P1 name-uniqueness only). Switch to roll back
+fast without code revert."""
+
+SKILL_EVALUATION_ENABLED = (
+    os.environ.get('SKILL_EVALUATION_ENABLED', 'true').lower() != 'false'
+)
+"""When False, do not enqueue evaluate_skill_release_task on create.
+SkillRelease stays in experimental tier indefinitely; operator can
+promote manually."""
+
+COMPOSER_FULL_ASSEMBLY = (
+    os.environ.get('COMPOSER_FULL_ASSEMBLY', 'true').lower() != 'false'
+)
+"""When True (default), Composer.assemble dispatches all 8 skill categories
+including tools / gates / memory / collaboration. Set False to fall back
+to 阶段 1 behavior."""
+
 # SiliconFlow Embedding Model for Agent Profile vectorization
 SILICONFLOW_EMBEDDING_MODEL = os.environ.get(
     'SILICONFLOW_EMBEDDING_MODEL',
     os.environ.get('SILICONFLOW_EMBED_MODEL', 'BAAI/bge-large-zh-v1.5'),
 )
+
+# Wildcard subdomain Caddy reverse-proxies to ECI container previews.
+# Production: ones.yisuitec.com (matches existing prod Caddy + cert).
+# Staging: previewtest.yisuitec.com (set via env in staging/.env).
+# Used by ``PreviewSession.preview_url`` and the Caddyfile generator in
+# ``execution.preview_tasks``. A single env var keeps the two in sync.
+PREVIEW_DOMAIN = os.environ.get('PREVIEW_DOMAIN', 'ones.yisuitec.com').strip()
 
 
 # Password validation
@@ -489,11 +519,12 @@ CELERY_TASK_ROUTES = {
     'api.tasks.chat_tasks.*': {'queue': f'{_QUEUE_PREFIX}chat'},
     'api.tasks.memory_tasks.*': {'queue': f'{_QUEUE_PREFIX}chat'},
     'api.tasks.image_gen_tasks.*': {'queue': f'{_QUEUE_PREFIX}image_gen'},
-    'execution.tasks.suggest_agents_task': {'queue': f'{_QUEUE_PREFIX}chat'},
     'orchestration.tasks.relay_redis_centrifugo_task': {'queue': f'{_QUEUE_PREFIX}chat'},
     'orchestration.tasks.check_stale_executions': {'queue': f'{_QUEUE_PREFIX}chat'},
     # Execution tasks use dedicated prefork worker to avoid gevent+asyncio conflict
     'orchestration.tasks.execute_project_a2a': {'queue': f'{_QUEUE_PREFIX}execution'},
+    # Preview-build worker — skill-creator Claude Code subprocess (threads pool)
+    'orchestration.unified_skill_pipeline': {'queue': 'preview-build'},
 }
 
 # Periodic tasks (Celery Beat)
@@ -517,6 +548,13 @@ CENTRIFUGO_WS_URL = os.environ.get('CENTRIFUGO_WS_URL', '')  # wss://mainapi.yis
 # Staging channels: "staging.sse:xxx", "staging.execution:xxx"
 # Production channels: "sse:xxx", "execution:xxx" (no prefix)
 CENTRIFUGO_CHANNEL_PREFIX = f'{HIVECORE_ENV}.' if HIVECORE_ENV != 'production' else ''
+
+# VAPID keys for Web Push (P-G.4 Task 6). Generate with `vapid --gen`.
+# Used by observability.notifications._send_webpush — empty values
+# disable Web Push gracefully (the fan-out logs and skips).
+VAPID_PUBLIC_KEY = os.environ.get('VAPID_PUBLIC_KEY', '')
+VAPID_PRIVATE_KEY = os.environ.get('VAPID_PRIVATE_KEY', '')
+VAPID_CONTACT_EMAIL = os.environ.get('VAPID_CONTACT_EMAIL', '')
 
 # Redis SSL configuration for AWS ElastiCache
 if REDIS_URL and REDIS_URL.startswith('rediss://'):
@@ -572,6 +610,12 @@ CELERY_BEAT_SCHEDULE = {
     'send-expiry-reminders': {
         'task': 'tenants.tasks.send_expiry_reminders',
         'schedule': crontab(hour=9, minute=0),
+    },
+    # Roll up yesterday's SkillAdoptionRecord into SkillDailyMetric
+    # (Roadmap §3.3 G3 cold-start D4)
+    'daily-skill-evaluation': {
+        'task': 'orchestration.tasks.daily_skill_evaluation_task',
+        'schedule': crontab(hour=3, minute=0),  # 03:00 daily
     },
 }
 

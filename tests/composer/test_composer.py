@@ -42,7 +42,8 @@ def test_assemble_persona_workflow_knowledge_concatenation(reg: SkillRegistry):
 def test_assemble_unknown_skill_warns(reg: SkillRegistry):
     composer = Composer(registry=reg, builtin_skills={})
     out = composer.assemble(Preset(BodyTier.WORKSHOP, ["missing"], role="dev"))
-    assert any("missing" in w for w in out.warnings)
+    # warnings 现在是 ConflictWarning 实例（阶段 2 G6）
+    assert any("missing" in getattr(w, "message", str(w)) for w in out.warnings)
 
 
 def test_assemble_role_substitution(reg: SkillRegistry):

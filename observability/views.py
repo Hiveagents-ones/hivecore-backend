@@ -363,7 +363,69 @@ class IngestTimelineView(APIView):
             metadata=data.get('metadata', {}),
         )
 
-        # Publish SSE event
+        # Dual-write: snapshot tables (AgentThinking / AgentCollaboration /
+        # AgentTaskItem) so the RoundTable REST view doesn't have to read
+        # raw TimelineEvent. This is the SAME write that
+        # `_ingest_observability_jsonl` does at round-end, but here it
+        # runs per-event so live state stays current during the round.
+        try:
+            self._dual_write_snapshot(
+                event_type=event.event_type,
+                project_id_str=data.get('project_id', ''),
+                agent_id=data.get('agent_id', ''),
+                message=friendly_message or raw_message,
+                metadata=data.get('metadata', {}),
+            )
+        except Exception as exc:
+            logger.debug(
+                "[IngestTimeline] snapshot dual-write failed: %s", exc,
+            )
+
+        # Publish SSE event(s).
+        #
+        # Historical behavior collapsed every ingested timeline event into a
+        # single ``type=timeline`` SSE on the tenant-only channel. That meant
+        # the frontend's ``execution:{round_id}`` subscription (where
+        # useRoundTableData listens) never saw ``task_board_updated`` or
+        # ``topology_update`` events even though the ECI orchestrator dual-
+        # writes them through this endpoint on every task lifecycle step. The
+        # WorkSpace task board sat at 0/0/0 the entire round because the only
+        # SSE that could trigger ``setTaskItems`` refetch was being dropped on
+        # the floor. See ``feedback_eci_bundle_deploy`` for the broader
+        # ECS-vs-ECI runtime split.
+        execution_round_id = (
+            data.get('execution_round_id')
+            or (data.get('metadata') or {}).get('execution_round_id')
+            or ''
+        )
+        project_id = data.get('project_id') or ''
+        sse_payload = {
+            **(data.get('metadata') or {}),
+            'agent_id': event.agentscope_agent_id,
+            'node_id': event.node_id,
+            'message': event.message,
+        }
+        try:
+            from observability.pubsub import publish_event
+            # Forward as the actual event_type so the frontend handlers
+            # (task_board_updated / topology_update / decision / ...) fire on
+            # the execution-scoped channel they already listen to.
+            publish_event(
+                tenant_id=str(tenant.id),
+                event_type=event.event_type,
+                data=sse_payload,
+                project_id=project_id or None,
+                execution_round_id=execution_round_id or None,
+            )
+        except Exception as exc:
+            logger.debug(
+                "[IngestTimeline] failed to forward as %s event: %s",
+                event.event_type, exc,
+            )
+
+        # Keep the legacy generic ``timeline`` SSE for any consumer that
+        # was depending on the catch-all stream. New code should subscribe
+        # to the specific event_type emitted above.
         self._publish_sse(tenant, 'timeline', {
             'event_type': event.event_type,
             'agent_id': event.agentscope_agent_id,
@@ -371,6 +433,161 @@ class IngestTimelineView(APIView):
         })
 
         return Response({'status': 'ok', 'id': str(event.id)}, status=status.HTTP_201_CREATED)
+
+    def _dual_write_snapshot(
+        self,
+        event_type: str,
+        project_id_str: str,
+        agent_id: str,
+        message: str,
+        metadata: dict,
+    ) -> None:
+        """Route TimelineEvent into AgentThinking / AgentCollaboration /
+        AgentTaskItem based on event_type.
+
+        ``agent_id`` may legitimately be empty for collaboration-style events
+        (the sender ID lives in ``metadata.sender_agent_id`` instead) — the
+        per-branch logic handles that. Only ``project_id_str`` is mandatory.
+        """
+        if not project_id_str:
+            return
+        try:
+            project_id = int(project_id_str)
+        except (TypeError, ValueError):
+            return
+
+        from observability.pubsub import (
+            _save_agent_thinking,
+            _save_agent_collaboration,
+            _save_agent_task_item,
+            _save_project_decision,
+            _save_topology_snapshot,
+            _apply_topology_update,
+            _save_execution_phase,
+        )
+
+        if event_type in ("agent_thinking", "thinking"):
+            agent_name = agent_id or metadata.get("agent_name") or ""
+            if not agent_name:
+                return
+            content = (
+                metadata.get("thinking_content")
+                or metadata.get("content")
+                or message
+            )
+            _save_agent_thinking(
+                project_id=project_id,
+                agent_name=agent_name,
+                content=content or "",
+                event_type=metadata.get("thinking_type", "reasoning"),
+            )
+        elif event_type in ("collaboration_message", "artifact_shared"):
+            sender = metadata.get("sender_agent_id") or agent_id
+            if not sender:
+                return
+            content = metadata.get("content") or message or ""
+            _save_agent_collaboration(
+                project_id=project_id,
+                agent_name=sender,
+                content=content,
+                event_type=metadata.get("msg_type", "broadcast"),
+                inner_round_number=int(
+                    metadata.get("inner_round_number") or 1
+                ),
+            )
+        elif event_type in ("task_board", "task_board_updated"):
+            tasks = metadata.get("tasks") or []
+            agent_name = agent_id or metadata.get("agent_name") or ""
+            if not agent_name:
+                return
+            inner_round = int(metadata.get("inner_round_number") or 1)
+            for t in tasks:
+                if not isinstance(t, dict):
+                    continue
+                raw_status = (t.get("status") or "pending").lower()
+                progress = t.get("progress")
+                if progress is None:
+                    progress = (
+                        100 if raw_status == "completed"
+                        else 50 if raw_status in ("in_progress", "running") else 0
+                    )
+                _save_agent_task_item(
+                    project_id=project_id,
+                    agent_name=agent_name,
+                    task_content=t.get("description", ""),
+                    phase=raw_status,
+                    progress_percent=int(progress),
+                    duration_minutes=t.get("duration_minutes"),
+                    started_at=t.get("started_at"),
+                    completed_at=t.get("completed_at"),
+                    task_uid=t.get("task_uid"),
+                    inner_round_number=inner_round,
+                )
+        elif event_type in ("agent_start", "agent_started"):
+            # Treat the agent-start "task" as a thinking-style first message
+            # so the agent card has at least one entry before real thoughts arrive.
+            agent_name = agent_id or metadata.get("agent_name") or ""
+            if not agent_name:
+                return
+            task = metadata.get("task") or message
+            if task:
+                _save_agent_thinking(
+                    project_id=project_id,
+                    agent_name=agent_name,
+                    content=str(task)[:2000],
+                    event_type="task_received",
+                )
+        elif event_type == "decision":
+            # R2/R3 圆桌共识产出的决策。metadata 形状:
+            #   {category, key, value, description?, round_index?,
+            #    execution_round_id?, made_by_agent_name?}
+            _save_project_decision(
+                project_id=project_id,
+                category=metadata.get("category", ""),
+                key=metadata.get("key", ""),
+                value=metadata.get("value", "") or message or "",
+                description=metadata.get("description", ""),
+                made_by_agent_name=(
+                    metadata.get("made_by_agent_name") or agent_id
+                ),
+                round_index=int(metadata.get("round_index", 0) or 0),
+                execution_round_id=metadata.get("execution_round_id"),
+            )
+        elif event_type == "topology_init":
+            # ContainerOrchestrator pushes its built topology snapshot
+            # (pipeline + requirements + edges + progress) here so the
+            # REST endpoint can serve it without rebuilding from the
+            # legacy ``task_graph_state`` field (which the new orchestrator
+            # never populates). Stored under
+            # ``ExecutionProgress.topology_state['snapshot']``;
+            # ``ExecutionTopologyView`` prefers this when present.
+            _save_topology_snapshot(
+                execution_round_id=metadata.get("execution_round_id"),
+                snapshot=metadata.get("snapshot") or {},
+            )
+        elif event_type == "topology_update":
+            # Incremental node state update — apply to the cached snapshot
+            # in-place so subsequent REST reads reflect the latest status
+            # without waiting for a full re-init.
+            _apply_topology_update(
+                execution_round_id=metadata.get("execution_round_id"),
+                update=metadata.get("update") or {},
+                progress=metadata.get("progress"),
+            )
+        elif event_type == "execution_progress":
+            # ContainerOrchestrator emits on_progress(phase=...) at every
+            # round-table phase transition (consensus_r1...r5) and execution
+            # phase change (executing / merging / uploading / acceptance).
+            # Persist the latest phase so the V2 RoundTable page can show
+            # the right stage without depending on the transient SSE buffer.
+            _save_execution_phase(
+                execution_round_id=metadata.get("execution_round_id"),
+                phase=metadata.get("phase") or "",
+                current_agent=metadata.get("current_agent") or "",
+                current_task=metadata.get("current_task") or "",
+                progress_percent=metadata.get("progress_percent"),
+                inner_round_number=metadata.get("inner_round_number"),
+            )
 
     def _publish_sse(self, tenant, event_type, data):
         try:

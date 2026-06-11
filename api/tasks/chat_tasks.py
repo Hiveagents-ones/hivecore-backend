@@ -414,6 +414,76 @@ def _run_parallel_chat(
         })
 
 
+def _estimate_and_publish_team(
+    *,
+    pub,
+    requirements_created: list[dict],
+    requirements_updated: list[dict],
+    project,
+    conversation_id: int,
+) -> None:
+    """Estimate team composition and publish ``team_estimate_*`` SSE events.
+
+    Runs the in-stream team estimator over the freshly-saved requirements,
+    publishes ``team_estimate_start`` / ``role_estimate`` (one per role) /
+    ``team_estimate_end`` so the frontend 团队 tab can render the role
+    breakdown, and persists the estimated roles to ``project.team_plan`` for
+    the later ``confirm_team`` flow. Mirrors the legacy serial path (the
+    ``chat_stream_task`` ``requirements_final`` branch); parallel mode used to
+    skip this, leaving the 团队 tab without data.
+
+    Best-effort: any failure degrades to an empty ``team_estimate_end`` and is
+    never propagated, so the surrounding chat ``done`` event is never blocked
+    (a raised exception would make ``_run_parallel_chat`` emit a degraded done
+    with empty requirements).
+
+    Args:
+        pub (`Callable[[str, dict], None]`):
+            Centrifugo publish helper bound to the chat channel.
+        requirements_created (`list[dict]`):
+            Newly created requirement rows; each carries ``id`` / ``content``.
+        requirements_updated (`list[dict]`):
+            Updated requirement rows; each carries ``id`` / ``content``.
+        project (`Project | None`):
+            The conversation's project; ``team_plan`` is written when present.
+        conversation_id (`int`):
+            Conversation id, for logging only.
+
+    Returns:
+        `None`
+    """
+    try:
+        from api.team_estimator import estimate_team
+
+        pub('team_estimate_start', {'message': 'Estimating team composition...'})
+
+        all_saved = requirements_created + requirements_updated
+        estimator_input = [
+            {"id": r['id'], "content": r['content']}
+            for r in all_saved
+            if isinstance(r, dict) and r.get('id') is not None and r.get('content')
+        ]
+        estimate = estimate_team(estimator_input) if estimator_input else {"roles": [], "error": ""}
+        roles = estimate.get('roles', []) or []
+
+        for idx, role in enumerate(roles):
+            pub('role_estimate', {'role': role, 'index': idx, 'total': len(roles)})
+
+        if project is not None:
+            project.team_plan = roles
+            project.save(update_fields=['team_plan', 'updated_at'])
+
+        pub('team_estimate_end', {
+            'role_count': len(roles),
+            'error': estimate.get('error', ''),
+        })
+    except Exception as exc:  # best-effort: must never block the chat done event
+        logger.warning(
+            "[parallel_chat] team estimate failed (conv=%d): %s", conversation_id, exc,
+        )
+        pub('team_estimate_end', {'role_count': 0, 'error': str(exc)})
+
+
 def _post_parallel_chat(
     *,
     conversation,
@@ -638,6 +708,18 @@ def _post_parallel_chat(
         conversation_id,
     )
 
+    # ── Estimate team + persist team_plan (feeds the 团队 tab) ─────
+    # Parallel mode previously skipped team estimation (it lived only in the
+    # legacy serial requirements_final branch), so the frontend 团队 tab never
+    # received data. Must run BEFORE `done` (frontend closes the stream on done).
+    _estimate_and_publish_team(
+        pub=pub,
+        requirements_created=requirements_created,
+        requirements_updated=requirements_updated,
+        project=project,
+        conversation_id=conversation_id,
+    )
+
     # ── Publish feature_decisions BEFORE done (frontend closes stream on done) ──
     decisions = req_result.get("decisions", {})
     if decisions:
@@ -711,6 +793,11 @@ def _post_parallel_chat(
                 conversation.save(update_fields=['project'])
                 project.main_conversation = conversation
                 project.save(update_fields=['main_conversation'])
+                # Notify frontend so HomePage projectId state can update
+                pub('project_attached', {
+                    'project_id': project.id,
+                    'name': project.name,
+                })
 
             if session_id_design:
                 from api.services.design.tools import (
@@ -1100,6 +1187,44 @@ def chat_stream_task(
                     len(_requirements_created), len(_requirements_updated), conversation_id,
                 )
 
+                # ── new: estimate team and pub three events ──
+                from api.team_estimator import estimate_team
+                from api.models import Project
+
+                pub('team_estimate_start', {
+                    'message': 'Estimating team composition...',
+                })
+
+                all_saved = _requirements_created + _requirements_updated
+                estimator_input = [
+                    {"id": r['id'], "content": r['content']}
+                    for r in all_saved
+                ]
+                if estimator_input:
+                    estimate = estimate_team(estimator_input)
+                else:
+                    estimate = {"roles": [], "error": ""}
+                roles = estimate.get('roles', [])
+
+                for idx, role in enumerate(roles):
+                    pub('role_estimate', {
+                        'role': role,
+                        'index': idx,
+                        'total': len(roles),
+                    })
+
+                team_project = Project.objects.filter(
+                    main_conversation=conversation,
+                ).first()
+                if team_project is not None:
+                    team_project.team_plan = roles
+                    team_project.save(update_fields=['team_plan', 'updated_at'])
+
+                pub('team_estimate_end', {
+                    'role_count': len(roles),
+                    'error': estimate.get('error', ''),
+                })
+
             elif event['type'] == 'done':
                 t_stream_done = time.monotonic()
                 logger.info(
@@ -1322,6 +1447,11 @@ def chat_stream_task(
                             conversation.save(update_fields=['project'])
                             project.main_conversation = conversation
                             project.save(update_fields=['main_conversation'])
+                            # Notify frontend so HomePage projectId state can update
+                            pub('project_attached', {
+                                'project_id': project.id,
+                                'name': project.name,
+                            })
 
                         # If task is running, write pending modification instead of new task
                         if session_id:
@@ -1459,6 +1589,11 @@ def _handle_design_prototype(
             project.main_conversation = conversation
             project.save(update_fields=['main_conversation'])
             logger.info("[chat_task] Created project %s", project.id)
+            # Notify frontend so HomePage projectId state can update
+            pub('project_attached', {
+                'project_id': project.id,
+                'name': project.name,
+            })
 
             # Back-fill artifact_type and deployment_topology from assessment
             # (they were extracted before project existed)

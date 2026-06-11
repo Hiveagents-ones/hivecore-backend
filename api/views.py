@@ -4,11 +4,30 @@ HiveCore API Views
 ViewSets and API views for the HiveCore system.
 """
 
+import json
+import logging
+
 from drf_spectacular.utils import extend_schema, extend_schema_view
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
+
+
+class LargeListPagination(PageNumberPagination):
+    """Pagination that respects ``page_size`` query param (default 100, cap 500).
+
+    Used by list endpoints whose rows can exceed the global DRF default of 20
+    (e.g. AgentTaskItem when fix_round emits many adversarial plan-critique
+    board rows alongside the user-visible tasks).
+    """
+
+    page_size = 100
+    page_size_query_param = "page_size"
+    max_page_size = 500
+
+logger = logging.getLogger(__name__)
 
 from core._exceptions import BusinessError
 from tenants.mixins import TenantQuerySetMixin, ProjectTenantQuerySetMixin
@@ -328,88 +347,66 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
     def team(self, request, pk=None):
         """Get all team members for a specific project.
 
-        Auto-initializes team from available agents if project has no members.
+        Returns an empty list when the project has no TeamMembers — the
+        caller should send the project through the team-estimator +
+        ``confirm_team`` flow to seed members. Auto-seeding from
+        ``Agent.objects.all()[:6]`` used to live here but it was an
+        unscoped fallback that pulled the first 6 rows across all
+        tenants, so staging projects ended up with 5/6 agents owned by
+        other tenants (see proj#134 audit). The persona-as-subagent
+        direction makes per-project Agent rows obsolete entirely; until
+        that migration lands, an empty round-table page is still better
+        than cross-tenant leakage.
         """
         project = self.get_object()
-
-        # Auto-initialize team if empty
-        if not project.team_members.exists():
-            self._init_team_members(project)
-
         members = project.team_members.all()
         serializer = TeamMemberSerializer(members, many=True)
         return Response(serializer.data)
 
-    def _init_team_members(self, project):
-        """Initialize team members from available agents."""
-        agents = Agent.objects.all()[:6]
-        for agent in agents:
-            TeamMember.objects.create(
-                project=project,
-                agent=agent,
-                role=agent.duty or agent.name,
-                status='Await',
-                time_spent='0mins',
-                cost=0,
-                progress=0,
-                progress_total=100,
-            )
-        project.member_count = project.team_members.count()
-        project.save(update_fields=['member_count'])
-
     @extend_schema(
-        summary="初始化项目团队",
-        description="若项目尚无团队成员，则从可用 Agent 中创建默认团队成员。",
+        summary="初始化项目团队(已弃用)",
+        description=(
+            "历史接口。从 Agent 表自动 seed 团队的逻辑会跨 tenant 拉数据,"
+            "已撤回(详见 proj#134 审计)。请改走 team-estimator + "
+            "confirm_team 流程。空团队会返回 200 + 空列表;已有团队照旧。"
+        ),
         tags=["项目"],
+        deprecated=True,
         responses={200: TeamMemberSerializer(many=True)},
     )
     @action(detail=True, methods=["post"])
     def init_team(self, request, pk=None):
-        """Initialize team members for a project if not already present.
+        """Deprecated no-op.
 
-        This creates default team members from available agents.
-        Useful for projects created before the auto-team feature.
+        Returns the project's current TeamMembers (possibly empty) without
+        seeding anything. Auto-seed from ``Agent.objects.all()[:6]`` was
+        removed because it pulled cross-tenant rows; persona-as-subagent
+        will replace per-project Agent instances entirely.
         """
         project = self.get_object()
-
-        # Check if project already has team members
-        if project.team_members.exists():
-            members = project.team_members.all()
-            serializer = TeamMemberSerializer(members, many=True)
-            return Response({
-                "message": "Team already initialized",
-                "members": serializer.data,
-            })
-
-        # Initialize team using helper method
-        self._init_team_members(project)
-
         members = project.team_members.all()
         serializer = TeamMemberSerializer(members, many=True)
         return Response({
-            "message": f"Team initialized with {members.count()} members",
+            "message": (
+                "init_team is deprecated; use the team-estimator + "
+                "confirm_team flow. Returning current team as-is."
+            ),
             "members": serializer.data,
-        }, status=status.HTTP_201_CREATED)
+        })
 
     @extend_schema(
         summary="确认团队",
         description="""
-        从 suggest_agents 结果中确认团队成员。
+        基于 chat-stream 阶段产出的 Project.team_plan 确认团队。
 
-        该接口将：
-        1. 为 Metaso Agent（source_type='metaso'）创建 Agent 记录
-        2. 创建 TeamMember 记录，将 Agent 与项目关联
-        3. 将项目阶段更新为 'working'
+        该接口将:
+        1. 读取 Project.team_plan 中的角色(每条含 name / brief / assigned_requirement_ids)
+        2. 为每个角色创建一条 Agent + TeamMember 记录
+        3. team_plan 为空时退化为单个"通用工程师"承接所有需求
 
-        请求体：
+        请求体(可选):
         {
-            "selections": [
-                {
-                    "selected_type": "metaso",  // 或 "library"
-                    "metaso_agent": {...},      // 来自 suggest_agents
-                    "library_agent_id": 123     // 库中 Agent 的 DB ID
-                }
-            ]
+            "conversation_id": "<uuid>"
         }
         """,
         tags=["项目"],
@@ -417,25 +414,36 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
     )
     @action(detail=True, methods=["post"], url_path="confirm-team")
     def confirm_team(self, request, pk=None):
-        """Confirm team with selected agents from suggest_agents results.
+        """Confirm team based on Project.team_plan estimated during chat-stream.
 
-        This creates Agent records (for Metaso type) and TeamMember associations.
-        Knowledge bases are NOT built here - they are built lazily during execution.
+        Reads roles from ``Project.team_plan`` (populated by the in-stream
+        team_estimator). Falls back to a single "通用工程师" role owning all
+        requirements when team_plan is empty (estimator failed).
+
+        Body:
+            {"conversation_id": "<uuid>"}  # optional; used to maintain
+                                            # Conversation <-> Project link
+
+        Returns:
+            ``[TeamMemberSerializer.data]`` with HTTP 200.
+
+        Note:
+            Does NOT write ``project.phase`` or ``project.member_count``.
+            Phase is set to "working" immediately after by
+            ``execute_project_a2a`` (``orchestration/tasks.py:665``);
+            ``member_count`` is a ``SerializerMethodField`` that
+            recomputes from ``team_members.count()`` on every read
+            (``api/serializers.py:263``), so the DB column doesn't
+            need refresh here.
         """
         import uuid
         from django.db import transaction
-        # Lazy import: execution.views.* lazy-imports api.models, so a top-level
-        # import here would cycle; function-scope is safe.
+        # Lazy import: execution.views.* lazy-imports api.models, so a
+        # top-level import here would cycle; function-scope is safe.
         from execution.views import _infer_template_from_name
 
         project = self.get_object()
-        selections = request.data.get("selections", [])
         conversation_id = request.data.get("conversation_id")
-
-        if not selections:
-            raise BusinessError(4990003)  # SYS: resource not found
-
-        # Get tenant from request (for Metaso agents)
         tenant = getattr(request, 'tenant', None)
 
         # Balance gate: block team confirmation for insufficient-balance tenants
@@ -451,169 +459,141 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     params={"balance": str(tenant.credits_balance)},
                 )
 
-        created_agents = []
+        roles = project.team_plan or []
+        # Detect old-schema entries (had `role` / `library_agent` etc.); treat
+        # as empty so we go through the fallback path on legacy projects.
+        roles = [r for r in roles if isinstance(r, dict) and r.get("name")]
+
+        if not roles:
+            # team_plan empty — either chat_stream never finished (e.g. user
+            # submitted requirements via `extract_requirements` API instead
+            # of chat-stream), or the in-stream estimator failed. Run the
+            # LLM team estimator inline so multi-agent projects don't
+            # silently degrade to a single "通用工程师" role.
+            #
+            # CRITICAL: the reverse-FK accessor for Conversation -> Project
+            # is `conversations` (plural), NOT `conversation_set`. Requirement
+            # has no `requirement_id` field; use `id` (DB PK).
+            req_objs = list(
+                Requirement.objects
+                .filter(conversation__in=project.conversations.all())
+                .values('id', 'content')
+            )
+            estimator_input = [
+                {'id': str(r['id']), 'content': r['content']}
+                for r in req_objs if r['content']
+            ]
+
+            if estimator_input:
+                try:
+                    from api.team_estimator import estimate_team
+                    estimate = estimate_team(estimator_input)
+                    inline_roles = estimate.get('roles', []) or []
+                except Exception as exc:
+                    logger.warning(
+                        "[confirm_team] inline estimate_team failed: %s",
+                        exc,
+                    )
+                    inline_roles = []
+                inline_roles = [
+                    r for r in inline_roles
+                    if isinstance(r, dict) and r.get("name")
+                ]
+                if inline_roles:
+                    roles = inline_roles
+                    # Persist so a later /confirm_team retry doesn't re-call
+                    # the LLM and so downstream readers (e.g. WorkSpace
+                    # team-plan display) see the same shape.
+                    project.team_plan = roles
+                    project.save(update_fields=['team_plan', 'updated_at'])
+
+            if not roles:
+                # estimator gave nothing — keep the historical single-agent
+                # safety net so confirm_team still succeeds.
+                all_req_ids = [str(r['id']) for r in req_objs]
+                roles = [{
+                    "name": "通用工程师",
+                    "brief": "负责完成所有需求",
+                    "assigned_requirement_ids": all_req_ids,
+                }]
+
         team_members = []
 
         with transaction.atomic():
-            # Clear existing team members if re-confirming
             project.team_members.all().delete()
 
-            for idx, selection in enumerate(selections):
-                selected_type = selection.get("selected_type", "metaso")
+            for idx, role in enumerate(roles):
+                agent_no = f"Agent-{project.id}-{idx + 1}-{uuid.uuid4().hex[:6]}"
+                runtime_id = f"metaso_{uuid.uuid4().hex[:8]}"
+                role_name = role["name"]
+                role_brief = role.get("brief", "")
+                assigned_req_ids = role.get("assigned_requirement_ids", [])
 
-                if selected_type == "metaso":
-                    # Create new Metaso Agent record
-                    metaso_spec = selection.get("metaso_agent", {})
-                    if not metaso_spec:
-                        continue
-
-                    # Generate unique agent_no
-                    agent_no = f"Agent-{project.id}-{idx + 1}-{uuid.uuid4().hex[:6]}"
-
-                    # Extract fields from metaso_spec
-                    runtime_id = metaso_spec.get("agent_id", f"metaso_{uuid.uuid4().hex[:8]}")
-                    name = metaso_spec.get("name", "Metaso Agent")
-                    description = metaso_spec.get("description", "")
-                    tags = metaso_spec.get("tags", metaso_spec.get("skills", []))
-                    domains = metaso_spec.get("domains", [])
-                    system_prompt = metaso_spec.get("system_prompt", "")
-                    search_query = metaso_spec.get("search_query", "")
-
-                    # Extract MCP configs if provided
-                    mcp_configs = metaso_spec.get("mcp_configs", [])
-
-                    # Create Agent record (knowledge_initialized=False)
-                    agent = Agent.objects.create(
-                        name=name,
-                        agent_no=agent_no,
-                        duty=metaso_spec.get("role", description[:100] if description else name),
-                        detail=description,
-                        source_type=Agent.SourceType.METASO,
-                        runtime_agent_id=runtime_id,
-                        knowledge_collection=runtime_id.replace("-", "_"),
-                        knowledge_initialized=False,  # Will be built during execution
-                        profile_json={
-                            "tags": tags,
-                            "domains": domains,
-                            "system_prompt": system_prompt,
-                            "search_query": search_query,
-                            "assigned_requirements": metaso_spec.get("assigned_requirements", []),
-                            "priority": metaso_spec.get("priority", "medium"),
-                            "mcp_configs": mcp_configs,
-                            "skills_search_queries": metaso_spec.get("skills_search_queries", []),
-                            "skill_ids": metaso_spec.get("skill_ids", []),
-                        },
-                        tags=tags,
-                        domains=domains,
-                        tenant=tenant,
-                        template=_infer_template_from_name(name),
-                    )
-                    created_agents.append(agent)
-
-                elif selected_type == "library":
-                    # Clone library Agent for this project (project-scoped)
-                    library_agent_id = selection.get("library_agent_id")
-                    if not library_agent_id:
-                        continue
-
-                    try:
-                        source_agent = Agent.objects.get(id=library_agent_id)
-                    except Agent.DoesNotExist:
-                        continue
-
-                    # Use metaso_agent spec (from suggest_agents) if provided,
-                    # otherwise fall back to source agent's existing profile.
-                    metaso_spec = selection.get("metaso_agent", {})
-                    role = selection.get("role", source_agent.duty or source_agent.name)
-                    runtime_id = f"metaso_{uuid.uuid4().hex[:8]}"
-
-                    new_tags = metaso_spec.get("tags", source_agent.tags or [])
-                    new_domains = metaso_spec.get("domains", source_agent.domains or [])
-
-                    agent = Agent.objects.create(
-                        name=source_agent.name,
-                        agent_no=f"Agent-{project.id}-{idx + 1}-{uuid.uuid4().hex[:6]}",
-                        duty=role,
-                        detail=metaso_spec.get("description", source_agent.detail),
-                        avatar=source_agent.avatar,
-                        source_type=Agent.SourceType.METASO,
-                        runtime_agent_id=runtime_id,
-                        knowledge_collection=runtime_id.replace("-", "_"),
-                        knowledge_initialized=False,
-                        profile_json={
-                            "tags": new_tags,
-                            "domains": new_domains,
-                            "system_prompt": metaso_spec.get(
-                                "system_prompt",
-                                source_agent.profile_json.get("system_prompt", ""),
-                            ),
-                            "search_query": metaso_spec.get(
-                                "search_query",
-                                source_agent.profile_json.get("search_query", ""),
-                            ),
-                            "assigned_requirements": metaso_spec.get(
-                                "assigned_requirements", [],
-                            ),
-                            "priority": metaso_spec.get("priority", "medium"),
-                            "mcp_configs": metaso_spec.get(
-                                "mcp_configs",
-                                source_agent.profile_json.get("mcp_configs", []),
-                            ),
-                            "skills_search_queries": metaso_spec.get(
-                                "skills_search_queries",
-                                source_agent.profile_json.get("skills_search_queries", []),
-                            ),
-                            "skill_ids": metaso_spec.get(
-                                "skill_ids",
-                                source_agent.profile_json.get("skill_ids", []),
-                            ),
-                            "source_agent_id": source_agent.id,
-                        },
-                        tags=new_tags,
-                        domains=new_domains,
-                        tenant=tenant,
-                        template=_infer_template_from_name(source_agent.name),
-                    )
-                    created_agents.append(agent)
-
-                else:
-                    continue
-
-                # Create TeamMember association
-                role = selection.get("role", agent.duty or agent.name)
-                member = TeamMember.objects.create(
-                    project=project,
-                    agent=agent,
-                    role=role,
-                    status=TeamMember.MemberStatus.AWAIT,
-                    time_spent="0mins",
-                    cost=0,
-                    progress=0,
-                    progress_total=100,
+                # P-G 装配阶段 2: pull top1 persona from team_estimator's
+                # per-role candidates. Empty when role lacks candidates
+                # (legacy team_plan rows pre-dating this feature) or when
+                # candidates list is empty.
+                candidates = role.get("persona_candidates") or []
+                role_persona = (
+                    (candidates[0].get("persona_id") or "")
+                    if candidates and isinstance(candidates[0], dict)
+                    else ""
                 )
-                team_members.append(member)
 
-            # Update project
-            project.phase = Project.Phase.WORKING
-            project.member_count = len(team_members)
-            update_fields = ["phase", "member_count", "updated_at"]
+                # Phase 5: no per-project Agent row. All runtime data
+                # (agent_no / agent_name / duty / template /
+                # runtime_agent_id / source_type / knowledge_collection /
+                # tags / domains / profile_json) lives on TeamMember
+                # directly. The agent FK stays NULL — production round
+                # paths (observability / orchestration / agent_sync /
+                # consensus) were migrated in Phase 1-4 to read off the
+                # flat fields. Admin/CLI paths that still take an Agent
+                # param (agent_loader.load_agent / agent_embedding /
+                # hive_toolkit) get None for new projects; Phase 6 will
+                # migrate their signatures.
+                template = _infer_template_from_name(role_name)
+                tm = TeamMember.objects.create(
+                    project=project,
+                    agent=None,
+                    role=role_name,
+                    persona=role_persona,
+                    status=TeamMember.MemberStatus.AWAIT,
+                    agent_no=agent_no,
+                    agent_name=role_name,
+                    duty=role_brief,
+                    template=template,
+                    runtime_agent_id=runtime_id,
+                    source_type="metaso",
+                    knowledge_collection=runtime_id.replace("-", "_"),
+                    knowledge_initialized=False,
+                    tags=[],
+                    domains=[],
+                    profile_json={
+                        "tags": [],
+                        "domains": [],
+                        "system_prompt": "",
+                        "search_query": "",
+                        "assigned_requirements": assigned_req_ids,
+                        "priority": "medium",
+                        "mcp_configs": [],
+                        "skills_search_queries": [],
+                        "skill_ids": [],
+                    },
+                )
+                team_members.append(tm)
 
-            # Set main_conversation if provided and not already set
             if conversation_id and not project.main_conversation_id:
                 try:
                     conv = Conversation.objects.get(id=conversation_id)
                     project.main_conversation = conv
-                    update_fields.append("main_conversation")
+                    project.save(update_fields=['main_conversation', 'updated_at'])
                 except Conversation.DoesNotExist:
                     pass
 
-            project.save(update_fields=update_fields)
-
-        return Response({
-            "message": f"Team confirmed with {len(team_members)} members ({len(created_agents)} new Metaso agents)",
-            "team_members": TeamMemberSerializer(team_members, many=True).data,
-            "created_agent_ids": [a.id for a in created_agents],
-        }, status=status.HTTP_200_OK)
+        return Response(
+            TeamMemberSerializer(team_members, many=True).data,
+            status=status.HTTP_200_OK,
+        )
 
 
 @extend_schema_view(
@@ -1067,6 +1047,22 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         from .tasks.chat_tasks import chat_stream_task
 
         conversation = self.get_object()
+
+        # Balance precheck for first chat-stream of a conversation:
+        # downstream chat_stream_task auto-creates a Project for unbound
+        # conversations, which is the credit-spending action. Bound
+        # conversations (already linked to a project) are not checked,
+        # consistent with the "execution costs, chat free" model.
+        if conversation.project_id is None:
+            from tenants.guards import check_credits_balance
+            tenant = getattr(request, 'tenant', None)
+            if tenant is not None:
+                can, _ = check_credits_balance(tenant)
+                if not can:
+                    raise BusinessError(
+                        4050003,
+                        params={"balance": str(tenant.credits_balance)},
+                    )
 
         # Validate request
         serializer = ChatRequestSerializer(data=request.data)
@@ -1629,6 +1625,37 @@ class TeamMemberViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
         return Response(response_data, status=status.HTTP_201_CREATED)
 
+    @action(detail=True, methods=['patch'], url_path='persona')
+    def persona(self, request, pk=None):
+        """PATCH /api/v1/team-members/{id}/persona/
+
+        Body: ``{"persona": "<persona_id>" or ""}``
+
+        Empty string clears the field (agent runs without persona, Claude
+        CLI uses default system prompt). Non-empty must match an active
+        PersonaProfile row.
+        """
+        member = self.get_object()
+        persona_id = request.data.get('persona', '')
+        if not isinstance(persona_id, str):
+            raise BusinessError(4990004, params={"field": "persona"})
+        if persona_id:
+            from execution.models import PersonaProfile
+            valid = PersonaProfile.objects.filter(
+                persona_id=persona_id, is_active=True,
+            ).exists()
+            if not valid:
+                raise BusinessError(
+                    4990004,
+                    params={"field": "persona", "value": persona_id},
+                )
+        member.persona = persona_id
+        member.save(update_fields=['persona'])
+        return Response(
+            {'id': member.id, 'persona': member.persona},
+            status=status.HTTP_200_OK,
+        )
+
 
 @extend_schema_view(
     list=extend_schema(summary="任务列表", tags=["任务"]),
@@ -1691,6 +1718,7 @@ class AgentTaskItemViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
 
     queryset = AgentTaskItem.objects.all()
     serializer_class = AgentTaskItemSerializer
+    pagination_class = LargeListPagination
     filterset_fields = ["agent", "project", "category", "is_checked"]
 
 
@@ -3638,3 +3666,58 @@ class CouplingEstimateView(APIView):
             )
 
         return Response(result)
+
+
+from observability.pubsub import _get_redis_client  # noqa: E402
+
+
+class AcceptanceEventsView(APIView):
+    """Backfill endpoint for AcceptanceDrawer.
+
+    Reads the Redis history list ``stream_events:{round_id}`` and returns
+    events whose ``data.node_id == 'accept-main'`` and ``data.inner_round_number``
+    matches the query.
+    """
+
+    def get(self, request, round_id):
+        """Return filtered acceptance events from Redis history.
+
+        Args:
+            request (`Request`):
+                DRF request; honours ``?inner_round=<int>`` query param.
+            round_id (`str`):
+                The execution round identifier (UUID or arbitrary string).
+
+        Returns:
+            `Response`:
+                JSON ``{"events": [...]}`` where each item is a parsed
+                event dict with ``data.node_id == 'accept-main'`` and
+                ``data.inner_round_number == inner_round``.
+        """
+        try:
+            inner_round = int(request.query_params.get("inner_round", "1"))
+        except (TypeError, ValueError):
+            inner_round = 1
+
+        client = _get_redis_client()
+        if client is None:
+            return Response({"events": []})
+
+        try:
+            raw = client.lrange(f"stream_events:{round_id}", 0, -1)
+        except Exception:
+            return Response({"events": []})
+
+        events = []
+        for payload in raw:
+            try:
+                msg = json.loads(payload)
+            except (TypeError, ValueError):
+                continue
+            data = msg.get("data", {}) or {}
+            if data.get("node_id") != "accept-main":
+                continue
+            if int(data.get("inner_round_number") or 1) != inner_round:
+                continue
+            events.append(msg)
+        return Response({"events": events})
