@@ -2167,6 +2167,18 @@ class ContainerSSEBridge:
                 "inner_round_number": inner_round,
             })
         elif state == "failed":
+            # Sidecars emit state=failed with an EMPTY message on transient
+            # conditions (stream reconnects, poll races) — round 0a140b0d
+            # logged 49 such events in one run, flipping agent cards into a
+            # messageless error state in the 会议室/办公室 views. Only a
+            # failed state that carries an actual error message is worth
+            # surfacing to the UI.
+            if not (message or "").strip():
+                logger.debug(
+                    "[agent_error] suppressed empty failed-state event "
+                    "(agent=%s node=%s)", resolved, node_id,
+                )
+                return
             # Use "agent_error" to match frontend expectation (not "agent_failed")
             self._publish("agent_error", {
                 "execution_round_id": self.execution_round_id,
@@ -2755,6 +2767,12 @@ class _A2AExecutor:
         #   await fn(*, agent_id, description, status, started_at,
         #            completed_at, duration_minutes, task_uid)
         self._on_board_task_status_change = None
+        # Optional hook injected by ContainerOrchestrator: v117-B2 repush
+        # of pending tasks after a streaming reconnect.  Lives on the
+        # orchestrator because it reads _task_dispatch_cache and calls
+        # back into this executor.  Signature:
+        #   await fn(*, agent_id, agent_url, agent_role) -> int
+        self._repush_pending_on_reconnect = None
 
     async def execute_node(
         self,
@@ -3237,9 +3255,13 @@ class _A2AExecutor:
 
                 # v117-B2: re-push in-flight tasks before resuming stream so
                 # the agent's persistent board (v117-B1) is fully synced.
-                if _consecutive_fails > 0:
+                # The repush logic lives on ContainerOrchestrator (it owns
+                # _task_dispatch_cache); it is injected as a hook at
+                # executor construction — calling it as a method of this
+                # executor raised AttributeError on every reconnect.
+                if _consecutive_fails > 0 and self._repush_pending_on_reconnect:
                     try:
-                        await self._v117_repush_pending_on_reconnect(
+                        await self._repush_pending_on_reconnect(
                             agent_id=agent_id or agent_role,
                             agent_url=agent_url,
                             agent_role=agent_role,
@@ -4150,6 +4172,11 @@ class ContainerOrchestrator:
         # Wire dual-write so per-task lifecycle artifacts land in
         # AgentTaskItem (WorkSpace gantt source).
         self.executor._on_board_task_status_change = self._dual_write_board_task_status
+        # Wire v117-B2 reconnect repush (method lives here, fires in the
+        # executor's streaming-reconnect path).
+        self.executor._repush_pending_on_reconnect = (
+            self._v117_repush_pending_on_reconnect
+        )
 
         self._agent_instances: dict[str, Any] = {}
 

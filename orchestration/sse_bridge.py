@@ -206,6 +206,15 @@ class SSEBridge:
             )
 
         elif state == "failed":
+            # Suppress messageless failed states (stream reconnects / poll
+            # races) — they spam the UI with blank agent_error cards. Same
+            # guard as ContainerOrchestrator's A2A state handler.
+            if not (message or "").strip():
+                logger.debug(
+                    "[agent_error] suppressed empty failed-state event "
+                    "(agent=%s node=%s)", resolved, node_id,
+                )
+                return
             self._publish(
                 "agent_error",
                 {
