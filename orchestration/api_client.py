@@ -20,9 +20,15 @@ Usage::
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+#: Refresh endpoint for expired-but-within-grace internal service tokens.
+#: See ``authentication/backends.py`` (REFRESH_GRACE = 24h) and
+#: ``backend/urls.py`` — the path is registered WITHOUT a trailing slash.
+_TOKEN_REFRESH_PATH = "/api/v1/internal/tokens/refresh"
 
 
 class HiveCoreAPIClient:
@@ -85,6 +91,84 @@ class HiveCoreAPIClient:
             self._sync_http = None
 
     # ------------------------------------------------------------------
+    # Token refresh on 401
+    # ------------------------------------------------------------------
+
+    def _apply_new_token(self, new_token: str) -> None:
+        """Swap the auth token on this client and both httpx instances.
+
+        Also mirrors the token into ``BACKEND_AUTH_TOKEN`` so any code that
+        re-reads the environment (e.g. ``_v115_check_and_refresh_token``,
+        container restarts) picks up the fresh value.
+
+        Args:
+            new_token (`str`):
+                The freshly issued internal service token.
+        """
+        self.auth_token = new_token
+        os.environ["BACKEND_AUTH_TOKEN"] = new_token
+        for http in (self._client, self._sync_http):
+            if http is not None:
+                http.headers["Authorization"] = f"Bearer {new_token}"
+
+    async def _refresh_token_async(self) -> bool:
+        """Exchange the (expired) token for a fresh one after a 401.
+
+        Internal tokens expire after 2h (``MAX_AGE``) but remain
+        exchangeable for 24h (``REFRESH_GRACE``) via the refresh endpoint.
+        Long rounds (fix_round loops) routinely exceed 2h, so a 401 here
+        usually means "expired", not "invalid".
+
+        Returns:
+            `bool`:
+                True when a new token was obtained and applied.
+        """
+        try:
+            client = await self._get_client()
+            resp = await client.post(_TOKEN_REFRESH_PATH)
+            if resp.status_code == 200:
+                new_token = (resp.json() or {}).get("token", "")
+                if new_token:
+                    self._apply_new_token(new_token)
+                    logger.warning(
+                        "[token-refresh] internal token refreshed after 401",
+                    )
+                    return True
+            logger.warning(
+                "[token-refresh] refresh rejected: HTTP %d %s",
+                resp.status_code, resp.text[:200],
+            )
+        except Exception as exc:
+            logger.warning("[token-refresh] refresh error: %s", exc)
+        return False
+
+    def _refresh_token_sync(self) -> bool:
+        """Synchronous twin of :meth:`_refresh_token_async`.
+
+        Returns:
+            `bool`:
+                True when a new token was obtained and applied.
+        """
+        try:
+            client = self._get_sync_http()
+            resp = client.post(_TOKEN_REFRESH_PATH)
+            if resp.status_code == 200:
+                new_token = (resp.json() or {}).get("token", "")
+                if new_token:
+                    self._apply_new_token(new_token)
+                    logger.warning(
+                        "[token-refresh] internal token refreshed after 401",
+                    )
+                    return True
+            logger.warning(
+                "[token-refresh] refresh rejected: HTTP %d %s",
+                resp.status_code, resp.text[:200],
+            )
+        except Exception as exc:
+            logger.warning("[token-refresh] refresh error: %s", exc)
+        return False
+
+    # ------------------------------------------------------------------
     # Generic helpers
     # ------------------------------------------------------------------
 
@@ -92,6 +176,8 @@ class HiveCoreAPIClient:
         """Send GET request and return parsed JSON."""
         client = await self._get_client()
         resp = await client.get(path, params=params)
+        if resp.status_code == 401 and await self._refresh_token_async():
+            resp = await client.get(path, params=params)
         resp.raise_for_status()
         return resp.json()
 
@@ -145,6 +231,8 @@ class HiveCoreAPIClient:
         """Send POST request and return parsed JSON."""
         client = await self._get_client()
         resp = await client.post(path, json=json_data)
+        if resp.status_code == 401 and await self._refresh_token_async():
+            resp = await client.post(path, json=json_data)
         resp.raise_for_status()
         return resp.json()
 
@@ -152,6 +240,8 @@ class HiveCoreAPIClient:
         """Send PATCH request and return parsed JSON."""
         client = await self._get_client()
         resp = await client.patch(path, json=json_data)
+        if resp.status_code == 401 and await self._refresh_token_async():
+            resp = await client.patch(path, json=json_data)
         resp.raise_for_status()
         return resp.json()
 
@@ -402,6 +492,8 @@ class HiveCoreAPIClient:
         """
         client = self._get_sync_http()
         resp = client.post(path, json=body or {})
+        if resp.status_code == 401 and self._refresh_token_sync():
+            resp = client.post(path, json=body or {})
         resp.raise_for_status()
         return resp.json()
 
@@ -414,6 +506,8 @@ class HiveCoreAPIClient:
         """
         client = self._get_sync_http()
         resp = client.patch(path, json=body or {})
+        if resp.status_code == 401 and self._refresh_token_sync():
+            resp = client.patch(path, json=body or {})
         resp.raise_for_status()
         return resp.json()
 
@@ -432,6 +526,8 @@ class HiveCoreAPIClient:
         """
         client = self._get_sync_http()
         resp = client.get(path, params=params)
+        if resp.status_code == 401 and self._refresh_token_sync():
+            resp = client.get(path, params=params)
         resp.raise_for_status()
         return resp.json()
 
