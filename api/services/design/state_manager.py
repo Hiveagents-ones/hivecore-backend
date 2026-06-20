@@ -150,6 +150,8 @@ class DesignStateManager:
             return self._apply_page_end(op)
         elif event == "element":
             return self._apply_element_operation(op)
+        elif event == "page_content":
+            return self._apply_page_content(op)
         elif event == "done":
             return OperationResult(success=True)
         else:
@@ -237,6 +239,39 @@ class DesignStateManager:
                     page["height"] = needed
 
         self._current_page_id = None
+        self.operation_history.append(op)
+        return OperationResult(success=True)
+
+    def _apply_page_content(self, op: dict[str, Any]) -> OperationResult:
+        """Append streamed HTML content to an html-type page.
+
+        Args:
+            op: Operation with pageId, op="append" and html chunk.
+
+        Returns:
+            OperationResult: Result of the operation.
+        """
+        page_id = op.get("pageId") or self._current_page_id
+        if not page_id:
+            return OperationResult(
+                success=False,
+                error="pageId is required for page_content operation",
+            )
+
+        page = None
+        for p in self.state.pages:
+            if p.get("id") == page_id:
+                page = p
+                break
+        if page is None:
+            return OperationResult(
+                success=False,
+                error=f"Page with ID {page_id} not found",
+            )
+
+        if op.get("op", "append") == "append":
+            page["html"] = (page.get("html") or "") + (op.get("html") or "")
+
         self.operation_history.append(op)
         return OperationResult(success=True)
 
