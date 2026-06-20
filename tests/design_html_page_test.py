@@ -55,3 +55,11 @@ def test_html_page_end_does_not_expand_height():
     }))
     m.apply_operation({"event": "page_end", "pageId": "h1"})
     assert m.get_page("h1")["height"] == 900
+
+
+def test_system_prompt_documents_html_page():
+    from api.services.design.prompts import get_system_prompt
+
+    p = get_system_prompt(use_tool_calling=False)
+    assert "page_content" in p
+    assert '"type":"html"' in p or '"type": "html"' in p

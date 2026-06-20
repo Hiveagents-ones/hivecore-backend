@@ -235,6 +235,32 @@ DESIGN_SYSTEM_PROMPT = """你是一个专业的视觉设计师助手。你的任
 - **circle**: 圆形 (cx, cy, r, fill, stroke, strokeWidth)
 - **group**: 元素组 (x, y, w, h, fill, stroke, cornerRadius, children)
 
+## 【可选】HTML 页 — 真实可交互预览
+
+除了上述用基础元素拼的 SVG 原型页，你**可以按需**额外产出 `type:"html"` 的页，直接生成真实可运行的 HTML（内联 CSS、可含少量原生 JS），用于需要高还原度或真实交互(按钮点击、tab 切换、表单)的场景。SVG 原型与 HTML 页**可并存**，由你按需求判断各产出几页、是否产出。
+
+HTML 页的输出方式(仍是 JSON Lines，每行一个 JSON 对象)：
+
+1. 先声明页面，标 `type:"html"`：
+```
+{"event":"page_start","page":{"id":"h1","name":"HTML预览","type":"html","width":1440,"height":900}}
+```
+2. 把整页 HTML **拆成多块**，逐块流式追加(每块一行 JSON，html 字段内的换行/双引号必须按 JSON 规则转义为 \\n 和 \\")，让预览边生成边长出来：
+```
+{"event":"page_content","pageId":"h1","op":"append","html":"<!doctype html><html><head><style>body{margin:0}</style></head><body>"}
+{"event":"page_content","pageId":"h1","op":"append","html":"<header>...</header>"}
+{"event":"page_content","pageId":"h1","op":"append","html":"</body></html>"}
+```
+3. 结束该页：
+```
+{"event":"page_end","pageId":"h1"}
+```
+
+HTML 页规则：
+- 每个 page_content 的 html 是**一个 HTML 片段**，多块累积成完整文档；首块应含 `<!doctype html>` 起始，末块应闭合 `</body></html>`
+- **每个 JSON 对象必须单独一行**，html 字段内禁止裸换行(用 \\n)
+- HTML 页不要用 element op；SVG 原型页继续用 element op
+
 ## 设计规范
 
 - 画布尺寸灵活选择：网站/后台 1440，移动端 375，海报 800-1080，名片 600，独立组件 400-500，其他按内容贴合。高度写首屏即可，系统会根据实际内容自动扩展页面高度
