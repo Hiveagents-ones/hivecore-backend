@@ -616,8 +616,19 @@ async def _stream_design_ops_text(
 
     Yields:
         dict: Design operations parsed from JSON Lines.
+
+    Dual-mode lexer:
+        - JSON line mode (default): each line is a JSON op (page_start /
+          element / page_end / done). Used for SVG prototype pages.
+        - HTML raw mode: opened by a ```html [pageId] fence line, closed by a
+          lone ``` line. Every line in between is streamed verbatim as a
+          page_content append op — HTML is NOT JSON-escaped, so quotes /
+          newlines never break parsing (root-cause fix for dropped chunks).
     """
     buffer = ""
+    html_mode = False
+    html_page_id: str | None = None
+    last_page_id: str | None = None
 
     async for chunk in _stream_llm_text(
         system_prompt=system_prompt,
@@ -627,14 +638,42 @@ async def _stream_design_ops_text(
         buffer += chunk
 
         while "\n" in buffer:
-            line, buffer = buffer.split("\n", 1)
-            line = line.strip()
+            raw_line, buffer = buffer.split("\n", 1)
 
-            if not line or line.startswith("```"):
+            if html_mode:
+                # A lone ``` closes the raw HTML block.
+                if raw_line.strip() == "```":
+                    html_mode = False
+                    html_page_id = None
+                    continue
+                # Stream the line verbatim (restore the split newline).
+                yield {
+                    "event": "page_content",
+                    "pageId": html_page_id,
+                    "op": "append",
+                    "html": raw_line + "\n",
+                }
+                continue
+
+            line = raw_line.strip()
+            if not line:
+                continue
+
+            # ```html [pageId] opens a raw HTML block.
+            if line.startswith("```html"):
+                html_mode = True
+                parts = line[len("```"):].split()
+                html_page_id = parts[1] if len(parts) > 1 else last_page_id
+                continue
+
+            # Tolerate stray markdown fences in JSON mode.
+            if line.startswith("```"):
                 continue
 
             try:
                 op = json.loads(line)
+                if op.get("event") == "page_start":
+                    last_page_id = (op.get("page") or {}).get("id") or last_page_id
                 # Log first few ops for debugging format issues
                 if op.get("event") == "element" and not op.get("op"):
                     logger.warning(
@@ -645,8 +684,8 @@ async def _stream_design_ops_text(
             except json.JSONDecodeError:
                 continue
 
-    # Process remaining buffer
-    if buffer.strip() and not buffer.strip().startswith("```"):
+    # Process remaining buffer (JSON mode only)
+    if not html_mode and buffer.strip() and not buffer.strip().startswith("```"):
         try:
             op = json.loads(buffer.strip())
             yield op

@@ -239,27 +239,31 @@ DESIGN_SYSTEM_PROMPT = """你是一个专业的视觉设计师助手。你的任
 
 除了上述用基础元素拼的 SVG 原型页，你**可以按需**额外产出 `type:"html"` 的页，直接生成真实可运行的 HTML（内联 CSS、可含少量原生 JS），用于需要高还原度或真实交互(按钮点击、tab 切换、表单)的场景。SVG 原型与 HTML 页**可并存**，由你按需求判断各产出几页、是否产出。
 
-HTML 页的输出方式(仍是 JSON Lines，每行一个 JSON 对象)：
+HTML 页的输出方式：page 声明与结束仍用 JSON Lines，**HTML 正文写在 ```html 代码块里、原样书写、不要转义**。
 
-1. 先声明页面，标 `type:"html"`：
-```
+1. 先用 JSON 声明页面，标 `type:"html"`：
 {"event":"page_start","page":{"id":"h1","name":"HTML预览","type":"html","width":1440,"height":900}}
+
+2. 紧接着用 ```html 代码块写完整 HTML 正文。**直接写原始 HTML，引号、换行、缩进都照常写，不需要任何转义**。代码块的起始行写成 ```html h1（h1 是上面的页面 id），结束行是单独一行 ```：
+
+```html h1
+<!doctype html>
+<html>
+<head><style>body{margin:0;font-family:sans-serif}</style></head>
+<body>
+  <header class="nav">任意内容，引号"和换行都不用转义</header>
+</body>
+</html>
 ```
-2. 把整页 HTML **拆成多块**，逐块流式追加(每块一行 JSON，html 字段内的换行/双引号必须按 JSON 规则转义为 \\n 和 \\")，让预览边生成边长出来：
-```
-{"event":"page_content","pageId":"h1","op":"append","html":"<!doctype html><html><head><style>body{margin:0}</style></head><body>"}
-{"event":"page_content","pageId":"h1","op":"append","html":"<header>...</header>"}
-{"event":"page_content","pageId":"h1","op":"append","html":"</body></html>"}
-```
-3. 结束该页：
-```
+
+3. 用 JSON 结束该页：
 {"event":"page_end","pageId":"h1"}
-```
 
 HTML 页规则：
-- 每个 page_content 的 html 是**一个 HTML 片段**，多块累积成完整文档；首块应含 `<!doctype html>` 起始，末块应闭合 `</body></html>`
-- **每个 JSON 对象必须单独一行**，html 字段内禁止裸换行(用 \\n)
-- HTML 页不要用 element op；SVG 原型页继续用 element op
+- HTML 正文**必须放在 ```html <pageId> 与 ``` 之间，原样书写不转义**（这是和 SVG 页最大的区别）
+- 正文要是一个完整可运行的文档：含 `<!doctype html>`，自带内联 `<style>`，需要交互时可写 `<script>`
+- 边写边流式渲染，所以按自然顺序从上到下写完整页
+- HTML 页不要用 element op；SVG 原型页继续用 element op（JSON Lines）
 
 ## 设计规范
 
