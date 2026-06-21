@@ -710,9 +710,13 @@ Expected: 无新增错误
 
 ---
 
-## 已知 robustness 点(实现时留意，非本期阻塞)
+## 丢块问题 — 已根治 (2026-06-21, commit 4c18e49a)
 
-- HTML 走 JSON Lines，依赖 LLM 把 html 片段转义为单行。若某行 JSON 解析失败，`_stream_design_ops_text`(tools.py:632) 会静默跳过该行 → 该 HTML 块丢失。本期靠 Task 2 的 prompt 约束(每块单行、\\n 转义、拆多块)缓解；若实测丢块频繁，后续可为 HTML 引入专用流分隔符(不在本期范围)。
+原始方案让 LLM 把整段 HTML 转义进单行 JSON、后端按行 `json.loads` 严格解析，失败静默跳过 → 丢块。调研 9 个开源 artifact 实现 (llamacoder / bolt.diy / OpenUI / Open WebUI / LibreChat / screenshot-to-code / e2b-fragments / assistant-ui / Vercel AI SDK) 后确认:没有任何项目让模型自转义 HTML 进 JSON;主流是**原文/fenced 文本流 + 容错解析**，少数走结构化 JSON/tool-call 但**必配 `parsePartialJson` 容错层**(绝非 `json.loads` 严格解析)。
+
+**根治实现 (已落地)**:HTML 不再经 JSON 转义,改为 ` ```html <pageId> ` fenced 原文流。`_stream_design_ops_text` 升级为双模式 lexer:JSON 行模式(SVG op 不变) + ```html 原文累积模式(逐行 emit `page_content` append,原文不转义)。HTML 充斥的引号/换行不再破坏解析 → 零丢块。prompt(Task 2)同步改为 fenced 格式。前端契约不变(仍收 `page_content` op)。测试见 `tests/design_html_page_test.py`(8 passed,含 fenced 块、跨 chunk 切断、SVG 不受影响)。
+
+**为何不用 tool-call**:Anthropic `eager_input_streaming` 能让 tool-call 流式,但我们 provider(DashScope/qwen/SiliconFlow,tools.py:825)不支持增量 tool streaming → tool-call 会退化为"生成完才渲染"。fenced 文本流 provider-agnostic,是我们场景的最优解。
 
 ## 不做(YAGNI)
 
