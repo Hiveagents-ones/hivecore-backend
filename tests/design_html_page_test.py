@@ -135,3 +135,35 @@ def test_svg_json_lines_unaffected():
         '{"event":"done"}\n',
     ])
     assert [o["event"] for o in ops] == ["page_start", "element", "page_end", "done"]
+
+
+def test_page_content_replace_resets_html():
+    # 'replace' op overwrites accumulated html (new document boundary)
+    m = DesignStateManager(_FakeSession({
+        "pages": [{"id": "h1", "type": "html", "width": 1440, "height": 900}],
+        "elements": {},
+    }))
+    m.apply_operation({"event": "page_content", "pageId": "h1",
+                       "op": "append", "html": "FIRST"})
+    m.apply_operation({"event": "page_content", "pageId": "h1",
+                       "op": "replace", "html": "SECOND"})
+    assert m.get_page("h1")["html"] == "SECOND"
+
+
+def test_html_two_documents_keeps_only_last():
+    # If the model emits two <!doctype> docs in one block, the lexer must reset
+    # at the second one so the two are NOT concatenated (which breaks <script>).
+    ops = _collect_ops([
+        '{"event":"page_start","page":{"id":"h1","type":"html"}}\n',
+        "```html h1\n",
+        "<!doctype html><body>FIRST</body>\n",
+        "<!doctype html><body>SECOND</body>\n",
+        "```\n",
+        '{"event":"done"}\n',
+    ])
+    m = DesignStateManager(_FakeSession())
+    for op in ops:
+        m.apply_operation(op)
+    html = m.get_page("h1")["html"]
+    assert "SECOND" in html
+    assert "FIRST" not in html

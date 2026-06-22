@@ -269,7 +269,11 @@ class DesignStateManager:
                 error=f"Page with ID {page_id} not found",
             )
 
-        if op.get("op", "append") == "append":
+        if op.get("op", "append") == "replace":
+            # Reset accumulated html (new document boundary) — prevents two
+            # full documents from being concatenated into one broken page.
+            page["html"] = op.get("html") or ""
+        else:
             page["html"] = (page.get("html") or "") + (op.get("html") or "")
 
         self.operation_history.append(op)

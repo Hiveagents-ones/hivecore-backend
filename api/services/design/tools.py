@@ -629,6 +629,7 @@ async def _stream_design_ops_text(
     html_mode = False
     html_page_id: str | None = None
     last_page_id: str | None = None
+    html_seen_content = False
 
     async for chunk in _stream_llm_text(
         system_prompt=system_prompt,
@@ -646,11 +647,16 @@ async def _stream_design_ops_text(
                     html_mode = False
                     html_page_id = None
                     continue
-                # Stream the line verbatim (restore the split newline).
+                # First line of the block, or a NEW <!doctype> mid-block (=a
+                # second document), resets the page so two full documents never
+                # get concatenated (which would break <script> blocks).
+                is_doc_start = "<!doctype" in raw_line.lower()
+                op_kind = "replace" if (not html_seen_content or is_doc_start) else "append"
+                html_seen_content = True
                 yield {
                     "event": "page_content",
                     "pageId": html_page_id,
-                    "op": "append",
+                    "op": op_kind,
                     "html": raw_line + "\n",
                 }
                 continue
@@ -662,6 +668,7 @@ async def _stream_design_ops_text(
             # ```html [pageId] opens a raw HTML block.
             if line.startswith("```html"):
                 html_mode = True
+                html_seen_content = False
                 parts = line[len("```"):].split()
                 html_page_id = parts[1] if len(parts) > 1 else last_page_id
                 continue

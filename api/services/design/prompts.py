@@ -267,6 +267,7 @@ HTML 页的输出方式：page 声明与结束仍用 JSON Lines，**HTML 正文�
 HTML 页规则：
 - HTML 正文**必须放在 ```html <pageId> 与 ``` 之间，原样书写不转义**（这是和 SVG 页最大的区别）
 - 正文要是一个完整可运行的文档：含 `<!doctype html>`，自带内联 `<style>`，需要交互时可写 `<script>`
+- **【关键】每个 HTML 页只输出【一个】完整文档：只能有一个 `<!doctype html>`、一套设计方案。绝不要在同一页里塞两套方案/两份文档/多个 `<!doctype>`**（会破坏 `<script>` 导致页面点不动）。要对比多方案，就用多个独立的 page 分开。
 - 边写边流式渲染，所以按自然顺序从上到下写完整页
 - HTML 页不要用 element op；SVG 原型页继续用 element op（JSON Lines）
 
