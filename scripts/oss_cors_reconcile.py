@@ -25,11 +25,6 @@ TARGET = {
         "https://ones.yisuitec.com",
         "http://localhost:5173",
     ],
-    "test-hives": [
-        "https://bittest.yisuitec.com",
-        "https://onestest.yisuitec.com",
-        "http://localhost:5173",
-    ],
 }
 
 RULE_TEMPLATE = {
@@ -124,7 +119,7 @@ def reconcile(apply: bool, backup_dir: Path = Path(".")):
 
 def restore_from_backup(backup_path: Path):
     data = json.loads(backup_path.read_text())
-    # Bucket name may contain hyphens (e.g. pro-hive, test-hives), so anchor on
+    # Bucket name may contain hyphens (e.g. pro-hive), so anchor on
     # the trailing timestamp suffix to extract everything in between.
     match = re.match(r"oss-cors-backup-(.+)-(\d{8}_\d{6})$", backup_path.stem)
     if not match:

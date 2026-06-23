@@ -22,7 +22,7 @@ def test_write_meta_creates_file_with_expected_fields():
             round_seq=3,
             agent_id='agent-1',
             skill_names=['skill-a', 'skill-b'],
-            backend_url='https://testapi.yisuitec.com',
+            backend_url='https://mainapi.yisuitec.com',
             token_ttl_seconds=7200,
         )
 
@@ -35,7 +35,7 @@ def test_write_meta_creates_file_with_expected_fields():
         assert meta['round_seq'] == 3
         assert meta['agent_id'] == 'agent-1'
         assert meta['skill_names'] == ['skill-a', 'skill-b']
-        assert meta['url'] == 'https://testapi.yisuitec.com/api/v1/skill-invocations/'
+        assert meta['url'] == 'https://mainapi.yisuitec.com/api/v1/skill-invocations/'
         assert isinstance(meta['token'], str) and meta['token']
 
         # Verify the token actually decodes back to the scope we minted with

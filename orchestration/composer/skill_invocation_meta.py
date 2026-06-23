@@ -50,7 +50,7 @@ def write_skill_invocation_meta(
             Skill names that were mounted for this agent in this round.
             The Stop hook iterates these when scanning the transcript.
         backend_url (`str`):
-            Base URL of the backend (e.g. ``https://testapi.yisuitec.com``).
+            Base URL of the backend (e.g. ``https://mainapi.yisuitec.com``).
             Trailing slash optional. The invocation endpoint path
             (``/api/v1/skill-invocations/``) is appended.
         token_ttl_seconds (`int`, optional):

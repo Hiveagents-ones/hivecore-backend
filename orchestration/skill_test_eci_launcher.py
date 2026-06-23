@@ -83,7 +83,7 @@ def build_and_launch_skill_test_eci(
             :func:`api._skill_test_run_auth.mint_token` scoped to
             ``run.id``. The container POSTs back with this.
         backend_url (`str`):
-            Public backend URL (e.g. ``https://testapi.yisuitec.com``)
+            Public backend URL (e.g. ``https://mainapi.yisuitec.com``)
             the container POSTs to. NO trailing slash.
 
     Returns:

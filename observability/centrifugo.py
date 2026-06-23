@@ -27,20 +27,12 @@ _client_initialized = False
 
 
 def _get_channel_prefix() -> str:
-    """Return the environment-aware channel prefix.
-
-    Returns:
-        `str`:
-            Prefix string, e.g. "staging." or "" for production.
-    """
+    """Return the channel prefix from settings (empty string in production)."""
     return getattr(settings, 'CENTRIFUGO_CHANNEL_PREFIX', '')
 
 
 def make_channel(namespace: str, *parts: str) -> str:
-    """Build a Centrifugo channel name with environment prefix.
-
-    Ensures staging and production channels never collide when sharing
-    the same Centrifugo instance.
+    """Build a Centrifugo channel name.
 
     Args:
         namespace (`str`):
@@ -50,8 +42,7 @@ def make_channel(namespace: str, *parts: str) -> str:
 
     Returns:
         `str`:
-            Full channel name, e.g. "staging.execution:round-123" or
-            "execution:round-123" (production).
+            Full channel name, e.g. "execution:round-123".
     """
     prefix = _get_channel_prefix()
     suffix = ':'.join(parts)

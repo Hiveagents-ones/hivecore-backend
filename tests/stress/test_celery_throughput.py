@@ -113,17 +113,13 @@ def monitor_queue_depth():
     redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
     r = redis.from_url(redis_url)
 
-    env = os.environ.get("HIVECORE_ENV", "production")
-    prefix = f"{env}-" if env != "production" else ""
-
     queues = ["default", "chat", "file_processing"]
     print("\n  队列深度:")
     for q in queues:
-        key = f"{prefix}{q}"
-        depth = r.llen(key)
-        print(f"    {key}: {depth}")
+        depth = r.llen(q)
+        print(f"    {q}: {depth}")
 
-    return {q: r.llen(f"{prefix}{q}") for q in queues}
+    return {q: r.llen(q) for q in queues}
 
 
 def wait_for_drain(target_queue: str, timeout: int = 300):
@@ -133,9 +129,7 @@ def wait_for_drain(target_queue: str, timeout: int = 300):
     redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
     r = redis.from_url(redis_url)
 
-    env = os.environ.get("HIVECORE_ENV", "production")
-    prefix = f"{env}-" if env != "production" else ""
-    key = f"{prefix}{target_queue}"
+    key = target_queue
 
     initial = r.llen(key)
     if initial == 0:

@@ -27,7 +27,7 @@ def test_skillrelease_preview_html_url_persists():
         version='2026-05-19-002',
         hivecore_type='knowledge',
         hivecore_tier='workshop',
-        preview_html_url='https://test-hives-preview-cache.oss-cn-hangzhou.aliyuncs.com/preview.html?Signature=xxx',
+        preview_html_url='https://pro-hive-preview-cache.oss-cn-hangzhou.aliyuncs.com/preview.html?Signature=xxx',
         preview_oss_key='tenant-1/skill-foo/review-abc.html',
         preview_signed_until=datetime(2026, 5, 20, tzinfo=timezone.utc),
         benchmark={'pass_rate': 0.85, 'total_evals': 3},

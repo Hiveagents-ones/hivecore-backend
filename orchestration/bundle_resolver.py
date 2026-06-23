@@ -11,10 +11,6 @@ Priority order:
 2. **Current bundle in the deploy tier** — ``BundleRelease.objects.filter(
    tier=<deploy_tier>, is_current=True)`` where ``<deploy_tier>`` is read
    from the ``BUNDLE_DEFAULT_TIER`` env var (defaults to ``production``).
-   Staging ECS sets ``BUNDLE_DEFAULT_TIER=beta`` so that
-   ``push_code_staging.sh --promote`` (which sets ``tier=beta,
-   is_current=True``) actually takes effect without manual per-round pins
-   or a DB-side ``tier=production`` hack.
 3. **Legacy env fallback** — ``os.environ.get('CODE_BUNDLE_URL', '')``.
    Kept temporarily so day-zero deploys with unseeded DB still work.
 4. **Empty string** — container falls back to image default.

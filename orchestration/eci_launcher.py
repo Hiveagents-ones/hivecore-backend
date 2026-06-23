@@ -219,13 +219,12 @@ class ECIAgentLauncher:
             else ""
         )
 
-        _hivecore_env = os.environ.get("HIVECORE_ENV", "production")
         tags = [
             {"Key": "agent_id", "Value": agent_id},
             {"Key": "agent_role", "Value": role},
             {"Key": "execution_id", "Value": execution_id},
             {"Key": "tenant_id", "Value": tenant_id},
-            {"Key": "hivecore_env", "Value": _hivecore_env},
+            {"Key": "hivecore_env", "Value": "production"},
         ]
 
         request = CreateContainerGroupRequest(

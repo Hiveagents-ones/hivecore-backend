@@ -29,7 +29,7 @@ provenance is cited inline as ``# src: <path>:<line>``.
 Usage::
 
     python -m benchmark.webgen_adapter \
-        --base-url https://testapi.yisuitec.com \
+        --base-url https://mainapi.yisuitec.com \
         --api-key  hc_xxxxxxxx \
         --dataset  data/webgen_test.jsonl \
         --arm      multi_agent \
@@ -122,7 +122,7 @@ class HiveCoreClient:
 
         Args:
             base_url (`str`):
-                API root, e.g. ``https://testapi.yisuitec.com`` (no trailing slash).
+                API root, e.g. ``https://mainapi.yisuitec.com`` (no trailing slash).
             api_key (`str`):
                 Tenant API key.
             timeout (`float`, optional):
@@ -411,7 +411,7 @@ def main(argv: list[str] | None = None) -> int:
             Process exit code (0 on success).
     """
     parser = argparse.ArgumentParser(description="WebGen-Bench generation adapter for HiveCore")
-    parser.add_argument("--base-url", required=True, help="API root, e.g. https://testapi.yisuitec.com")
+    parser.add_argument("--base-url", required=True, help="API root, e.g. https://mainapi.yisuitec.com")
     parser.add_argument("--api-key", required=True, help="Tenant API key (X-API-Key)")
     parser.add_argument("--dataset", required=True, help="Path to webgen test split (.jsonl)")
     parser.add_argument("--arm", choices=["multi_agent", "single_agent"], default="multi_agent")

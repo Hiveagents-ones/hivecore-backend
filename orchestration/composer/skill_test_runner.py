@@ -131,7 +131,7 @@ def _run_via_real_eci(run, rel) -> None:
     # 3. Launch ECI ContainerGroup.
     backend_url = (
         getattr(_dj_settings, 'BACKEND_PUBLIC_URL', '')
-        or 'https://testapi.yisuitec.com'
+        or 'https://mainapi.yisuitec.com'
     )
     cg_id = build_and_launch_skill_test_eci(
         run=run,

@@ -10,7 +10,7 @@ def test_sign_get_url_returns_https_url_with_signature():
 
     fake_bucket = MagicMock()
     fake_bucket.sign_url.return_value = (
-        'https://test-hives.oss-cn-hangzhou.aliyuncs.com/skills/foo/v1.tar.gz'
+        'https://pro-hive.oss-cn-hangzhou.aliyuncs.com/skills/foo/v1.tar.gz'
         '?Expires=1700000000&OSSAccessKeyId=AKxxx&Signature=abc%3D'
     )
     with patch(

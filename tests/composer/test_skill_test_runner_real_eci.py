@@ -87,7 +87,7 @@ def test_real_eci_flag_on_calls_launcher_and_polls(scenario):
         'orchestration.composer.skill_test_runner._REAL_ECI_POLL_SECONDS', 0.2,
     ), patch(
         'orchestration._oss_signing.sign_get_url',
-        return_value='https://test-hives.oss/probe?Signature=xxx',
+        return_value='https://pro-hive.oss/probe?Signature=xxx',
     ), patch(
         'orchestration.skill_test_eci_launcher.build_and_launch_skill_test_eci',
         return_value='eci-cg-fake-12345',
@@ -110,7 +110,7 @@ def test_real_eci_launch_failure_marks_run_failed(scenario):
 
     with patch.dict(os.environ, {'SKILL_TEST_USE_REAL_ECI': '1'}), patch(
         'orchestration._oss_signing.sign_get_url',
-        return_value='https://test-hives.oss/probe?Signature=xxx',
+        return_value='https://pro-hive.oss/probe?Signature=xxx',
     ), patch(
         'orchestration.skill_test_eci_launcher.build_and_launch_skill_test_eci',
         return_value=None,
@@ -134,7 +134,7 @@ def test_real_eci_timeout_marks_run_failed(scenario):
         'orchestration.composer.skill_test_runner._REAL_ECI_POLL_SECONDS', 0.2,
     ), patch(
         'orchestration._oss_signing.sign_get_url',
-        return_value='https://test-hives.oss/probe?Signature=xxx',
+        return_value='https://pro-hive.oss/probe?Signature=xxx',
     ), patch(
         'orchestration.skill_test_eci_launcher.build_and_launch_skill_test_eci',
         return_value='eci-cg-stuck',

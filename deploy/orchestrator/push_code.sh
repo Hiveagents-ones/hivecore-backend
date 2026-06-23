@@ -313,8 +313,7 @@ SIZE=$(ls -lh "/tmp/$BUNDLE" | awk '{print $5}')
 echo "Bundle: /tmp/$BUNDLE ($SIZE)"
 
 # ── Upload to OSS
-# Bucket is overridable so staging can push to test-hives without touching
-# the production pro-hive bucket. Defaults preserve historical prod behavior.
+# Bucket is overridable via BUNDLE_OSS_BUCKET; defaults to the prod bundle bucket.
 BUNDLE_OSS_BUCKET="${BUNDLE_OSS_BUCKET:-pro-hive}"
 BUNDLE_OSS_ENDPOINT_PUBLIC="${BUNDLE_OSS_ENDPOINT_PUBLIC:-oss-cn-hangzhou.aliyuncs.com}"
 BUNDLE_OSS_ENDPOINT_INTERNAL="${BUNDLE_OSS_ENDPOINT_INTERNAL:-oss-cn-hangzhou-internal.aliyuncs.com}"

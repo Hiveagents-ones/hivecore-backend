@@ -1,7 +1,6 @@
 """OSS upload + signed URL helpers for preview artifacts.
 
-Bucket: env var ``PREVIEW_CACHE_BUCKET`` (staging: ``test-hives-preview-cache``,
-prod: ``hive-preview-cache``). Key layout:
+Bucket: env var ``PREVIEW_CACHE_BUCKET`` (prod: ``hive-preview-cache``). Key layout:
 
     {tenant_id}/{skill_name}/{artifact_kind}-{sha1[:12]}.{ext}
 

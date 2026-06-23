@@ -8,7 +8,6 @@ import pytest
 def test_target_table_includes_required_origins():
     from scripts.oss_cors_reconcile import TARGET
     assert "https://ones.yisuitec.com" in TARGET["pro-hive"]
-    assert "https://onestest.yisuitec.com" in TARGET["test-hives"]
     assert "https://bit.yisuitec.com" in TARGET["pro-hive"]
 
 
@@ -44,7 +43,7 @@ def test_apply_writes_backup_and_puts_cors(tmp_path):
 
 
 def test_restore_from_backup_extracts_bucket_name_with_hyphen(tmp_path):
-    """Bucket names containing '-' (pro-hive, test-hives) must be parsed correctly."""
+    """Bucket names containing '-' (e.g. pro-hive) must be parsed correctly."""
     from scripts.oss_cors_reconcile import restore_from_backup
     backup_path = tmp_path / "oss-cors-backup-pro-hive-20260512_161234.json"
     backup_path.write_text(json.dumps([{
@@ -68,22 +67,6 @@ def test_restore_from_backup_extracts_bucket_name_with_hyphen(tmp_path):
     assert captured["bucket_name"] == "pro-hive", \
         f"expected 'pro-hive', got {captured['bucket_name']!r}"
     fake_bucket.put_bucket_cors.assert_called()
-
-
-def test_restore_from_backup_handles_test_hives(tmp_path):
-    from scripts.oss_cors_reconcile import restore_from_backup
-    backup_path = tmp_path / "oss-cors-backup-test-hives-20260512_161234.json"
-    backup_path.write_text(json.dumps([]))
-    captured = {}
-    fake_bucket = MagicMock()
-
-    def fake_get_bucket(name):
-        captured["bucket_name"] = name
-        return fake_bucket
-
-    with patch("scripts.oss_cors_reconcile._get_bucket", side_effect=fake_get_bucket):
-        restore_from_backup(backup_path)
-    assert captured["bucket_name"] == "test-hives"
 
 
 def test_apply_skips_bucket_on_fetch_failure(tmp_path):

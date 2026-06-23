@@ -56,9 +56,9 @@ def test_launcher_calls_eci_with_inline_command_and_env(run, scenario):
     ):
         cg_id = build_and_launch_skill_test_eci(
             run=run,
-            signed_skill_url='https://test-hives.oss/probe?Signature=xxx',
+            signed_skill_url='https://pro-hive.oss/probe?Signature=xxx',
             backend_token='fake-token',
-            backend_url='https://testapi.yisuitec.com',
+            backend_url='https://mainapi.yisuitec.com',
         )
 
     assert cg_id == 'eci-cg-fake-12345'
@@ -68,10 +68,10 @@ def test_launcher_calls_eci_with_inline_command_and_env(run, scenario):
     # Verify env vars
     container = request.container[0]
     env_map = {ev.key: ev.value for ev in container.environment_var}
-    assert env_map['SKILL_OSS_URL'] == 'https://test-hives.oss/probe?Signature=xxx'
+    assert env_map['SKILL_OSS_URL'] == 'https://pro-hive.oss/probe?Signature=xxx'
     assert env_map['SKILL_NAME'] == 'probe-skill'
     assert env_map['SCENARIO_PROMPT'] == 'count to three'
-    assert env_map['BACKEND_URL'] == 'https://testapi.yisuitec.com'
+    assert env_map['BACKEND_URL'] == 'https://mainapi.yisuitec.com'
     assert env_map['RUN_ID'] == str(run.id)
     assert env_map['BACKEND_TOKEN'] == 'fake-token'
 

@@ -10493,7 +10493,7 @@ class ContainerOrchestrator:
                     )
                     _backend_url = (
                         getattr(_dj_settings, "BACKEND_PUBLIC_URL", "")
-                        or "https://testapi.yisuitec.com"
+                        or "https://mainapi.yisuitec.com"
                     )
                     for _cfg in agent_configs:
                         _aid = _cfg.get("agent_id")

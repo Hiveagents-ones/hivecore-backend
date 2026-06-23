@@ -305,9 +305,8 @@ SILICONFLOW_EMBEDDING_MODEL = os.environ.get(
 
 # Wildcard subdomain Caddy reverse-proxies to ECI container previews.
 # Production: ones.yisuitec.com (matches existing prod Caddy + cert).
-# Staging: previewtest.yisuitec.com (set via env in staging/.env).
 # Used by ``PreviewSession.preview_url`` and the Caddyfile generator in
-# ``execution.preview_tasks``. A single env var keeps the two in sync.
+# ``execution.preview_tasks``.
 PREVIEW_DOMAIN = os.environ.get('PREVIEW_DOMAIN', 'ones.yisuitec.com').strip()
 
 
@@ -465,18 +464,11 @@ SIMPLE_JWT = {
 # Redis URL (for SSE pub/sub and caching)
 REDIS_URL = os.environ.get('REDIS_URL', None)  # e.g., redis://localhost:6379/0
 
-# Environment isolation
-# Set HIVECORE_ENV=staging on test server, production defaults to 'production'
-HIVECORE_ENV = os.environ.get('HIVECORE_ENV', 'production')
-
-# Cache configuration — key prefix prevents staging/prod collision on shared Redis
-_CACHE_KEY_PREFIX = f'{HIVECORE_ENV}:' if HIVECORE_ENV != 'production' else ''
 if REDIS_URL:
     CACHES = {
         'default': {
             'BACKEND': 'django.core.cache.backends.redis.RedisCache',
             'LOCATION': REDIS_URL,
-            'KEY_PREFIX': _CACHE_KEY_PREFIX,
         }
     }
 else:
@@ -485,7 +477,6 @@ else:
         'default': {
             'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
             'LOCATION': 'django_cache_table',
-            'KEY_PREFIX': _CACHE_KEY_PREFIX,
         }
     }
 
@@ -499,10 +490,7 @@ CELERY_TIMEZONE = TIME_ZONE
 CELERY_TASK_TRACK_STARTED = True
 CELERY_TASK_TIME_LIMIT = 3600  # 1 hour max per task
 
-# Queue isolation: staging/prod share the same Redis, so prefix queues by env
-_QUEUE_PREFIX = f'{HIVECORE_ENV}-' if HIVECORE_ENV != 'production' else ''
-
-CELERY_TASK_DEFAULT_QUEUE = f'{_QUEUE_PREFIX}default'
+CELERY_TASK_DEFAULT_QUEUE = 'default'
 # Worker-level memory protection (matches deploy/Dockerfile.worker)
 # --max-memory-per-child: graceful recycle when a worker process exceeds 500MB
 # --max-tasks-per-child: recycle after 10 tasks to prevent memory leak buildup
@@ -515,14 +503,14 @@ CELERY_WORKER_CONCURRENCY = 2
 
 # Route file processing tasks to a dedicated queue
 CELERY_TASK_ROUTES = {
-    'api.tasks.file_processing.*': {'queue': f'{_QUEUE_PREFIX}file_processing'},
-    'api.tasks.chat_tasks.*': {'queue': f'{_QUEUE_PREFIX}chat'},
-    'api.tasks.memory_tasks.*': {'queue': f'{_QUEUE_PREFIX}chat'},
-    'api.tasks.image_gen_tasks.*': {'queue': f'{_QUEUE_PREFIX}image_gen'},
-    'orchestration.tasks.relay_redis_centrifugo_task': {'queue': f'{_QUEUE_PREFIX}chat'},
-    'orchestration.tasks.check_stale_executions': {'queue': f'{_QUEUE_PREFIX}chat'},
+    'api.tasks.file_processing.*': {'queue': 'file_processing'},
+    'api.tasks.chat_tasks.*': {'queue': 'chat'},
+    'api.tasks.memory_tasks.*': {'queue': 'chat'},
+    'api.tasks.image_gen_tasks.*': {'queue': 'image_gen'},
+    'orchestration.tasks.relay_redis_centrifugo_task': {'queue': 'chat'},
+    'orchestration.tasks.check_stale_executions': {'queue': 'chat'},
     # Execution tasks use dedicated prefork worker to avoid gevent+asyncio conflict
-    'orchestration.tasks.execute_project_a2a': {'queue': f'{_QUEUE_PREFIX}execution'},
+    'orchestration.tasks.execute_project_a2a': {'queue': 'execution'},
     # Preview-build worker — skill-creator Claude Code subprocess (threads pool)
     'orchestration.unified_skill_pipeline': {'queue': 'preview-build'},
 }
@@ -536,7 +524,7 @@ CELERY_BEAT_SCHEDULE = {
 }
 
 # Priority queue for Max-tier users
-CELERY_PRIORITY_QUEUE = f'{_QUEUE_PREFIX}priority'
+CELERY_PRIORITY_QUEUE = 'priority'
 
 # Centrifugo real-time messaging
 CENTRIFUGO_API_URL = os.environ.get('CENTRIFUGO_API_URL', '')  # http://127.0.0.1:8601/api
@@ -544,10 +532,8 @@ CENTRIFUGO_API_KEY = os.environ.get('CENTRIFUGO_API_KEY', '')
 CENTRIFUGO_TOKEN_SECRET = os.environ.get('CENTRIFUGO_TOKEN_SECRET', '')
 CENTRIFUGO_WS_URL = os.environ.get('CENTRIFUGO_WS_URL', '')  # wss://mainapi.yisuitec.com/connection/websocket
 
-# Centrifugo channel prefix for environment isolation
-# Staging channels: "staging.sse:xxx", "staging.execution:xxx"
-# Production channels: "sse:xxx", "execution:xxx" (no prefix)
-CENTRIFUGO_CHANNEL_PREFIX = f'{HIVECORE_ENV}.' if HIVECORE_ENV != 'production' else ''
+# Centrifugo channel prefix (kept for consumers; empty string in production)
+CENTRIFUGO_CHANNEL_PREFIX = ''
 
 # VAPID keys for Web Push (P-G.4 Task 6). Generate with `vapid --gen`.
 # Used by observability.notifications._send_webpush — empty values
