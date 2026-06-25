@@ -10484,20 +10484,44 @@ class ContainerOrchestrator:
 
                 # T7': write per-agent skill_invocation_meta.json so the Stop hook
                 # can authenticate its callback POST to /api/v1/skill-invocations/.
-                # Skipped silently per-agent on failure — the hook is a tracking
-                # nicety, not on the round-success critical path.
+                # Token are pre-minted on the Celery host (the ECI container has
+                # no Django and cannot sign with ``SECRET_KEY``); we just read
+                # them out of the orchestrator config and write the per-agent
+                # file. Skipped silently per-agent on failure — the hook is a
+                # tracking nicety, not on the round-success critical path.
                 try:
-                    from django.conf import settings as _dj_settings
                     from orchestration.composer.skill_invocation_meta import (
                         write_skill_invocation_meta,
                     )
+                    _sit_tokens = self.config.get(
+                        "skill_invocation_tokens"
+                    ) or {}
                     _backend_url = (
-                        getattr(_dj_settings, "BACKEND_PUBLIC_URL", "")
+                        self.config.get("skill_invocation_url")
+                        or self.config.get("backend_api_url")
+                        or os.environ.get("BACKEND_API_URL")
                         or "https://mainapi.yisuitec.com"
                     )
+                    # ``skill_invocation_url`` carries the full path already;
+                    # ``backend_api_url`` / env carries only the base — strip
+                    # the path suffix so ``write_skill_invocation_meta`` can
+                    # re-append it uniformly via ``rstrip("/") + PATH``.
+                    if _backend_url.endswith("/api/v1/skill-invocations/"):
+                        _backend_url = _backend_url[
+                            : -len("/api/v1/skill-invocations/")
+                        ]
                     for _cfg in agent_configs:
                         _aid = _cfg.get("agent_id")
                         if not _aid:
+                            continue
+                        _token = _sit_tokens.get(_aid)
+                        if not _token:
+                            logger.warning(
+                                "[%s] no pre-minted skill_invocation token "
+                                "in config; Stop hook callbacks disabled "
+                                "for this agent",
+                                _aid,
+                            )
                             continue
                         try:
                             write_skill_invocation_meta(
@@ -10507,6 +10531,7 @@ class ContainerOrchestrator:
                                 agent_id=_aid,
                                 skill_names=list(self._approved_skills),
                                 backend_url=_backend_url,
+                                token=_token,
                             )
                         except Exception:
                             logger.exception(

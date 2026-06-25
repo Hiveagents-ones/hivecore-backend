@@ -31,6 +31,7 @@ def write_skill_invocation_meta(
     agent_id: str,
     skill_names: Iterable[str],
     backend_url: str,
+    token: str | None = None,
     token_ttl_seconds: int = 7200,
 ) -> str:
     """Write ``skill_invocation_meta.json`` under ``home_root``.
@@ -53,24 +54,33 @@ def write_skill_invocation_meta(
             Base URL of the backend (e.g. ``https://mainapi.yisuitec.com``).
             Trailing slash optional. The invocation endpoint path
             (``/api/v1/skill-invocations/``) is appended.
+        token (`str | None`, optional):
+            Pre-minted HMAC bearer. Pass this from the host-side Celery
+            worker when calling from a context without Django (e.g. the
+            ECI container orchestrator) — the container has no
+            ``SECRET_KEY`` and cannot mint. When ``None``, the helper
+            falls back to ``api._skill_invocation_auth.mint_token``
+            (host-side use only).
         token_ttl_seconds (`int`, optional):
-            TTL for the HMAC bearer. Default 7200 (2 hours) — long enough
-            for any conceivable round duration plus buffer.
+            TTL for the HMAC bearer when minted here. Default 7200
+            (2 hours) — long enough for any conceivable round duration
+            plus buffer. Ignored when ``token`` is provided.
 
     Returns:
         `str`:
             Absolute path of the meta file written.
     """
-    from api._skill_invocation_auth import mint_token
-
     os.makedirs(home_root, exist_ok=True)
 
-    token = mint_token(
-        project_id=project_id,
-        round_seq=round_seq,
-        agent_id=agent_id,
-        ttl_seconds=token_ttl_seconds,
-    )
+    if token is None:
+        from api._skill_invocation_auth import mint_token
+
+        token = mint_token(
+            project_id=project_id,
+            round_seq=round_seq,
+            agent_id=agent_id,
+            ttl_seconds=token_ttl_seconds,
+        )
 
     url = backend_url.rstrip("/") + INVOCATION_PATH
 

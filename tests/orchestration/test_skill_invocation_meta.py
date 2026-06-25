@@ -98,6 +98,30 @@ def test_write_meta_trailing_slash_on_backend_url_handled():
         assert meta['url'] == 'https://x.example/api/v1/skill-invocations/'
 
 
+def test_write_meta_uses_caller_supplied_token():
+    """When caller provides ``token=``, the helper writes it verbatim
+    and does NOT attempt to mint (so it works without Django settings,
+    matching the ECI container's no-Django runtime).
+    """
+    from orchestration.composer.skill_invocation_meta import (
+        write_skill_invocation_meta,
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        home_root = os.path.join(tmpdir, 'agent-x')
+
+        write_skill_invocation_meta(
+            home_root=home_root,
+            project_id='p', round_seq=1, agent_id='a',
+            skill_names=['s'],
+            backend_url='https://x.example',
+            token='PRE_MINTED_TOKEN_FROM_CELERY',
+        )
+
+        with open(os.path.join(home_root, 'skill_invocation_meta.json')) as fh:
+            meta = json.load(fh)
+        assert meta['token'] == 'PRE_MINTED_TOKEN_FROM_CELERY'
+
+
 def test_write_meta_empty_skill_names_still_writes():
     """Even if skill_names is empty, the meta file is still written so the
     Stop hook can run (it will just find no skills to count and POST nothing)."""

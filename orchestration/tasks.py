@@ -892,6 +892,14 @@ async def _execute_a2a_async(
             + (["task_graph_state"] if not use_in_container_planning else [])
         )
 
+        # 把 round_number 塞进 container_config,_launch_orchestrator_eci
+        # 用它给 skill_invocation token 绑 (project_id, round_seq, agent_id)。
+        # 两个 container_config 分支(in-container-planning / legacy)都不包含
+        # round_number,这里统一补一刀。
+        container_config["round_number"] = int(
+            getattr(execution_round, "round_number", 0) or 0
+        )
+
         # ── 4. Launch container ─────────────────────────────
         # Container calls back via webhook when done — no polling needed.
         cloud_provider = os.environ.get("CLOUD_PROVIDER", "aws")
@@ -1092,6 +1100,60 @@ async def _launch_orchestrator_eci(
     from .eci_launcher import ECIAgentLauncher, AgentInstance
 
     launcher = ECIAgentLauncher()
+
+    # Mint per-agent skill-invocation tokens on the host. The ECI
+    # container has no Django (and must not — see feedback_no_specialization),
+    # so it cannot call ``api._skill_invocation_auth.mint_token`` which
+    # signs with Django ``SECRET_KEY``. Pre-sign here and ship the
+    # ``{agent_id: token}`` dict in the orchestrator config; the in-
+    # container Stop-hook bootstrap (container_orchestrator.py T7') reads
+    # the dict and writes ``skill_invocation_meta.json`` per agent.
+    # Without this, every round logged
+    # ``ModuleNotFoundError: No module named 'django'`` and Stop hook
+    # callbacks were disabled — DB ``total_tokens``/``cost_usd`` stayed at
+    # 0 (SSE usage was still pushed but never persisted).
+    try:
+        from api._skill_invocation_auth import mint_token as _mint_sit
+        _team_members = config.get("team_members") or []
+        _agent_configs_for_sit = config.get("agent_configs") or [
+            {"agent_id": _tm.get("agent_id")} for _tm in _team_members
+        ]
+        _round_seq = int(
+            config.get("round_number")
+            or config.get("round_seq")
+            or 0
+        )
+        _project_id_for_sit = str(config.get("project_id") or "")
+        _sit_tokens: dict[str, str] = {}
+        for _cfg in _agent_configs_for_sit:
+            _aid = (_cfg or {}).get("agent_id") or ""
+            if not _aid or _aid in _sit_tokens:
+                continue
+            try:
+                _sit_tokens[_aid] = _mint_sit(
+                    project_id=_project_id_for_sit,
+                    round_seq=_round_seq,
+                    agent_id=_aid,
+                    ttl_seconds=7200,
+                )
+            except Exception:
+                logger.exception(
+                    "[SIT] mint failed for agent_id=%s", _aid
+                )
+        config["skill_invocation_tokens"] = _sit_tokens
+        config["skill_invocation_url"] = (
+            (config.get("backend_api_url") or "https://mainapi.yisuitec.com")
+            .rstrip("/")
+            + "/api/v1/skill-invocations/"
+        )
+        logger.info(
+            "[SIT] minted %d token(s) for round=%s",
+            len(_sit_tokens), execution_round_id,
+        )
+    except Exception:
+        logger.exception("[SIT] failed to prepare skill-invocation tokens")
+        config.setdefault("skill_invocation_tokens", {})
+        config.setdefault("skill_invocation_url", "")
 
     config_json = json.dumps(config, default=str)
     config_b64 = base64.b64encode(config_json.encode("utf-8")).decode("ascii")
