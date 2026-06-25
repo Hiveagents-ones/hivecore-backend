@@ -16335,6 +16335,18 @@ class ContainerOrchestrator:
             len(agent_plans_data),
         )
 
+        # R5 收尾推送 —— 不依赖文件冲突触发的 R5.5 分支。
+        # 若 agent 分仓无冲突,R5.5 block 不会进入,R5 (consensus_r5) 是最后
+        # 一个 phase 事件;之后 graph 展开/skill 创建/agent 启动需 1-3 分钟,
+        # 这段时间前端 stage indicator 卡在 R5 active,用户报告"卡在 R5"。
+        # 此处统一补推 consensus_r5_5,让前端切到"R5+ 计划终稿"label 并保留
+        # R5 active 状态(PHASE_TO_STAGE_IDX 映射到 4),直至 board execution
+        # 推 phase="executing"(idx=5)切到全 done。
+        self.sse.on_progress(
+            phase="consensus_r5_5",
+            message="共识完成,正在规划任务图...",
+        )
+
         # P0-B: persist R4 per-agent task plans into AgentTaskItem so
         # the Manager 待办移交 card and sidebar agent task lists fill
         # in immediately. Failures swallowed by the helper.
