@@ -945,7 +945,11 @@ async def _execute_a2a_async(
 
         # ── 5. Save state and return ─────────────────────────
         # Container will callback via /orchestrator-callback/ when done.
-        execution_round.execution_phase = "executing"
+        # 此处只表示"ECI 容器已起、orchestrator 即将接管",不代表已经进入业务执行。
+        # 真正的 phase="executing" 由容器内 container_orchestrator 在共识结束、
+        # 任务图开始执行时推送。前端 EXECUTION_PHASES 把 "executing" 当作"切办公室"
+        # 的信号 —— 若此处直接推 executing,用户刚进会议室就被弹走,看不到圆桌共识。
+        execution_round.execution_phase = "ecs_started"
         execution_round.save(
             update_fields=["ecs_context", "execution_phase"]
             + (["task_graph_state"] if not use_in_container_planning
@@ -956,7 +960,7 @@ async def _execute_a2a_async(
             from execution.models import ExecutionProgress
             ExecutionProgress.objects.filter(
                 execution_round=execution_round,
-            ).update(current_phase="executing", progress_percent=5)
+            ).update(current_phase="ecs_started", progress_percent=5)
         except Exception:
             pass
 
@@ -964,7 +968,7 @@ async def _execute_a2a_async(
         relay_redis_centrifugo_task.delay(execution_round_id)
 
         sse.on_progress(
-            phase="executing",
+            phase="ecs_started",
             message="Container launched, agents working...",
             progress_percent=5,
         )
