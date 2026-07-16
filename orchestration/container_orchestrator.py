@@ -4912,6 +4912,33 @@ class ContainerOrchestrator:
 
         return graph_data, agent_configs, llm_config
 
+    def _write_empty_api_spec(self, spec_path) -> None:
+        """Atomically write an empty ``{"paths": {}}`` api_spec skeleton.
+
+        Args:
+            spec_path (`pathlib.Path`):
+                Destination path for the api_spec.json file. Its parent
+                directory is assumed to already exist.
+
+        Returns:
+            `None`
+        """
+        import json as _json
+
+        try:
+            tmp = spec_path.with_suffix(".json.tmp")
+            tmp.write_text(
+                _json.dumps({"paths": {}}, indent=2, ensure_ascii=False)
+            )
+            tmp.replace(spec_path)
+            logger.info(
+                "[bootstrap] wrote empty api_spec skeleton at %s", spec_path,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[bootstrap] failed to write empty api_spec.json: %s", exc,
+            )
+
     async def _generate_and_persist_contract(
         self,
         requirements: list[dict],
@@ -4947,6 +4974,27 @@ class ContainerOrchestrator:
                 spec_path.parent, exc,
             )
             return  # silent skip
+
+        # Skip endpoint seeding entirely when the plan produced no
+        # code-backend agent (pure doc / content / frontend-only projects).
+        # Seeding endpoints owned by a phantom 'backend-agent' that never
+        # runs /verify strands every endpoint at status='claimed', which the
+        # peer-comm gate then reads as an unverified backend → api_score 0 →
+        # the round can never clear the 0.9 threshold. Writing an empty
+        # skeleton lets acceptance take the no-api weighting branch instead.
+        # Done before the ArchitectAgent call to save a pointless LLM round.
+        has_backend_agent = any(
+            c.get("template") == "code-backend" for c in agent_configs
+        )
+        if not has_backend_agent:
+            logger.info(
+                "[bootstrap] no code-backend agent in agent_configs "
+                "(size=%d) — skipping endpoint seeding, writing empty "
+                "skeleton",
+                len(agent_configs),
+            )
+            self._write_empty_api_spec(spec_path)
+            return
 
         api_endpoints: list[dict] = []
         try:
