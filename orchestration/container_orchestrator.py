@@ -1141,10 +1141,27 @@ _FRONTEND_FRAMEWORK_TOKENS = (
 )
 _FRONTEND_NAME_TOKENS = ("frontend", "front-end", "web", "client", "ui")
 
-# vite.config proxy target: ``target: 'http://localhost:3005'`` (also
-# 127.0.0.1, https, and back-tick / double-quote string literals).
+# vite.config supports two equally-valid proxy shapes; LLM-generated
+# code uses both, so we must match either:
+#   1. object form:    '/api': { target: 'http://localhost:3005' }
+#   2. shorthand form: '/api': 'http://localhost:3005'
+# (project 729's real vite.config.ts used the shorthand form, which the
+#  original object-only pattern missed entirely.)
+#
+# Object form — keyed on the ``target:`` property.  Accepts localhost /
+# 127.0.0.1, http/https, and back-tick / single / double quotes.
 _VITE_PROXY_TARGET_PATTERN = re.compile(
     r"""target\s*:\s*['"`]\s*https?://"""
+    r"""(?:localhost|127\.0\.0\.1)""" r""":(\d{2,5})""",
+    re.IGNORECASE,
+)
+# Shorthand form — a quoted path key (must start with ``/``, optionally
+# ``^/`` for regex keys) mapped directly to a quoted URL string.  The
+# leading-slash requirement on the key keeps this anchored to genuine
+# proxy entries and avoids matching unrelated ``"key": "http://..."``
+# pairs (e.g. metadata / homepage fields, services.json).
+_VITE_PROXY_SHORTHAND_PATTERN = re.compile(
+    r"""['"`]\^?/[^'"`]*['"`]\s*:\s*['"`]\s*https?://"""
     r"""(?:localhost|127\.0\.0\.1)""" r""":(\d{2,5})""",
     re.IGNORECASE,
 )
@@ -1351,43 +1368,56 @@ def _check_port_contract(
                     text = f.read()
             except OSError:
                 continue
-            pattern = (
-                _VITE_PROXY_TARGET_PATTERN if is_vite
-                else _PKG_PROXY_TARGET_PATTERN
-            )
+            if is_vite:
+                patterns = (
+                    _VITE_PROXY_TARGET_PATTERN,
+                    _VITE_PROXY_SHORTHAND_PATTERN,
+                )
+            else:
+                patterns = (_PKG_PROXY_TARGET_PATTERN,)
             rel = os.path.relpath(fpath, delivery_dir)
-            for m in pattern.finditer(text):
-                try:
-                    proxy_port = int(m.group(1))
-                except (TypeError, ValueError):
-                    continue
-                if proxy_port in backend_ports:
-                    continue
-                # Recover the full source line for the report.
-                line_start = text.rfind("\n", 0, m.start()) + 1
-                line_end = text.find("\n", m.start())
-                if line_end == -1:
-                    line_end = len(text)
-                line_text = text[line_start:line_end].strip()
-                if single_port is not None:
-                    fix = (
-                        f"{rel} proxy target {proxy_port} 应改为 "
-                        f"services.json 声明的 backend 端口 {single_port}"
-                    )
-                else:
-                    fix = (
-                        f"{rel} proxy target {proxy_port} 不在已声明的 "
-                        f"backend 端口集合 {sorted_ports} 中，请改为其中之一"
-                    )
-                issues.append({
-                    "type": "port_contract_mismatch",
-                    "file": rel,
-                    "line": line_text,
-                    "proxy_port": proxy_port,
-                    "expected_ports": sorted_ports,
-                    "expected_port": single_port,
-                    "message": fix,
-                })
+            # Dedupe: object + shorthand patterns must not double-count
+            # the same offending line.
+            seen: set[tuple[int, str]] = set()
+            for pattern in patterns:
+                for m in pattern.finditer(text):
+                    try:
+                        proxy_port = int(m.group(1))
+                    except (TypeError, ValueError):
+                        continue
+                    if proxy_port in backend_ports:
+                        continue
+                    # Recover the full source line for the report.
+                    line_start = text.rfind("\n", 0, m.start()) + 1
+                    line_end = text.find("\n", m.start())
+                    if line_end == -1:
+                        line_end = len(text)
+                    line_text = text[line_start:line_end].strip()
+                    dedup_key = (proxy_port, line_text)
+                    if dedup_key in seen:
+                        continue
+                    seen.add(dedup_key)
+                    if single_port is not None:
+                        fix = (
+                            f"{rel} proxy target {proxy_port} 应改为 "
+                            f"services.json 声明的 backend 端口 "
+                            f"{single_port}"
+                        )
+                    else:
+                        fix = (
+                            f"{rel} proxy target {proxy_port} 不在已声明的 "
+                            f"backend 端口集合 {sorted_ports} 中，"
+                            f"请改为其中之一"
+                        )
+                    issues.append({
+                        "type": "port_contract_mismatch",
+                        "file": rel,
+                        "line": line_text,
+                        "proxy_port": proxy_port,
+                        "expected_ports": sorted_ports,
+                        "expected_port": single_port,
+                        "message": fix,
+                    })
     return issues
 
 

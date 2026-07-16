@@ -44,6 +44,7 @@ def _services_json(shared: str, services: dict) -> None:
     )
 
 
+# Object form: '/api': { target: 'http://localhost:PORT' }
 _VITE = """\
 import {{ defineConfig }} from 'vite'
 export default defineConfig({{
@@ -53,6 +54,18 @@ export default defineConfig({{
         target: 'http://localhost:{port}',
         changeOrigin: true,
       }},
+    }},
+  }},
+}})
+"""
+
+# Shorthand form: '/api': 'http://localhost:PORT' (project 729 real).
+_VITE_SHORTHAND = """\
+import {{ defineConfig }} from 'vite'
+export default defineConfig({{
+  server: {{
+    proxy: {{
+      '/api': 'http://localhost:{port}',
     }},
   }},
 }})
@@ -147,6 +160,57 @@ def test_mismatch_detected(tmp_path):
     assert iss["expected_port"] == 3001
     assert iss["expected_ports"] == [3001]
     assert "3005" in iss["message"] and "3001" in iss["message"]
+
+
+def test_shorthand_proxy_mismatch_detected(tmp_path):
+    # Project 729 regression: vite shorthand form, 3005 vs declared 3001.
+    delivery = str(tmp_path / "delivery")
+    shared = str(tmp_path / "shared")
+    _services_json(shared, {
+        "frontend": {"port": 3000, "framework": "vite-react"},
+        "backend": {"port": 3001, "framework": "fastapi"},
+    })
+    _write(
+        os.path.join(delivery, "frontend", "vite.config.ts"),
+        _VITE_SHORTHAND.format(port=3005),
+    )
+    issues = _check_port_contract(shared, delivery, {})
+    assert len(issues) == 1
+    assert issues[0]["proxy_port"] == 3005
+    assert issues[0]["expected_port"] == 3001
+    assert issues[0]["file"] == os.path.join("frontend", "vite.config.ts")
+
+
+def test_shorthand_proxy_consistent_no_output(tmp_path):
+    delivery = str(tmp_path / "delivery")
+    shared = str(tmp_path / "shared")
+    _services_json(shared, {
+        "frontend": {"port": 3000, "framework": "vite-react"},
+        "backend": {"port": 3001, "framework": "fastapi"},
+    })
+    _write(
+        os.path.join(delivery, "frontend", "vite.config.ts"),
+        _VITE_SHORTHAND.format(port=3001),
+    )
+    assert _check_port_contract(shared, delivery, {}) == []
+
+
+def test_object_and_shorthand_not_double_counted(tmp_path):
+    # A single offending line must not be reported twice even though
+    # both patterns are applied to vite files.
+    delivery = str(tmp_path / "delivery")
+    shared = str(tmp_path / "shared")
+    _services_json(shared, {
+        "backend": {"port": 3001, "framework": "fastapi"},
+    })
+    # Object form: the shorthand regex could also glimpse the URL, so
+    # this guards the dedupe path.
+    _write(
+        os.path.join(delivery, "frontend", "vite.config.ts"),
+        _VITE.format(port=3005),
+    )
+    issues = _check_port_contract(shared, delivery, {})
+    assert len(issues) == 1
 
 
 def test_no_backend_declaration_skips(tmp_path):
