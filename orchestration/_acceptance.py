@@ -6440,18 +6440,59 @@ const {{ chromium }} = require('playwright');
             else:
                 overall = 0.6 * ux_score + 0.4 * req_avg
 
-        # C: If the api-validation report shows many 404/502/500
-        # responses, the backend is broken — cap api_score hard.  A
-        # glowing code review (api-validation reads routes/ files and
-        # assumes they work) cannot rescue an unreachable service.
+        # C: Anchor api_score to the real success rate observed during
+        # the api-validation phase.  Previously this branch counted raw
+        # 404/502/500/503 *substring* mentions in the report and, at
+        # >=6, hard-capped api_score to 0.30 — a cliff that (a) gave no
+        # convergence gradient (23 errors and 6 errors scored the same
+        # 0.30, so a fix round that repaired 17 errors saw no movement)
+        # and (b) miscounted narrative mentions like "fixed the 404".
+        #
+        # The api-validation phase already records deterministic call
+        # stats (see _parse_api_validation_stats / self._last_api_validation_stats:
+        # {"total": N, "errors_404_500": M}).  When present, derive
+        # api_score = (total - err) / total so every repaired error
+        # moves the score.  When stats are missing, fall back to the
+        # regex mention count but fold it continuously (0.1 per mention)
+        # instead of a single 0.30 cliff.
+        # 来源: orchestration/_acceptance.py:889 _parse_api_validation_stats
+        # 来源: orchestration/_acceptance.py:3553 self._last_api_validation_stats
         if has_api_score:
-            import re as _re_api
-            _bad = len(_re_api.findall(
-                r"\b(?:404|502|500|503)\b", api_report or "",
-            ))
-            if _bad >= 6:
-                api_score = min(api_score, 0.30)
-                acceptance["api_unreachable_count"] = _bad
+            _api_stats = getattr(self, "_last_api_validation_stats", None) or {}
+            _stats_total = _api_stats.get("total", 0)
+            _stats_err = _api_stats.get("errors_404_500", 0)
+            if isinstance(_stats_total, int) and _stats_total > 0:
+                _success_rate = (_stats_total - _stats_err) / _stats_total
+                api_score = min(api_score, max(0.0, _success_rate))
+                acceptance["api_success_rate"] = round(_success_rate, 4)
+                acceptance["api_call_total"] = _stats_total
+                acceptance["api_call_errors"] = _stats_err
+            else:
+                # Fallback: no deterministic stats — estimate error
+                # volume from the report text and fold continuously.
+                import re as _re_api
+                _bad = len(_re_api.findall(
+                    r"\b(?:404|502|500|503)\b", api_report or "",
+                ))
+                if _bad > 0:
+                    api_score = min(api_score, max(0.0, 1.0 - _bad * 0.1))
+                    acceptance["api_unreachable_count"] = _bad
+
+            # Recompute overall with the anchored api_score.  Without
+            # this, the api gradient never reaches the weighted total
+            # (overall was computed above before the anchor) and the
+            # fix round loses its convergence signal.  The D-block below
+            # re-derives overall again when ux_blockers clamp ux_score.
+            if have_ux:
+                overall = (
+                    0.5 * ux_score
+                    + 0.3 * api_score
+                    + 0.2 * req_avg
+                )
+            elif is_fe_only and not ux_ran:
+                overall = 0.5 * req_avg + 0.5 * api_score
+            else:
+                overall = min(0.5 * req_avg + 0.5 * api_score, 0.70)
 
         # D: If the UX report surfaced blocking issues (blank page,
         # compile error, runtime crash, console errors, missing
@@ -6501,15 +6542,38 @@ const {{ chromium }} = require('playwright');
                 overall = min(overall, 0.70)
             acceptance["completion_gate_hit"] = True
 
+        # API-error gate.  A delivery cannot claim "passed" while any
+        # declared endpoint still returns 404/500 (deterministic stats
+        # err>0) or remains status=claimed (unpublished_endpoints).
+        # Previously api errors only bled through the weighted average
+        # and could be masked by strong UX/req scores, so the passed
+        # threshold was actually *looser* than the fix-round gradient.
+        # Empty-contract / no-backend projects are unaffected: they have
+        # no api-validation stats (total=0) and no claimed endpoints, so
+        # api_errors_present stays False (see commit 2d23ce5c — api
+        # contract seeding is skipped when no backend agent exists).
+        # 来源: orchestration/_acceptance.py:1870 unpublished_endpoints
+        # 来源: orchestration/_acceptance.py:3553 _last_api_validation_stats
+        _gate_stats = getattr(self, "_last_api_validation_stats", None) or {}
+        _gate_err = _gate_stats.get("errors_404_500", 0)
+        _unpublished = acceptance.get("unpublished_endpoints") or []
+        api_errors_present = (
+            (isinstance(_gate_err, int) and _gate_err > 0)
+            or bool(_unpublished)
+        )
+
         # Determine status.  UX acts as a gate: even a high weighted
         # score cannot reach "passed" if the user-visible experience
         # is below 0.80 or has blocking issues.  Completion gate also
         # blocks "passed" if not enough subtasks actually finished.
+        # API-error gate blocks "passed" when any declared endpoint is
+        # still 404/500 or unpublished (highest reachable = partial).
         if (
             overall >= 0.90
             and (not have_ux or ux_score >= 0.80)
             and not ux_blockers
             and (completion is None or completion >= 0.95)
+            and not api_errors_present
         ):
             status = "passed"
         elif overall >= 0.50:
