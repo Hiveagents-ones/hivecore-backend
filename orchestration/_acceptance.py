@@ -2008,6 +2008,19 @@ class AcceptanceValidator:
         except Exception:
             pass
 
+        # ── Three-state measurement flag ──
+        # When the UX runner crashed and retries were exhausted, the UX
+        # report is truncated, not evidence of a bad delivery.  Mark the
+        # measurement invalid so _recalculate_score skips the ux=40
+        # downgrade and the orchestrator can re-measure instead of
+        # reverting on a phantom regression.
+        _meas_valid = getattr(self, "_ux_measurement_valid", True)
+        acceptance["measurement_valid"] = _meas_valid
+        if not _meas_valid:
+            acceptance["measurement_invalid_reason"] = getattr(
+                self, "_ux_measurement_invalid_reason", "",
+            )
+
         # ── Deterministic score: override LLM's subjective number ──
         self._recalculate_score(
             acceptance,
@@ -4046,13 +4059,132 @@ const {{ chromium }} = require('playwright');
             sse_inner_round=self.current_inner_round,
             on_raw_event=_ux_raw_event,
         )
-        result = await runner.run(prompt, **_kw)
-        if getattr(result, "turn_count", 0) == 0:
-            logger.warning("[ux-validation] 0-turn empty, retrying once")
-            result = await runner.run(prompt, **_kw)
+        result = await self._run_ux_with_checkpoint_retry(
+            runner, prompt, _kw,
+        )
         self._ux_tool_history = getattr(result, "tool_history", []) or []
         self._ux_validation_usage = result.usage
         return result.text
+
+    async def _run_ux_with_checkpoint_retry(
+        self,
+        runner: Any,
+        prompt: str,
+        run_kwargs: dict,
+    ) -> Any:
+        """Run the UX validator with crash-resilient checkpoint retries.
+
+        Three-state measurement (crash != low quality).  A crashed runner
+        — circuit-breaker KILL (rc=-2), idle timeout (rc=-1) or a CLI
+        error — returns a *truncated* report, not evidence of a bad
+        delivery.  Feeding that truncation into scoring collapses ux to
+        ~40 (50% weight) and sinks an otherwise-healthy project.  So retry
+        up to twice, prefixing a checkpoint so the validator resumes from
+        the flows it already verified instead of restarting and dying at
+        the same spot.  On exhaustion, mark the measurement invalid via
+        ``self._ux_measurement_valid`` so the caller can re-measure
+        rather than downgrade.
+
+        Args:
+            runner (`Any`):
+                A ``ClaudeRunner`` instance exposing ``async run()``.
+            prompt (`str`):
+                The base UX validation prompt.
+            run_kwargs (`dict`):
+                Keyword arguments forwarded to ``runner.run``.
+
+        Returns:
+            `Any`:
+                The final ``RunResult`` (last attempt), whether or not it
+                succeeded.
+        """
+        result = await runner.run(prompt, **run_kwargs)
+        self._ux_measurement_valid = True
+        self._ux_measurement_invalid_reason = ""
+        _max_ux_retries = 2
+        _attempt = 0
+        while (
+            getattr(result, "return_code", 0) != 0
+            or getattr(result, "turn_count", 0) == 0
+        ) and _attempt < _max_ux_retries:
+            _attempt += 1
+            logger.warning(
+                "[ux-validation] runner unhealthy "
+                "(rc=%s, turns=%s), retry %d/%d with checkpoint",
+                getattr(result, "return_code", 0),
+                getattr(result, "turn_count", 0),
+                _attempt, _max_ux_retries,
+            )
+            _done = self._extract_completed_flows(result.text or "")
+            _resume_prefix = ""
+            if _done:
+                _resume_prefix = (
+                    "【断点续验】此前验证已完成以下页面/流程，"
+                    "**不要重复**这些已验证项，从断点继续验证剩余项：\n"
+                    + "\n".join(f"- ✅ {d}" for d in _done)
+                    + "\n每验完一个 flow 立即丢弃该 flow 的 snapshot 内容，"
+                    "不要在上下文里堆积 snapshot。\n\n"
+                )
+            result = await runner.run(_resume_prefix + prompt, **run_kwargs)
+
+        if (
+            getattr(result, "return_code", 0) != 0
+            or getattr(result, "turn_count", 0) == 0
+        ):
+            self._ux_measurement_valid = False
+            self._ux_measurement_invalid_reason = (
+                f"ux-validation runner unhealthy after "
+                f"{_max_ux_retries} retries "
+                f"(final rc={getattr(result, 'return_code', 0)}, "
+                f"turns={getattr(result, 'turn_count', 0)})"
+            )
+            logger.warning(
+                "[ux-validation] measurement invalid: %s",
+                self._ux_measurement_invalid_reason,
+            )
+        return result
+
+    @staticmethod
+    def _extract_completed_flows(report: str) -> list[str]:
+        """Extract already-verified page/flow names from a UX report.
+
+        Used to build a checkpoint prefix when retrying a crashed UX
+        validation run so the validator does not re-verify work it has
+        already completed.  Lines carrying a ✅ / 通过 / 成功 marker are
+        treated as completed items; the marker and surrounding noise are
+        stripped to a short label.
+
+        Args:
+            report (`str`):
+                Partial UX validation report text (possibly truncated).
+
+        Returns:
+            `list[str]`:
+                De-duplicated list of completed-flow labels (max 20).
+        """
+        if not report:
+            return []
+        done: list[str] = []
+        seen: set[str] = set()
+        for line in report.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if not any(
+                mark in stripped
+                for mark in ("✅", "通过", "验证成功", "PASS")
+            ):
+                continue
+            label = stripped.lstrip("-*# ").strip()
+            for mark in ("✅", "通过", "验证成功", "PASS"):
+                label = label.replace(mark, "").strip()
+            label = label.strip("：: -")[:120]
+            if label and label not in seen:
+                seen.add(label)
+                done.append(label)
+            if len(done) >= 20:
+                break
+        return done
 
     # ------------------------------------------------------------------
     # Cross-diagnosis
@@ -6288,6 +6420,23 @@ const {{ chromium }} = require('playwright');
             >= 0.50 → partial
             <  0.50 → failed
         """
+        # Three-state measurement guard.  When the UX measurement itself
+        # is unusable (runner crashed, retries exhausted), do NOT apply
+        # the ux=40 / per_req-empty downgrades — a broken measurement is
+        # not a failed delivery.  Force a distinct status so the
+        # orchestrator re-measures instead of reverting on a phantom
+        # regression, and leave the score unset (None) so the prior best
+        # is not overwritten.
+        if acceptance.get("measurement_valid") is False:
+            acceptance["status"] = "measurement_invalid"
+            acceptance["score"] = None
+            logger.warning(
+                "[measurement-invalid] UX measurement unusable (%s) — "
+                "skipping score downgrade, status=measurement_invalid",
+                acceptance.get("measurement_invalid_reason", ""),
+            )
+            return
+
         # v102 T5: collect all applicable caps first, apply strictest.
         # Previously, per_req-empty branch returned early at 0.70,
         # bypassing the UX-network cap (0.20/0.30).  A round with

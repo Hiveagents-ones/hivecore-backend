@@ -7450,6 +7450,65 @@ class ContainerOrchestrator:
                 score = acceptance.get("score", 0)
                 status = acceptance.get("status", "skipped")
 
+                # ── Three-state measurement: invalid ≠ regression ──
+                # When the UX runner crashed and retries were exhausted,
+                # the round was never actually measured (score is None,
+                # status "measurement_invalid").  Treating that as a
+                # regression would revert good work and poison the
+                # consecutive-regression counter.  Re-measure once (only
+                # acceptance, not execution); if still invalid, fall
+                # through to the normal flow with a neutral score so the
+                # round is neither checkpointed nor reverted.
+                if status == "measurement_invalid":
+                    logger.warning(
+                        "Round %d measurement invalid (%s) — "
+                        "re-measuring (acceptance only)",
+                        round_num,
+                        acceptance.get("measurement_invalid_reason", ""),
+                    )
+                    try:
+                        _accept_cfg = self.config.get(
+                            "acceptance_llm_config",
+                        )
+                        if _accept_cfg and _accept_cfg.get(
+                            "anthropic_api_key",
+                        ):
+                            _accept_llm = dict(llm_config)
+                            _accept_llm.update(_accept_cfg)
+                        else:
+                            _accept_llm = llm_config
+                        acceptance = await self._run_acceptance(
+                            _accept_llm,
+                        )
+                        round_result["acceptance"] = acceptance
+                        score = acceptance.get("score", 0)
+                        status = acceptance.get("status", "skipped")
+                    except Exception as _remeasure_exc:
+                        logger.warning(
+                            "Round %d re-measure failed: %s",
+                            round_num, _remeasure_exc,
+                        )
+                    if status == "measurement_invalid":
+                        # Still unmeasurable — do not update best, do not
+                        # revert, do not count as a regression, do not
+                        # generate fix tasks.  Continue with the next
+                        # round rather than deadlocking on this one.
+                        logger.warning(
+                            "Round %d still measurement invalid after "
+                            "re-measure — skipping checkpoint/revert, "
+                            "continuing to next round",
+                            round_num,
+                        )
+                        acceptance_feedback = [
+                            "上一轮 UX 验收测量失败（验证器进程崩溃），"
+                            "本轮请确保服务可访问后重新交付。",
+                        ]
+                        continue
+                    # Re-measure produced a usable score → normalize a
+                    # None score to 0.0 so downstream comparisons are safe.
+                    if score is None:
+                        score = 0.0
+
                 # Check if passed
                 if (
                     round_result.get("success")
