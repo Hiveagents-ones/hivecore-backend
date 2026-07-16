@@ -2054,10 +2054,16 @@ class AcceptanceValidator:
         # ── Acceptance Roundtable: git blame + ask_peer ──────────
         # When agents are still alive, ask responsible agents about
         # failures via A2A before returning the final result.
+        # measurement_invalid leaves score=None (unmeasured, not a
+        # failure) — coerce to 0.0 only for this numeric gate so
+        # ``None < 0.9`` never raises.
+        _score_gate = acceptance.get("score")
+        if not isinstance(_score_gate, (int, float)):
+            _score_gate = 0.0
         if (
             self._agent_instances
             and self._executor
-            and acceptance.get("score", 0) < 0.9
+            and _score_gate < 0.9
         ):
             roundtable_issues = await self._acceptance_roundtable(
                 acceptance, full_text,
@@ -2068,17 +2074,21 @@ class AcceptanceValidator:
         # Emit final acceptance status via SSE
         score = acceptance.get("score", 0)
         status = acceptance.get("status", "error")
+        # Three-state: measurement_invalid carries score=None (the round
+        # was never actually measured).  Render "N/A" instead of doing
+        # arithmetic on None.
+        _pct = self._fmt_score_pct(score)
         if status in ("passed", "partial"):
             self.sse.on_agent_status(
                 self._ACCEPT_NODE, self._ACCEPT_AGENT, "completed",
-                message=f"验收完成: {status} ({int(score * 100)}%)",
+                message=f"验收完成: {status} ({_pct})",
                 phase="acceptance_done",
                 inner_round=self.current_inner_round,
             )
         else:
             self.sse.on_agent_status(
                 self._ACCEPT_NODE, self._ACCEPT_AGENT, "failed",
-                message=f"验收失败: {status} ({int(score * 100)}%)",
+                message=f"验收失败: {status} ({_pct})",
                 phase="acceptance_error",
                 inner_round=self.current_inner_round,
             )
@@ -2135,7 +2145,11 @@ class AcceptanceValidator:
                         else "acceptance_error"
                     ),
                     "inner_round_number": self.current_inner_round,
-                    "score": float(score),
+                    "score": (
+                        float(score)
+                        if isinstance(score, (int, float))
+                        else None
+                    ),
                     "status": status,
                     "per_requirement": per_req_list,
                     "report_s3_key": report_s3_key or "",
@@ -2625,6 +2639,10 @@ class AcceptanceValidator:
         if not isinstance(prev_score, (int, float)):
             return
         score = acceptance.get("score", 0)
+        # Three-state: measurement_invalid leaves score=None (unmeasured).
+        # An unmeasured round is neither pass nor regression — skip.
+        if not isinstance(score, (int, float)):
+            return
         if prev_score > 1:
             prev_score = prev_score / 100.0
         if score > 1:
@@ -4143,6 +4161,28 @@ const {{ chromium }} = require('playwright');
                 self._ux_measurement_invalid_reason,
             )
         return result
+
+    @staticmethod
+    def _fmt_score_pct(score: Any) -> str:
+        """Format an acceptance score as a percentage display string.
+
+        Three-state safe: a ``measurement_invalid`` round carries
+        ``score=None`` (never measured), which must render as ``"N/A"``
+        rather than raising ``TypeError`` on ``None * 100``.
+
+        Args:
+            score (`Any`):
+                The acceptance score — a 0..1 float, a 0..100 number, or
+                ``None`` when the round was not measured.
+
+        Returns:
+            `str`:
+                ``"N/A"`` for a non-numeric score, otherwise ``"<n>%"``.
+        """
+        if not isinstance(score, (int, float)):
+            return "N/A"
+        pct = int(score * 100) if score <= 1 else int(score)
+        return f"{pct}%"
 
     @staticmethod
     def _extract_completed_flows(report: str) -> list[str]:
@@ -6027,12 +6067,13 @@ const {{ chromium }} = require('playwright');
 
         score = acceptance.get("score", 0)
         status = acceptance.get("status", "unknown")
-        score_pct = int(score * 100) if isinstance(score, float) and score <= 1 else score
+        # Three-state: measurement_invalid leaves score=None → "N/A".
+        score_pct = self._fmt_score_pct(score)
 
         lines = [
             "# 验收报告",
             "",
-            f"**总分**: {score_pct}% | **状态**: {status}",
+            f"**总分**: {score_pct} | **状态**: {status}",
             "",
             "---",
             "",
