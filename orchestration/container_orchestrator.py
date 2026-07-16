@@ -37,6 +37,7 @@ import base64
 import json
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -1119,6 +1120,275 @@ def _check_contract_drift(
                 "url": base,
             })
     return drift
+
+
+# ── Deterministic port-contract precheck ──────────────────────────
+# Empirical root cause (project 729, coffee-shop full-stack): the
+# frontend ``vite.config.ts`` proxied ``/api`` to ``localhost:3005``
+# while the backend actually listened on 3001 (declared in
+# ``services.json`` / ``startup_manifest.json``).  Every API call
+# 404'd, and three rounds of LLM cross-diagnosis "found" the cause in
+# prose but the fix tasks never prioritised it, so the round never
+# converged.  This class of bug has a closed value domain (a port
+# number must belong to a declared set) and must be caught by
+# deterministic code before acceptance, not left to the LLM.
+
+# Frontend dev-server frameworks / service names — their own listen
+# port is NOT a valid proxy *target* (the proxy forwards to a backend).
+_FRONTEND_FRAMEWORK_TOKENS = (
+    "vite", "react", "vue", "next", "nuxt", "angular", "svelte",
+    "solid", "remix", "astro", "webpack", "cra",
+)
+_FRONTEND_NAME_TOKENS = ("frontend", "front-end", "web", "client", "ui")
+
+# vite.config proxy target: ``target: 'http://localhost:3005'`` (also
+# 127.0.0.1, https, and back-tick / double-quote string literals).
+_VITE_PROXY_TARGET_PATTERN = re.compile(
+    r"""target\s*:\s*['"`]\s*https?://"""
+    r"""(?:localhost|127\.0\.0\.1)""" r""":(\d{2,5})""",
+    re.IGNORECASE,
+)
+# package.json CRA-style proxy: ``"proxy": "http://localhost:3005"``.
+_PKG_PROXY_TARGET_PATTERN = re.compile(
+    r'"proxy"\s*:\s*"\s*https?://'
+    r'(?:localhost|127\.0\.0\.1)' r':(\d{2,5})',
+    re.IGNORECASE,
+)
+
+
+def _is_frontend_service(name: str, framework: str) -> bool:
+    """Return True when a declared service is a frontend dev server.
+
+    A frontend service's own listen port is never a valid proxy
+    *target*, so it is excluded from the backend-port set used to
+    validate proxy configuration.
+
+    Args:
+        name (`str`):
+            The service / repo name (e.g. ``"frontend"``).
+        framework (`str`):
+            The declared framework string (e.g. ``"vite-react"``).
+
+    Returns:
+        `bool`:
+            True when the service looks like a frontend dev server.
+    """
+    fw = (framework or "").lower()
+    nm = (name or "").lower()
+    if any(tok in fw for tok in _FRONTEND_FRAMEWORK_TOKENS):
+        return True
+    if any(tok in nm for tok in _FRONTEND_NAME_TOKENS):
+        return True
+    return False
+
+
+def _collect_declared_backend_ports(
+    shared_dir: str | None,
+    delivery_dir: str | None,
+    consensus: dict | None,
+) -> set[int]:
+    """Collect declared backend service ports from all authoritative
+    sources.
+
+    Merges ports from the consensus ``repos`` list, the shared
+    ``services.json`` service map, and every ``startup_manifest.json``
+    found under the delivery/shared dirs.  Ports belonging to frontend
+    services (see `_is_frontend_service`) are excluded because they are
+    never valid proxy targets.
+
+    Args:
+        shared_dir (`str | None`):
+            Path to ``/workspace/shared`` (holds ``services.json`` and
+            legacy ``startup_manifest.json``).
+        delivery_dir (`str | None`):
+            Path to the delivery workspace root (holds per-repo
+            ``startup_manifest.json`` files).
+        consensus (`dict | None`):
+            The consensus dict; its ``repos`` entries carry
+            authoritative ``port`` values.
+
+    Returns:
+        `set[int]`:
+            The set of declared backend ports (may be empty for pure
+            frontend / documentation projects).
+    """
+    import glob as _glob
+
+    ports: set[int] = set()
+
+    def _add(name: str, framework: str, port: object) -> None:
+        if isinstance(port, bool):  # bool is an int subclass — reject
+            return
+        if isinstance(port, int) and port > 0 and not _is_frontend_service(
+            name, framework,
+        ):
+            ports.add(port)
+
+    # 1. Consensus repos (authoritative — synced into services.json).
+    for repo in (consensus or {}).get("repos", []) or []:
+        if isinstance(repo, dict):
+            _add(
+                repo.get("name", ""),
+                repo.get("framework", ""),
+                repo.get("port", 0),
+            )
+
+    # 2. services.json service map: {"services": {name: {port, framework}}}.
+    if shared_dir:
+        svc_path = os.path.join(shared_dir, "services.json")
+        if os.path.isfile(svc_path):
+            try:
+                with open(svc_path, encoding="utf-8") as f:
+                    svc_data = json.load(f)
+                services = (svc_data or {}).get("services", {})
+                if isinstance(services, dict):
+                    for name, meta in services.items():
+                        if isinstance(meta, dict):
+                            _add(
+                                name,
+                                meta.get("framework", ""),
+                                meta.get("port", 0),
+                            )
+            except (OSError, ValueError):
+                pass
+
+    # 3. startup_manifest.json fragments: {"services": [{name, port}]}.
+    manifest_paths: list[str] = []
+    if delivery_dir and os.path.isdir(delivery_dir):
+        for root, _dirs, files in os.walk(delivery_dir):
+            if any(
+                p in root
+                for p in ("/node_modules", "/dist", "/build", "/.git")
+            ):
+                continue
+            if "startup_manifest.json" in files:
+                manifest_paths.append(
+                    os.path.join(root, "startup_manifest.json"),
+                )
+    if shared_dir:
+        manifest_paths.extend(
+            _glob.glob(os.path.join(shared_dir, "startup_*.json")),
+        )
+    for mpath in manifest_paths:
+        try:
+            with open(mpath, encoding="utf-8") as f:
+                mdata = json.load(f)
+        except (OSError, ValueError):
+            continue
+        for svc in (mdata or {}).get("services", []) or []:
+            if isinstance(svc, dict):
+                _add(
+                    svc.get("name", ""),
+                    svc.get("framework", ""),
+                    svc.get("port", 0),
+                )
+
+    return ports
+
+
+def _check_port_contract(
+    shared_dir: str | None,
+    delivery_dir: str | None,
+    consensus: dict | None,
+) -> list[dict]:
+    """Deterministically verify frontend proxy ports against declared
+    backend ports.
+
+    Parses (via regex, without executing JS) every ``vite.config.*``
+    and CRA-style ``package.json`` proxy under ``delivery_dir``, and
+    flags any proxy target port that is not in the declared backend
+    port set.  Pure frontend / documentation projects (no declared
+    backend port) and projects with no proxy configuration are skipped
+    with zero output.
+
+    Args:
+        shared_dir (`str | None`):
+            Path to ``/workspace/shared``.
+        delivery_dir (`str | None`):
+            Path to the delivery workspace root.
+        consensus (`dict | None`):
+            The consensus dict (its ``repos`` carry declared ports).
+
+    Returns:
+        `list[dict]`:
+            One structured issue per mismatched proxy, each with keys
+            ``type``, ``file`` (delivery-relative path), ``line``
+            (matched source line), ``proxy_port``, ``expected_ports``,
+            ``expected_port`` (single port when unambiguous, else
+            ``None``), and ``message`` (one-line fix instruction).
+            Empty when consistent, no backend declared, or no proxy.
+    """
+    if not delivery_dir or not os.path.isdir(delivery_dir):
+        return []
+
+    backend_ports = _collect_declared_backend_ports(
+        shared_dir, delivery_dir, consensus,
+    )
+    if not backend_ports:
+        # Pure frontend / doc project — nothing to validate against.
+        return []
+
+    sorted_ports = sorted(backend_ports)
+    single_port = sorted_ports[0] if len(sorted_ports) == 1 else None
+
+    issues: list[dict] = []
+    for root, _dirs, files in os.walk(delivery_dir):
+        if any(
+            p in root
+            for p in ("/node_modules", "/dist", "/build", "/.git")
+        ):
+            continue
+        for fn in files:
+            is_vite = fn.startswith("vite.config.") and fn.endswith(
+                (".ts", ".js", ".mts", ".cts", ".mjs", ".cjs"),
+            )
+            is_pkg = fn == "package.json"
+            if not (is_vite or is_pkg):
+                continue
+            fpath = os.path.join(root, fn)
+            try:
+                with open(fpath, encoding="utf-8", errors="ignore") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            pattern = (
+                _VITE_PROXY_TARGET_PATTERN if is_vite
+                else _PKG_PROXY_TARGET_PATTERN
+            )
+            rel = os.path.relpath(fpath, delivery_dir)
+            for m in pattern.finditer(text):
+                try:
+                    proxy_port = int(m.group(1))
+                except (TypeError, ValueError):
+                    continue
+                if proxy_port in backend_ports:
+                    continue
+                # Recover the full source line for the report.
+                line_start = text.rfind("\n", 0, m.start()) + 1
+                line_end = text.find("\n", m.start())
+                if line_end == -1:
+                    line_end = len(text)
+                line_text = text[line_start:line_end].strip()
+                if single_port is not None:
+                    fix = (
+                        f"{rel} proxy target {proxy_port} 应改为 "
+                        f"services.json 声明的 backend 端口 {single_port}"
+                    )
+                else:
+                    fix = (
+                        f"{rel} proxy target {proxy_port} 不在已声明的 "
+                        f"backend 端口集合 {sorted_ports} 中，请改为其中之一"
+                    )
+                issues.append({
+                    "type": "port_contract_mismatch",
+                    "file": rel,
+                    "line": line_text,
+                    "proxy_port": proxy_port,
+                    "expected_ports": sorted_ports,
+                    "expected_port": single_port,
+                    "message": fix,
+                })
+    return issues
 
 
 # v105 P4.12: R5.5 conflict strategy — cowrite vs split.
@@ -8155,6 +8425,7 @@ class ContainerOrchestrator:
                 self._task_failures = []
 
         self.sse.on_topology_update("accept-main", "completed")
+        self._merge_port_mismatch_into_acceptance(acceptance)
         round_result["acceptance"] = acceptance
         score = acceptance.get("score", 0)
 
@@ -9059,6 +9330,7 @@ class ContainerOrchestrator:
                 self._task_failures = []
 
         self.sse.on_topology_update("accept-main", "completed")
+        self._merge_port_mismatch_into_acceptance(acceptance)
         round_result["acceptance"] = acceptance
         score = acceptance.get("score", 0)
 
@@ -20119,6 +20391,31 @@ class ContainerOrchestrator:
         except Exception as _e:
             logger.warning("contract drift scan failed: %s", _e)
 
+        # Deterministic port-contract check: frontend proxy target must
+        # point at a declared backend port (project 729 root cause).
+        # Stashed for the acceptance phase to prepend to feedback +
+        # fatal_files; never appended to blocking ``issues`` — it is a
+        # code-config fix, not an env blocker.
+        self._pending_precheck_port_mismatch = []
+        try:
+            _delivery = getattr(
+                self.workspace, "repo_dir", None,
+            ) or getattr(self, "_shared_dir", None)
+            _shared = getattr(self, "_shared_dir", None)
+            port_issues = _check_port_contract(
+                _shared, _delivery, consensus,
+            )
+            if port_issues:
+                logger.warning(
+                    "[PreCheck] port-contract: %d proxy mismatch(es)",
+                    len(port_issues),
+                )
+                for iss in port_issues:
+                    logger.warning("  - %s", iss.get("message", iss))
+                self._pending_precheck_port_mismatch = list(port_issues)
+        except Exception as _pe:
+            logger.warning("port-contract check failed: %s", _pe)
+
         if issues:
             logger.warning(
                 "[PreCheck] %d issue(s):", len(issues),
@@ -20134,6 +20431,51 @@ class ContainerOrchestrator:
         # the LLM sees these via _format_precheck_hints(env_issues=...).
         self._pending_precheck_env_issues = list(issues)
         return issues
+
+    def _merge_port_mismatch_into_acceptance(
+        self,
+        acceptance: dict,
+    ) -> None:
+        """Prepend deterministic port-contract mismatches to acceptance.
+
+        Reads ``self._pending_precheck_port_mismatch`` (populated by
+        `_pre_acceptance_check`) and, for each mismatch, inserts a fix
+        instruction at the front of ``acceptance['recommendations']``
+        (which seeds the next round's ``acceptance_feedback``) and adds
+        the offending file to ``acceptance['fatal_files']`` so it takes
+        part in selective-revert protection.  No-op when there are no
+        mismatches, guaranteeing zero side effects for consistent /
+        backend-less projects.
+
+        Args:
+            acceptance (`dict`):
+                The acceptance result dict to mutate in place.
+        """
+        mismatches = getattr(self, "_pending_precheck_port_mismatch", None)
+        if not mismatches or not isinstance(acceptance, dict):
+            return
+        recs = acceptance.get("recommendations")
+        if not isinstance(recs, list):
+            recs = []
+        fatal = acceptance.get("fatal_files")
+        if not isinstance(fatal, list):
+            fatal = []
+        # Preserve mismatch order at the very front of recommendations.
+        prepend: list[str] = []
+        for iss in mismatches:
+            prepend.append(f"[端口契约] {iss.get('message', '')}")
+            _f = iss.get("file")
+            if _f and _f not in fatal:
+                fatal.insert(0, _f)
+        acceptance["recommendations"] = prepend + recs
+        acceptance["fatal_files"] = fatal
+        logger.info(
+            "[PreCheck] injected %d port-contract fix(es) into "
+            "acceptance feedback + fatal_files",
+            len(mismatches),
+        )
+        # Consume once — the next round's PreCheck repopulates the stash.
+        self._pending_precheck_port_mismatch = []
 
     # v110 DEPRECATED: _build_precheck_failed_round_result is orphaned.
     # Both call sites (R1 path ~line 5507 and fix-round path ~line 6179)
