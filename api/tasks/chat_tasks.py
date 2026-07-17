@@ -194,6 +194,68 @@ def _publish(client, channel: str, event_type: str, data: dict) -> None:
         logger.warning("[chat_task] Centrifugo publish failed for event=%s", event_type)
 
 
+def _ensure_project_and_notify(conversation, tenant_id, pub, *, name_prefix="项目"):
+    """Ensure the conversation has a Project, notifying the frontend early.
+
+    Idempotent: if the conversation already has a project, only backfills
+    ``main_conversation`` when missing and returns it without re-publishing.
+    Otherwise creates a placeholder-named project (the LLM-derived
+    ``project_name`` overrides it later via the ``项目 ``/``设计项目 `` prefix
+    check), links it to the conversation, and publishes ``project_attached``.
+
+    Calling this at the very start of ``_run_parallel_chat`` — before the
+    ~21s requirement generation — lets the frontend navigate to the project
+    shell as soon as the project exists, instead of waiting for the whole
+    parallel chat to finish.
+
+    Args:
+        conversation:
+            The ``Conversation`` instance being processed.
+        tenant_id:
+            Tenant primary key used to scope the created project (may be None).
+        pub (`Callable[[str, dict], None]`):
+            Channel publisher used to emit the ``project_attached`` event.
+        name_prefix (`str`, optional):
+            Placeholder name prefix. Defaults to ``"项目"``.
+
+    Returns:
+        The associated ``Project`` (existing or newly created).
+    """
+    project = conversation.project
+    if project is not None:
+        if not project.main_conversation_id:
+            project.main_conversation = conversation
+            project.save(update_fields=['main_conversation'])
+        return project
+
+    from api.models import Project
+    from tenants.models import Tenant
+    tenant_obj = Tenant.objects.filter(pk=tenant_id).first() if tenant_id else None
+    fallback_name = (
+        f"{name_prefix} {conversation.title[:180]}"
+        if conversation.title
+        else f"{name_prefix} {conversation.id}"
+    )
+    project = Project.objects.create(
+        name=fallback_name,
+        description="自动创建",
+        tenant=tenant_obj,
+    )
+    conversation.project = project
+    conversation.save(update_fields=['project'])
+    project.main_conversation = conversation
+    project.save(update_fields=['main_conversation'])
+    pub('project_attached', {
+        'project_id': project.id,
+        'name': project.name,
+    })
+    logger.info(
+        "[parallel_chat] Ensured project %s for conversation %s (early)",
+        project.id, conversation.id,
+    )
+    return project
+
+
 def _run_parallel_chat(
     *,
     chat_service,
@@ -222,6 +284,20 @@ def _run_parallel_chat(
 
     t_stream_start = time.monotonic()
     conversation_id = conversation.id
+
+    # ── Create project early + notify frontend ────────────────────
+    # project_attached must fire before the ~21s parallel requirement
+    # generation so the frontend can navigate to the project shell
+    # immediately instead of waiting on a null projectId. Idempotent —
+    # the post-parallel non-design / design branches below will find the
+    # project already present and skip their own creation.
+    try:
+        _ensure_project_and_notify(conversation, tenant_id, pub)
+    except Exception as e:  # noqa: BLE001 - never block chat on early attach
+        logger.warning(
+            "[parallel_chat] early project attach failed for conv %s: %s",
+            conversation_id, e,
+        )
 
     # Build messages once — shared by both paths
     messages = chat_service._build_messages(
@@ -607,42 +683,12 @@ def _post_parallel_chat(
         logger.warning("Failed to save assistant message to AA memory: %s", e)
 
     # ── Ensure project exists + project.main_conversation ─────────
-    # Previously project was only created on design-path messages (see
-    # `decisions.generate_prototype` branch below at line ~670), which
-    # blocked round launch for backend-API / doc / data-only conversations:
-    # frontend CouplingModule rejected "确认开始" when conversation.project_id
-    # was None. We now auto-create a project for any conversation that
-    # reaches post-parallel processing successfully.
-    project = conversation.project
-    if project is None:
-        from tenants.models import Tenant
-        tenant_obj = Tenant.objects.filter(pk=tenant_id).first() if tenant_id else None
-        # Use "项目 " prefix so the LLM-derived `project_name` can later
-        # override this placeholder via the check at line ~611 (same pattern
-        # as the design-path "设计项目 " prefix).
-        fallback_name = f"项目 {conversation.title[:180]}" if conversation.title else f"项目 {conversation_id}"
-        project = Project.objects.create(
-            name=fallback_name,
-            description="自动创建",
-            tenant=tenant_obj,
-        )
-        conversation.project = project
-        conversation.save(update_fields=['project'])
-        project.main_conversation = conversation
-        project.save(update_fields=['main_conversation'])
-        # Notify frontend so HomePage projectId state can update and the
-        # "确认开始" button stops being blocked by projectId=None.
-        pub('project_attached', {
-            'project_id': project.id,
-            'name': project.name,
-        })
-        logger.info(
-            "[parallel_chat] Auto-created project %s for conversation %s (non-design path)",
-            project.id, conversation_id,
-        )
-    elif not project.main_conversation_id:
-        project.main_conversation = conversation
-        project.save(update_fields=['main_conversation'])
+    # The project is normally created early in _run_parallel_chat (before the
+    # ~21s requirement generation) so the frontend can navigate immediately.
+    # This call is the idempotent fallback for paths that reach post-parallel
+    # processing without the early attach (e.g. non-parallel callers): if the
+    # project already exists it only backfills main_conversation and returns.
+    project = _ensure_project_and_notify(conversation, tenant_id, pub)
 
     # ── Completeness assessment / project metadata ────────────────
     completeness_assessment = req_result.get("completeness_assessment")
