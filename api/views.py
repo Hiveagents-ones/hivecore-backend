@@ -2688,6 +2688,109 @@ class AgentViewSetExtended(AgentViewSet):
         return Response(serializer.data)
 
 
+def _get_latest_round(project):
+    """Return the latest ExecutionRound of a project or None.
+
+    Args:
+        project (`Project`):
+            The project to look up the latest execution round for.
+
+    Returns:
+        `ExecutionRound | None`:
+            ``project.latest_execution_round_id`` resolved to a row when it
+            still exists, otherwise the highest ``round_number`` row for the
+            project, otherwise ``None``.
+    """
+    from execution.models import ExecutionRound
+
+    if project.latest_execution_round_id:
+        found = ExecutionRound.objects.filter(
+            id=project.latest_execution_round_id
+        ).first()
+        if found is not None:
+            return found
+    return (
+        ExecutionRound.objects.filter(project=project)
+        .order_by("-round_number")
+        .first()
+    )
+
+
+def _derive_lifecycle_stage(project, round_obj):
+    """Map Project.phase + latest round state to the 5-stage lifecycle.
+
+    Args:
+        project (`Project`):
+            The project whose lifecycle stage is being derived.
+        round_obj (`ExecutionRound | None`):
+            The latest execution round for the project, if any.
+
+    Returns:
+        `str`:
+            One of ``ideate | clarify | execute | accept | deliver``.
+    """
+    if project.phase == "delivery":
+        return "deliver"
+    if round_obj is not None and round_obj.status == "completed":
+        if getattr(round_obj, "user_acceptance", "pending") == "pending":
+            return "accept"
+        return "deliver"
+    if round_obj is not None and round_obj.status in ("pending", "running"):
+        return "execute"
+    if project.phase in ("team_building", "working"):
+        return "execute"
+    if project.phase == "conversation":
+        return "clarify"
+    return "ideate"
+
+
+def _serialize_round_summary(round_obj):
+    """Return a compact dict of the round for the lifecycle payload.
+
+    Args:
+        round_obj (`ExecutionRound | None`):
+            The execution round to serialize.
+
+    Returns:
+        `dict | None`:
+            Compact round summary, or ``None`` when ``round_obj`` is ``None``.
+    """
+    if round_obj is None:
+        return None
+    return {
+        "id": str(round_obj.id),
+        "status": round_obj.status,
+        "execution_phase": round_obj.execution_phase,
+        "round_number": round_obj.round_number,
+        "started_at": round_obj.started_at.isoformat() if round_obj.started_at else None,
+        "completed_at": round_obj.completed_at.isoformat() if round_obj.completed_at else None,
+        "passed_requirements": round_obj.passed_requirements,
+        "total_requirements": round_obj.total_requirements,
+    }
+
+
+def _get_preview_url(round_obj):
+    """Return the running PreviewSession url for the round, if any.
+
+    Args:
+        round_obj (`ExecutionRound | None`):
+            The execution round whose preview session should be looked up.
+
+    Returns:
+        `str | None`:
+            The preview URL when a preview session exists and is running,
+            otherwise ``None``.
+    """
+    if round_obj is None:
+        return None
+    from execution.models import PreviewSession
+
+    session = PreviewSession.objects.filter(execution_round=round_obj).first()
+    if session is None:
+        return None
+    return session.preview_url or None
+
+
 @extend_schema_view(
     list=extend_schema(summary="项目列表", tags=["项目"]),
     retrieve=extend_schema(summary="项目详情", tags=["项目"]),
@@ -2700,6 +2803,38 @@ class AgentViewSetExtended(AgentViewSet):
 )
 class ProjectViewSetExtended(ProjectViewSet):
     """Extended ProjectViewSet with file tree endpoint."""
+
+    @extend_schema(
+        summary="项目生命周期聚合",
+        description="""
+        聚合 Project.phase/status/progress + 最新 ExecutionRound + PreviewSession,
+        供前端 ProjectShell 驱动 ideate/clarify/execute/accept/deliver 五阶段展示。
+        """,
+        tags=["项目"],
+    )
+    @action(detail=True, methods=["get"], url_path="lifecycle")
+    def lifecycle(self, request, pk=None):
+        """Aggregate project lifecycle state for the ProjectShell frontend.
+
+        Returns:
+            `Response`:
+                stage (ideate|clarify|execute|accept|deliver), project meta,
+                latest execution round summary and preview url.
+        """
+        project = self.get_object()
+        round_obj = _get_latest_round(project)
+        return Response(
+            {
+                "project_id": project.id,
+                "stage": _derive_lifecycle_stage(project, round_obj),
+                "status": project.status,
+                "phase": project.phase,
+                "progress": project.progress,
+                "conversation_id": project.main_conversation_id,
+                "round": _serialize_round_summary(round_obj),
+                "preview_url": _get_preview_url(round_obj),
+            }
+        )
 
     @extend_schema(
         summary="获取项目文件树",
