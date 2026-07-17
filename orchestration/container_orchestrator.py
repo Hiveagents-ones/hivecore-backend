@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -3035,6 +3036,17 @@ def _guess_language(file_path: str) -> str:
 # A2A Orchestration (reuses protocol logic from orchestrator.py)
 # -----------------------------------------------------------------------
 
+class _StreamIdleTimeout(Exception):
+    """Raised when a board A2A event stream is idle past its timeout.
+
+    The A2A streaming connection can stay open with ``timeout=None`` yet
+    produce no events indefinitely — most often after a v117-B2 re-push
+    the sidecar has no fresh event to emit.  Treating that silence as a
+    reconnectable fault (rather than blocking forever inside ``async for``)
+    lets the executor fall back onto the task board as the source of truth.
+    """
+
+
 class _A2AExecutor:
     """Lightweight A2A task executor for in-container use.
 
@@ -3414,6 +3426,214 @@ class _A2AExecutor:
             )
             return None
 
+    async def _reconcile_board(
+        self,
+        *,
+        agent_url: str,
+        agent_role: str,
+        agent_id: str | None,
+        output: dict[str, Any],
+        seen_task_ids: set[str],
+        on_task_complete: Any,
+    ) -> dict[str, int]:
+        """Reconcile orchestrator progress against the agent's task board.
+
+        The task board is the source of truth; the A2A event stream is only
+        an accelerator.  For every task the board marks ``completed`` that
+        the orchestrator has not yet surfaced, a recovered result is
+        synthesized, appended to ``output["task_results"]`` and pushed
+        through *on_task_complete*.  A permanently silent stream can no
+        longer desync progress because the board is polled directly.
+
+        Args:
+            agent_url (`str`):
+                Agent's A2A base URL.
+            agent_role (`str`):
+                Agent role name, used for logging.
+            agent_id (`str | None`):
+                Stable agent id (unused for now beyond symmetry with the
+                stream path; kept so future board rows can attribute work).
+            output (`dict[str, Any]`):
+                The executor's mutable result dict; recovered results are
+                appended to ``output["task_results"]``.
+            seen_task_ids (`set[str]`):
+                Task ids already surfaced to the orchestrator; mutated in
+                place as new completed tasks are reconciled.
+            on_task_complete (`Any`):
+                ``async (task_id, data) -> None`` completion callback.
+
+        Returns:
+            `dict[str, int]`:
+                ``{"recovered": n, "pending": n, "total": n}`` where
+                *pending* counts board tasks not yet in a terminal state and
+                *total* counts all non-meta board tasks.
+        """
+        stats = {"recovered": 0, "pending": 0, "total": 0}
+        board_state = await self.get_agent_taskboard(agent_url)
+        if not board_state:
+            return stats
+        for t in board_state.get("tasks", []):
+            tid = t.get("task_id", "")
+            if not tid or tid == "_meta":
+                continue
+            stats["total"] += 1
+            status = t.get("status")
+            if status == "completed":
+                if tid in seen_task_ids:
+                    continue
+                recovered = {
+                    "board_task_id": tid,
+                    "success": True,
+                    "delivered": False,
+                    "elapsed_seconds": 0.0,
+                    "usage": {},
+                    "error": "",
+                    "recovered_on_reconnect": True,
+                }
+                output["task_results"].append(recovered)
+                seen_task_ids.add(tid)
+                self._board_task_completed.add(tid)
+                stats["recovered"] += 1
+                logger.info(
+                    "[%s] Reconciled completed task %s from board",
+                    agent_role, tid,
+                )
+                if on_task_complete:
+                    await on_task_complete(tid, recovered)
+            elif status not in ("failed", "cancelled"):
+                stats["pending"] += 1
+        return stats
+
+    async def _board_reconcile_watchdog(
+        self,
+        *,
+        agent_url: str,
+        agent_role: str,
+        agent_id: str | None,
+        output: dict[str, Any],
+        seen_task_ids: set[str],
+        on_task_complete: Any,
+        all_done: asyncio.Event,
+        interval: float,
+    ) -> None:
+        """Periodically reconcile the board while the stream is consumed.
+
+        Runs concurrently with the event-stream consumer.  Every *interval*
+        seconds it reconciles the board (see :meth:`_reconcile_board`); when
+        every board task has reached a terminal state it sets *all_done* so
+        the consumer can exit even if the stream is permanently silent.
+
+        Args:
+            agent_url (`str`):
+                Agent's A2A base URL.
+            agent_role (`str`):
+                Agent role name, used for logging.
+            agent_id (`str | None`):
+                Stable agent id, forwarded to :meth:`_reconcile_board`.
+            output (`dict[str, Any]`):
+                The executor's mutable result dict.
+            seen_task_ids (`set[str]`):
+                Task ids already surfaced to the orchestrator.
+            on_task_complete (`Any`):
+                ``async (task_id, data) -> None`` completion callback.
+            all_done (`asyncio.Event`):
+                Signalled when the board reports no pending tasks.
+            interval (`float`):
+                Seconds between reconciliation passes.
+        """
+        while not all_done.is_set():
+            try:
+                await asyncio.wait_for(all_done.wait(), timeout=interval)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                stats = await self._reconcile_board(
+                    agent_url=agent_url,
+                    agent_role=agent_role,
+                    agent_id=agent_id,
+                    output=output,
+                    seen_task_ids=seen_task_ids,
+                    on_task_complete=on_task_complete,
+                )
+            except Exception:  # pylint: disable=broad-except
+                logger.warning(
+                    "[%s] board reconcile watchdog error",
+                    agent_role, exc_info=True,
+                )
+                continue
+            if stats["total"] > 0 and stats["pending"] == 0:
+                logger.info(
+                    "[%s] Board fully reconciled (%d task(s), 0 pending) "
+                    "— signalling stream exit",
+                    agent_role, stats["total"],
+                )
+                all_done.set()
+                return
+
+    async def _iter_board_events(
+        self,
+        stream_iter: Any,
+        all_done: asyncio.Event,
+        idle_timeout: float,
+    ):
+        """Yield stream events, enforcing an idle timeout and all-done exit.
+
+        Wraps the raw A2A async iterator so the consumer can never block
+        forever on a silent stream:
+
+        * if no event arrives within *idle_timeout* seconds,
+          :class:`_StreamIdleTimeout` is raised so the caller falls back onto
+          its reconnect path;
+        * if *all_done* is set (by the reconciliation watchdog) the generator
+          returns, ending the ``async for`` cleanly.
+
+        Args:
+            stream_iter (`Any`):
+                The A2A stream's async iterator (``stream.__aiter__()``).
+            all_done (`asyncio.Event`):
+                Set when the board reports all tasks terminal.
+            idle_timeout (`float`):
+                Max seconds to wait for the next event before treating the
+                stream as idle.
+
+        Yields:
+            The next event object from the stream.
+
+        Raises:
+            _StreamIdleTimeout:
+                When the stream produces no event within *idle_timeout*.
+        """
+        while True:
+            anext_fut = asyncio.ensure_future(stream_iter.__anext__())
+            done_fut = asyncio.ensure_future(all_done.wait())
+            try:
+                finished, _pending = await asyncio.wait(
+                    {anext_fut, done_fut},
+                    timeout=idle_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for fut in (anext_fut, done_fut):
+                    if not fut.done():
+                        fut.cancel()
+            if not finished:
+                # Idle: no event and board not yet all-done — force reconnect.
+                # anext_fut was cancelled in the finally above; the raw stream
+                # is discarded by the caller's reconnect path.
+                raise _StreamIdleTimeout(
+                    f"no stream event for {idle_timeout:.0f}s"
+                )
+            if anext_fut in finished:
+                try:
+                    event = anext_fut.result()
+                except StopAsyncIteration:
+                    return
+                yield event
+            else:
+                # all_done won the race; the stream is discarded by the caller.
+                return
+
     async def execute_board(
         self,
         agent_url: str,
@@ -3511,47 +3731,21 @@ class _A2AExecutor:
                 }
 
                 # Recover from artifacts lost during streaming
-                # disconnects: on reconnect, query the agent's
-                # taskboard and fire callbacks for any tasks the
-                # agent has marked completed but whose per-task
+                # disconnects: on reconnect, reconcile against the
+                # agent's taskboard and fire callbacks for any tasks
+                # the agent has marked completed but whose per-task
                 # artifact never reached us.  Without this, a
                 # transient disconnect permanently desyncs
                 # orchestrator progress and cross-agent deps.
                 if _consecutive_fails > 0:
-                    board_state = await self.get_agent_taskboard(
-                        agent_url,
+                    await self._reconcile_board(
+                        agent_url=agent_url,
+                        agent_role=agent_role,
+                        agent_id=agent_id,
+                        output=output,
+                        seen_task_ids=_seen_task_ids,
+                        on_task_complete=on_task_complete,
                     )
-                    if board_state:
-                        for t in board_state.get("tasks", []):
-                            tid = t.get("task_id", "")
-                            if (
-                                tid
-                                and tid != "_meta"
-                                and t.get("status") == "completed"
-                                and tid not in _seen_task_ids
-                            ):
-                                recovered = {
-                                    "board_task_id": tid,
-                                    "success": True,
-                                    "delivered": False,
-                                    "elapsed_seconds": 0.0,
-                                    "usage": {},
-                                    "error": "",
-                                    "recovered_on_reconnect": True,
-                                }
-                                output["task_results"].append(
-                                    recovered,
-                                )
-                                _seen_task_ids.add(tid)
-                                logger.info(
-                                    "[%s] Recovered lost artifact "
-                                    "for completed task %s",
-                                    agent_role, tid,
-                                )
-                                if on_task_complete:
-                                    await on_task_complete(
-                                        tid, recovered,
-                                    )
 
                 # v117-B2: re-push in-flight tasks before resuming stream so
                 # the agent's persistent board (v117-B1) is fully synced.
@@ -3571,157 +3765,192 @@ class _A2AExecutor:
                             "[v117-B2] repush pre-stream error: %r", exc
                         )
 
-                async for event in client.send_message_streaming(request):
-                    result = event.root
-                    if hasattr(result, "error"):
-                        output["error"] = str(result.error)
-                        break
+                # The stream is only an accelerator; the board is the
+                # source of truth.  A reconciliation watchdog polls the
+                # board every RECONCILE_INTERVAL seconds so a permanently
+                # silent stream (e.g. after a v117-B2 re-push) can still
+                # drive completion, and the stream consumer honours a
+                # STREAM_IDLE_TIMEOUT so silence becomes a reconnect rather
+                # than a deadlock.
+                RECONCILE_INTERVAL = 60.0
+                STREAM_IDLE_TIMEOUT = 300.0
+                _all_done = asyncio.Event()
+                _stream = client.send_message_streaming(request)
+                _stream_iter = _stream.__aiter__()
+                _watchdog = asyncio.ensure_future(
+                    self._board_reconcile_watchdog(
+                        agent_url=agent_url,
+                        agent_role=agent_role,
+                        agent_id=agent_id,
+                        output=output,
+                        seen_task_ids=_seen_task_ids,
+                        on_task_complete=on_task_complete,
+                        all_done=_all_done,
+                        interval=RECONCILE_INTERVAL,
+                    )
+                )
+                try:
+                    async for event in self._iter_board_events(
+                        _stream_iter, _all_done, STREAM_IDLE_TIMEOUT
+                    ):
+                        result = event.root
+                        if hasattr(result, "error"):
+                            output["error"] = str(result.error)
+                            break
 
-                    inner = result.result
+                        inner = result.result
 
-                    if isinstance(inner, TaskStatusUpdateEvent):
-                        state = inner.status.state.value
-                        msg_text = ""
-                        if inner.status.message and inner.status.message.parts:
-                            for part in inner.status.message.parts:
-                                root = (
-                                    part.root if hasattr(part, "root") else part
-                                )
-                                if hasattr(root, "text"):
-                                    msg_text += root.text
-                        self.sse.on_agent_status(
-                            "board", agent_role, state, msg_text
-                        )
-
-                    elif isinstance(inner, TaskArtifactUpdateEvent):
-                        artifact = inner.artifact
-                        art_data = _parse_artifact(artifact)
-                        art_id = art_data.get("artifact_id", "")
-
-                        if art_id.startswith("board-task-start-"):
-                            # New event: sidecar fires this the moment
-                            # board.start_task() flips a task to
-                            # in_progress.  Carries description +
-                            # started_at so the WorkSpace gantt can
-                            # render the bar starting at the right
-                            # absolute time.
-                            data = art_data.get("data", {})
-                            board_tid = data.get("board_task_id", "")
-                            description = data.get("description", "")
-                            started_at = data.get("started_at", "")
-                            if board_tid and description:
-                                self._board_task_descriptions[board_tid] = description
-                                if started_at:
-                                    self._board_task_started_at[board_tid] = started_at
-                                self._board_task_agent[board_tid] = (
-                                    agent_id or agent_role
-                                )
-                            logger.info(
-                                "[%s] RECV %s started_at=%s",
-                                agent_role, art_id, started_at,
-                            )
-                            if (
-                                self._on_board_task_status_change
-                                and description
-                            ):
-                                try:
-                                    await self._on_board_task_status_change(
-                                        agent_id=agent_id or agent_role,
-                                        description=description,
-                                        status="in_progress",
-                                        started_at=started_at,
-                                        completed_at=None,
-                                        duration_minutes=None,
-                                        task_uid=board_tid,
+                        if isinstance(inner, TaskStatusUpdateEvent):
+                            state = inner.status.state.value
+                            msg_text = ""
+                            if inner.status.message and inner.status.message.parts:
+                                for part in inner.status.message.parts:
+                                    root = (
+                                        part.root if hasattr(part, "root") else part
                                     )
-                                except Exception:
-                                    logger.warning(
-                                        "[%s] start dual-write failed",
-                                        agent_role, exc_info=True,
-                                    )
-
-                        elif art_id.startswith("board-task-"):
-                            data = art_data.get("data", {})
-                            board_tid = data.get("board_task_id", "")
-                            task_success = data.get("success", False)
-                            logger.info(
-                                "[%s] RECV %s success=%s",
-                                agent_role, art_id, task_success,
+                                    if hasattr(root, "text"):
+                                        msg_text += root.text
+                            self.sse.on_agent_status(
+                                "board", agent_role, state, msg_text
                             )
-                            # Deduplicate: skip replayed results on reconnect
-                            if board_tid and board_tid in _seen_task_ids:
+
+                        elif isinstance(inner, TaskArtifactUpdateEvent):
+                            artifact = inner.artifact
+                            art_data = _parse_artifact(artifact)
+                            art_id = art_data.get("artifact_id", "")
+
+                            if art_id.startswith("board-task-start-"):
+                                # New event: sidecar fires this the moment
+                                # board.start_task() flips a task to
+                                # in_progress.  Carries description +
+                                # started_at so the WorkSpace gantt can
+                                # render the bar starting at the right
+                                # absolute time.
+                                data = art_data.get("data", {})
+                                board_tid = data.get("board_task_id", "")
+                                description = data.get("description", "")
+                                started_at = data.get("started_at", "")
+                                if board_tid and description:
+                                    self._board_task_descriptions[board_tid] = description
+                                    if started_at:
+                                        self._board_task_started_at[board_tid] = started_at
+                                    self._board_task_agent[board_tid] = (
+                                        agent_id or agent_role
+                                    )
                                 logger.info(
-                                    "[%s] SKIP %s (dedupe)",
-                                    agent_role, art_id,
+                                    "[%s] RECV %s started_at=%s",
+                                    agent_role, art_id, started_at,
                                 )
-                                continue
-                            output["task_results"].append(data)
-                            if board_tid:
-                                _seen_task_ids.add(board_tid)
-                                # Mark this task as completed so the
-                                # exit-time flush doesn't double-emit
-                                # a cancel signal for it.
-                                self._board_task_completed.add(board_tid)
+                                if (
+                                    self._on_board_task_status_change
+                                    and description
+                                ):
+                                    try:
+                                        await self._on_board_task_status_change(
+                                            agent_id=agent_id or agent_role,
+                                            description=description,
+                                            status="in_progress",
+                                            started_at=started_at,
+                                            completed_at=None,
+                                            duration_minutes=None,
+                                            task_uid=board_tid,
+                                        )
+                                    except Exception:
+                                        logger.warning(
+                                            "[%s] start dual-write failed",
+                                            agent_role, exc_info=True,
+                                        )
 
-                            # Dual-write completion so WorkSpace gantt
-                            # can freeze the bar at the right end.
-                            cached_description = (
-                                self._board_task_descriptions.get(board_tid, "")
-                            )
-                            cached_started_at = (
-                                self._board_task_started_at.get(board_tid)
-                            )
-                            elapsed_seconds = data.get("elapsed_seconds") or 0
-                            duration_minutes = (
-                                int(max(1, round(elapsed_seconds / 60)))
-                                if elapsed_seconds > 0 else None
-                            )
-                            if (
-                                self._on_board_task_status_change
-                                and cached_description
-                            ):
-                                from datetime import datetime, timezone
-                                try:
-                                    await self._on_board_task_status_change(
-                                        agent_id=agent_id or agent_role,
-                                        description=cached_description,
-                                        status=(
-                                            "completed" if task_success else "failed"
-                                        ),
-                                        started_at=cached_started_at,
-                                        completed_at=datetime.now(
-                                            timezone.utc
-                                        ).isoformat(),
-                                        duration_minutes=duration_minutes,
-                                        task_uid=board_tid,
+                            elif art_id.startswith("board-task-"):
+                                data = art_data.get("data", {})
+                                board_tid = data.get("board_task_id", "")
+                                task_success = data.get("success", False)
+                                logger.info(
+                                    "[%s] RECV %s success=%s",
+                                    agent_role, art_id, task_success,
+                                )
+                                # Deduplicate: skip replayed results on reconnect
+                                if board_tid and board_tid in _seen_task_ids:
+                                    logger.info(
+                                        "[%s] SKIP %s (dedupe)",
+                                        agent_role, art_id,
                                     )
-                                except Exception:
-                                    logger.warning(
-                                        "[%s] complete dual-write failed",
-                                        agent_role, exc_info=True,
-                                    )
+                                    continue
+                                output["task_results"].append(data)
+                                if board_tid:
+                                    _seen_task_ids.add(board_tid)
+                                    # Mark this task as completed so the
+                                    # exit-time flush doesn't double-emit
+                                    # a cancel signal for it.
+                                    self._board_task_completed.add(board_tid)
 
-                            if board_tid:
-                                if task_success and on_task_complete:
-                                    await on_task_complete(board_tid, data)
-                                elif not task_success and on_task_failed:
-                                    await on_task_failed(board_tid, data)
+                                # Dual-write completion so WorkSpace gantt
+                                # can freeze the bar at the right end.
+                                cached_description = (
+                                    self._board_task_descriptions.get(board_tid, "")
+                                )
+                                cached_started_at = (
+                                    self._board_task_started_at.get(board_tid)
+                                )
+                                elapsed_seconds = data.get("elapsed_seconds") or 0
+                                duration_minutes = (
+                                    int(max(1, round(elapsed_seconds / 60)))
+                                    if elapsed_seconds > 0 else None
+                                )
+                                if (
+                                    self._on_board_task_status_change
+                                    and cached_description
+                                ):
+                                    from datetime import datetime, timezone
+                                    try:
+                                        await self._on_board_task_status_change(
+                                            agent_id=agent_id or agent_role,
+                                            description=cached_description,
+                                            status=(
+                                                "completed" if task_success else "failed"
+                                            ),
+                                            started_at=cached_started_at,
+                                            completed_at=datetime.now(
+                                                timezone.utc
+                                            ).isoformat(),
+                                            duration_minutes=duration_minutes,
+                                            task_uid=board_tid,
+                                        )
+                                    except Exception:
+                                        logger.warning(
+                                            "[%s] complete dual-write failed",
+                                            agent_role, exc_info=True,
+                                        )
 
-                        elif art_id == "board-summary":
-                            data = art_data.get("data", {})
-                            output["usage"] = data.get("usage", {})
-                            output["task_results"] = (
-                                data.get("task_results", output["task_results"])
-                            )
+                                if board_tid:
+                                    if task_success and on_task_complete:
+                                        await on_task_complete(board_tid, data)
+                                    elif not task_success and on_task_failed:
+                                        await on_task_failed(board_tid, data)
 
-                    elif isinstance(inner, Task):
-                        state = inner.status.state.value
-                        output["success"] = state == "completed"
-                        if not output["success"]:
-                            output["error"] = f"Board execution ended: {state}"
+                            elif art_id == "board-summary":
+                                data = art_data.get("data", {})
+                                output["usage"] = data.get("usage", {})
+                                output["task_results"] = (
+                                    data.get("task_results", output["task_results"])
+                                )
 
-                    elif isinstance(inner, Message):
-                        pass
+                        elif isinstance(inner, Task):
+                            state = inner.status.state.value
+                            output["success"] = state == "completed"
+                            if not output["success"]:
+                                output["error"] = f"Board execution ended: {state}"
+
+                        elif isinstance(inner, Message):
+                            pass
+                finally:
+                    # Always stop the reconciliation watchdog before the
+                    # stream client is torn down, on every exit path
+                    # (normal end, all-done, idle timeout, or error).
+                    _all_done.set()
+                    _watchdog.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await _watchdog
 
                 # Streaming ended normally — no reconnect needed
                 break
@@ -3735,7 +3964,8 @@ class _A2AExecutor:
                 # restarting after agent's killall/pkill, 503 errors.
                 _exc_str = str(exc).lower()
                 reconnectable = (
-                    "RemoteProtocolError" in type(exc).__name__
+                    isinstance(exc, _StreamIdleTimeout)
+                    or "RemoteProtocolError" in type(exc).__name__
                     or "RemoteProtocolError" in str(exc)
                     or "ConnectionReset" in type(exc).__name__
                     or "A2AClientHTTPError" in type(exc).__name__
