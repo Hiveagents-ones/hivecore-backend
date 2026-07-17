@@ -2732,9 +2732,9 @@ def _derive_lifecycle_stage(project, round_obj):
     if project.phase == "delivery":
         return "deliver"
     if round_obj is not None and round_obj.status == "completed":
-        if getattr(round_obj, "user_acceptance", "pending") == "pending":
-            return "accept"
-        return "deliver"
+        if getattr(round_obj, "user_acceptance", "pending") == "accepted":
+            return "deliver"
+        return "accept"
     if round_obj is not None and round_obj.status in ("pending", "running"):
         return "execute"
     if project.phase in ("team_building", "working"):

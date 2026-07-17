@@ -73,6 +73,20 @@ def test_lifecycle_accept_stage_when_round_completed_pending_acceptance(client_a
 
 
 @pytest.mark.django_db
+def test_lifecycle_accept_stage_when_round_completed_rejected_acceptance(client_all_projects, tenant):
+    """A rejected round must not surface as 'deliver' — the user asked for changes."""
+    project = Project.objects.create(name="p5", phase=Project.Phase.WORKING)
+    rnd = ExecutionRound.objects.create(
+        project=project, tenant=tenant, round_number=1, status="completed",
+        user_acceptance="rejected",
+    )
+    project.latest_execution_round_id = str(rnd.id)
+    project.save(update_fields=["latest_execution_round_id"])
+    resp = client_all_projects.get(f"/api/v1/projects/{project.id}/lifecycle/")
+    assert resp.json()["stage"] == "accept"
+
+
+@pytest.mark.django_db
 def test_lifecycle_deliver_stage(client_all_projects):
     project = Project.objects.create(name="p4", phase=Project.Phase.DELIVERY)
     resp = client_all_projects.get(f"/api/v1/projects/{project.id}/lifecycle/")
