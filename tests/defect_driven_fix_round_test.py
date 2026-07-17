@@ -123,21 +123,28 @@ def test_parse_collaboration_requests():
     assert fd.parse_collaboration_requests("无声明") == []
 
 
-# ── ③ diff scope guard ───────────────────────────────────────────────
+# ── ③ diff scope guard (repo-strict, file-lenient) ───────────────────
 
-def test_compute_allowed_paths_includes_sibling_dir():
-    d = dt.Defect(root_cause="x", files=["frontend/src/App.tsx:42"])
-    allowed = dg.compute_allowed_paths([d])
-    assert "frontend/src/App.tsx" in allowed
-    assert "frontend/src/" in allowed
+def test_resolve_defect_file_three_tiers():
+    tree = ["src/server.ts", "src/App.tsx", "package.json"]
+    # exact
+    assert dg.resolve_defect_file("src/App.tsx", tree) == ["src/App.tsx"]
+    # suffix (repo-prefix mismatch)
+    assert dg.resolve_defect_file(
+        "backend/src/server.ts", tree,
+    ) == ["src/server.ts"]
+    # extension-agnostic stem: server.js ↔ src/server.ts
+    assert dg.resolve_defect_file("server.js", tree) == ["src/server.ts"]
+    # unresolvable
+    assert dg.resolve_defect_file("nope/ghost.py", tree) == []
 
 
-def test_is_allowed_benign_whitelist():
-    allowed = {"frontend/src/App.tsx"}
-    assert dg._is_allowed("frontend/package-lock.json", allowed)
-    assert dg._is_allowed("frontend/dist/index.js", allowed)
-    assert dg._is_allowed("frontend/src/App.tsx", allowed)
-    assert not dg._is_allowed("backend/api/views.py", allowed)
+def test_is_benign_includes_build_and_config():
+    assert dg._is_benign("frontend/package.json")
+    assert dg._is_benign(".gitignore")
+    assert dg._is_benign("pnpm-lock.yaml")
+    assert dg._is_benign("dist/index.js")
+    assert not dg._is_benign("src/App.tsx")
 
 
 def _git(repo, *args):
@@ -147,31 +154,105 @@ def _git(repo, *args):
     )
 
 
-def test_guard_reverts_out_of_scope_integration(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
+def _init_repo(repo, files):
+    repo.mkdir(parents=True, exist_ok=True)
     _git(repo, "init", "-q")
     _git(repo, "config", "user.email", "t@t.co")
     _git(repo, "config", "user.name", "t")
-    (repo / "app.tsx").write_text("original app\n")
-    (repo / "views.py").write_text("original views\n")
+    for rel, content in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "base")
-    snap = subprocess.run(
+    return subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=repo,
         capture_output=True, text=True,
     ).stdout.strip()
 
-    # Fix round: legitimately edits app.tsx, illegitimately edits views.py
-    (repo / "app.tsx").write_text("fixed app\n")
-    (repo / "views.py").write_text("refactored views — out of scope\n")
 
-    defect = dt.Defect(root_cause="x", files=["app.tsx:1"])
-    reverted = dg.guard_scope(str(repo), snap, [defect])
-    assert reverted == ["views.py"]
-    # in-scope change preserved, out-of-scope restored
-    assert (repo / "app.tsx").read_text() == "fixed app\n"
-    assert (repo / "views.py").read_text() == "original views\n"
+def test_guard_stem_match_keeps_legit_fix(tmp_path):
+    # Production regression: diagnosis said backend/server.js, real file
+    # is src/server.ts. The legit fix must NOT be reverted.
+    repo = tmp_path / "repo"
+    snap = _init_repo(repo, {
+        "src/server.ts": "old server\n",
+        "package.json": '{"v":1}\n',
+    })
+    (repo / "src/server.ts").write_text("fixed server\n")
+    (repo / "package.json").write_text('{"v":2}\n')
+
+    defect = dt.Defect(root_cause="x", files=["backend/server.js:10"])
+    reverted = dg.guard_repo(
+        str(repo), snap, [f for f in defect.files], repo_owns_defect=True,
+    )
+    assert reverted == []
+    assert (repo / "src/server.ts").read_text() == "fixed server\n"
+    assert (repo / "package.json").read_text() == '{"v":2}\n'
+
+
+def test_guard_fail_open_when_any_defect_file_unresolved(tmp_path):
+    repo = tmp_path / "repo"
+    snap = _init_repo(repo, {"src/a.ts": "a\n", "src/b.ts": "b\n"})
+    (repo / "src/a.ts").write_text("changed a\n")
+    (repo / "src/b.ts").write_text("changed b\n")
+
+    # ghost.py resolves to nothing → whole repo left alone (fail-open)
+    reverted = dg.guard_repo(
+        str(repo), snap, ["ghost.py:1"], repo_owns_defect=True,
+    )
+    assert reverted == []
+    assert (repo / "src/a.ts").read_text() == "changed a\n"
+
+
+def test_guard_no_defect_repo_reverts_all(tmp_path):
+    # smoke #3: a repo whose owner has no defect must not have changed.
+    repo = tmp_path / "repo"
+    snap = _init_repo(repo, {"a.ts": "a\n", "b.ts": "b\n"})
+    (repo / "a.ts").write_text("touched a\n")
+    (repo / "b.ts").write_text("touched b\n")
+
+    reverted = dg.guard_repo(str(repo), snap, [], repo_owns_defect=False)
+    assert set(reverted) == {"a.ts", "b.ts"}
+    assert (repo / "a.ts").read_text() == "a\n"
+    assert (repo / "b.ts").read_text() == "b\n"
+
+
+def test_guard_reverts_out_of_scope_but_keeps_in_scope(tmp_path):
+    repo = tmp_path / "repo"
+    snap = _init_repo(repo, {
+        "src/app.tsx": "old app\n",
+        "src/unrelated.ts": "old unrelated\n",
+        "other/far.ts": "old far\n",
+    })
+    (repo / "src/app.tsx").write_text("fixed app\n")       # in scope
+    (repo / "src/unrelated.ts").write_text("sibling\n")    # same dir: ok
+    (repo / "other/far.ts").write_text("out of scope\n")   # revert
+
+    defect = dt.Defect(root_cause="x", files=["src/app.tsx:1"])
+    reverted = dg.guard_repo(
+        str(repo), snap, defect.files, repo_owns_defect=True,
+    )
+    assert reverted == ["other/far.ts"]
+    assert (repo / "src/app.tsx").read_text() == "fixed app\n"
+    assert (repo / "src/unrelated.ts").read_text() == "sibling\n"
+    assert (repo / "other/far.ts").read_text() == "old far\n"
+
+
+def test_guard_removes_added_out_of_scope_file(tmp_path):
+    repo = tmp_path / "repo"
+    snap = _init_repo(repo, {"src/app.tsx": "old\n"})
+    (repo / "src/app.tsx").write_text("fixed\n")
+    # new file added far outside scope
+    (repo / "scratch.md").write_text("junk\n")
+    _git(repo, "add", "-A")
+
+    defect = dt.Defect(root_cause="x", files=["src/app.tsx:1"])
+    reverted = dg.guard_repo(
+        str(repo), snap, defect.files, repo_owns_defect=True,
+    )
+    assert reverted == ["scratch.md"]
+    assert not (repo / "scratch.md").exists()
 
 
 # ── ④ API baseline replay ────────────────────────────────────────────

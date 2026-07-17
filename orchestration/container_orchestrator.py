@@ -10098,46 +10098,60 @@ class ContainerOrchestrator:
                 Reverted paths (empty when nothing out of scope or no
                 snapshot/defects available).
         """
-        from orchestration._defect_triage import Defect
-        from orchestration._diff_scope_guard import guard_scope
+        from orchestration._diff_scope_guard import guard_repo
 
         defects = getattr(self, "_current_fix_defects", None)
         refs = getattr(self, "_fix_snapshot_refs", None)
         if not defects or not refs:
             return []
 
+        # Reverse map agent_id -> repo name for owner-based ownership.
+        agent_repo_map = getattr(self, "_agent_repo_map", {}) or {}
+
         repos = getattr(self.workspace, "_delivery_repos", {}) or {}
         reverted_all: list[str] = []
         if len(repos) <= 1:
-            # Single-repo: defect paths are already repo-relative.
+            # Single-repo: the whole fix round works this one repo, so it
+            # owns the defects; pass every defect file (paths already
+            # repo-relative, fuzzy resolver tolerates prefixes anyway).
             snap = next(iter(refs.values()), "")
             if snap:
+                all_files: list[str] = []
+                for d in defects:
+                    all_files.extend(d.files)
                 reverted_all.extend(
-                    guard_scope(delivery_dir, snap, defects),
+                    guard_repo(
+                        delivery_dir, snap, all_files,
+                        repo_owns_defect=bool(defects),
+                    ),
                 )
         else:
-            # Multi-repo: each sub-repo is a separate git repo; strip the
-            # repo-name prefix from defect paths so they align with the
-            # sub-repo's repo-relative diff paths.
+            # Multi-repo: attribute each defect to a repo by file-path
+            # prefix (or owner_agent → repo). A repo that owns no defect
+            # gets strict whole-repo revert; one that does gets
+            # file-lenient scoping with the raw (prefixed) file tokens —
+            # the guard's fuzzy resolver strips the prefix itself.
             for name, snap in refs.items():
                 sub_dir = os.path.join(delivery_dir, name)
                 if not os.path.isdir(os.path.join(sub_dir, ".git")):
                     continue
-                sub_defects: list[Defect] = []
+                repo_files: list[str] = []
+                owns = False
                 for d in defects:
-                    stripped = [
-                        f[len(name) + 1:]
-                        for f in d.files
+                    owner_repo = agent_repo_map.get(d.owner_agent or "")
+                    prefixed = [
+                        f for f in d.files
                         if f.split(":", 1)[0].startswith(name + "/")
                     ]
-                    if stripped:
-                        sub_defects.append(
-                            Defect(root_cause=d.root_cause, files=stripped),
-                        )
-                if sub_defects:
-                    reverted_all.extend(
-                        guard_scope(sub_dir, snap, sub_defects),
-                    )
+                    if prefixed or (owner_repo and name in owner_repo):
+                        owns = True
+                        repo_files.extend(prefixed or d.files)
+                reverted_all.extend(
+                    guard_repo(
+                        sub_dir, snap, repo_files,
+                        repo_owns_defect=owns,
+                    ),
+                )
         if reverted_all:
             logger.warning(
                 "[diff-guard] fix round reverted %d out-of-scope file(s)",
