@@ -2177,6 +2177,13 @@ class AcceptanceValidator:
         if total_usage:
             acceptance["usage"] = total_usage
 
+        # Surface the raw cross-diagnosis text so the defect-driven fix
+        # round (container_orchestrator._build_fix_graph_data) can
+        # cluster failed requirements around their root cause.
+        acceptance["cross_diagnosis"] = getattr(
+            self, "_diagnosis_report_raw", "",
+        )
+
         return acceptance
 
     # ------------------------------------------------------------------
@@ -3579,6 +3586,17 @@ const {{ chromium }} = require('playwright');
         # action-item extraction can inspect the raw evidence.
         self._ux_report_raw = ux_report or ""
         self._api_report_raw = api_report or ""
+        # Defect-driven fix round (layer ①) reads the raw cross-diagnosis
+        # text off the validator to cluster failed reqs by root cause.
+        self._diagnosis_report_raw = diagnosis_report or ""
+        # Layer ④: persist this round's successful GET endpoints as the
+        # replay baseline for the *next* fix round.  Best-effort — a
+        # write failure must not break acceptance.
+        try:
+            from orchestration._api_baseline import write_baseline
+            write_baseline(api_report or "")
+        except Exception as _bl_exc:  # noqa: BLE001
+            logger.warning("[api-baseline] write skipped: %s", _bl_exc)
         # v114-2: parse api_report into stats for v113-B diagnostic cap
         try:
             self._last_api_validation_stats = _parse_api_validation_stats(
