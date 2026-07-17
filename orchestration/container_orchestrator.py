@@ -8719,6 +8719,10 @@ class ContainerOrchestrator:
         self.config["_current_round"] = round_num
         self._current_round = round_num
 
+        # Layer ③: snapshot delivery repos BEFORE agents mutate them so
+        # the post-fix diff-scope guard has a pre-fix baseline to diff.
+        self._capture_fix_snapshots()
+
         round_result: dict[str, Any] = {
             "round": round_num,
             "execution_ok": False,
@@ -9393,6 +9397,16 @@ class ContainerOrchestrator:
                     "[PreCheck] re-run failed (non-fatal): %s", _pre_exc2,
                 )
 
+            # ── Layer ③: mechanical out-of-scope diff revert ─────────
+            # Revert any file the fix round changed outside the current
+            # defects' scope BEFORE scoring, so acceptance measures the
+            # in-scope fix only.
+            _scope_reverted = self._run_fix_scope_guard(
+                self.workspace.repo_dir,
+            )
+            # ── Layer ④: deterministic API baseline replay ──────────
+            _replay_result = self._run_api_baseline_replay(service_url)
+
             acceptance_config = self.config.get("acceptance_llm_config")
             if acceptance_config and acceptance_config.get("anthropic_api_key"):
                 acceptance_llm = dict(llm_config)
@@ -9401,6 +9415,11 @@ class ContainerOrchestrator:
                 acceptance_llm = llm_config
             acceptance = await self._run_acceptance(
                 acceptance_llm, service_url=service_url,
+            )
+            # Merge layer ③/④ deterministic findings into acceptance so
+            # the next round's feedback + selective-revert see them.
+            self._merge_scope_and_replay_findings(
+                acceptance, _scope_reverted, _replay_result,
             )
             # Accumulate acceptance token usage with the acceptance model
             accept_model = acceptance_llm.get("model", "")
@@ -9806,6 +9825,265 @@ class ContainerOrchestrator:
     # Fix graph construction for incremental retry
     # ------------------------------------------------------------------
 
+    def _capture_fix_snapshots(self) -> None:
+        """Record each delivery repo's HEAD before a fix round mutates it.
+
+        The commit shas captured here are the pre-fix snapshot the
+        diff-scope guard (layer ③) diffs against after the fix round
+        delivers. Best-effort: failures leave an empty map and the guard
+        simply no-ops.
+        """
+        import subprocess as _sp
+
+        refs: dict[str, str] = {}
+        repos = getattr(self.workspace, "_delivery_repos", {}) or {}
+        for name, bare in repos.items():
+            try:
+                proc = _sp.run(
+                    ["git", "--git-dir", bare, "rev-parse", "HEAD"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                if proc.returncode == 0:
+                    refs[name] = proc.stdout.strip()
+            except (OSError, _sp.SubprocessError) as exc:
+                logger.warning(
+                    "[diff-guard] snapshot of %s failed: %s", name, exc,
+                )
+        self._fix_snapshot_refs = refs
+        logger.info("[diff-guard] captured %d pre-fix snapshot(s)", len(refs))
+
+    def _run_fix_scope_guard(self, delivery_dir: str) -> list[str]:
+        """Revert out-of-scope changes after a fix round (layer ③).
+
+        Compares the re-cloned delivery repo(s) against the pre-fix
+        snapshot and mechanically reverts any changed file outside the
+        current fix round's defect scope.
+
+        Args:
+            delivery_dir (`str`):
+                Root of the re-cloned delivery workspace.
+
+        Returns:
+            `list[str]`:
+                Reverted paths (empty when nothing out of scope or no
+                snapshot/defects available).
+        """
+        from orchestration._defect_triage import Defect
+        from orchestration._diff_scope_guard import guard_scope
+
+        defects = getattr(self, "_current_fix_defects", None)
+        refs = getattr(self, "_fix_snapshot_refs", None)
+        if not defects or not refs:
+            return []
+
+        repos = getattr(self.workspace, "_delivery_repos", {}) or {}
+        reverted_all: list[str] = []
+        if len(repos) <= 1:
+            # Single-repo: defect paths are already repo-relative.
+            snap = next(iter(refs.values()), "")
+            if snap:
+                reverted_all.extend(
+                    guard_scope(delivery_dir, snap, defects),
+                )
+        else:
+            # Multi-repo: each sub-repo is a separate git repo; strip the
+            # repo-name prefix from defect paths so they align with the
+            # sub-repo's repo-relative diff paths.
+            for name, snap in refs.items():
+                sub_dir = os.path.join(delivery_dir, name)
+                if not os.path.isdir(os.path.join(sub_dir, ".git")):
+                    continue
+                sub_defects: list[Defect] = []
+                for d in defects:
+                    stripped = [
+                        f[len(name) + 1:]
+                        for f in d.files
+                        if f.split(":", 1)[0].startswith(name + "/")
+                    ]
+                    if stripped:
+                        sub_defects.append(
+                            Defect(root_cause=d.root_cause, files=stripped),
+                        )
+                if sub_defects:
+                    reverted_all.extend(
+                        guard_scope(sub_dir, snap, sub_defects),
+                    )
+        if reverted_all:
+            logger.warning(
+                "[diff-guard] fix round reverted %d out-of-scope file(s)",
+                len(reverted_all),
+            )
+        return reverted_all
+
+    def _run_api_baseline_replay(
+        self, service_url: str | None,
+    ) -> "object | None":
+        """Replay the API baseline after a fix round (layer ④).
+
+        Args:
+            service_url (`str | None`):
+                Base URL the fixed services are reachable at.
+
+        Returns:
+            `ReplayResult | None`:
+                The replay outcome, or ``None`` when replay could not
+                run (no service url).
+        """
+        from orchestration._api_baseline import replay_baseline
+
+        if not service_url:
+            return None
+        try:
+            return replay_baseline(service_url)
+        except Exception as exc:  # noqa: BLE001 - replay is best-effort
+            logger.warning("[api-baseline] replay failed: %s", exc)
+            return None
+
+    def _merge_scope_and_replay_findings(
+        self,
+        acceptance: dict,
+        scope_reverted: list[str],
+        replay_result,
+    ) -> None:
+        """Fold layer ③/④ findings into the acceptance dict in place.
+
+        API regressions are prepended to ``acceptance_feedback`` and
+        their pseudo-paths added to ``fatal_files`` (triggering the
+        existing selective-revert protection). Out-of-scope reverts are
+        appended as informational feedback for the next round.
+
+        Args:
+            acceptance (`dict`):
+                Acceptance result to mutate.
+            scope_reverted (`list[str]`):
+                Files reverted by the diff-scope guard.
+            replay_result (`ReplayResult | None`):
+                API baseline replay outcome.
+        """
+        feedback = list(acceptance.get("acceptance_feedback", []) or [])
+        fatal = list(acceptance.get("fatal_files", []) or [])
+
+        if replay_result is not None and getattr(
+            replay_result, "regressions", None,
+        ):
+            reg_lines = replay_result.feedback_lines()
+            feedback = reg_lines + feedback
+            fatal = fatal + replay_result.fatal_files()
+            logger.warning(
+                "[api-baseline] %d endpoint regression(s) injected "
+                "into acceptance feedback + fatal_files",
+                len(replay_result.regressions),
+            )
+        elif replay_result is not None and getattr(
+            replay_result, "service_down", False,
+        ):
+            feedback.insert(
+                0,
+                "[API 基线重放] 所有上轮成功的接口本轮全部拒连——"
+                "服务未起来，本轮不判为接口回归，请优先恢复服务启动。",
+            )
+
+        if scope_reverted:
+            feedback.append(
+                "[改动越界还原] 以下文件本轮修改超出缺陷范围，已机械"
+                "还原到 fix 前状态，请勿再改动无关文件："
+                + ", ".join(scope_reverted),
+            )
+
+        if feedback:
+            acceptance["acceptance_feedback"] = feedback
+        if fatal:
+            acceptance["fatal_files"] = fatal
+
+    def _try_defect_driven_fix_graph(
+        self,
+        original_graph_data: dict,
+        acceptance: dict,
+    ) -> tuple[dict, list[str]] | None:
+        """Build a defect-driven fix graph, or ``None`` to fall back.
+
+        Uses the cross-diagnosis report to cluster failed requirements
+        around their root-cause file (layer ①) and emit one owner-scoped
+        fix task per defect plus silent keep-alive tasks for agents that
+        own no defect (layer ②).
+
+        Args:
+            original_graph_data (`dict`):
+                The original full task graph.
+            acceptance (`dict`):
+                Acceptance result; must carry ``cross_diagnosis`` and
+                ``per_requirement`` for triage to run.
+
+        Returns:
+            `tuple[dict, list[str]] | None`:
+                ``(fix_graph_data, passed_node_ids)`` when triage
+                produced defects, else ``None`` (caller uses legacy
+                per-requirement path).
+        """
+        from orchestration._defect_triage import triage_defects
+        from orchestration._fix_dispatch import build_fix_dispatch
+
+        diagnosis = acceptance.get("cross_diagnosis", "") or ""
+        if not diagnosis.strip():
+            return None
+
+        per_req = acceptance.get("per_requirement", {}) or {}
+        nodes = original_graph_data.get("nodes", [])
+
+        # Build failed-req reason map + passed ids from per_req/nodes.
+        passed_ids: list[str] = []
+        failed_reqs: dict[str, str] = {}
+        scaffold_nodes: list[dict] = []
+        for node in nodes:
+            nid = node.get("node_id", "")
+            meta = node.get("metadata", {}) or {}
+            if meta.get("is_scaffold"):
+                scaffold_nodes.append(node)
+                continue
+            res = per_req.get(nid, {})
+            if isinstance(res, dict) and res.get("passed"):
+                passed_ids.append(nid)
+            else:
+                reason = ""
+                orig_req = node.get("requirement", "")
+                if isinstance(orig_req, dict):
+                    orig_req = (
+                        orig_req.get("description")
+                        or orig_req.get("notes") or ""
+                    )
+                if isinstance(res, dict):
+                    reason = res.get("reason", "")
+                failed_reqs[nid] = f"{orig_req} {reason}".strip()
+
+        if not failed_reqs:
+            return None
+
+        agent_repo_map = getattr(self, "_agent_repo_map", {}) or {}
+        defects = triage_defects(diagnosis, failed_reqs, agent_repo_map)
+        if not defects:
+            return None
+
+        non_mcp_agents = [
+            aid for aid in self._agent_instances if "mcp" not in aid
+        ]
+        fix_nodes, fix_deps = build_fix_dispatch(
+            defects, non_mcp_agents, scaffold_nodes=scaffold_nodes,
+        )
+        # Stash defects so the diff-scope guard (layer ③) can bound the
+        # allowed change set for this fix round.
+        self._current_fix_defects = defects
+        logger.info(
+            "[defect-triage] %d defect(s) from diagnosis; "
+            "%d fix node(s), passed=%d",
+            len(defects), len(fix_nodes), len(passed_ids),
+        )
+        fix_graph = {
+            **original_graph_data,
+            "nodes": fix_nodes,
+            "node_dependencies": fix_deps,
+        }
+        return fix_graph, passed_ids
+
     def _build_fix_graph_data(
         self,
         original_graph_data: dict,
@@ -9829,6 +10107,21 @@ class ContainerOrchestrator:
         per_req = acceptance.get("per_requirement", {})
         nodes = original_graph_data.get("nodes", [])
         orig_deps = original_graph_data.get("node_dependencies", {})
+
+        # ── Defect-driven triage (layer ①/②) ─────────────────────────
+        # When a cross-diagnosis is available, cluster failed reqs by
+        # root-cause file and dispatch one owner-scoped task per defect
+        # instead of one task per failed requirement (which sends
+        # healthy-code agents off to "fix" cascaded symptoms).  Falls
+        # back to the legacy per-req path below when triage yields
+        # nothing (no diagnosis / no anchored files).
+        # 来源: orchestration/_defect_triage.py:triage_defects
+        # 来源: orchestration/_fix_dispatch.py:build_fix_dispatch
+        _defect_graph = self._try_defect_driven_fix_graph(
+            original_graph_data, acceptance,
+        )
+        if _defect_graph is not None:
+            return _defect_graph
 
         passed_ids: list[str] = []
         failed_nodes: list[dict] = []
