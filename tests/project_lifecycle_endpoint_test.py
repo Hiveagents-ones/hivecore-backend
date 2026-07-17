@@ -1,6 +1,8 @@
 """Tests for the project lifecycle aggregation endpoint."""
 import pytest
+from datetime import timedelta
 from unittest.mock import patch
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from api.models import Project, Conversation
@@ -91,3 +93,33 @@ def test_lifecycle_deliver_stage(client_all_projects):
     project = Project.objects.create(name="p4", phase=Project.Phase.DELIVERY)
     resp = client_all_projects.get(f"/api/v1/projects/{project.id}/lifecycle/")
     assert resp.json()["stage"] == "deliver"
+
+
+@pytest.mark.django_db
+def test_lifecycle_running_round_has_eta_seconds(client_all_projects, tenant):
+    project = Project.objects.create(name="p6", phase=Project.Phase.WORKING)
+    rnd = ExecutionRound.objects.create(
+        project=project, tenant=tenant, round_number=1, status="running",
+        execution_phase="agents_running",
+        started_at=timezone.now() - timedelta(minutes=30),
+        passed_requirements=0, total_requirements=8,
+    )
+    project.latest_execution_round_id = str(rnd.id)
+    project.save(update_fields=["latest_execution_round_id"])
+    resp = client_all_projects.get(f"/api/v1/projects/{project.id}/lifecycle/")
+    body = resp.json()
+    assert isinstance(body["eta_seconds"], int)
+    assert 600 <= body["eta_seconds"] <= 14400
+
+
+@pytest.mark.django_db
+def test_lifecycle_completed_round_has_no_eta_seconds(client_all_projects, tenant):
+    project = Project.objects.create(name="p7", phase=Project.Phase.WORKING)
+    rnd = ExecutionRound.objects.create(
+        project=project, tenant=tenant, round_number=1, status="completed",
+        user_acceptance="pending",
+    )
+    project.latest_execution_round_id = str(rnd.id)
+    project.save(update_fields=["latest_execution_round_id"])
+    resp = client_all_projects.get(f"/api/v1/projects/{project.id}/lifecycle/")
+    assert resp.json()["eta_seconds"] is None

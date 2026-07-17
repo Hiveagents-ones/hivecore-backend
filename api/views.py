@@ -2769,6 +2769,34 @@ def _serialize_round_summary(round_obj):
     }
 
 
+def _estimate_eta_seconds(round_obj):
+    """Estimate remaining seconds for an active round.
+
+    Heuristic: 20 minutes per requirement, clamped to [1h, 4h] total,
+    minus elapsed time since the round started; floored at 10 minutes so
+    the UI never shows an implausible "almost done".
+
+    Args:
+        round_obj (`ExecutionRound | None`):
+            The execution round to estimate remaining time for.
+
+    Returns:
+        `int | None`:
+            Estimated remaining seconds, or ``None`` for finished/absent
+            rounds or when ``started_at`` is unset.
+    """
+    if round_obj is None or round_obj.status not in ("pending", "running"):
+        return None
+    if round_obj.started_at is None:
+        return None
+    from django.utils import timezone
+
+    total = max(round_obj.total_requirements or 0, 1)
+    estimated_total = min(max(total * 1200, 3600), 14400)
+    elapsed = (timezone.now() - round_obj.started_at).total_seconds()
+    return int(max(estimated_total - elapsed, 600))
+
+
 def _get_preview_url(round_obj):
     """Return the running PreviewSession url for the round, if any.
 
@@ -2833,6 +2861,7 @@ class ProjectViewSetExtended(ProjectViewSet):
                 "conversation_id": project.main_conversation_id,
                 "round": _serialize_round_summary(round_obj),
                 "preview_url": _get_preview_url(round_obj),
+                "eta_seconds": _estimate_eta_seconds(round_obj),
             }
         )
 
