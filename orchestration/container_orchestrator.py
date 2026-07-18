@@ -8785,6 +8785,7 @@ class ContainerOrchestrator:
 
         round_result["files"] = files
         round_result["s3_keys"] = s3_keys
+        self._enrich_file_details_with_git(upload_dir, file_details, round_result)
         round_result["file_details"] = file_details
         self.sse.on_topology_update("deliver-main", "completed")
 
@@ -9705,6 +9706,7 @@ class ContainerOrchestrator:
 
         round_result["files"] = files
         round_result["s3_keys"] = s3_keys
+        self._enrich_file_details_with_git(upload_dir, file_details, round_result)
         round_result["file_details"] = file_details
         self.sse.on_topology_update("deliver-main", "completed")
 
@@ -21930,6 +21932,70 @@ class ContainerOrchestrator:
 
         logger.info("Uploaded %d files to storage", len(s3_keys))
         return s3_keys, file_details
+
+    def _enrich_file_details_with_git(
+        self,
+        workspace_dir: str,
+        file_details: list[dict],
+        round_result: dict[str, Any],
+    ) -> None:
+        """Enrich file_details with git change metadata and upload a patch.
+
+        Best-effort: collects per-file git change info (change_type,
+        additions, deletions, author_agent_name) via
+        ``_git_change_collector.collect_git_changes`` and merges it
+        into each ``file_details`` entry (matching by exact relative
+        path, falling back to suffix match for entries carrying a
+        ``path_prefix`` such as ``"frontend/"``). Also renders and
+        uploads a combined round patch, recording its storage key on
+        ``round_result["patch_s3_key"]``. Any failure is logged and
+        swallowed; it never blocks delivery.
+
+        Args:
+            workspace_dir (`str`):
+                Git working tree to inspect (``self.workspace.repo_dir``
+                for the round's upload).
+            file_details (`list[dict]`):
+                The file_details list built by ``_upload_to_s3``,
+                mutated in place with git metadata.
+            round_result (`dict[str, Any]`):
+                The round result dict; receives a ``patch_s3_key`` key.
+        """
+        round_result.setdefault("patch_s3_key", "")
+        try:
+            from orchestration._git_change_collector import (
+                collect_git_changes,
+                render_round_patch,
+            )
+
+            git_changes = collect_git_changes(workspace_dir)
+            if git_changes:
+                for entry in file_details:
+                    entry_path = entry.get("path", "")
+                    match = git_changes.get(entry_path)
+                    if match is None:
+                        for git_path, git_info in git_changes.items():
+                            if entry_path.endswith(git_path) or git_path.endswith(entry_path):
+                                match = git_info
+                                break
+                    if match:
+                        entry["change_type"] = match["change_type"]
+                        entry["additions"] = match["additions"]
+                        entry["deletions"] = match["deletions"]
+                        entry["author_agent_name"] = match["author_agent_name"]
+
+            patch_text = render_round_patch(workspace_dir)
+            if patch_text:
+                patch_key = (
+                    f"deliveries/{self.tenant_id}/{self.project_id}/"
+                    f"{self.execution_round_id}/logs/round_patch.diff"
+                )
+                if _upload_bytes(patch_key, patch_text.encode("utf-8"), "text/plain"):
+                    round_result["patch_s3_key"] = patch_key
+        except Exception as exc:
+            logger.warning(
+                "[git_change_collector] enrichment failed (non-fatal): %s", exc,
+            )
 
     def _upload_final_result(self, result: dict[str, Any]) -> None:
         """Upload the full orchestration result to cloud storage."""
