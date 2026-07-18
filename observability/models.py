@@ -70,6 +70,18 @@ class UsageRecord(TenantModelMixin):
             models.Index(fields=['tenant', 'agentscope_project_id']),
             models.Index(fields=['agentscope_project_id', 'timestamp']),
         ]
+        constraints = [
+            # Concurrency idempotency for get_or_create(span_id=...) call
+            # sites (chunk billing, round settle, per-agent usage): two
+            # concurrent inserts racing the same non-empty span_id must
+            # not both succeed. Empty span_id rows (legacy/manual writes)
+            # are excluded since they were never meant to be unique.
+            models.UniqueConstraint(
+                fields=['span_id'],
+                condition=~models.Q(span_id=''),
+                name='uniq_usage_span_id_nonempty',
+            ),
+        ]
 
     def __str__(self):
         return f"{self.agent_name} @ {self.timestamp}: {self.total_tokens} tokens"

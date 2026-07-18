@@ -2209,7 +2209,12 @@ def _record_agent_usage(execution_round, agent_no: str, usage: dict) -> None:
         usage (`dict`):
             Usage payload from the sidecar A2A response metadata. May
             contain ``input_tokens``, ``output_tokens``,
-            ``total_cost_usd`` and ``task_seq``.
+            ``total_cost_usd`` and ``task_seq``. NOTE: despite the field
+            name, ``total_cost_usd`` (and the ``UsageRecord.cost_usd``
+            column it is written into) carries CNY (¥), already ×markup —
+            same convention as the chunk-billing comment at
+            ``orchestration/tasks.py:100-101``. Not a field rename, just
+            documenting existing behavior.
 
     Returns:
         `None`
@@ -2255,37 +2260,6 @@ def _record_agent_usage(execution_round, agent_no: str, usage: dict) -> None:
             "duration_ms": 0,
         },
     )
-
-
-def _record_agent_usage_by_round_id(
-    execution_round_id: str, agent_no: str, usage: dict,
-) -> None:
-    """Look up an ``ExecutionRound`` by id and ingest per-agent usage.
-
-    Thin sync wrapper around ``_record_agent_usage`` for callers (e.g.
-    the async container orchestrator, via ``asgiref.sync.sync_to_async``)
-    that only have the round id, not the model instance.
-
-    Args:
-        execution_round_id (`str`):
-            Primary key of the ``ExecutionRound`` this usage belongs to.
-        agent_no (`str`):
-            Runtime agent identifier reported alongside the usage.
-        usage (`dict`):
-            Usage payload — see ``_record_agent_usage``.
-
-    Returns:
-        `None`
-    """
-    from execution.models import ExecutionRound
-
-    try:
-        er = ExecutionRound.objects.select_related(
-            "tenant", "project",
-        ).get(id=execution_round_id)
-    except ExecutionRound.DoesNotExist:
-        return
-    _record_agent_usage(er, agent_no, usage)
 
 
 async def _deduct_token_chunk(
@@ -2764,6 +2738,21 @@ def _update_execution_round(execution_round, result: dict) -> None:
         ecs_context["patch_s3_key"] = patch_s3_key
         execution_round.ecs_context = ecs_context
         execution_round.save(update_fields=["ecs_context"])
+
+    # ── Per-agent usage (A5): container has no DB access, so it only
+    # accumulates entries into round_result["agent_usage"]; ingest them
+    # into UsageRecord here, per-entry so one bad entry doesn't drop the
+    # rest ────
+    for _entry in (result.get("agent_usage", []) or []):
+        try:
+            _record_agent_usage(
+                execution_round, _entry.get("agent_no", ""), _entry,
+            )
+        except Exception as _usage_e:
+            logger.warning(
+                "[_update_execution_round] per-agent usage ingest failed "
+                "for entry %s: %s", _entry, _usage_e,
+            )
 
     if result.get("success"):
         _update_project_delivery(execution_round, result)

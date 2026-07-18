@@ -3074,6 +3074,13 @@ class _A2AExecutor:
         # that's *not* in here is still in_progress and needs the
         # orchestrator-exit signal.
         self._board_task_completed: set[str] = set()
+        # Per-agent usage accumulated from board-task complete artifacts.
+        # This container process has no Django/DB access (see
+        # deploy/orchestrator/start.sh — no DJANGO_SETTINGS_MODULE), so we
+        # only accumulate here; the celery-side ``_update_execution_round``
+        # (orchestration/tasks.py) ingests ``round_result["agent_usage"]``
+        # into ``UsageRecord`` rows once the round result reaches Django.
+        self._agent_usage: list[dict[str, Any]] = []
         # Optional hook injected by ContainerOrchestrator to write
         # AgentTaskItem rows on each artifact.  Signature:
         #   await fn(*, agent_id, description, status, started_at,
@@ -3884,36 +3891,39 @@ class _A2AExecutor:
                                     # a cancel signal for it.
                                     self._board_task_completed.add(board_tid)
 
-                                # Per-agent usage ingest (display-only,
-                                # never touches wallet billing — see
-                                # orchestration.tasks._record_agent_usage).
+                                # Per-agent usage: accumulate only (this
+                                # container process has no Django/DB access
+                                # — see deploy/orchestrator/start.sh). The
+                                # celery-side ``_update_execution_round``
+                                # ingests ``round_result["agent_usage"]``
+                                # into ``UsageRecord`` rows via
+                                # ``orchestration.tasks._record_agent_usage``.
                                 task_usage = data.get("usage")
-                                if (
-                                    task_usage
-                                    and self.execution_round_id
-                                    and (agent_id or agent_role)
-                                ):
+                                if task_usage and (agent_id or agent_role):
                                     try:
-                                        from asgiref.sync import sync_to_async
-
-                                        from orchestration.tasks import (
-                                            _record_agent_usage_by_round_id,
+                                        input_tokens = (
+                                            task_usage.get("input_tokens", 0) or 0
                                         )
-                                        usage_payload = dict(task_usage)
-                                        usage_payload.setdefault(
-                                            "task_seq", board_tid or "0",
+                                        output_tokens = (
+                                            task_usage.get("output_tokens", 0) or 0
                                         )
-                                        await sync_to_async(
-                                            _record_agent_usage_by_round_id,
-                                            thread_sensitive=True,
-                                        )(
-                                            self.execution_round_id,
-                                            agent_id or agent_role,
-                                            usage_payload,
-                                        )
+                                        self._agent_usage.append({
+                                            "agent_no": agent_id or agent_role,
+                                            "task_seq": board_tid or "0",
+                                            "input_tokens": input_tokens,
+                                            "output_tokens": output_tokens,
+                                            "total_tokens": (
+                                                task_usage.get("total_tokens")
+                                                or (input_tokens + output_tokens)
+                                            ),
+                                            "total_cost_usd": (
+                                                task_usage.get("total_cost_usd", 0)
+                                                or 0
+                                            ),
+                                        })
                                     except Exception:
                                         logger.warning(
-                                            "[%s] per-agent usage ingest "
+                                            "[%s] per-agent usage accumulate "
                                             "failed for %s",
                                             agent_role, board_tid,
                                             exc_info=True,
@@ -8822,6 +8832,7 @@ class ContainerOrchestrator:
         round_result["s3_keys"] = s3_keys
         self._enrich_file_details_with_git(upload_dir, file_details, round_result)
         round_result["file_details"] = file_details
+        round_result["agent_usage"] = list(self.executor._agent_usage)
         self.sse.on_topology_update("deliver-main", "completed")
 
         # Determine success
@@ -9743,6 +9754,7 @@ class ContainerOrchestrator:
         round_result["s3_keys"] = s3_keys
         self._enrich_file_details_with_git(upload_dir, file_details, round_result)
         round_result["file_details"] = file_details
+        round_result["agent_usage"] = list(self.executor._agent_usage)
         self.sse.on_topology_update("deliver-main", "completed")
 
         round_result["success"] = (
