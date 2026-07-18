@@ -2938,6 +2938,10 @@ class ProjectViewSetExtended(ProjectViewSet):
                     'language': artifact.language or '',
                     'created_at': artifact.created_at.isoformat() if artifact.created_at else None,
                     'updated_at': artifact.updated_at.isoformat() if artifact.updated_at else None,
+                    'change_type': artifact.change_type,
+                    'additions': artifact.additions,
+                    'deletions': artifact.deletions,
+                    'author_agent_name': artifact.author_agent_name,
                 })
             else:
                 # Root level file
@@ -2950,6 +2954,10 @@ class ProjectViewSetExtended(ProjectViewSet):
                     'language': artifact.language or '',
                     'created_at': artifact.created_at.isoformat() if artifact.created_at else None,
                     'updated_at': artifact.updated_at.isoformat() if artifact.updated_at else None,
+                    'change_type': artifact.change_type,
+                    'additions': artifact.additions,
+                    'deletions': artifact.deletions,
+                    'author_agent_name': artifact.author_agent_name,
                 })
 
         # Combine counts

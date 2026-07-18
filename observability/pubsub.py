@@ -1473,6 +1473,10 @@ def publish_artifact_event(
     language: str = '',
     size_bytes: int = 0,
     generated_by: str = '',
+    change_type: str = '',
+    additions: int = 0,
+    deletions: int = 0,
+    author_agent_name: str = '',
 ) -> bool:
     """Publish artifact creation event.
 
@@ -1485,6 +1489,10 @@ def publish_artifact_event(
         language: Programming language (for code files).
         size_bytes: File size in bytes.
         generated_by: Agent that generated this artifact.
+        change_type: Git change type (added/modified/deleted).
+        additions: Lines added.
+        deletions: Lines deleted.
+        author_agent_name: Name of the agent that authored this change.
 
     Returns:
         bool: True if published successfully.
@@ -1500,6 +1508,10 @@ def publish_artifact_event(
             'language': language,
             'size_bytes': size_bytes,
             'generated_by': generated_by,
+            'change_type': change_type,
+            'additions': additions,
+            'deletions': deletions,
+            'author_agent_name': author_agent_name,
         },
         execution_round_id=execution_round_id,
     )
