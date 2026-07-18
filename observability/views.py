@@ -494,6 +494,7 @@ class IngestTimelineView(APIView):
                 inner_round_number=int(
                     metadata.get("inner_round_number") or 1
                 ),
+                tag=metadata.get("tag", "discussion"),
             )
         elif event_type in ("task_board", "task_board_updated"):
             tasks = metadata.get("tasks") or []

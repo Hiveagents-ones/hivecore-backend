@@ -1958,6 +1958,7 @@ def _ingest_observability_jsonl(
                     or data.get("agent_name", ""),
                     content=data.get("content", "") or message,
                     event_type=data.get("msg_type", "broadcast"),
+                    tag=data.get("tag", "discussion"),
                 )
             elif sse_type in ("task_board_updated", "task_board"):
                 for t in (data.get("tasks") or []):

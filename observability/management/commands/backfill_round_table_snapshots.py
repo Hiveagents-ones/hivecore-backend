@@ -121,6 +121,7 @@ class Command(BaseCommand):
                         agent_name=md.get("sender_agent_id") or agent_id,
                         content=(md.get("content") or ev.message or "")[:1000],
                         event_type=md.get("msg_type", "broadcast"),
+                        tag=md.get("tag", "discussion"),
                     )
                     n_collab += 1
                 elif ev.event_type in ("task_board", "task_board_updated"):

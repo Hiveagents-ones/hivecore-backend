@@ -9,7 +9,7 @@ import logging
 
 from drf_spectacular.utils import extend_schema, extend_schema_view
 import django_filters.rest_framework
-from rest_framework import permissions, status, viewsets
+from rest_framework import filters, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
@@ -1759,7 +1759,11 @@ class AgentCollaborationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSe
 
     queryset = AgentCollaboration.objects.all()
     serializer_class = AgentCollaborationSerializer
-    filter_backends = [django_filters.rest_framework.DjangoFilterBackend]
+    filter_backends = [
+        django_filters.rest_framework.DjangoFilterBackend,
+        filters.SearchFilter,
+        filters.OrderingFilter,
+    ]
     filterset_fields = [
         "agent", "project", "direction", "from_agent", "to_agent",
         "inner_round_number", "tag",
