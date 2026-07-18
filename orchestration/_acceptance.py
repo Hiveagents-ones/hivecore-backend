@@ -1030,6 +1030,78 @@ def _parse_api_validation_stats(api_report: str) -> dict:
     }
 
 
+def _parse_api_results_block(api_report: str) -> dict | None:
+    """P1: parse the structured ``api_results`` fenced JSON block.
+
+    The api-validation phase is instructed to append a fenced block::
+
+        ```api_results
+        [{"method": "GET", "url": "/api/health", "status": 200}, ...]
+        ```
+
+    listing the *actually observed* status of every endpoint it tested.
+    When present, error counting is fully deterministic (status >= 400),
+    bypassing the regex scanner that over-counted narrative mentions such
+    as "…返回了 500 Internal Server Error" as if they were endpoint
+    results (see :func:`_parse_api_validation_stats`).
+
+    Args:
+        api_report (`str`):
+            Raw api-validation report text.
+
+    Returns:
+        `dict | None`:
+            ``{"total": int, "errors_404_500": int, "status_codes": {code: count}}``
+            when a valid block is found, else ``None`` (caller falls back
+            to the regex parser).  ``errors_404_500`` counts every entry
+            whose status >= 400 (the dict key is kept for downstream
+            compatibility even though the semantics are now "all errors").
+    """
+    if not api_report:
+        return None
+    import re
+    from collections import Counter
+
+    # Chosen over a separate tool_use extraction call (P0-style) because
+    # the api agent already reliably emits a machine block today (the
+    # `### 状态码清单` list is parsed downstream); a JSON variant costs no
+    # extra LLM round-trip and parses deterministically.
+    m = re.search(
+        r"```(?:api_results)\s*\n(.+?)```",
+        api_report, re.DOTALL,
+    )
+    if not m:
+        return None
+    payload = m.group(1).strip()
+    try:
+        data = json.loads(payload)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+
+    codes: list[int] = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        status = entry.get("status")
+        try:
+            code = int(status)
+        except (TypeError, ValueError):
+            continue
+        if not 100 <= code <= 599:
+            continue
+        codes.append(code)
+    if not codes:
+        return None
+    errors = sum(1 for c in codes if c >= 400)
+    return {
+        "total": len(codes),
+        "errors_404_500": errors,
+        "status_codes": dict(Counter(codes)),
+    }
+
+
 def _classify_ux_failure(
     acceptance: dict,
     ux_tool_history,
@@ -3700,16 +3772,32 @@ const {{ chromium }} = require('playwright');
             write_baseline(api_report or "")
         except Exception as _bl_exc:  # noqa: BLE001
             logger.warning("[api-baseline] write skipped: %s", _bl_exc)
-        # v114-2: parse api_report into stats for v113-B diagnostic cap
+        # v114-2 / P1: parse api_report into stats for v113-B diagnostic
+        # cap.  Priority: structured ``api_results`` JSON block (fully
+        # deterministic, status>=400 = error) > regex stats > (in
+        # _recalculate_score) mention count.  The structured block avoids
+        # miscounting narrative "500 Internal Server Error" mentions as
+        # endpoint failures.
         try:
-            self._last_api_validation_stats = _parse_api_validation_stats(
-                api_report or "",
-            )
-            logger.info(
-                "[v114-2] api_validation stats: total=%d err_404_500=%d",
-                self._last_api_validation_stats.get("total", 0),
-                self._last_api_validation_stats.get("errors_404_500", 0),
-            )
+            _structured = _parse_api_results_block(api_report or "")
+            if _structured is not None:
+                self._last_api_validation_stats = _structured
+                logger.info(
+                    "[P1] api_validation stats (structured block): "
+                    "total=%d errors=%d",
+                    _structured.get("total", 0),
+                    _structured.get("errors_404_500", 0),
+                )
+            else:
+                self._last_api_validation_stats = _parse_api_validation_stats(
+                    api_report or "",
+                )
+                logger.warning(
+                    "[P1] no api_results block — regex fallback: "
+                    "total=%d err_404_500=%d",
+                    self._last_api_validation_stats.get("total", 0),
+                    self._last_api_validation_stats.get("errors_404_500", 0),
+                )
         except Exception as _e:
             logger.warning("[v114-2] api stats parse failed: %s", _e)
             self._last_api_validation_stats = {}
@@ -3968,7 +4056,20 @@ const {{ chromium }} = require('playwright');
             "API: GET /api/missing → 404\n"
             "```\n"
             "未提供该清单 = api_validation 统计为 0,"
-            "会被验收识别为信号缺失。\n"
+            "会被验收识别为信号缺失。\n\n"
+            "## 结构化结果块（强制，机器解析优先）\n\n"
+            "在上面的状态码清单之后,**再附一个** ```api_results 代码块,"
+            "内容是一个 JSON 数组,逐个端点给出你**实测**到的结果。"
+            "验收会**优先**用这个块做确定性统计(status>=400 计为错误),"
+            "只有缺失时才回退到正则扫描散文。**不要**把叙述里提到的状态码"
+            "（如\"修复了那个 500\"）当成实测结果写进来,只写你真的 curl 到的。\n"
+            "```api_results\n"
+            "[\n"
+            '  {"method": "GET", "url": "/api/health", "status": 200},\n'
+            '  {"method": "POST", "url": "/api/auth/login", "status": 401},\n'
+            '  {"method": "GET", "url": "/api/missing", "status": 404}\n'
+            "]\n"
+            "```\n"
         )
 
         from claude_runner import ClaudeRunner
