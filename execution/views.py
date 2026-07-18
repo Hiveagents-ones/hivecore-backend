@@ -98,6 +98,66 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
             return ExecutionRoundListSerializer
         return ExecutionRoundDetailSerializer
 
+    @extend_schema(tags=["执行"], summary="按 Agent 聚合的成本用量")
+    @action(detail=True, methods=['get'], url_path='agent-usage')
+    def agent_usage(self, request, pk=None):
+        """Aggregate per-agent token usage and cost for an execution round.
+
+        Groups ``UsageRecord`` rows by ``agent_name``, preferring records
+        whose ``span_id`` is scoped to this round (prefix
+        ``round_{round_id}_``, covering both the per-agent
+        ``_agent_`` records from A5 and the pre-existing chunk-billing
+        ``_chunk_`` records). Falls back to all of the project's usage
+        records when no round-scoped span exists yet (e.g. legacy rounds
+        recorded before A5 landed). Records with ``agent_name ==
+        "ClaudeCode (chunk)"`` (no per-agent attribution) are folded into
+        a synthetic ``"团队共用"`` bucket.
+
+        Args:
+            request (`Request`):
+                The incoming DRF request.
+            pk (`str`, optional):
+                The ``ExecutionRound`` primary key from the URL.
+
+        Returns:
+            `Response`:
+                JSON body ``{"agents": [{"agent_name", "total_tokens",
+                "cost"}], "round_total_cost"}``, where ``cost`` and
+                ``round_total_cost`` are denominated in CNY (¥), matching
+                ``UsageRecord.cost_usd`` / ``ExecutionRound.total_cost_usd``.
+        """
+        er = self.get_object()
+
+        span_prefix = f"round_{er.id}_"
+        records = UsageRecord.objects.filter(
+            tenant_id=er.tenant_id, span_id__startswith=span_prefix,
+        )
+        if not records.exists():
+            records = UsageRecord.objects.filter(
+                tenant_id=er.tenant_id, project_id=er.project_id,
+            )
+
+        agg = {}
+        for r in records:
+            name = "团队共用" if r.agent_name == "ClaudeCode (chunk)" else r.agent_name
+            entry = agg.setdefault(name, {"agent_name": name, "total_tokens": 0, "cost": 0.0})
+            entry["total_tokens"] += r.total_tokens
+            entry["cost"] += float(r.cost_usd)
+
+        agents = [
+            {
+                "agent_name": v["agent_name"],
+                "total_tokens": v["total_tokens"],
+                "cost": round(v["cost"], 2),
+            }
+            for v in agg.values()
+        ]
+
+        return Response({
+            "agents": agents,
+            "round_total_cost": float(er.total_cost_usd or 0),
+        })
+
     def get_queryset(self):
         qs = super().get_queryset()
         # Filter by project if specified
