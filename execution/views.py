@@ -458,6 +458,10 @@ class ExecutionArtifactViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSe
             'content': content,
             'content_hash': artifact.content_hash,
             'size_bytes': artifact.size_bytes,
+            'change_type': artifact.change_type,
+            'additions': artifact.additions,
+            'deletions': artifact.deletions,
+            'author_agent_name': artifact.author_agent_name,
         })
 
     @extend_schema(tags=["交付物"], summary="交付物下载链接")
