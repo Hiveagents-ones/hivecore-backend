@@ -229,20 +229,90 @@ def _make_screenshot_key(round_id: str, inner_round: int, ts: float) -> str:
     return f"acceptance/{round_id}/inner_{inner_round}/screenshot_{ts_ms}.png"
 
 
+# P2: the PostToolUse MCP-Hook (installed by container_orchestrator,
+# see the ``log-mcp-result.sh`` writer) appends one line per MCP call to
+# ``/tmp/mcp-hook.log`` of the form
+#   ``[MCP-Hook] <tool> → <tool_response[:500]>``
+# The ``browser_network_requests`` responses carry the raw request list
+# straight from Playwright, so parsing them avoids depending on the
+# acceptance LLM re-transcribing the log into ``NETWORK:`` lines (which it
+# frequently drops or reformats — round 491 v133 RCA).
+# 来源: orchestration/container_orchestrator.py:22296 log-mcp-result.sh writer
+_HOOK_NETWORK_TOOL = "mcp__playwright__browser_network_requests"
+_HOOK_MCP_LOG_PATH = "/tmp/mcp-hook.log"
+
+
+def _extract_network_from_hook_log(
+    log_path: str = _HOOK_MCP_LOG_PATH,
+) -> str:
+    """Return raw Playwright network payloads captured by the MCP-Hook.
+
+    Reads ``log_path`` and concatenates the ``tool_response`` portion of
+    every ``browser_network_requests`` hook line into a single text blob
+    that ``_NETWORK_LINE`` can parse — the same shape the regex already
+    handles (``[GET] http://… => [404]``), but sourced from the raw tool
+    return instead of the LLM's re-transcription.
+
+    NOTE: hook payloads are truncated to 500 chars upstream, so a request
+    list longer than a few entries per call is only partially captured.
+    This is a best-effort structured source; the caller keeps the
+    ux_report regex as a fallback.
+
+    Args:
+        log_path (`str`):
+            Path to the MCP-Hook log (default ``/tmp/mcp-hook.log``).
+
+    Returns:
+        `str`:
+            Newline-joined raw payloads, or ``""`` when the log is absent
+            or contains no network_requests lines.
+    """
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return ""
+    payloads: list[str] = []
+    for ln in lines:
+        if _HOOK_NETWORK_TOOL not in ln:
+            continue
+        _, _, rest = ln.partition("→")
+        rest = rest.strip()
+        if rest:
+            payloads.append(rest)
+    return "\n".join(payloads)
+
+
 def _analyze_ux_network(
-    ux_report: str, contracts: list[dict],
+    ux_report: str,
+    contracts: list[dict],
+    hook_network_text: str = "",
 ) -> dict:
-    """Return {hit, mock, total, captured_at_all} so acceptance can
-    decide on the UX cap. Pure function, easily unit-tested."""
+    """Return {hit, mock, total, captured_at_all, captured_from} so
+    acceptance can decide on the UX cap. Pure function, easily unit-tested.
+
+    When ``hook_network_text`` (raw Playwright captures from the MCP-Hook
+    log, see :func:`_extract_network_from_hook_log`) is non-empty it is
+    used as the primary source — structured capture straight from the
+    tool.  Otherwise the analyser falls back to scanning ``ux_report``,
+    which relies on the acceptance LLM having transcribed the network log
+    into parseable lines.
+    """
     contract_paths = {
         (c.get("path") or "").split("?")[0]
         for c in contracts
         if c.get("path")
     }
+    if (hook_network_text or "").strip():
+        source = hook_network_text
+        captured_from = "mcp_hook"
+    else:
+        source = ux_report or ""
+        captured_from = "report"
     hit = 0
     mock = 0
     total = 0
-    for m in _NETWORK_LINE.finditer(ux_report or ""):
+    for m in _NETWORK_LINE.finditer(source):
         _method, url, _status = m.group(1), m.group(2), m.group(3)
         total += 1
         path_only = url.split("?")[0]
@@ -258,6 +328,7 @@ def _analyze_ux_network(
         "mock": mock,
         "total": total,
         "captured_at_all": total > 0,
+        "captured_from": captured_from,
     }
 
 
@@ -6837,7 +6908,12 @@ const {{ chromium }} = require('playwright');
                     contracts = [_loaded]
         except (AttributeError, OSError, ValueError, TypeError):
             contracts = []
-        net_info = _analyze_ux_network(ux_report, contracts)
+        # P2: prefer raw Playwright captures from the MCP-Hook log over the
+        # LLM-transcribed NETWORK: lines in ux_report.
+        _hook_net = _extract_network_from_hook_log()
+        net_info = _analyze_ux_network(
+            ux_report, contracts, hook_network_text=_hook_net,
+        )
         acceptance["ux_network"] = net_info
 
         # Apply strictest cap (smallest value) across all signals.
