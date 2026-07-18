@@ -57,6 +57,28 @@ from .serializers import (
 )
 
 
+def _read_patch_text(oss_key: str) -> str:
+    """Read the raw patch text for ``oss_key`` from OSS.
+
+    Split out as a module-level function (rather than inlined in the
+    view) so tests can mock the network call via
+    ``patch.object(views, "_read_patch_text")``.
+
+    Args:
+        oss_key (`str`):
+            The OSS object key pointing at the patch file (as stored in
+            ``ExecutionRound.ecs_context["patch_s3_key"]``).
+
+    Returns:
+        `str`:
+            The decoded UTF-8 patch text.
+    """
+    from orchestration._oss_signing import _get_oss_bucket
+
+    bucket = _get_oss_bucket()
+    return bucket.get_object(oss_key).read().decode("utf-8")
+
+
 @extend_schema_view(
     list=extend_schema(tags=["执行"], summary="执行轮次列表"),
     retrieve=extend_schema(tags=["执行"], summary="执行轮次详情"),
@@ -239,6 +261,35 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
 
         serializer = ExecutionArtifactListSerializer(artifacts, many=True)
         return Response(serializer.data)
+
+    @extend_schema(tags=["执行"], summary="轮次 git patch")
+    @action(detail=True, methods=['get'])
+    def patch(self, request, pk=None):
+        """Get the git patch (unified diff) generated for this round.
+
+        GET /api/v1/execution/rounds/{id}/patch/
+
+        Reads the patch text from OSS using the key stored in
+        ``ExecutionRound.ecs_context["patch_s3_key"]``. Returns 404 when
+        the key is missing (older rounds without a patch) or the OSS
+        read fails.
+        """
+        round_obj = self.get_object()
+        ecs_context = round_obj.ecs_context or {}
+        patch_s3_key = ecs_context.get("patch_s3_key")
+        if not patch_s3_key:
+            return Response({"detail": "no patch"}, status=status.HTTP_404_NOT_FOUND)
+
+        try:
+            patch_text = _read_patch_text(patch_s3_key)
+        except Exception as exc:
+            logger.warning(
+                "[ExecutionRoundViewSet.patch] failed to read patch for round=%s: %s",
+                round_obj.id, exc,
+            )
+            return Response({"detail": "no patch"}, status=status.HTTP_404_NOT_FOUND)
+
+        return Response({"patch": patch_text})
 
     @extend_schema(tags=["执行"], summary="执行日志")
     @action(detail=True, methods=['get'])

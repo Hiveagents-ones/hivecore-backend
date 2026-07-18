@@ -2657,6 +2657,14 @@ def _update_execution_round(execution_round, result: dict) -> None:
     if file_details:
         _save_delivery_artifacts(execution_round, file_details)
 
+    # ── Persist patch S3 key (A3 container output) for later retrieval ────
+    patch_s3_key = result.get("patch_s3_key")
+    if patch_s3_key:
+        ecs_context = execution_round.ecs_context or {}
+        ecs_context["patch_s3_key"] = patch_s3_key
+        execution_round.ecs_context = ecs_context
+        execution_round.save(update_fields=["ecs_context"])
+
     if result.get("success"):
         _update_project_delivery(execution_round, result)
 
@@ -3050,6 +3058,10 @@ def _save_delivery_artifacts(
                     "content_hash": fd.get("content_hash", ""),
                     "size_bytes": fd.get("size_bytes", 0),
                     "s3_key": fd.get("s3_key", ""),
+                    "change_type": fd.get("change_type", ""),
+                    "additions": fd.get("additions", 0),
+                    "deletions": fd.get("deletions", 0),
+                    "author_agent_name": fd.get("author_agent_name", ""),
                 },
             )
             created_count += 1
