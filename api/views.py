@@ -8,7 +8,8 @@ import json
 import logging
 
 from drf_spectacular.utils import extend_schema, extend_schema_view
-from rest_framework import permissions, status, viewsets
+import django_filters.rest_framework
+from rest_framework import filters, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
@@ -1758,7 +1759,16 @@ class AgentCollaborationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSe
 
     queryset = AgentCollaboration.objects.all()
     serializer_class = AgentCollaborationSerializer
-    filterset_fields = ["agent", "project", "direction", "from_agent", "to_agent"]
+    filter_backends = [
+        django_filters.rest_framework.DjangoFilterBackend,
+        filters.SearchFilter,
+        filters.OrderingFilter,
+    ]
+    filterset_fields = [
+        "agent", "project", "direction", "from_agent", "to_agent",
+        "inner_round_number", "tag",
+    ]
+    ordering_fields = ["created_at", "inner_round_number"]
 
 
 # ============ File Management ViewSets ============
@@ -2938,6 +2948,10 @@ class ProjectViewSetExtended(ProjectViewSet):
                     'language': artifact.language or '',
                     'created_at': artifact.created_at.isoformat() if artifact.created_at else None,
                     'updated_at': artifact.updated_at.isoformat() if artifact.updated_at else None,
+                    'change_type': artifact.change_type,
+                    'additions': artifact.additions,
+                    'deletions': artifact.deletions,
+                    'author_agent_name': artifact.author_agent_name,
                 })
             else:
                 # Root level file
@@ -2950,6 +2964,10 @@ class ProjectViewSetExtended(ProjectViewSet):
                     'language': artifact.language or '',
                     'created_at': artifact.created_at.isoformat() if artifact.created_at else None,
                     'updated_at': artifact.updated_at.isoformat() if artifact.updated_at else None,
+                    'change_type': artifact.change_type,
+                    'additions': artifact.additions,
+                    'deletions': artifact.deletions,
+                    'author_agent_name': artifact.author_agent_name,
                 })
 
         # Combine counts

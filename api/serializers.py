@@ -421,6 +421,7 @@ class AgentCollaborationSerializer(serializers.ModelSerializer):
             "title",
             "content",
             "inner_round_number",
+            "tag",
             "created_at",
         ]
         read_only_fields = ["id", "created_at"]
@@ -638,6 +639,10 @@ class ArtifactFileSerializer(serializers.Serializer):
     language = serializers.CharField(allow_blank=True)
     created_at = serializers.CharField(allow_null=True)
     updated_at = serializers.CharField(allow_null=True)
+    change_type = serializers.CharField(allow_blank=True)
+    additions = serializers.IntegerField()
+    deletions = serializers.IntegerField()
+    author_agent_name = serializers.CharField(allow_blank=True)
 
 
 class ArtifactFolderSerializer(serializers.Serializer):

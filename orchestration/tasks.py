@@ -2188,6 +2188,80 @@ def _deduct_token_chunk_sync(
     )
 
 
+def _record_agent_usage(execution_round, agent_no: str, usage: dict) -> None:
+    """Ingest per-agent token usage reported via A2A response metadata.
+
+    Persists a display-only ``UsageRecord`` for the given agent's task run.
+    This is separate from the wallet-deducting chunk records written by
+    ``_deduct_token_chunk_sync`` (span prefix ``_chunk_``) — per-agent
+    records use span prefix ``_agent_`` and never call
+    ``deduct_for_usage``, since billing already happens via the chunk
+    stream. Idempotent via
+    ``UsageRecord.span_id = round_{id}_agent_{agent_no}_{task_seq}``.
+
+    Args:
+        execution_round (`ExecutionRound`):
+            The execution round this usage belongs to.
+        agent_no (`str`):
+            Runtime agent identifier (e.g. ``"agent-795-2"``), used to
+            look up the agent's display name via ``TeamMember`` and to
+            build the idempotency key.
+        usage (`dict`):
+            Usage payload from the sidecar A2A response metadata. May
+            contain ``input_tokens``, ``output_tokens``,
+            ``total_cost_usd`` and ``task_seq``. NOTE: despite the field
+            name, ``total_cost_usd`` (and the ``UsageRecord.cost_usd``
+            column it is written into) carries CNY (¥), already ×markup —
+            same convention as the chunk-billing comment at
+            ``orchestration/tasks.py:100-101``. Not a field rename, just
+            documenting existing behavior.
+
+    Returns:
+        `None`
+    """
+    from django.utils import timezone
+
+    from api.models import TeamMember
+    from observability.models import UsageRecord
+
+    er = execution_round
+    if not er.tenant_id:
+        return
+
+    task_seq = usage.get("task_seq", 0)
+    span_id = f"round_{er.id}_agent_{agent_no}_{task_seq}"
+
+    agent_name = agent_no
+    member = TeamMember.objects.filter(
+        project_id=er.project_id, agent_no=agent_no,
+    ).first()
+    if member is not None and member.agent_name:
+        agent_name = member.agent_name
+
+    input_tokens = usage.get("input_tokens", 0) or 0
+    output_tokens = usage.get("output_tokens", 0) or 0
+    total_tokens = usage.get("total_tokens") or (input_tokens + output_tokens)
+    cost_usd = usage.get("total_cost_usd", 0) or 0
+
+    UsageRecord.objects.get_or_create(
+        span_id=span_id,
+        defaults={
+            "tenant": er.tenant,
+            "project": er.project,
+            "timestamp": timezone.now(),
+            "agentscope_project_id": str(er.project_id or ""),
+            "agentscope_agent_id": agent_no,
+            "agent_name": agent_name,
+            "model_name": "unknown",
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": total_tokens,
+            "cost_usd": cost_usd,
+            "duration_ms": 0,
+        },
+    )
+
+
 async def _deduct_token_chunk(
     *,
     execution_round_id: str,
@@ -2657,6 +2731,29 @@ def _update_execution_round(execution_round, result: dict) -> None:
     if file_details:
         _save_delivery_artifacts(execution_round, file_details)
 
+    # ── Persist patch S3 key (A3 container output) for later retrieval ────
+    patch_s3_key = result.get("patch_s3_key")
+    if patch_s3_key:
+        ecs_context = execution_round.ecs_context or {}
+        ecs_context["patch_s3_key"] = patch_s3_key
+        execution_round.ecs_context = ecs_context
+        execution_round.save(update_fields=["ecs_context"])
+
+    # ── Per-agent usage (A5): container has no DB access, so it only
+    # accumulates entries into round_result["agent_usage"]; ingest them
+    # into UsageRecord here, per-entry so one bad entry doesn't drop the
+    # rest ────
+    for _entry in (result.get("agent_usage", []) or []):
+        try:
+            _record_agent_usage(
+                execution_round, _entry.get("agent_no", ""), _entry,
+            )
+        except Exception as _usage_e:
+            logger.warning(
+                "[_update_execution_round] per-agent usage ingest failed "
+                "for entry %s: %s", _entry, _usage_e,
+            )
+
     if result.get("success"):
         _update_project_delivery(execution_round, result)
 
@@ -3050,6 +3147,10 @@ def _save_delivery_artifacts(
                     "content_hash": fd.get("content_hash", ""),
                     "size_bytes": fd.get("size_bytes", 0),
                     "s3_key": fd.get("s3_key", ""),
+                    "change_type": fd.get("change_type", ""),
+                    "additions": fd.get("additions", 0),
+                    "deletions": fd.get("deletions", 0),
+                    "author_agent_name": fd.get("author_agent_name", ""),
                 },
             )
             created_count += 1

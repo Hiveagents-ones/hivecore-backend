@@ -1005,6 +1005,16 @@ class AgentCollaboration(models.Model):
         default=1, db_index=True,
         verbose_name="Inner round number (1=首轮, 2+=增量轮)",
     )
+
+    class Tag(models.TextChoices):
+        DISCUSSION = "discussion", "Discussion"
+        OUTPUT = "output", "Output"
+        DECISION = "decision", "Decision"
+
+    tag = models.CharField(
+        max_length=20, choices=Tag.choices, default=Tag.DISCUSSION,
+        verbose_name="Collaboration message category (讨论/产出/决策)",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

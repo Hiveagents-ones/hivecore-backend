@@ -389,6 +389,7 @@ def publish_agent_event(
                 agent_name=agent_name,
                 content=message,
                 event_type=event_type,
+                tag=data.get("tag", "discussion"),
             )
 
             # 当 agent_started 时，创建 thinking 事件（任务分析）
@@ -1215,6 +1216,7 @@ def _save_agent_collaboration(
     *,
     title: str | None = None,
     inner_round_number: int = 1,
+    tag: str = "discussion",
 ) -> None:
     """Save agent collaboration to database for collaboration history display.
 
@@ -1224,6 +1226,7 @@ def _save_agent_collaboration(
         content: Collaboration message content.
         event_type: Event type (agent_started, agent_completed, agent_error).
         title: Explicit mail-style subject; falls back to a slice of content.
+        tag: Collaboration message category (discussion/output/decision).
     """
     if not content:
         return
@@ -1275,6 +1278,7 @@ def _save_agent_collaboration(
                 title=resolved_title,
                 content=content[:1000],
                 inner_round_number=max(1, int(inner_round_number)),
+                tag=tag,
             )
             logger.debug(
                 "[Observability] Created AgentCollaboration for agent %s: %s",
@@ -1473,6 +1477,10 @@ def publish_artifact_event(
     language: str = '',
     size_bytes: int = 0,
     generated_by: str = '',
+    change_type: str = '',
+    additions: int = 0,
+    deletions: int = 0,
+    author_agent_name: str = '',
 ) -> bool:
     """Publish artifact creation event.
 
@@ -1485,6 +1493,10 @@ def publish_artifact_event(
         language: Programming language (for code files).
         size_bytes: File size in bytes.
         generated_by: Agent that generated this artifact.
+        change_type: Git change type (added/modified/deleted).
+        additions: Lines added.
+        deletions: Lines deleted.
+        author_agent_name: Name of the agent that authored this change.
 
     Returns:
         bool: True if published successfully.
@@ -1500,6 +1512,10 @@ def publish_artifact_event(
             'language': language,
             'size_bytes': size_bytes,
             'generated_by': generated_by,
+            'change_type': change_type,
+            'additions': additions,
+            'deletions': deletions,
+            'author_agent_name': author_agent_name,
         },
         execution_round_id=execution_round_id,
     )

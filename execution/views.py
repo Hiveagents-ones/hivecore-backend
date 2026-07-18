@@ -57,6 +57,28 @@ from .serializers import (
 )
 
 
+def _read_patch_text(oss_key: str) -> str:
+    """Read the raw patch text for ``oss_key`` from OSS.
+
+    Split out as a module-level function (rather than inlined in the
+    view) so tests can mock the network call via
+    ``patch.object(views, "_read_patch_text")``.
+
+    Args:
+        oss_key (`str`):
+            The OSS object key pointing at the patch file (as stored in
+            ``ExecutionRound.ecs_context["patch_s3_key"]``).
+
+    Returns:
+        `str`:
+            The decoded UTF-8 patch text.
+    """
+    from orchestration._oss_signing import _get_oss_bucket
+
+    bucket = _get_oss_bucket()
+    return bucket.get_object(oss_key).read().decode("utf-8")
+
+
 @extend_schema_view(
     list=extend_schema(tags=["执行"], summary="执行轮次列表"),
     retrieve=extend_schema(tags=["执行"], summary="执行轮次详情"),
@@ -75,6 +97,66 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         if self.action == 'list':
             return ExecutionRoundListSerializer
         return ExecutionRoundDetailSerializer
+
+    @extend_schema(tags=["执行"], summary="按 Agent 聚合的成本用量")
+    @action(detail=True, methods=['get'], url_path='agent-usage')
+    def agent_usage(self, request, pk=None):
+        """Aggregate per-agent token usage and cost for an execution round.
+
+        Groups ``UsageRecord`` rows by ``agent_name``, preferring records
+        whose ``span_id`` is scoped to this round (prefix
+        ``round_{round_id}_``, covering both the per-agent
+        ``_agent_`` records from A5 and the pre-existing chunk-billing
+        ``_chunk_`` records). Falls back to all of the project's usage
+        records when no round-scoped span exists yet (e.g. legacy rounds
+        recorded before A5 landed). Records with ``agent_name ==
+        "ClaudeCode (chunk)"`` (no per-agent attribution) are folded into
+        a synthetic ``"团队共用"`` bucket.
+
+        Args:
+            request (`Request`):
+                The incoming DRF request.
+            pk (`str`, optional):
+                The ``ExecutionRound`` primary key from the URL.
+
+        Returns:
+            `Response`:
+                JSON body ``{"agents": [{"agent_name", "total_tokens",
+                "cost"}], "round_total_cost"}``, where ``cost`` and
+                ``round_total_cost`` are denominated in CNY (¥), matching
+                ``UsageRecord.cost_usd`` / ``ExecutionRound.total_cost_usd``.
+        """
+        er = self.get_object()
+
+        span_prefix = f"round_{er.id}_"
+        records = UsageRecord.objects.filter(
+            tenant_id=er.tenant_id, span_id__startswith=span_prefix,
+        )
+        if not records.exists():
+            records = UsageRecord.objects.filter(
+                tenant_id=er.tenant_id, project_id=er.project_id,
+            )
+
+        agg = {}
+        for r in records:
+            name = "团队共用" if r.agent_name == "ClaudeCode (chunk)" else r.agent_name
+            entry = agg.setdefault(name, {"agent_name": name, "total_tokens": 0, "cost": 0.0})
+            entry["total_tokens"] += r.total_tokens
+            entry["cost"] += float(r.cost_usd)
+
+        agents = [
+            {
+                "agent_name": v["agent_name"],
+                "total_tokens": v["total_tokens"],
+                "cost": round(v["cost"], 2),
+            }
+            for v in agg.values()
+        ]
+
+        return Response({
+            "agents": agents,
+            "round_total_cost": float(er.total_cost_usd or 0),
+        })
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -239,6 +321,35 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
 
         serializer = ExecutionArtifactListSerializer(artifacts, many=True)
         return Response(serializer.data)
+
+    @extend_schema(tags=["执行"], summary="轮次 git patch")
+    @action(detail=True, methods=['get'])
+    def patch(self, request, pk=None):
+        """Get the git patch (unified diff) generated for this round.
+
+        GET /api/v1/execution/rounds/{id}/patch/
+
+        Reads the patch text from OSS using the key stored in
+        ``ExecutionRound.ecs_context["patch_s3_key"]``. Returns 404 when
+        the key is missing (older rounds without a patch) or the OSS
+        read fails.
+        """
+        round_obj = self.get_object()
+        ecs_context = round_obj.ecs_context or {}
+        patch_s3_key = ecs_context.get("patch_s3_key")
+        if not patch_s3_key:
+            return Response({"detail": "no patch"}, status=status.HTTP_404_NOT_FOUND)
+
+        try:
+            patch_text = _read_patch_text(patch_s3_key)
+        except Exception as exc:
+            logger.warning(
+                "[ExecutionRoundViewSet.patch] failed to read patch for round=%s: %s",
+                round_obj.id, exc,
+            )
+            return Response({"detail": "no patch"}, status=status.HTTP_404_NOT_FOUND)
+
+        return Response({"patch": patch_text})
 
     @extend_schema(tags=["执行"], summary="执行日志")
     @action(detail=True, methods=['get'])
@@ -1958,6 +2069,7 @@ def _ingest_observability_jsonl(
                     or data.get("agent_name", ""),
                     content=data.get("content", "") or message,
                     event_type=data.get("msg_type", "broadcast"),
+                    tag=data.get("tag", "discussion"),
                 )
             elif sse_type in ("task_board_updated", "task_board"):
                 for t in (data.get("tasks") or []):
