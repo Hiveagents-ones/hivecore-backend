@@ -3884,6 +3884,41 @@ class _A2AExecutor:
                                     # a cancel signal for it.
                                     self._board_task_completed.add(board_tid)
 
+                                # Per-agent usage ingest (display-only,
+                                # never touches wallet billing — see
+                                # orchestration.tasks._record_agent_usage).
+                                task_usage = data.get("usage")
+                                if (
+                                    task_usage
+                                    and self.execution_round_id
+                                    and (agent_id or agent_role)
+                                ):
+                                    try:
+                                        from asgiref.sync import sync_to_async
+
+                                        from orchestration.tasks import (
+                                            _record_agent_usage_by_round_id,
+                                        )
+                                        usage_payload = dict(task_usage)
+                                        usage_payload.setdefault(
+                                            "task_seq", board_tid or "0",
+                                        )
+                                        await sync_to_async(
+                                            _record_agent_usage_by_round_id,
+                                            thread_sensitive=True,
+                                        )(
+                                            self.execution_round_id,
+                                            agent_id or agent_role,
+                                            usage_payload,
+                                        )
+                                    except Exception:
+                                        logger.warning(
+                                            "[%s] per-agent usage ingest "
+                                            "failed for %s",
+                                            agent_role, board_tid,
+                                            exc_info=True,
+                                        )
+
                                 # Dual-write completion so WorkSpace gantt
                                 # can freeze the bar at the right end.
                                 cached_description = (

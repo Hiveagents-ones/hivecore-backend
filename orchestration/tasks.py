@@ -2188,6 +2188,106 @@ def _deduct_token_chunk_sync(
     )
 
 
+def _record_agent_usage(execution_round, agent_no: str, usage: dict) -> None:
+    """Ingest per-agent token usage reported via A2A response metadata.
+
+    Persists a display-only ``UsageRecord`` for the given agent's task run.
+    This is separate from the wallet-deducting chunk records written by
+    ``_deduct_token_chunk_sync`` (span prefix ``_chunk_``) — per-agent
+    records use span prefix ``_agent_`` and never call
+    ``deduct_for_usage``, since billing already happens via the chunk
+    stream. Idempotent via
+    ``UsageRecord.span_id = round_{id}_agent_{agent_no}_{task_seq}``.
+
+    Args:
+        execution_round (`ExecutionRound`):
+            The execution round this usage belongs to.
+        agent_no (`str`):
+            Runtime agent identifier (e.g. ``"agent-795-2"``), used to
+            look up the agent's display name via ``TeamMember`` and to
+            build the idempotency key.
+        usage (`dict`):
+            Usage payload from the sidecar A2A response metadata. May
+            contain ``input_tokens``, ``output_tokens``,
+            ``total_cost_usd`` and ``task_seq``.
+
+    Returns:
+        `None`
+    """
+    from django.utils import timezone
+
+    from api.models import TeamMember
+    from observability.models import UsageRecord
+
+    er = execution_round
+    if not er.tenant_id:
+        return
+
+    task_seq = usage.get("task_seq", 0)
+    span_id = f"round_{er.id}_agent_{agent_no}_{task_seq}"
+
+    agent_name = agent_no
+    member = TeamMember.objects.filter(
+        project_id=er.project_id, agent_no=agent_no,
+    ).first()
+    if member is not None and member.agent_name:
+        agent_name = member.agent_name
+
+    input_tokens = usage.get("input_tokens", 0) or 0
+    output_tokens = usage.get("output_tokens", 0) or 0
+    total_tokens = usage.get("total_tokens") or (input_tokens + output_tokens)
+    cost_usd = usage.get("total_cost_usd", 0) or 0
+
+    UsageRecord.objects.get_or_create(
+        span_id=span_id,
+        defaults={
+            "tenant": er.tenant,
+            "project": er.project,
+            "timestamp": timezone.now(),
+            "agentscope_project_id": str(er.project_id or ""),
+            "agentscope_agent_id": agent_no,
+            "agent_name": agent_name,
+            "model_name": "unknown",
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": total_tokens,
+            "cost_usd": cost_usd,
+            "duration_ms": 0,
+        },
+    )
+
+
+def _record_agent_usage_by_round_id(
+    execution_round_id: str, agent_no: str, usage: dict,
+) -> None:
+    """Look up an ``ExecutionRound`` by id and ingest per-agent usage.
+
+    Thin sync wrapper around ``_record_agent_usage`` for callers (e.g.
+    the async container orchestrator, via ``asgiref.sync.sync_to_async``)
+    that only have the round id, not the model instance.
+
+    Args:
+        execution_round_id (`str`):
+            Primary key of the ``ExecutionRound`` this usage belongs to.
+        agent_no (`str`):
+            Runtime agent identifier reported alongside the usage.
+        usage (`dict`):
+            Usage payload — see ``_record_agent_usage``.
+
+    Returns:
+        `None`
+    """
+    from execution.models import ExecutionRound
+
+    try:
+        er = ExecutionRound.objects.select_related(
+            "tenant", "project",
+        ).get(id=execution_round_id)
+    except ExecutionRound.DoesNotExist:
+        return
+    _record_agent_usage(er, agent_no, usage)
+
+
 async def _deduct_token_chunk(
     *,
     execution_round_id: str,
