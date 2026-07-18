@@ -804,6 +804,91 @@ def _parse_tool_history(history) -> dict[str, int]:
     return counts
 
 
+# P0: forced tool_use schema for distilling the free-form ux-validation
+# prose report into a structured blocker verdict.  Replaces the
+# ``_ux_has_blocking_issues`` substring scanner, which false-positived on
+# reports that literally wrote "无 console error" (the substring "console
+# error" matched) and crushed otherwise-healthy deliveries to ux=0.40.
+# Every issue carries verbatim ``evidence`` so ``_anchor_ux_verdict`` can
+# drop hallucinated issues whose evidence is not in the report (v153
+# anchoring手法).  ``kind`` separates real product defects (clamp) from
+# validator tool failures (annotate only — v106 T4a exemption).
+_UX_VERDICT_TOOL = {
+    "name": "ux_verdict",
+    "description": (
+        "Extract, from the free-form UX validation report, whether the "
+        "delivery has user-visible blocking issues.  Do NOT invent issues: "
+        "every issue's `evidence` MUST be a verbatim quote copied from the "
+        "report text."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "blocking": {
+                "type": "boolean",
+                "description": (
+                    "True only if at least one PRODUCT-side issue makes the "
+                    "delivery unusable to an end user (blank/white page, "
+                    "runtime crash, compile error, core feature missing / "
+                    "not implemented, page unreachable).  Validator tool "
+                    "failures (browser crashed, Playwright timeout, MCP "
+                    "error) do NOT count as blocking."
+                ),
+            },
+            "issues": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "page": {
+                            "type": "string",
+                            "description": (
+                                "Page/route/flow where the issue appears "
+                                "(e.g. '/login', '首页')."
+                            ),
+                        },
+                        "symptom": {
+                            "type": "string",
+                            "description": (
+                                "Short description of the observed problem."
+                            ),
+                        },
+                        "kind": {
+                            "type": "string",
+                            "enum": ["product", "validator"],
+                            "description": (
+                                "'product' = a real user-visible defect in "
+                                "the delivery. 'validator' = the UX validator "
+                                "tool itself broke (browser crashed, "
+                                "Playwright/MCP timeout, DNS refused)."
+                            ),
+                        },
+                        "evidence": {
+                            "type": "string",
+                            "description": (
+                                "A verbatim substring copied from the report "
+                                "that proves this issue.  Must appear "
+                                "character-for-character in the report."
+                            ),
+                        },
+                    },
+                    "required": ["page", "symptom", "kind", "evidence"],
+                },
+            },
+            "pages_verified": {
+                "type": "integer",
+                "description": "Number of distinct pages/routes verified.",
+            },
+            "flows_passed": {
+                "type": "integer",
+                "description": "Number of interaction flows that passed.",
+            },
+        },
+        "required": ["blocking", "issues"],
+    },
+}
+
+
 # v113-B cap factors by reason
 _UX_CAP_FACTORS = {
     "verifier_incomplete": 1.0,   # no cap; caller should flag re-run
@@ -2020,6 +2105,24 @@ class AcceptanceValidator:
             acceptance["measurement_invalid_reason"] = getattr(
                 self, "_ux_measurement_invalid_reason", "",
             )
+
+        # P0: distil the free-form ux-validation report into a structured,
+        # evidence-anchored blocker verdict via a forced tool_use call.
+        # _recalculate_score reads acceptance["ux_verdict"] to decide the
+        # ux clamp — the old substring scanner false-positived on negated
+        # statements ("无 console error").  A verdict of None (extraction
+        # unavailable after retry) records ux_verdict_unavailable and does
+        # not clamp.
+        # 来源: orchestration/_acceptance.py _extract_ux_verdict
+        _ux_report_for_verdict = getattr(self, "_ux_report_raw", "") or ""
+        if _ux_report_for_verdict.strip():
+            _ux_verdict = await self._extract_ux_verdict(
+                _ux_report_for_verdict, llm_config,
+            )
+            if _ux_verdict is None:
+                acceptance["ux_verdict_unavailable"] = True
+            else:
+                acceptance["ux_verdict"] = _ux_verdict
 
         # ── Deterministic score: override LLM's subjective number ──
         self._recalculate_score(
@@ -6381,85 +6484,168 @@ const {{ chromium }} = require('playwright');
         return has_explicit_fe
 
     @staticmethod
-    def _ux_has_blocking_issues(ux_report: str) -> list[str]:
-        """Return a list of user-visible blocking issues found in a
-        ux-validation report.  If non-empty, the delivery cannot be
-        considered ``passed`` regardless of numeric scores.
+    def _anchor_ux_verdict(verdict: dict, ux_report: str) -> dict:
+        """Drop UX verdict issues whose evidence is not in the report.
 
-        Keywords are matched case-insensitively, both Chinese and
-        English variants covered.
+        The extraction LLM occasionally hallucinates issues (v153: fake
+        anchors).  Every issue must carry an ``evidence`` string that
+        appears verbatim (after strip) in ``ux_report``; issues that fail
+        this check are dropped and logged.  Returns a normalised verdict
+        dict with only anchored issues.
+
+        Args:
+            verdict (`dict`):
+                Raw ``ux_verdict`` tool_use input.
+            ux_report (`str`):
+                The free-form UX validation report the verdict was
+                extracted from.
+
+        Returns:
+            `dict`:
+                ``{"blocking", "issues", "pages_verified", "flows_passed",
+                "unanchored_dropped"}`` with issues filtered to anchored
+                ones only.
         """
-        if not ux_report:
-            return []
-        text = ux_report.lower()
-        hits: list[str] = []
-        flags = {
-            "空白页": ("空白", "blank page"),
-            "编译错误": ("编译错误", "compile error", "compilation error"),
-            "页面崩溃": ("页面崩溃", "page crash", "runtime error"),
-            "无法访问": ("无法访问", "无法打开", "cannot open"),
-            "功能缺失": ("未实现", "缺失", "not implemented"),
-            "Console 错误": ("console error", "console 错误"),
+        report = ux_report or ""
+        raw_issues = verdict.get("issues") if isinstance(verdict, dict) else None
+        if not isinstance(raw_issues, list):
+            raw_issues = []
+        kept: list[dict] = []
+        for issue in raw_issues:
+            if not isinstance(issue, dict):
+                continue
+            evidence = str(issue.get("evidence") or "").strip()
+            if evidence and evidence in report:
+                kind = str(issue.get("kind") or "").strip().lower()
+                if kind not in ("product", "validator"):
+                    kind = "product"
+                issue["kind"] = kind
+                kept.append(issue)
+            else:
+                logger.warning(
+                    "[ux-verdict] dropping unanchored issue "
+                    "(evidence not in report): %s",
+                    evidence[:80] if evidence else "<empty>",
+                )
+        return {
+            "blocking": (
+                bool(verdict.get("blocking"))
+                if isinstance(verdict, dict) else False
+            ),
+            "issues": kept,
+            "pages_verified": (
+                int(verdict.get("pages_verified") or 0)
+                if isinstance(verdict, dict) else 0
+            ),
+            "flows_passed": (
+                int(verdict.get("flows_passed") or 0)
+                if isinstance(verdict, dict) else 0
+            ),
+            "unanchored_dropped": len(raw_issues) - len(kept),
         }
-        for label, tokens in flags.items():
-            if any(t.lower() in text for t in tokens):
-                hits.append(label)
-        return hits
 
-    @staticmethod
-    def _ux_tool_errors(ux_report: str) -> list[str]:
-        """v106 T4a — classify UX validator tool failures.
+    async def _extract_ux_verdict(
+        self, ux_report: str, llm_config: dict,
+    ) -> dict | None:
+        """Two-pass extraction of a structured UX blocker verdict.
 
-        Playwright/chromium crashes, browser disconnects, MCP call
-        errors etc. are **validator** failures, not real user-visible
-        blockers.  Historically any of these strings landed in the
-        generic blocker list and clamped ``ux_score`` to 0.40, which
-        understates delivery quality when the validator itself is the
-        thing that broke.
+        The ux-validation phase produces a free-form prose report.  A
+        naive substring scan false-positived on negated statements ("无
+        console error" contained "console error") and crushed healthy
+        deliveries.  Instead, a dedicated forced ``tool_use`` call
+        (thinking disabled, so DashScope qwen honours ``tool_choice``)
+        distils the prose into structured issues, each anchored to a
+        verbatim evidence quote.
 
-        Returned labels are used by ``_recalculate_score`` to decide
-        whether a blocker is real (clamp) or tool-shaped (annotate,
-        do not clamp).
+        The call is retried once on failure.  On persistent failure the
+        method returns ``None`` and the caller records
+        ``ux_verdict_unavailable`` (no clamp — a broken extraction is not
+        a failed delivery).
+
+        Args:
+            ux_report (`str`):
+                Free-form UX validation report text.
+            llm_config (`dict`):
+                Fallback LLM config when acceptance-specific config is
+                absent.
+
+        Returns:
+            `dict | None`:
+                Anchored verdict dict (see :func:`_anchor_ux_verdict`), or
+                ``None`` when the extraction call is unavailable.
         """
-        if not ux_report:
-            return []
-        text = ux_report.lower()
-        flags = {
-            "browser_crashed": (
-                "browser has been closed",
-                "browser has disconnected",
-                "target page, context or browser has been closed",
-                "browser closed unexpectedly",
-                "chromium crashed",
-                "chromium exited",
-            ),
-            "playwright_timeout": (
-                "playwright timeout",
-                "browser_navigate timeout",
-                "navigation timeout of",
-                "timeout 30000ms exceeded",
-            ),
-            "mcp_error": (
-                "mcp tool error",
-                "mcp__playwright__browser_",
-                "mcp call failed",
-            ),
-            "session_closed": (
-                "session closed",
-                "target closed",
-                "context closed",
-            ),
-            "dns_refused": (
-                "err_connection_refused",
-                "connection refused",
-                "err_name_not_resolved",
-            ),
-        }
-        hits: list[str] = []
-        for label, tokens in flags.items():
-            if any(t in text for t in tokens):
-                hits.append(label)
-        return hits
+        if not (ux_report or "").strip():
+            return {
+                "blocking": False, "issues": [],
+                "pages_verified": 0, "flows_passed": 0,
+                "unanchored_dropped": 0,
+            }
+
+        import anthropic
+
+        accept_cfg = self.config.get("acceptance_llm_config") or llm_config or {}
+        base_url = accept_cfg.get("anthropic_base_url", "")
+        api_key = accept_cfg.get("anthropic_api_key", "")
+        model = (
+            accept_cfg.get("scoring_model")
+            or accept_cfg.get("model", "")
+        )
+        if not base_url or not api_key or not model:
+            logger.warning(
+                "[ux-verdict] LLM config incomplete — verdict unavailable",
+            )
+            return None
+
+        client = anthropic.AsyncAnthropic(base_url=base_url, api_key=api_key)
+        prompt = (
+            "你是一个 UX 报告结构化提炼引擎。下面是一份自然语言的 UX 验收报告。\n"
+            "调用 `ux_verdict` 工具，把报告里描述的用户可见问题提炼成结构化数据。\n\n"
+            "**硬约束**：\n"
+            "- 每条 issue 的 `evidence` 必须是报告原文里**逐字**出现的片段"
+            "（可整段截取），不得改写、不得编造。\n"
+            "- 报告里明确说\"没有 / 无 / 正常 / 成功\"的项，**不是** issue。\n"
+            "  例如报告写\"无 console error、首页加载成功\"时，不要产出任何 issue。\n"
+            "- `kind`：产品缺陷（白屏/崩溃/编译错误/功能缺失/无法访问）填 "
+            "'product'；验收器自身故障（浏览器崩溃、Playwright/MCP 超时、"
+            "DNS 拒绝）填 'validator'。\n"
+            "- `blocking` 仅当存在 product 类致命问题时为 true。\n\n"
+            f"## UX 验收报告\n\n{(ux_report or '')[-6000:]}\n"
+        )
+        create_kwargs = dict(
+            model=model,
+            max_tokens=2048,
+            messages=[{"role": "user", "content": prompt}],
+            tools=[_UX_VERDICT_TOOL],
+            tool_choice={"type": "tool", "name": "ux_verdict"},
+            thinking={"type": "disabled"},
+        )
+
+        last_exc: Exception | None = None
+        for _attempt in range(2):
+            try:
+                resp = await asyncio.wait_for(
+                    client.messages.create(**create_kwargs), timeout=60,
+                )
+                tool_input = _merge_tool_use_blocks(resp.content, "ux_verdict")
+                if not tool_input:
+                    raise ValueError("no ux_verdict tool_use block in response")
+                from orchestration.container_orchestrator import (
+                    _unwrap_tool_input,
+                )
+                tool_input = _unwrap_tool_input(tool_input)
+                if not isinstance(tool_input, dict):
+                    tool_input = json.loads(tool_input)
+                return self._anchor_ux_verdict(tool_input, ux_report)
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                logger.warning(
+                    "[ux-verdict] extraction attempt %d/2 failed: %s",
+                    _attempt + 1, exc,
+                )
+        logger.warning(
+            "[ux-verdict] extraction unavailable after retry: %s", last_exc,
+        )
+        return None
 
     def _recalculate_score(
         self,
@@ -6715,18 +6901,44 @@ const {{ chromium }} = require('playwright');
         # A user-visible failure is not something that can be averaged
         # away by a glowing code review.
         #
-        # v106 T4a — exception: when the UX report ONLY contains
-        # validator tool errors (chromium crashed, Playwright timeout,
-        # MCP session closed, DNS refused etc.) and no real blockers,
-        # do NOT clamp.  The delivery may actually be fine and the
-        # validator is the broken thing — annotate so the operator can
-        # re-run the UX pass.
-        ux_blockers = (
-            AcceptanceValidator._ux_has_blocking_issues(ux_report)
-        )
-        ux_tool_errors = (
-            AcceptanceValidator._ux_tool_errors(ux_report)
-        )
+        # P0: consume the structured, evidence-anchored ux_verdict
+        # (produced by _extract_ux_verdict / _anchor_ux_verdict before
+        # this method runs).  Only a PRODUCT-kind blocking issue clamps
+        # ux_score to 0.40; VALIDATOR-kind issues (chromium crashed,
+        # Playwright/MCP timeout, DNS refused) are annotated but never
+        # clamp — the delivery may be fine and the validator is the
+        # broken thing (v106 T4a exemption, now independently wired
+        # instead of the old elif that never fired when blockers hit).
+        # When the verdict is unavailable (extraction failed), leave the
+        # score untouched — a broken measurement is not a failed delivery.
+        # 来源: orchestration/_acceptance.py _extract_ux_verdict
+        _verdict = acceptance.get("ux_verdict") or {}
+        _issues = _verdict.get("issues") if isinstance(_verdict, dict) else []
+        if not isinstance(_issues, list):
+            _issues = []
+        _product_issues = [
+            i for i in _issues
+            if isinstance(i, dict)
+            and str(i.get("kind", "")).lower() == "product"
+        ]
+        _validator_issues = [
+            i for i in _issues
+            if isinstance(i, dict)
+            and str(i.get("kind", "")).lower() == "validator"
+        ]
+
+        def _issue_label(i: dict) -> str:
+            return (
+                f"{i.get('page', '')}: {i.get('symptom', '')}".strip(": ")
+                or i.get("symptom", "")
+                or i.get("page", "")
+            )
+
+        # ux_blockers stays a list so the passed-gate below (``not
+        # ux_blockers``) keeps working unchanged.
+        ux_blockers: list[str] = []
+        if _verdict.get("blocking") and _product_issues:
+            ux_blockers = [_issue_label(i) for i in _product_issues]
         if ux_blockers:
             ux_score = min(ux_score, 0.40)
             # Recompute overall with the clamped ux_score
@@ -6739,11 +6951,12 @@ const {{ chromium }} = require('playwright');
             elif have_ux:
                 overall = 0.6 * ux_score + 0.4 * req_avg
             acceptance["ux_blocking_issues"] = ux_blockers
-        elif ux_tool_errors:
-            # No real blocker but validator hit a tool error — do not
-            # clamp, but mark the report so downstream knows the UX
-            # score is less reliable and a re-run may be warranted.
-            acceptance["ux_validator_tool_errors"] = ux_tool_errors
+        if _validator_issues:
+            # Annotate (do not clamp) so downstream knows the UX score is
+            # less reliable and a re-run may be warranted.
+            acceptance["ux_validator_tool_errors"] = [
+                _issue_label(i) for i in _validator_issues
+            ]
 
         # Completion-ratio gate.  Without this, a round that ships
         # only half of its subtasks (e.g. frontend built, backend

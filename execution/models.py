@@ -506,6 +506,23 @@ class ExecutionArtifact(TenantModelMixin):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    # Change metadata (git diff pipeline)
+    CHANGE_TYPE_CHOICES = [
+        ('', 'Unknown'),
+        ('added', 'Added'),
+        ('modified', 'Modified'),
+        ('deleted', 'Deleted'),
+    ]
+    change_type = models.CharField(
+        max_length=20, choices=CHANGE_TYPE_CHOICES, default='', blank=True,
+        help_text='Git change type: added/modified/deleted, empty = unknown',
+    )
+    additions = models.IntegerField(default=0, help_text='Lines added (git diff)')
+    deletions = models.IntegerField(default=0, help_text='Lines deleted (git diff)')
+    author_agent_name = models.CharField(
+        max_length=100, blank=True, default='', help_text='Name of the agent that authored this change',
+    )
+
     class Meta:
         ordering = ['file_path']
         indexes = [
