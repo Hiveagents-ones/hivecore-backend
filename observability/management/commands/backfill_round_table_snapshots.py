@@ -122,6 +122,7 @@ class Command(BaseCommand):
                         content=(md.get("content") or ev.message or "")[:1000],
                         event_type=md.get("msg_type", "broadcast"),
                         tag=md.get("tag", "discussion"),
+                        phase=md.get("phase", ""),
                     )
                     n_collab += 1
                 elif ev.event_type in ("task_board", "task_board_updated"):

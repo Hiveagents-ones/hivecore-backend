@@ -2070,6 +2070,7 @@ def _ingest_observability_jsonl(
                     content=data.get("content", "") or message,
                     event_type=data.get("msg_type", "broadcast"),
                     tag=data.get("tag", "discussion"),
+                    phase=data.get("phase", ""),
                 )
             elif sse_type in ("task_board_updated", "task_board"):
                 for t in (data.get("tasks") or []):

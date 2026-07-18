@@ -953,6 +953,79 @@ def _flatten_consensus_skills(consensus_result: dict) -> dict[str, list[str]]:
     return by_agent
 
 
+def _summarize_consensus_json(kind: str, data: dict) -> str:
+    """Render a human-readable one-liner for a consensus round-table payload.
+
+    Replaces the raw ``json.dumps(...)[:500]`` blob previously stored as the
+    ``content`` of ``consensus_manager`` / ``consensus_final``
+    ``AgentCollaboration`` rows, which was unreadable in the round-table UI.
+
+    Args:
+        kind (`str`):
+            ``"manager"`` for the Round-2 Manager synthesis payload
+            (``manager_data`` — shape ``{has_conflicts, conflicts, questions,
+            consensus}``, see the ``submit_consensus`` tool schema around
+            line 14506) or ``"final"`` for the Round-3 final decision
+            payload. The final payload comes from two call sites: one
+            passes the full ``final_data`` dict (same shape as
+            ``manager_data``), the other passes just the inner
+            ``consensus`` dict directly (``{repos, api_contracts,
+            required_flows, ...}``) — both are handled here.
+        data (`dict`):
+            The payload to summarize. Any shape mismatch falls back to a
+            generic summary rather than raising.
+
+    Returns:
+        `str`:
+            A short Chinese summary string. Never raises — on any error or
+            empty input it returns a best-effort fallback string (never a
+            JSON blob; callers wrap the call in try/except anyway as a
+            second line of defense).
+    """
+    try:
+        if not isinstance(data, dict) or not data:
+            return "（无内容）"
+        if kind == "manager":
+            conflicts = data.get("conflicts") or []
+            if not isinstance(conflicts, list):
+                conflicts = []
+            consensus = data.get("consensus") or {}
+            if isinstance(consensus, str):
+                consensus = {}
+            repos = consensus.get("repos") if isinstance(consensus, dict) else None
+            n_repos = len(repos) if isinstance(repos, list) else 0
+            parts = [f"Manager 综合:主题 {n_repos} 项/分歧 {len(conflicts)} 项"]
+            topics = [
+                c.get("topic", "") for c in conflicts
+                if isinstance(c, dict) and c.get("topic")
+            ][:3]
+            if topics:
+                parts.append(";".join(topics)[:200])
+            return ";".join(parts)
+        if kind == "final":
+            consensus = data.get("consensus") if "consensus" in data else data
+            if isinstance(consensus, str):
+                consensus = {}
+            if not isinstance(consensus, dict):
+                consensus = {}
+            repos = consensus.get("repos") or []
+            api_contracts = consensus.get("api_contracts") or []
+            repo_names = [
+                r.get("name", "") for r in repos
+                if isinstance(r, dict) and r.get("name")
+            ][:5]
+            summary = f"达成共识:{len(repos)} 个仓库/{len(api_contracts)} 个 API 契约"
+            if repo_names:
+                summary += ";" + "、".join(repo_names)
+            return summary
+        return json.dumps(data, ensure_ascii=False)[:500]
+    except Exception:
+        try:
+            return json.dumps(data, ensure_ascii=False)[:500]
+        except Exception:
+            return "（摘要生成失败）"
+
+
 def _merge_skill_install_reports(
     existing: dict | None, new: dict
 ) -> dict:
@@ -14898,15 +14971,21 @@ class ContainerOrchestrator:
                 )[:500] if manager_data else "",
             )
             if manager_data:
+                try:
+                    _manager_summary = _summarize_consensus_json(
+                        "manager", manager_data,
+                    )
+                except Exception:
+                    _manager_summary = json.dumps(
+                        manager_data, ensure_ascii=False,
+                    )[:500]
                 await self._publish_consensus_collab(
                     phase="consensus_r2",
                     msg_type="consensus_manager",
                     round_index=2,
                     sender_agent_id="manager",
                     sender_role="Manager",
-                    content=json.dumps(
-                        manager_data, ensure_ascii=False,
-                    ),
+                    content=_manager_summary,
                 )
 
             if not manager_data:
@@ -15006,15 +15085,21 @@ class ContainerOrchestrator:
                 )[:500] if final_data else "",
             )
             if final_data:
+                try:
+                    _final_summary = _summarize_consensus_json(
+                        "final", final_data,
+                    )
+                except Exception:
+                    _final_summary = json.dumps(
+                        final_data, ensure_ascii=False,
+                    )[:500]
                 await self._publish_consensus_collab(
                     phase="consensus_r3_final",
                     msg_type="consensus_final",
                     round_index=3,
                     sender_agent_id="manager",
                     sender_role="Manager",
-                    content=json.dumps(
-                        final_data, ensure_ascii=False,
-                    ),
+                    content=_final_summary,
                 )
 
             consensus = None
@@ -15061,15 +15146,21 @@ class ContainerOrchestrator:
                 )[:500] if consensus else "",
             )
             if consensus:
+                try:
+                    _final_summary2 = _summarize_consensus_json(
+                        "final", consensus,
+                    )
+                except Exception:
+                    _final_summary2 = json.dumps(
+                        consensus, ensure_ascii=False,
+                    )[:500]
                 await self._publish_consensus_collab(
                     phase="consensus_r3_final",
                     msg_type="consensus_final",
                     round_index=3,
                     sender_agent_id="manager",
                     sender_role="Manager",
-                    content=json.dumps(
-                        consensus, ensure_ascii=False,
-                    ),
+                    content=_final_summary2,
                 )
 
         # ── Unified null-consensus retry ──────────────────────────
@@ -17499,6 +17590,7 @@ class ContainerOrchestrator:
         sender_agent_id: str,
         sender_role: str,
         content: str,
+        tag: str = "",
     ) -> None:
         """Persist one round-table collaboration message.
 
@@ -17537,9 +17629,20 @@ class ContainerOrchestrator:
                 Full LLM response text. Stored in ``metadata.content``
                 (truncated to 8000 chars) plus ``message`` (truncated
                 to 500).
+            tag (`str`, optional):
+                AgentCollaboration category (discussion/output/decision).
+                Empty string picks a default from ``msg_type``:
+                ``consensus_final`` → ``decision``, ``plan_draft`` /
+                ``plan_revision`` → ``output``, everything else →
+                ``discussion``.
         """
         if not self.project_id or not content:
             return
+        resolved_tag = tag or (
+            "decision" if msg_type == "consensus_final"
+            else "output" if msg_type in ("plan_draft", "plan_revision")
+            else "discussion"
+        )
         try:
             await self.api_client.ingest_timeline_event(
                 event_type="collaboration_message",
@@ -17552,6 +17655,7 @@ class ContainerOrchestrator:
                     "content": content[:8000],
                     "msg_type": msg_type,
                     "phase": phase,
+                    "tag": resolved_tag,
                     "round_index": round_index,
                     "execution_round_id": self.execution_round_id,
                     "inner_round_number": getattr(self, "_current_round", 1),

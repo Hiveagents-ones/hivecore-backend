@@ -1217,6 +1217,7 @@ def _save_agent_collaboration(
     title: str | None = None,
     inner_round_number: int = 1,
     tag: str = "discussion",
+    phase: str = "",
 ) -> None:
     """Save agent collaboration to database for collaboration history display.
 
@@ -1227,6 +1228,8 @@ def _save_agent_collaboration(
         event_type: Event type (agent_started, agent_completed, agent_error).
         title: Explicit mail-style subject; falls back to a slice of content.
         tag: Collaboration message category (discussion/output/decision).
+        phase: Round-table phase tag (consensus_r1/r2/r3/r3_final), empty
+            for non-consensus collaboration events.
     """
     if not content:
         return
@@ -1279,6 +1282,7 @@ def _save_agent_collaboration(
                 content=content[:1000],
                 inner_round_number=max(1, int(inner_round_number)),
                 tag=tag,
+                phase=phase,
             )
             logger.debug(
                 "[Observability] Created AgentCollaboration for agent %s: %s",

@@ -1015,6 +1015,14 @@ class AgentCollaboration(models.Model):
         max_length=20, choices=Tag.choices, default=Tag.DISCUSSION,
         verbose_name="Collaboration message category (讨论/产出/决策)",
     )
+    # C1: round-table phase tag (consensus_r1/consensus_r2/consensus_r3/
+    # consensus_r3_final) threaded through from _publish_consensus_collab's
+    # ``phase`` kwarg so the frontend can filter round-table history by
+    # stage without re-parsing content.
+    phase = models.CharField(
+        max_length=40, blank=True, default="", db_index=True,
+        verbose_name="Round-table phase tag (consensus_r1/r2/r3/r3_final)",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

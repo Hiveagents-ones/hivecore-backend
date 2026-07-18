@@ -422,6 +422,7 @@ class AgentCollaborationSerializer(serializers.ModelSerializer):
             "content",
             "inner_round_number",
             "tag",
+            "phase",
             "created_at",
         ]
         read_only_fields = ["id", "created_at"]
