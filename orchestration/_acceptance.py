@@ -4357,14 +4357,17 @@ const {{ chromium }} = require('playwright');
         _kw = dict(
             cwd=self.workspace.repo_dir,
             model=cli_config.get("model", ""),
-            # 60 turns: the full UX protocol (5-7 pages + interaction
-            # flows + a network check per flow) needs ~40-55 turns.  At
-            # 30 the CLI exhausts --max-turns and exits rc=1, which the
-            # three-state retry then classifies as measurement_invalid
-            # (observed: smoke rounds 896ff622/5961c561, all UX runs
-            # rc=1 at 41-55 turns).  The circuit breaker previously
-            # masked this by killing the run at ~turn 31.
-            max_turns=60, idle_timeout=180,
+            # 100 turns: the full UX protocol (pages + interaction
+            # flows + a network check per flow) scales with delivery
+            # size — richer apps hit 80-90 turns (observed: round
+            # 188e3a4e, three attempts at 88/79/81 all exhausted the
+            # previous 60 budget → measurement_invalid; earlier rounds
+            # exhausted 30 at 41-55 turns).  The checkpoint retry only
+            # partially shrinks scope (qwen tends to re-verify), so the
+            # single-run budget must cover a full pass.  The circuit
+            # breaker previously masked all of this by killing the run
+            # at ~turn 31.
+            max_turns=100, idle_timeout=180,
             mcp_config=mcp_json,
             api_key=cli_config.get("anthropic_api_key", ""),
             base_url=cli_config.get("anthropic_base_url", ""),
