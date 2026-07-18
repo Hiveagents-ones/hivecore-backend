@@ -1096,6 +1096,21 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
         tenant = getattr(request, 'tenant', None)
         tenant_id = str(tenant.id) if tenant else None
 
+        # Create the project synchronously here — before dispatching the Celery
+        # task — so the HTTP response can return project_id immediately. The
+        # frontend then navigates to the project shell without waiting on the
+        # task to spin up or on a realtime project_attached event (which can be
+        # published before the browser finishes subscribing and get missed).
+        # MUST run after the balance precheck above (which keys off
+        # conversation.project_id is None) so first-chat credit checks still
+        # fire. The downstream task's own _ensure_project_and_notify is then an
+        # idempotent no-op. pub is a no-op: the response carries project_id, so
+        # no realtime project_attached is needed on this path.
+        from .tasks.chat_tasks import _ensure_project_and_notify
+        project = _ensure_project_and_notify(
+            conversation, tenant_id, lambda _event, _data: None,
+        )
+
         # Dispatch background task
         chat_stream_task.delay(
             conversation_id=conversation.id,
@@ -1118,6 +1133,7 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                 'content': user_content,
             },
             'channel': channel,
+            'project_id': project.id,
         })
 
     @extend_schema(

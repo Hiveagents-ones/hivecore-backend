@@ -130,6 +130,41 @@ def test_unbound_conversation_allowed_when_sufficient(sufficient_user):
     mock_delay.assert_called_once()
 
 
+def test_response_returns_project_id_and_creates_project(sufficient_user):
+    """chat_stream creates the project synchronously and returns its id.
+
+    This lets the frontend navigate immediately without waiting on the Celery
+    task or a realtime event. The project must be created AFTER the balance
+    precheck (unbound + sufficient here), so credit checks still fire.
+    """
+    u, t = sufficient_user
+    conv = Conversation.objects.create(created_by=u, title="c-unbound", project=None)
+    assert Project.objects.filter(main_conversation=conv).count() == 0
+
+    with patch("api.tasks.chat_tasks.chat_stream_task.delay"):
+        resp = _invoke_chat_stream(u, t, conv)
+
+    assert resp.status_code == 200
+    assert resp.data["project_id"] is not None
+    conv.refresh_from_db()
+    assert conv.project_id == resp.data["project_id"]
+    assert Project.objects.filter(main_conversation=conv).count() == 1
+
+
+def test_bound_conversation_returns_existing_project_id(insufficient_user):
+    """A bound conversation returns its existing project id, creating nothing new."""
+    u, t = insufficient_user
+    p = Project.objects.create(tenant=t, name="p-bound", status="draft")
+    conv = Conversation.objects.create(created_by=u, title="c-bound", project=p)
+
+    with patch("api.tasks.chat_tasks.chat_stream_task.delay"):
+        resp = _invoke_chat_stream(u, t, conv)
+
+    assert resp.status_code == 200
+    assert resp.data["project_id"] == p.id
+    assert Project.objects.filter(tenant=t).count() == 1
+
+
 def test_bound_conversation_not_checked(insufficient_user):
     """A conversation already bound to a project skips the precheck.
 
