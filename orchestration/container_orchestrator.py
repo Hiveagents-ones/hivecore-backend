@@ -8670,6 +8670,7 @@ class ContainerOrchestrator:
                 ],
             }
             round_result["skill_install_report"] = self._build_skill_install_report()
+            round_result["agent_usage"] = list(self.executor._agent_usage)
             return round_result
 
         round_result["execution_ok"] = True
@@ -8716,6 +8717,7 @@ class ContainerOrchestrator:
                     ],
                 }
                 round_result["skill_install_report"] = self._build_skill_install_report()
+                round_result["agent_usage"] = list(self.executor._agent_usage)
                 return round_result
 
         # Phase E: Acceptance
@@ -9458,6 +9460,7 @@ class ContainerOrchestrator:
                 )
                 round_result["execution_ok"] = False
                 round_result["skill_install_report"] = self._build_skill_install_report()
+                round_result["agent_usage"] = list(self.executor._agent_usage)
                 return round_result
 
         # --- Step 3: Trigger execution + wait for completion ---
