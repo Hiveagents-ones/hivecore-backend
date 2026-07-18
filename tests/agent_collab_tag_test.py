@@ -29,6 +29,25 @@ def test_list_filter_by_round(client_all=None):
 
 
 @pytest.mark.django_db
+def test_list_ordering_by_created_at_desc(client_all=None):
+    from rest_framework.test import APIClient
+    from unittest.mock import patch
+    from api.views import AgentCollaborationViewSet
+    p = Project.objects.create(name="p-order")
+    AgentCollaboration.objects.create(project=p, content="older")
+    newest = AgentCollaboration.objects.create(project=p, content="newest")
+    with patch.object(AgentCollaborationViewSet, "get_queryset",
+                      lambda self: AgentCollaboration.objects.all()):
+        resp = APIClient().get(
+            f"/api/v1/agent-collaborations/?project={p.id}&ordering=-created_at"
+        )
+    assert resp.status_code == 200
+    rows = resp.json()["results"] if isinstance(resp.json(), dict) else resp.json()
+    assert rows[0]["id"] == newest.id
+    assert rows[0]["content"] == "newest"
+
+
+@pytest.mark.django_db
 def test_save_agent_collaboration_threads_tag_from_event():
     """_save_agent_collaboration (observability/pubsub.py) is the real
     persistence function invoked by the active write points in

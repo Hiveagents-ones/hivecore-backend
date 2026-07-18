@@ -1768,6 +1768,7 @@ class AgentCollaborationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSe
         "agent", "project", "direction", "from_agent", "to_agent",
         "inner_round_number", "tag",
     ]
+    ordering_fields = ["created_at", "inner_round_number"]
 
 
 # ============ File Management ViewSets ============
