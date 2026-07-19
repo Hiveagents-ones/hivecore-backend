@@ -1110,11 +1110,27 @@ def _parse_api_results_block(api_report: str) -> dict | None:
         [{"method": "GET", "url": "/api/health", "status": 200}, ...]
         ```
 
-    listing the *actually observed* status of every endpoint it tested.
-    When present, error counting is fully deterministic (status >= 400),
-    bypassing the regex scanner that over-counted narrative mentions such
-    as "…返回了 500 Internal Server Error" as if they were endpoint
-    results (see :func:`_parse_api_validation_stats`).
+    listing the *actually observed* status of every endpoint it tested,
+    plus the ``expected_status`` for that call.  When present, error
+    counting is deterministic and **negative-test aware**: an endpoint is
+    an error only when ``status != expected_status``, so intentional
+    negative tests (DELETE a missing id → 404, invalid payload → 400/422)
+    are NOT miscounted as failures.  This bypasses the regex scanner that
+    over-counted narrative mentions such as "…返回了 500 Internal Server
+    Error" as if they were endpoint results (see
+    :func:`_parse_api_validation_stats`).
+
+    Root cause (round d8f3c37a R3): the old ``status >= 400`` rule counted
+    10 expected-4xx negative tests as errors → api_success_rate=0.5 and
+    the "err>0 ⇒ never passed" gate could never clear whenever the agent
+    did any negative testing.
+
+    Matching rule (per entry):
+    - ``expected_status`` present → error iff ``status`` does not match
+      ``expected_status``.  A match is exact equality OR both codes in the
+      2xx family (200/201/204 互换 tolerated).
+    - ``expected_status`` absent → fall back to ``status >= 400`` = error
+      (backward compatible with blocks that omit the field).
 
     Args:
         api_report (`str`):
@@ -1125,8 +1141,9 @@ def _parse_api_results_block(api_report: str) -> dict | None:
             ``{"total": int, "errors_404_500": int, "status_codes": {code: count}}``
             when a valid block is found, else ``None`` (caller falls back
             to the regex parser).  ``errors_404_500`` counts every entry
-            whose status >= 400 (the dict key is kept for downstream
-            compatibility even though the semantics are now "all errors").
+            whose observed status did not meet its expectation (the dict
+            key is kept for downstream compatibility even though the
+            semantics are now "expectation mismatches").
     """
     if not api_report:
         return None
@@ -1151,7 +1168,14 @@ def _parse_api_results_block(api_report: str) -> dict | None:
     if not isinstance(data, list):
         return None
 
+    def _status_matches(observed: int, expected: int) -> bool:
+        if observed == expected:
+            return True
+        # 2xx family互换: expected 200 vs observed 201/204 not an error.
+        return 200 <= observed <= 299 and 200 <= expected <= 299
+
     codes: list[int] = []
+    errors = 0
     for entry in data:
         if not isinstance(entry, dict):
             continue
@@ -1163,9 +1187,20 @@ def _parse_api_results_block(api_report: str) -> dict | None:
         if not 100 <= code <= 599:
             continue
         codes.append(code)
+        expected_raw = entry.get("expected_status")
+        expected: int | None
+        try:
+            expected = int(expected_raw)
+        except (TypeError, ValueError):
+            expected = None
+        if expected is not None and 100 <= expected <= 599:
+            if not _status_matches(code, expected):
+                errors += 1
+        elif code >= 400:
+            # No usable expected_status → legacy rule.
+            errors += 1
     if not codes:
         return None
-    errors = sum(1 for c in codes if c >= 400)
     return {
         "total": len(codes),
         "errors_404_500": errors,
@@ -4131,16 +4166,28 @@ const {{ chromium }} = require('playwright');
             "## 结构化结果块（强制，机器解析优先）\n\n"
             "在上面的状态码清单之后,**再附一个** ```api_results 代码块,"
             "内容是一个 JSON 数组,逐个端点给出你**实测**到的结果。"
-            "验收会**优先**用这个块做确定性统计(status>=400 计为错误),"
-            "只有缺失时才回退到正则扫描散文。**不要**把叙述里提到的状态码"
-            "（如\"修复了那个 500\"）当成实测结果写进来,只写你真的 curl 到的。\n"
+            "每条记录**必须**同时给出 `status`(实测状态码)和 "
+            "`expected_status`(该次调用**预期**的状态码)。\n"
+            "- 正向测试(正常请求):expected_status 写预期的 2xx(如 200/201/204)。\n"
+            "- 负向测试(故意测错误处理,如删除不存在的 id、非法 payload、"
+            "无 token 访问受保护端点):expected_status 写你**预期命中**的错误码"
+            "(如 404/400/401/422)。\n"
+            "验收按 `status != expected_status` 判失败,所以**预期内的 4xx "
+            "不会被算作错误**——请如实填写 expected_status,不要漏。\n"
+            "验收会**优先**用这个块做确定性统计,只有缺失时才回退正则扫描散文。"
+            "**不要**把叙述里提到的状态码(如\"修复了那个 500\")当成实测结果写进来,"
+            "只写你真的 curl 到的。\n"
             "```api_results\n"
             "[\n"
-            '  {"method": "GET", "url": "/api/health", "status": 200},\n'
-            '  {"method": "POST", "url": "/api/auth/login", "status": 401},\n'
-            '  {"method": "GET", "url": "/api/missing", "status": 404}\n'
+            '  {"method": "GET", "url": "/api/health", '
+            '"status": 200, "expected_status": 200},\n'
+            '  {"method": "POST", "url": "/api/auth/login", '
+            '"status": 401, "expected_status": 401},\n'
+            '  {"method": "DELETE", "url": "/api/courses/999999", '
+            '"status": 404, "expected_status": 404}\n'
             "]\n"
             "```\n"
+            "上例三条都算**通过**(实测==预期),errors=0。\n"
         )
 
         from claude_runner import ClaudeRunner

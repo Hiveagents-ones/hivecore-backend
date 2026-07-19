@@ -82,3 +82,94 @@ def test_block_with_non_dict_entries_skipped():
     stats = _parse_api_results_block(report)
     assert stats["total"] == 1
     assert stats["errors_404_500"] == 1
+
+
+# ── expected_status aware error counting ────────────────────────────
+
+def test_negative_test_expected_404_not_counted():
+    # DELETE a missing id: expect 404, got 404 → NOT an error.
+    report = (
+        "```api_results\n"
+        '[{"method":"DELETE","url":"/api/courses/999",'
+        '"status":404,"expected_status":404}]\n'
+        "```\n"
+    )
+    stats = _parse_api_results_block(report)
+    assert stats["total"] == 1
+    assert stats["errors_404_500"] == 0
+
+
+def test_expected_200_got_500_is_error():
+    report = (
+        "```api_results\n"
+        '[{"method":"GET","url":"/api/courses",'
+        '"status":500,"expected_status":200}]\n'
+        "```\n"
+    )
+    stats = _parse_api_results_block(report)
+    assert stats["errors_404_500"] == 1
+
+
+def test_expected_200_got_204_not_error_2xx_family():
+    report = (
+        "```api_results\n"
+        '[{"method":"POST","url":"/api/logout",'
+        '"status":204,"expected_status":200}]\n'
+        "```\n"
+    )
+    stats = _parse_api_results_block(report)
+    assert stats["errors_404_500"] == 0
+
+
+def test_missing_expected_status_falls_back_to_legacy_rule():
+    # No expected_status → status>=400 counts as error (backward compat).
+    report = (
+        "```api_results\n"
+        "[\n"
+        '  {"method":"GET","url":"/a","status":200},\n'
+        '  {"method":"GET","url":"/b","status":404}\n'
+        "]\n"
+        "```\n"
+    )
+    stats = _parse_api_results_block(report)
+    assert stats["total"] == 2
+    assert stats["errors_404_500"] == 1
+
+
+def test_d8f3_scenario_all_negative_tests_expected():
+    # d8f3c37a R3 reality: 20 calls, 10 negative tests whose 4xx were all
+    # expected → errors must be 0, not 10.
+    entries = []
+    for i in range(10):
+        entries.append(
+            {"method": "GET", "url": f"/api/ok/{i}",
+             "status": 200, "expected_status": 200}
+        )
+    for i in range(10):
+        entries.append(
+            {"method": "DELETE", "url": f"/api/missing/{i}",
+             "status": 404, "expected_status": 404}
+        )
+    import json as _json
+    report = "```api_results\n" + _json.dumps(entries) + "\n```\n"
+    stats = _parse_api_results_block(report)
+    assert stats["total"] == 20
+    assert stats["errors_404_500"] == 0
+
+
+def test_mixed_expected_and_unexpected():
+    report = (
+        "```api_results\n"
+        "[\n"
+        '  {"method":"GET","url":"/ok","status":200,"expected_status":200},\n'
+        '  {"method":"DELETE","url":"/miss","status":404,"expected_status":404},\n'
+        '  {"method":"GET","url":"/broke","status":500,"expected_status":200},\n'
+        '  {"method":"POST","url":"/bad","status":500,"expected_status":400}\n'
+        "]\n"
+        "```\n"
+    )
+    stats = _parse_api_results_block(report)
+    assert stats["total"] == 4
+    # /broke (500 vs 200) and /bad (500 vs 400) are errors; the two
+    # expected ones are not.
+    assert stats["errors_404_500"] == 2
