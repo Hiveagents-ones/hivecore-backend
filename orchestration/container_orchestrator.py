@@ -5304,6 +5304,17 @@ class ContainerOrchestrator:
         cache = getattr(self, "_task_dispatch_cache", None)
         if not cache:
             return 0
+        # Board-reconciled completions live on the executor
+        # (_board_task_completed); the dispatch cache status is only
+        # updated by stream events.  Without consulting the reconciled
+        # set, a silent stream cycles forever: idle-timeout → reconnect
+        # → re-push N "pending" (actually board-completed) tasks → agent
+        # dedupes → no events → idle-timeout … (observed: round ef803c25,
+        # "re-pushed 9 pending task(s)" for 40+ min after both agents
+        # delivered).
+        board_done: set = getattr(
+            getattr(self, "executor", None), "_board_task_completed", set(),
+        ) or set()
         pending = []
         for key, task in cache.items():
             if not isinstance(key, tuple) or len(key) != 2:
@@ -5313,6 +5324,10 @@ class ContainerOrchestrator:
                 continue
             # Skip tasks we've confirmed completed
             if isinstance(task, dict) and task.get("status") == "completed":
+                continue
+            if _task_id in board_done:
+                if isinstance(task, dict):
+                    task["status"] = "completed"
                 continue
             pending.append(task)
         if not pending:
