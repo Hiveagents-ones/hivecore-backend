@@ -7600,8 +7600,13 @@ const {{ chromium }} = require('playwright');
             _stats_total = _api_stats.get("total", 0)
             _stats_err = _api_stats.get("errors_404_500", 0)
             if isinstance(_stats_total, int) and _stats_total > 0:
+                # Deterministic call stats override the LLM's api_score in
+                # BOTH directions.  min() alone only guarded against LLM
+                # inflation; a subjective LLM 0 (e.g. "static site, not a
+                # real API") would zero out a phase that measured 19/19
+                # calls healthy (789 regression sample, 2026-07-20).
                 _success_rate = (_stats_total - _stats_err) / _stats_total
-                api_score = min(api_score, max(0.0, _success_rate))
+                api_score = max(0.0, min(1.0, _success_rate))
                 acceptance["api_success_rate"] = round(_success_rate, 4)
                 acceptance["api_call_total"] = _stats_total
                 acceptance["api_call_errors"] = _stats_err

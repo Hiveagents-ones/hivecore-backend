@@ -226,3 +226,34 @@ def test_write_baseline_uses_structured_when_no_report(tmp_path):
     )
     assert [e["url"] for e in written] == ["/api/struct"]
     assert json.loads(dest.read_text())["source"] == "structured_tool_use"
+
+
+# ── deterministic stats override LLM api_score both ways ────────────
+
+def test_recalc_api_stats_override_llm_zero():
+    """19/19 healthy calls must not be zeroed by a subjective LLM 0."""
+    v = object.__new__(AcceptanceValidator)
+    v.config = {}
+    v._last_api_validation_stats = {"total": 19, "errors_404_500": 0}
+    acceptance = {
+        "score": 0.92, "status": "passed", "api_score": 0,
+        "user_experience": {"score": 92},
+        "per_requirement": {"req-1": {"score": 1.0, "status": "passed"}},
+    }
+    v._recalculate_score(acceptance, api_report="", ux_report="")
+    assert acceptance["api_success_rate"] == 1.0
+    # 0.5*0.92 + 0.3*1.0 + 0.2*1.0 = 0.96
+    assert abs(acceptance["score"] - 0.96) < 0.01
+
+
+def test_recalc_api_stats_still_deflate_inflated_llm():
+    v = object.__new__(AcceptanceValidator)
+    v.config = {}
+    v._last_api_validation_stats = {"total": 10, "errors_404_500": 5}
+    acceptance = {
+        "score": 0.95, "status": "passed", "api_score": 100,
+        "user_experience": {"score": 90},
+        "per_requirement": {"req-1": {"score": 1.0, "status": "passed"}},
+    }
+    v._recalculate_score(acceptance, api_report="", ux_report="")
+    assert acceptance["api_success_rate"] == 0.5
