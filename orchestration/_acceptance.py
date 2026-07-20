@@ -6367,6 +6367,31 @@ const {{ chromium }} = require('playwright');
         )
         return path if os.path.exists(path) else None
 
+    def _has_api_contract(self) -> bool:
+        """Whether the project declares any API endpoints in its contract.
+
+        Returns:
+            `bool`:
+                True when ``shared/contracts/api_spec.json`` exists and
+                has a non-empty ``paths`` mapping.  False for missing
+                specs and for the ghost-owner fix's empty skeleton
+                ``{"paths": {}}`` (docs / pure-frontend projects).
+        """
+        if not getattr(self, "_shared_dir", None):
+            # No shared dir (unit tests / degraded contexts): keep
+            # legacy behavior — api component stays counted.
+            return True
+        spec_path = self._contract_spec_path()
+        if not spec_path:
+            return False
+        try:
+            with open(spec_path, encoding="utf-8") as fh:
+                spec = json.load(fh)
+            return bool(isinstance(spec, dict) and spec.get("paths"))
+        except Exception:
+            # Unreadable contract: keep legacy behavior (api counted)
+            return True
+
     def _load_contracts_section(self, max_chars: int = 4000) -> str:
         """Load all contract files from shared/contracts/ as markdown.
 
@@ -7483,6 +7508,21 @@ const {{ chromium }} = require('playwright');
 
         # API score (0-100 or 0-1)
         api_raw = acceptance.get("api_score")
+        # No-API projects (docs / pure frontend): the contract is either
+        # absent or the ghost-owner fix's empty skeleton {"paths": {}}.
+        # Any api_score here is a subjective invention (LLM guess or
+        # negative probes against endpoints that were never contracted),
+        # so strip the component entirely instead of scoring it 0 —
+        # otherwise a healthy doc delivery gets 0.3 of its weight zeroed
+        # (789 regression sample).
+        if api_raw is not None and not self._has_api_contract():
+            logger.info(
+                "[api-score] stripped: no api contract paths "
+                "(raw=%s) — scoring without api component", api_raw,
+            )
+            acceptance.pop("api_score", None)
+            api_raw = None
+            self._last_api_validation_stats = {}
         has_api_score = (
             api_raw is not None
             and isinstance(api_raw, (int, float))

@@ -257,3 +257,50 @@ def test_recalc_api_stats_still_deflate_inflated_llm():
     }
     v._recalculate_score(acceptance, api_report="", ux_report="")
     assert acceptance["api_success_rate"] == 0.5
+
+
+# ── no-api-contract projects strip the api component ────────────────
+
+def _validator_with_shared(tmp_path, spec_content=None):
+    v = object.__new__(AcceptanceValidator)
+    v.config = {}
+    v._shared_dir = str(tmp_path)
+    (tmp_path / "contracts").mkdir(exist_ok=True)
+    if spec_content is not None:
+        (tmp_path / "contracts" / "api_spec.json").write_text(
+            json.dumps(spec_content))
+    return v
+
+
+def _doc_acceptance():
+    return {
+        "score": 0.92, "status": "passed", "api_score": 0,
+        "user_experience": {"score": 95},
+        "per_requirement": {"req-1": {"score": 1.0, "status": "passed"}},
+    }
+
+
+def test_recalc_strips_api_when_no_contract(tmp_path):
+    v = _validator_with_shared(tmp_path)  # no api_spec.json at all
+    v._last_api_validation_stats = {"total": 7, "errors_404_500": 7}
+    acc = _doc_acceptance()
+    v._recalculate_score(acc, api_report="", ux_report="")
+    assert "api_score" not in acc
+    # 0.6*0.95 + 0.4*1.0 = 0.97
+    assert abs(acc["score"] - 0.97) < 0.01
+
+
+def test_recalc_strips_api_on_empty_skeleton(tmp_path):
+    v = _validator_with_shared(tmp_path, {"paths": {}})  # ghost-owner skeleton
+    acc = _doc_acceptance()
+    v._recalculate_score(acc, api_report="", ux_report="")
+    assert "api_score" not in acc
+
+
+def test_recalc_keeps_api_with_real_contract(tmp_path):
+    v = _validator_with_shared(
+        tmp_path, {"paths": {"/api/apps": {"method": "GET"}}})
+    v._last_api_validation_stats = {"total": 10, "errors_404_500": 0}
+    acc = _doc_acceptance()
+    v._recalculate_score(acc, api_report="", ux_report="")
+    assert acc.get("api_success_rate") == 1.0
