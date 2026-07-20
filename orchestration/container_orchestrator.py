@@ -12189,6 +12189,13 @@ class ContainerOrchestrator:
                             "\n\n## 接口约束\n"
                             + "\n".join(f"- {w}" for w in _cw)
                         )
+                    # Inject plan-granularity hints from R4.5c
+                    _gw = _st.get("_granularity_warnings", [])
+                    if _gw:
+                        _st_desc += (
+                            "\n\n## 粒度提示\n"
+                            + "\n".join(f"- {w}" for w in _gw)
+                        )
                     # Inject shared area guidance
                     _st_desc += (
                         "\n\n## 开始前必读\n"
@@ -16751,6 +16758,19 @@ class ContainerOrchestrator:
                     "with contract warnings",
                     _warned,
                 )
+
+        # ── Round 4.5c: plan granularity (domain-agnostic) ─────
+        # Advisory only — bounds subtask density against requirement-leaf
+        # count and per-template ceilings.  Initial planning rounds only;
+        # fix rounds do minimal targeted dispatch, so the band does not
+        # apply.  Warnings ride into task descriptions via 12179.
+        if agent_plans_data and not is_fix_round:
+            _gran_warnings = _plan_granularity_check(
+                agent_plans_data, agent_reqs, config_map,
+            )
+            for _gaid, _gws in _gran_warnings.items():
+                for _gw in _gws:
+                    logger.warning("[Consensus R4.5c] %s", _gw)
 
         # ── Local plan validation (no LLM) ──────────────────────
         if agent_plans_data:
@@ -22561,6 +22581,137 @@ class ContainerOrchestrator:
 # -----------------------------------------------------------------------
 # Plan review helpers
 # -----------------------------------------------------------------------
+
+
+def _plan_granularity_check(
+    agent_plans: dict[str, dict],
+    agent_reqs: dict[str, list],
+    config_map: dict[str, dict],
+    *,
+    density_lo: float = 0.25,
+    density_hi: float = 0.8,
+    min_leaves_for_density: int = 3,
+) -> dict[str, list[str]]:
+    """Advisory plan-granularity check (domain-agnostic).
+
+    Two families of checks, both **advisory** — they never hard-reject a
+    plan.  Violations are logged as warnings and annotated onto the
+    offending subtasks (``_granularity_warnings``) so the corrective hint
+    rides into the agent's task description, mirroring how R4.5b injects
+    ``_contract_warnings``.
+
+    1. Density: an agent's subtask count should fall within
+       ``[density_lo, density_hi] × requirement-leaf-count``.  Too few
+       subtasks means the plan is too coarse; too many means it is too
+       fine.  Skipped when the agent owns fewer than
+       ``min_leaves_for_density`` requirement leaves (the band is
+       meaningless for tiny scopes).
+    2. Template ceilings: if the agent's template declares an optional
+       ``PLAN_GRANULARITY`` (``max_reqs_per_subtask`` /
+       ``max_files_per_subtask``), each subtask is checked against it.
+       Roles whose template declares nothing are skipped.
+
+    All domain knowledge (the actual ceilings) lives in the templates;
+    this function only reads numbers.
+
+    Args:
+        agent_plans (`dict`):
+            agent_id -> plan dict (``subtasks`` list).  Mutated in place
+            to add ``_granularity_warnings`` onto subtasks.
+        agent_reqs (`dict`):
+            agent_id -> list of assigned requirement leaves (any element
+            type; only the count is used).
+        config_map (`dict`):
+            agent_id -> agent config (``template`` key drives ceilings).
+        density_lo (`float`, optional):
+            Lower density bound.  Default 0.25.
+        density_hi (`float`, optional):
+            Upper density bound.  Default 0.8.
+        min_leaves_for_density (`int`, optional):
+            Minimum requirement leaves before density is checked.
+
+    Returns:
+        `dict[str, list[str]]`:
+            agent_id -> list of human-readable warning strings.  Empty
+            when every plan is within bounds.
+    """
+    from orchestration.agent_templates import get_plan_granularity
+
+    warnings_by_agent: dict[str, list[str]] = {}
+
+    for aid, plan in agent_plans.items():
+        if not isinstance(plan, dict):
+            continue
+        subtasks = [
+            st for st in plan.get("subtasks", []) if isinstance(st, dict)
+        ]
+        n_sub = len(subtasks)
+        role = (config_map.get(aid) or {}).get("role", aid)
+        agent_warnings: list[str] = []
+
+        # 1. Density band (advisory)
+        n_leaves = len(agent_reqs.get(aid, []) or [])
+        if n_leaves >= min_leaves_for_density and n_sub > 0:
+            lo = density_lo * n_leaves
+            hi = density_hi * n_leaves
+            if n_sub < lo:
+                agent_warnings.append(
+                    f"{role} ({aid}) 计划粒度过粗: {n_sub} 个子任务 vs "
+                    f"{n_leaves} 条需求叶子 (建议 "
+                    f"{lo:.1f}~{hi:.1f} 个)。请把大子任务再拆细。"
+                )
+            elif n_sub > hi:
+                agent_warnings.append(
+                    f"{role} ({aid}) 计划粒度过细: {n_sub} 个子任务 vs "
+                    f"{n_leaves} 条需求叶子 (建议 "
+                    f"{lo:.1f}~{hi:.1f} 个)。请合并零碎子任务。"
+                )
+
+        # 2. Template ceilings (advisory, skipped when undeclared)
+        template = (config_map.get(aid) or {}).get("template", "")
+        params = get_plan_granularity(template) if template else None
+        if params:
+            max_reqs = params.get("max_reqs_per_subtask")
+            max_files = params.get("max_files_per_subtask")
+            for st in subtasks:
+                st_id = st.get("id", "?")
+                st_warnings: list[str] = []
+                if max_reqs is not None:
+                    n_req = len(st.get("parent_requirements", []) or [])
+                    if n_req > max_reqs:
+                        st_warnings.append(
+                            f"子任务 {st_id} 关联 {n_req} 条需求 "
+                            f"(上限 {max_reqs})，请拆分到更聚焦的粒度。"
+                        )
+                if max_files is not None:
+                    n_files = len(st.get("files", []) or [])
+                    if n_files > max_files:
+                        st_warnings.append(
+                            f"子任务 {st_id} 涉及 {n_files} 个文件 "
+                            f"(上限 {max_files})，请拆分职责。"
+                        )
+                if st_warnings:
+                    existing = st.get("_granularity_warnings") or []
+                    st["_granularity_warnings"] = existing + st_warnings
+                    agent_warnings.extend(st_warnings)
+
+        if agent_warnings:
+            # Surface the density note on the first subtask so it rides
+            # into the task description alongside per-subtask notes.
+            if subtasks:
+                existing = subtasks[0].get("_granularity_warnings") or []
+                density_notes = [
+                    w for w in agent_warnings
+                    if w not in existing
+                    and "计划粒度" in w
+                ]
+                if density_notes:
+                    subtasks[0]["_granularity_warnings"] = (
+                        existing + density_notes
+                    )
+            warnings_by_agent[aid] = agent_warnings
+
+    return warnings_by_agent
 
 
 def _fast_reject_check(

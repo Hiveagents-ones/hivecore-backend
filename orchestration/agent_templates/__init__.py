@@ -36,6 +36,20 @@ _REPO_GUIDANCE: dict[str, str] = {
     "research": research.REPO_GUIDANCE,
 }
 
+# Optional per-template plan-granularity ceilings.  Only code roles
+# declare them; templates without the attribute are omitted so the
+# framework granularity check skips those roles entirely.
+_PLAN_GRANULARITY: dict[str, dict] = {
+    name: getattr(mod, "PLAN_GRANULARITY")
+    for name, mod in (
+        ("code-backend", code_backend),
+        ("code-frontend", code_frontend),
+        ("design", design),
+        ("research", research),
+    )
+    if getattr(mod, "PLAN_GRANULARITY", None)
+}
+
 # Optional subtask completion gate per template (shell command string).
 # Only code templates declare one; design/research have no gate.
 # ``getattr`` default keeps templates that never define COMPLETION_GATE
@@ -120,6 +134,25 @@ def get_completion_gate(template_name: str) -> str:
             declares no gate (design / research / unknown).
     """
     return _COMPLETION_GATE.get(template_name, "").strip()
+
+
+def get_plan_granularity(template_name: str) -> dict | None:
+    """Get optional plan-granularity ceilings for a template.
+
+    Read by the framework-level plan granularity check to bound the
+    number of requirements / files per subtask.  Domain knowledge (the
+    actual limits) lives in the template modules; the framework only
+    consumes the returned numbers.
+
+    Args:
+        template_name: Template identifier.
+
+    Returns:
+        A dict such as ``{"max_reqs_per_subtask": 2,
+        "max_files_per_subtask": 4}``, or ``None`` when the template
+        declares no ceilings (the check is skipped for that role).
+    """
+    return _PLAN_GRANULARITY.get(template_name)
 
 
 def list_templates() -> list[str]:

@@ -6,6 +6,14 @@ REPO_GUIDANCE = """\
 他应该和我共享前端仓库（我负责组件结构和业务逻辑，他负责样式优化）。\
 """
 
+# Domain-specific plan-granularity ceilings for this template's role.
+# Consumed by the framework-level granularity check (per-subtask limits);
+# the framework stays domain-agnostic and only reads these numbers.
+PLAN_GRANULARITY = {
+    "max_reqs_per_subtask": 2,
+    "max_files_per_subtask": 5,
+}
+
 PLAN_GUIDANCE = """\
 你是前端项目的主要构建者。规划时注意：
 - 你的子任务应从项目初始化开始（框架、构建工具、目录结构、路由）

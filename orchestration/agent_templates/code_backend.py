@@ -5,6 +5,14 @@ REPO_GUIDANCE = """\
 我需要独立的后端仓库。后端是独立部署单元（不同运行时），不应该和前端共享仓库。\
 """
 
+# Domain-specific plan-granularity ceilings for this template's role.
+# Consumed by the framework-level granularity check (per-subtask limits);
+# the framework stays domain-agnostic and only reads these numbers.
+PLAN_GRANULARITY = {
+    "max_reqs_per_subtask": 2,
+    "max_files_per_subtask": 4,
+}
+
 PLAN_GUIDANCE = """\
 你是后端服务的构建者。规划时注意：
 - 你的子任务应从项目初始化开始（框架、依赖、目录结构）
