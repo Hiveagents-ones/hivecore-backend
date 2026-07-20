@@ -1035,6 +1035,87 @@ def _backfill_ux_score_from_report(report: str) -> int | None:
     return _coerce_ux_score(int(m.group(1)))
 
 
+_CANONICAL_REQ_IDS_FILE = "acceptance_req_canonical.json"
+
+
+def _canonical_req_ids_path(shared_dir: str | None) -> str | None:
+    """Return the canonical-req-id JSON path inside the shared dir.
+
+    Args:
+        shared_dir (`str | None`):
+            The round's shared directory (``self._shared_dir``).
+
+    Returns:
+        `str | None`:
+            Absolute path, or ``None`` when no usable shared dir.
+    """
+    if not shared_dir:
+        return None
+    return os.path.join(shared_dir, _CANONICAL_REQ_IDS_FILE)
+
+
+def _load_canonical_req_ids(shared_dir: str | None) -> set[str] | None:
+    """Load the persisted canonical requirement-id set, if any.
+
+    Args:
+        shared_dir (`str | None`):
+            The round's shared directory.
+
+    Returns:
+        `set[str] | None`:
+            The canonical id set, or ``None`` when no baseline exists yet
+            (first round) or it could not be read.
+    """
+    path = _canonical_req_ids_path(shared_dir)
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    ids = payload.get("req_ids") if isinstance(payload, dict) else None
+    if not isinstance(ids, list):
+        return None
+    return {str(i) for i in ids}
+
+
+def _write_canonical_req_ids(
+    shared_dir: str | None, req_ids: list[str], round_num: int = 1,
+) -> bool:
+    """Persist the canonical requirement-id set for later rounds.
+
+    Args:
+        shared_dir (`str | None`):
+            The round's shared directory.
+        req_ids (`list[str]`):
+            The requirement ids observed this (first) round.
+        round_num (`int`, optional):
+            The round that established the set (for audit).
+
+    Returns:
+        `bool`:
+            ``True`` when the file was written.
+    """
+    path = _canonical_req_ids_path(shared_dir)
+    if not path:
+        return False
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {"req_ids": list(req_ids), "captured_round": round_num},
+                fh, ensure_ascii=False, indent=2,
+            )
+    except OSError as exc:
+        logger.warning("[req-canonical] write failed: %s", exc)
+        return False
+    logger.info(
+        "[req-canonical] wrote %d canonical req ids (round=%s)",
+        len(req_ids), round_num,
+    )
+    return True
+
+
 # v113-B cap factors by reason
 _UX_CAP_FACTORS = {
     "verifier_incomplete": 1.0,   # no cap; caller should flag re-run
@@ -2095,6 +2176,13 @@ class AcceptanceValidator:
         acceptance = await self._score_via_tool_call(
             full_text, requirements_block, req_ids, llm_config,
         )
+
+        # 问题2: pin the requirement-id universe to round 1's canonical
+        # set.  The per-req list drifts round to round (task_board churn,
+        # fix-round subtasks) — R2 saw ~20 ids R1 never had, diluting
+        # req_avg.  Establish the canonical set on the first round; drop
+        # any per-req result whose id is not in it on later rounds.
+        self._apply_canonical_req_ids(acceptance, req_ids)
 
         if acceptance.get("status") == "error":
             logger.warning(
@@ -6965,6 +7053,49 @@ const {{ chromium }} = require('playwright');
             "[ux-verdict] extraction unavailable after retry: %s", last_exc,
         )
         return None
+
+    def _apply_canonical_req_ids(
+        self, acceptance: dict[str, Any], current_req_ids: list[str],
+    ) -> None:
+        """Pin per-req results to round 1's canonical requirement set.
+
+        On the first round (no persisted baseline) this establishes the
+        canonical set from ``current_req_ids``.  On later rounds it drops
+        any ``per_requirement`` entry whose id is not in the canonical set
+        so drifted / churned ids cannot dilute the requirement average.
+        Extra ids are dropped individually — the result is never rejected
+        wholesale.
+
+        Args:
+            acceptance (`dict[str, Any]`):
+                The scored acceptance dict (mutated in place).
+            current_req_ids (`list[str]`):
+                Requirement ids assembled for this round.
+        """
+        shared = getattr(self, "_shared_dir", None)
+        canonical = _load_canonical_req_ids(shared)
+        if canonical is None:
+            # First round establishes the canonical universe.
+            _write_canonical_req_ids(
+                shared, current_req_ids,
+                round_num=int(self.config.get("_current_round", 1) or 1),
+            )
+            return
+        per_req = acceptance.get("per_requirement")
+        if not isinstance(per_req, dict):
+            return
+        dropped = [rid for rid in list(per_req) if rid not in canonical]
+        for rid in dropped:
+            per_req.pop(rid, None)
+        if dropped:
+            acceptance["noncanonical_req_dropped"] = dropped
+            logger.warning(
+                "[req-canonical] dropped %d per-req result(s) not in the "
+                "round-1 canonical set (round=%s): %s",
+                len(dropped),
+                self.config.get("_current_round"),
+                dropped[:10],
+            )
 
     def _recalculate_score(
         self,
