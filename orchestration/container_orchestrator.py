@@ -394,6 +394,36 @@ def _norm_file_path(p: Any) -> str:
     return str(p).strip().lstrip("./")
 
 
+def _bidirectional_back_edges(
+    back_edges: list[tuple[str, str]],
+) -> set[tuple[str, str]]:
+    """Expand DFS back-edges to cover BOTH directions of each cut.
+
+    [v165] Cycle-breaking removes one DFS back-edge per cycle. For a
+    mutual 2-cycle ``A ⟷ B`` DFS reports a single edge (say ``A→B``);
+    dropping only that leaves ``B`` still waiting on ``A``. If ``A``
+    never emits a completion (its owner agent finished / died), ``B`` is
+    phantom-blocked until the stall watchdog cancels it 100+min later
+    (round 105625aa: Agent-335-2/st-013 idle 6360s). Removing both
+    directions guarantees neither peer waits on the other. For longer
+    cycles the reverse edge simply does not exist as a declared dep, so
+    adding it here is a harmless no-op.
+
+    Args:
+        back_edges (`list[tuple[str, str]]`):
+            ``(src, dst)`` edges detected as back-edges.
+
+    Returns:
+        `set[tuple[str, str]]`:
+            Both ``(src, dst)`` and ``(dst, src)`` for every input edge.
+    """
+    expanded: set[tuple[str, str]] = set()
+    for src, dst in back_edges:
+        expanded.add((src, dst))
+        expanded.add((dst, src))
+    return expanded
+
+
 def _passed_reqs_file_set(passed_reqs_snapshot: list[dict]) -> set[str]:
     """Collect all files associated with already-passed requirements.
 
@@ -12842,8 +12872,15 @@ class ContainerOrchestrator:
             # remaining blocked entries are phantoms (dep source
             # was skipped / deleted / never emitted).  Cancel them
             # so the board loops exit and gather() can return.
+            # [v165] This watchdog only ever fires for one specific
+            # shape: every live agent has ONLY blocked tasks (no pending
+            # work anywhere) — i.e. a pure phantom-dep deadlock.  There
+            # is nothing legitimate to wait 900s+ for in that state, so
+            # the threshold is lowered to 600s.  Round 105625aa sat idle
+            # 6360s before the old window let it fire; a phantom-blocked
+            # graph is already dead by 600s.  Env override kept for tuning.
             _STALL_WINDOW = int(
-                os.environ.get("WATCHDOG_STALL_SECONDS", "900"),
+                os.environ.get("WATCHDOG_STALL_SECONDS", "600"),
             )
             _last_recv_at = [time.monotonic()]
 
@@ -17593,8 +17630,11 @@ class ContainerOrchestrator:
                         logger.warning(
                             "  CYCLE: %s → %s (removed)", src, dst,
                         )
-                    # Remove back-edges from agent plans
-                    _back_set = set(_back_edges)
+                    # Remove back-edges from agent plans.  [v165] Cut
+                    # BOTH directions of every back-edge so a mutual
+                    # 2-cycle never leaves one peer phantom-blocked (see
+                    # _bidirectional_back_edges).
+                    _back_set = _bidirectional_back_edges(_back_edges)
                     for aid, plan in agent_plans_data.items():
                         orig = plan.get("_fine_deps", [])
                         if not orig:
