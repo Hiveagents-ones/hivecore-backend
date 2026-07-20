@@ -1321,6 +1321,29 @@ def _parse_api_results_block(api_report: str) -> dict | None:
         data = json.loads(payload)
     except (json.JSONDecodeError, ValueError):
         return None
+    return _count_api_result_entries(data)
+
+
+def _count_api_result_entries(data: Any) -> dict | None:
+    """Count observed-vs-expected api results into deterministic stats.
+
+    Shared by :func:`_parse_api_results_block` (fenced JSON) and the
+    forced-tool_use extractor.  An entry is an error only when its
+    observed ``status`` does not match ``expected_status`` (2xx family
+    互换 tolerated); when ``expected_status`` is absent the legacy
+    ``status >= 400`` rule applies.
+
+    Args:
+        data (`Any`):
+            A list of ``{"status", "expected_status", ...}`` dicts.
+
+    Returns:
+        `dict | None`:
+            ``{"total", "errors_404_500", "status_codes"}`` when at least
+            one usable entry is present, else ``None``.
+    """
+    from collections import Counter
+
     if not isinstance(data, list):
         return None
 
@@ -1362,6 +1385,62 @@ def _parse_api_results_block(api_report: str) -> dict | None:
         "errors_404_500": errors,
         "status_codes": dict(Counter(codes)),
     }
+
+
+# Forced-tool_use schema for the api-validation second pass.  Mirrors the
+# fenced ``api_results`` block but as a guaranteed structured output —
+# qwen honours ``tool_choice`` only with ``thinking=disabled`` (see
+# _extract_ux_verdict).
+_API_RESULTS_TOOL = {
+    "name": "api_results",
+    "description": (
+        "Extract every endpoint the api-validation report actually tested "
+        "with curl, as observed-vs-expected status codes.  Do NOT invent "
+        "endpoints and do NOT include status codes that only appear in "
+        "narrative prose (e.g. '修复了那个 500') — only genuine curl "
+        "results."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "endpoints": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "method": {
+                            "type": "string",
+                            "description": "HTTP method, e.g. GET/POST.",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": (
+                                "Endpoint path or URL, e.g. /api/health."
+                            ),
+                        },
+                        "status": {
+                            "type": "integer",
+                            "description": "Observed HTTP status code.",
+                        },
+                        "expected_status": {
+                            "type": "integer",
+                            "description": (
+                                "Expected status for this call: the 2xx "
+                                "for positive tests, or the intended 4xx "
+                                "for negative tests (missing id → 404, bad "
+                                "payload → 400/422, no token → 401)."
+                            ),
+                        },
+                    },
+                    "required": [
+                        "method", "path", "status", "expected_status",
+                    ],
+                },
+            },
+        },
+        "required": ["endpoints"],
+    },
+}
 
 
 def _classify_ux_failure(
@@ -4051,43 +4130,74 @@ const {{ chromium }} = require('playwright');
         # Defect-driven fix round (layer ①) reads the raw cross-diagnosis
         # text off the validator to cluster failed reqs by root cause.
         self._diagnosis_report_raw = diagnosis_report or ""
-        # Layer ④: persist this round's successful GET endpoints as the
-        # replay baseline for the *next* fix round.  Best-effort — a
-        # write failure must not break acceptance.
-        try:
-            from orchestration._api_baseline import write_baseline
-            write_baseline(api_report or "")
-        except Exception as _bl_exc:  # noqa: BLE001
-            logger.warning("[api-baseline] write skipped: %s", _bl_exc)
-        # v114-2 / P1: parse api_report into stats for v113-B diagnostic
-        # cap.  Priority: structured ``api_results`` JSON block (fully
-        # deterministic, status>=400 = error) > regex stats > (in
-        # _recalculate_score) mention count.  The structured block avoids
-        # miscounting narrative "500 Internal Server Error" mentions as
-        # endpoint failures.
+        # v114-2 / P1 / 问题3: parse api_report into stats for the v113-B
+        # diagnostic cap.  Priority chain:
+        #   1. fenced ``api_results`` JSON block (free, deterministic)
+        #   2. forced-tool_use extraction (qwen rarely emits the fenced
+        #      block on its own — this recovers structure instead of
+        #      collapsing to the lossy regex; same pattern as the ux
+        #      verdict)
+        #   3. regex mention scanner (last-resort降级)
+        # ``self._api_results_endpoints`` is also stashed so the api
+        # baseline (layer ④) can seed its replay from real structured
+        # results.
+        self._api_results_endpoints: list[dict] = []
         try:
             _structured = _parse_api_results_block(api_report or "")
             if _structured is not None:
                 self._last_api_validation_stats = _structured
                 logger.info(
-                    "[P1] api_validation stats (structured block): "
+                    "[P1] api_validation stats (fenced block): "
                     "total=%d errors=%d",
                     _structured.get("total", 0),
                     _structured.get("errors_404_500", 0),
                 )
             else:
-                self._last_api_validation_stats = _parse_api_validation_stats(
-                    api_report or "",
+                _endpoints = await self._extract_api_results(
+                    api_report or "", cli_config,
                 )
-                logger.warning(
-                    "[P1] no api_results block — regex fallback: "
-                    "total=%d err_404_500=%d",
-                    self._last_api_validation_stats.get("total", 0),
-                    self._last_api_validation_stats.get("errors_404_500", 0),
+                _tool_stats = (
+                    _count_api_result_entries(_endpoints)
+                    if _endpoints else None
                 )
+                if _tool_stats is not None:
+                    self._api_results_endpoints = _endpoints or []
+                    self._last_api_validation_stats = _tool_stats
+                    logger.info(
+                        "[P1] api_validation stats (forced tool_use): "
+                        "total=%d errors=%d",
+                        _tool_stats.get("total", 0),
+                        _tool_stats.get("errors_404_500", 0),
+                    )
+                else:
+                    self._last_api_validation_stats = (
+                        _parse_api_validation_stats(api_report or "")
+                    )
+                    logger.warning(
+                        "[P1] no api_results block or tool_use — regex "
+                        "fallback: total=%d err_404_500=%d",
+                        self._last_api_validation_stats.get("total", 0),
+                        self._last_api_validation_stats.get(
+                            "errors_404_500", 0,
+                        ),
+                    )
         except Exception as _e:
             logger.warning("[v114-2] api stats parse failed: %s", _e)
             self._last_api_validation_stats = {}
+
+        # Layer ④: persist this round's successful GET endpoints as the
+        # replay baseline for the *next* fix round.  Best-effort — a
+        # write failure must not break acceptance.  问题8: fall back to the
+        # contract's GET paths when the report yielded no endpoints.
+        try:
+            from orchestration._api_baseline import write_baseline
+            write_baseline(
+                api_report or "",
+                structured_endpoints=self._api_results_endpoints,
+                fallback_spec_path=self._contract_spec_path(),
+            )
+        except Exception as _bl_exc:  # noqa: BLE001
+            logger.warning("[api-baseline] write skipped: %s", _bl_exc)
 
         # ── Merge reports ────────────────────────────────────────
         return self._merge_validation_reports(
@@ -6219,6 +6329,21 @@ const {{ chromium }} = require('playwright');
     # Context building
     # ------------------------------------------------------------------
 
+    def _contract_spec_path(self) -> str | None:
+        """Return the api_spec.json contract path, if it exists.
+
+        Returns:
+            `str | None`:
+                Absolute path to ``shared/contracts/api_spec.json`` when
+                present, else ``None``.
+        """
+        if not self._shared_dir:
+            return None
+        path = os.path.join(
+            self._shared_dir, "contracts", "api_spec.json",
+        )
+        return path if os.path.exists(path) else None
+
     def _load_contracts_section(self, max_chars: int = 4000) -> str:
         """Load all contract files from shared/contracts/ as markdown.
 
@@ -7051,6 +7176,112 @@ const {{ chromium }} = require('playwright');
                 )
         logger.warning(
             "[ux-verdict] extraction unavailable after retry: %s", last_exc,
+        )
+        return None
+
+    async def _extract_api_results(
+        self, api_report: str, llm_config: dict,
+    ) -> list[dict] | None:
+        """Forced-tool_use extraction of structured api results.
+
+        The api-validation phase is an agentic curl runner; asking it to
+        also emit a fenced ``api_results`` block is only a soft constraint
+        and qwen frequently omits it ("[P1] no api_results block").  This
+        second pass distils the free-form report into a guaranteed
+        structured list via a forced ``tool_use`` call (thinking disabled,
+        so DashScope qwen honours ``tool_choice`` — same pattern as
+        :meth:`_extract_ux_verdict`).
+
+        Args:
+            api_report (`str`):
+                Free-form api-validation report text.
+            llm_config (`dict`):
+                Fallback LLM config when acceptance-specific config is
+                absent.
+
+        Returns:
+            `list[dict] | None`:
+                A list of ``{"method", "url", "status", "expected_status"}``
+                entries, or ``None`` when the extraction is unavailable.
+        """
+        if not (api_report or "").strip():
+            return None
+
+        import anthropic
+
+        accept_cfg = self.config.get("acceptance_llm_config") or llm_config or {}
+        base_url = accept_cfg.get("anthropic_base_url", "")
+        api_key = accept_cfg.get("anthropic_api_key", "")
+        model = (
+            accept_cfg.get("scoring_model")
+            or accept_cfg.get("model", "")
+        )
+        if not base_url or not api_key or not model:
+            logger.warning(
+                "[api-results] LLM config incomplete — extraction unavailable",
+            )
+            return None
+
+        client = anthropic.AsyncAnthropic(base_url=base_url, api_key=api_key)
+        prompt = (
+            "你是一个 API 测试报告结构化提炼引擎。下面是一份自然语言的 API "
+            "验收报告。\n"
+            "调用 `api_results` 工具，逐个端点提炼出**实测**到的结果。\n\n"
+            "**硬约束**：\n"
+            "- 只提炼报告里真实 curl 测过的端点，**不要**把叙述里提到的状态码"
+            "（如\"修复了那个 500\"）当成实测结果。\n"
+            "- 每条记录必须同时给出 `status`（实测状态码）和 "
+            "`expected_status`（该次调用**预期**的状态码）。\n"
+            "- 负向测试（故意测错误处理）的 expected_status 写你预期命中的错误码"
+            "（如 404/400/401/422），这样预期内的 4xx 不算失败。\n\n"
+            f"## API 验收报告\n\n{(api_report or '')[-6000:]}\n"
+        )
+        create_kwargs = dict(
+            model=model,
+            max_tokens=2048,
+            messages=[{"role": "user", "content": prompt}],
+            tools=[_API_RESULTS_TOOL],
+            tool_choice={"type": "tool", "name": "api_results"},
+            thinking={"type": "disabled"},
+        )
+
+        last_exc: Exception | None = None
+        for _attempt in range(2):
+            try:
+                resp = await asyncio.wait_for(
+                    client.messages.create(**create_kwargs), timeout=60,
+                )
+                tool_input = _merge_tool_use_blocks(resp.content, "api_results")
+                if not tool_input:
+                    raise ValueError("no api_results tool_use block")
+                from orchestration.container_orchestrator import (
+                    _unwrap_tool_input,
+                )
+                tool_input = _unwrap_tool_input(tool_input)
+                if not isinstance(tool_input, dict):
+                    tool_input = json.loads(tool_input)
+                endpoints = tool_input.get("endpoints")
+                if not isinstance(endpoints, list):
+                    raise ValueError("endpoints missing or not a list")
+                normalized: list[dict] = []
+                for ep in endpoints:
+                    if not isinstance(ep, dict):
+                        continue
+                    normalized.append({
+                        "method": str(ep.get("method", "")).upper(),
+                        "url": ep.get("path") or ep.get("url") or "",
+                        "status": ep.get("status"),
+                        "expected_status": ep.get("expected_status"),
+                    })
+                return normalized
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                logger.warning(
+                    "[api-results] extraction attempt %d/2 failed: %s",
+                    _attempt + 1, exc,
+                )
+        logger.warning(
+            "[api-results] extraction unavailable after retry: %s", last_exc,
         )
         return None
 
