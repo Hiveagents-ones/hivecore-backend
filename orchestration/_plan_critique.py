@@ -494,6 +494,200 @@ async def _format_planner_prose(
     return parsed
 
 
+# v164: action verbs that count as a real code change. A plan with
+# only read/grep steps is treated as empty (worker gets no guidance).
+_ACTIONABLE_ACTIONS = {"edit", "create", "delete", "write", "bash"}
+
+
+def _planner_output_gaps(
+    data: dict | None,
+    required_targets: set,
+) -> tuple[list, bool]:
+    """Return (missing_mitigations, empty_plan) for a parsed planner dict.
+
+    Shared gap check used by both the forced-tool_use primary path and
+    the prose two-pass fallback so their acceptance criteria stay
+    identical.
+
+    Args:
+        data (`dict | None`):
+            Parsed planner output (plan / mitigations / self_score).
+        required_targets (`set`):
+            target_req ids from prior critic CEs that must be mitigated.
+
+    Returns:
+        `tuple[list, bool]`:
+            (missing target_reqs, empty_plan flag). ``empty_plan`` is
+            True when there is no actionable (edit/create/delete/write/
+            bash) step.
+    """
+    data = data or {}
+    mitigations = data.get("mitigations") or {}
+    missing = [
+        t for t in required_targets
+        if not str(mitigations.get(t, "")).strip()
+    ] if required_targets else []
+    plan_steps = data.get("plan") or []
+    actionable = [
+        s for s in plan_steps
+        if isinstance(s, dict)
+        and str(s.get("action", "")).lower() in _ACTIONABLE_ACTIONS
+    ]
+    empty_plan = not (isinstance(plan_steps, list) and len(actionable) > 0)
+    return missing, empty_plan
+
+
+def _make_planner_plan_tool() -> dict:
+    """v164: anthropic tool schema forcing structured planner output.
+
+    Replaces the prose→JSON two-pass in the common case. ``mitigations``
+    is required (may be an empty object, but the field must be present)
+    so the planner cannot silently drop it — the exact failure the
+    two-pass path fought with prompt rules that qwen ignored.
+
+    Returns:
+        `dict`:
+            Anthropic tool definition for ``submit_plan_critique``.
+    """
+    return {
+        "name": "submit_plan_critique",
+        "description": (
+            "提交 fix-round plan-critique 的结构化计划。plan 必须包含至少 "
+            "1 个 action 为 edit/create/delete/bash 的改动步骤;"
+            "mitigations 字段必填(可为空对象但字段必须存在),key 是 "
+            "target_req 或 passed_req_id,value 是消解说明(接受 "
+            "'OUT_OF_SCOPE: <原因>' 前缀)。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "plan": {
+                    "type": "array",
+                    "description": "有序修改步骤",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "step": {"type": "integer"},
+                            "action": {
+                                "type": "string",
+                                "enum": [
+                                    "edit", "create", "delete",
+                                    "write", "bash", "read",
+                                ],
+                            },
+                            "file": {"type": "string"},
+                            "what": {"type": "string"},
+                        },
+                        "required": ["action", "what"],
+                    },
+                },
+                "mitigations": {
+                    "type": "object",
+                    "description": (
+                        "req_id → 消解说明;对每个 prior CE 的 target_req "
+                        "必须有条目"
+                    ),
+                    "additionalProperties": {"type": "string"},
+                },
+                "self_score": {
+                    "type": "object",
+                    "properties": {
+                        "completeness": {"type": "integer"},
+                        "break_risk": {"type": "integer"},
+                        "complexity": {"type": "integer"},
+                        "test_coverage": {"type": "integer"},
+                    },
+                },
+                "rationale": {"type": "string"},
+            },
+            "required": ["plan", "mitigations", "self_score"],
+        },
+    }
+
+
+def _unwrap_planner_tool_input(data: Any) -> Any:
+    """Unwrap DashScope ``raw_arguments`` wrapping from tool_use input.
+
+    Mirrors the orchestrator's ``_unwrap_tool_input`` for the subset
+    relevant to the planner tool; kept local so this module stays
+    importable without pulling in ``container_orchestrator``.
+    """
+    if not isinstance(data, dict) or "raw_arguments" not in data:
+        return data
+    raw = data["raw_arguments"]
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str):
+        return data
+    import re as _re
+    raw = _re.sub(r"</?(?:tool_call|function[^>]*)>", "", raw).strip()
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        m = _re.search(r"\{[\s\S]*\}", raw)
+        if m:
+            try:
+                return json.loads(m.group())
+            except (json.JSONDecodeError, ValueError):
+                pass
+    return data
+
+
+async def _invoke_planner_tool_use(
+    prompt: str,
+    cli_config: dict,
+) -> ParseResult:
+    """v164: primary planner path — single forced tool_use call.
+
+    Direct structured output via ``submit_plan_critique`` with
+    ``tool_choice`` forced and thinking disabled (qwen requires
+    thinking=disabled to honor a forced tool_choice — see the coupling
+    estimator / LLM-enrichment tool_use paths). On any failure this
+    returns ``ok=False`` and the caller falls back to the prose
+    two-pass path (which retains sidecar file exploration).
+
+    Args:
+        prompt (`str`):
+            The planner prompt (same one used for the prose path).
+        cli_config (`dict`):
+            Keys: model, anthropic_api_key, anthropic_base_url.
+
+    Returns:
+        `ParseResult`:
+            Parsed + schema-normalized planner dict, or ok=False.
+    """
+    try:
+        import anthropic
+        client = anthropic.AsyncAnthropic(
+            base_url=cli_config.get("anthropic_base_url", ""),
+            api_key=cli_config.get("anthropic_api_key", ""),
+        )
+        msg = await client.messages.create(
+            model=cli_config.get("model", ""),
+            max_tokens=4096,
+            messages=[{"role": "user", "content": prompt}],
+            tools=[_make_planner_plan_tool()],
+            tool_choice={"type": "any"},
+            extra_body={"thinking": {"type": "disabled"}},
+        )
+    except Exception as exc:
+        logger.warning("[v164] planner tool_use call failed: %s", exc)
+        return ParseResult(ok=False, error=f"tool_use_call_failed:{exc}")
+    tool_input = None
+    for block in (msg.content or []):
+        if getattr(block, "type", None) == "tool_use":
+            tool_input = _unwrap_planner_tool_input(
+                getattr(block, "input", None)
+            )
+            break
+    if not isinstance(tool_input, dict):
+        return ParseResult(ok=False, error="tool_use_no_input")
+    # Reuse the schema-tolerant normalization (fills defaults, clamps
+    # scores) so downstream arbiter sees the same shape as the prose
+    # path produces.
+    return parse_planner_output(json.dumps(tool_input, ensure_ascii=False))
+
+
 async def _invoke_planner_with_retry(
     planner_invoker: Any,
     prompt: str,
@@ -541,6 +735,38 @@ async def _invoke_planner_with_retry(
     cli_config = cli_config or {}
     last_result: ParseResult | None = None
     enriched_prompt = prompt
+
+    # v164 (P0 perf) — primary path: single forced tool_use call.
+    # 335 smoke R2/R3 evidence: the prose two-pass path (sidecar prose
+    # Pass 1 + orchestrator formatter Pass 2) burned 45-60 min per
+    # round because every empty-plan / missing-mitigation gap forced a
+    # full sidecar re-invocation (8× "[v148] planner gap" + 9×
+    # "PERSISTED after 3 attempts" in one run).  A forced tool_use call
+    # guarantees the schema in one shot; only when it fails or produces
+    # a gapped plan do we fall back to the (slower) prose two-pass.
+    tool_result = await _invoke_planner_tool_use(prompt, cli_config)
+    if tool_result.ok:
+        missing, empty_plan = _planner_output_gaps(
+            tool_result.data, required_targets,
+        )
+        if not missing and not empty_plan:
+            logger.info(
+                "[v164] planner tool_use ok (plan=%d steps) — "
+                "skipped prose two-pass",
+                len((tool_result.data or {}).get("plan", []) or []),
+            )
+            return tool_result
+        logger.warning(
+            "[v164] planner tool_use gapped (missing=%s empty_plan=%s) "
+            "— falling back to prose two-pass",
+            missing[:3], empty_plan,
+        )
+    else:
+        logger.warning(
+            "[v164] planner tool_use unavailable (%s) — "
+            "falling back to prose two-pass", tool_result.error,
+        )
+
     for attempt in range(1, max_retries + 1):
         # v142: Pass 1 — sidecar worker writes Chinese prose (no JSON
         # pressure).  Pass 2 — orchestrator-side anthropic call extracts
@@ -569,21 +795,8 @@ async def _invoke_planner_with_retry(
             # nothing, fix round failed.  An action-set check that
             # requires at least one edit/create/delete/bash step
             # rejects this pattern even when len(plan) > 0.
-            mitigations = (r.data or {}).get("mitigations") or {}
-            missing = [
-                t for t in required_targets
-                if not str(mitigations.get(t, "")).strip()
-            ] if required_targets else []
-            plan_steps_out = (r.data or {}).get("plan") or []
-            _ACTIONABLE = {"edit", "create", "delete", "write", "bash"}
-            actionable_steps = [
-                s for s in plan_steps_out
-                if isinstance(s, dict)
-                and str(s.get("action", "")).lower() in _ACTIONABLE
-            ]
-            empty_plan = not (
-                isinstance(plan_steps_out, list)
-                and len(actionable_steps) > 0
+            missing, empty_plan = _planner_output_gaps(
+                r.data, required_targets,
             )
 
             if missing or empty_plan:
