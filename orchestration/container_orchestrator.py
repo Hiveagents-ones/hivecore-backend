@@ -5657,6 +5657,12 @@ class ContainerOrchestrator:
         options = round_data.get("options") or {}
         self.max_rounds = options.get("max_rounds", self.max_rounds)
         self.skip_acceptance = options.get("skip_validation", self.skip_acceptance)
+        # Escape hatch for consensus-memory (task 1): reset_consensus=True
+        # forces the roundtable to re-negotiate architecture from scratch
+        # instead of loading persisted decisions.
+        self.config["reset_consensus"] = bool(
+            options.get("reset_consensus", False),
+        )
 
         # 2. Fetch project details
         project_data = await self.api_client.get_project(self.project_id)
@@ -14427,6 +14433,75 @@ class ContainerOrchestrator:
             base_url=base_url, api_key=api_key,
         )
 
+        # ── Consensus-memory (task 1): load prior decisions ──────
+        # A settled project reuses its earlier architecture instead of
+        # re-negotiating repos/frameworks/ports every round (cross-round
+        # drift).  Initial planning rounds only; ``reset_consensus``
+        # forces a fresh roundtable.  On a hit the architecture is locked
+        # below (same path fix rounds use) and contracts/services are
+        # seeded onto disk so the "preserve existing" branches reuse them.
+        self.config["_consensus_locked_from_memory"] = False
+        if not is_fix_round and not self.config.get("reset_consensus"):
+            try:
+                from orchestration._consensus_memory import (
+                    load_consensus_decisions,
+                )
+                _mem = load_consensus_decisions(
+                    self.config.get("tenant_id", "default"),
+                    str(
+                        getattr(self, "project_id", "")
+                        or self.config.get("project_id", "")
+                        or "default"
+                    ),
+                )
+            except Exception:
+                _mem = None
+                logger.warning(
+                    "Consensus-memory: load failed", exc_info=True,
+                )
+            _mem_spec = (_mem or {}).get("project_spec") or {}
+            if isinstance(_mem_spec, dict) and _mem_spec.get("repos"):
+                self.config["_original_consensus"] = _mem_spec
+                self.config["_consensus_locked_from_memory"] = True
+                try:
+                    os.makedirs(
+                        os.path.join(self._shared_dir, "contracts"),
+                        exist_ok=True,
+                    )
+                    _mem_contracts = (_mem or {}).get("contracts")
+                    if _mem_contracts is not None:
+                        with open(
+                            os.path.join(
+                                self._shared_dir, "contracts",
+                                "api_spec.json",
+                            ), "w", encoding="utf-8",
+                        ) as _f:
+                            json.dump(
+                                _mem_contracts, _f,
+                                ensure_ascii=False, indent=2,
+                            )
+                    _mem_services = (_mem or {}).get("services")
+                    if _mem_services is not None:
+                        with open(
+                            os.path.join(
+                                self._shared_dir, "services.json",
+                            ), "w", encoding="utf-8",
+                        ) as _f:
+                            json.dump(
+                                _mem_services, _f,
+                                ensure_ascii=False, indent=2,
+                            )
+                except OSError as _exc:
+                    logger.warning(
+                        "Consensus-memory: seed to disk failed: %s", _exc,
+                    )
+                logger.info(
+                    "Consensus-memory: loaded prior decisions (%d repos) "
+                    "— locking architecture, roundtable downgraded to "
+                    "confirm+increment",
+                    len(_mem_spec.get("repos", [])),
+                )
+
         async def _call_llm(
             prompt: str, system: str = "", max_tokens: int = 4096,
         ) -> str:
@@ -15676,8 +15751,13 @@ class ContainerOrchestrator:
 
             # In fix rounds, lock repos/contracts/services from the
             # best checkpoint.  Don't let LLM re-negotiate architecture.
+            # A consensus-memory hit (task 1) locks the same way, using
+            # the persisted decisions as the established facts.
             _is_fix = self.config.get("_incremental_round", False)
-            if _is_fix:
+            _lock_arch = _is_fix or bool(
+                self.config.get("_consensus_locked_from_memory"),
+            )
+            if _lock_arch:
                 _orig = self.config.get("_original_consensus") or {}
                 if _orig.get("repos"):
                     consensus["repos"] = _orig["repos"]
@@ -15690,7 +15770,7 @@ class ContainerOrchestrator:
                 self._shared_dir, "contracts", "api_spec.json",
             )
             contracts = consensus.get("api_contracts", [])
-            if _is_fix and os.path.exists(contract_path):
+            if _lock_arch and os.path.exists(contract_path):
                 try:
                     with open(contract_path, encoding="utf-8") as _f:
                         _locked = json.load(_f)
@@ -15718,9 +15798,9 @@ class ContainerOrchestrator:
             svc_path = os.path.join(
                 self._shared_dir, "services.json",
             )
-            if _is_fix and os.path.exists(svc_path):
+            if _lock_arch and os.path.exists(svc_path):
                 logger.info(
-                    "Fix round: preserving existing services.json",
+                    "Preserving existing services.json (locked arch)",
                 )
             else:
                 repos = consensus.get("repos", [])
@@ -15844,6 +15924,35 @@ class ContainerOrchestrator:
                 "Failed to publish consensus decisions",
                 exc_info=True,
             )
+
+        # Consensus-memory (task 1): persist this round's decisions so the
+        # next round can load them instead of re-negotiating.  Initial
+        # planning rounds only (fix rounds don't re-select architecture).
+        # Failures never block planning.
+        if not is_fix_round:
+            try:
+                from orchestration._consensus_memory import (
+                    save_consensus_decisions,
+                )
+                await asyncio.to_thread(
+                    save_consensus_decisions,
+                    self.config.get("tenant_id", "default"),
+                    str(
+                        getattr(self, "project_id", "")
+                        or self.config.get("project_id", "")
+                        or "default"
+                    ),
+                    consensus,
+                    self._shared_dir,
+                    round_num=(
+                        getattr(self, "_current_round", None)
+                        or self.config.get("_current_round")
+                    ),
+                )
+            except Exception:
+                logger.warning(
+                    "Consensus-memory: save failed", exc_info=True,
+                )
 
         # ── Round 4: Agent detailed plans (tool_use) ────────────
         self.sse.on_progress(
