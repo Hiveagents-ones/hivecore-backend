@@ -3330,9 +3330,32 @@ class AcceptanceValidator:
             output_text = result.get("output_text", "") or ""
             if output_text:
                 return output_text
+            # [v165] v126.6 dropped retries entirely here, but a single
+            # empty-text retry costs one idle_timeout at most and often
+            # recovers the qwen-drift case (agent re-emits its final
+            # turn). Retry once; only fall back to the placeholder if the
+            # retry is also empty.
             logger.warning(
-                "ask_agent: %s empty final text — using placeholder "
-                "(qwen drift, no retry per v126.6)",
+                "[v165] ask_agent %s empty final text — retrying once",
+                inst.agent_id,
+            )
+            retry = await self._executor.execute_node(
+                node_id=f"roundtable-{inst.agent_id}",
+                agent_url=inst.url,
+                agent_role=getattr(inst, "role", "agent"),
+                context=question,
+                metadata={
+                    "type": "peer_query",
+                    "from_agent": "acceptance",
+                    "attempt": "2",
+                },
+            )
+            retry_text = retry.get("output_text", "") or ""
+            if retry_text:
+                return retry_text
+            logger.warning(
+                "ask_agent: %s empty final text after retry — "
+                "using placeholder (qwen drift)",
                 inst.agent_id,
             )
             return (
