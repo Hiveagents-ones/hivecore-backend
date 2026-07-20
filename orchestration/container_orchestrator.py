@@ -337,11 +337,140 @@ def _append_rules_recap(task: dict) -> dict:
 
 # ── v126 T7: plan-critique integration helpers ──────────────────────
 
+# Problem 6: iteration threshold past which the plan tool loop must
+# stop exploring and submit. Loop budget is 10 (MAX_ITERATIONS).
+_PLAN_SUBMIT_FORCE_ITER = 7
+
+
+def _inject_plan_submit_constraint(messages: list, iteration: int) -> None:
+    """Append a submit-now hard constraint once the iter budget is low.
+
+    From ``_PLAN_SUBMIT_FORCE_ITER`` onward, append a text instruction
+    to the trailing user message so the model stops read-only
+    exploration and calls ``submit_plan``. Appends to the existing user
+    turn (never a new consecutive user message, which the Anthropic API
+    rejects). No-op when below the threshold or when the last message is
+    not a user turn.
+
+    Args:
+        messages (`list`):
+            The running Anthropic messages list (mutated in place).
+        iteration (`int`):
+            Current zero-based loop iteration.
+    """
+    if iteration < _PLAN_SUBMIT_FORCE_ITER:
+        return
+    if not messages or messages[-1].get("role") != "user":
+        return
+    hard_constraint = (
+        "\n\n[HARD CONSTRAINT] 剩余迭代不足,本轮必须调用 "
+        "submit_plan 提交计划,不要再执行只读探索"
+        "(lookup_skills / Read / Grep)。"
+    )
+    last = messages[-1]
+    content = last.get("content")
+    if isinstance(content, str):
+        last["content"] = content + hard_constraint
+    elif isinstance(content, list):
+        last["content"] = list(content) + [
+            {"type": "text", "text": hard_constraint},
+        ]
+
+
+def _norm_file_path(p: Any) -> str:
+    """Normalize a file path for cross-source set comparison.
+
+    Strips surrounding whitespace and a leading ``./`` so that
+    ``"./src/Foo.tsx"`` and ``"src/Foo.tsx"`` compare equal.
+
+    Args:
+        p (`Any`):
+            The raw path value (coerced to str).
+
+    Returns:
+        `str`:
+            The normalized path.
+    """
+    return str(p).strip().lstrip("./")
+
+
+def _passed_reqs_file_set(passed_reqs_snapshot: list[dict]) -> set[str]:
+    """Collect all files associated with already-passed requirements.
+
+    Pulls from each snapshot entry's top-level ``file`` plus the
+    ``hints`` dict (``file`` and ``files``). Entry shape is produced by
+    ``orchestration._passed_reqs_snapshot.build_passed_reqs_snapshot``.
+
+    Args:
+        passed_reqs_snapshot (`list[dict]`):
+            Passed-requirement entries.
+
+    Returns:
+        `set[str]`:
+            Normalized file paths referenced by passed requirements.
+    """
+    files: set[str] = set()
+    for e in passed_reqs_snapshot or []:
+        if not isinstance(e, dict):
+            continue
+        top = e.get("file")
+        if top:
+            files.add(_norm_file_path(top))
+        hints = e.get("hints") or {}
+        if isinstance(hints, dict):
+            hf = hints.get("file")
+            if hf:
+                files.add(_norm_file_path(hf))
+            hfs = hints.get("files")
+            if isinstance(hfs, list):
+                for x in hfs:
+                    if x:
+                        files.add(_norm_file_path(x))
+            elif isinstance(hfs, str) and hfs:
+                files.add(_norm_file_path(hfs))
+    return files
+
+
+def _subtask_file_list(subtask: dict) -> list[str]:
+    """Extract the subtask's declared editable files.
+
+    Accepts either a top-level ``files`` list or a comma-joined
+    ``metadata['files']`` string (fix-round consensus dispatch writes
+    the latter).
+
+    Args:
+        subtask (`dict`):
+            The subtask/task_dict.
+
+    Returns:
+        `list[str]`:
+            Non-empty file path strings (unnormalized).
+    """
+    raw = subtask.get("files")
+    if raw is None:
+        meta = subtask.get("metadata") or {}
+        mf = meta.get("files")
+        raw = mf.split(",") if isinstance(mf, str) and mf else mf
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    return [str(f).strip() for f in (raw or []) if str(f).strip()]
+
+
 def _should_run_plan_critique(config: dict, subtask: dict) -> bool:
     """Trigger plan-critique only on fix rounds (R2+) with explicit opt-in.
 
     Opt-out: task metadata.skip_plan_critique = "true" disables for
     specific subtasks (used by verify-deliver synthetic task).
+
+    perf(plan-critique): additive-only subtasks skip the adversarial
+    loop. A subtask whose declared ``files`` share nothing with the
+    "files associated with already-passed requirements" set cannot
+    break any passed req by construction, so paying the full
+    planner↔critic↔arbiter cost (cap iterations × planner retries ×
+    two-pass, serialized in the sidecar) buys nothing. Conservative
+    fallbacks keep the current behavior whenever the two file sets
+    can't be established (subtask has no declared files, or no passed
+    reqs carry file anchors).
 
     Rollback kill-switch (v126 T11): ``config["disable_plan_critique"]
     = True`` soft-disables plan-critique globally without requiring a
@@ -355,6 +484,26 @@ def _should_run_plan_critique(config: dict, subtask: dict) -> bool:
     meta = subtask.get("metadata") or {}
     if str(meta.get("skip_plan_critique", "")).lower() == "true":
         return False
+
+    # perf(plan-critique): additive-only skip. Only skip when BOTH file
+    # sets are known and provably disjoint; otherwise fall through to
+    # the current (run-the-loop) behavior.
+    subtask_files = _subtask_file_list(subtask)
+    if subtask_files:
+        passed_files = _passed_reqs_file_set(
+            config.get("_passed_reqs_snapshot", []) or []
+        )
+        if passed_files:
+            st_norm = {_norm_file_path(f) for f in subtask_files}
+            st_base = {os.path.basename(f) for f in st_norm}
+            passed_base = {os.path.basename(f) for f in passed_files}
+            overlap = (st_norm & passed_files) or (st_base & passed_base)
+            if not overlap:
+                logger.info(
+                    "[plan-critique] skip (additive-only): %s",
+                    subtask.get("task_id", "unknown"),
+                )
+                return False
     return True
 
 
@@ -9355,6 +9504,10 @@ class ContainerOrchestrator:
                             + file_lock
                         ),
                         "status": "pending",
+                        # perf(plan-critique): surface the consensus file
+                        # scope so _should_run_plan_critique can detect
+                        # additive-only subtasks and skip the loop.
+                        "metadata": {"files": ",".join(files)},
                     }
                     # v131: defer plan-critique to batched concurrent run
                     _pending_critique.append((aid, task_dict))
@@ -15710,6 +15863,13 @@ class ContainerOrchestrator:
                 )
 
             for iteration in range(MAX_ITERATIONS):
+                # Problem 6: force convergence before the iteration budget
+                # runs out. Prod logs showed rounds burning all 10
+                # iterations on read-only exploration (out=23-26 tokens
+                # each) and hitting "max iterations reached without
+                # submit_plan". From iter 7 on, inject a hard constraint
+                # so the model stops exploring and submits.
+                _inject_plan_submit_constraint(messages, iteration)
                 try:
                     _t0 = asyncio.get_event_loop().time()
                     resp = await client.messages.create(
