@@ -1679,10 +1679,23 @@ async def _wait_for_eci_container(
     final_status = ""
     preview_keepalive = False
     poll_count = 0
+    # [v165] rolling orchestrator-log snapshot index. Snapshotting the
+    # tail every ~5min (before early lines scroll out of ECI's 1 MiB
+    # window) is what lets the completion merge recover R2/R3 logs.
+    _log_snapshot_idx = 0
+    _eci_id = getattr(container, "container_group_id", None)
 
     try:
         while True:
             poll_count += 1
+            # Every ~5min (20 polls × 15s) capture a rolling log snapshot.
+            if poll_count % 20 == 0 and _eci_id:
+                _log_snapshot_idx += 1
+                await asyncio.to_thread(
+                    _v165_snapshot_orchestrator_log,
+                    execution_round_id, tenant_id, project_id,
+                    _eci_id, _log_snapshot_idx,
+                )
             try:
                 request = DescribeContainerGroupsRequest(
                     region_id=launcher.region,
@@ -2449,6 +2462,219 @@ def _read_container_result(
         }
 
 
+# [v165] Aliyun ECI ``DescribeContainerLog`` has a hard server-side
+# ``LimitBytes`` cap of 1 MiB and truncates from the FRONT (k8s CRI
+# semantics), so a single post-hoc call only ever returns the last 1 MiB
+# of the orchestrator log — earlier rounds (R2/R3) are lost.  Passing a
+# 10 MB limit_bytes did nothing; the API silently clamped it to 1 MiB.
+# The fix is to snapshot the tail periodically DURING the round (before
+# early lines scroll out of the 1 MiB window) and merge the overlapping
+# snapshots at completion into a single complete log.
+_ECI_LOG_LIMIT_BYTES = 1_048_576
+
+
+def _orchestrator_log_key(
+    tenant_id: str,
+    project_id: str,
+    execution_round_id: str,
+    part_index: int | None = None,
+) -> str:
+    """Build the OSS object key for an archived orchestrator log.
+
+    Args:
+        tenant_id (`str`):
+            Tenant UUID.
+        project_id (`str`):
+            Project UUID.
+        execution_round_id (`str`):
+            ExecutionRound UUID.
+        part_index (`int | None`, optional):
+            Rolling snapshot index. When ``None`` the canonical
+            (merged / final) key is returned; otherwise a
+            ``.partNNN.log.gz`` key is returned.
+
+    Returns:
+        `str`:
+            The OSS object key.
+    """
+    base = (
+        f"deliveries/{tenant_id}/{project_id}/"
+        f"{execution_round_id}/logs/orchestrator-{execution_round_id}"
+    )
+    if part_index is None:
+        return f"{base}.log.gz"
+    return f"{base}.part{part_index:03d}.log.gz"
+
+
+def _merge_log_snapshots(snapshots: list[str]) -> str:
+    """Merge overlapping timestamp-prefixed ECI log snapshots.
+
+    Each snapshot is the tail of the same container log captured at a
+    different time (``timestamps=True`` prefixes every line with an
+    RFC3339Nano timestamp).  Because consecutive tail snapshots overlap,
+    lines are de-duplicated by exact text and ordered by their leading
+    timestamp so the merged output is one continuous, gap-free log.
+
+    Lines without a parseable leading timestamp keep their first-seen
+    relative order by sorting on the raw prefix, which is stable enough
+    for post-mortem reading.
+
+    Args:
+        snapshots (`list[str]`):
+            Tail snapshots in capture order (oldest capture first).
+
+    Returns:
+        `str`:
+            The merged, de-duplicated, timestamp-ordered log text.
+    """
+    seen: set[str] = set()
+    entries: list[tuple[str, int, str]] = []
+    order = 0
+    for snap in snapshots:
+        for line in (snap or "").splitlines():
+            if not line or line in seen:
+                continue
+            seen.add(line)
+            ts = line.split(" ", 1)[0]
+            entries.append((ts, order, line))
+            order += 1
+    entries.sort(key=lambda e: (e[0], e[1]))
+    return "\n".join(line for _, _, line in entries)
+
+
+def _eci_log_client():
+    """Build an ECI client for log fetching, or ``None`` if unavailable.
+
+    Returns:
+        `tuple[object, str] | None`:
+            ``(client, region)`` on success, else ``None`` (missing SDK,
+            creds, or not on aliyun).
+    """
+    if os.environ.get("CLOUD_PROVIDER", "aws") != "aliyun":
+        return None
+    try:
+        from alibabacloud_eci20180808.client import Client as EciClient
+        from alibabacloud_tea_openapi.models import Config as OpenApiConfig
+    except ImportError:
+        return None
+    ak = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
+    sk = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
+    if not ak or not sk:
+        return None
+    region = os.environ.get("ECI_REGION", "cn-hangzhou")
+    config = OpenApiConfig(
+        access_key_id=ak,
+        access_key_secret=sk,
+        region_id=region,
+        endpoint=f"eci.{region}.aliyuncs.com",
+    )
+    return EciClient(config), region
+
+
+def _fetch_orchestrator_log(eci_id: str) -> str:
+    """Fetch the tail (up to 1 MiB) of the orchestrator container log.
+
+    Args:
+        eci_id (`str`):
+            ECI container_group_id.
+
+    Returns:
+        `str`:
+            Timestamp-prefixed log text, or ``""`` on any failure.
+    """
+    built = _eci_log_client()
+    if not built:
+        return ""
+    from alibabacloud_eci20180808.models import DescribeContainerLogRequest
+    eci_client, region = built
+    req = DescribeContainerLogRequest(
+        region_id=region,
+        container_group_id=eci_id,
+        container_name="orchestrator",
+        limit_bytes=_ECI_LOG_LIMIT_BYTES,
+        timestamps=True,
+    )
+    resp = eci_client.describe_container_log(req)
+    return getattr(resp.body, "content", "") or ""
+
+
+def _oss_bucket():
+    """Build an OSS bucket handle, or ``None`` if unavailable.
+
+    Returns:
+        `oss2.Bucket | None`:
+            The bucket handle, or ``None`` when the SDK/creds are missing.
+    """
+    try:
+        import oss2
+    except ImportError:
+        return None
+    ak = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
+    sk = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
+    if not ak or not sk:
+        return None
+    bucket_name = os.environ.get("OSS_BUCKET_NAME", "pro-hive")
+    endpoint = os.environ.get(
+        "OSS_ENDPOINT", "https://oss-cn-hangzhou.aliyuncs.com",
+    )
+    return oss2.Bucket(oss2.Auth(ak, sk), endpoint, bucket_name)
+
+
+def _v165_snapshot_orchestrator_log(
+    execution_round_id: str,
+    tenant_id: str,
+    project_id: str,
+    eci_id: str | None,
+    part_index: int,
+) -> bool:
+    """Upload one rolling tail snapshot of the orchestrator log to OSS.
+
+    Called periodically during a round.  Each snapshot is uploaded as an
+    independent ``.partNNN.log.gz`` object so that already-uploaded parts
+    survive a mid-round kill of the worker.
+
+    Args:
+        execution_round_id (`str`):
+            ExecutionRound UUID.
+        tenant_id (`str`):
+            Tenant UUID.
+        project_id (`str`):
+            Project UUID.
+        eci_id (`str | None`):
+            ECI container_group_id. If falsy, returns False.
+        part_index (`int`):
+            Monotonic snapshot index for this round.
+
+    Returns:
+        `bool`:
+            True if a non-empty snapshot was uploaded.
+    """
+    import gzip as _gzip
+    try:
+        if not eci_id:
+            return False
+        content = _fetch_orchestrator_log(eci_id)
+        if not content:
+            return False
+        bucket = _oss_bucket()
+        if bucket is None:
+            return False
+        key = _orchestrator_log_key(
+            tenant_id, project_id, execution_round_id, part_index,
+        )
+        bucket.put_object(
+            key, _gzip.compress(content.encode("utf-8", errors="replace")),
+        )
+        logger.info(
+            "[v165] snapshot part %d (%d raw bytes) → oss://.../%s",
+            part_index, len(content), key,
+        )
+        return True
+    except Exception as exc:
+        logger.warning("[v165] snapshot part %d failed: %s", part_index, exc)
+        return False
+
+
 def _v116_archive_orchestrator_log(
     execution_round_id: str,
     tenant_id: str,
@@ -2460,6 +2686,11 @@ def _v116_archive_orchestrator_log(
     ECI log has ~12h rolling window; archive to OSS for post-mortem.
     Stores gzip-compressed log at:
       deliveries/<tenant_id>/<project_id>/<round_id>/logs/orchestrator-<round_id>.log.gz
+
+    [v165] The canonical ``.log.gz`` is now the MERGE of every rolling
+    ``.partNNN.log.gz`` snapshot taken during the round plus a final
+    tail fetch, so it is no longer capped at the ECI 1 MiB tail window
+    (which previously dropped R2/R3).
 
     Args:
         execution_round_id (`str`):
@@ -2480,70 +2711,51 @@ def _v116_archive_orchestrator_log(
         if not eci_id:
             logger.debug("[v116-5b] no eci_id for round %s, skip archive", execution_round_id)
             return False
-
-        cloud_provider = os.environ.get("CLOUD_PROVIDER", "aws")
-        if cloud_provider != "aliyun":
+        if os.environ.get("CLOUD_PROVIDER", "aws") != "aliyun":
             logger.debug("[v116-5b] not aliyun, skip log archive")
             return False
 
-        # 1. Fetch orchestrator log from ECI
-        try:
-            from alibabacloud_eci20180808.client import Client as EciClient
-            from alibabacloud_eci20180808.models import DescribeContainerLogRequest
-            from alibabacloud_tea_openapi.models import Config as OpenApiConfig
-        except ImportError:
-            logger.debug("[v116-5b] alibabacloud ECI SDK missing, skip archive")
+        bucket = _oss_bucket()
+        if bucket is None:
+            logger.debug("[v116-5b] no OSS bucket, skip archive")
             return False
 
-        ak = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
-        sk = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
-        if not ak or not sk:
-            logger.debug("[v116-5b] no aliyun creds, skip archive")
-            return False
-
-        region = os.environ.get("ECI_REGION", "cn-hangzhou")
-        config = OpenApiConfig(
-            access_key_id=ak,
-            access_key_secret=sk,
-            region_id=region,
-            endpoint=f"eci.{region}.aliyuncs.com",
+        # 1. Collect every rolling snapshot part uploaded during the round.
+        prefix = (
+            f"deliveries/{tenant_id}/{project_id}/"
+            f"{execution_round_id}/logs/orchestrator-{execution_round_id}.part"
         )
-        eci_client = EciClient(config)
-        req = DescribeContainerLogRequest(
-            region_id=region,
-            container_group_id=eci_id,
-            container_name="orchestrator",
-            limit_bytes=10_000_000,
-        )
-        resp = eci_client.describe_container_log(req)
-        log_content = getattr(resp.body, "content", "") or ""
-        if not log_content:
-            logger.debug("[v116-5b] empty log for eci %s, skip archive", eci_id)
-            return False
-
-        # 2. Gzip compress
-        gz = _gzip.compress(log_content.encode("utf-8", errors="replace"))
-
-        # 3. Upload to OSS
+        snapshots: list[str] = []
         try:
             import oss2
-        except ImportError:
-            logger.debug("[v116-5b] oss2 SDK missing, skip archive")
+            for obj in oss2.ObjectIterator(bucket, prefix=prefix):
+                raw = bucket.get_object(obj.key).read()
+                snapshots.append(
+                    _gzip.decompress(raw).decode("utf-8", errors="replace"),
+                )
+        except Exception as _le:
+            logger.warning("[v165] listing rolling parts failed: %s", _le)
+
+        # 2. Final tail fetch — captures anything since the last snapshot.
+        final_tail = _fetch_orchestrator_log(eci_id)
+        if final_tail:
+            snapshots.append(final_tail)
+
+        if not snapshots:
+            logger.debug("[v116-5b] no log content for eci %s, skip", eci_id)
             return False
 
-        bucket_name = os.environ.get("OSS_BUCKET_NAME", "pro-hive")
-        endpoint = os.environ.get("OSS_ENDPOINT", "https://oss-cn-hangzhou.aliyuncs.com")
-        auth = oss2.Auth(ak, sk)
-        bucket = oss2.Bucket(auth, endpoint, bucket_name)
-        key = (
-            f"deliveries/{tenant_id}/{project_id}/"
-            f"{execution_round_id}/logs/"
-            f"orchestrator-{execution_round_id}.log.gz"
+        # 3. Merge overlapping snapshots into one complete, ordered log.
+        merged = _merge_log_snapshots(snapshots)
+        gz = _gzip.compress(merged.encode("utf-8", errors="replace"))
+        key = _orchestrator_log_key(
+            tenant_id, project_id, execution_round_id,
         )
         bucket.put_object(key, gz)
         logger.info(
-            "[v116-5b] archived orchestrator log (%d bytes raw, %d bytes gz) to oss://%s/%s",
-            len(log_content), len(gz), bucket_name, key,
+            "[v116-5b] archived merged orchestrator log "
+            "(%d parts, %d bytes raw, %d bytes gz) → oss://.../%s",
+            len(snapshots), len(merged), len(gz), key,
         )
         return True
 
