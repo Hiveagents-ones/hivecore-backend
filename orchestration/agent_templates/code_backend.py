@@ -28,6 +28,77 @@ from ._base import (
     SECTION_WORKFLOW,
 )
 
+# Subtask completion gate (mechanised form of the "路由逐条自验证硬门槛"
+# prose block in CLAUDE_MD below). Runs in the agent working directory
+# after a subtask reports success; non-zero exit blocks the success
+# report and feeds the tail back to the agent (see _base.COMPLETION_GATE).
+#
+# Checks, in order:
+#   1. import smoke — python: byte-compile every tracked .py so a broken
+#      module (e.g. the round a26d3d6f `Session not defined` regression)
+#      is caught even before the service is probed. node: `node --check`
+#      the declared entry when present. Best-effort: skipped when neither
+#      toolchain nor sources are detected.
+#   2. service health + contract paths — for each path in the shared
+#      api_spec.json, curl http://localhost:$MY_SERVICE_PORT<path> and
+#      reject 000 (service not listening — the a26d3d6f symptom), 404
+#      (route not registered) and 5xx (handler error).
+COMPLETION_GATE = r"""
+set -u
+echo "[completion-gate:code-backend] start (port=${MY_SERVICE_PORT:-unset})"
+
+# 1) import smoke -----------------------------------------------------
+if command -v python3 >/dev/null 2>&1 && ls *.py >/dev/null 2>&1 || [ -d app ] || [ -f manage.py ]; then
+  py_err=0
+  while IFS= read -r f; do
+    python3 -m py_compile "$f" 2>/tmp/gate_pyc.err || {
+      echo "GATE FAIL: python import/syntax error in $f"
+      tail -20 /tmp/gate_pyc.err
+      py_err=1
+      break
+    }
+  done <<EOF
+$(git ls-files '*.py' 2>/dev/null | head -400)
+EOF
+  [ "$py_err" = 0 ] || exit 1
+fi
+if [ -f package.json ] && command -v node >/dev/null 2>&1; then
+  for entry in server.js src/index.js index.js app.js; do
+    if [ -f "$entry" ]; then
+      node --check "$entry" || { echo "GATE FAIL: node --check $entry"; exit 1; }
+      break
+    fi
+  done
+fi
+
+# 2) service health + contract paths ----------------------------------
+PORT="${MY_SERVICE_PORT:-}"
+if [ -z "$PORT" ]; then
+  echo "GATE SKIP: MY_SERVICE_PORT unset — cannot probe service"
+  exit 0
+fi
+SPEC=/workspace/shared/contracts/api_spec.json
+if [ ! -f "$SPEC" ]; then
+  echo "GATE SKIP: no api_spec.json — probing root only"
+  rc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://localhost:$PORT/" || echo 000)
+  echo "GET / -> $rc"
+  [ "$rc" = "000" ] && { echo "COMPLETION-GATE FAILED: service not listening on $PORT"; exit 1; }
+  echo "COMPLETION-GATE PASSED"; exit 0
+fi
+fail=0
+for p in $(jq -r 'if type == "array" then .[].path else (.paths // {}) | keys[] end' "$SPEC" 2>/dev/null); do
+  rc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://localhost:$PORT$p" || echo 000)
+  echo "$p -> $rc"
+  case "$rc" in
+    000) echo "GATE FAIL: service not listening / no response $p"; fail=1 ;;
+    404) echo "GATE FAIL: route not registered $p"; fail=1 ;;
+    5*)  echo "GATE FAIL: 5xx handler error $p"; fail=1 ;;
+  esac
+done
+[ "$fail" = 0 ] || { echo "COMPLETION-GATE FAILED"; exit 1; }
+echo "COMPLETION-GATE PASSED"
+"""
+
 CLAUDE_MD = """\
 # 工作规范
 

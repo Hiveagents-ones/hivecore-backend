@@ -1,6 +1,26 @@
 # -*- coding: utf-8 -*-
 """Shared CLAUDE.md sections and plan guidance across all agent templates."""
 
+# Optional per-template subtask completion gate (shell command).
+#
+# When a template declares a non-empty ``COMPLETION_GATE`` shell script,
+# the orchestrator stamps it onto every dispatched board subtask's
+# ``metadata['completion_gate']`` (see
+# ``container_orchestrator._execute_task_graph``).  The sidecar runs it
+# in the agent working directory before accepting ``success`` for that
+# subtask: a non-zero exit blocks the success report and feeds the
+# gate's stderr/stdout tail back to the agent for a fix retry (see
+# ``executor.HiveCoreAgentExecutor._run_completion_gate``).
+#
+# Architecture discipline: the framework only knows "run the template's
+# declared gate command, reject on non-zero exit".  All domain content
+# (curl/import smoke/build checks) lives ONLY in the template strings
+# below — never hard-coded in the orchestrator or sidecar.
+#
+# Templates that need no gate simply omit the attribute; the registry
+# getter defaults to the empty string (no gate).
+COMPLETION_GATE: str = ""
+
 SECTION_NETWORK = """\
 ## 网络环境
 

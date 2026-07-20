@@ -12369,18 +12369,29 @@ class ContainerOrchestrator:
                     or str(req_text)
                 )
             meta = node.get("metadata", {}) or {}
+            task_meta = {
+                k: str(v) for k, v in meta.items()
+                if k in (
+                    "is_subtask", "parent_requirement_id",
+                    "agent_name", "is_scaffold",
+                )
+            }
+            # Stamp the agent's template-declared subtask completion gate
+            # (if any) so the sidecar can enforce "non-zero exit rejects
+            # success" before accepting this subtask. Domain content lives
+            # in the template; here we only forward the declared command.
+            _tmpl = (config_map.get(agent_id, {}) or {}).get("template", "")
+            if _tmpl:
+                from orchestration.agent_templates import get_completion_gate
+                _gate = get_completion_gate(_tmpl)
+                if _gate:
+                    task_meta["completion_gate"] = _gate
             task_dict = {
                 "task_id": nid,
                 "description": req_text,
                 "status": initial_status,
                 "parent_task_id": meta.get("parent_requirement_id"),
-                "metadata": {
-                    k: str(v) for k, v in meta.items()
-                    if k in (
-                        "is_subtask", "parent_requirement_id",
-                        "agent_name", "is_scaffold",
-                    )
-                },
+                "metadata": task_meta,
             }
             # v131: defer plan-critique to batched concurrent run
             _pending_critique.append((agent_id, task_dict))

@@ -37,6 +37,39 @@ from ._base import (
     SECTION_WORKFLOW,
 )
 
+# Subtask completion gate (see _base.COMPLETION_GATE). Frontend build
+# availability: the dev server must be serving the app on the assigned
+# port. A 200 on the homepage is the runtime-smoke contract already
+# documented in SECTION_FRONTEND_API; a fast curl keeps the gate well
+# under the 120s ceiling (a full `vite build` can blow past it). When
+# no server is up yet, fall back to a one-shot production build so a
+# broken build still trips the gate.
+COMPLETION_GATE = r"""
+set -u
+echo "[completion-gate:code-frontend] start (port=${MY_SERVICE_PORT:-unset})"
+PORT="${MY_SERVICE_PORT:-}"
+if [ -n "$PORT" ]; then
+  rc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "http://localhost:$PORT/" || echo 000)
+  echo "GET / -> $rc"
+  if [ "$rc" = "200" ]; then
+    echo "COMPLETION-GATE PASSED (homepage 200)"
+    exit 0
+  fi
+  echo "homepage not 200 (rc=$rc) — falling back to build check"
+fi
+if [ -f package.json ]; then
+  if npm run build >/tmp/gate_build.log 2>&1; then
+    echo "COMPLETION-GATE PASSED (build ok)"
+    exit 0
+  fi
+  echo "COMPLETION-GATE FAILED: npm run build failed"
+  tail -40 /tmp/gate_build.log
+  exit 1
+fi
+echo "GATE SKIP: no package.json and no server on $PORT"
+exit 0
+"""
+
 CLAUDE_MD = """\
 # 工作规范
 

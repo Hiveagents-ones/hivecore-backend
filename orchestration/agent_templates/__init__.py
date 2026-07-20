@@ -36,6 +36,17 @@ _REPO_GUIDANCE: dict[str, str] = {
     "research": research.REPO_GUIDANCE,
 }
 
+# Optional subtask completion gate per template (shell command string).
+# Only code templates declare one; design/research have no gate.
+# ``getattr`` default keeps templates that never define COMPLETION_GATE
+# (and the empty ``_base.COMPLETION_GATE`` default) mapping to "".
+_COMPLETION_GATE: dict[str, str] = {
+    "code-backend": getattr(code_backend, "COMPLETION_GATE", ""),
+    "code-frontend": getattr(code_frontend, "COMPLETION_GATE", ""),
+    "design": getattr(design, "COMPLETION_GATE", ""),
+    "research": getattr(research, "COMPLETION_GATE", ""),
+}
+
 # Fallback: the original generic work agent template
 _FALLBACK = """\
 # 工作规范
@@ -88,6 +99,27 @@ def get_repo_guidance(template_name: str) -> str:
         Repo guidance string (may be empty for unknown templates).
     """
     return _REPO_GUIDANCE.get(template_name, "")
+
+
+def get_completion_gate(template_name: str) -> str:
+    """Get the subtask completion-gate shell command for a template.
+
+    The gate runs in the agent working directory after a board subtask
+    reports success; a non-zero exit blocks the success report and
+    triggers a bounded fix retry in the sidecar. Domain content lives
+    entirely in the template module — the framework only executes the
+    returned command and reacts to its exit code.
+
+    Args:
+        template_name (`str`):
+            Template identifier (e.g. ``code-backend``).
+
+    Returns:
+        `str`:
+            Shell command string, or empty string when the template
+            declares no gate (design / research / unknown).
+    """
+    return _COMPLETION_GATE.get(template_name, "").strip()
 
 
 def list_templates() -> list[str]:
