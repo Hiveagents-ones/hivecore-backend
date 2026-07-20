@@ -70,6 +70,27 @@ def _passing_acceptance():
 
 # ── _anchor_ux_verdict ──────────────────────────────────────────────
 
+
+import pytest as _pytest
+
+@_pytest.fixture
+def _acceptance_logs(caplog):
+    """caplog helper immune to dictConfig pollution from earlier tests.
+
+    A prior test may load logging config that flips propagate=False on
+    orchestration._acceptance, starving caplog's root handler. Force
+    propagation back on for the duration of the test.
+    """
+    import logging as _logging
+    lg = _logging.getLogger("orchestration._acceptance")
+    old_prop, old_lvl, old_dis = lg.propagate, lg.level, lg.disabled
+    lg.propagate, lg.disabled = True, False
+    lg.setLevel(_logging.WARNING)
+    yield caplog
+    lg.propagate, lg.disabled = old_prop, old_dis
+    lg.setLevel(old_lvl)
+
+
 def test_anchor_drops_unanchored_issue():
     report = _PRODUCT_BLOCKER_REPORT
     raw = {
@@ -352,7 +373,7 @@ def test_backfill_absent_returns_none():
     assert _backfill_ux_score_from_report("") is None
 
 
-def test_recalc_backfills_ux_and_avoids_collapse(caplog):
+def test_recalc_backfills_ux_and_avoids_collapse(_acceptance_logs):
     """R2-style: user_experience.score missing → without backfill the
     overall collapses to min(req_avg, 0.70).  The 85% in the report is
     recovered and lifts the score."""
@@ -365,16 +386,16 @@ def test_recalc_backfills_ux_and_avoids_collapse(caplog):
         },
     }
     ux_report = "## 用户体验 (得分: 85%)\n首页加载成功"
-    with caplog.at_level(logging.WARNING):
+    with _acceptance_logs.at_level(logging.WARNING):
         v._recalculate_score(acceptance, ux_report=ux_report, api_report="")
     assert acceptance.get("ux_score_backfilled") is True
     assert acceptance["user_experience"]["score"] == 85
     # req_avg = 0.5; ux backfilled: 0.6*0.85 + 0.4*0.5 = 0.71 > 0.70
     assert acceptance["score"] > 0.70
-    assert any("ux-score-backfill" in r.message for r in caplog.records)
+    assert any("ux-score-backfill" in r.message for r in _acceptance_logs.records)
 
 
-def test_recalc_missing_ux_warns_and_caps(caplog):
+def test_recalc_missing_ux_warns_and_caps(_acceptance_logs):
     v = _score_validator()
     acceptance = {
         "score": 0.99,
@@ -383,9 +404,9 @@ def test_recalc_missing_ux_warns_and_caps(caplog):
             "r2": {"score": 1.0, "passed": True},
         },
     }
-    with caplog.at_level(logging.WARNING):
+    with _acceptance_logs.at_level(logging.WARNING):
         v._recalculate_score(
             acceptance, ux_report="no score text", api_report="",
         )
     assert acceptance["score"] <= 0.70
-    assert any("ux-score-missing" in r.message for r in caplog.records)
+    assert any("ux-score-missing" in r.message for r in _acceptance_logs.records)

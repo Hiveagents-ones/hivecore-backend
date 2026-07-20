@@ -21,6 +21,27 @@ def _validator(shared_dir, round_num):
     return v
 
 
+
+import pytest as _pytest
+
+@_pytest.fixture
+def _acceptance_logs(caplog):
+    """caplog helper immune to dictConfig pollution from earlier tests.
+
+    A prior test may load logging config that flips propagate=False on
+    orchestration._acceptance, starving caplog's root handler. Force
+    propagation back on for the duration of the test.
+    """
+    import logging as _logging
+    lg = _logging.getLogger("orchestration._acceptance")
+    old_prop, old_lvl, old_dis = lg.propagate, lg.level, lg.disabled
+    lg.propagate, lg.disabled = True, False
+    lg.setLevel(_logging.WARNING)
+    yield caplog
+    lg.propagate, lg.disabled = old_prop, old_dis
+    lg.setLevel(old_lvl)
+
+
 def test_load_missing_returns_none(tmp_path):
     assert _load_canonical_req_ids(str(tmp_path)) is None
     assert _load_canonical_req_ids(None) is None
@@ -45,7 +66,7 @@ def test_round1_establishes_and_does_not_drop(tmp_path):
     assert set(acc["per_requirement"]) == {"r1", "r2"}
 
 
-def test_round2_drops_noncanonical(tmp_path, caplog):
+def test_round2_drops_noncanonical(tmp_path, _acceptance_logs):
     # R1 establishes {r1, r2}
     _write_canonical_req_ids(str(tmp_path), ["r1", "r2"], 1)
     v = _validator(tmp_path, 2)
@@ -57,11 +78,11 @@ def test_round2_drops_noncanonical(tmp_path, caplog):
             "drift-y": {"score": 0.0},  # not in canonical → drop
         },
     }
-    with caplog.at_level(logging.WARNING):
+    with _acceptance_logs.at_level(logging.WARNING):
         v._apply_canonical_req_ids(acc, ["r1", "r2", "drift-x", "drift-y"])
     assert set(acc["per_requirement"]) == {"r1", "r2"}
     assert set(acc["noncanonical_req_dropped"]) == {"drift-x", "drift-y"}
-    assert any("req-canonical" in r.message for r in caplog.records)
+    assert any("req-canonical" in r.message for r in _acceptance_logs.records)
 
 
 def test_round2_missing_canonical_member_kept(tmp_path):
