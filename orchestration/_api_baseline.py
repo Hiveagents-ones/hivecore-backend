@@ -182,6 +182,102 @@ def parse_get_endpoints(api_report: str) -> list[dict]:
     return out
 
 
+def _get_endpoints_from_structured(entries: list[dict]) -> list[dict]:
+    """Extract replayable ``GET`` endpoints from structured api results.
+
+    Structured entries (from the forced-tool_use extractor) carry
+    ``method`` / ``url`` / ``status``.  Only ``GET`` calls whose observed
+    status is ``2xx`` / ``3xx`` are kept (idempotent + healthy).
+
+    Args:
+        entries (`list[dict]`):
+            ``{"method", "url", "status", ...}`` dicts.
+
+    Returns:
+        `list[dict]`:
+            De-duplicated ``{"method", "url", "expected_status"}`` dicts.
+    """
+    seen: set[tuple[str, str]] = set()
+    out: list[dict] = []
+    for ep in entries or []:
+        if not isinstance(ep, dict):
+            continue
+        if str(ep.get("method", "")).upper() != "GET":
+            continue
+        url = str(ep.get("url") or "").strip().strip("`\"'")
+        if not url:
+            continue
+        try:
+            status = int(ep.get("status"))
+        except (TypeError, ValueError):
+            continue
+        if not (200 <= status < 400):
+            continue
+        key = ("GET", url)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(
+            {"method": "GET", "url": url, "expected_status": status},
+        )
+    return out
+
+
+def parse_spec_get_endpoints(spec_path: str) -> list[dict]:
+    """Derive baseline ``GET`` endpoints from an api_spec.json contract.
+
+    Fallback source (问题8) when the api-validation report yielded no
+    endpoints: the contract's declared ``GET`` paths are healthy-by-intent
+    and worth replaying.  Supports the project's flat shape
+    (``{"paths": {path: {"method": "GET", ...}}}``, method defaulting to
+    ``GET`` when absent) and the OpenAPI shape
+    (``{"paths": {path: {"get": {...}}}}``).
+
+    Args:
+        spec_path (`str`):
+            Path to ``api_spec.json``.
+
+    Returns:
+        `list[dict]`:
+            De-duplicated ``{"method", "url", "expected_status"}`` dicts
+            (``expected_status`` defaults to ``200``).
+    """
+    if not spec_path:
+        return []
+    try:
+        with open(spec_path, encoding="utf-8") as fh:
+            spec = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return []
+    paths = spec.get("paths") if isinstance(spec, dict) else None
+    if not isinstance(paths, dict):
+        return []
+    seen: set[str] = set()
+    out: list[dict] = []
+    for path, meta in paths.items():
+        if not isinstance(path, str) or not path:
+            continue
+        if not isinstance(meta, dict):
+            continue
+        _verbs = {"get", "post", "put", "delete", "patch", "head", "options"}
+        _verb_keys = {k.lower() for k in meta} & _verbs
+        if _verb_keys:
+            # OpenAPI shape: include only when a "get" operation exists.
+            is_get = "get" in _verb_keys
+        else:
+            # Flat shape: explicit method field, defaulting to GET.
+            is_get = str(meta.get("method", "GET")).upper() == "GET"
+        if not is_get:
+            continue
+        if path in seen:
+            continue
+        seen.add(path)
+        out.append(
+            {"method": "GET", "url": path, "expected_status": 200},
+        )
+    return out
+
+
 def _relative_path(url: str) -> str:
     """Reduce a URL to its path (+query) for base-url-agnostic replay.
 
@@ -204,8 +300,16 @@ def write_baseline(
     api_report: str,
     base_url: str = "",
     path: str = DEFAULT_BASELINE_PATH,
+    structured_endpoints: list[dict] | None = None,
+    fallback_spec_path: str | None = None,
 ) -> list[dict]:
     """Persist successful ``GET`` endpoints as a replay baseline.
+
+    Source priority (问题8 — avoid an empty baseline that makes replay a
+    no-op):
+      1. ``GET`` triples parsed from the report text;
+      2. structured api-results endpoints (forced tool_use);
+      3. the contract's declared ``GET`` paths (``fallback_spec_path``).
 
     Args:
         api_report (`str`):
@@ -215,16 +319,32 @@ def write_baseline(
             reference; replay may override it).
         path (`str`, optional):
             Destination JSON file path.
+        structured_endpoints (`list[dict] | None`, optional):
+            Structured ``{"method", "url", "status"}`` results from the
+            forced tool_use extractor.
+        fallback_spec_path (`str | None`, optional):
+            Path to ``api_spec.json`` used to seed the baseline from
+            declared ``GET`` paths when nothing else is available.
 
     Returns:
         `list[dict]`:
             The endpoint list that was written (possibly empty).
     """
     endpoints = parse_get_endpoints(api_report)
+    source = "report_text"
+    if not endpoints and structured_endpoints:
+        endpoints = _get_endpoints_from_structured(structured_endpoints)
+        if endpoints:
+            source = "structured_tool_use"
+    if not endpoints and fallback_spec_path:
+        endpoints = parse_spec_get_endpoints(fallback_spec_path)
+        if endpoints:
+            source = "api_spec_fallback"
     payload = {
         "base_url": base_url or "",
         "captured_at": time.time(),
         "endpoints": endpoints,
+        "source": source,
     }
     try:
         with open(path, "w", encoding="utf-8") as fh:
@@ -233,8 +353,8 @@ def write_baseline(
         logger.warning("[api-baseline] write failed: %s", exc)
         return endpoints
     logger.info(
-        "[api-baseline] wrote %d GET endpoints to %s",
-        len(endpoints), path,
+        "[api-baseline] wrote %d GET endpoints to %s (source=%s)",
+        len(endpoints), path, source,
     )
     return endpoints
 
