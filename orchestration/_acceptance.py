@@ -954,10 +954,85 @@ _UX_VERDICT_TOOL = {
                 "type": "integer",
                 "description": "Number of interaction flows that passed.",
             },
+            "score": {
+                "type": "integer",
+                "description": (
+                    "Overall user-experience score for the delivery on a "
+                    "0-100 scale, derived from the report: 90-100 = every "
+                    "verified page/flow works with no user-visible defect; "
+                    "60-89 = mostly usable with minor issues; 30-59 = major "
+                    "features broken; 0-29 = blank/white page, crash, or "
+                    "nothing usable.  Validator tool failures do NOT lower "
+                    "this score."
+                ),
+            },
         },
-        "required": ["blocking", "issues"],
+        "required": ["blocking", "issues", "score"],
     },
 }
+
+
+def _coerce_ux_score(raw: Any) -> int | None:
+    """Coerce a raw UX score into a clamped 0-100 integer.
+
+    Accepts either a 0-100 scale number or a 0-1 fraction (values <= 1 are
+    treated as fractions and scaled up).  Returns ``None`` when the value
+    is missing or not numeric.
+
+    Args:
+        raw (`Any`):
+            The candidate score (int/float/str) or ``None``.
+
+    Returns:
+        `int | None`:
+            A clamped integer in ``[0, 100]``, or ``None`` when unusable.
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        try:
+            raw = float(raw)
+        except ValueError:
+            return None
+    if not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    if 0.0 < val <= 1.0:
+        val *= 100.0
+    return max(0, min(100, int(round(val))))
+
+
+# Matches an explicit UX score rendered in a report, e.g.
+# "用户体验 (得分: 85%)" or a bare "得分: 85%".  The prefixed form is
+# tried first so the number that belongs to the UX section wins over any
+# other "得分" mention.
+_UX_SCORE_PREFIXED = re.compile(
+    r"用户体验\s*[（(]\s*得分\s*[:：]\s*(\d{1,3})\s*%",
+)
+_UX_SCORE_BARE = re.compile(r"得分\s*[:：]\s*(\d{1,3})\s*%")
+
+
+def _backfill_ux_score_from_report(report: str) -> int | None:
+    """Recover a UX score from report prose when the dict lost it.
+
+    Scans ``report`` for an explicit "用户体验 (得分: X%)" heading first,
+    falling back to a bare "得分: X%" mention.  Returns the clamped 0-100
+    integer or ``None`` when no score text is present.
+
+    Args:
+        report (`str`):
+            Free-form UX/acceptance report text.
+
+    Returns:
+        `int | None`:
+            The recovered score in ``[0, 100]``, or ``None``.
+    """
+    if not report:
+        return None
+    m = _UX_SCORE_PREFIXED.search(report) or _UX_SCORE_BARE.search(report)
+    if not m:
+        return None
+    return _coerce_ux_score(int(m.group(1)))
 
 
 # v113-B cap factors by reason
@@ -2301,6 +2376,24 @@ class AcceptanceValidator:
                 acceptance["ux_verdict_unavailable"] = True
             else:
                 acceptance["ux_verdict"] = _ux_verdict
+                # P0/问题1a: the forced-tool_use verdict carries a numeric
+                # 0-100 ux score.  When the primary scoring call omitted
+                # user_experience.score (its absence collapses the overall
+                # into the min(req_avg, 0.70) branch of _recalculate_score),
+                # seed it here so the deterministic recalc has a real ux
+                # signal instead of defaulting to 0.
+                _verdict_score = _ux_verdict.get("score")
+                if (
+                    _verdict_score is not None
+                    and acceptance.get("ux_score") is None
+                ):
+                    _ux_obj = acceptance.get("user_experience")
+                    if not isinstance(_ux_obj, dict):
+                        _ux_obj = {}
+                        acceptance["user_experience"] = _ux_obj
+                    if _ux_obj.get("score") is None:
+                        _ux_obj["score"] = _verdict_score
+                        acceptance["ux_score_source"] = "ux_verdict_tool"
 
         # ── Deterministic score: override LLM's subjective number ──
         self._recalculate_score(
@@ -6763,6 +6856,9 @@ const {{ chromium }} = require('playwright');
                 int(verdict.get("flows_passed") or 0)
                 if isinstance(verdict, dict) else 0
             ),
+            "score": _coerce_ux_score(
+                verdict.get("score") if isinstance(verdict, dict) else None,
+            ),
             "unanchored_dropped": len(raw_issues) - len(kept),
         }
 
@@ -6800,6 +6896,7 @@ const {{ chromium }} = require('playwright');
             return {
                 "blocking": False, "issues": [],
                 "pages_verified": 0, "flows_passed": 0,
+                "score": None,
                 "unanchored_dropped": 0,
             }
 
@@ -7018,10 +7115,38 @@ const {{ chromium }} = require('playwright');
             ux_obj = acceptance.get("user_experience")
             if isinstance(ux_obj, dict):
                 ux_raw = ux_obj.get("score")
+        # 问题1b: anchored backfill.  When the dict lost its ux score but
+        # the UX report prose still carries an explicit "用户体验 (得分: X%)"
+        # / "得分: X%", recover it rather than collapsing overall into the
+        # min(req_avg, 0.70) branch (which silently understates the score).
+        if ux_raw is None:
+            _backfilled = _backfill_ux_score_from_report(ux_report)
+            if _backfilled is not None:
+                ux_raw = _backfilled
+                _ux_obj = acceptance.get("user_experience")
+                if not isinstance(_ux_obj, dict):
+                    _ux_obj = {}
+                    acceptance["user_experience"] = _ux_obj
+                _ux_obj["score"] = _backfilled
+                acceptance["ux_score_backfilled"] = True
+                logger.warning(
+                    "[ux-score-backfill] ux score missing from acceptance "
+                    "dict; recovered %d%% from report text",
+                    _backfilled,
+                )
         if ux_raw is not None and isinstance(ux_raw, (int, float)):
             ux_score = ux_raw / 100.0 if ux_raw > 1 else ux_raw
         else:
+            # 问题1c: neither the verdict tool nor the report text yielded a
+            # ux score.  Keep the existing behaviour (ux_score=0 → the
+            # min(req_avg, 0.70) cap) but surface it loudly so a genuine
+            # measurement gap is not mistaken for a low-quality delivery.
             ux_score = 0.0  # no UX validation evidence
+            logger.warning(
+                "[ux-score-missing] no ux score from dict, verdict tool, or "
+                "report text — overall will fall back to the req-only "
+                "(<=0.70) branch",
+            )
 
         # UX-first scoring: the user's actual experience is the only
         # dimension that reflects whether the delivery is usable.  API

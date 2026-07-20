@@ -270,5 +270,122 @@ async def test_extract_empty_report_short_circuits():
     out = await v._extract_ux_verdict("   ", {})
     assert out == {
         "blocking": False, "issues": [],
-        "pages_verified": 0, "flows_passed": 0, "unanchored_dropped": 0,
+        "pages_verified": 0, "flows_passed": 0, "score": None,
+        "unanchored_dropped": 0,
     }
+
+
+# ── 问题1: structured ux score + backfill (score-collapse fix) ──────
+
+import logging  # noqa: E402
+
+from orchestration._acceptance import (  # noqa: E402
+    _UX_VERDICT_TOOL,
+    _backfill_ux_score_from_report,
+    _coerce_ux_score,
+)
+
+_anchor_ux_verdict = AcceptanceValidator._anchor_ux_verdict
+
+
+def _score_validator():
+    v = object.__new__(AcceptanceValidator)
+    v.config = {}
+    v.requirement = ""
+    v._shared_dir = ""
+    v._last_api_validation_stats = {}
+    return v
+
+
+def test_schema_requires_numeric_score():
+    props = _UX_VERDICT_TOOL["input_schema"]["properties"]
+    assert props["score"]["type"] == "integer"
+    assert "score" in _UX_VERDICT_TOOL["input_schema"]["required"]
+
+
+def test_anchor_carries_score_through():
+    out = _anchor_ux_verdict(
+        {"blocking": False, "issues": [], "score": 85}, "首页加载成功",
+    )
+    assert out["score"] == 85
+
+
+def test_anchor_score_fraction_scaled():
+    out = _anchor_ux_verdict(
+        {"blocking": False, "issues": [], "score": 0.85}, "x",
+    )
+    assert out["score"] == 85
+
+
+def test_anchor_missing_score_is_none():
+    out = _anchor_ux_verdict({"blocking": False, "issues": []}, "x")
+    assert out["score"] is None
+
+
+def test_coerce_ux_score_variants():
+    assert _coerce_ux_score(85) == 85
+    assert _coerce_ux_score(0.7) == 70
+    assert _coerce_ux_score(1.0) == 100
+    assert _coerce_ux_score(150) == 100
+    assert _coerce_ux_score(-5) == 0
+    assert _coerce_ux_score(None) is None
+    assert _coerce_ux_score(True) is None
+    assert _coerce_ux_score("abc") is None
+    assert _coerce_ux_score("42") == 42
+
+
+def test_backfill_prefixed_heading():
+    assert _backfill_ux_score_from_report("## 用户体验 (得分: 85%)\n") == 85
+
+
+def test_backfill_bare_score():
+    assert _backfill_ux_score_from_report("综合得分: 72%") == 72
+
+
+def test_backfill_prefers_prefixed():
+    text = "需求得分: 30%\n## 用户体验 (得分: 88%)"
+    assert _backfill_ux_score_from_report(text) == 88
+
+
+def test_backfill_absent_returns_none():
+    assert _backfill_ux_score_from_report("no score here") is None
+    assert _backfill_ux_score_from_report("") is None
+
+
+def test_recalc_backfills_ux_and_avoids_collapse(caplog):
+    """R2-style: user_experience.score missing → without backfill the
+    overall collapses to min(req_avg, 0.70).  The 85% in the report is
+    recovered and lifts the score."""
+    v = _score_validator()
+    acceptance = {
+        "score": 0.99,
+        "per_requirement": {
+            "r1": {"score": 1.0, "passed": True},
+            "r2": {"score": 0.0, "passed": False},
+        },
+    }
+    ux_report = "## 用户体验 (得分: 85%)\n首页加载成功"
+    with caplog.at_level(logging.WARNING):
+        v._recalculate_score(acceptance, ux_report=ux_report, api_report="")
+    assert acceptance.get("ux_score_backfilled") is True
+    assert acceptance["user_experience"]["score"] == 85
+    # req_avg = 0.5; ux backfilled: 0.6*0.85 + 0.4*0.5 = 0.71 > 0.70
+    assert acceptance["score"] > 0.70
+    assert any("ux-score-backfill" in r.message for r in caplog.records)
+
+
+def test_recalc_missing_ux_warns_and_caps(caplog):
+    v = _score_validator()
+    acceptance = {
+        "score": 0.99,
+        "per_requirement": {
+            "r1": {"score": 1.0, "passed": True},
+            "r2": {"score": 1.0, "passed": True},
+        },
+    }
+    with caplog.at_level(logging.WARNING):
+        v._recalculate_score(
+            acceptance, ux_report="no score text", api_report="",
+        )
+    assert acceptance["score"] <= 0.70
+    assert any("ux-score-missing" in r.message for r in caplog.records)
