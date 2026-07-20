@@ -68,15 +68,25 @@ class _FakeResp:
         self.content = content
 
 
-def _install_fake_anthropic(create_impl):
-    mod = types.ModuleType("anthropic")
+@pytest.fixture
+def fake_anthropic(monkeypatch):
+    """Install a stub anthropic module for one test, restored afterwards.
 
-    class _AsyncAnthropic:
-        def __init__(self, *a, **kw):
-            self.messages = types.SimpleNamespace(create=create_impl)
+    A bare ``sys.modules["anthropic"] = mod`` would leak the stub into
+    every later test in the session (coupling_estimator / domain_splitter
+    import the real SDK), so installation must go through monkeypatch.
+    """
+    def _install(create_impl):
+        mod = types.ModuleType("anthropic")
 
-    mod.AsyncAnthropic = _AsyncAnthropic
-    sys.modules["anthropic"] = mod
+        class _AsyncAnthropic:
+            def __init__(self, *a, **kw):
+                self.messages = types.SimpleNamespace(create=create_impl)
+
+        mod.AsyncAnthropic = _AsyncAnthropic
+        monkeypatch.setitem(sys.modules, "anthropic", mod)
+
+    return _install
 
 
 def _validator_with_cfg():
@@ -92,7 +102,7 @@ def _validator_with_cfg():
 
 
 @pytest.mark.asyncio
-async def test_extract_returns_normalized_endpoints():
+async def test_extract_returns_normalized_endpoints(fake_anthropic):
     async def _create(**kw):
         return _FakeResp([
             _FakeBlock("api_results", {
@@ -105,7 +115,7 @@ async def test_extract_returns_normalized_endpoints():
             }),
         ])
 
-    _install_fake_anthropic(_create)
+    fake_anthropic(_create)
     v = _validator_with_cfg()
     out = await v._extract_api_results("GET /api/health 返回 200", {})
     assert out is not None
@@ -117,11 +127,11 @@ async def test_extract_returns_normalized_endpoints():
 
 
 @pytest.mark.asyncio
-async def test_extract_none_on_failure():
+async def test_extract_none_on_failure(fake_anthropic):
     async def _create(**kw):
         raise RuntimeError("dashscope 500")
 
-    _install_fake_anthropic(_create)
+    fake_anthropic(_create)
     v = _validator_with_cfg()
     assert await v._extract_api_results("some report", {}) is None
 
