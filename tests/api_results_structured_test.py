@@ -320,3 +320,25 @@ def test_recalc_keeps_api_with_real_contract(tmp_path):
     acc = _doc_acceptance()
     v._recalculate_score(acc, api_report="", ux_report="")
     assert acc.get("api_success_rate") == 1.0
+
+
+# ── truncated per-req chunk salvage ─────────────────────────────────
+
+from orchestration._acceptance import _salvage_json_list
+
+
+def test_salvage_truncated_array():
+    s = '\n[{"id": "r1", "passed": true}, {"id": "r2", "passed": false}, {"id": "r3", "pas'
+    out = _salvage_json_list(s)
+    assert [o["id"] for o in out] == ["r1", "r2"]
+
+
+def test_salvage_complete_array():
+    out = _salvage_json_list('[{"a": 1}, {"b": 2}]')
+    assert len(out) == 2
+
+
+def test_salvage_not_array_returns_empty():
+    assert _salvage_json_list('{"a": 1}') == []
+    assert _salvage_json_list("garbage") == []
+    assert _salvage_json_list("") == []

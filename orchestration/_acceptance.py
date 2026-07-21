@@ -489,6 +489,43 @@ def _read_prep_cache(shared_dir: str | None) -> dict | None:
 # legacy code took only the first.  Merging later-wins semantics
 # matches LLM intent — the final block is the corrected output.
 
+def _salvage_json_list(text: str) -> list:
+    """Recover complete leading objects from a truncated JSON array string.
+
+    A max_tokens-truncated LLM response often looks like
+    ``[{...}, {...}, {"id": "req-x", "passed": tr`` — ``json.loads``
+    rejects it wholesale even though most entries are intact.  Walk the
+    array with ``raw_decode`` and return every complete element; the
+    truncated tail is dropped.
+
+    Args:
+        text (`str`):
+            Candidate JSON array text (possibly truncated).
+
+    Returns:
+        `list`:
+            Complete decoded elements (empty when none can be recovered).
+    """
+    s = (text or "").lstrip()
+    if not s.startswith("["):
+        return []
+    decoder = json.JSONDecoder()
+    idx, out = 1, []
+    n = len(s)
+    while idx < n:
+        while idx < n and s[idx] in " \t\r\n,":
+            idx += 1
+        if idx >= n or s[idx] == "]":
+            break
+        try:
+            obj, end = decoder.raw_decode(s, idx)
+        except (json.JSONDecodeError, ValueError):
+            break
+        out.append(obj)
+        idx = end
+    return out
+
+
 def _merge_tool_use_blocks(
     blocks: list | None,
     tool_name: str,
@@ -5973,7 +6010,7 @@ const {{ chromium }} = require('playwright');
                             chunk_response = await asyncio.wait_for(
                                 client.messages.create(
                                     model=model,
-                                    max_tokens=4096,
+                                    max_tokens=8192,
                                     messages=[
                                         {"role": "user",
                                          "content": chunk_prompt},
@@ -6074,22 +6111,36 @@ const {{ chromium }} = require('playwright');
                                 chunk_response=chunk_response,
                             )
                             # Try one-shot recovery: if it's a string,
-                            # attempt to json.loads it as a list.
+                            # attempt to json.loads it as a list.  When the
+                            # string is a max_tokens-truncated array (round
+                            # 270b004d chunk 1: 20 reqs zeroed, req_avg
+                            # crushed 65%→32%), json.loads fails wholesale —
+                            # salvage the complete leading objects instead
+                            # of dropping the entire chunk.
                             if isinstance(chunk_results, str):
                                 try:
                                     parsed = json.loads(chunk_results)
-                                    if isinstance(parsed, list):
-                                        chunk_results = parsed
+                                except (json.JSONDecodeError, ValueError):
+                                    parsed = _salvage_json_list(chunk_results)
+                                    if parsed:
+                                        logger.warning(
+                                            "[v164] Chunk %d/%d salvaged %d "
+                                            "complete item(s) from truncated "
+                                            "JSON string",
+                                            chunk_idx + 1, len(req_chunks),
+                                            len(parsed),
+                                        )
+                                if isinstance(parsed, list):
+                                    chunk_results = parsed
+                                    if parsed:
                                         logger.info(
                                             "[v164] Chunk %d/%d recovered "
-                                            "results via json.loads(str) "
+                                            "results via str parse "
                                             "→ %d items",
                                             chunk_idx + 1, len(req_chunks),
                                             len(parsed),
                                         )
-                                    else:
-                                        chunk_results = []
-                                except (json.JSONDecodeError, ValueError):
+                                else:
                                     chunk_results = []
                             else:
                                 chunk_results = []
