@@ -7515,7 +7515,20 @@ const {{ chromium }} = require('playwright');
         # so strip the component entirely instead of scoring it 0 —
         # otherwise a healthy doc delivery gets 0.3 of its weight zeroed
         # (789 regression sample).
-        if api_raw is not None and not self._has_api_contract():
+        # 问题C: the contract file is a single, brittle witness — it can
+        # be transiently missing (not yet published, wiped between
+        # phases) while the delivery genuinely exposes a working API.
+        # The api-validation phase measuring real endpoint calls
+        # (total>0) is far stronger evidence that this IS an API project,
+        # so honour it over the absent contract and keep the api
+        # component.  Only strip when neither the contract nor a positive
+        # validation count vouches for an API.
+        _strip_stats = getattr(self, "_last_api_validation_stats", None) or {}
+        _strip_total = _strip_stats.get("total", 0)
+        _api_measured = isinstance(_strip_total, int) and _strip_total > 0
+        if api_raw is not None and not self._has_api_contract() and (
+            not _api_measured
+        ):
             logger.info(
                 "[api-score] stripped: no api contract paths "
                 "(raw=%s) — scoring without api component", api_raw,

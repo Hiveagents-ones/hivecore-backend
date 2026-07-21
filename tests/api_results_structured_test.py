@@ -282,12 +282,28 @@ def _doc_acceptance():
 
 def test_recalc_strips_api_when_no_contract(tmp_path):
     v = _validator_with_shared(tmp_path)  # no api_spec.json at all
-    v._last_api_validation_stats = {"total": 7, "errors_404_500": 7}
+    # No api-validation ran (total=0): a genuine doc/frontend project.
+    v._last_api_validation_stats = {"total": 0, "errors_404_500": 0}
     acc = _doc_acceptance()
     v._recalculate_score(acc, api_report="", ux_report="")
     assert "api_score" not in acc
     # 0.6*0.95 + 0.4*1.0 = 0.97
     assert abs(acc["score"] - 0.97) < 0.01
+
+
+def test_recalc_keeps_api_when_validation_measured_endpoints(tmp_path):
+    # 问题C: contract file transiently absent but the api-validation
+    # phase measured real endpoint calls (total>0).  The measured
+    # behaviour is strong evidence of an API project, so the api
+    # component must NOT be stripped even without a contract file.
+    v = _validator_with_shared(tmp_path)  # no api_spec.json at all
+    v._last_api_validation_stats = {"total": 8, "errors_404_500": 2}
+    acc = _doc_acceptance()
+    acc["api_score"] = 80
+    v._recalculate_score(acc, api_report="", ux_report="")
+    assert "api_score" in acc
+    # api anchored to measured success rate 6/8 = 0.75
+    assert acc.get("api_success_rate") == 0.75
 
 
 def test_recalc_strips_api_on_empty_skeleton(tmp_path):
