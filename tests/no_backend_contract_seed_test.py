@@ -140,5 +140,96 @@ def test_backend_agent_seeds_endpoints(tmp_path, monkeypatch):
     assert ep["method"] == "POST"
 
 
+def _install_counting_architect(monkeypatch, gen_calls, endpoints):
+    """Like ``_install_fake_architect`` but records every
+    ``generate_contract`` call in ``gen_calls`` so retry behaviour can
+    be asserted."""
+    architect_mod = types.ModuleType("hivecore_core.ones.architect_agent")
+
+    class _FakeMsg:
+        def __init__(self, contract):
+            self.metadata = {"contract": contract}
+
+    class _FakeArchitect:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def generate_contract(self, requirements):
+            gen_calls.append(1)
+            return _FakeMsg({"api_endpoints": endpoints, "data_models": []})
+
+    architect_mod.ArchitectAgent = _FakeArchitect
+
+    memory_mod = types.ModuleType("hivecore_core.ones.memory")
+    memory_mod.MemoryPool = lambda *a, **k: object()
+
+    model_mod = types.ModuleType("agentscope.model._anthropic_model")
+    model_mod.AnthropicChatModel = lambda *a, **k: object()
+
+    monkeypatch.setitem(
+        sys.modules, "hivecore_core.ones.architect_agent", architect_mod,
+    )
+    monkeypatch.setitem(sys.modules, "hivecore_core.ones.memory", memory_mod)
+    monkeypatch.setitem(
+        sys.modules, "agentscope.model._anthropic_model", model_mod,
+    )
+
+
+def test_backend_agent_empty_endpoints_retries_then_defers(tmp_path, monkeypatch):
+    """问题B: backend agent present but architect yields 0 endpoints →
+    retry once (2 calls total), then write NO skeleton (defer to /verify).
+
+    Regression guard for round 83981bf5 where architect produced 0
+    endpoints and an empty {"paths": {}} skeleton was seeded, letting the
+    completion gate pass trivially and the api component get stripped.
+    """
+    orch = _bare_orchestrator(str(tmp_path))
+    gen_calls: list = []
+    _install_counting_architect(monkeypatch, gen_calls, endpoints=[])
+
+    agent_configs = [
+        {"agent_id": "fe-1", "template": "code-frontend"},
+        {"agent_id": "be-1", "template": "code-backend"},
+    ]
+
+    asyncio.run(orch._generate_and_persist_contract(
+        requirements=[{"id": "1", "content": "build api"}],
+        agent_configs=agent_configs,
+    ))
+
+    # Retried exactly once (two attempts) before giving up.
+    assert len(gen_calls) == 2
+
+    # No skeleton written — the file must be absent so the backend agent
+    # publishes the real contract via /verify.
+    spec_path = tmp_path / "contracts" / "api_spec.json"
+    assert not spec_path.exists()
+
+
+def test_backend_agent_empty_then_no_retry_needed_when_populated(
+    tmp_path, monkeypatch,
+):
+    """问题B: architect yields endpoints on the first call → no retry."""
+    orch = _bare_orchestrator(str(tmp_path))
+    gen_calls: list = []
+    _install_counting_architect(monkeypatch, gen_calls, endpoints=[
+        {"path": "/api/items", "methods": ["GET"]},
+    ])
+
+    agent_configs = [
+        {"agent_id": "be-1", "template": "code-backend"},
+    ]
+
+    asyncio.run(orch._generate_and_persist_contract(
+        requirements=[{"id": "1", "content": "build api"}],
+        agent_configs=agent_configs,
+    ))
+
+    # Populated on first attempt → no retry.
+    assert len(gen_calls) == 1
+    spec_path = tmp_path / "contracts" / "api_spec.json"
+    assert spec_path.exists()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

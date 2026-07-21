@@ -5845,6 +5845,7 @@ class ContainerOrchestrator:
             return
 
         api_endpoints: list[dict] = []
+        contract: dict = {}
         try:
             # Lazy imports — only execute if bootstrap reached
             from hivecore_core.ones.architect_agent import ArchitectAgent
@@ -5866,19 +5867,47 @@ class ContainerOrchestrator:
                 memory_pool=memory_pool,
                 project_id=self.project_id,
             )
-            msg = await architect.generate_contract(requirements)
-            contract = ((getattr(msg, "metadata", None) or {}).get("contract")) or {}
-            api_endpoints = contract.get("api_endpoints", []) or []
-            logger.info(
-                "[bootstrap] architect produced %d endpoints",
-                len(api_endpoints),
-            )
+            # 问题B: with a code-backend agent on the team an empty
+            # contract is almost always a transient LLM miss (truncated
+            # tool_use, rate-limited retry), not a genuine no-API project.
+            # Retry the identical prompt once before giving up so a single
+            # flaky call does not seed a 0-endpoint skeleton — which then
+            # lets the completion gate pass trivially (curl over zero
+            # paths) and the api component get stripped.
+            for _attempt in range(2):
+                msg = await architect.generate_contract(requirements)
+                contract = (
+                    (getattr(msg, "metadata", None) or {}).get("contract")
+                ) or {}
+                api_endpoints = contract.get("api_endpoints", []) or []
+                logger.info(
+                    "[bootstrap] architect produced %d endpoints (attempt %d)",
+                    len(api_endpoints), _attempt + 1,
+                )
+                if api_endpoints:
+                    break
         except Exception as exc:
             logger.warning(
                 "[bootstrap] architect invocation failed — writing empty "
                 "skeleton: %s", exc,
             )
             api_endpoints = []
+            contract = {}
+
+        # 问题B: backend agent present but architect yielded no endpoints
+        # even after the retry.  Do NOT write an empty {"paths": {}}
+        # skeleton here — an empty contract for a project that HAS a
+        # backend owner falsely signals "no API" to acceptance (api
+        # component stripped, completion gate trivially satisfied).
+        # Leave the file absent and let the backend agent publish the
+        # real contract via /verify.  (The no-backend-agent path above
+        # keeps its empty skeleton — that IS a genuine no-API project.)
+        if not api_endpoints:
+            logger.warning(
+                "[bootstrap] architect empty twice — skipping skeleton, "
+                "deferring to /verify",
+            )
+            return
 
         # Pick backend agent_id from canonical template enum in agent_configs.
         # `template` holds the canonical role enum ("code-backend" /
