@@ -3685,6 +3685,131 @@ class _A2AExecutor:
             )
             return None
 
+    async def _board_activity(self, agent_url: str) -> dict[str, int]:
+        """Summarize an agent's task board activity for idle-timeout triage.
+
+        Distinguishes an agent that is *legitimately blocked* (all
+        non-terminal tasks are ``blocked``/``pending`` waiting on a
+        cross-agent dependency, so the agent is correctly silent) from one
+        that is *stuck* (has an ``in_progress`` task yet emits no events).
+        Task statuses come from :class:`hivecore_core.ones.task_board.
+        TaskItemStatus` — ``in_progress`` is the "working" state.
+
+        Args:
+            agent_url (`str`):
+                Agent's A2A base URL.
+
+        Returns:
+            `dict[str, int]`:
+                ``{"working": n, "waiting": n, "pending_total": n,
+                "reachable": 0|1}`` where *working* counts ``in_progress``
+                tasks, *waiting* counts ``blocked``/``pending`` tasks,
+                *pending_total* counts all non-terminal tasks, and
+                *reachable* is 1 when the board responded.
+        """
+        summary = {
+            "working": 0, "waiting": 0, "pending_total": 0, "reachable": 0,
+        }
+        board_state = await self.get_agent_taskboard(agent_url)
+        if not board_state:
+            return summary
+        summary["reachable"] = 1
+        for t in board_state.get("tasks", []):
+            tid = t.get("task_id", "")
+            if not tid or tid == "_meta":
+                continue
+            status = t.get("status")
+            if status in ("completed", "failed", "cancelled"):
+                continue
+            summary["pending_total"] += 1
+            if status == "in_progress":
+                summary["working"] += 1
+            elif status in ("blocked", "pending"):
+                summary["waiting"] += 1
+        return summary
+
+    async def _degraded_board_reconcile(
+        self,
+        *,
+        agent_url: str,
+        agent_role: str,
+        agent_id: str | None,
+        output: dict[str, Any],
+        seen_task_ids: set[str],
+        on_task_complete: Any,
+        interval: float = 15.0,
+        max_duration: float = 1800.0,
+    ) -> None:
+        """Board-only fallback after the reconnect budget is exhausted.
+
+        Instead of abandoning the agent when the event stream is
+        permanently flaky, keep polling the board (the source of truth)
+        and recover completed tasks through *on_task_complete* until every
+        task reaches a terminal state, the board becomes unreachable, or
+        *max_duration* elapses.  Logs an explicit degradation notice so the
+        mode switch is visible in the orchestrator log.
+
+        Args:
+            agent_url (`str`):
+                Agent's A2A base URL.
+            agent_role (`str`):
+                Agent role name, used for logging.
+            agent_id (`str | None`):
+                Stable agent id, forwarded to :meth:`_reconcile_board`.
+            output (`dict[str, Any]`):
+                The executor's mutable result dict.
+            seen_task_ids (`set[str]`):
+                Task ids already surfaced to the orchestrator.
+            on_task_complete (`Any`):
+                ``async (task_id, data) -> None`` completion callback.
+            interval (`float`, optional):
+                Seconds between reconcile passes.
+            max_duration (`float`, optional):
+                Hard cap on the degraded window in seconds.
+        """
+        import time as _time
+        logger.warning(
+            "[%s] Reconnect budget exhausted — degrading to board-only "
+            "reconcile mode (poll every %.0fs, up to %.0fs) instead of "
+            "abandoning the session",
+            agent_role, interval, max_duration,
+        )
+        _deadline = _time.monotonic() + max_duration
+        while _time.monotonic() < _deadline:
+            await asyncio.sleep(interval)
+            try:
+                stats = await self._reconcile_board(
+                    agent_url=agent_url,
+                    agent_role=agent_role,
+                    agent_id=agent_id,
+                    output=output,
+                    seen_task_ids=seen_task_ids,
+                    on_task_complete=on_task_complete,
+                )
+            except Exception:
+                logger.warning(
+                    "[%s] Degraded board reconcile pass failed; retrying",
+                    agent_role, exc_info=True,
+                )
+                continue
+            if stats["recovered"]:
+                logger.info(
+                    "[%s] Degraded mode recovered %d task(s) from board",
+                    agent_role, stats["recovered"],
+                )
+            if stats["total"] > 0 and stats["pending"] == 0:
+                logger.info(
+                    "[%s] Degraded mode: all board tasks terminal, exiting",
+                    agent_role,
+                )
+                # Clear the stream error — the board reconciled everything.
+                output["error"] = ""
+                return
+        logger.warning(
+            "[%s] Degraded board reconcile window elapsed; giving up",
+            agent_role,
+        )
+
     async def _reconcile_board(
         self,
         *,
@@ -4288,6 +4413,27 @@ class _A2AExecutor:
                         )
                         _seen_task_ids = _current_ids
                         _consecutive_fails = 0
+                    elif isinstance(exc, _StreamIdleTimeout):
+                        # An idle timeout is only a *failure* if the agent
+                        # is supposed to be doing something.  Query the
+                        # board: when every non-terminal task is
+                        # blocked/pending (waiting on a cross-agent dep)
+                        # and none is in_progress, the agent is correctly
+                        # silent — reconnect the stream but do NOT count it
+                        # against the reconnect budget, so a long legit wait
+                        # cannot exhaust 10/10 and abandon the session.
+                        _act = await self._board_activity(agent_url)
+                        if _act["reachable"] and _act["working"] == 0 and (
+                            _act["waiting"] > 0
+                        ):
+                            logger.info(
+                                "[%s] Idle timeout while board is fully "
+                                "blocked/waiting (%d waiting, 0 working); "
+                                "reconnecting without counting as a fail",
+                                agent_role, _act["waiting"],
+                            )
+                        else:
+                            _consecutive_fails += 1
                     else:
                         _consecutive_fails += 1
                     wait = 5 * min(_consecutive_fails + 1, 5)
@@ -4304,6 +4450,24 @@ class _A2AExecutor:
 
                 logger.exception("[%s] Board execution failed", agent_role)
                 output["error"] = str(exc)
+                #保底: even after the reconnect budget is exhausted, do not
+                # abandon the session outright — the stream is only an
+                # accelerator, the board is the source of truth.  Degrade to
+                # a pure board-reconcile loop: periodically poll the board
+                # (recovering completed tasks via on_task_complete) until all
+                # tasks reach a terminal state or the degraded window
+                # elapses.  This prevents a permanently-flaky stream from
+                # losing an agent's remaining tasks (e.g. the frontend agent
+                # whose last task completes only after backend deps clear).
+                if reconnectable:
+                    await self._degraded_board_reconcile(
+                        agent_url=agent_url,
+                        agent_role=agent_role,
+                        agent_id=agent_id,
+                        output=output,
+                        seen_task_ids=_seen_task_ids,
+                        on_task_complete=on_task_complete,
+                    )
                 break
 
         # Recompute success from actual per-task results
@@ -12779,6 +12943,33 @@ class ContainerOrchestrator:
                 or []
             )
             agent_role = aids[0] if aids else ""
+            # v115-2c: distinguish orchestrator-owned DAG tasks from
+            # sidecar-internal infra tasks (e.g. "supervisor-port_3000",
+            # created by the agent's own supervisor to poll a service
+            # port).  The latter are never in ``remaining_nodes`` nor in
+            # ``_task_dispatch_cache`` (the orchestrator never dispatched
+            # them), so the v115 redispatch path can never resolve an
+            # agent instance or a cached payload for them — it just burns
+            # retry attempts and logs "no agent instance found".  These
+            # tasks belong to the sidecar's own board loop, so we skip the
+            # orchestrator retry/redispatch and let the sidecar (and the
+            # next HINT / _reconcile_board pass) own them, rather than
+            # recording a spurious hard round failure.
+            _owned = (
+                board_task_id in remaining_nodes
+                or (agent_role
+                    and (agent_role, board_task_id)
+                    in self._task_dispatch_cache)
+            )
+            if not _owned:
+                logger.info(
+                    "[v115-2c] board task %s/%s is sidecar-internal "
+                    "(not orchestrator-owned); skip redispatch, defer to "
+                    "sidecar board / next HINT: %s",
+                    agent_role or "<no-agent>", board_task_id,
+                    str(data.get("error", ""))[:200],
+                )
+                return
             retry_key = (agent_role, board_task_id)
             attempt = self._task_retry_counts.get(retry_key, 0)
             if attempt < _V115_MAX_RETRIES:
