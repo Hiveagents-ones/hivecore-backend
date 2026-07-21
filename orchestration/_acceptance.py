@@ -3011,8 +3011,10 @@ class AcceptanceValidator:
              whether the requirement now passes on the latest code.
           3. Upgrade ``per_requirement[rid]`` for passes (passed=True,
              score=1.0, ``roundtable_fixed=True`` audit flag).
-          4. Recompute ``acceptance.score`` (mean of per_requirement
-             scores) and ``status`` if any req got upgraded.
+          4. Recompute ``acceptance.score`` and ``status`` via the
+             composite ``_recalculate_score`` (0.5ux+0.3api+0.2req,
+             all gates) — never a bare per_requirement mean — if any
+             req got upgraded.
 
         Silent on failure — if the verifier LLM times out or
         misbehaves, we leave the original score (the existing v131/v133
@@ -3124,30 +3126,47 @@ class AcceptanceValidator:
                     "[v135] re-verify %s → fail/unclear (kept)", rid,
                 )
 
-        # Step 3: recompute score if anything got upgraded
+        # Step 3: recompute score if anything got upgraded.
+        #
+        # 问题A: never overwrite the composite score with a naive
+        # per_req average.  The scored acceptance dict carries the
+        # 0.5*ux + 0.3*api + 0.2*req composite plus every gate (ux
+        # floor, completion, api-error).  A bare mean threw all of that
+        # away — round 83981bf5 shipped 54/79 = 0.6835 (16-digit match
+        # to the per_req average) with ux/api weight fully evaporated.
+        # Re-run _recalculate_score so the composite formula and gates
+        # are reapplied over the upgraded per_req scores; it also
+        # recomputes status, so the manual threshold ladder is gone.
+        # 来源: orchestration/_acceptance.py:7379 _recalculate_score
         if upgraded:
-            scores = [
-                d.get("score", 0) for d in per_req.values()
-                if isinstance(d, dict) and isinstance(
-                    d.get("score"), (int, float),
+            acceptance["roundtable_upgraded_reqs"] = upgraded
+            old_score = acceptance.get("score", 0)
+            try:
+                self._recalculate_score(
+                    acceptance,
+                    ux_report=getattr(self, "_ux_report_raw", "") or "",
+                    api_report=getattr(self, "_api_report_raw", "") or "",
                 )
-            ]
-            if scores:
-                new_score = sum(scores) / len(scores)
-                old_score = acceptance.get("score", 0)
-                acceptance["score"] = new_score
-                acceptance["roundtable_upgraded_reqs"] = upgraded
-                if new_score >= 0.9:
-                    acceptance["status"] = "passed"
-                elif new_score >= 0.5:
-                    acceptance["status"] = "partial"
-                else:
-                    acceptance["status"] = "failed"
+            except Exception as exc:
+                # Defensive: a recompute failure must not corrupt the
+                # prior score.  Keep the pre-upgrade score untouched.
+                logger.warning(
+                    "[v135] re-verify recompute failed (%s); "
+                    "keeping prior score %.4f",
+                    exc, old_score if isinstance(
+                        old_score, (int, float),
+                    ) else 0.0,
+                )
+            else:
                 logger.info(
                     "[v135] re-verify upgraded %d req(s); "
-                    "score %.2f → %.2f, status=%s",
-                    len(upgraded), old_score, new_score,
-                    acceptance["status"],
+                    "score %.4f → %.4f (composite), status=%s",
+                    len(upgraded),
+                    old_score if isinstance(old_score, (int, float)) else 0.0,
+                    acceptance.get("score") if isinstance(
+                        acceptance.get("score"), (int, float),
+                    ) else 0.0,
+                    acceptance.get("status"),
                 )
 
     def _check_regression(self, acceptance: dict[str, Any]) -> None:
