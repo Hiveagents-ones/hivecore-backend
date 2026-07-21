@@ -2914,8 +2914,25 @@ class AcceptanceValidator:
         ) -> list[dict[str, Any]]:
             inst = self._agent_instances[agent_id]
             processed: list[dict[str, Any]] = []
+            # qwen drift (see roundtable_0_chars RCA): under long
+            # failed-req context the model probabilistically emits no
+            # final text, and because the drift is state-correlated the
+            # in-call retry rarely helps either.  Each empty interview
+            # costs two full A2A round-trips (~8-9 min observed, round
+            # 270b004d) for a zero-information placeholder, so after 2
+            # consecutive empties stop interviewing this agent — the
+            # reverify phase validates evidence from code and does not
+            # depend on these answers.
+            consecutive_empty = 0
             for ai in ai_list:
                 rid = ai["requirement_id"]
+                if consecutive_empty >= 2:
+                    ai["agent_response"] = (
+                        "[skipped — agent kept emitting empty final "
+                        "text (qwen drift); deferring to reverify]"
+                    )
+                    processed.append(ai)
+                    continue
                 q = f"验收发现问题（需求 [{rid}]）：{ai['reason']}\n"
                 if ai.get("file"):
                     q += f"相关文件：{ai['file']}\n"
@@ -2923,6 +2940,20 @@ class AcceptanceValidator:
                 try:
                     resp = await self._ask_agent(inst, q)
                     ai["agent_response"] = resp
+                    if resp is None or (resp or "").startswith(
+                        "[placeholder",
+                    ):
+                        consecutive_empty += 1
+                        if consecutive_empty >= 2:
+                            logger.warning(
+                                "Roundtable: %s emitted 2 consecutive "
+                                "empty responses — skipping its "
+                                "remaining %d interview(s)",
+                                agent_id,
+                                len(ai_list) - len(processed) - 1,
+                            )
+                    else:
+                        consecutive_empty = 0
                     logger.info(
                         "Roundtable: agent %s responded to [%s] "
                         "(%d chars)",
