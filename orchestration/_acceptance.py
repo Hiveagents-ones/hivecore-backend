@@ -3402,6 +3402,18 @@ class AcceptanceValidator:
         Returns:
             Agent's text response, or placeholder if empty / None on failure.
         """
+        # Tail anchor against qwen tool-call drift.  Ablation (2026-07-22,
+        # 6 runs/arm): baseline long-context+tools = 3/6 empty final text;
+        # with this explicit "end in prose" instruction = 0/6, while
+        # keeping tools (tools-off also gives 0/6 but much thinner
+        # answers).  The drift is qwen stopping on its last tool call
+        # without a closing message — so tell it the last step must be
+        # prose.  来源: memory roundtable_0_chars_rca 复现配方.
+        question = (
+            f"{question}\n\n"
+            "【输出要求】完成分析后,你必须以一段纯文本总结结束回复"
+            "(问题原因+修复方案/已做修复),不得以工具调用作为最后一步。"
+        )
         try:
             result = await self._executor.execute_node(
                 node_id=f"roundtable-{inst.agent_id}",

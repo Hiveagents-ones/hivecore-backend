@@ -77,3 +77,25 @@ async def test_two_placeholders_then_skip():
         processed.append(ai)
     assert len(v._calls) == 2
     assert [p["agent_response"] for p in processed[2:]] == ["[skipped]"] * 3
+
+
+@pytest.mark.asyncio
+async def test_ask_agent_appends_prose_tail_anchor():
+    v = object.__new__(AcceptanceValidator)
+    v.config = {}
+    seen = {}
+
+    class _Exec:
+        async def execute_node(self, **kw):
+            seen.update(kw)
+            return {"output_text": "ok"}
+
+    class _Inst:
+        agent_id = "A"
+        url = "http://x"
+        role = "backend"
+
+    v._executor = _Exec()
+    out = await v._ask_agent(_Inst(), "验收发现问题")
+    assert out == "ok"
+    assert "不得以工具调用作为最后一步" in seen["context"]
