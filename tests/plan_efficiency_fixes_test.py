@@ -100,6 +100,80 @@ def test_r1_never_runs_regardless_of_files():
     assert _should_run_plan_critique(cfg, st) is False
 
 
+# ── Problem 1: direction-sensitive additive-only skip ───────────────
+
+
+def test_new_file_overlap_does_not_trigger_loop(tmp_path):
+    """Subtask touches a file whose basename overlaps a passed req but
+    the file does NOT exist in the worktree → pure addition → skip."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Existing.tsx").write_text("x")
+    cfg = _cfg([_snap("r1", file="src/Existing.tsx")])
+    # subtask declares a brand-new file that shares nothing on disk.
+    st = {"task_id": "sub-9", "files": ["src/BrandNew.tsx"]}
+    assert _should_run_plan_critique(cfg, st, repo_path=str(tmp_path)) is False
+
+
+def test_modifying_existing_passed_file_triggers_loop(tmp_path):
+    """Subtask modifies a passed req's file that EXISTS in the worktree
+    → can regress it → run the adversarial loop."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Shared.tsx").write_text("x")
+    cfg = _cfg([_snap("r1", file="src/Shared.tsx")])
+    st = {"task_id": "sub-9", "files": ["src/Shared.tsx"]}
+    assert _should_run_plan_critique(cfg, st, repo_path=str(tmp_path)) is True
+
+
+def test_overlap_but_all_new_files_skips(tmp_path):
+    """Overlap on basename with a passed file, but every overlapping
+    subtask file is absent from the worktree → additive-only → skip."""
+    (tmp_path / "pkgA").mkdir()
+    (tmp_path / "pkgA" / "util.ts").write_text("x")
+    cfg = _cfg([_snap("r1", file="pkgA/util.ts")])
+    # same basename, different (nonexistent) path — a new file.
+    st = {"task_id": "sub-9", "files": ["pkgB/util.ts"]}
+    assert _should_run_plan_critique(cfg, st, repo_path=str(tmp_path)) is False
+
+
+def test_repo_prefixed_path_resolves_under_workspace_root(tmp_path):
+    """Repo-name-prefixed subtask path resolves against the generic
+    /workspace-style root via the parent-join fallback → treated as
+    existing → run."""
+    (tmp_path / "frontend" / "src").mkdir(parents=True)
+    (tmp_path / "frontend" / "src" / "App.tsx").write_text("x")
+    repo = tmp_path / "frontend"
+    cfg = _cfg([_snap("r1", file="frontend/src/App.tsx")])
+    st = {"task_id": "sub-9", "files": ["frontend/src/App.tsx"]}
+    # repo_path is the specific repo; parent-join finds the prefixed path.
+    assert _should_run_plan_critique(cfg, st, repo_path=str(repo)) is True
+
+
+def test_unresolved_repo_path_is_conservative_run(tmp_path):
+    """Path resolution failure (repo dir missing) must keep the current
+    behavior: run the loop rather than risk a false skip."""
+    cfg = _cfg([_snap("r1", file="src/Shared.tsx")])
+    st = {"task_id": "sub-9", "files": ["src/Shared.tsx"]}
+    missing = str(tmp_path / "does-not-exist")
+    assert _should_run_plan_critique(cfg, st, repo_path=missing) is True
+    # None repo_path (default) is likewise conservative.
+    assert _should_run_plan_critique(cfg, st, repo_path=None) is True
+
+
+def test_repo_file_exists_join_strategies(tmp_path):
+    from orchestration.container_orchestrator import _repo_file_exists
+    (tmp_path / "frontend" / "src").mkdir(parents=True)
+    (tmp_path / "frontend" / "src" / "App.tsx").write_text("x")
+    repo = str(tmp_path / "frontend")
+    # bare repo-relative path
+    assert _repo_file_exists("src/App.tsx", repo) is True
+    # repo-name-prefixed path via parent join
+    assert _repo_file_exists("frontend/src/App.tsx", repo) is True
+    # genuinely absent
+    assert _repo_file_exists("src/Missing.tsx", repo) is False
+    assert _repo_file_exists("", repo) is False
+    assert _repo_file_exists("src/App.tsx", "") is False
+
+
 # ── Problem 5: planner forced tool_use primary ──────────────────────
 
 

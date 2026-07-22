@@ -486,21 +486,75 @@ def _subtask_file_list(subtask: dict) -> list[str]:
     return [str(f).strip() for f in (raw or []) if str(f).strip()]
 
 
-def _should_run_plan_critique(config: dict, subtask: dict) -> bool:
+def _repo_file_exists(norm_path: str, repo_path: str) -> bool:
+    """Best-effort: does ``norm_path`` already exist in the repo worktree?
+
+    Used by the direction-sensitive additive-only skip. A subtask file
+    that already exists on disk will be *modified* (it can regress a
+    passed requirement); a file that does not exist yet is a pure
+    *addition* (it cannot break existing code by construction).
+
+    Tries a few join strategies so both bare repo-relative paths
+    (``"src/App.tsx"`` against ``/workspace/frontend``) and
+    repo-name-prefixed paths (``"frontend/src/App.tsx"`` against the
+    generic ``/workspace`` root) resolve. The bias is generous — any
+    strategy that finds the file counts as "exists" — so the confident
+    "this file is new" verdict (which drives a skip) is only reached
+    when no strategy locates it.
+
+    Args:
+        norm_path (`str`):
+            Normalized (``_norm_file_path``) subtask file path.
+        repo_path (`str`):
+            Absolute repo/worktree root (from ``_agent_workspace_path``).
+
+    Returns:
+        `bool`:
+            True if the file resolves to an existing path.
+    """
+    if not norm_path or not repo_path:
+        return False
+    candidates = [os.path.join(repo_path, norm_path)]
+    parent = os.path.dirname(repo_path.rstrip("/"))
+    if parent:
+        # repo-name-prefixed form: "frontend/src/App.tsx" under /workspace
+        candidates.append(os.path.join(parent, norm_path))
+    return any(os.path.exists(c) for c in candidates)
+
+
+def _should_run_plan_critique(
+    config: dict,
+    subtask: dict,
+    repo_path: str | None = None,
+) -> bool:
     """Trigger plan-critique only on fix rounds (R2+) with explicit opt-in.
 
     Opt-out: task metadata.skip_plan_critique = "true" disables for
     specific subtasks (used by verify-deliver synthetic task).
 
     perf(plan-critique): additive-only subtasks skip the adversarial
-    loop. A subtask whose declared ``files`` share nothing with the
-    "files associated with already-passed requirements" set cannot
-    break any passed req by construction, so paying the full
-    planner↔critic↔arbiter cost (cap iterations × planner retries ×
-    two-pass, serialized in the sidecar) buys nothing. Conservative
-    fallbacks keep the current behavior whenever the two file sets
-    can't be established (subtask has no declared files, or no passed
-    reqs carry file anchors).
+    loop. A subtask cannot break a passed requirement unless it
+    *modifies* a file that requirement depends on. Two conditions must
+    both hold for a subtask to be worth the full planner↔critic↔arbiter
+    cost (cap iterations × planner retries × two-pass, serialized in the
+    sidecar):
+
+    1. Its declared ``files`` overlap the "files associated with
+       already-passed requirements" set, AND
+    2. at least one overlapping file **already exists** in the repo
+       worktree (existing = will be modified; absent = pure addition).
+
+    The earlier heuristic used overlap alone. With many passed reqs
+    (round b13843e9: 61/79) the passed-file footprint covers most of the
+    tree, so overlap was effectively always true and the skip never
+    fired. The direction-sensitive existence check is what makes the
+    skip discriminate additions from modifications.
+
+    Conservative fallbacks keep the current (run-the-loop) behavior
+    whenever a set can't be established: subtask has no declared files,
+    no passed reqs carry file anchors, or ``repo_path`` is missing /
+    unresolvable (path resolution failed → run, do not risk a false
+    skip).
 
     Rollback kill-switch (v126 T11): ``config["disable_plan_critique"]
     = True`` soft-disables plan-critique globally without requiring a
@@ -515,9 +569,11 @@ def _should_run_plan_critique(config: dict, subtask: dict) -> bool:
     if str(meta.get("skip_plan_critique", "")).lower() == "true":
         return False
 
+    tid = subtask.get("task_id", "unknown")
+
     # perf(plan-critique): additive-only skip. Only skip when BOTH file
-    # sets are known and provably disjoint; otherwise fall through to
-    # the current (run-the-loop) behavior.
+    # sets are known and the subtask provably cannot modify a passed
+    # file; otherwise fall through to the current (run-the-loop) behavior.
     subtask_files = _subtask_file_list(subtask)
     if subtask_files:
         passed_files = _passed_reqs_file_set(
@@ -525,15 +581,40 @@ def _should_run_plan_critique(config: dict, subtask: dict) -> bool:
         )
         if passed_files:
             st_norm = {_norm_file_path(f) for f in subtask_files}
-            st_base = {os.path.basename(f) for f in st_norm}
             passed_base = {os.path.basename(f) for f in passed_files}
-            overlap = (st_norm & passed_files) or (st_base & passed_base)
+            # Files this subtask declares that also belong to a passed req.
+            overlap = {
+                f for f in st_norm
+                if f in passed_files or os.path.basename(f) in passed_base
+            }
             if not overlap:
+                # No shared file at all → additive-only by construction.
                 logger.info(
-                    "[plan-critique] skip (additive-only): %s",
-                    subtask.get("task_id", "unknown"),
+                    "[plan-critique] skip (additive-only, no overlap): %s", tid,
                 )
                 return False
+            # Direction-sensitive: among overlapping files, does any
+            # ALREADY EXIST (and thus get modified)?  If we can resolve
+            # the worktree and none exist, they are all new files → skip.
+            if repo_path and os.path.isdir(repo_path):
+                touched = [
+                    f for f in overlap if _repo_file_exists(f, repo_path)
+                ]
+                if not touched:
+                    logger.info(
+                        "[plan-critique] skip (additive-only, all new): %s", tid,
+                    )
+                    return False
+                logger.info(
+                    "[plan-critique] run (touches %d existing passed file(s)):"
+                    " %s", len(touched), tid,
+                )
+            else:
+                # Worktree unresolved → cannot prove additive; run.
+                logger.info(
+                    "[plan-critique] run (repo path unresolved, conservative):"
+                    " %s", tid,
+                )
     return True
 
 
@@ -9350,7 +9431,7 @@ class ContainerOrchestrator:
         self,
         agent_id: str,
         task_dict: dict,
-    ) -> None:
+    ) -> str:
         """Apply v126 plan-critique adversarial gate to a subtask in-place.
 
         Checks ``_should_run_plan_critique`` + degradation tracker.  On
@@ -9359,46 +9440,55 @@ class ContainerOrchestrator:
         iterations in ``task_dict['metadata']``.  On degraded, tags
         metadata with ``plan_critique_verdict='degraded_skipped'`` so
         post-mortem can identify unreviewed tasks.  On R1 / opt-out /
-        kill-switch, no-op.
+        kill-switch / additive-only, no-op.
+
+        Returns:
+            `str`:
+                Decision status for batch summary accounting —
+                ``"run"``, ``"skip"`` or ``"degraded"``.
         """
         tracker = getattr(self, "_plan_critique_tracker", None)
-        should_attempt = (
-            _should_run_plan_critique(self.config, task_dict)
-            and (tracker is None or not tracker.is_degraded())
-        )
-        if should_attempt:
-            passed_snap = self.config.get("_passed_reqs_snapshot", []) or []
-            playbook = self.config.get("_regression_playbook", []) or []
-            agent_repo = _agent_workspace_path(self, agent_id)
-            adversarial = await _run_plan_critique_for_subtask(
-                orchestrator_self=self,
-                agent_id=agent_id,
-                subtask=task_dict,
-                passed_reqs_snapshot=passed_snap,
-                regression_playbook=playbook,
-                agent_repo_path=agent_repo,
-            )
-            if tracker is not None:
-                tracker.record(success=(adversarial is not None))
-                if tracker.is_degraded():
-                    logger.warning(
-                        "[v126 T9] plan-critique DEGRADED "
-                        "(success=%d fail=%d); subsequent subtasks skip",
-                        tracker.stats()["success"],
-                        tracker.stats()["failure"],
-                    )
-            if adversarial is not None:
-                task_dict["description"] = _inject_plan_critique_result(
-                    task_dict["description"], adversarial,
-                )
-                task_dict.setdefault("metadata", {})["plan_critique_verdict"] = \
-                    adversarial.verdict
-                task_dict["metadata"]["plan_critique_iterations"] = \
-                    str(adversarial.iterations)
-        elif _should_run_plan_critique(self.config, task_dict):
+        # Resolve the agent worktree up front so the additive-only skip
+        # can tell modified (existing) files from pure additions.
+        agent_repo = _agent_workspace_path(self, agent_id)
+        if not _should_run_plan_critique(
+            self.config, task_dict, repo_path=agent_repo,
+        ):
+            return "skip"
+        if tracker is not None and tracker.is_degraded():
             # Degraded: tag task so post-mortem can tell it's unreviewed
             task_dict.setdefault("metadata", {})["plan_critique_verdict"] = \
                 "degraded_skipped"
+            return "degraded"
+
+        passed_snap = self.config.get("_passed_reqs_snapshot", []) or []
+        playbook = self.config.get("_regression_playbook", []) or []
+        adversarial = await _run_plan_critique_for_subtask(
+            orchestrator_self=self,
+            agent_id=agent_id,
+            subtask=task_dict,
+            passed_reqs_snapshot=passed_snap,
+            regression_playbook=playbook,
+            agent_repo_path=agent_repo,
+        )
+        if tracker is not None:
+            tracker.record(success=(adversarial is not None))
+            if tracker.is_degraded():
+                logger.warning(
+                    "[v126 T9] plan-critique DEGRADED "
+                    "(success=%d fail=%d); subsequent subtasks skip",
+                    tracker.stats()["success"],
+                    tracker.stats()["failure"],
+                )
+        if adversarial is not None:
+            task_dict["description"] = _inject_plan_critique_result(
+                task_dict["description"], adversarial,
+            )
+            task_dict.setdefault("metadata", {})["plan_critique_verdict"] = \
+                adversarial.verdict
+            task_dict["metadata"]["plan_critique_iterations"] = \
+                str(adversarial.iterations)
+        return "run"
 
     async def _apply_plan_critique_batch(
         self,
@@ -9428,14 +9518,17 @@ class ContainerOrchestrator:
         if not items:
             return
         sem = asyncio.Semaphore(max(1, int(max_concurrent)))
+        counts = {"run": 0, "skip": 0, "degraded": 0, "error": 0}
 
         async def _one(agent_id: str, task_dict: dict) -> None:
             async with sem:
                 try:
-                    await self._apply_plan_critique_to_task(
+                    status = await self._apply_plan_critique_to_task(
                         agent_id, task_dict,
                     )
+                    counts[status] = counts.get(status, 0) + 1
                 except Exception as exc:
+                    counts["error"] += 1
                     # B+ T3: print full traceback for diagnosis.
                     # 1ed6bfa7 实证 R3 12 条 "'list' object has no
                     # attribute 'get'" 全部吞栈,无法定位是哪个 .get()
@@ -9451,6 +9544,16 @@ class ContainerOrchestrator:
         await asyncio.gather(
             *[_one(aid, td) for aid, td in items],
             return_exceptions=False,
+        )
+        # Summary so a round can be reconciled at a glance: how many of
+        # the N candidate subtasks entered the adversarial loop vs were
+        # skipped as additive-only (the b13843e9 zero-skip regression is
+        # visible here as skip=0).
+        logger.info(
+            "[plan-critique] batch summary: total=%d run=%d skip=%d "
+            "degraded=%d error=%d",
+            len(items), counts["run"], counts["skip"],
+            counts["degraded"], counts["error"],
         )
 
     # ------------------------------------------------------------------
