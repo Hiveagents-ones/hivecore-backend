@@ -4600,7 +4600,15 @@ const {{ chromium }} = require('playwright');
             '"status": 404, "expected_status": 404}\n'
             "]\n"
             "```\n"
-            "上例三条都算**通过**(实测==预期),errors=0。\n"
+            "上例三条都算**通过**(实测==预期),errors=0。\n\n"
+            # Tail anchor against qwen tool-call drift (2026-07-22, 同族
+            # 于 _ask_agent 尾锚定 commit 35e1cc18)。v169 R1 api-validation
+            # 只产出 3 个 text_chunks 报告残缺 — 模型停在最后一次 curl
+            # tool call 不输出收尾。显式要求最后一步是完整文字报告。
+            "## 结束方式（强制）\n\n"
+            "结束前**必须**输出上述完整的文字报告(含状态码清单与 "
+            "```api_results``` fenced JSON 块),**不得以工具调用(curl/Bash "
+            "等)作为最后一步**。最后一步永远是你的中文报告文本。\n"
         )
 
         from claude_runner import ClaudeRunner
@@ -4783,7 +4791,15 @@ const {{ chromium }} = require('playwright');
             "2. Console 错误汇总\n"
             "3. 交互功能测试结果\n"
             "4. 视觉问题和改进建议\n\n"
-            "技术术语和代码可以保留英文。\n"
+            "技术术语和代码可以保留英文。\n\n"
+            # Tail anchor against qwen tool-call drift (2026-07-22, 同族
+            # 于 _ask_agent 尾锚定 commit 35e1cc18)。模型概率性停在最后
+            # 一次 Playwright tool call 不输出收尾报告。v113 协议前缀走
+            # prepend,此锚定仍是 prompt 尾部,不破坏现有结构。
+            "## 结束方式（强制）\n\n"
+            "结束前**必须**输出上述完整的中文 UX 报告(含各页面结论、"
+            "console 错误汇总与逐行 NETWORK 请求列表),**不得以工具调用"
+            "(browser_* 等)作为最后一步**。最后一步永远是你的报告文字。\n"
         )
 
         # v113-A: prepend ux_validation_protocol skill directive
@@ -7302,7 +7318,12 @@ const {{ chromium }} = require('playwright');
             "'product'；验收器自身故障（浏览器崩溃、Playwright/MCP 超时、"
             "DNS 拒绝）填 'validator'。\n"
             "- `blocking` 仅当存在 product 类致命问题时为 true。\n\n"
-            f"## UX 验收报告\n\n{(ux_report or '')[-6000:]}\n"
+            f"## UX 验收报告\n\n{(ux_report or '')[-6000:]}\n\n"
+            # Tail anchor against qwen tool-call drift (2026-07-22, 同族
+            # 于 _ask_agent 尾锚定 commit 35e1cc18)。ux_verdict 已 forced
+            # tool_choice 相对稳定,同族加固成本为零。
+            "【结束方式】你必须调用 `ux_verdict` 工具提交结构化结果,"
+            "这是本次回复唯一允许的结束方式,不要输出任何其它文字。\n"
         )
         create_kwargs = dict(
             model=model,
@@ -7395,7 +7416,13 @@ const {{ chromium }} = require('playwright');
             "`expected_status`（该次调用**预期**的状态码）。\n"
             "- 负向测试（故意测错误处理）的 expected_status 写你预期命中的错误码"
             "（如 404/400/401/422），这样预期内的 4xx 不算失败。\n\n"
-            f"## API 验收报告\n\n{(api_report or '')[-6000:]}\n"
+            f"## API 验收报告\n\n{(api_report or '')[-6000:]}\n\n"
+            # Tail anchor against qwen tool-call drift (2026-07-22, 同族
+            # 于 _ask_agent 尾锚定 commit 35e1cc18)。生产多次 "no
+            # api_results block or tool_use" — 提炼调用本身也会飘,显式
+            # 声明工具调用是唯一收尾方式。
+            "【结束方式】你必须调用 `api_results` 工具提交结构化结果,"
+            "这是本次回复唯一允许的结束方式,不要输出任何其它文字。\n"
         )
         create_kwargs = dict(
             model=model,
