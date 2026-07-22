@@ -689,6 +689,23 @@ def _inject_plan_critique_result(original_description: str, adversarial_result) 
     return banner + original_description
 
 
+# Tail anchor appended to the architect's requirement list by
+# _generate_and_persist_contract. Converts a qwen drift (model halts
+# before emitting the contract body → 0 endpoints) into an explicit
+# "must output the full endpoint JSON" instruction. The architect
+# prompt is prose-form, so the anchor forbids ending on an empty reply.
+_ARCHITECT_TAIL_ANCHOR: dict = {
+    "id": "__contract_output_anchor__",
+    "title": "输出约束(最后一步)",
+    "description": (
+        "【最后一步 · 强制】你必须在回复的最后直接输出完整的架构契约 JSON,"
+        "其中 api_endpoints 必须列出所有需求对应的接口,不得为空数组。"
+        "不得以工具调用结束,不得只回复解释或空内容 —— "
+        "回复的最后一个字符必须属于这个完整的 JSON 对象。"
+    ),
+}
+
+
 # Module-level paths used by _run_plan_critique_for_subtask to fetch
 # cross-agent context for the critic prompt. Module-level so tests
 # can monkeypatch; env vars allow ops to redirect.
@@ -6136,6 +6153,18 @@ class ContainerOrchestrator:
                 memory_pool=memory_pool,
                 project_id=self.project_id,
             )
+            # Tail anchor against qwen drift: the architect prompt is
+            # PROSE-form (ArchitectAgent._parse_contract extracts JSON
+            # from response text — no tool_use), and v169 R1 saw the
+            # model halt with a 0-endpoint / empty reply twice. The
+            # ablation fix (see _acceptance.py _ask_agent, 35e1cc18) is a
+            # last-line hard constraint forbidding an empty/tool-call
+            # ending. generate_contract() takes no prompt-suffix hook, so
+            # we inject the constraint as the final requirement entry —
+            # it renders last in the prompt's 【需求列表】 and reads as a
+            # trailing instruction. (The range(2) retry at 0019490d is
+            # left untouched.)
+            architect_reqs = list(requirements) + [_ARCHITECT_TAIL_ANCHOR]
             # 问题B: with a code-backend agent on the team an empty
             # contract is almost always a transient LLM miss (truncated
             # tool_use, rate-limited retry), not a genuine no-API project.
@@ -6144,7 +6173,7 @@ class ContainerOrchestrator:
             # lets the completion gate pass trivially (curl over zero
             # paths) and the api component get stripped.
             for _attempt in range(2):
-                msg = await architect.generate_contract(requirements)
+                msg = await architect.generate_contract(architect_reqs)
                 contract = (
                     (getattr(msg, "metadata", None) or {}).get("contract")
                 ) or {}

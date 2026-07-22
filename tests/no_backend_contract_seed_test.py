@@ -231,5 +231,70 @@ def test_backend_agent_empty_then_no_retry_needed_when_populated(
     assert spec_path.exists()
 
 
+def _install_capturing_architect(monkeypatch, captured, endpoints):
+    """Fake ArchitectAgent recording the requirements list handed to
+    ``generate_contract`` so the tail-anchor injection can be asserted."""
+    architect_mod = types.ModuleType("hivecore_core.ones.architect_agent")
+
+    class _FakeMsg:
+        def __init__(self, contract):
+            self.metadata = {"contract": contract}
+
+    class _FakeArchitect:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def generate_contract(self, requirements):
+            captured.append(requirements)
+            return _FakeMsg({"api_endpoints": endpoints, "data_models": []})
+
+    architect_mod.ArchitectAgent = _FakeArchitect
+
+    memory_mod = types.ModuleType("hivecore_core.ones.memory")
+    memory_mod.MemoryPool = lambda *a, **k: object()
+
+    model_mod = types.ModuleType("agentscope.model._anthropic_model")
+    model_mod.AnthropicChatModel = lambda *a, **k: object()
+
+    monkeypatch.setitem(
+        sys.modules, "hivecore_core.ones.architect_agent", architect_mod,
+    )
+    monkeypatch.setitem(sys.modules, "hivecore_core.ones.memory", memory_mod)
+    monkeypatch.setitem(
+        sys.modules, "agentscope.model._anthropic_model", model_mod,
+    )
+
+
+def test_architect_receives_tail_anchor_as_last_requirement(
+    tmp_path, monkeypatch,
+):
+    """问题2: the anti-drift tail anchor is appended as the final
+    requirement handed to the architect, without mutating the caller's
+    original list."""
+    from orchestration.container_orchestrator import _ARCHITECT_TAIL_ANCHOR
+
+    orch = _bare_orchestrator(str(tmp_path))
+    captured: list = []
+    _install_capturing_architect(monkeypatch, captured, endpoints=[
+        {"path": "/api/items", "methods": ["GET"]},
+    ])
+
+    original_reqs = [{"id": "1", "content": "build api"}]
+    asyncio.run(orch._generate_and_persist_contract(
+        requirements=original_reqs,
+        agent_configs=[{"agent_id": "be-1", "template": "code-backend"}],
+    ))
+
+    assert len(captured) == 1
+    passed = captured[0]
+    # Anchor is the final entry and carries the hard output constraint.
+    assert passed[-1] == _ARCHITECT_TAIL_ANCHOR
+    assert passed[-1]["id"] == "__contract_output_anchor__"
+    assert "api_endpoints" in passed[-1]["description"]
+    # Original user requirements preserved and unmutated.
+    assert passed[:-1] == original_reqs
+    assert original_reqs == [{"id": "1", "content": "build api"}]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
