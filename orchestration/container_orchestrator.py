@@ -424,6 +424,394 @@ def _bidirectional_back_edges(
     return expanded
 
 
+# ── Cycle-negotiation roundtable ──────────────────────────────────────
+# When R5 detects a circular dependency, instead of blindly cutting a
+# back-edge (which only forces an execution order without resolving the
+# collaboration semantics), we throw the cycle back to the two agents on
+# it and let them negotiate one of three standard exits. Mechanical
+# cutting stays as the fallback when negotiation yields nothing usable.
+
+
+def _node_agent(node: str) -> str:
+    """Return the agent-id portion of a canonical ``agent/task`` node.
+
+    Args:
+        node (`str`):
+            A ``agent_id/subtask_id`` node string (or bare agent id).
+
+    Returns:
+        `str`:
+            The agent-id portion (everything before the first ``/``).
+    """
+    return node.partition("/")[0] if "/" in node else node
+
+
+def _node_task_desc(node: str, agent_plans_data: dict) -> str:
+    """Return the subtask description for a canonical node.
+
+    Args:
+        node (`str`):
+            ``agent_id/subtask_id`` node string.
+        agent_plans_data (`dict`):
+            Map of ``agent_id`` → plan dict (each plan has ``subtasks``).
+
+    Returns:
+        `str`:
+            The matching subtask ``description`` (truncated), empty if
+            not found.
+    """
+    aid, _, tid = node.partition("/")
+    plan = agent_plans_data.get(aid) or {}
+    for st in plan.get("subtasks", []):
+        if isinstance(st, dict) and st.get("id") == tid:
+            return str(st.get("description", ""))[:400]
+    return ""
+
+
+def _make_cycle_negotiation_tool() -> dict:
+    """Return the ``submit_negotiation`` tool schema for cycle roundtable.
+
+    Returns:
+        `dict`:
+            Anthropic tool schema forcing a structured exit selection.
+    """
+    return {
+        "name": "submit_negotiation",
+        "description": (
+            "提交你对这处循环依赖的协商结论。必须从三个标准出口中选择一个:"
+            "contract-first(契约先行解耦)、split(任务拆分)、"
+            "accept(接受对方先行)。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "exit": {
+                    "type": "string",
+                    "enum": ["contract-first", "split", "accept"],
+                    "description": "选择的出口类型",
+                },
+                "endpoint": {
+                    "type": "string",
+                    "description": (
+                        "contract-first 时,对方须先在契约中发布并补齐 "
+                        "response_examples 的端点(如 GET /api/orders)"
+                    ),
+                },
+                "new_subtasks": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": (
+                        "split 时,拆分后的新子任务数组"
+                        "(每个含 id/description/parent_requirements)"
+                    ),
+                },
+                "note": {
+                    "type": "string",
+                    "description": "协商理由(可选)",
+                },
+            },
+            "required": ["exit"],
+        },
+    }
+
+
+def _build_cycle_negotiation_prompt(
+    actor_node: str,
+    peer_node: str,
+    actor_desc: str,
+    peer_desc: str,
+    peer_agent: str,
+) -> str:
+    """Build the directed cycle-negotiation prompt sent to one agent.
+
+    Args:
+        actor_node (`str`):
+            The negotiating agent's node (``agent/task``).
+        peer_node (`str`):
+            The peer's node on the cycle.
+        actor_desc (`str`):
+            The negotiating agent's subtask description.
+        peer_desc (`str`):
+            The peer's subtask description.
+        peer_agent (`str`):
+            The peer's agent id (for display).
+
+    Returns:
+        `str`:
+            The negotiation prompt.
+    """
+    return (
+        "## 循环依赖协商\n\n"
+        "系统检测到你与另一名 agent 之间存在循环依赖,双方互相等待,"
+        "无法确定执行顺序。请你从下面三个标准出口中选择一个,打破环路。\n\n"
+        "### 依赖环\n"
+        f"- 你的任务 `{actor_node}` 依赖对方任务 `{peer_node}`\n"
+        f"- 对方任务 `{peer_node}` 同时依赖你的任务 `{actor_node}`\n\n"
+        f"### 你的子任务\n{actor_desc or '(无描述)'}\n\n"
+        f"### 对方({peer_agent})的子任务\n{peer_desc or '(无描述)'}\n\n"
+        "### 三个标准出口(用 submit_negotiation 提交其一)\n"
+        "1. exit=\"contract-first\"(契约先行解耦):把你对对方的依赖改为"
+        "\"依赖契约中对应端点已发布\",而非\"依赖对方任务完成\";"
+        "在 endpoint 字段填写对方须先在契约中补齐 response_examples 的端点。\n"
+        "2. exit=\"split\"(任务拆分):把你的子任务拆成\"无依赖部分\"与"
+        "\"依赖部分\"两个,在 new_subtasks 数组给出拆分后的新子任务。\n"
+        "3. exit=\"accept\"(接受对方先行):你同意删除自己指向对方的依赖,"
+        "接受对方先执行。\n\n"
+        "请选择最能解除该环路的出口并提交。"
+    )
+
+
+def _parse_negotiation_exit(data: object) -> dict | None:
+    """Normalize a raw negotiation tool reply into an exit dict.
+
+    Args:
+        data (`object`):
+            The raw ``submit_negotiation`` tool input (or None).
+
+    Returns:
+        `dict | None`:
+            ``{"exit", "endpoint", "new_subtasks", "note"}`` when the
+            reply names a valid exit, else None (→ mechanical fallback).
+    """
+    if not isinstance(data, dict):
+        return None
+    ex = data.get("exit")
+    if ex not in ("contract-first", "split", "accept"):
+        return None
+    new_sts = data.get("new_subtasks")
+    return {
+        "exit": ex,
+        "endpoint": str(data.get("endpoint", "") or ""),
+        "new_subtasks": new_sts if isinstance(new_sts, list) else [],
+        "note": str(data.get("note", "") or ""),
+    }
+
+
+def _remove_agent_deps_to_peer(
+    agent_plans_data: dict,
+    actor_agent: str,
+    peer_agent: str,
+) -> int:
+    """Drop ``actor_agent``'s fine-deps that target ``peer_agent``.
+
+    Matching is fuzzy (via :func:`_canonicalize_agent_id`) because
+    ``_fine_deps`` carry whatever agent-id form the LLM emitted.
+
+    Args:
+        agent_plans_data (`dict`):
+            Map of ``agent_id`` → plan dict.
+        actor_agent (`str`):
+            The agent whose outgoing edge is being removed.
+        peer_agent (`str`):
+            The dependency target to strip.
+
+    Returns:
+        `int`:
+            Number of ``_fine_deps`` entries removed.
+    """
+    plan = agent_plans_data.get(actor_agent)
+    if not isinstance(plan, dict):
+        return 0
+    deps = plan.get("_fine_deps", [])
+    if not deps:
+        return 0
+    peer_c = _canonicalize_agent_id(peer_agent)
+    kept: list = []
+    removed = 0
+    for d in deps:
+        dep_on = d.get("depends_on", "") if isinstance(d, dict) else ""
+        dep_agent = dep_on.partition("/")[0] if "/" in dep_on else dep_on
+        if _canonicalize_agent_id(dep_agent) == peer_c:
+            removed += 1
+            continue
+        kept.append(d)
+    if removed:
+        plan["_fine_deps"] = kept
+    return removed
+
+
+def _merge_subtasks(plan: dict, new_subtasks: list) -> int:
+    """Append new (dedup-by-id) subtasks into a plan's subtask list.
+
+    Args:
+        plan (`dict`):
+            The plan dict to extend.
+        new_subtasks (`list`):
+            Candidate subtask dicts.
+
+    Returns:
+        `int`:
+            Number of subtasks actually appended.
+    """
+    if not isinstance(plan, dict) or not isinstance(new_subtasks, list):
+        return 0
+    existing = plan.setdefault("subtasks", [])
+    existing_ids = {
+        s.get("id") for s in existing if isinstance(s, dict)
+    }
+    added = 0
+    for st in new_subtasks:
+        if not isinstance(st, dict):
+            continue
+        if st.get("id") in existing_ids:
+            continue
+        existing.append(st)
+        existing_ids.add(st.get("id"))
+        added += 1
+    return added
+
+
+def _inject_contract_hint(
+    agent_plans_data: dict,
+    peer_agent: str,
+    endpoint: str,
+) -> None:
+    """Annotate the peer's first subtask to publish a contract endpoint.
+
+    Args:
+        agent_plans_data (`dict`):
+            Map of ``agent_id`` → plan dict.
+        peer_agent (`str`):
+            The agent that must publish the endpoint first.
+        endpoint (`str`):
+            The contract endpoint to publish (skipped when empty).
+    """
+    plan = agent_plans_data.get(peer_agent)
+    if not isinstance(plan, dict) or not endpoint:
+        return
+    sts = plan.get("subtasks", [])
+    if sts and isinstance(sts[0], dict):
+        hint = (
+            f"\n[契约先行] 须先在契约中发布端点 {endpoint} "
+            "(补齐 response_examples)供依赖方消费。"
+        )
+        sts[0]["description"] = str(sts[0].get("description", "")) + hint
+
+
+def _apply_negotiation_exit(
+    agent_plans_data: dict,
+    actor_agent: str,
+    peer_agent: str,
+    exit_dict: dict,
+) -> str | None:
+    """Apply one agent's negotiation exit to the plan data in place.
+
+    All three exits share the same cycle-breaking mechanism: the acting
+    agent drops its own outgoing dependency on the peer. Exit-specific
+    extras (subtask split / contract hint) layer on top.
+
+    Args:
+        agent_plans_data (`dict`):
+            Map of ``agent_id`` → plan dict (mutated in place).
+        actor_agent (`str`):
+            The agent whose exit is being applied.
+        peer_agent (`str`):
+            The peer on the other side of the cycle.
+        exit_dict (`dict`):
+            A normalized exit from :func:`_parse_negotiation_exit`.
+
+    Returns:
+        `str | None`:
+            An outcome label (``negotiated-split`` /
+            ``negotiated-contract-first`` / ``negotiated-accept``) when
+            the cycle edge was actually broken, else None.
+    """
+    removed = _remove_agent_deps_to_peer(
+        agent_plans_data, actor_agent, peer_agent,
+    )
+    if removed == 0:
+        # This agent has no outgoing edge to the peer — it cannot be the
+        # one to break the cycle; defer to the peer / mechanical cut.
+        return None
+    ex = exit_dict["exit"]
+    if ex == "split":
+        _merge_subtasks(
+            agent_plans_data.get(actor_agent, {}),
+            exit_dict.get("new_subtasks") or [],
+        )
+        return "negotiated-split"
+    if ex == "contract-first":
+        _inject_contract_hint(
+            agent_plans_data, peer_agent, exit_dict.get("endpoint", ""),
+        )
+        return "negotiated-contract-first"
+    return "negotiated-accept"
+
+
+async def _negotiate_cycles(
+    back_edges: list[tuple[str, str]],
+    agent_plans_data: dict,
+    negotiate_fn,
+    logger_,
+) -> set[tuple[str, str]]:
+    """Run directed negotiation for each detected cycle back-edge.
+
+    For every back-edge the two agents on the cycle are each asked once
+    (peer only if the first agent yields no actionable exit — budget of
+    one round per cycle). The first actionable exit is applied in place;
+    otherwise the edge is left for the mechanical cut fallback.
+
+    Args:
+        back_edges (`list[tuple[str, str]]`):
+            ``(src, dst)`` back-edges (``src`` depends on ``dst``).
+        agent_plans_data (`dict`):
+            Map of ``agent_id`` → plan dict (mutated in place).
+        negotiate_fn (`Callable[[str, str], Awaitable[dict | None]]`):
+            ``async (agent_id, prompt) -> raw exit dict | None``.
+        logger_:
+            Logger for per-cycle outcome lines.
+
+    Returns:
+        `set[tuple[str, str]]`:
+            The back-edges resolved by negotiation (skip mechanical cut).
+    """
+    resolved: set[tuple[str, str]] = set()
+    for src, dst in back_edges:
+        a_actor = _node_agent(src)
+        a_peer = _node_agent(dst)
+        if not a_actor or not a_peer or a_actor == a_peer:
+            # Intra-agent cycle — mechanical cut is fine.
+            continue
+        actor_desc = _node_task_desc(src, agent_plans_data)
+        peer_desc = _node_task_desc(dst, agent_plans_data)
+        outcome: str | None = None
+        for actor, peer, anode, pnode, adesc, pdesc in (
+            (a_actor, a_peer, src, dst, actor_desc, peer_desc),
+            (a_peer, a_actor, dst, src, peer_desc, actor_desc),
+        ):
+            prompt = _build_cycle_negotiation_prompt(
+                anode, pnode, adesc, pdesc, peer,
+            )
+            try:
+                reply = await negotiate_fn(actor, prompt)
+            except Exception as _exc:  # noqa: BLE001
+                logger_.warning(
+                    "[cycle-negotiate] call failed for %s: %r",
+                    actor, _exc,
+                )
+                reply = None
+            exit_dict = _parse_negotiation_exit(reply)
+            if not exit_dict:
+                continue
+            outcome = _apply_negotiation_exit(
+                agent_plans_data, actor, peer, exit_dict,
+            )
+            if outcome:
+                break
+        if outcome:
+            resolved.add((src, dst))
+            logger_.info(
+                "[cycle-negotiate] %s: %s ⟷ %s",
+                outcome, a_actor, a_peer,
+            )
+        else:
+            logger_.info(
+                "[cycle-negotiate] fallback to mechanical cut: %s → %s",
+                src, dst,
+            )
+    return resolved
+
+
 def _passed_reqs_file_set(passed_reqs_snapshot: list[dict]) -> set[str]:
     """Collect all files associated with already-passed requirements.
 
@@ -16586,6 +16974,55 @@ class ContainerOrchestrator:
             )
             return None
 
+        _cycle_neg_tool = _make_cycle_negotiation_tool()
+
+        async def _negotiate_cycle_edge(
+            agent_id: str, prompt: str,
+        ) -> dict | None:
+            """Single-shot cycle-negotiation LLM call → raw exit dict.
+
+            Forces a ``submit_negotiation`` structured tool call
+            (``tool_choice`` pinned) so a qwen drift to natural-language
+            or empty reply cannot end the turn.
+            """
+            try:
+                resp = await client.messages.create(
+                    model=model,
+                    max_tokens=2048,
+                    system=(
+                        "你是团队中的一名 agent,正在就一处循环依赖进行协商。"
+                        "你必须以调用 submit_negotiation 工具的结构化提交结束,"
+                        "不得以自然语言回复或空回复结束。"
+                    ),
+                    tools=[_cycle_neg_tool],
+                    tool_choice={
+                        "type": "tool", "name": "submit_negotiation",
+                    },
+                    messages=[{"role": "user", "content": prompt}],
+                )
+            except Exception as _exc:  # noqa: BLE001
+                logger.warning(
+                    "[cycle-negotiate] %s LLM call failed: %r",
+                    agent_id, _exc,
+                )
+                return None
+            for block in resp.content:
+                if (
+                    getattr(block, "type", "") == "tool_use"
+                    and getattr(block, "name", "") == "submit_negotiation"
+                ):
+                    data = block.input
+                    if isinstance(data, str):
+                        try:
+                            data = json.loads(data)
+                        except Exception:  # noqa: BLE001
+                            return None
+                    return (
+                        _unwrap_tool_input(data)
+                        if isinstance(data, dict) else None
+                    )
+            return None
+
         # Pre-build all-requirements text for Round 4 prompt
         all_reqs_text = "\n".join(
             f"- [{nid}] {r}"
@@ -18146,13 +18583,55 @@ class ContainerOrchestrator:
                     )
                     for src, dst in _back_edges:
                         logger.warning(
-                            "  CYCLE: %s → %s (removed)", src, dst,
+                            "  CYCLE: %s → %s", src, dst,
                         )
-                    # Remove back-edges from agent plans.  [v165] Cut
-                    # BOTH directions of every back-edge so a mutual
-                    # 2-cycle never leaves one peer phantom-blocked (see
+                    # [cycle-negotiate] Throw each cycle back to the two
+                    # agents on it and let them negotiate a collaboration
+                    # exit (contract-first / split / accept) before we
+                    # fall back to mechanically cutting the edge. Only on
+                    # the initial planning round; fix-round task graphs
+                    # are tiny so negotiation is not worth it. Kill-switch
+                    # config["disable_cycle_negotiation"] forces the old
+                    # mechanical-only path (mirrors disable_plan_critique).
+                    _negotiated: set[tuple[str, str]] = set()
+                    _disable_neg = self.config.get(
+                        "disable_cycle_negotiation", False,
+                    )
+                    if is_fix_round:
+                        logger.info(
+                            "[cycle-negotiate] fix-round: "
+                            "mechanical cut only",
+                        )
+                    elif _disable_neg:
+                        logger.info(
+                            "[cycle-negotiate] disabled via kill-switch: "
+                            "mechanical cut only",
+                        )
+                    else:
+                        try:
+                            _negotiated = await _negotiate_cycles(
+                                _back_edges,
+                                agent_plans_data,
+                                _negotiate_cycle_edge,
+                                logger,
+                            )
+                        except Exception as _neg_exc:  # noqa: BLE001
+                            logger.warning(
+                                "[cycle-negotiate] roundtable failed, "
+                                "mechanical cut: %r", _neg_exc,
+                            )
+                    # Mechanically cut only the cycles negotiation did not
+                    # resolve.  [v165] Cut BOTH directions of every
+                    # remaining back-edge so a mutual 2-cycle never leaves
+                    # one peer phantom-blocked (see
                     # _bidirectional_back_edges).
-                    _back_set = _bidirectional_back_edges(_back_edges)
+                    _cut_edges = [
+                        e for e in _back_edges if e not in _negotiated
+                    ]
+                    if not _cut_edges:
+                        _back_set: set[tuple[str, str]] = set()
+                    else:
+                        _back_set = _bidirectional_back_edges(_cut_edges)
                     for aid, plan in agent_plans_data.items():
                         orig = plan.get("_fine_deps", [])
                         if not orig:
