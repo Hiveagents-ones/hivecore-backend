@@ -52,6 +52,12 @@ _ctx_tenant = contextvars.ContextVar("tenant", default=None)
 MINIMAX_API_BASE = "https://api.minimaxi.com"
 MINIMAX_API_KEY = os.environ.get("MINIMAX_API_KEY", "")
 
+# DashScope API base URL and key (loaded from environment).
+DASHSCOPE_API_BASE = os.environ.get(
+    "DASHSCOPE_API_BASE", "https://dashscope.aliyuncs.com",
+)
+DASHSCOPE_API_KEY = os.environ.get("DASHSCOPE_API_KEY", "")
+
 # Video generation polling settings.
 _VIDEO_POLL_INTERVAL = 10  # seconds
 _VIDEO_POLL_TIMEOUT = 600  # 10 minutes max
@@ -93,7 +99,12 @@ class _TokenAuthMiddleware(BaseHTTPMiddleware):
 _VIDEO_MUSIC_TOOLS = {"generate_video", "music_generation"}
 
 
-def _check_and_deduct_sync(tool_name: str, char_count: int = 0) -> None:
+def _check_and_deduct_sync(
+    tool_name: str,
+    char_count: int = 0,
+    provider: str = "minimax",
+    count: int = 1,
+) -> None:
     """Check wallet balance, tier permissions, and deduct cost for a tool call.
 
     Args:
@@ -101,6 +112,10 @@ def _check_and_deduct_sync(tool_name: str, char_count: int = 0) -> None:
             Tool name for pricing lookup (e.g. "text_to_image").
         char_count (`int`):
             Character count for per-char billing (text_to_audio).
+        provider (`str`):
+            Provider name for pricing lookup (e.g. "minimax", "dashscope").
+        count (`int`):
+            Multiplier for per-call billing (e.g. number of images).
 
     Raises:
         ValueError: If insufficient balance or tier restriction.
@@ -130,10 +145,10 @@ def _check_and_deduct_sync(tool_name: str, char_count: int = 0) -> None:
     from src.agentscope.observability._pricing import calculate_multimodal_cost
 
     cost_usd = calculate_multimodal_cost(
-        provider="minimax",
+        provider=provider,
         tool_name=tool_name,
         char_count=char_count,
-    )
+    ) * max(count, 1)
 
     if cost_usd > 0:
         # Check credits balance first
@@ -150,7 +165,7 @@ def _check_and_deduct_sync(tool_name: str, char_count: int = 0) -> None:
             tenant=tenant,
             amount=Decimal(str(cost_usd)),
             execution_round=execution_round,
-            description=f"Multimodal minimax/{tool_name}",
+            description=f"Multimodal {provider}/{tool_name}",
         )
         logger.info(
             f"[MCP Server] Deducted ¥{cost_usd:.6f} for {tool_name} "
@@ -158,11 +173,18 @@ def _check_and_deduct_sync(tool_name: str, char_count: int = 0) -> None:
         )
 
 
-async def _check_and_deduct(tool_name: str, char_count: int = 0) -> None:
+async def _check_and_deduct(
+    tool_name: str,
+    char_count: int = 0,
+    provider: str = "minimax",
+    count: int = 1,
+) -> None:
     """Async wrapper for billing check and deduction."""
     from asgiref.sync import sync_to_async
 
-    await sync_to_async(_check_and_deduct_sync)(tool_name, char_count)
+    await sync_to_async(_check_and_deduct_sync)(
+        tool_name, char_count, provider, count,
+    )
 
 
 def _minimax_headers() -> dict[str, str]:
@@ -190,8 +212,27 @@ mcp = FastMCP(
 )
 
 
+# Aspect ratio → qwen-image size mapping.
+# 来源: https://help.aliyun.com/zh/model-studio/qwen-image-api
+_ASPECT_TO_SIZE = {
+    "1:1": "1328*1328",
+    "16:9": "1664*928",
+    "9:16": "928*1664",
+    "4:3": "1472*1140",
+    "3:4": "1140*1472",
+}
+
+
+def _dashscope_headers() -> dict[str, str]:
+    """Build headers for DashScope API requests."""
+    return {
+        "Authorization": f"Bearer {DASHSCOPE_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+
 @mcp.tool(description=(
-    "Generate images from text prompts using MiniMax AI. "
+    "Generate images from text prompts using Qwen image (DashScope). "
     "Returns a list of image URLs."
 ))
 async def text_to_image(
@@ -203,23 +244,34 @@ async def text_to_image(
 
     Args:
         prompt: Text description of the image to generate.
-        aspect_ratio: Aspect ratio (e.g. "1:1", "16:9", "9:16"). Default "1:1".
-        n: Number of images to generate (1-9). Default 1.
+        aspect_ratio: Aspect ratio ("1:1", "16:9", "9:16", "4:3", "3:4").
+            Default "1:1".
+        n: Number of images to generate (1-6). Default 1.
 
     Returns:
-        JSON string with image URLs.
+        JSON string with the DashScope response containing image URLs
+        (``output.choices[].message.content[].image``).
     """
-    await _check_and_deduct("text_to_image")
+    if not DASHSCOPE_API_KEY:
+        return '{"error": "DASHSCOPE_API_KEY is not configured on the server"}'
 
-    async with httpx.AsyncClient(timeout=120.0) as client:
+    n = max(1, min(n, 6))
+    await _check_and_deduct("text_to_image", provider="dashscope", count=n)
+
+    size = _ASPECT_TO_SIZE.get(aspect_ratio, _ASPECT_TO_SIZE["1:1"])
+    async with httpx.AsyncClient(timeout=300.0) as client:
         resp = await client.post(
-            f"{MINIMAX_API_BASE}/v1/image_generation",
-            headers=_minimax_headers(),
+            f"{DASHSCOPE_API_BASE}/api/v1/services/aigc/"
+            "multimodal-generation/generation",
+            headers=_dashscope_headers(),
             json={
-                "model": "image-01",
-                "prompt": prompt,
-                "aspect_ratio": aspect_ratio,
-                "n": n,
+                "model": os.environ.get("DASHSCOPE_T2I_MODEL", "qwen-image-plus"),
+                "input": {
+                    "messages": [
+                        {"role": "user", "content": [{"text": prompt}]},
+                    ],
+                },
+                "parameters": {"size": size, "n": n, "watermark": False},
             },
         )
         resp.raise_for_status()
@@ -227,8 +279,65 @@ async def text_to_image(
 
 
 @mcp.tool(description=(
-    "Generate a video from a text prompt, optionally with a first frame image. "
-    "This may take several minutes. Returns the video download URL."
+    "Edit an existing image with a text instruction using Qwen image-edit "
+    "(DashScope). Preserves the real content of the input image (background "
+    "replacement, scene composition, style variants, retouching). Use this "
+    "whenever a source image exists, instead of text_to_image which invents "
+    "content from scratch. Returns a list of image URLs."
+))
+async def image_edit(
+    image_url: str,
+    prompt: str,
+    n: int = 1,
+) -> str:
+    """Edit an image based on a text instruction, preserving its subject.
+
+    Args:
+        image_url: Public URL (or data:image base64 URI) of the source image.
+        prompt: Editing instruction describing the desired change.
+        n: Number of output images to generate (1-4). Default 1.
+
+    Returns:
+        JSON string with the DashScope response containing image URLs
+        (``output.choices[].message.content[].image``).
+    """
+    if not DASHSCOPE_API_KEY:
+        return '{"error": "DASHSCOPE_API_KEY is not configured on the server"}'
+
+    n = max(1, min(n, 4))
+    await _check_and_deduct("image_edit", provider="dashscope", count=n)
+
+    # 来源: https://help.aliyun.com/zh/model-studio/qwen-image-edit-api
+    # Synchronous multimodal-generation endpoint; result URLs valid 24h.
+    async with httpx.AsyncClient(timeout=300.0) as client:
+        resp = await client.post(
+            f"{DASHSCOPE_API_BASE}/api/v1/services/aigc/"
+            "multimodal-generation/generation",
+            headers=_dashscope_headers(),
+            json={
+                "model": "qwen-image-edit-plus",
+                "input": {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"image": image_url},
+                                {"text": prompt},
+                            ],
+                        },
+                    ],
+                },
+                "parameters": {"n": n, "watermark": False},
+            },
+        )
+        resp.raise_for_status()
+        return resp.text
+
+
+@mcp.tool(description=(
+    "Generate a video from a text prompt, optionally with a first frame image, "
+    "using Wan (DashScope). This may take several minutes. "
+    "Returns the video download URL."
 ))
 async def generate_video(
     prompt: str,
@@ -238,31 +347,46 @@ async def generate_video(
 
     Args:
         prompt: Text description of the video to generate.
-        first_frame_image: Optional URL of the first frame image.
+        first_frame_image: Optional URL of the first frame image
+            (switches to the image-to-video model).
 
     Returns:
-        JSON string with video URL and status.
+        JSON string with the final task result; the video URL is in
+        ``output.video_url`` when ``output.task_status == "SUCCEEDED"``.
     """
-    await _check_and_deduct("generate_video")
+    if not DASHSCOPE_API_KEY:
+        return '{"error": "DASHSCOPE_API_KEY is not configured on the server"}'
 
-    payload: dict = {"prompt": prompt}
+    await _check_and_deduct("generate_video", provider="dashscope")
+
+    # 来源: https://help.aliyun.com/zh/model-studio/text-to-video-api-reference
+    #       https://help.aliyun.com/zh/model-studio/image-to-video-api-reference
+    payload_input: dict = {"prompt": prompt}
     if first_frame_image:
-        payload["first_frame_image"] = first_frame_image
+        model = os.environ.get("DASHSCOPE_I2V_MODEL", "wan2.6-i2v-flash")
+        payload_input["img_url"] = first_frame_image
+    else:
+        model = os.environ.get("DASHSCOPE_T2V_MODEL", "wan2.7-t2v")
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=60.0) as client:
         resp = await client.post(
-            f"{MINIMAX_API_BASE}/v1/video_generation",
-            headers=_minimax_headers(),
-            json=payload,
+            f"{DASHSCOPE_API_BASE}/api/v1/services/aigc/"
+            "video-generation/video-synthesis",
+            headers={**_dashscope_headers(), "X-DashScope-Async": "enable"},
+            json={
+                "model": model,
+                "input": payload_input,
+                "parameters": {"resolution": "720P"},
+            },
         )
         resp.raise_for_status()
         data = resp.json()
 
-    task_id = data.get("task_id")
+    task_id = (data.get("output") or {}).get("task_id")
     if not task_id:
         return resp.text
 
-    # Poll for completion
+    # Poll for completion (PENDING → RUNNING → SUCCEEDED/FAILED)
     elapsed = 0
     async with httpx.AsyncClient(timeout=30.0) as client:
         while elapsed < _VIDEO_POLL_TIMEOUT:
@@ -270,51 +394,53 @@ async def generate_video(
             elapsed += _VIDEO_POLL_INTERVAL
 
             poll_resp = await client.get(
-                f"{MINIMAX_API_BASE}/v1/query/video_generation",
-                params={"task_id": task_id},
-                headers=_minimax_headers(),
+                f"{DASHSCOPE_API_BASE}/api/v1/tasks/{task_id}",
+                headers=_dashscope_headers(),
             )
             poll_resp.raise_for_status()
             poll_data = poll_resp.json()
 
-            status = poll_data.get("status", "")
-            if status in ("completed", "success", "Finished"):
-                return poll_resp.text
-            if status in ("failed", "error"):
+            status = (poll_data.get("output") or {}).get("task_status", "")
+            if status in ("SUCCEEDED", "FAILED", "CANCELED", "UNKNOWN"):
                 return poll_resp.text
 
     return '{"error": "Video generation timed out"}'
 
 
 @mcp.tool(description=(
-    "Convert text to speech audio using MiniMax AI. "
-    "Returns an audio file URL or base64 data."
+    "Convert text to speech audio using Qwen TTS (DashScope). "
+    "Returns an audio file URL (valid 24h)."
 ))
 async def text_to_audio(
     text: str,
-    voice_id: str = "male-qn-qingse",
-    speed: float = 1.0,
+    voice: str = "Cherry",
 ) -> str:
     """Convert text to speech.
 
     Args:
         text: The text to convert to speech.
-        voice_id: Voice ID to use. Default "male-qn-qingse".
-        speed: Speech speed multiplier (0.5-2.0). Default 1.0.
+        voice: Voice name (e.g. "Cherry"). Default "Cherry".
 
     Returns:
-        JSON string with audio data or URL.
+        JSON string with the DashScope response; the audio URL is in
+        ``output.audio.url``.
     """
-    await _check_and_deduct("text_to_audio", char_count=len(text))
+    if not DASHSCOPE_API_KEY:
+        return '{"error": "DASHSCOPE_API_KEY is not configured on the server"}'
 
+    await _check_and_deduct(
+        "text_to_audio", char_count=len(text), provider="dashscope",
+    )
+
+    # 来源: https://help.aliyun.com/zh/model-studio/qwen-tts
     async with httpx.AsyncClient(timeout=120.0) as client:
         resp = await client.post(
-            f"{MINIMAX_API_BASE}/v1/t2a_v2",
-            headers=_minimax_headers(),
+            f"{DASHSCOPE_API_BASE}/api/v1/services/aigc/"
+            "multimodal-generation/generation",
+            headers=_dashscope_headers(),
             json={
-                "model": "speech-02-hd",
-                "text": text,
-                "voice_setting": {"voice_id": voice_id, "speed": speed},
+                "model": os.environ.get("DASHSCOPE_TTS_MODEL", "qwen3-tts-flash"),
+                "input": {"text": text, "voice": voice},
             },
         )
         resp.raise_for_status()
@@ -408,9 +534,15 @@ if __name__ == "__main__":
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
     )
 
-    if not MINIMAX_API_KEY:
-        logger.error("MINIMAX_API_KEY environment variable is not set")
+    if not DASHSCOPE_API_KEY:
+        logger.error("DASHSCOPE_API_KEY environment variable is not set")
         sys.exit(1)
+
+    if not MINIMAX_API_KEY:
+        logger.warning(
+            "MINIMAX_API_KEY is not set — music_generation / voice_clone "
+            "will be unavailable"
+        )
 
     host = os.environ.get("MCP_SERVER_HOST", "127.0.0.1")
     port = int(os.environ.get("MCP_SERVER_PORT", "9100"))

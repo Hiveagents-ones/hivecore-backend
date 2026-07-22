@@ -232,6 +232,10 @@ SECTION_MULTIMODAL = """\
 
 - **图片生成** → `mcp__multimodal__text_to_image(prompt, size="1200x630")`
   适用场景：OG image / 分享卡片 / hero 图 / banner / 头像 / 封面
+- **图片编辑（基于已有图）** → `mcp__multimodal__image_edit(image_url, prompt, n)`
+  适用场景：已有真实素材图（如 references 目录中用户上传的图片），需要
+  换背景 / 场景合成 / 风格变体。image_url 须是公网可访问 URL 或
+  data:image base64
 - **视频生成** → `mcp__multimodal__generate_video(prompt, duration)`
   适用场景：落地页背景动画 / 产品演示
 - **音频 / TTS** → `mcp__multimodal__text_to_audio(text, voice)`
@@ -242,7 +246,9 @@ SECTION_MULTIMODAL = """\
 - ❌ 生成纯色 / 1x1 占位也不要走模型，直接写 SVG 文本
 
 **选择原则**：
-- 需要**真实图像内容**（如实际产品渲染图、背景图）→ `mcp__multimodal__text_to_image`
+- **已有真实素材图** → 用 `mcp__multimodal__image_edit` 在原图基础上编辑，
+  **禁止**用 text_to_image 凭空重造已存在的实物——生成结果与真实素材不符
+- 需要**真实图像内容**且无原图（如背景图、氛围图）→ `mcp__multimodal__text_to_image`
 - 需要**占位 / 图标 / 简单几何**（如 favicon、按钮图标、分割线）→ 用 SVG heredoc 直接写
 - 已有设计稿 PNG → 直接 `cp` 到 `public/`，不重新生成
 """

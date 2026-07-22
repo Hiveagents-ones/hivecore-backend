@@ -122,6 +122,11 @@ _MULTIMODAL_PRICING: Dict[str, Dict[str, Any]] = {
     "minimax/text_to_audio": {"unit": "per_1k_chars", "cost": 0.014},
     "minimax/music_generation": {"unit": "call", "cost": 0.35},
     "minimax/voice_clone": {"unit": "call", "cost": 0.07},
+    # DashScope multimodal tools (CNY)
+    "dashscope/image_edit": {"unit": "call", "cost": 0.42},
+    "dashscope/text_to_image": {"unit": "call", "cost": 0.21},
+    "dashscope/generate_video": {"unit": "call", "cost": 2.80},
+    "dashscope/text_to_audio": {"unit": "per_1k_chars", "cost": 0.014},
 }
 
 
