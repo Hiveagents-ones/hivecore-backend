@@ -80,21 +80,32 @@ if [ -f package.json ] && command -v node >/dev/null 2>&1; then
 fi
 
 # 2) service health + contract paths ----------------------------------
+# When the contract has no paths yet (api_spec.json missing, or present but
+# empty — the v169 R1 case where /verify only published the contract at
+# 21:50, so earlier gates saw an empty spec and the curl loop iterated zero
+# times → trivial pass with NO health probe), we must NOT trivially pass.
+# Fall back to an import-smoke-only + root health check and emit a WARNING,
+# so an unlistening service is still caught while routes are unknown.
 PORT="${MY_SERVICE_PORT:-}"
 if [ -z "$PORT" ]; then
   echo "GATE SKIP: MY_SERVICE_PORT unset — cannot probe service"
   exit 0
 fi
 SPEC=/workspace/shared/contracts/api_spec.json
-if [ ! -f "$SPEC" ]; then
-  echo "GATE SKIP: no api_spec.json — probing root only"
-  rc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://localhost:$PORT/" || echo 000)
+PATHS=""
+if [ -f "$SPEC" ]; then
+  PATHS=$(jq -r 'if type == "array" then .[].path else (.paths // {}) | keys[] end' "$SPEC" 2>/dev/null)
+fi
+if [ -z "$PATHS" ]; then
+  echo "[gate] WARNING: no contract paths — curl loop skipped, import+health only"
+  rc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://localhost:$PORT/")
+  rc=${rc:-000}
   echo "GET / -> $rc"
-  [ "$rc" = "000" ] && { echo "COMPLETION-GATE FAILED: service not listening on $PORT"; exit 1; }
+  case "$rc" in 000|"") echo "COMPLETION-GATE FAILED: service not listening on $PORT"; exit 1 ;; esac
   echo "COMPLETION-GATE PASSED"; exit 0
 fi
 fail=0
-for p in $(jq -r 'if type == "array" then .[].path else (.paths // {}) | keys[] end' "$SPEC" 2>/dev/null); do
+for p in $PATHS; do
   rc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://localhost:$PORT$p" || echo 000)
   echo "$p -> $rc"
   case "$rc" in

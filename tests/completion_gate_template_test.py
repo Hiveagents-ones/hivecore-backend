@@ -10,8 +10,11 @@ Verifies the mechanism-layer contract:
 - the orchestrator stamps the template's gate onto a dispatched
   subtask's metadata.completion_gate, and only for code roles.
 """
+import http.server
 import shutil
+import socket
 import subprocess
+import threading
 
 import pytest
 
@@ -19,6 +22,35 @@ from orchestration.agent_templates import (
     get_completion_gate,
     list_templates,
 )
+
+
+def _run_gate(template: str, cwd, env_extra: dict) -> subprocess.CompletedProcess:
+    """Run a template's completion-gate shell in ``cwd`` with extra env."""
+    import os
+
+    env = dict(os.environ)
+    env.update(env_extra)
+    return subprocess.run(
+        ["bash", "-c", get_completion_gate(template)],
+        cwd=str(cwd), env=env, text=True, capture_output=True,
+    )
+
+
+class _OKHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *a, **k):  # silence request logging
+        pass
+
+
+def _serving_port() -> tuple[int, "http.server.HTTPServer"]:
+    """Start a throwaway HTTP server on a free port; return (port, server)."""
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _OKHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return port, srv
 
 
 def test_code_templates_declare_gate():
@@ -95,6 +127,51 @@ def test_orchestrator_stamps_gate_onto_code_subtask_metadata():
     assert "completion_gate" in build_meta("fe-1")
     # design role gets no gate → key absent.
     assert "completion_gate" not in build_meta("ux-1")
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash unavailable")
+def test_backend_gate_empty_contract_degrades_but_probes(tmp_path):
+    # No api_spec.json (the v169 R1 case: contract published late, so the
+    # gate sees no paths). The curl loop must be skipped with a WARNING,
+    # but a live root probe must still pass — not a trivial zero-iteration
+    # pass. A live server → rc=0.
+    port, srv = _serving_port()
+    try:
+        proc = _run_gate(
+            "code-backend", tmp_path, {"MY_SERVICE_PORT": str(port)},
+        )
+    finally:
+        srv.shutdown()
+    assert "no contract paths" in proc.stdout
+    assert "WARNING" in proc.stdout
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash unavailable")
+def test_backend_gate_empty_contract_still_catches_dead_service(tmp_path):
+    # Empty contract must NOT trivially pass: with no service listening the
+    # root health probe returns 000 → gate fails.
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        dead_port = s.getsockname()[1]  # closed as soon as the with exits
+    proc = _run_gate(
+        "code-backend", tmp_path, {"MY_SERVICE_PORT": str(dead_port)},
+    )
+    assert "WARNING" in proc.stdout
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash unavailable")
+def test_frontend_gate_no_build_script_degrades(tmp_path):
+    # package.json without a build script must degrade to a WARNING + pass
+    # instead of hard-failing on `npm run build`.
+    (tmp_path / "package.json").write_text(
+        '{"name": "x", "scripts": {"dev": "vite"}}', encoding="utf-8",
+    )
+    proc = _run_gate("code-frontend", tmp_path, {})  # MY_SERVICE_PORT unset
+    assert "no build script" in proc.stdout
+    assert "WARNING" in proc.stdout
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_orchestrator_injection_present_in_source():

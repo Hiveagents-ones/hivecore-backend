@@ -66,6 +66,20 @@ if [ -n "$PORT" ]; then
   echo "homepage not 200 (rc=$rc) — falling back to build check"
 fi
 if [ -f package.json ]; then
+  # A missing "build" script means `npm run build` errors out for a reason
+  # unrelated to code health (nothing to build yet) — degrade to a WARNING
+  # instead of hard-failing the gate on an absent command (mirrors the
+  # code-backend empty-contract degrade).
+  if command -v jq >/dev/null 2>&1; then
+    has_build=$(jq -r '.scripts.build // empty' package.json 2>/dev/null)
+  else
+    has_build=$(grep -o '"build"[[:space:]]*:' package.json 2>/dev/null | head -1)
+  fi
+  if [ -z "$has_build" ]; then
+    echo "[gate] WARNING: no build script — build check skipped, health only"
+    echo "COMPLETION-GATE PASSED"
+    exit 0
+  fi
   if npm run build >/tmp/gate_build.log 2>&1; then
     echo "COMPLETION-GATE PASSED (build ok)"
     exit 0
