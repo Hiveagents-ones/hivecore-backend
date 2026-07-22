@@ -36,7 +36,9 @@ def test_cycle_removal_calls_bidirectional_helper():
     # not the old single-direction ``set(_back_edges)``.
     from orchestration import container_orchestrator as co
     src = inspect.getsource(co)
-    assert "_back_set = _bidirectional_back_edges(_back_edges)" in src
+    # After cycle-negotiation landed, only un-negotiated cycles reach the
+    # mechanical cut, so the helper now consumes ``_cut_edges``.
+    assert "_back_set = _bidirectional_back_edges(_cut_edges)" in src
 
 
 # ── Problem 7b: stall watchdog threshold ──────────────────────────────
