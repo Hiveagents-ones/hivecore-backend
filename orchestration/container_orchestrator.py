@@ -3129,6 +3129,30 @@ class ContainerSSEBridge:
             "status": "running",
         })
 
+    def on_worktree_updated(
+        self, files: int, additions: int, deletions: int,
+    ) -> None:
+        """Emit a lightweight worktree live-snapshot summary event.
+
+        Published whenever the in-round live patch collector uploads a
+        fresh snapshot. Carries only aggregate numbers — the diff body
+        stays in OSS and is served through the round ``patch`` endpoint.
+
+        Args:
+            files (`int`):
+                Number of files changed in the snapshot.
+            additions (`int`):
+                Total added lines across the snapshot.
+            deletions (`int`):
+                Total deleted lines across the snapshot.
+        """
+        self._publish("worktree_updated", {
+            "execution_round_id": self.execution_round_id,
+            "files": files,
+            "additions": additions,
+            "deletions": deletions,
+        })
+
     def on_round_completed(
         self,
         round_number: int,
@@ -8138,6 +8162,7 @@ class ContainerOrchestrator:
         }
 
         self.sse.on_execution_started()
+        self._start_live_patch_collector()
 
         try:
             # Continuous Roundtable state: track whether agents are
@@ -8899,6 +8924,7 @@ class ContainerOrchestrator:
             self.sse.on_execution_failed(str(exc))
 
         finally:
+            self._stop_live_patch_collector()
             # B.7b followthrough: surface skill_install_report on the
             # final_result so it lands in OSS final_result.json and is
             # readable by the orchestrator-callback handler. Per-round
@@ -22661,6 +22687,97 @@ class ContainerOrchestrator:
 
         logger.info("Uploaded %d files to storage", len(s3_keys))
         return s3_keys, file_details
+
+    # ------------------------------------------------------------------
+    # Live worktree snapshot (in-round patch collection)
+
+    def _live_patch_key(self) -> str:
+        """OSS key of the in-round live patch snapshot (fixed, overwritten).
+
+        Returns:
+            `str`:
+                The stable storage key the live collector overwrites on
+                every changed snapshot. The backend ``patch`` endpoint
+                falls back to this key while the round is still running.
+        """
+        return (
+            f"deliveries/{self.tenant_id}/{self.project_id}/"
+            f"{self.execution_round_id}/logs/round_patch_live.diff"
+        )
+
+    def _start_live_patch_collector(self, interval_seconds: int = 30) -> None:
+        """Start the background live worktree snapshot collector thread.
+
+        Every ``interval_seconds`` the daemon thread renders the round
+        patch from the merged workspace, uploads it to the fixed live
+        key when its content hash changed, and emits a
+        ``worktree_updated`` summary event. Any per-iteration failure
+        is logged and swallowed — the collector must never affect the
+        orchestration loop. No-op when already started.
+
+        Args:
+            interval_seconds (`int`, optional):
+                Sampling interval between snapshots. Defaults to 30.
+        """
+        import threading
+
+        if getattr(self, "_live_patch_thread", None) is not None:
+            return
+        self._live_patch_stop = threading.Event()
+        self._live_patch_thread = threading.Thread(
+            target=self._live_patch_loop,
+            args=(interval_seconds,),
+            name="live-patch-collector",
+            daemon=True,
+        )
+        self._live_patch_thread.start()
+        logger.info("[live_patch] collector started (interval=%ss)", interval_seconds)
+
+    def _stop_live_patch_collector(self) -> None:
+        """Signal the live patch collector to stop; never blocks long."""
+        stop = getattr(self, "_live_patch_stop", None)
+        if stop is not None:
+            stop.set()
+        thread = getattr(self, "_live_patch_thread", None)
+        if thread is not None:
+            thread.join(timeout=5)
+            self._live_patch_thread = None
+
+    def _live_patch_loop(self, interval_seconds: int) -> None:
+        """Body of the live patch collector thread (see start method)."""
+        import hashlib
+
+        last_hash = ""
+        while not self._live_patch_stop.wait(interval_seconds):
+            try:
+                from orchestration._git_change_collector import (
+                    collect_git_changes,
+                    render_round_patch,
+                )
+
+                patch_text = render_round_patch(self.workspace.repo_dir)
+                if not patch_text:
+                    continue
+                content_hash = hashlib.sha256(
+                    patch_text.encode("utf-8")
+                ).hexdigest()
+                if content_hash == last_hash:
+                    continue
+                if not _upload_bytes(
+                    self._live_patch_key(),
+                    patch_text.encode("utf-8"),
+                    "text/plain",
+                ):
+                    continue
+                last_hash = content_hash
+                changes = collect_git_changes(self.workspace.repo_dir)
+                self.sse.on_worktree_updated(
+                    files=len(changes),
+                    additions=sum(c.get("additions", 0) for c in changes.values()),
+                    deletions=sum(c.get("deletions", 0) for c in changes.values()),
+                )
+            except Exception as exc:
+                logger.warning("[live_patch] snapshot failed (non-fatal): %s", exc)
 
     def _enrich_file_details_with_git(
         self,

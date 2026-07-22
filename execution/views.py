@@ -330,26 +330,49 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         GET /api/v1/execution/rounds/{id}/patch/
 
         Reads the patch text from OSS using the key stored in
-        ``ExecutionRound.ecs_context["patch_s3_key"]``. Returns 404 when
-        the key is missing (older rounds without a patch) or the OSS
-        read fails.
+        ``ExecutionRound.ecs_context["patch_s3_key"]``. While the round
+        has no final patch yet (typically: still running), falls back to
+        the in-round live snapshot the container overwrites at
+        ``.../logs/round_patch_live.diff`` and marks the response with
+        ``"live": true``. Live reads are cached for 15 seconds per round
+        so concurrent viewers don't fan out into repeated OSS reads.
+        Returns 404 when neither key yields a patch.
         """
+        from django.core.cache import cache
+
         round_obj = self.get_object()
         ecs_context = round_obj.ecs_context or {}
         patch_s3_key = ecs_context.get("patch_s3_key")
-        if not patch_s3_key:
-            return Response({"detail": "no patch"}, status=status.HTTP_404_NOT_FOUND)
 
-        try:
-            patch_text = _read_patch_text(patch_s3_key)
-        except Exception as exc:
-            logger.warning(
-                "[ExecutionRoundViewSet.patch] failed to read patch for round=%s: %s",
-                round_obj.id, exc,
-            )
-            return Response({"detail": "no patch"}, status=status.HTTP_404_NOT_FOUND)
+        if patch_s3_key:
+            try:
+                patch_text = _read_patch_text(patch_s3_key)
+            except Exception as exc:
+                logger.warning(
+                    "[ExecutionRoundViewSet.patch] failed to read patch for round=%s: %s",
+                    round_obj.id, exc,
+                )
+                return Response({"detail": "no patch"}, status=status.HTTP_404_NOT_FOUND)
+            return Response({"patch": patch_text, "live": False})
 
-        return Response({"patch": patch_text})
+        # No final patch yet — try the live in-round snapshot (key layout
+        # mirrors ContainerOrchestrator._live_patch_key).
+        live_key = (
+            f"deliveries/{round_obj.tenant_id}/{round_obj.project_id}/"
+            f"{round_obj.id}/logs/round_patch_live.diff"
+        )
+        cache_key = f"round_patch_live:{round_obj.id}"
+        patch_text = cache.get(cache_key)
+        if patch_text is None:
+            try:
+                patch_text = _read_patch_text(live_key)
+            except Exception:
+                # Missing live object is the normal state before the first
+                # snapshot; not worth a warning.
+                return Response({"detail": "no patch"}, status=status.HTTP_404_NOT_FOUND)
+            cache.set(cache_key, patch_text, 15)
+
+        return Response({"patch": patch_text, "live": True})
 
     @extend_schema(tags=["执行"], summary="执行日志")
     @action(detail=True, methods=['get'])

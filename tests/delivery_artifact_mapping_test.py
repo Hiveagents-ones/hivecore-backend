@@ -65,7 +65,75 @@ def test_patch_action_returns_text_when_key_present():
         response = view.patch(drf_request, pk=str(er.id))
 
     assert response.status_code == 200
-    assert response.data == {"patch": "diff --git a b"}
+    assert response.data == {"patch": "diff --git a b", "live": False}
+
+
+def _make_patch_view(user, tenant, er):
+    """Build an ExecutionRoundViewSet wired for a direct .patch() call."""
+    factory = APIRequestFactory()
+    request = factory.get(f"/api/v1/execution/rounds/{er.id}/patch/")
+    request.user = user
+    request.tenant = tenant
+    view = ExecutionRoundViewSet()
+    drf_request = Request(request)
+    drf_request.user = user
+    drf_request.tenant = tenant
+    view.request = drf_request
+    view.kwargs = {"pk": str(er.id)}
+    view.format_kwarg = None
+    return view, drf_request
+
+
+@pytest.mark.django_db
+def test_patch_action_falls_back_to_live_snapshot_when_no_final_key():
+    from django.core.cache import cache
+    from tenants.models import Tenant
+    cache.clear()
+    User = get_user_model()
+    u = User.objects.create(username="u-patch-live", password="x")
+    t = Tenant.objects.create(name="t", slug="patch-live-t")
+    p = Project.objects.create(name="p", tenant=t)
+    er = ExecutionRound.objects.create(
+        tenant=t, project=p, round_number=1, requirement_text="r", status="running",
+    )
+    view, drf_request = _make_patch_view(u, t, er)
+
+    with mock.patch(
+        "execution.views._read_patch_text", return_value="live diff",
+    ) as read_mock:
+        response = view.patch(drf_request, pk=str(er.id))
+
+    assert response.status_code == 200
+    assert response.data == {"patch": "live diff", "live": True}
+    read_mock.assert_called_once_with(
+        f"deliveries/{t.id}/{p.id}/{er.id}/logs/round_patch_live.diff"
+    )
+
+
+@pytest.mark.django_db
+def test_patch_action_live_snapshot_read_is_cached():
+    from django.core.cache import cache
+    from tenants.models import Tenant
+    cache.clear()
+    User = get_user_model()
+    u = User.objects.create(username="u-patch-live2", password="x")
+    t = Tenant.objects.create(name="t", slug="patch-live-t2")
+    p = Project.objects.create(name="p", tenant=t)
+    er = ExecutionRound.objects.create(
+        tenant=t, project=p, round_number=1, requirement_text="r", status="running",
+    )
+    view, drf_request = _make_patch_view(u, t, er)
+
+    with mock.patch(
+        "execution.views._read_patch_text", return_value="live diff",
+    ) as read_mock:
+        first = view.patch(drf_request, pk=str(er.id))
+        second = view.patch(drf_request, pk=str(er.id))
+
+    assert first.status_code == second.status_code == 200
+    assert second.data == {"patch": "live diff", "live": True}
+    # Second call within the 15s window is served from cache — one OSS read.
+    assert read_mock.call_count == 1
 
 
 @pytest.mark.django_db
