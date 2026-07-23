@@ -28,6 +28,7 @@ PLAN_GUIDANCE = """\
 
 from ._base import (
     SECTION_GIT,
+    SECTION_MULTIMODAL,
     SECTION_NETWORK,
     SECTION_PEER_COMM,
     SECTION_PLAN_CRITIQUE,
@@ -208,6 +209,7 @@ CLAUDE_MD = """\
 endpoint 直接对应一个 acceptance fail req,严重影响 score。
 
 {network}
+{multimodal}
 {service_mgmt}
 {reflection}
 {workflow}
@@ -216,6 +218,8 @@ endpoint 直接对应一个 acceptance fail req,严重影响 score。
 {plan_critique}
 """.replace(
     "{network}", SECTION_NETWORK,
+).replace(
+    "{multimodal}", SECTION_MULTIMODAL,
 ).replace(
     "{service_mgmt}", SECTION_SERVICE_MGMT,
 ).replace(
