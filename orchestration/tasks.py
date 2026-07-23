@@ -1416,49 +1416,9 @@ async def _launch_orchestrator_eci(
         # Override with ECI_AGENT_IMAGE env var only if a dedicated
         # lighter agent image is available.
         agent_image = os.environ.get("ECI_AGENT_IMAGE", "")
-        # Per-project LLM override: when Project.llm_config provides
-        # values, they take precedence over the worker-process env.
-        # Without this, a project switching to e.g. vapeur claude-sonnet-4-6
-        # gets the right anthropic_*_url/key (via ORCHESTRATOR_CONFIG_B64)
-        # but agent containers still receive backend env's
-        # SANDBOX_CLAUDE_CODE_MODEL=qwen3.5-plus and SANDBOX_ANTHROPIC_*,
-        # so claude-code CLI sends model=qwen3.5-plus to vapeur and gets
-        # 403 permission_error for every call (silently 0-char output).
-        _proj_llm = config.get("llm_config", {}) or {}
-        agent_base_env = {
-            "ANTHROPIC_API_KEY": (
-                _proj_llm.get("anthropic_api_key")
-                or env_dict.get("ANTHROPIC_API_KEY")
-                or os.environ.get("ANTHROPIC_API_KEY", "")
-            ),
-            "ANTHROPIC_BASE_URL": (
-                _proj_llm.get("anthropic_base_url")
-                or env_dict.get("ANTHROPIC_BASE_URL")
-                or os.environ.get("ANTHROPIC_BASE_URL", "")
-            ),
-            "ANTHROPIC_AUTH_TOKEN": (
-                _proj_llm.get("anthropic_auth_token")
-                or env_dict.get("ANTHROPIC_AUTH_TOKEN")
-                or os.environ.get("ANTHROPIC_AUTH_TOKEN", "")
-            ),
-        }
-        agent_base_env["CLAUDE_CODE_MODEL"] = (
-            _proj_llm.get("model")
-            or os.environ.get("SANDBOX_CLAUDE_CODE_MODEL", "")
+        agent_base_env = _build_agent_base_env(
+            env_dict, config.get("llm_config", {}) or {},
         )
-        agent_base_env["CLAUDE_CODE_MAX_TURNS"] = "0"
-        agent_base_env["CLAUDE_CODE_TASK_TIMEOUT"] = os.environ.get(
-            "CLAUDE_CODE_TASK_TIMEOUT", "",
-        )
-        agent_base_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
-        # Cap Node.js heap to 4 GB so bundler runs (vite/webpack/rollup)
-        # don't swing wildly into OOM; leaves the rest of the 8 GiB for
-        # native fs/io and child processes. Language-agnostic: Python/
-        # Go/etc. ignore this env var.
-        agent_base_env["NODE_OPTIONS"] = "--max-old-space-size=4096"
-        # Share CODE_BUNDLE_URL so agent containers can hot-update too
-        if env_dict.get("CODE_BUNDLE_URL"):
-            agent_base_env["CODE_BUNDLE_URL"] = env_dict["CODE_BUNDLE_URL"]
 
         mc = build_multi_container_group(
             agent_configs=agent_configs_list,
@@ -3781,6 +3741,77 @@ def _build_agent_config(
     config["role"] = role
     config["system_prompt"] = _get_agent_prompt(role, requirement)
     return config
+
+
+def _build_agent_base_env(
+    env_dict: dict,
+    llm_config: dict,
+) -> dict[str, str]:
+    """Build the base env vars shared by all agent sidecar containers.
+
+    Per-project LLM overrides: when ``Project.llm_config`` provides
+    values, they take precedence over the worker-process env.  Without
+    this, a project switching to e.g. vapeur claude-sonnet-4-6 gets the
+    right anthropic_*_url/key (via ORCHESTRATOR_CONFIG_B64) but agent
+    containers still receive backend env's
+    SANDBOX_CLAUDE_CODE_MODEL=qwen3.5-plus and SANDBOX_ANTHROPIC_*, so
+    claude-code CLI sends model=qwen3.5-plus to vapeur and gets 403
+    permission_error for every call (silently 0-char output).
+
+    Args:
+        env_dict (`dict`):
+            The orchestrator container's env var map (already includes
+            CODE_BUNDLE_URL / MCP_CONFIG when configured).
+        llm_config (`dict`):
+            Per-project LLM override config (``Project.llm_config``).
+
+    Returns:
+        `dict[str, str]`:
+            Env vars to inject into every agent sidecar container.
+    """
+    agent_base_env = {
+        "ANTHROPIC_API_KEY": (
+            llm_config.get("anthropic_api_key")
+            or env_dict.get("ANTHROPIC_API_KEY")
+            or os.environ.get("ANTHROPIC_API_KEY", "")
+        ),
+        "ANTHROPIC_BASE_URL": (
+            llm_config.get("anthropic_base_url")
+            or env_dict.get("ANTHROPIC_BASE_URL")
+            or os.environ.get("ANTHROPIC_BASE_URL", "")
+        ),
+        "ANTHROPIC_AUTH_TOKEN": (
+            llm_config.get("anthropic_auth_token")
+            or env_dict.get("ANTHROPIC_AUTH_TOKEN")
+            or os.environ.get("ANTHROPIC_AUTH_TOKEN", "")
+        ),
+    }
+    agent_base_env["CLAUDE_CODE_MODEL"] = (
+        llm_config.get("model")
+        or os.environ.get("SANDBOX_CLAUDE_CODE_MODEL", "")
+    )
+    agent_base_env["CLAUDE_CODE_MAX_TURNS"] = "0"
+    agent_base_env["CLAUDE_CODE_TASK_TIMEOUT"] = os.environ.get(
+        "CLAUDE_CODE_TASK_TIMEOUT", "",
+    )
+    agent_base_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    # Cap Node.js heap to 4 GB so bundler runs (vite/webpack/rollup)
+    # don't swing wildly into OOM; leaves the rest of the 8 GiB for
+    # native fs/io and child processes. Language-agnostic: Python/
+    # Go/etc. ignore this env var.
+    agent_base_env["NODE_OPTIONS"] = "--max-old-space-size=4096"
+    # Share CODE_BUNDLE_URL so agent containers can hot-update too
+    if env_dict.get("CODE_BUNDLE_URL"):
+        agent_base_env["CODE_BUNDLE_URL"] = env_dict["CODE_BUNDLE_URL"]
+    # MCP servers (multimodal image/video/audio, metaso search) must
+    # reach agent sidecars, not just the orchestrator: the sidecar's
+    # ClaudeRunner._build_mcp_config reads MCP_CONFIG from its own
+    # container env and merges it into --mcp-config for every task
+    # run.  Without this, agents see no mcp__multimodal__* tools and
+    # fall back to placeholder assets.
+    if env_dict.get("MCP_CONFIG"):
+        agent_base_env["MCP_CONFIG"] = env_dict["MCP_CONFIG"]
+    return agent_base_env
 
 
 def _build_mcp_config(execution_round_id: str = "") -> str:
