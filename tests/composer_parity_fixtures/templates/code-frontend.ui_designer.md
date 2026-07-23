@@ -181,6 +181,10 @@ console error 不修 → ux 直接 0 分,**无法挽救**。
 
 - **图片生成** → `mcp__multimodal__text_to_image(prompt, size="1200x630")`
   适用场景：OG image / 分享卡片 / hero 图 / banner / 头像 / 封面
+- **图片编辑（基于已有图）** → `mcp__multimodal__image_edit(image_url, prompt, n)`
+  适用场景：已有真实素材图（如 references 目录中用户上传的图片），需要
+  换背景 / 场景合成 / 风格变体。image_url 须是公网可访问 URL 或
+  data:image base64
 - **视频生成** → `mcp__multimodal__generate_video(prompt, duration)`
   适用场景：落地页背景动画 / 产品演示
 - **音频 / TTS** → `mcp__multimodal__text_to_audio(text, voice)`
@@ -191,9 +195,22 @@ console error 不修 → ux 直接 0 分,**无法挽救**。
 - ❌ 生成纯色 / 1x1 占位也不要走模型，直接写 SVG 文本
 
 **选择原则**：
-- 需要**真实图像内容**（如实际产品渲染图、背景图）→ `mcp__multimodal__text_to_image`
-- 需要**占位 / 图标 / 简单几何**（如 favicon、按钮图标、分割线）→ 用 SVG heredoc 直接写
+- **已有真实素材图** → 用 `mcp__multimodal__image_edit` 在原图基础上编辑，
+  **禁止**用 text_to_image 凭空重造已存在的实物——生成结果与真实素材不符
+- 需要**真实图像内容**且无原图（如背景图、氛围图）→ `mcp__multimodal__text_to_image`
+- SVG heredoc **仅限装饰性元素**：favicon、按钮图标、分割线、简单几何图形
 - 已有设计稿 PNG → 直接 `cp` 到 `public/`，不重新生成
+
+**硬性规则（内容图不得占位）**：需求或验收标准要求配图/hero 图/产品图/氛围图等
+**内容图**时，必须用上述生成工具产出真实位图并落到项目资源目录（如 `public/images/`），
+再从代码引用。**禁止**用 CSS 渐变、emoji、SVG 图形或"后续人工替换"的占位符充当内容图——
+这类交付会被验收判定为需求未完成。生成失败时重试换 prompt，而不是回退占位。
+
+**硬性规则（用户素材是唯一事实源）**：`/workspace/shared/references/` 存在用户上传的
+素材图时，产品/内容数据**必须以这些素材为准**（先读 `_index.md` 清单）：产品名称、种类、
+数量都要与素材一一对应，**禁止虚构不存在的替代产品**。场景套图必须以对应素材图为底、
+用 `mcp__multimodal__image_edit` 合成。**禁止**从 Unsplash/picsum 等外部图库下载图片
+充当产品图或场景图——容器网络不可达且与真实产品不符。
 
 ## 自省与经验共享
 
