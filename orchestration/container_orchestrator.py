@@ -6996,11 +6996,62 @@ class ContainerOrchestrator:
             )
             return profile, None
 
+        def _build_team_selector_model():
+            """Build a callable model for TeamSelector._call_model.
+
+            Contract (来源: src/hivecore_core/aa/_team_selector.py:510-559):
+            ``model(messages, **kwargs)`` where messages may contain a
+            ``system`` role entry; returns an object with ``.text``.
+            Without this wiring ``_analyze_dependencies`` silently falls
+            back to heuristics (0 edges → task graph loses all ordering).
+            """
+            from orchestration._coupling_estimator import _llm_client_and_model
+
+            client, model_name = _llm_client_and_model()
+
+            class _Resp:
+                def __init__(self, text: str) -> None:
+                    self.text = text
+
+            def _model(messages: list, **kwargs):
+                system = "\n".join(
+                    m.get("content", "") for m in messages
+                    if m.get("role") == "system"
+                ) or None
+                chat = [m for m in messages if m.get("role") != "system"]
+                extra: dict = {}
+                if kwargs.get("tools"):
+                    extra["tools"] = kwargs["tools"]
+                resp = client.messages.create(
+                    model=model_name,
+                    max_tokens=2048,
+                    system=system,
+                    messages=chat,
+                    **extra,
+                )
+                text = "".join(
+                    b.text for b in (resp.content or [])
+                    if getattr(b, "type", "") == "text"
+                )
+                return _Resp(text)
+
+            return _model
+
         orchestrator = AssistantOrchestrator(
             system_registry=SystemRegistry(),
             spawn_factory=_container_spawn_factory,
             enable_multi_agent=True,
         )
+        try:
+            orchestrator.set_team_selector_model(_build_team_selector_model())
+            logger.info(
+                "TeamSelector model wired — LLM dependency analysis enabled"
+            )
+        except Exception as exc:
+            logger.warning(
+                "TeamSelector model wiring failed, dependency analysis "
+                "falls back to heuristics: %s", exc,
+            )
         orchestrator.register_candidates(candidate_profiles)
 
         logger.info(
@@ -12250,7 +12301,7 @@ class ContainerOrchestrator:
             )
 
             # 2. === create branch (no user approval) ===
-            create_result: dict = {'created': [], 'failed': []}
+            create_result: dict = {'created': [], 'failed': [], 'reused': []}
             if create_specs:
                 try:
                     import os as _os
@@ -12316,9 +12367,11 @@ class ContainerOrchestrator:
                         eval_tools={},
                     )
                     logger.info(
-                        "[P-G.5] create result: %d created, %d failed",
+                        "[P-G.5] create result: %d created, %d failed, "
+                        "%d reused",
                         len(create_result['created']),
                         len(create_result['failed']),
+                        len(create_result.get('reused', [])),
                     )
                     # P-G.5 Stage 3: enqueue official skill-creator pipeline
                     # for each created skill (fire-and-forget HTTP POST).
@@ -12350,10 +12403,16 @@ class ContainerOrchestrator:
                         "[P-G.5] trigger_skill_creation crashed; "
                         "degrading: skip create branch, keep round running",
                     )
-                    create_result = {'created': [], 'failed': []}
+                    create_result = {'created': [], 'failed': [], 'reused': []}
 
+            # Name-collision skills are reused: the exact-name release
+            # already exists in the registry and the by-name bundle
+            # endpoint can install it, so merge them into the install
+            # list instead of dropping them (round 796 RCA).
             newly_created_names = [
                 c['name'] for c in create_result['created']
+            ] + [
+                r['name'] for r in create_result.get('reused', [])
             ]
 
             # 3. === catalog branch (existing Phase A flow) ===
@@ -13965,12 +14024,27 @@ class ContainerOrchestrator:
             repos = agent_repos.get(aid, [])
             has_manifest = False
 
-            # Check in agent workspace
+            # Check in agent workspace. Do NOT rely solely on
+            # ``_repo_layout``: in single-repo mode it is None, so
+            # ``repos`` is empty and the clone root itself is the repo
+            # root — the verify-deliver task tells agents to write the
+            # manifest exactly there (round 796 RCA: manifest existed
+            # at the clone root but this check never looked, flagging
+            # 1/1 agents as missing).
             agent_dir = f"/workspace/agent-{aid}"
-            for repo_name in repos:
-                manifest_path = os.path.join(
-                    agent_dir, repo_name, "startup_manifest.json",
-                )
+            manifest_candidates = [
+                os.path.join(agent_dir, repo_name, "startup_manifest.json")
+                for repo_name in repos
+            ]
+            manifest_candidates.append(
+                os.path.join(agent_dir, "startup_manifest.json"),
+            )
+            manifest_candidates.extend(
+                _glob.glob(
+                    os.path.join(agent_dir, "*", "startup_manifest.json"),
+                ),
+            )
+            for manifest_path in manifest_candidates:
                 if os.path.isfile(manifest_path):
                     has_manifest = True
                     break
@@ -23275,6 +23349,16 @@ class ContainerOrchestrator:
             rel_path = file_info["path"]
             full_path = os.path.join(resolve_dir, rel_path)
 
+            # git ls-files can list committed symlinks (e.g. the sidecar's
+            # infra link ``shared → /shared``) that dangle in the delivery
+            # clone; opening them raises ENOENT (round 796 RCA).
+            if not os.path.isfile(full_path):
+                logger.debug(
+                    "Skipping non-regular/dangling path in upload: %s",
+                    rel_path,
+                )
+                continue
+
             try:
                 with open(full_path, "rb") as f:
                     content = f.read()
@@ -24683,11 +24767,37 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
                     ))
         return drifts
 
+    # Same grace window as ``_escalate_post_verify``: during framework
+    # cold-start (npm install / build / boot) ports are legitimately not
+    # listening yet — hinting then is a false positive (round 796 RCA:
+    # hint fired while the agent was still on task-1-init).
+    grace_sec = int(os.environ.get("SUPERVISOR_GRACE_SEC", "600"))
+
     try:
         while True:
             await asyncio.sleep(poll_interval)
             try:
                 drifts = _detect_drifts()
+                start_ts = getattr(orchestrator, "_eci_start_ts", None)
+                in_grace = (
+                    start_ts is not None
+                    and (time.time() - start_ts) < grace_sec
+                )
+                if in_grace:
+                    drifts = [
+                        d for d in drifts if not d[1].startswith("port_")
+                    ]
+                # Recovery resets state: a key that stopped drifting had
+                # its symptom fixed. Without this, ``drift_counts`` only
+                # ever grows, so a flapping-but-healthy service (dev
+                # server restarts between tasks) accumulates hits across
+                # the whole round and eventually escalates (round 796:
+                # ESCALATED fired 11min after the hint task succeeded).
+                current = {(aid, key) for aid, key, _ in drifts}
+                for stale in [k for k in drift_counts if k not in current]:
+                    drift_counts.pop(stale, None)
+                    sent_hints.pop(stale, None)
+                    escalated.discard(stale)
                 for aid, key, hint in drifts:
                     await _push(aid, key, hint)
             except Exception:

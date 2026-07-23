@@ -52,8 +52,9 @@ async def test_trigger_creates_skill_and_returns_metadata():
 
 
 @pytest.mark.asyncio
-async def test_trigger_skips_on_409_duplicate():
-    """On 409, skip + record failure (LLM-rename was at R4)."""
+async def test_trigger_reuses_on_409_duplicate():
+    """On plain 409 name collision, record the skill as ``reused`` so the
+    caller installs the existing same-name release instead of dropping it."""
     from orchestration.composer.skill_creator_trigger import trigger_skill_creation
 
     api_client = MagicMock()
@@ -86,9 +87,10 @@ async def test_trigger_skips_on_409_duplicate():
         )
 
     assert results['created'] == []
-    assert len(results['failed']) == 1
-    assert results['failed'][0]['name'] == 'name-clash'
-    assert '409' in results['failed'][0]['reason'] or 'exists' in results['failed'][0]['reason'] or 'conflict' in results['failed'][0]['reason'].lower()
+    assert results['failed'] == []
+    assert len(results['reused']) == 1
+    assert results['reused'][0]['name'] == 'name-clash'
+    assert results['reused'][0]['requested_by_agents'] == ['a']
 
 
 @pytest.mark.asyncio
@@ -232,9 +234,9 @@ async def test_trigger_propagates_semantic_duplicate():
 
 @pytest.mark.asyncio
 async def test_trigger_plain_name_collision_is_distinct_from_semantic():
-    """Phase B Task 16: a 409 without ``code=SEMANTIC_DUPLICATE`` keeps the
-    legacy P-G.5 P1 'name collision' shape so the R4 LLM can tell the two
-    error flavors apart."""
+    """A 409 without ``code=SEMANTIC_DUPLICATE`` is a plain name collision:
+    it goes into ``reused`` (install the existing release) while
+    SEMANTIC_DUPLICATE stays in ``failed`` with dedup metadata."""
     from orchestration.composer.skill_creator_trigger import trigger_skill_creation
 
     api_client = MagicMock()
@@ -272,9 +274,10 @@ async def test_trigger_plain_name_collision_is_distinct_from_semantic():
         )
 
     assert results['created'] == []
-    assert len(results['failed']) == 1
-    failed = results['failed'][0]
-    assert failed['name'] == 'dup'
-    assert failed['reason'] == 'name collision'
-    assert 'similar_to' not in failed
+    assert results['failed'] == []
+    assert len(results['reused']) == 1
+    reused = results['reused'][0]
+    assert reused['name'] == 'dup'
+    assert 'name collision' in reused['reason']
+    assert 'similar_to' not in reused
 

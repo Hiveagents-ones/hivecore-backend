@@ -199,13 +199,16 @@ def load_consensus_decisions(
             ``contracts`` / ``round`` keys), or ``None`` on a miss.
     """
     raw = _download_bytes(_decisions_key(tenant, project))
-    if not raw:
+    if not raw or not raw.strip():
         return None
     try:
         decoded = json.loads(raw)
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
-        logger.warning(
-            "consensus-memory: corrupt decisions blob for %s/%s: %s",
+        # Benign: treated as a cache miss (full roundtable runs) and the
+        # blob is overwritten by this round's R3 save. INFO, not WARNING.
+        logger.info(
+            "consensus-memory: unreadable decisions blob for %s/%s "
+            "(treated as miss, will be overwritten): %s",
             tenant, project, exc,
         )
         return None
