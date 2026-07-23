@@ -535,7 +535,7 @@ def _estimate_and_publish_team(
 
         all_saved = requirements_created + requirements_updated
         estimator_input = [
-            {"id": r['id'], "content": r['content']}
+            {"id": r['id'], "content": r['content'], "role": r.get('role', '')}
             for r in all_saved
             if isinstance(r, dict) and r.get('id') is not None and r.get('content')
         ]
@@ -1243,7 +1243,11 @@ def chat_stream_task(
 
                 all_saved = _requirements_created + _requirements_updated
                 estimator_input = [
-                    {"id": r['id'], "content": r['content']}
+                    {
+                        "id": r['id'],
+                        "content": r['content'],
+                        "role": r.get('role', ''),
+                    }
                     for r in all_saved
                 ]
                 if estimator_input:

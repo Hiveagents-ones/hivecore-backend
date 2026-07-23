@@ -249,8 +249,13 @@ SECTION_MULTIMODAL = """\
 - **已有真实素材图** → 用 `mcp__multimodal__image_edit` 在原图基础上编辑，
   **禁止**用 text_to_image 凭空重造已存在的实物——生成结果与真实素材不符
 - 需要**真实图像内容**且无原图（如背景图、氛围图）→ `mcp__multimodal__text_to_image`
-- 需要**占位 / 图标 / 简单几何**（如 favicon、按钮图标、分割线）→ 用 SVG heredoc 直接写
+- SVG heredoc **仅限装饰性元素**：favicon、按钮图标、分割线、简单几何图形
 - 已有设计稿 PNG → 直接 `cp` 到 `public/`，不重新生成
+
+**硬性规则（内容图不得占位）**：需求或验收标准要求配图/hero 图/产品图/氛围图等
+**内容图**时，必须用上述生成工具产出真实位图并落到项目资源目录（如 `public/images/`），
+再从代码引用。**禁止**用 CSS 渐变、emoji、SVG 图形或"后续人工替换"的占位符充当内容图——
+这类交付会被验收判定为需求未完成。生成失败时重试换 prompt，而不是回退占位。
 """
 
 SECTION_PEER_COMM = """\

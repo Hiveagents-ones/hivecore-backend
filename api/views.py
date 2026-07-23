@@ -518,6 +518,37 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     "assigned_requirement_ids": all_req_ids,
                 }]
 
+        # Enforce the tier quota (``max_agents_per_project`` was declared
+        # in tier_config but never checked anywhere). Excess roles are
+        # trimmed and their requirements re-attached to the kept roles so
+        # coverage survives the clamp.
+        _max_agents = None
+        _tenant = getattr(request, 'tenant', None)
+        if _tenant is not None:
+            try:
+                from tenants.tier_config import get_effective_limits
+
+                _max_agents = get_effective_limits(
+                    _tenant,
+                ).max_agents_per_project
+            except Exception:
+                _max_agents = None
+        if _max_agents and len(roles) > _max_agents:
+            kept, dropped = roles[:_max_agents], roles[_max_agents:]
+            for i, extra in enumerate(dropped):
+                sink = kept[i % len(kept)]
+                sink.setdefault("assigned_requirement_ids", []).extend(
+                    extra.get("assigned_requirement_ids") or [],
+                )
+            logger.warning(
+                "[confirm_team] tier quota clamp: %d roles > "
+                "max_agents_per_project=%d, trimmed to %d "
+                "(dropped: %s)",
+                len(roles), _max_agents, len(kept),
+                [d.get("name") for d in dropped],
+            )
+            roles = kept
+
         team_members = []
 
         with transaction.atomic():
