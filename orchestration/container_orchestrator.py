@@ -951,6 +951,208 @@ def _rework_stage_progress(
     raise ValueError(f"unknown rework stage: {stage!r}")
 
 
+# File extensions agents can inspect programmatically (images render in
+# browsers / vision tools; text formats can be read and diffed). The
+# ``machine_readable`` label derived from this set is parsed verbatim by
+# the acceptance layer — keep the label format stable.
+_MACHINE_READABLE_EXTS = frozenset({
+    "png", "jpg", "jpeg", "gif", "webp", "svg",
+    "txt", "md", "csv", "json", "xml", "yaml", "yml", "html", "htm",
+})
+
+# Supported archive suffixes, longest first so ``.tar.gz`` wins over
+# ``.gz``-agnostic splitext behaviour.
+_ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar", ".zip")
+
+
+def _machine_readable_label(filename: str) -> str:
+    """Return the ``machine_readable`` index label for a material file.
+
+    Args:
+        filename (`str`):
+            File name (or relative path) of the material.
+
+    Returns:
+        `str`:
+            ``"yes"`` if the extension is a known image/text format that
+            agents can verify programmatically, ``"no"`` otherwise.
+    """
+    ext = os.path.splitext(filename)[1].lstrip(".").lower()
+    return "yes" if ext in _MACHINE_READABLE_EXTS else "no"
+
+
+def _archive_kind(filename: str) -> str:
+    """Classify a file name by supported archive format.
+
+    Args:
+        filename (`str`):
+            File name (or path) to classify.
+
+    Returns:
+        `str`:
+            ``"zip"`` for ``.zip``, ``"tar"`` for ``.tar``/``.tar.gz``/
+            ``.tgz``, empty string for unsupported formats.
+    """
+    low = filename.lower()
+    if low.endswith(".zip"):
+        return "zip"
+    if low.endswith((".tar", ".tar.gz", ".tgz")):
+        return "tar"
+    return ""
+
+
+def _archive_base_name(filename: str) -> str:
+    """Strip the archive suffix from a file name.
+
+    Args:
+        filename (`str`):
+            Archive file name, e.g. ``"assets.tar.gz"``.
+
+    Returns:
+        `str`:
+            Base name without the archive suffix, e.g. ``"assets"``.
+    """
+    low = filename.lower()
+    for suffix in _ARCHIVE_SUFFIXES:
+        if low.endswith(suffix):
+            return filename[: -len(suffix)]
+    return os.path.splitext(filename)[0]
+
+
+def _safe_extract_archive(
+    archive_path: str,
+    dest_dir: str,
+    max_entries: int = 500,
+    max_bytes: int = 500 * 1024 * 1024,
+) -> list[str]:
+    """Safely expand a zip/tar archive into ``dest_dir``.
+
+    Supported formats: ``.zip`` (via :mod:`zipfile`) and ``.tar`` /
+    ``.tar.gz`` / ``.tgz`` (via :mod:`tarfile`); both imported lazily.
+
+    Safety constraints:
+
+    - Path traversal: members whose names contain ``..`` or are
+      absolute paths are skipped individually.
+    - Bomb guard: extraction stops with a warning once ``max_entries``
+      files were written or the cumulative declared uncompressed size
+      would exceed ``max_bytes``; files extracted so far are returned.
+    - Never raises: any error (corrupt archive, IO failure,
+      unsupported format) logs a warning and returns ``[]``.
+
+    Args:
+        archive_path (`str`):
+            Path of the archive file to expand.
+        dest_dir (`str`):
+            Directory to expand into (created if missing).
+        max_entries (`int`, optional):
+            Maximum number of file entries to extract.
+        max_bytes (`int`, optional):
+            Maximum cumulative uncompressed bytes to extract.
+
+    Returns:
+        `list[str]`:
+            Relative paths (``/``-separated) of files written under
+            ``dest_dir``; ``[]`` on any failure.
+    """
+    kind = _archive_kind(archive_path)
+    if not kind:
+        logger.warning(
+            "Unsupported archive format, not extracting: %s", archive_path,
+        )
+        return []
+
+    def _unsafe(member_name: str) -> bool:
+        return (
+            not member_name
+            or ".." in member_name
+            or member_name.startswith(("/", "\\"))
+            or bool(re.match(r"^[A-Za-z]:", member_name))
+        )
+
+    extracted: list[str] = []
+    total_bytes = 0
+    try:
+        import shutil
+
+        os.makedirs(dest_dir, exist_ok=True)
+        if kind == "zip":
+            import zipfile
+
+            with zipfile.ZipFile(archive_path) as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    rel = info.filename
+                    if _unsafe(rel):
+                        logger.warning(
+                            "Skipping unsafe archive member: %s", rel,
+                        )
+                        continue
+                    if (
+                        len(extracted) >= max_entries
+                        or total_bytes + info.file_size > max_bytes
+                    ):
+                        logger.warning(
+                            "Archive %s truncated at %d entries / %d "
+                            "bytes (limits: %d entries, %d bytes)",
+                            archive_path, len(extracted), total_bytes,
+                            max_entries, max_bytes,
+                        )
+                        break
+                    target = os.path.join(dest_dir, rel)
+                    os.makedirs(
+                        os.path.dirname(target) or dest_dir,
+                        exist_ok=True,
+                    )
+                    with zf.open(info) as src, open(target, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    total_bytes += info.file_size
+                    extracted.append(rel.replace("\\", "/"))
+        else:
+            import tarfile
+
+            with tarfile.open(archive_path) as tf:
+                for member in tf:
+                    if not member.isfile():
+                        continue
+                    rel = member.name
+                    if _unsafe(rel):
+                        logger.warning(
+                            "Skipping unsafe archive member: %s", rel,
+                        )
+                        continue
+                    if (
+                        len(extracted) >= max_entries
+                        or total_bytes + member.size > max_bytes
+                    ):
+                        logger.warning(
+                            "Archive %s truncated at %d entries / %d "
+                            "bytes (limits: %d entries, %d bytes)",
+                            archive_path, len(extracted), total_bytes,
+                            max_entries, max_bytes,
+                        )
+                        break
+                    src = tf.extractfile(member)
+                    if src is None:
+                        continue
+                    target = os.path.join(dest_dir, rel)
+                    os.makedirs(
+                        os.path.dirname(target) or dest_dir,
+                        exist_ok=True,
+                    )
+                    with src, open(target, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    total_bytes += member.size
+                    extracted.append(rel.replace("\\", "/"))
+    except Exception as exc:
+        logger.warning(
+            "Failed to extract archive %s: %s", archive_path, exc,
+        )
+        return []
+    return extracted
+
+
 def _should_run_plan_critique(
     config: dict,
     subtask: dict,
@@ -7616,6 +7818,15 @@ class ContainerOrchestrator:
         - /workspace/shared/references/   — user-uploaded documents
         - /workspace/shared/prototypes/   — design session EPGZ files
         - /workspace/shared/references/_index.md — manifest for agents
+
+        Uploaded archives (``.zip`` / ``.tar`` / ``.tar.gz`` / ``.tgz``)
+        are safely expanded into ``references/<archive-basename>/`` and
+        the manifest lists their member files instead of the opaque
+        archive name. Every manifest entry carries a trailing
+        ``— machine_readable: yes/no`` label (parsed verbatim by the
+        acceptance layer): image/text formats are ``yes``, everything
+        else is ``no``. Failed or unsupported expansion keeps the
+        original single-line entry.
         """
         refs_dir = os.path.join(self._shared_dir, "references")
         proto_dir = os.path.join(self._shared_dir, "prototypes")
@@ -7631,12 +7842,15 @@ class ContainerOrchestrator:
 
         for finfo in project_files:
             name = finfo.get("name", "unknown")
-
-            # Write extracted text as readable reference
+            file_type = finfo.get("file_type", "?")
             extracted = finfo.get("extracted_text", "")
             summary = finfo.get("content_summary", "")
+            url = finfo.get("url", "")
+            safe_name = name.replace("/", "_").replace("\\", "_")
+
+            # Write extracted text as readable reference
+            has_text_ref = False
             if extracted or summary:
-                safe_name = name.replace("/", "_").replace("\\", "_")
                 ref_path = os.path.join(refs_dir, f"{safe_name}.md")
                 with open(ref_path, "w", encoding="utf-8") as f:
                     f.write(f"# {name}\n\n")
@@ -7644,23 +7858,50 @@ class ContainerOrchestrator:
                         f.write(f"## Summary\n\n{summary}\n\n")
                     if extracted:
                         f.write(f"## Content\n\n{extracted}\n")
-                index_lines.append(
-                    f"- **{name}** ({finfo.get('file_type', '?')}): "
-                    f"`references/{safe_name}.md`"
-                )
+                has_text_ref = True
                 logger.info("Reference file: %s → %s", name, ref_path)
-            else:
-                # No text content — just note the file in the index
-                url = finfo.get("url", "")
-                index_lines.append(
-                    f"- **{name}** ({finfo.get('file_type', '?')})"
-                    + (f" — URL: {url}" if url else " — no text content")
-                )
 
             # Also try to download the raw file from S3 for binary refs
-            url = finfo.get("url", "")
+            raw_path = ""
             if url and not extracted:
-                self._download_s3_url(url, refs_dir, name)
+                if self._download_s3_url(url, refs_dir, name):
+                    raw_path = os.path.join(refs_dir, safe_name)
+
+            # Archives: expand into a sibling sub-directory so agents
+            # see the member files instead of an opaque archive name.
+            archive_base = ""
+            archive_entries: list[str] = []
+            if raw_path and _archive_kind(safe_name):
+                archive_base = _archive_base_name(safe_name)
+                archive_entries = _safe_extract_archive(
+                    raw_path, os.path.join(refs_dir, archive_base),
+                )
+
+            if archive_entries:
+                index_lines.append(
+                    f"- **{name}** ({file_type}) — archive expanded "
+                    f"to `references/{archive_base}/` "
+                    f"({len(archive_entries)} files):"
+                )
+                for rel in archive_entries:
+                    index_lines.append(
+                        f"  - `references/{archive_base}/{rel}` "
+                        f"(from archive {name}) — machine_readable: "
+                        f"{_machine_readable_label(rel)}"
+                    )
+            elif has_text_ref:
+                index_lines.append(
+                    f"- **{name}** ({file_type}): "
+                    f"`references/{safe_name}.md`"
+                    " — machine_readable: yes"
+                )
+            else:
+                # No text content — just note the file in the index
+                index_lines.append(
+                    f"- **{name}** ({file_type})"
+                    + (f" — URL: {url}" if url else " — no text content")
+                    + f" — machine_readable: {_machine_readable_label(name)}"
+                )
 
         # --- Design prototypes ---
         design_sessions = self.config.get("design_sessions", [])
@@ -10576,6 +10817,11 @@ class ContainerOrchestrator:
                         "refused 必须修复再提交**。前端则 "
                         "`curl http://localhost:{port}/` 验证 HTML 返回"
                         "含预期关键词。\n\n"
+                        "## Step 2.6: 本轮改动波及面复核\n\n"
+                        "所有被本轮修改影响的页面资源（图片实际加载 "
+                        "naturalWidth>0、链接可达、数据完整）必须逐一"
+                        "复核；上一轮验收已通过的功能不得被本轮改动"
+                        "破坏，发现回归立即修复后再交付。\n\n"
                         "## Step 3: 提交并推送代码\n\n"
                         "```bash\n"
                         "git add -A && git commit -m 'fix: 修复验收问题'\n"
