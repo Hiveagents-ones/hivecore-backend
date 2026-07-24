@@ -235,3 +235,34 @@ def test_placeholder_sentinel_is_str_and_detectable():
     assert isinstance(p, str)
     assert isinstance(p, _PlaceholderResponse)
     assert not isinstance("[placeholder — plain str]", _PlaceholderResponse)
+
+
+class TestAcctestMarkerFallback:
+    """Ledger-less exemption via the __acctest__ temp-record marker.
+
+    Round 3e06585f: api-validation was circuit-breaker-killed before
+    it could delete its temp records or write the ledger; the marker
+    itself is the only surviving fingerprint.
+    """
+
+    def test_marker_matches_without_ledger(self):
+        issues = [
+            {"kind": "product", "symptom": "列表仅剩测试商品",
+             "evidence": "GET /api/products → __acctest__ 订单测试商品"},
+            {"kind": "product", "symptom": "真实缺陷",
+             "evidence": "主图 404"},
+        ]
+        genuine, induced = _filter_acceptance_induced_issues(issues, [])
+        assert len(induced) == 1
+        assert "__acctest__" in induced[0]["evidence"]
+        assert len(genuine) == 1
+
+    def test_marker_case_insensitive(self):
+        issues = [{"symptom": "残留 __ACCTEST__ 记录", "evidence": ""}]
+        genuine, induced = _filter_acceptance_induced_issues(issues, None)
+        assert len(induced) == 1 and genuine == []
+
+    def test_no_marker_no_ledger_all_genuine(self):
+        issues = [{"symptom": "白屏", "evidence": "route /x crashed"}]
+        genuine, induced = _filter_acceptance_induced_issues(issues, [])
+        assert genuine == issues and induced == []

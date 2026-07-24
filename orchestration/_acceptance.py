@@ -1563,6 +1563,12 @@ class _PlaceholderResponse(str):
     """
 
 
+# Marker the write-isolation protocol mandates for temp records created
+# during api-validation write tests (see _run_api_validation prompt).
+# Doubles as a deterministic fingerprint for acceptance residue.
+ACCTEST_MARKER = "__acctest__"
+
+
 def _unrestored_writes(writes: Any) -> list[dict]:
     """Return ledger entries for mutating requests not marked restored.
 
@@ -1600,8 +1606,14 @@ def _filter_acceptance_induced_issues(
     ``resource`` field — that appears in the issue's ``evidence`` or
     ``symptom`` text.
 
-    All field access is tolerant: non-dict issues/writes and missing
-    fields never raise, they simply cannot match (and thus stay
+    Issues mentioning the ``__acctest__`` temp-record marker are always
+    acceptance-induced, ledger or no ledger — the marker only exists
+    because the write-isolation protocol injected it, and an abnormally
+    terminated api-validation leaves such residue behind without ever
+    writing the ledger.
+
+    All other field access is tolerant: non-dict issues/writes and
+    missing fields never raise, they simply cannot match (and thus stay
     genuine — no exemption without evidence).
 
     Args:
@@ -1618,7 +1630,12 @@ def _filter_acceptance_induced_issues(
             attributed to unrestored acceptance writes.
     """
     issue_list = issues if isinstance(issues, list) else []
-    tokens: set[str] = set()
+    # The __acctest__ marker only ever originates from the write-
+    # isolation protocol's temp records, so it identifies acceptance
+    # residue even when the ledger is missing (e.g. api-validation was
+    # circuit-breaker-killed before it could clean up and write the
+    # ledger — observed in round 3e06585f).
+    tokens: set[str] = {ACCTEST_MARKER}
     for w in _unrestored_writes(writes):
         url = str(w.get("url") or "")
         path = url.split("?", 1)[0].split("#", 1)[0]
@@ -1630,9 +1647,6 @@ def _filter_acceptance_induced_issues(
             for tok in re.split(r"[^0-9A-Za-z_]+", source):
                 if len(tok) >= 4:
                     tokens.add(tok.lower())
-
-    if not tokens:
-        return list(issue_list), []
 
     genuine: list = []
     induced: list = []
@@ -2749,41 +2763,43 @@ class AcceptanceValidator:
                 # A2: issues that trace back to the acceptance run's own
                 # unrestored write tests are self-inflicted damage, not
                 # delivery defects — exempt them from the blocking
-                # verdict before _recalculate_score consumes it.
-                if _acc_unrestored:
-                    _genuine, _induced = _filter_acceptance_induced_issues(
-                        _ux_verdict.get("issues") or [], _acc_writes,
+                # verdict before _recalculate_score consumes it.  Runs
+                # unconditionally: the __acctest__ marker fallback works
+                # even when the ledger is missing (api-validation killed
+                # before cleanup/ledger write).
+                _genuine, _induced = _filter_acceptance_induced_issues(
+                    _ux_verdict.get("issues") or [], _acc_writes,
+                )
+                if _induced:
+                    logger.warning(
+                        "[acceptance-induced] %d UX issue(s) matched "
+                        "unrestored acceptance write(s) — exempted "
+                        "from blocking: %s",
+                        len(_induced),
+                        [
+                            f"{i.get('page', '')}: "
+                            f"{i.get('symptom', '')}"
+                            for i in _induced if isinstance(i, dict)
+                        ],
                     )
-                    if _induced:
+                    _ux_verdict["issues"] = _genuine
+                    acceptance["acceptance_induced_issues"] = _induced
+                    _genuine_product = [
+                        i for i in _genuine
+                        if isinstance(i, dict)
+                        and str(i.get("kind", "")).lower() == "product"
+                    ]
+                    if (
+                        _ux_verdict.get("blocking")
+                        and not _genuine_product
+                    ):
                         logger.warning(
-                            "[acceptance-induced] %d UX issue(s) matched "
-                            "unrestored acceptance write(s) — exempted "
-                            "from blocking: %s",
-                            len(_induced),
-                            [
-                                f"{i.get('page', '')}: "
-                                f"{i.get('symptom', '')}"
-                                for i in _induced if isinstance(i, dict)
-                            ],
+                            "[acceptance-induced] every blocking issue "
+                            "is acceptance-induced — verdict downgraded "
+                            "to non-blocking",
                         )
-                        _ux_verdict["issues"] = _genuine
-                        acceptance["acceptance_induced_issues"] = _induced
-                        _genuine_product = [
-                            i for i in _genuine
-                            if isinstance(i, dict)
-                            and str(i.get("kind", "")).lower() == "product"
-                        ]
-                        if (
-                            _ux_verdict.get("blocking")
-                            and not _genuine_product
-                        ):
-                            logger.warning(
-                                "[acceptance-induced] every blocking issue "
-                                "is acceptance-induced — verdict downgraded "
-                                "to non-blocking",
-                            )
-                            _ux_verdict["blocking"] = False
-                        _round_acceptance_induced = not _genuine_product
+                        _ux_verdict["blocking"] = False
+                    _round_acceptance_induced = not _genuine_product
                 acceptance["ux_verdict"] = _ux_verdict
                 # P0/问题1a: the forced-tool_use verdict carries a numeric
                 # 0-100 ux score.  When the primary scoring call omitted
@@ -2869,6 +2885,33 @@ class AcceptanceValidator:
                     ),
                     "req": "",
                 })
+
+        # Acceptance temp-record residue (validator terminated before
+        # cleanup — ledger may be missing entirely): any UX evidence
+        # mentioning the __acctest__ marker means test records leaked
+        # into runtime data.  Tell the fix round to purge them and
+        # re-check seed data instead of treating them as content.
+        _induced_all = acceptance.get("acceptance_induced_issues") or []
+        _has_acctest_residue = any(
+            ACCTEST_MARKER in " ".join(
+                str(i.get(k) or "")
+                for k in ("evidence", "symptom")
+            ).lower()
+            for i in _induced_all if isinstance(i, dict)
+        )
+        if _has_acctest_residue:
+            acceptance.setdefault(
+                "action_items", {},
+            ).setdefault("backend", []).append({
+                "owner": "backend",
+                "type": "restore_record",
+                "detail": (
+                    "运行数据中存在带 __acctest__ 标记的验收测试残留"
+                    "记录 — 请删除所有此类记录,并复核种子数据完整性"
+                    "（缺失则重新写入）"
+                ),
+                "req": "",
+            })
 
         # ── Acceptance Roundtable: git blame + ask_peer ──────────
         # When agents are still alive, ask responsible agents about
