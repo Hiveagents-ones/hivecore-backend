@@ -2042,6 +2042,65 @@ def _collect_declared_backend_ports(
     return ports
 
 
+def _parse_manifest_services(manifest_files: list[str]) -> list[dict]:
+    """Parse startup manifests into service dicts, port-deduplicated.
+
+    Tolerates malformed agent-written manifests: non-object roots and
+    bare-string entries in ``services`` (e.g. ``["backend"]``) are
+    skipped with a warning instead of raising — an unguarded ``.get()``
+    on such an entry killed an entire fix round (round bd5578b1).
+
+    Args:
+        manifest_files (`list[str]`):
+            Paths of ``startup_*.json`` / ``startup_manifest.json``
+            files to parse, in priority order.
+
+    Returns:
+        `list[dict]`:
+            Service dicts with unique ``port`` values.  Entries gain a
+            ``_source_dir`` key when a matching agent workspace
+            directory exists (where deps are installed, unlike the
+            bare delivery clone).
+    """
+    all_services: list[dict] = []
+    seen_ports: set = set()
+    for fpath in manifest_files:
+        try:
+            with open(fpath, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                logger.warning(
+                    "[CollectURLs] Manifest %s root is %s, not an "
+                    "object — skipping", fpath, type(data).__name__,
+                )
+                continue
+            source_dir = ""
+            fname = os.path.basename(fpath)
+            if fname.startswith("startup_") and fname.endswith(".json"):
+                agent_id = fname[len("startup_"):-len(".json")]
+                candidate = f"/workspace/agent-{agent_id}"
+                if os.path.isdir(candidate):
+                    source_dir = candidate
+            for svc in data.get("services", []) or []:
+                if not isinstance(svc, dict):
+                    logger.warning(
+                        "[CollectURLs] Skipping non-object service "
+                        "entry in %s: %r", fpath, svc,
+                    )
+                    continue
+                port = svc.get("port", 0)
+                if port and port not in seen_ports:
+                    if source_dir:
+                        svc["_source_dir"] = source_dir
+                    all_services.append(svc)
+                    seen_ports.add(port)
+        except (json.JSONDecodeError, OSError) as exc:
+            logger.warning(
+                "[CollectURLs] Failed to parse %s: %s", fpath, exc,
+            )
+    return all_services
+
+
 def _check_port_contract(
     shared_dir: str | None,
     delivery_dir: str | None,
@@ -21185,8 +21244,6 @@ class ContainerOrchestrator:
             os.path.islink(self._shared_dir),
         )
         delivery_dir = self.workspace.repo_dir
-        all_services: list[dict] = []
-        seen_ports: set[int] = set()
 
         # Collect manifests from shared dir + delivery sub-repos
         manifest_files: list[str] = []
@@ -21224,31 +21281,7 @@ class ContainerOrchestrator:
                 if os.path.isfile(dm):
                     manifest_files.append(dm)
 
-        for fpath in manifest_files:
-            try:
-                with open(fpath, encoding="utf-8") as f:
-                    data = json.load(f)
-                # Resolve source directory: agent workspace where
-                # deps are installed (not /workspace/delivery which
-                # is a bare clone without node_modules/venv).
-                source_dir = ""
-                fname = os.path.basename(fpath)
-                if fname.startswith("startup_") and fname.endswith(".json"):
-                    agent_id = fname[len("startup_"):-len(".json")]
-                    candidate = f"/workspace/agent-{agent_id}"
-                    if os.path.isdir(candidate):
-                        source_dir = candidate
-                for svc in data.get("services", []):
-                    port = svc.get("port", 0)
-                    if port and port not in seen_ports:
-                        if source_dir:
-                            svc["_source_dir"] = source_dir
-                        all_services.append(svc)
-                        seen_ports.add(port)
-            except (json.JSONDecodeError, OSError) as exc:
-                logger.warning(
-                    "[CollectURLs] Failed to parse %s: %s", fpath, exc,
-                )
+        all_services = _parse_manifest_services(manifest_files)
 
         # Sidecar fallback: also check /shared/ (agent mount point)
         if not all_services and self._sidecar_mode:
@@ -21258,17 +21291,7 @@ class ContainerOrchestrator:
                 "[CollectURLs] Sidecar fallback: /shared/ glob → %d: %s",
                 len(alt_results), alt_results,
             )
-            for fpath in alt_results:
-                try:
-                    with open(fpath, encoding="utf-8") as f:
-                        data = json.load(f)
-                    for svc in data.get("services", []):
-                        port = svc.get("port", 0)
-                        if port and port not in seen_ports:
-                            all_services.append(svc)
-                            seen_ports.add(port)
-                except (json.JSONDecodeError, OSError):
-                    pass
+            all_services = _parse_manifest_services(alt_results)
 
         # Port scan fallback: if still no services, probe common ports
         if not all_services:
