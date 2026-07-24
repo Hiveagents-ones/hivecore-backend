@@ -1551,6 +1551,139 @@ def _apply_diagnostic_cap(
     return final, log
 
 
+class _PlaceholderResponse(str):
+    """String subclass marking a locally synthesized placeholder answer.
+
+    ``_ask_agent`` returns an instance of this class (instead of a plain
+    ``str``) when the queried agent emitted no final text after retry
+    (qwen drift) and the placeholder text was fabricated locally.
+    Downstream consumers keep treating it as a regular string; the
+    roundtable loop uses ``isinstance`` to recognise it explicitly
+    rather than sniffing string prefixes or lengths.
+    """
+
+
+def _unrestored_writes(writes: Any) -> list[dict]:
+    """Return ledger entries for mutating requests not marked restored.
+
+    Args:
+        writes (`Any`):
+            Parsed acceptance-writes ledger; expected to be a list of
+            dicts each carrying a ``restored`` flag.  Non-list input
+            and non-dict entries are ignored.
+
+    Returns:
+        `list[dict]`:
+            Entries whose ``restored`` flag is not ``True``.  A missing
+            flag counts as unrestored — the ledger writer failed to
+            confirm restoration, so the write must be assumed dirty.
+    """
+    if not isinstance(writes, list):
+        return []
+    return [
+        w for w in writes
+        if isinstance(w, dict) and w.get("restored", False) is not True
+    ]
+
+
+def _filter_acceptance_induced_issues(
+    issues: Any, writes: Any,
+) -> tuple[list, list]:
+    """Split UX issues into genuine vs acceptance-induced ones.
+
+    The api-validation phase may mutate existing records via write
+    tests (PUT/PATCH/DELETE) and fail to restore them; the next UX pass
+    then trips over the damaged record and reports a defect the
+    delivery never had.  An issue is *acceptance-induced* when some
+    unrestored ledger entry contributes a token (length >= 4,
+    case-insensitive) — drawn from the last URL path segment or the
+    ``resource`` field — that appears in the issue's ``evidence`` or
+    ``symptom`` text.
+
+    All field access is tolerant: non-dict issues/writes and missing
+    fields never raise, they simply cannot match (and thus stay
+    genuine — no exemption without evidence).
+
+    Args:
+        issues (`Any`):
+            ``ux_verdict["issues"]`` — expected list of issue dicts
+            with ``evidence`` / ``symptom`` text fields.
+        writes (`Any`):
+            Parsed ``acceptance_writes.json`` ledger (list of dicts
+            with ``method`` / ``url`` / ``resource`` / ``restored``).
+
+    Returns:
+        `tuple[list, list]`:
+            ``(genuine, induced)`` — issues kept for scoring vs issues
+            attributed to unrestored acceptance writes.
+    """
+    issue_list = issues if isinstance(issues, list) else []
+    tokens: set[str] = set()
+    for w in _unrestored_writes(writes):
+        url = str(w.get("url") or "")
+        path = url.split("?", 1)[0].split("#", 1)[0]
+        segment = path.rstrip("/").rsplit("/", 1)[-1]
+        for source in (segment, str(w.get("resource") or "")):
+            source = source.strip()
+            if len(source) >= 4:
+                tokens.add(source.lower())
+            for tok in re.split(r"[^0-9A-Za-z_]+", source):
+                if len(tok) >= 4:
+                    tokens.add(tok.lower())
+
+    if not tokens:
+        return list(issue_list), []
+
+    genuine: list = []
+    induced: list = []
+    for issue in issue_list:
+        if not isinstance(issue, dict):
+            genuine.append(issue)
+            continue
+        text = " ".join(
+            str(issue.get(k) or "") for k in ("evidence", "symptom")
+        ).lower()
+        if text.strip() and any(tok in text for tok in tokens):
+            induced.append(issue)
+        else:
+            genuine.append(issue)
+    return genuine, induced
+
+
+def _should_short_circuit_roundtable(
+    participating_agents: Any,
+    attempted_agents: Any,
+    real_response_count: int,
+) -> bool:
+    """Decide whether the acceptance roundtable should stop interviewing.
+
+    When every participating agent has completed at least one interview
+    attempt and not a single real (non-placeholder, non-error) answer
+    came back, the drift is state-correlated and further interviews
+    only burn wall-clock time — skip the rest and proceed straight to
+    summarisation, which already handles placeholder answers.
+
+    Args:
+        participating_agents (`Any`):
+            Iterable of agent ids scheduled for interviews.
+        attempted_agents (`Any`):
+            Iterable of agent ids with >= 1 completed interview attempt.
+        real_response_count (`int`):
+            Number of real responses received so far across all agents.
+
+    Returns:
+        `bool`:
+            True when all participants have been attempted and produced
+            zero real responses; False otherwise (including when there
+            are no participants at all).
+    """
+    participating = set(participating_agents or ())
+    attempted = set(attempted_agents or ())
+    if not participating:
+        return False
+    return participating <= attempted and int(real_response_count or 0) == 0
+
+
 def _format_precheck_hints(
     drift: list | None,
     api_errs: list | None,
@@ -1908,6 +2041,30 @@ class AcceptanceValidator:
             acceptance["score"] = _upgrade_score
             acceptance["ux_streak_upgraded"] = True
             self._ux_failure_streak = {}  # reset after upgrade action
+
+    def _load_acceptance_writes(self) -> list[dict]:
+        """Load the acceptance-writes ledger produced by api-validation.
+
+        The api-validation prompt (see :meth:`_run_api_validation`)
+        requires the validator to record every mutating request into
+        ``{shared_dir}/acceptance_writes.json``.  A missing or corrupt
+        ledger yields ``[]`` — downstream treats that as "no exemption
+        evidence" and never raises.
+
+        Returns:
+            `list[dict]`:
+                Ledger entries (dict entries only), or ``[]``.
+        """
+        shared = getattr(self, "_shared_dir", None) or "/workspace/shared"
+        path = os.path.join(shared, "acceptance_writes.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                loaded = json.load(f)
+        except (OSError, ValueError):
+            return []
+        if not isinstance(loaded, list):
+            return []
+        return [w for w in loaded if isinstance(w, dict)]
 
     # ------------------------------------------------------------------
     # Workspace read-only protection
@@ -2498,6 +2655,11 @@ class AcceptanceValidator:
             and not _ux_net_bad
         )
 
+        # A2: streak update is deferred until after the ux_verdict
+        # exemption pass below — a round whose UX failure was caused by
+        # the acceptance run's own unrestored write tests must not
+        # count toward the frontend_fatal upgrade streak.
+        _streak_pending: tuple[str, float] | None = None
         if not _ux_passed_hard and (
             _ux_phase_score < 0.7
             or acceptance.get("ux_failure_reason")
@@ -2528,7 +2690,7 @@ class AcceptanceValidator:
             _raw_this = (
                 _raw_overall if isinstance(_raw_overall, (int, float)) else 0.0
             )
-            self._update_ux_failure_streak(acceptance, _reason, _raw_this)
+            _streak_pending = (_reason, _raw_this)
 
         # Record completion ratio so the score gate can see it.
         try:
@@ -2571,6 +2733,11 @@ class AcceptanceValidator:
         # unavailable after retry) records ux_verdict_unavailable and does
         # not clamp.
         # 来源: orchestration/_acceptance.py _extract_ux_verdict
+        # A2: acceptance-writes ledger recorded by the api-validation
+        # phase (missing/corrupt file ⇒ [] ⇒ no exemption).
+        _acc_writes = self._load_acceptance_writes()
+        _acc_unrestored = _unrestored_writes(_acc_writes)
+        _round_acceptance_induced = False
         _ux_report_for_verdict = getattr(self, "_ux_report_raw", "") or ""
         if _ux_report_for_verdict.strip():
             _ux_verdict = await self._extract_ux_verdict(
@@ -2579,6 +2746,44 @@ class AcceptanceValidator:
             if _ux_verdict is None:
                 acceptance["ux_verdict_unavailable"] = True
             else:
+                # A2: issues that trace back to the acceptance run's own
+                # unrestored write tests are self-inflicted damage, not
+                # delivery defects — exempt them from the blocking
+                # verdict before _recalculate_score consumes it.
+                if _acc_unrestored:
+                    _genuine, _induced = _filter_acceptance_induced_issues(
+                        _ux_verdict.get("issues") or [], _acc_writes,
+                    )
+                    if _induced:
+                        logger.warning(
+                            "[acceptance-induced] %d UX issue(s) matched "
+                            "unrestored acceptance write(s) — exempted "
+                            "from blocking: %s",
+                            len(_induced),
+                            [
+                                f"{i.get('page', '')}: "
+                                f"{i.get('symptom', '')}"
+                                for i in _induced if isinstance(i, dict)
+                            ],
+                        )
+                        _ux_verdict["issues"] = _genuine
+                        acceptance["acceptance_induced_issues"] = _induced
+                        _genuine_product = [
+                            i for i in _genuine
+                            if isinstance(i, dict)
+                            and str(i.get("kind", "")).lower() == "product"
+                        ]
+                        if (
+                            _ux_verdict.get("blocking")
+                            and not _genuine_product
+                        ):
+                            logger.warning(
+                                "[acceptance-induced] every blocking issue "
+                                "is acceptance-induced — verdict downgraded "
+                                "to non-blocking",
+                            )
+                            _ux_verdict["blocking"] = False
+                        _round_acceptance_induced = not _genuine_product
                 acceptance["ux_verdict"] = _ux_verdict
                 # P0/问题1a: the forced-tool_use verdict carries a numeric
                 # 0-100 ux score.  When the primary scoring call omitted
@@ -2598,6 +2803,20 @@ class AcceptanceValidator:
                     if _ux_obj.get("score") is None:
                         _ux_obj["score"] = _verdict_score
                         acceptance["ux_score_source"] = "ux_verdict_tool"
+
+        # A2: apply the deferred streak update — acceptance-induced
+        # rounds do not count toward the frontend_fatal upgrade streak.
+        if _streak_pending is not None:
+            if _round_acceptance_induced:
+                logger.warning(
+                    "[acceptance-induced] UX failure this round is "
+                    "attributed to unrestored acceptance writes — "
+                    "not counted toward the failure streak",
+                )
+            else:
+                self._update_ux_failure_streak(
+                    acceptance, _streak_pending[0], _streak_pending[1],
+                )
 
         # ── Deterministic score: override LLM's subjective number ──
         self._recalculate_score(
@@ -2628,6 +2847,28 @@ class AcceptanceValidator:
             ownership_map=_prefix_map,
             active_agents=_active_agents,
         )
+
+        # A2: unrestored acceptance writes → explicit restoration
+        # directive for the fix round, so runtime data damaged by the
+        # write tests gets repaired instead of resurfacing as a phantom
+        # defect next round.
+        if _acc_unrestored:
+            _restore_bucket = acceptance.setdefault(
+                "action_items", {},
+            ).setdefault("backend", [])
+            for _w in _acc_unrestored[:10]:
+                _restore_bucket.append({
+                    "owner": "backend",
+                    "type": "restore_record",
+                    "detail": (
+                        "验收测试对既有记录执行了 "
+                        f"{str(_w.get('method') or '?').upper()} "
+                        f"{_w.get('url') or '?'} 且未恢复 — "
+                        "请将该记录恢复至初始状态"
+                        "（名称/字段/关联资源全部复原）"
+                    ),
+                    "req": "",
+                })
 
         # ── Acceptance Roundtable: git blame + ask_peer ──────────
         # When agents are still alive, ask responsible agents about
@@ -2907,6 +3148,18 @@ class AcceptanceValidator:
                 deferred.extend(lst[K_PER_AGENT:])
                 per_agent[aid] = lst[:K_PER_AGENT]
 
+        # A4: global short-circuit state shared across concurrent
+        # groups (single event loop — mutations only happen between
+        # awaits, so no locking needed).  Once every participating
+        # agent has completed >= 1 attempt with zero real responses,
+        # the drift is systemic and remaining interviews are skipped
+        # (downstream summarisation already handles placeholder
+        # answers).  Decision logic lives in the module-level pure
+        # function _should_short_circuit_roundtable.
+        _rt_participating = set(per_agent.keys())
+        _rt_attempted: set[str] = set()
+        _rt_state = {"real": 0, "tripped": False}
+
         # B4: run agent groups concurrently; within one agent keep
         # serial (prevents queueing conflicts on the agent's board).
         async def _process_group(
@@ -2926,6 +3179,25 @@ class AcceptanceValidator:
             consecutive_empty = 0
             for ai in ai_list:
                 rid = ai["requirement_id"]
+                if _rt_state["tripped"] or _should_short_circuit_roundtable(
+                    _rt_participating, _rt_attempted, _rt_state["real"],
+                ):
+                    if not _rt_state["tripped"]:
+                        _rt_state["tripped"] = True
+                        logger.warning(
+                            "Roundtable: all %d agent(s) attempted with "
+                            "0 real responses (placeholders only, qwen "
+                            "drift) — short-circuiting all remaining "
+                            "interviews",
+                            len(_rt_participating),
+                        )
+                    ai["agent_response"] = (
+                        "[skipped — roundtable short-circuited: every "
+                        "agent returned only placeholder responses "
+                        "(qwen drift); deferring to reverify]"
+                    )
+                    processed.append(ai)
+                    continue
                 if consecutive_empty >= 2:
                     ai["agent_response"] = (
                         "[skipped — agent kept emitting empty final "
@@ -2940,9 +3212,15 @@ class AcceptanceValidator:
                 try:
                     resp = await self._ask_agent(inst, q)
                     ai["agent_response"] = resp
-                    if resp is None or (resp or "").startswith(
-                        "[placeholder",
-                    ):
+                    _rt_attempted.add(agent_id)
+                    # A4: placeholder recognised via the sentinel type
+                    # returned by _ask_agent, not by string sniffing.
+                    _is_placeholder = resp is None or isinstance(
+                        resp, _PlaceholderResponse,
+                    )
+                    if not _is_placeholder:
+                        _rt_state["real"] += 1
+                    if _is_placeholder:
                         consecutive_empty += 1
                         if consecutive_empty >= 2:
                             logger.warning(
@@ -2960,6 +3238,7 @@ class AcceptanceValidator:
                         agent_id, rid, len(resp or ""),
                     )
                 except Exception:
+                    _rt_attempted.add(agent_id)
                     logger.warning(
                         "Roundtable: failed to query agent %s for "
                         "[%s]", agent_id, rid, exc_info=True,
@@ -3457,7 +3736,10 @@ class AcceptanceValidator:
                 "using placeholder (qwen drift)",
                 inst.agent_id,
             )
-            return (
+            # A4: sentinel type lets the roundtable loop recognise the
+            # placeholder explicitly (isinstance) instead of sniffing
+            # string prefixes; behaves as a plain str downstream.
+            return _PlaceholderResponse(
                 f"[placeholder — agent {inst.agent_id} did work via "
                 f"tool_use but emitted no final text (qwen drift). "
                 f"Check git log of agent workspace for actual changes.]"
@@ -4495,12 +4777,20 @@ const {{ chromium }} = require('playwright');
                 f"{_raw_contracts}\n\n"
             )
 
+        # A1: ledger path for the write-isolation protocol below; the
+        # exemption pass (_load_acceptance_writes) reads the same path.
+        _writes_ledger_path = os.path.join(
+            self._shared_dir or "/workspace/shared",
+            "acceptance_writes.json",
+        )
+
         prompt = (
             "你是一名 API 测试工程师。你的任务是用 curl 对每个 API 端点进行"
             "实际的 HTTP 请求测试。\n\n"
             "## 绝对规则\n\n"
             "⚠️ 工作区是 **只读的**（OS级强制）。\n"
-            "- **只允许使用**: Bash（仅限 curl 命令）\n"
+            "- **只允许使用**: Bash（仅限 curl 命令,以及按下方"
+            "「写操作台账」要求写入台账文件）\n"
             "- **严禁使用**: Read、Grep、Glob（不能看源代码）\n"
             "- **严禁使用**: Write、Edit（不能修改文件）\n"
             "- **严禁**: 启动/重启服务\n"
@@ -4553,6 +4843,29 @@ const {{ chromium }} = require('playwright');
             "### 5. 错误处理\n"
             "- 发送畸形请求验证错误响应格式\n"
             "- 访问不存在的端点验证 404\n\n"
+            "### 6. 写操作隔离协议（硬性要求）\n"
+            "运行中的服务是**共享交付环境**,写测试不得破坏其中的既有数据。"
+            "对**已存在记录**做写测试（PUT/PATCH/DELETE）时,二选一:\n"
+            "- **先 GET 保存原始状态**（完整响应体）,写测试完成后立即把该"
+            "记录**恢复为原始状态**,并 GET 复核恢复结果\n"
+            "- 或改用临时记录: 先 POST 创建一条带 `__acctest__` 标记的"
+            "临时记录,只对它做写测试,验证结束后 DELETE 删除\n"
+            "- **严禁**把测试数据残留在既有记录上——名称、字段值、"
+            "关联资源等被改动后都必须复原\n\n"
+            "### 7. 写操作台账（强制,被后续验收消费）\n"
+            "验证结束前,**必须**把所有执行过的变更类请求"
+            "（POST/PUT/PATCH/DELETE）写入 "
+            f"`{_writes_ledger_path}`:\n"
+            "- 内容是一个 JSON 数组,每项格式:\n"
+            "```json\n"
+            '{"method": "PUT", "url": "/api/records/1", '
+            '"resource": "记录标识或名称", '
+            '"restored": true, "note": "已恢复原始字段"}\n'
+            "```\n"
+            "- `restored` 必须如实填写: 已恢复原状（或临时记录已删除）"
+            "填 true,否则填 false\n"
+            "- **即使没有任何写操作,也必须写入空数组 `[]`**\n"
+            "- 该文件位于共享目录,不受工作区只读限制,用 Bash 写入即可\n\n"
             "## 输出\n\n"
             "用 **中文（简体中文）** 输出详细的 API 测试报告，包含：\n"
             "1. 每个端点的测试结果（请求、响应、状态码）\n"
@@ -4822,6 +5135,13 @@ const {{ chromium }} = require('playwright');
             "   `bash /opt/skills/ux_validation_protocol/scripts/check-ux-coverage.sh`\n"
             "   脚本要求 browser_click>=5, browser_network_requests>=3, browser_fill_form>=3\n"
             "未通过自校验 = verifier_incomplete,会被 v113 诊断式 cap 识别并触发重做。\n"
+            "\n"
+            "【路由测试约定】路由测试以应用内**实际可发现**的路由为准"
+            "（页面导航链接、菜单入口、路由配置中声明的路径）。"
+            "凭惯例自行拼出的 URL（如猜测某子区域应有的路径）若返回 404 "
+            "或重定向到登录页,属于**可接受行为**,不得标记 blocking,"
+            "也不得计为缺陷;只有**实际可达路由**上的白屏、崩溃、"
+            "数据错误才可判 blocking。\n"
             "\n"
         )
         prompt = _v113_skill_prefix + prompt
