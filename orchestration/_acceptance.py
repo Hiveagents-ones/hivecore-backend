@@ -1945,6 +1945,200 @@ async def _iter_with_chunk_idle_guard(aiter, idle_limit: float = 60.0):
 
 
 # -----------------------------------------------------------------------
+# Regression marking for rework feedback
+# -----------------------------------------------------------------------
+
+# Prefix stamped onto rework feedback items whose requirement passed in
+# the previous round but fails in the current one — the rework agent
+# must be able to tell "regression I (likely) introduced last round"
+# apart from "defect that was never fixed".
+_REGRESSION_FEEDBACK_PREFIX = (
+    "⚠️ 回归(上一轮已通过,本轮被改坏——大概率由上轮修复引入,"
+    "优先排查上轮改动): "
+)
+
+
+def _mark_regressions(
+    prev_per_req: Any,
+    curr_per_req: Any,
+) -> set[str]:
+    """Identify requirements that regressed between two acceptance rounds.
+
+    A requirement counts as a regression when it passed in the previous
+    round (``passed`` truthy, or numeric ``score`` >= 0.9 — percentage
+    scores > 1 are normalised by /100 first) and is failing in the
+    current round (entry present with ``passed`` falsy).  Requirements
+    missing from the current round are ignored: they produce no feedback
+    item, so there is nothing to mark.
+
+    Args:
+        prev_per_req (`Any`):
+            Previous round per_requirement mapping (req_id → entry
+            dict).  ``None`` / non-dict input yields an empty set.
+        curr_per_req (`Any`):
+            Current round per_requirement mapping (req_id → entry
+            dict).  ``None`` / non-dict input yields an empty set.
+
+    Returns:
+        `set[str]`:
+            Req ids that were passing in the previous round and are
+            failing in the current one.
+    """
+    if not isinstance(prev_per_req, dict) or not isinstance(
+        curr_per_req, dict,
+    ):
+        return set()
+    regressed: set[str] = set()
+    for rid, prev in prev_per_req.items():
+        if not isinstance(prev, dict):
+            continue
+        prev_score = prev.get("score")
+        if isinstance(prev_score, (int, float)) and prev_score > 1:
+            prev_score = prev_score / 100.0
+        prev_passed = bool(prev.get("passed")) or (
+            isinstance(prev_score, (int, float)) and prev_score >= 0.9
+        )
+        if not prev_passed:
+            continue
+        curr = curr_per_req.get(rid)
+        if not isinstance(curr, dict):
+            continue
+        if not curr.get("passed", True):
+            regressed.add(str(rid))
+    return regressed
+
+
+def _prioritize_regression_feedback(
+    failed_items: list[tuple[str, str]],
+    regressed: set[str] | None,
+) -> list[str]:
+    """Prefix regression feedback items and move them to the front.
+
+    Args:
+        failed_items (`list[tuple[str, str]]`):
+            ``(req_id, feedback_text)`` pairs for failed requirements,
+            in their original order.
+        regressed (`set[str] | None`):
+            Req ids flagged by :func:`_mark_regressions`.  ``None`` is
+            treated as empty.
+
+    Returns:
+        `list[str]`:
+            Feedback texts; regression items carry
+            ``_REGRESSION_FEEDBACK_PREFIX`` and precede all other items
+            (relative order preserved within each group).
+    """
+    regressed = regressed or set()
+    front: list[str] = []
+    rest: list[str] = []
+    for rid, text in failed_items:
+        if rid in regressed:
+            front.append(_REGRESSION_FEEDBACK_PREFIX + text)
+        else:
+            rest.append(text)
+    return front + rest
+
+
+# -----------------------------------------------------------------------
+# Material identity audit directive (references/_index.md)
+# -----------------------------------------------------------------------
+
+# Entry line in references/_index.md: "- **{name}** (...)".
+_MATERIAL_ENTRY_RE = re.compile(r"^\s*-\s+\*\*(.+?)\*\*")
+_MACHINE_READABLE_RE = re.compile(
+    r"machine_readable:\s*(yes|no)\b", re.IGNORECASE,
+)
+
+
+def _build_material_audit_directive(index_content: str) -> str:
+    """Build the identity-audit acceptance directive from ``_index.md``.
+
+    Parses user-material entry lines (``- **name** ...``), splitting
+    them into machine-readable (``machine_readable: yes`` or no
+    annotation — legacy format) and non-machine-readable
+    (``machine_readable: no``) groups.  When the legacy
+    ``## User-Uploaded Files`` section header is present, only entries
+    inside that section count; otherwise only lines carrying an
+    explicit ``machine_readable`` annotation count (so prototype /
+    design entries never pollute the audit).
+
+    A deterministic sample of ``K = min(5, N)`` machine-readable entry
+    names (sorted, first K — reproducible across runs, no randomness)
+    is embedded in the directive so the acceptance LLM must verify a
+    one-to-one identity mapping instead of a vague "fulfills
+    requirements" check.  Non-machine-readable entries are explicitly
+    downgraded to a reference check and must never be silently marked
+    as verified.
+
+    Args:
+        index_content (`str`):
+            Raw text of ``references/_index.md``.
+
+    Returns:
+        `str`:
+            Chinese audit directive block, or ``""`` when the index
+            contains no user-material entries (or input is not a str).
+    """
+    if not isinstance(index_content, str) or not index_content.strip():
+        return ""
+
+    lines = index_content.splitlines()
+    section_scoped = any(
+        line.strip().startswith("## User-Uploaded Files")
+        for line in lines
+    )
+
+    readable: list[str] = []
+    unreadable: list[str] = []
+    in_section = not section_scoped
+    for line in lines:
+        stripped = line.strip()
+        if section_scoped and stripped.startswith("## "):
+            in_section = stripped.startswith("## User-Uploaded Files")
+            continue
+        if not in_section:
+            continue
+        m = _MATERIAL_ENTRY_RE.match(line)
+        if not m:
+            continue
+        anno = _MACHINE_READABLE_RE.search(line)
+        if not section_scoped and anno is None:
+            # No section header to scope by — only explicitly
+            # annotated lines are trustworthy material entries.
+            continue
+        if anno is not None and anno.group(1).lower() == "no":
+            unreadable.append(m.group(1).strip())
+        else:
+            readable.append(m.group(1).strip())
+
+    n, m_cnt = len(readable), len(unreadable)
+    if n == 0 and m_cnt == 0:
+        return ""
+
+    sample = sorted(readable)[: min(5, n)]
+    parts: list[str] = [
+        "## 素材身份对账判据\n",
+        f"- 用户素材清单共 {n} 项可机读条目(另有 {m_cnt} 项不可机读)。"
+        "交付的内容数据必须以该清单为唯一事实源:数量一致、条目一一对应。",
+    ]
+    if sample:
+        parts.append(
+            f"- 抽样核对以下 {len(sample)} 项,交付内容数据中必须存在"
+            "对应记录(名称/标识可辨认对应关系): "
+            + "、".join(sample)
+            + "。任何一项无对应、或交付中出现清单外的虚构条目替代清单"
+            "条目 → 对应需求直接 fail。"
+        )
+    if m_cnt > 0:
+        parts.append(
+            "- 不可机读条目降级为引用检查:确认交付中实际使用/包含了该"
+            "文件;无法核验内容的项不得标记为已验证通过,应在报告中注明"
+            "'需人工确认'。"
+        )
+    return "\n".join(parts) + "\n"
+
+
+# -----------------------------------------------------------------------
 # AcceptanceValidator
 # -----------------------------------------------------------------------
 
@@ -2004,6 +2198,16 @@ class AcceptanceValidator:
         # v113-D: UX failure streak tracking (keyed by reason)
         self._ux_failure_streak: dict[str, int] = {}
         self._last_raw_ux_score: float = 0.0
+        # Previous round's per_requirement results.  The validator is
+        # re-instantiated every round, so cross-round persistence lives
+        # in config["_prev_acceptance_per_req"] (written back by the
+        # orchestrator's retry path); the instance attribute is updated
+        # again at the end of run() for same-instance consumers.  Used
+        # to mark regression feedback (see _mark_regressions).
+        _prev = config.get("_prev_acceptance_per_req")
+        self._prev_per_requirement: dict[str, Any] = (
+            _prev if isinstance(_prev, dict) else {}
+        )
 
     # ------------------------------------------------------------------
     # v113-D: UX failure streak handling
@@ -3045,6 +3249,13 @@ class AcceptanceValidator:
         acceptance["cross_diagnosis"] = getattr(
             self, "_diagnosis_report_raw", "",
         )
+
+        # Round finished — current results become "previous round" for
+        # regression marking (cross-round copy lives in
+        # config["_prev_acceptance_per_req"], written by orchestrator).
+        _final_per_req = acceptance.get("per_requirement", {})
+        if isinstance(_final_per_req, dict) and _final_per_req:
+            self._prev_per_requirement = _final_per_req
 
         return acceptance
 
@@ -6102,7 +6313,9 @@ const {{ chromium }} = require('playwright');
             "- Non-functional features = failure, not 95%\n"
             "- 图片/视觉素材类需求（配图、hero 图、产品图、套图）：以 UX 报告"
             "的内容图真伪结论为准 —— CSS 渐变 / emoji / 内联 SVG / 占位符"
-            "充当内容图 = 该需求未完成（fail），不得因页面整体可用而给分\n\n"
+            "充当内容图 = 该需求未完成（fail），不得因页面整体可用而给分\n"
+            "- 内容数据身份与用户素材清单不符（交付中出现清单外的虚构条目"
+            "替代清单条目）= 对应需求 fail\n\n"
             "## Browser Evidence\n\n"
             "If report includes screenshots/page content → score UX normally.\n"
             "If ONLY code review + curl → ux_score 10-30.\n"
@@ -6956,6 +7169,11 @@ const {{ chromium }} = require('playwright');
                     "and constraints described in these documents.\n\n"
                     f"{index_content}\n"
                 )
+                audit_directive = _build_material_audit_directive(
+                    index_content,
+                )
+                if audit_directive:
+                    parts.append(audit_directive)
             except OSError:
                 pass
 
@@ -8547,9 +8765,22 @@ const {{ chromium }} = require('playwright');
                 len(by_owner["fullstack"]),
             )
 
-    @staticmethod
-    def _post_process_per_requirement(acceptance: dict[str, Any]) -> None:
-        """Normalise per-requirement scores and build targeted feedback."""
+    def _post_process_per_requirement(
+        self, acceptance: dict[str, Any],
+    ) -> None:
+        """Normalise per-requirement scores and build targeted feedback.
+
+        Feedback items for requirements that passed in the previous
+        round but fail now (regressions, see :func:`_mark_regressions`)
+        are prefixed with a regression warning and moved to the front of
+        the feedback list so the rework agent triages them first.
+
+        Args:
+            acceptance (`dict[str, Any]`):
+                Acceptance result dict, mutated in place
+                (``per_requirement`` scores, ``recommendations``,
+                ``regressed_req_ids``).
+        """
         per_req = acceptance.get("per_requirement", {})
         if not per_req:
             return
@@ -8560,12 +8791,21 @@ const {{ chromium }} = require('playwright');
                 if isinstance(s, (int, float)) and s > 1:
                     rdata["score"] = s / 100.0
 
-        failed_reqs = [
-            f"[{rid}] {rdata.get('reason', 'failed')}"
+        regressed = _mark_regressions(
+            getattr(self, "_prev_per_requirement", None), per_req,
+        )
+        if regressed:
+            acceptance["regressed_req_ids"] = sorted(regressed)
+
+        failed_pairs = [
+            (str(rid), f"[{rid}] {rdata.get('reason', 'failed')}")
             for rid, rdata in per_req.items()
             if isinstance(rdata, dict)
             and not rdata.get("passed", True)
         ]
+        failed_reqs = _prioritize_regression_feedback(
+            failed_pairs, regressed,
+        )
         if failed_reqs:
             existing_recs = acceptance.get("recommendations", [])
             acceptance["recommendations"] = (
