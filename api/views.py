@@ -858,6 +858,10 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     text_content=text_content,
                     summary=summary,
                 )
+                from api.tasks.chat_tasks import (
+                    bind_attachment_file_to_project,
+                )
+                bind_attachment_file_to_project(file, conversation)
 
                 # Create service attachment for LLM context
                 attachments.append(ServiceFileAttachment(

@@ -194,6 +194,29 @@ def _publish(client, channel: str, event_type: str, data: dict) -> None:
         logger.warning("[chat_task] Centrifugo publish failed for event=%s", event_type)
 
 
+def bind_attachment_file_to_project(file, conversation) -> None:
+    """Bind a chat-attachment file to the conversation's project.
+
+    Files uploaded in chat are created with ``project=None`` and linked
+    to the conversation only through ``MessageAttachment``.  Binding
+    them to the project makes them surface as project files
+    (``/api/v1/files/?project=``) — the execution container fetches
+    user materials through that endpoint into
+    ``/workspace/shared/references/``.  Round-797 regression: unbound
+    product photos never reached the container and agents fabricated
+    replacement products.
+
+    Args:
+        file (`api.models.File`):
+            The attached file (saved).
+        conversation (`api.models.Conversation`):
+            The conversation the message belongs to.
+    """
+    if conversation.project_id and file.project_id is None:
+        file.project_id = conversation.project_id
+        file.save(update_fields=["project"])
+
+
 def _ensure_project_and_notify(conversation, tenant_id, pub, *, name_prefix="项目"):
     """Ensure the conversation has a Project, notifying the frontend early.
 
@@ -1012,6 +1035,7 @@ def chat_stream_task(
                 text_content=text_content,
                 summary=summary,
             )
+            bind_attachment_file_to_project(file, conversation)
             attachments.append(ServiceFileAttachment(
                 id=file.id,
                 filename=file.name,
