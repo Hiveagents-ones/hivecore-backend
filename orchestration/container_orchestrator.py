@@ -910,6 +910,47 @@ def _repo_file_exists(norm_path: str, repo_path: str) -> bool:
     return any(os.path.exists(c) for c in candidates)
 
 
+def _rework_stage_progress(
+    round_num: int, stage: str, count: int = 0,
+) -> tuple[str, str]:
+    """Build the ``(phase, message)`` pair for a rework-round transition.
+
+    Fix rounds (R2+) previously went silent between the consensus tail
+    (``consensus_r5_5``) and the merge step — the board execution that
+    dominates wall-clock time never emitted a progress event, so
+    ``ExecutionProgress.current_phase`` stayed on the stale consensus
+    label for the whole hour. This helper centralises the phase tags
+    for the two missing transitions so they stay within the phase
+    vocabulary consumers already map (``planning`` / ``executing``).
+
+    Args:
+        round_num (`int`):
+            The 1-based execution round number.
+        stage (`str`):
+            ``"roundtable"`` — rework consensus about to start;
+            ``"board"`` — fix tasks dispatched, board execution running.
+        count (`int`, optional):
+            Contextual count shown in the message: pending fix items
+            for ``"roundtable"``, feedback entries for ``"board"``.
+
+    Returns:
+        `tuple[str, str]`:
+            ``(phase, message)`` where ``phase`` is an existing
+            progress-phase tag (never a new enum value).
+    """
+    if stage == "roundtable":
+        return (
+            "planning",
+            f"[Round {round_num}] 返工圆桌讨论中({count} 项待修复)...",
+        )
+    if stage == "board":
+        return (
+            "executing",
+            f"[Round {round_num}] 修复任务执行中({count} 项反馈)...",
+        )
+    raise ValueError(f"unknown rework stage: {stage!r}")
+
+
 def _should_run_plan_critique(
     config: dict,
     subtask: dict,
@@ -10299,6 +10340,10 @@ class ContainerOrchestrator:
                         "to consensus",
                         len(pending),
                     )
+            _rt_phase, _rt_msg = _rework_stage_progress(
+                round_num, "roundtable", count=len(work_nodes),
+            )
+            self.sse.on_progress(phase=_rt_phase, message=_rt_msg)
             _, consensus_plans = await self._run_consensus(
                 work_nodes, config_map, llm_config,
                 acceptance_feedback=fix_feedback,
@@ -10653,6 +10698,17 @@ class ContainerOrchestrator:
             )
 
         if board_coros:
+            _bd_phase, _bd_msg = _rework_stage_progress(
+                round_num, "board",
+                count=len(acceptance_feedback or []),
+            )
+            self.sse.on_progress(
+                phase=_bd_phase,
+                total_tasks=sum(
+                    len(v) for v in agent_tasks_map.values()
+                ),
+                message=_bd_msg,
+            )
             gather_results = await asyncio.gather(
                 *board_coros, return_exceptions=True,
             )
