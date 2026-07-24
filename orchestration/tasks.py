@@ -4056,20 +4056,51 @@ def _collect_requirements_data(project) -> list[dict]:
 def _collect_project_files(project) -> list[dict]:
     """Collect user-uploaded files associated with this project.
 
+    Two sources are merged:
+
+    1. ``File`` records bound to the project (workspace uploads) with
+       content_status='ready' or 'uploaded'.
+    2. Files attached to messages in the project's main conversation
+       (chat uploads).  These are linked via ``MessageAttachment`` and
+       typically have ``project=None``; binary files (images) often
+       carry ``content_status='failed'`` because text extraction does
+       not apply, yet the raw url/s3_key is downloadable — so they are
+       gated on having a URL instead of on extraction status.  Round
+       797 regression: user product photos silently never reached
+       ``/workspace/shared/references/`` and agents fabricated
+       replacement products.
+
     Returns:
         List of dicts with file metadata and S3 URL for container
-        download. Only includes files with content_status='ready'
-        or 'uploaded'.
+        download.
     """
     from api.models import File
 
-    files = File.objects.filter(
-        project=project,
-        content_status__in=["ready", "uploaded"],
-    ).order_by("-created_at")[:50]  # cap to avoid huge payloads
+    files = list(
+        File.objects.filter(
+            project=project,
+            content_status__in=["ready", "uploaded"],
+        ).order_by("-created_at")[:50]  # cap to avoid huge payloads
+    )
+
+    conversation = project.main_conversation
+    if conversation is not None:
+        seen_ids = {f.id for f in files}
+        chat_files = (
+            File.objects.filter(
+                message_attachments__message__conversation=conversation,
+            )
+            .exclude(url="", s3_key="")
+            .order_by("-created_at")
+            .distinct()[:50]
+        )
+        for f in chat_files:
+            if f.id not in seen_ids:
+                seen_ids.add(f.id)
+                files.append(f)
 
     result = []
-    for f in files:
+    for f in files[:50]:
         entry: dict = {
             "name": f.name,
             "file_type": f.file_type,
