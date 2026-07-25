@@ -5120,6 +5120,23 @@ const {{ chromium }} = require('playwright');
             "填 true,否则填 false\n"
             "- **即使没有任何写操作,也必须写入空数组 `[]`**\n"
             "- 该文件位于共享目录,不受工作区只读限制,用 Bash 写入即可\n\n"
+            # Round 12cfc381: a write endpoint answered {"success": true}
+            # while the read endpoint's envelope for the same resource
+            # diverged; contract-check only matched path/method, so the
+            # mismatch survived to manual review. Force a read-back after
+            # every mutating call.
+            "### 8. 写后重读一致性（硬性要求）\n"
+            "每个变更类请求（POST/PUT/PATCH/DELETE）拿到成功响应后,"
+            "**必须立即 GET 重读**受影响的资源,核对变更确实生效:\n"
+            "- 更新类请求 → GET 重读应看到**新值已写入**;"
+            "删除类请求 → GET 重读应表明该条目**不再存在**"
+            "（404 或已从清单中消失）\n"
+            "- 写接口**仅返回** `{\"success\": true}` 一类确认对象、"
+            "而 GET 重读发现状态**未变** → 该端点**判定失败**,"
+            "并在报告中注明「写后读不一致」\n"
+            "- 写接口响应体与读接口**同一资源**的结构不一致"
+            "（如写返回确认对象、读返回完整资源或清单）时,"
+            "**必须**在报告中列出该差异,供前端对照处理响应格式\n\n"
             "## 输出\n\n"
             "用 **中文（简体中文）** 输出详细的 API 测试报告，包含：\n"
             "1. 每个端点的测试结果（请求、响应、状态码）\n"
@@ -5255,7 +5272,7 @@ const {{ chromium }} = require('playwright');
             "browser_snapshot、browser_take_screenshot、"
             "browser_console_messages、browser_network_requests、"
             "browser_click、browser_type、"
-            "browser_hover、browser_select_option）\n"
+            "browser_hover、browser_select_option、browser_evaluate）\n"
             "- **严禁调用**: `mcp__playwright__browser_install` — "
             "浏览器已预装，调用会导致超时挂起！\n"
             "- **严禁使用**: Read、Grep、Glob（不能看源代码）\n"
@@ -5396,6 +5413,25 @@ const {{ chromium }} = require('playwright');
             "或重定向到登录页,属于**可接受行为**,不得标记 blocking,"
             "也不得计为缺陷;只有**实际可达路由**上的白屏、崩溃、"
             "数据错误才可判 blocking。\n"
+            "\n"
+            # Round 12cfc381: a thumbnail fell back to a non-existent
+            # placeholder path; asset integrity was only enforced for
+            # content images, so the broken non-content image survived
+            # to manual review.
+            "【资源完整性（全页面,硬性）】已访问的**每个页面**都必须用 "
+            "browser_evaluate 枚举全部 img 元素,记录 src 与 "
+            "naturalWidth。任何 naturalWidth==0 的图片都必须记录"
+            "（页面 + src）,**不限于内容图**——缩略图/头像/图标等"
+            "一并检查:\n"
+            "- 内容图 broken = 对应需求判 fail\n"
+            "- 非内容图 broken = UX 扣分项,并列入改进建议\n"
+            "- 数据字段缺失时回退引用**不存在的占位文件路径**"
+            "（如 /placeholder-*.jpg 返回 404）,视同 broken\n"
+            "\n"
+            "【疑似测试残留】页面数据中出现明显的测试占位记录"
+            "（名称含 test/示例/占位等字样,且与正常内容不符）时,"
+            "在报告中单独列出「疑似测试残留待清理」清单,进入改进建议;"
+            "**不直接扣分**,避免误伤正常业务用词。\n"
             "\n"
         )
         prompt = _v113_skill_prefix + prompt
