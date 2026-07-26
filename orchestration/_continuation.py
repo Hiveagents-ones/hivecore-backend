@@ -1,0 +1,494 @@
+# -*- coding: utf-8 -*-
+"""P0 cross-round project continuation.
+
+When a project already has a completed delivery and the user submits an
+incremental request, the backend injects a ``continuation`` payload into
+the new round's container config. The container then restores the
+previous delivery into its fresh delivery repos and re-enters
+incremental mode (``_incremental_round``) using the same recipe as
+``ContainerOrchestrator._cleanup_round(preserve_code=True)``, so agents
+modify existing code instead of rebuilding from scratch.
+
+Two restore paths:
+
+1. **Primary — bare-repo tarball**: each delivery uploads
+   ``deliveries/{tenant}/{project}/{round}/continuation/repos.tar.gz``
+   (built by :func:`build_repos_tarball`). Restore is a bare-to-bare
+   ``git fetch`` which preserves full git history.
+2. **Fallback — per-file artifacts**: legacy deliveries (shipped before
+   the tarball existed) are reconstructed from ``ExecutionArtifact``
+   rows into a single baseline commit.
+
+Backend-side (Django ORM) code lives in
+:func:`build_continuation_payload`; everything else is dependency-free
+so it can run inside the orchestrator container and in plain pytest.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import os
+import subprocess
+import tarfile
+import tempfile
+from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
+
+# Sanity bound for the legacy per-file fallback. Deliveries larger than
+# this are truncated (logged) — the tarball path has no such limit.
+MAX_FALLBACK_ARTIFACTS = 2000
+
+_GIT_TIMEOUT = 180
+
+
+# ---------------------------------------------------------------------------
+# Backend side (Django ORM — only imported inside the function)
+# ---------------------------------------------------------------------------
+
+
+def build_continuation_payload(project_id: str) -> dict | None:
+    """Build the ``continuation`` config payload for a new round.
+
+    Args:
+        project_id (`str`):
+            The project whose delivery history should be continued.
+
+    Returns:
+        `dict | None`:
+            Payload with keys ``source_round_id``,
+            ``source_round_number``, ``repos_s3_key``,
+            ``acceptance_map`` and ``artifacts``; or ``None`` when the
+            project has no completed round or nothing restorable.
+    """
+    from execution.models import ExecutionArtifact, ExecutionRound
+
+    prev = (
+        ExecutionRound.objects
+        .filter(project_id=project_id, status="completed")
+        .order_by("-round_number", "-completed_at")
+        .first()
+    )
+    if prev is None:
+        return None
+
+    ecs_context = prev.ecs_context or {}
+    repos_s3_key = ecs_context.get("continuation_s3_key", "") or ""
+
+    payload: dict[str, Any] = {
+        "source_round_id": str(prev.id),
+        "source_round_number": prev.round_number,
+        "repos_s3_key": repos_s3_key,
+        "acceptance_map": prev.acceptance_map or {},
+        "artifacts": [],
+    }
+
+    if repos_s3_key:
+        return payload
+
+    # Legacy fallback: reconstruct from per-file artifact records.
+    rows = list(
+        ExecutionArtifact.objects
+        .filter(execution_round=prev)
+        .values("file_path", "s3_key")[: MAX_FALLBACK_ARTIFACTS + 1]
+    )
+    if len(rows) > MAX_FALLBACK_ARTIFACTS:
+        logger.warning(
+            "[continuation] project %s round %s: %d+ artifacts, "
+            "fallback truncated to %d",
+            project_id, prev.id, len(rows), MAX_FALLBACK_ARTIFACTS,
+        )
+        rows = rows[:MAX_FALLBACK_ARTIFACTS]
+
+    artifacts = select_fallback_artifacts(rows)
+
+    if not artifacts:
+        logger.info(
+            "[continuation] project %s: prior round %s has no "
+            "restorable artifacts — greenfield",
+            project_id, prev.id,
+        )
+        return None
+
+    payload["artifacts"] = artifacts
+    return payload
+
+
+def select_fallback_artifacts(rows: list[dict]) -> list[dict[str, str]]:
+    """Filter artifact rows down to the restorable source baseline.
+
+    Single-repo deliveries always contain root-level files
+    (``package.json``, ``index.html``, ...). In that layout a
+    ``frontend/`` prefix can only be the built dist re-uploaded with
+    ``path_prefix="frontend/"`` — excluded from the source baseline.
+    Multi-repo deliveries have no root-level files, so the prefix is a
+    real repo directory and is kept.
+
+    Args:
+        rows (`list[dict]`):
+            Items with ``file_path`` and ``s3_key``.
+
+    Returns:
+        `list[dict[str, str]]`:
+            Items with ``path`` and ``s3_key``.
+    """
+    paths = [r.get("file_path") or "" for r in rows]
+    has_root_files = any(p and "/" not in p for p in paths)
+
+    artifacts: list[dict[str, str]] = []
+    for row in rows:
+        path = row.get("file_path") or ""
+        s3_key = row.get("s3_key") or ""
+        if not path or not s3_key:
+            continue
+        if has_root_files and path.startswith("frontend/"):
+            continue
+        artifacts.append({"path": path, "s3_key": s3_key})
+    return artifacts
+
+
+# ---------------------------------------------------------------------------
+# Cloud download primitive (mirror of container _upload_bytes)
+# ---------------------------------------------------------------------------
+
+
+def download_bytes(key: str) -> bytes | None:
+    """Download an object from S3 or OSS depending on ``CLOUD_PROVIDER``.
+
+    Args:
+        key (`str`):
+            Object key inside the media bucket.
+
+    Returns:
+        `bytes | None`:
+            Object content, or ``None`` on any failure (logged).
+    """
+    provider = os.environ.get("CLOUD_PROVIDER", "aws")
+    bucket = os.environ.get("S3_BUCKET") or os.environ.get(
+        "OSS_BUCKET_NAME", ""
+    )
+
+    if provider == "aliyun":
+        try:
+            import oss2
+
+            ak = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
+            sk = os.environ.get("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
+            endpoint = os.environ.get(
+                "OSS_ENDPOINT", "https://oss-cn-hangzhou.aliyuncs.com"
+            )
+            auth = oss2.Auth(ak, sk)
+            bucket_obj = oss2.Bucket(auth, endpoint, bucket)
+            return bucket_obj.get_object(key).read()
+        except Exception as exc:
+            logger.warning("OSS download failed for %s: %s", key[:80], exc)
+            return None
+    else:
+        try:
+            import boto3
+
+            s3 = boto3.client("s3")
+            return s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+        except Exception as exc:
+            logger.warning("S3 download failed for %s: %s", key[:80], exc)
+            return None
+
+
+# ---------------------------------------------------------------------------
+# Delivery side: tarball builder
+# ---------------------------------------------------------------------------
+
+
+def build_repos_tarball(delivery_repos: dict[str, str]) -> bytes:
+    """Tar all bare delivery repos into a single gzipped archive.
+
+    Args:
+        delivery_repos (`dict[str, str]`):
+            Mapping of repo name to bare repo path
+            (``WorkspaceManager._delivery_repos``).
+
+    Returns:
+        `bytes`:
+            The ``.tar.gz`` archive; each repo stored as
+            ``{name}.git/``.
+    """
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, bare_path in delivery_repos.items():
+            tar.add(bare_path, arcname=f"{name}.git")
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Container side: restore paths
+# ---------------------------------------------------------------------------
+
+
+def _safe_extract(tar: "tarfile.TarFile", target_dir: str) -> None:
+    """Extract *tar* into *target_dir*, skipping unsafe member paths."""
+    for member in tar.getmembers():
+        name = member.name
+        if name.startswith(("/", "\\")) or ".." in name.split("/"):
+            logger.warning(
+                "[continuation] skipping unsafe tar member: %s", name
+            )
+            continue
+        try:
+            tar.extract(member, target_dir, filter="data")
+        except TypeError:  # Python < 3.12 lacks the filter kwarg
+            tar.extract(member, target_dir)
+
+
+def restore_repos_tarball(
+    workspace: Any,
+    s3_key: str,
+    download: Callable[[str], bytes | None] | None = None,
+) -> bool:
+    """Restore previous bare repos into the current delivery repos.
+
+    Downloads the ``repos.tar.gz`` bundle and fast-forwards every
+    branch of each bundled repo into the matching freshly-created bare
+    repo (``git --git-dir NEW fetch OLD '+refs/heads/*:refs/heads/*'``),
+    preserving full git history.
+
+    Args:
+        workspace (`Any`):
+            ``WorkspaceManager`` instance (uses ``_delivery_repos``).
+        s3_key (`str`):
+            OSS/S3 key of the continuation tarball.
+        download (`Callable | None`, optional):
+            Injectable downloader for tests; defaults to
+            :func:`download_bytes`.
+
+    Returns:
+        `bool`:
+            True when at least one repo was restored.
+    """
+    dl = download or download_bytes
+    data = dl(s3_key)
+    if not data:
+        logger.warning(
+            "[continuation] tarball download failed: %s", s3_key[:120]
+        )
+        return False
+
+    tmp = tempfile.mkdtemp(prefix="hc_continuation_")
+    tar_path = os.path.join(tmp, "repos.tar.gz")
+    with open(tar_path, "wb") as f:
+        f.write(data)
+    try:
+        with tarfile.open(tar_path, "r:gz") as tar:
+            _safe_extract(tar, tmp)
+    except (tarfile.TarError, OSError) as exc:
+        logger.warning("[continuation] tarball extract failed: %s", exc)
+        return False
+
+    repos: dict[str, str] = getattr(workspace, "_delivery_repos", {}) or {}
+    restored_any = False
+    for name, new_bare in repos.items():
+        old_bare = os.path.join(tmp, f"{name}.git")
+        if not os.path.isdir(old_bare):
+            logger.warning(
+                "[continuation] repo '%s' not in bundle — starts empty",
+                name,
+            )
+            continue
+        result = subprocess.run(
+            [
+                "git", "--git-dir", new_bare, "fetch", old_bare,
+                "+refs/heads/*:refs/heads/*",
+            ],
+            capture_output=True, text=True, timeout=_GIT_TIMEOUT,
+        )
+        if result.returncode == 0:
+            restored_any = True
+            logger.info("[continuation] repo '%s' restored", name)
+        else:
+            logger.warning(
+                "[continuation] repo '%s' restore failed: %s",
+                name, result.stderr.strip()[:300],
+            )
+
+    bundle_names = {
+        d[: -len(".git")]
+        for d in os.listdir(tmp)
+        if d.endswith(".git") and os.path.isdir(os.path.join(tmp, d))
+    }
+    orphans = bundle_names - set(repos)
+    if orphans:
+        logger.warning(
+            "[continuation] bundle repos not in current topology "
+            "(dropped): %s", sorted(orphans),
+        )
+    return restored_any
+
+
+def _run_git(args: list[str], cwd: str) -> "subprocess.CompletedProcess":
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd, capture_output=True, text=True, timeout=_GIT_TIMEOUT,
+    )
+
+
+def restore_artifact_files(
+    workspace: Any,
+    artifacts: list[dict],
+    download: Callable[[str], bytes | None] | None = None,
+) -> bool:
+    """Legacy fallback: rebuild a baseline commit from per-file artifacts.
+
+    Used for deliveries shipped before the repos tarball existed.
+    Files are cloned-in, committed as a single ``continuation
+    baseline`` commit and pushed to ``main``. Multi-repo layouts route
+    each file by its first path segment; unmapped segments are skipped.
+
+    Args:
+        workspace (`Any`):
+            ``WorkspaceManager`` instance (uses ``_delivery_repos``).
+        artifacts (`list[dict]`):
+            Items with ``path`` and ``s3_key``.
+        download (`Callable | None`, optional):
+            Injectable downloader for tests.
+
+    Returns:
+        `bool`:
+            True when at least one repo received the baseline commit.
+    """
+    dl = download or download_bytes
+    repos: dict[str, str] = getattr(workspace, "_delivery_repos", {}) or {}
+    if not repos:
+        logger.warning("[continuation] no delivery repos to restore into")
+        return False
+
+    multi = len(repos) > 1
+    default_name = next(iter(repos))
+    tmp = tempfile.mkdtemp(prefix="hc_cont_files_")
+    clones: dict[str, str] = {}
+
+    def _clone(name: str) -> str | None:
+        clone_dir = os.path.join(tmp, f"clone_{name}")
+        result = _run_git(["clone", repos[name], clone_dir], cwd=tmp)
+        if result.returncode != 0:
+            logger.warning(
+                "[continuation] clone of '%s' failed: %s",
+                name, result.stderr.strip()[:300],
+            )
+            return None
+        _run_git(
+            ["config", "user.email", "agent@hivecore.local"], cwd=clone_dir
+        )
+        _run_git(["config", "user.name", "HiveCore Agent"], cwd=clone_dir)
+        return clone_dir
+
+    written = 0
+    for art in artifacts:
+        path = (art.get("path") or "").strip()
+        s3_key = art.get("s3_key") or ""
+        if not path or not s3_key:
+            continue
+        if path.startswith(("/", "\\")) or ".." in path.split("/"):
+            continue
+        if multi:
+            seg, _, rel = path.partition("/")
+            if seg in repos and rel:
+                name, rel_path = seg, rel
+            else:
+                logger.debug(
+                    "[continuation] unmapped multi-repo path skipped: %s",
+                    path,
+                )
+                continue
+        else:
+            name, rel_path = default_name, path
+
+        if name not in clones:
+            clone_dir = _clone(name)
+            if clone_dir is None:
+                continue
+            clones[name] = clone_dir
+        data = dl(s3_key)
+        if data is None:
+            continue
+        file_path = os.path.join(clones[name], rel_path)
+        os.makedirs(os.path.dirname(file_path) or clones[name], exist_ok=True)
+        with open(file_path, "wb") as f:
+            f.write(data)
+        written += 1
+
+    if not written:
+        logger.warning("[continuation] fallback restored 0 files")
+        return False
+
+    restored_any = False
+    for name, clone_dir in clones.items():
+        # Force-add: the baseline must reproduce the delivery exactly,
+        # even for files the delivered .gitignore would exclude (e.g.
+        # .hivecore/contracts/api_spec.json).
+        _run_git(["add", "-A", "-f"], cwd=clone_dir)
+        commit = _run_git(
+            ["commit", "-m", "continuation baseline (previous delivery)"],
+            cwd=clone_dir,
+        )
+        if commit.returncode != 0:
+            logger.warning(
+                "[continuation] baseline commit for '%s' failed: %s",
+                name, commit.stderr.strip()[:300],
+            )
+            continue
+        push = _run_git(["push", "origin", "HEAD:main"], cwd=clone_dir)
+        if push.returncode == 0:
+            restored_any = True
+            logger.info(
+                "[continuation] repo '%s' baseline pushed (%d files total)",
+                name, written,
+            )
+        else:
+            logger.warning(
+                "[continuation] baseline push for '%s' failed: %s",
+                name, push.stderr.strip()[:300],
+            )
+    return restored_any
+
+
+# ---------------------------------------------------------------------------
+# Incremental-mode flags (same recipe as _cleanup_round preserve_code=True)
+# ---------------------------------------------------------------------------
+
+
+def apply_incremental_flags(config: dict, continuation: dict) -> None:
+    """Re-enter incremental mode after a successful restore.
+
+    Mirrors ``ContainerOrchestrator._cleanup_round(preserve_code=True)``:
+    sets ``_incremental_round``, ``_prev_acceptance_map``,
+    ``_prev_acceptance_per_req``, ``_passed_reqs_snapshot`` and loads
+    the regression playbook.
+
+    Args:
+        config (`dict`):
+            The orchestrator's mutable config dict.
+        continuation (`dict`):
+            The continuation payload (uses ``acceptance_map``).
+    """
+    prev_am = continuation.get("acceptance_map") or {}
+    config["_incremental_round"] = True
+    config["_prev_acceptance_map"] = dict(prev_am)
+    config["_prev_acceptance_per_req"] = (
+        prev_am.get("per_requirement", {}) or {}
+    )
+
+    from orchestration._passed_reqs_snapshot import build_passed_reqs_snapshot
+
+    config["_passed_reqs_snapshot"] = build_passed_reqs_snapshot(prev_am)
+
+    try:
+        from orchestration._regression_playbook import load_playbook
+
+        config["_regression_playbook"] = load_playbook(
+            config.get("regression_playbook_path")
+        )
+    except Exception:
+        logger.warning(
+            "[continuation] regression playbook load failed — continuing",
+            exc_info=True,
+        )

@@ -10215,6 +10215,7 @@ class ContainerOrchestrator:
         round_result["files"] = files
         round_result["s3_keys"] = s3_keys
         self._enrich_file_details_with_git(upload_dir, file_details, round_result)
+        self._upload_continuation_bundle(round_result)
         round_result["file_details"] = file_details
         round_result["agent_usage"] = list(self.executor._agent_usage)
         self.sse.on_topology_update("deliver-main", "completed")
@@ -11184,6 +11185,7 @@ class ContainerOrchestrator:
         round_result["files"] = files
         round_result["s3_keys"] = s3_keys
         self._enrich_file_details_with_git(upload_dir, file_details, round_result)
+        self._upload_continuation_bundle(round_result)
         round_result["file_details"] = file_details
         round_result["agent_usage"] = list(self.executor._agent_usage)
         self.sse.on_topology_update("deliver-main", "completed")
@@ -12355,6 +12357,92 @@ class ContainerOrchestrator:
         if self._sidecar_mode:
             self.workspace.start_git_daemon()
 
+    def _restore_continuation(self) -> None:
+        """P0: restore the previous delivery for a cross-round continuation.
+
+        Consumes ``config["continuation"]`` injected by the backend when
+        the project already has a completed delivery. Primary path
+        restores the bare-repo tarball (full git history); legacy
+        deliveries fall back to per-file artifacts. On success the
+        round re-enters incremental mode via the same recipe as
+        ``_cleanup_round(preserve_code=True)``.
+        """
+        continuation = self.config.get("continuation") or {}
+        if not continuation or self.config.get("_continuation_restored"):
+            return
+
+        from orchestration import _continuation as cmod
+
+        restored = False
+        try:
+            repos_s3_key = continuation.get("repos_s3_key") or ""
+            if repos_s3_key:
+                restored = cmod.restore_repos_tarball(
+                    self.workspace, repos_s3_key
+                )
+            if not restored and continuation.get("artifacts"):
+                restored = cmod.restore_artifact_files(
+                    self.workspace, continuation["artifacts"]
+                )
+        except Exception:
+            logger.exception(
+                "[continuation] restore crashed — greenfield round"
+            )
+            return
+
+        if not restored:
+            logger.warning(
+                "[continuation] restore failed — greenfield round"
+            )
+            return
+
+        self.config["_continuation_restored"] = True
+        cmod.apply_incremental_flags(self.config, continuation)
+        self.sse.on_progress(
+            phase="init",
+            message=(
+                "Continuation: restored delivery from previous round "
+                f"({len(self.config.get('_passed_reqs_snapshot', []))} "
+                "passed reqs protected)"
+            ),
+        )
+        logger.info(
+            "[continuation] restored from round %s — incremental mode on",
+            continuation.get("source_round_id", ""),
+        )
+
+    def _upload_continuation_bundle(self, round_result: dict) -> None:
+        """P0: tar bare delivery repos to OSS for future continuation.
+
+        Uploads ``deliveries/{tenant}/{project}/{round}/continuation/
+        repos.tar.gz`` and records the key in
+        ``round_result["continuation_s3_key"]`` so the backend persists
+        it into ``ExecutionRound.ecs_context``. Non-fatal on failure.
+        """
+        if not self._use_delivery_repo:
+            return
+        repos = getattr(self.workspace, "_delivery_repos", {}) or {}
+        if not repos:
+            return
+        try:
+            from orchestration._continuation import build_repos_tarball
+
+            data = build_repos_tarball(repos)
+            key = (
+                f"deliveries/{self.tenant_id}/{self.project_id}/"
+                f"{self.execution_round_id}/continuation/repos.tar.gz"
+            )
+            if _upload_bytes(key, data, "application/gzip"):
+                round_result["continuation_s3_key"] = key
+                logger.info(
+                    "[continuation] repos bundle uploaded: %s (%d bytes)",
+                    key, len(data),
+                )
+        except Exception:
+            logger.exception(
+                "[continuation] bundle upload failed — non-fatal"
+            )
+
     def _write_required_flows(self, consensus: dict) -> None:
         """v113-C: write required_flows from consensus to shared/required-flows.json.
 
@@ -12983,6 +13071,9 @@ class ContainerOrchestrator:
         # project_spec.json, before scaffold/agents need the repos) ---
         if self._use_delivery_repo:
             self._init_repos_from_consensus()
+            # P0: cross-round continuation — restore previous delivery
+            # into the fresh bare repos before scaffold/agents run.
+            self._restore_continuation()
 
         # v113-C: write required-flows.json from consensus project_spec
         # (or fallback to ux_validation_protocol default). UX acceptance

@@ -831,6 +831,29 @@ async def _execute_a2a_async(
 
             execution_round.task_graph_state = graph_data
 
+        # ── 3a-cont (P0). Cross-round continuation ────────────
+        # If the project already has a completed delivery, inject the
+        # continuation payload so the container restores it and enters
+        # incremental mode instead of rebuilding from scratch.
+        try:
+            from orchestration._continuation import (
+                build_continuation_payload,
+            )
+
+            _continuation = build_continuation_payload(project_id)
+        except Exception:
+            logger.exception(
+                "continuation payload build failed — greenfield round"
+            )
+            _continuation = None
+        if _continuation:
+            container_config["continuation"] = _continuation
+            logger.info(
+                "Continuation enabled from round %s (round_number=%s)",
+                _continuation.get("source_round_id"),
+                _continuation.get("source_round_number"),
+            )
+
         # ── 3b. Auto-split requirements into departments ──────
         # Runs LLM domain analysis and persists Department records.
         # On failure, falls back to flat execution (no departments).
@@ -2908,6 +2931,14 @@ def _update_execution_round(execution_round, result: dict) -> None:
     if patch_s3_key:
         ecs_context = execution_round.ecs_context or {}
         ecs_context["patch_s3_key"] = patch_s3_key
+        execution_round.ecs_context = ecs_context
+        execution_round.save(update_fields=["ecs_context"])
+
+    # ── Persist continuation bundle key (P0 cross-round continuation) ──
+    continuation_s3_key = result.get("continuation_s3_key")
+    if continuation_s3_key:
+        ecs_context = execution_round.ecs_context or {}
+        ecs_context["continuation_s3_key"] = continuation_s3_key
         execution_round.ecs_context = ecs_context
         execution_round.save(update_fields=["ecs_context"])
 

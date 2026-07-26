@@ -1,0 +1,324 @@
+# -*- coding: utf-8 -*-
+"""P0 cross-round continuation: tarball round-trip, fallback restore,
+incremental flags and backend payload builder."""
+from __future__ import annotations
+
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from orchestration._continuation import (
+    apply_incremental_flags,
+    build_continuation_payload,
+    build_repos_tarball,
+    restore_artifact_files,
+    restore_repos_tarball,
+)
+
+
+# ---------------------------------------------------------------------------
+# Git helpers
+# ---------------------------------------------------------------------------
+
+_GIT_ID = ["-c", "user.email=t@t.local", "-c", "user.name=T"]
+
+
+def _git(args, cwd):
+    return subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True,
+        timeout=60,
+    )
+
+
+def _make_bare(path):
+    """Create an empty bare repo the way init_delivery_repo does."""
+    path.mkdir(parents=True, exist_ok=True)
+    r = _git(["init", "--bare", str(path)], cwd=path.parent)
+    assert r.returncode == 0, r.stderr
+    r = _git(["symbolic-ref", "HEAD", "refs/heads/main"], cwd=path)
+    assert r.returncode == 0, r.stderr
+
+
+def _seed_bare(path, files: dict[str, str]):
+    """Create a bare repo containing *files* on main."""
+    _make_bare(path)
+    work = path.parent / (path.name + ".work")
+    r = _git(["clone", str(path), str(work)], cwd=path.parent)
+    assert r.returncode == 0, r.stderr
+    for rel, content in files.items():
+        fp = work / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(content, encoding="utf-8")
+    assert _git(["add", "-A"], cwd=work).returncode == 0
+    r = _git([*_GIT_ID, "commit", "-m", "seed"], cwd=work)
+    assert r.returncode == 0, r.stderr
+    r = _git(["push", "origin", "HEAD:main"], cwd=work)
+    assert r.returncode == 0, r.stderr
+
+
+def _clone_and_read(bare, rel, tmp_path, tag):
+    clone = tmp_path / f"verify_{tag}"
+    r = _git(["clone", str(bare), str(clone)], cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    return (clone / rel).read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Tarball round-trip
+# ---------------------------------------------------------------------------
+
+
+def test_tarball_roundtrip_multi_repo(tmp_path):
+    old_fe = tmp_path / "old" / "frontend.git"
+    old_be = tmp_path / "old" / "backend.git"
+    _seed_bare(old_fe, {"src/App.tsx": "export default 1\n"})
+    _seed_bare(old_be, {"app.py": "print('hi')\n"})
+
+    data = build_repos_tarball(
+        {"frontend": str(old_fe), "backend": str(old_be)}
+    )
+    assert isinstance(data, bytes) and len(data) > 0
+
+    new_fe = tmp_path / "new" / "frontend.git"
+    new_be = tmp_path / "new" / "backend.git"
+    _make_bare(new_fe)
+    _make_bare(new_be)
+    ws = SimpleNamespace(
+        _delivery_repos={"frontend": str(new_fe), "backend": str(new_be)}
+    )
+
+    ok = restore_repos_tarball(ws, "any/key", download=lambda k: data)
+    assert ok is True
+    assert _clone_and_read(
+        new_fe, "src/App.tsx", tmp_path, "fe"
+    ) == "export default 1\n"
+    assert _clone_and_read(
+        new_be, "app.py", tmp_path, "be"
+    ) == "print('hi')\n"
+
+
+def test_tarball_restore_partial_topology(tmp_path):
+    """Repo missing from the bundle starts empty; the rest restores."""
+    old_main = tmp_path / "old" / "main.git"
+    _seed_bare(old_main, {"index.html": "<h1>v1</h1>"})
+    data = build_repos_tarball({"main": str(old_main)})
+
+    new_main = tmp_path / "new" / "main.git"
+    new_extra = tmp_path / "new" / "extra.git"
+    _make_bare(new_main)
+    _make_bare(new_extra)
+    ws = SimpleNamespace(
+        _delivery_repos={"main": str(new_main), "extra": str(new_extra)}
+    )
+
+    assert restore_repos_tarball(ws, "k", download=lambda k: data) is True
+    assert "v1" in _clone_and_read(new_main, "index.html", tmp_path, "m")
+
+
+def test_tarball_restore_download_failure(tmp_path):
+    ws = SimpleNamespace(_delivery_repos={"main": str(tmp_path / "m.git")})
+    assert restore_repos_tarball(ws, "k", download=lambda k: None) is False
+
+
+# ---------------------------------------------------------------------------
+# Per-file fallback
+# ---------------------------------------------------------------------------
+
+
+def test_fallback_single_repo(tmp_path):
+    bare = tmp_path / "main.git"
+    _make_bare(bare)
+    ws = SimpleNamespace(_delivery_repos={"main": str(bare)})
+    blobs = {"k1": b"<h1>hello</h1>", "k2": b"body{margin:0}"}
+    artifacts = [
+        {"path": "index.html", "s3_key": "k1"},
+        {"path": "css/style.css", "s3_key": "k2"},
+    ]
+
+    ok = restore_artifact_files(ws, artifacts, download=blobs.get)
+    assert ok is True
+    assert _clone_and_read(
+        bare, "index.html", tmp_path, "s"
+    ) == "<h1>hello</h1>"
+    clone = tmp_path / "verify_log"
+    _git(["clone", str(bare), str(clone)], cwd=tmp_path)
+    log = _git(["log", "--oneline"], cwd=clone).stdout
+    assert "continuation baseline" in log
+
+
+def test_fallback_multi_repo_routing(tmp_path):
+    fe = tmp_path / "frontend.git"
+    be = tmp_path / "backend.git"
+    _make_bare(fe)
+    _make_bare(be)
+    ws = SimpleNamespace(
+        _delivery_repos={"frontend": str(fe), "backend": str(be)}
+    )
+    blobs = {"kf": b"fe", "kb": b"be", "kx": b"x"}
+    artifacts = [
+        {"path": "frontend/src/a.js", "s3_key": "kf"},
+        {"path": "backend/app.py", "s3_key": "kb"},
+        {"path": "unmapped/x.txt", "s3_key": "kx"},
+    ]
+
+    assert restore_artifact_files(ws, artifacts, download=blobs.get) is True
+    assert _clone_and_read(fe, "src/a.js", tmp_path, "fe2") == "fe"
+    assert _clone_and_read(be, "app.py", tmp_path, "be2") == "be"
+
+
+def test_fallback_rejects_traversal_and_empty(tmp_path):
+    bare = tmp_path / "main.git"
+    _make_bare(bare)
+    ws = SimpleNamespace(_delivery_repos={"main": str(bare)})
+    artifacts = [
+        {"path": "../evil.sh", "s3_key": "k"},
+        {"path": "/abs.txt", "s3_key": "k"},
+    ]
+    assert restore_artifact_files(
+        ws, artifacts, download=lambda k: b"x"
+    ) is False
+
+
+# ---------------------------------------------------------------------------
+# Incremental flags
+# ---------------------------------------------------------------------------
+
+
+def test_apply_incremental_flags():
+    acceptance_map = {
+        "score": 0.93,
+        "per_requirement": {
+            "req-1": {"passed": True, "score": 0.95, "file": "a.py",
+                      "reason": "ok"},
+            "req-2": {"passed": False, "score": 0.4, "reason": "bad"},
+        },
+    }
+    config: dict = {}
+    apply_incremental_flags(config, {"acceptance_map": acceptance_map})
+
+    assert config["_incremental_round"] is True
+    assert config["_prev_acceptance_map"]["score"] == 0.93
+    assert set(config["_prev_acceptance_per_req"]) == {"req-1", "req-2"}
+    snapshot = config["_passed_reqs_snapshot"]
+    assert len(snapshot) == 1
+    assert snapshot[0]["req_id"] == "req-1"
+
+
+# ---------------------------------------------------------------------------
+# Backend payload builder (Django)
+# ---------------------------------------------------------------------------
+
+
+def _mk_round(tenant, project, number, **kwargs):
+    from execution.models import ExecutionRound
+
+    return ExecutionRound.objects.create(
+        tenant=tenant, project=project, round_number=number,
+        requirement_text="r", **kwargs,
+    )
+
+
+@pytest.mark.django_db
+def test_payload_none_without_completed_round():
+    from api.models import Project
+    from tenants.models import Tenant
+
+    t = Tenant.objects.create(name="t", slug="cont-t0")
+    p = Project.objects.create(name="p", tenant=t)
+    _mk_round(t, p, 1, status="failed")
+    assert build_continuation_payload(str(p.id)) is None
+
+
+@pytest.mark.django_db
+def test_payload_prefers_tarball_key():
+    from api.models import Project
+    from tenants.models import Tenant
+
+    t = Tenant.objects.create(name="t", slug="cont-t1")
+    p = Project.objects.create(name="p", tenant=t)
+    am = {"score": 0.92, "per_requirement": {"req-1": {"passed": True}}}
+    er = _mk_round(
+        t, p, 1, status="completed", acceptance_map=am,
+        ecs_context={"continuation_s3_key": "deliveries/t/p/r/c.tar.gz"},
+    )
+
+    payload = build_continuation_payload(str(p.id))
+    assert payload is not None
+    assert payload["source_round_id"] == str(er.id)
+    assert payload["repos_s3_key"] == "deliveries/t/p/r/c.tar.gz"
+    assert payload["artifacts"] == []
+    assert payload["acceptance_map"]["score"] == 0.92
+
+
+@pytest.mark.django_db
+def test_payload_fallback_excludes_frontend_build():
+    from api.models import Project
+    from execution.models import ExecutionArtifact
+    from tenants.models import Tenant
+
+    t = Tenant.objects.create(name="t", slug="cont-t2")
+    p = Project.objects.create(name="p", tenant=t)
+    er = _mk_round(t, p, 1, status="completed")
+    for path, key in [
+        ("index.html", "k1"),
+        ("src/app.js", "k2"),
+        ("frontend/assets/bundle.js", "k3"),  # build output re-upload
+    ]:
+        ExecutionArtifact.objects.create(
+            tenant=t, execution_round=er, file_path=path,
+            file_name=path.rsplit("/", 1)[-1], s3_key=key, content="",
+        )
+
+    payload = build_continuation_payload(str(p.id))
+    assert payload is not None
+    assert payload["repos_s3_key"] == ""
+    got = {a["path"] for a in payload["artifacts"]}
+    assert got == {"index.html", "src/app.js"}
+
+
+@pytest.mark.django_db
+def test_payload_fallback_keeps_multi_repo_frontend():
+    from api.models import Project
+    from execution.models import ExecutionArtifact
+    from tenants.models import Tenant
+
+    t = Tenant.objects.create(name="t", slug="cont-t3")
+    p = Project.objects.create(name="p", tenant=t)
+    er = _mk_round(t, p, 1, status="completed")
+    for path, key in [
+        ("frontend/src/a.js", "k1"),
+        ("backend/app.py", "k2"),
+    ]:
+        ExecutionArtifact.objects.create(
+            tenant=t, execution_round=er, file_path=path,
+            file_name=path.rsplit("/", 1)[-1], s3_key=key, content="",
+        )
+
+    payload = build_continuation_payload(str(p.id))
+    assert payload is not None
+    got = {a["path"] for a in payload["artifacts"]}
+    assert got == {"frontend/src/a.js", "backend/app.py"}
+
+
+@pytest.mark.django_db
+def test_payload_picks_latest_completed_round():
+    from api.models import Project
+    from tenants.models import Tenant
+
+    t = Tenant.objects.create(name="t", slug="cont-t4")
+    p = Project.objects.create(name="p", tenant=t)
+    _mk_round(
+        t, p, 1, status="completed",
+        ecs_context={"continuation_s3_key": "old.tar.gz"},
+    )
+    er2 = _mk_round(
+        t, p, 2, status="completed",
+        ecs_context={"continuation_s3_key": "new.tar.gz"},
+    )
+    _mk_round(t, p, 3, status="failed")
+
+    payload = build_continuation_payload(str(p.id))
+    assert payload is not None
+    assert payload["source_round_id"] == str(er2.id)
+    assert payload["repos_s3_key"] == "new.tar.gz"
