@@ -185,3 +185,64 @@ def test_agent_rules_mention_evidence_contract():
     from orchestration.container_orchestrator import _TASK_RULES_RECAP
     assert "execution_evidence.json" in _TASK_RULES_RECAP
     assert "req_id" in _TASK_RULES_RECAP
+
+
+# ---------------------------------------------------------------------------
+# Confirmation-flow guardrail (project 800 e2e finding)
+# ---------------------------------------------------------------------------
+
+def _write_gate_log(tmp_path, entries):
+    path = os.path.join(str(tmp_path), "user_gate_log.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(entries, fh, ensure_ascii=False)
+
+
+def test_confirmation_regex_flags_typical_phrasings(tmp_path):
+    v = _validator_with_shared(tmp_path)
+    texts = {
+        "req-1": "公告条文案在上线前必须使用 request_confirmation 工具向我确认",
+        "req-2": "发布前需要用户确认变更摘要",
+        "req-3": "经我同意后再修改首页",
+        "req-4": "确认后再实施发布",
+        "req-5": "做一个菜单展示区(无确认要求)",
+    }
+    block = v._format_confirmation_flow_block(texts)
+    for rid in ("req-1", "req-2", "req-3", "req-4"):
+        assert rid in block
+    assert "req-5" not in block
+
+
+def test_confirmation_block_forces_fail_without_gate_log(tmp_path):
+    v = _validator_with_shared(tmp_path)
+    block = v._format_confirmation_flow_block(
+        {"req-1": "上线前必须向我确认文案"},
+    )
+    assert "无" in block
+    assert "passed=false" in block
+    assert "request_confirmation" in block
+
+
+def test_confirmation_block_relaxes_when_user_replied(tmp_path):
+    v = _validator_with_shared(tmp_path)
+    _write_gate_log(tmp_path, [
+        {"event": "requested", "request_id": "r1", "question": "文案OK?"},
+        {"event": "replied", "request_id": "r1", "answer": "yes"},
+    ])
+    block = v._format_confirmation_flow_block(
+        {"req-1": "上线前必须向我确认文案"},
+    )
+    assert "用户回复 1 次" in block
+    assert "按内容质量正常判定" in block
+
+
+def test_confirmation_block_empty_without_flagged_reqs(tmp_path):
+    v = _validator_with_shared(tmp_path)
+    assert v._format_confirmation_flow_block(
+        {"req-1": "普通展示需求"},
+    ) == ""
+
+
+def test_gate_log_loader_shape_defense(tmp_path):
+    v = _validator_with_shared(tmp_path)
+    _write_gate_log(tmp_path, {"not": "a list"})
+    assert v._load_user_gate_log() == []

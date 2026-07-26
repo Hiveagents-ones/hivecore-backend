@@ -15244,8 +15244,39 @@ class ContainerOrchestrator:
                                 request_id=request_id,
                                 question=question,
                             )
+                            self._append_user_gate_log({
+                                "event": "requested",
+                                "request_id": request_id,
+                                "agent_id": aid,
+                                "task_id": task_id,
+                                "question": question[:500],
+                            })
         except asyncio.CancelledError:
             raise
+
+    def _append_user_gate_log(self, entry: dict) -> None:
+        """Append a user-gate audit entry to shared/user_gate_log.json.
+
+        The acceptance validator reads this file to enforce
+        confirmation-flow requirements: a requirement whose text demands
+        user confirmation FAILS when the round has no gate record (P4
+        follow-up to the skipped-confirmation e2e finding). Best-effort.
+        """
+        try:
+            path = os.path.join(self._shared_dir, "user_gate_log.json")
+            log: list = []
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, list):
+                    log = data
+            entry = dict(entry)
+            entry["at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            log.append(entry)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(log, fh, ensure_ascii=False, indent=1)
+        except Exception:
+            logger.exception("[user-gate] audit log append failed")
 
     async def _user_gate_watcher(self) -> None:
         """Forward user-gate replies from Redis to the waiting agent (P3).
@@ -15386,6 +15417,12 @@ class ContainerOrchestrator:
             "[user-gate] delivered reply %s=%s to task %s",
             request_id, answer_str, task_id,
         )
+        self._append_user_gate_log({
+            "event": "replied",
+            "request_id": request_id,
+            "answer": answer_str[:200],
+            "task_id": task_id,
+        })
 
     async def _find_user_gate_task(
         self, request_id: str,

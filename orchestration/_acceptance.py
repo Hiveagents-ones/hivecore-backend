@@ -6778,6 +6778,17 @@ const {{ chromium }} = require('playwright');
                 # Track last chunk_response for diagnostic dump below
                 req_response = None
 
+                # P4: confirmation-flow guardrail — parsed once, same
+                # block for every chunk (like _precheck_hints).
+                _conf_req_texts = dict(re.findall(
+                    r"### Requirement \[([^\]]+)\]\n"
+                    r"(.*?)(?=\n### Requirement \[|\Z)",
+                    requirements_block or "", re.S,
+                ))
+                _confirmation_block = self._format_confirmation_flow_block(
+                    _conf_req_texts,
+                )
+
                 for chunk_idx, chunk in enumerate(req_chunks):
                     chunk_req_list = ", ".join(chunk)
                     chunk_prompt = (
@@ -6834,6 +6845,8 @@ const {{ chromium }} = require('playwright');
                     # P4: mechanical action-evidence verdicts (same for
                     # every chunk; empty string when none registered)
                     chunk_prompt += self._format_execution_evidence_block()
+                    # P4: confirmation-flow guardrail (same every chunk)
+                    chunk_prompt += _confirmation_block
                     # v165: file inventory (same for every chunk)
                     if _file_inventory_block:
                         chunk_prompt += _file_inventory_block
@@ -7359,6 +7372,89 @@ const {{ chromium }} = require('playwright');
                         "reqs", sum(len(v) for v in report.values()),
                         len(report))
         return report
+
+    _CONFIRMATION_REQ_RE = re.compile(
+        r"request_confirmation|向我确认|向用户确认|需.{0,3}(?:我|用户).{0,3}确认"
+        r"|经(?:我|用户).{0,3}(?:确认|同意)|征得.{0,6}同意|确认后(?:再|才)"
+        r"|获得.{0,4}确认|(?:我|用户)确认后",
+    )
+
+    def _load_user_gate_log(self) -> list[dict]:
+        """Load the round's user-gate audit log (confirmation flow).
+
+        Written by the orchestrator's gate scan loop / reply handler
+        (``_append_user_gate_log``). Empty list when the round never
+        raised a confirmation.
+        """
+        if not getattr(self, "_shared_dir", None):
+            return []
+        path = os.path.join(self._shared_dir, "user_gate_log.json")
+        if not os.path.exists(path):
+            return []
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            return [e for e in data if isinstance(e, dict)] \
+                if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _format_confirmation_flow_block(self, req_texts: dict) -> str:
+        """Enforce confirmation-flow requirements in the chunk critic.
+
+        Mechanically detects requirements whose text demands user
+        confirmation (regex, deterministic) and cross-checks the gate
+        audit log. A confirmation-demanding requirement with NO gate
+        record must fail — this is the guardrail for the skipped-
+        confirmation e2e finding (project 800: 公告未经确认直接上线).
+
+        Args:
+            req_texts (`dict`):
+                Mapping of requirement id -> description text.
+
+        Returns:
+            `str`:
+                Prompt block, or empty string when no requirement
+                demands confirmation.
+        """
+        flagged = [
+            rid for rid, text in req_texts.items()
+            if self._CONFIRMATION_REQ_RE.search(text or "")
+        ]
+        if not flagged:
+            return ""
+        gate_log = self._load_user_gate_log()
+        requested = [e for e in gate_log if e.get("event") == "requested"]
+        replied = [e for e in gate_log if e.get("event") == "replied"]
+        lines = [
+            "\n## 用户确认流程核查（机械检测，确定性事实）\n",
+            f"以下需求的文本明确要求【先经用户确认再实施】：{', '.join(flagged)}\n",
+        ]
+        if replied:
+            lines.append(
+                f"本轮确认记录：发起 {len(requested)} 次，用户回复 "
+                f"{len(replied)} 次——"
+            )
+            for e in replied[:5]:
+                lines.append(
+                    f"  - {e.get('request_id')}: 用户回复 "
+                    f"{e.get('answer')!r}"
+                )
+            lines.append(
+                "判定规则：上述需求若其内容对应的确认已获用户肯定回复，"
+                "按内容质量正常判定；确认被用户拒绝(no)却仍实施的，判 "
+                "passed=false。\n"
+            )
+        else:
+            lines.append(
+                "本轮用户确认记录：**无**（user_gate_log 为空——agent 从未"
+                "调用 request_confirmation）。\n"
+                "判定规则（强制）：上述需求判 passed=false，reason 必须写明"
+                "'需求要求先经用户确认，但本轮未发生任何用户确认流程；请在"
+                "修复轮使用 request_confirmation 工具向用户确认后再实施'，"
+                "owner 填 'contract'。即使内容本身已实现也不得判 passed。\n"
+            )
+        return "\n".join(lines)
 
     def _format_execution_evidence_block(self) -> str:
         """Render the evidence verdicts as a chunk-critic prompt block.
