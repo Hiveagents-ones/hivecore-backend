@@ -656,3 +656,54 @@ class AvatarGenerationResponseSerializer(serializers.Serializer):
     )
     success_count = serializers.IntegerField(help_text='Number of successful generations')
     error_count = serializers.IntegerField(help_text='Number of failed generations')
+
+
+class ScheduledRoundSerializer(serializers.ModelSerializer):
+    """Serializer for :class:`execution.models.ScheduledRound` CRUD.
+
+    ``next_run_at`` is optional on create (defaults to now, so the next
+    Beat tick may fire immediately); dispatch bookkeeping fields are
+    read-only. ``project`` must belong to the request tenant — enforced
+    in :meth:`validate_project` to block cross-tenant scheduling.
+    """
+
+    next_run_at = serializers.DateTimeField(required=False)
+
+    class Meta:
+        from .models import ScheduledRound as _SR
+        model = _SR
+        fields = [
+            'id', 'project', 'name', 'requirement_template', 'options',
+            'interval_minutes', 'enabled', 'next_run_at',
+            'last_round_id', 'consecutive_failures',
+            'max_consecutive_failures', 'bundle_version',
+            'created_at', 'updated_at',
+        ]
+        read_only_fields = [
+            'id', 'last_round_id', 'consecutive_failures',
+            'bundle_version', 'created_at', 'updated_at',
+        ]
+
+    def validate_interval_minutes(self, value):
+        """Floor the firing interval at 30 minutes (Beat runs every 5)."""
+        if value < 30:
+            raise serializers.ValidationError(
+                'interval_minutes must be at least 30',
+            )
+        return value
+
+    def validate_project(self, project):
+        """Reject projects outside the request tenant."""
+        request = self.context.get('request')
+        tenant = getattr(request, 'tenant', None) if request else None
+        if tenant is not None and project.tenant_id != tenant.id:
+            raise serializers.ValidationError(
+                'project does not belong to the current tenant',
+            )
+        return project
+
+    def create(self, validated_data):
+        """Default ``next_run_at`` to now when the client omits it."""
+        from django.utils import timezone
+        validated_data.setdefault('next_run_at', timezone.now())
+        return super().create(validated_data)

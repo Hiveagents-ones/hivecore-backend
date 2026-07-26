@@ -43,6 +43,7 @@ from .models import (
     ExecutionArtifact,
     ExecutionLog,
     ExecutionProgress,
+    ScheduledRound,
 )
 from .serializers import (
     ExecutionRoundListSerializer,
@@ -54,6 +55,7 @@ from .serializers import (
     ExecutionArtifactDetailSerializer,
     ExecutionLogSerializer,
     ExecutionProgressSerializer,
+    ScheduledRoundSerializer,
 )
 
 
@@ -694,6 +696,68 @@ class ExecutionArtifactViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSe
                 'storage_type': 'database',
                 'message': 'Content available directly via /content/ endpoint',
             })
+
+
+@extend_schema_view(
+    list=extend_schema(tags=["周期执行"], summary="周期任务列表"),
+    create=extend_schema(tags=["周期执行"], summary="创建周期任务"),
+    retrieve=extend_schema(tags=["周期执行"], summary="周期任务详情"),
+    partial_update=extend_schema(tags=["周期执行"], summary="更新周期任务"),
+    destroy=extend_schema(tags=["周期执行"], summary="删除周期任务"),
+)
+class ScheduledRoundViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
+    """CRUD + pause/resume for recurring execution schedules (P2).
+
+    list:    GET    /api/v1/execution/scheduled-rounds/?project=<id>
+    create:  POST   /api/v1/execution/scheduled-rounds/
+    detail:  GET    /api/v1/execution/scheduled-rounds/{id}/
+    update:  PATCH  /api/v1/execution/scheduled-rounds/{id}/
+    delete:  DELETE /api/v1/execution/scheduled-rounds/{id}/
+    pause:   POST   /api/v1/execution/scheduled-rounds/{id}/pause/
+    resume:  POST   /api/v1/execution/scheduled-rounds/{id}/resume/
+
+    Firing itself is owned by the Celery Beat dispatcher
+    (``execution.scheduled_rounds.dispatch_scheduled_rounds``); this
+    ViewSet only manages the schedule rows. PUT is disabled — partial
+    updates keep dispatch bookkeeping fields intact.
+    """
+
+    queryset = ScheduledRound.objects.all()
+    serializer_class = ScheduledRoundSerializer
+    permission_classes = [IsAuthenticatedOrAPIKey]
+    http_method_names = ['get', 'post', 'patch', 'delete']
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        project_id = self.request.query_params.get('project')
+        if project_id:
+            qs = qs.filter(project_id=project_id)
+        return qs
+
+    @extend_schema(tags=["周期执行"], summary="暂停周期任务")
+    @action(detail=True, methods=['post'])
+    def pause(self, request, pk=None):
+        """Disable the schedule; in-flight rounds are unaffected."""
+        sched = self.get_object()
+        sched.enabled = False
+        sched.save(update_fields=['enabled', 'updated_at'])
+        return Response(self.get_serializer(sched).data)
+
+    @extend_schema(tags=["周期执行"], summary="恢复周期任务")
+    @action(detail=True, methods=['post'])
+    def resume(self, request, pk=None):
+        """Re-enable the schedule and clear the failure streak.
+
+        ``next_run_at`` is left untouched: a past timestamp simply
+        means the next Beat tick (≤5 min) may fire immediately.
+        """
+        sched = self.get_object()
+        sched.enabled = True
+        sched.consecutive_failures = 0
+        sched.save(update_fields=[
+            'enabled', 'consecutive_failures', 'updated_at',
+        ])
+        return Response(self.get_serializer(sched).data)
 
 
 @extend_schema(tags=["执行"], summary="启动项目执行", methods=["POST"])

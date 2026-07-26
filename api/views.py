@@ -2790,14 +2790,19 @@ def _derive_lifecycle_stage(project, round_obj):
         `str`:
             One of ``ideate | clarify | execute | accept | deliver``.
     """
+    # An active round always wins — a delivered project that fires a
+    # continuation round must flip back to "execute" (P0 continuation),
+    # and waiting_user renders in ExecuteStage (confirmation card).
+    if round_obj is not None and round_obj.status in (
+        "pending", "running", "waiting_user",
+    ):
+        return "execute"
     if project.phase == "delivery":
         return "deliver"
     if round_obj is not None and round_obj.status == "completed":
         if getattr(round_obj, "user_acceptance", "pending") == "accepted":
             return "deliver"
         return "accept"
-    if round_obj is not None and round_obj.status in ("pending", "running"):
-        return "execute"
     if project.phase in ("team_building", "working"):
         return "execute"
     if project.phase == "conversation":
@@ -2919,6 +2924,7 @@ class ProjectViewSetExtended(ProjectViewSet):
                 "status": project.status,
                 "phase": project.phase,
                 "progress": project.progress,
+                "artifact_type": project.artifact_type,
                 "conversation_id": project.main_conversation_id,
                 "round": _serialize_round_summary(round_obj),
                 "preview_url": _get_preview_url(round_obj),

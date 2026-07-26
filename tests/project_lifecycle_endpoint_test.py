@@ -123,3 +123,50 @@ def test_lifecycle_completed_round_has_no_eta_seconds(client_all_projects, tenan
     project.save(update_fields=["latest_execution_round_id"])
     resp = client_all_projects.get(f"/api/v1/projects/{project.id}/lifecycle/")
     assert resp.json()["eta_seconds"] is None
+
+
+@pytest.mark.django_db
+def test_lifecycle_delivered_project_with_new_round_flips_to_execute(
+    client_all_projects, tenant,
+):
+    """P0 continuation: firing a new round on a delivered project must
+    surface stage=execute, not stay stuck on deliver."""
+    project = Project.objects.create(name="p-cont", phase=Project.Phase.DELIVERY)
+    old = ExecutionRound.objects.create(
+        project=project, tenant=tenant, round_number=1, status="completed",
+    )
+    new = ExecutionRound.objects.create(
+        project=project, tenant=tenant, round_number=2, status="pending",
+    )
+    project.latest_execution_round_id = str(new.id)
+    project.save(update_fields=["latest_execution_round_id"])
+    resp = client_all_projects.get(f"/api/v1/projects/{project.id}/lifecycle/")
+    body = resp.json()
+    assert body["stage"] == "execute"
+    assert body["round"]["round_number"] == 2
+    assert old.round_number == 1
+
+
+@pytest.mark.django_db
+def test_lifecycle_waiting_user_round_maps_to_execute(
+    client_all_projects, tenant,
+):
+    """waiting_user renders the confirmation card, which lives in
+    ExecuteStage — even on a delivery-phase project."""
+    project = Project.objects.create(name="p-gate", phase=Project.Phase.DELIVERY)
+    rnd = ExecutionRound.objects.create(
+        project=project, tenant=tenant, round_number=2, status="waiting_user",
+    )
+    project.latest_execution_round_id = str(rnd.id)
+    project.save(update_fields=["latest_execution_round_id"])
+    resp = client_all_projects.get(f"/api/v1/projects/{project.id}/lifecycle/")
+    assert resp.json()["stage"] == "execute"
+
+
+@pytest.mark.django_db
+def test_lifecycle_payload_includes_artifact_type(client_all_projects):
+    project = Project.objects.create(
+        name="p-doc", phase=Project.Phase.CONVERSATION, artifact_type="document",
+    )
+    resp = client_all_projects.get(f"/api/v1/projects/{project.id}/lifecycle/")
+    assert resp.json()["artifact_type"] == "document"

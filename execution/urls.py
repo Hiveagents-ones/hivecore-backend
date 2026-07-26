@@ -6,6 +6,7 @@ from rest_framework.routers import DefaultRouter
 from .views import (
     ExecutionRoundViewSet,
     ExecutionArtifactViewSet,
+    ScheduledRoundViewSet,
     AgentSelectionDecisionViewSet,
     ProjectExecuteView,
     ActiveExecutionsView,
@@ -33,6 +34,7 @@ router = DefaultRouter()
 router.register(r'rounds', ExecutionRoundViewSet, basename='execution-round')
 router.register(r'artifacts', ExecutionArtifactViewSet, basename='execution-artifact')
 router.register(r'selections', AgentSelectionDecisionViewSet, basename='agent-selection')
+router.register(r'scheduled-rounds', ScheduledRoundViewSet, basename='scheduled-round')
 
 urlpatterns = [
     path('', include(router.urls)),
