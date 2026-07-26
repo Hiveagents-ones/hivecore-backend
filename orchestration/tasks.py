@@ -553,109 +553,35 @@ def check_stale_executions() -> dict:
             "[OrphanSweep] Resolved %d orphaned rounds", orphaned,
         )
 
-    # ── Container dwell billing + overdraft sweep ──────────────────
-    # Product decision (2026-07-27): container time is billed with ONE
-    # logic for running and waiting_user alike — from ECI creation
-    # (ecs_context.container_group_id present) to round termination,
-    # each sweep bills the dwell since the last checkpoint at
-    # settings.CONTAINER_CNY_PER_HOUR. Waiting has NO wall-clock limit.
-    # Termination policy is the only asymmetry: a WAITING round whose
-    # tenant balance has gone negative is failed out (nothing is lost —
-    # continuation can resume it after a top-up), while a RUNNING round
-    # is never killed mid-flight (the launch-time balance gate blocks
-    # the next round instead). The container-side MCP tool timeout is
-    # set far above any realistic wait so the backend owns termination.
-    from decimal import Decimal
-    from django.conf import settings as _settings
+    # ── Waiting-round overdraft sweep ──────────────────────────────
+    # Billing itself lives in ONE place — bill_running_ecs_containers
+    # (+ the terminal settlement in the orchestrator callback), which
+    # covers running and waiting_user with the same rate and the same
+    # ecs_last_billed_at checkpoint. Waiting has NO wall-clock limit
+    # (product decision 2026-07-27): this sweep only enforces the
+    # overdraft termination for WAITING rounds — in two phases, so the
+    # round's in-flight work is preserved:
+    #   Phase 1: publish user_gate_abort; the container's user-gate
+    #     watcher rescue-uploads the delivery repos tarball and
+    #     persists continuation_s3_key (SaveContinuationKeyView).
+    #   Phase 2 (a later sweep): fail the round once the rescue key
+    #     landed, or after a 15-min grace window either way.
+    # Continuation accepts failed rounds that carry a tarball, so a
+    # top-up + 继续迭代 resumes from this round's actual state. A
+    # RUNNING round is never killed mid-flight — the launch-time
+    # balance gate blocks the next round instead.
+    from django.db import transaction as _txn
     from django.utils.dateparse import parse_datetime
 
-    rate_cny_per_hour = Decimal(
-        str(getattr(_settings, "CONTAINER_CNY_PER_HOUR", "2.0"))
-    )
     now_ts = timezone.now()
     gate_timed_out = 0  # kept in the result dict: counts overdraft fails
     for execution_round in ExecutionRound.objects.filter(
-        status__in=("running", "waiting_user"),
+        status="waiting_user",
     ).select_related("project", "tenant"):
         tenant = execution_round.tenant
         if tenant is None:
             continue
-
-        # Bill only while a container actually exists — queued rounds
-        # (no ECI yet) cost the platform nothing and are not charged.
         ctx = dict(execution_round.ecs_context or {})
-        if not ctx.get("container_group_id"):
-            continue
-
-        # Incremental dwell billing. The first sweep after the container
-        # appears anchors the checkpoint without charging (sub-sweep
-        # dwell is charged next pass); afterwards each pass charges the
-        # gap since the last checkpoint, continuously across the
-        # running ⇄ waiting_user transitions.
-        billing = dict(ctx.get("container_billing") or {})
-        period_start = None
-        if billing.get("billed_until"):
-            period_start = parse_datetime(billing["billed_until"])
-
-        if period_start is not None and period_start < now_ts:
-            hours = Decimal(
-                str((now_ts - period_start).total_seconds())
-            ) / Decimal("3600")
-            amount = (hours * rate_cny_per_hour).quantize(Decimal("0.0001"))
-            if amount > 0:
-                try:
-                    from tenants.wallet import deduct_for_usage
-                    deduct_for_usage(
-                        tenant=tenant,
-                        amount=amount,
-                        execution_round=execution_round,
-                        description=(
-                            f"容器时长计费 {int(hours * 60)} 分钟 "
-                            f"@¥{rate_cny_per_hour}/h "
-                            f"({execution_round.status})"
-                        ),
-                    )
-                except Exception:
-                    logger.exception(
-                        "[DwellBilling] failed for round %s",
-                        execution_round.id,
-                    )
-
-        billing["billed_until"] = now_ts.isoformat()
-        # Locked read-modify-write, twice over:
-        #  * QuerySet.update bypasses auto_now — the billing checkpoint
-        #    must NOT refresh updated_at, or the stale-round recovery
-        #    task (execution.tasks: updated_at < 2*max_age) never fires
-        #    and a dead-container round would be billed forever.
-        #  * select_for_update + re-read prevents clobbering keys other
-        #    writers merge into ecs_context concurrently (the overdraft
-        #    rescue upload lands continuation_s3_key via
-        #    SaveContinuationKeyView between sweeps).
-        from django.db import transaction as _txn
-        with _txn.atomic():
-            fresh = (
-                ExecutionRound.objects
-                .select_for_update()
-                .get(id=execution_round.id)
-            )
-            ctx = dict(fresh.ecs_context or {})
-            ctx["container_billing"] = billing
-            ExecutionRound.objects.filter(id=execution_round.id).update(
-                ecs_context=ctx,
-            )
-        execution_round.ecs_context = ctx
-
-        # Overdraft termination applies to WAITING rounds only — and in
-        # two phases, so the round's in-flight work is preserved:
-        #   Phase 1: publish user_gate_abort; the container's user-gate
-        #     watcher rescue-uploads the delivery repos tarball and
-        #     persists continuation_s3_key (SaveContinuationKeyView).
-        #   Phase 2 (a later sweep): fail the round once the rescue key
-        #     landed, or after a 15-min grace window either way.
-        # Continuation accepts failed rounds that carry a tarball, so a
-        # top-up + 继续迭代 resumes from this round's actual state.
-        if execution_round.status != "waiting_user":
-            continue
         tenant.refresh_from_db(fields=["credits_balance"])
         if tenant.credits_balance < 0:
             abort_at_raw = ctx.get("overdraft_abort_at")
@@ -711,6 +637,16 @@ def check_stale_executions() -> dict:
                 "等待确认期间余额已透支,本轮终止。充值后可通过继续迭代"
                 "恢复项目(将从上一个完成轮继续)。"
             )
+            # Terminal settlement: bill the final sub-5-min slice the
+            # periodic task will never see (the round just left its
+            # status filter). completed_at is set by fail() above.
+            try:
+                _deduct_ecs_cost(execution_round)
+            except Exception:
+                logger.exception(
+                    "[UserGateSweep] terminal ECS settlement failed "
+                    "for %s", execution_round.id,
+                )
             gate_timed_out += 1
 
     if gate_timed_out:
@@ -4596,8 +4532,12 @@ def bill_running_ecs_containers(self) -> dict:
     """
     from execution.models import ExecutionRound
 
+    # waiting_user rounds bill identically: container time is container
+    # time whether the agent is working or parked on a confirmation —
+    # one function, one rate, one checkpoint (ecs_last_billed_at), so
+    # the running ⇄ waiting transitions can never double-charge.
     active_rounds = ExecutionRound.objects.select_related("tenant").filter(
-        status="running",
+        status__in=("running", "waiting_user"),
         ecs_context__isnull=False,
         started_at__isnull=False,
     )

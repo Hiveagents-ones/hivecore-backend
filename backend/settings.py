@@ -716,16 +716,11 @@ TENCENT_SMS_NOTIFY_TEMPLATE_ID = (
     or os.environ.get('TENCENT_SMS_NOTIFY_TEMPLATE_ID', '2611089')
 )
 
-# 容器时长计费费率(元/小时),运行态与等待态统一适用——从 ECI 创建
-# (ecs_context.container_group_id 出现)到 round 终止全程按同一逻辑
-# 增量扣费。ECI 4c16g 按量约 ¥1.66/h,默认含少量 margin。等待没有
+# 容器时长计费:运行态与等待态统一由 bill_running_ecs_containers
+# (每 5 分钟)按真实规格(calculate_ecs_cost / ECS_COST_PER_HOUR_CNY
+# 覆盖)增量扣费,记账点 ExecutionRound.ecs_last_billed_at。等待没有
 # 时间上限——只有钱包扣成负数(透支)时 sweeper 才终止等待中的轮次
 # (产品决策 2026-07-27);运行中的轮次透支不腰斩,由点火门禁挡下一轮。
-CONTAINER_CNY_PER_HOUR = (
-    os.environ.get('CONTAINER_CNY_PER_HOUR')
-    or os.environ.get('WAITING_USER_CNY_PER_HOUR')  # 兼容旧名
-    or '2.0'
-)
 TENCENT_SMS_SECRET_ID = (
     _tencent_sms_secret.get('secret_id')
     or os.environ.get('TENCENT_SMS_SECRET_ID', '')
